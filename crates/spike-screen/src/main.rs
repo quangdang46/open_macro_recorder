@@ -298,6 +298,7 @@ fn main() -> anyhow::Result<()> {
     // pattern without needing a click (cancel it to continue).
     let dialog_timer = {
         let weak = app.as_weak();
+        let log = log.clone();
         let timer = slint::Timer::default();
         timer.start(
             slint::TimerMode::SingleShot,
@@ -307,7 +308,11 @@ fn main() -> anyhow::Result<()> {
             Duration::from_millis(50_000),
             move || {
                 let weak = weak.clone();
+                let log2 = log.clone();
+                println!("[rfd] auto-open timer fired");
+                push(&log2, "[rfd] auto-open timer fired");
                 let _ = slint::spawn_local(async move {
+                    println!("[rfd] spawn_local future polled, opening dialog");
                     let path = rfd::AsyncFileDialog::new()
                         .set_title("spike-screen: pick any file")
                         .pick_file()

@@ -6,6 +6,11 @@ include!(concat!(env!("OUT_DIR"), "/hotkey_control.rs"));
 include!(concat!(env!("OUT_DIR"), "/demo.rs"));
 include!(concat!(env!("OUT_DIR"), "/palette_rail.rs"));
 
+/// Alias module so `openrecorder_ui::demo::MainWindow` also resolves.
+pub mod demo {
+    pub use crate::MainWindow;
+}
+
 pub mod hotkey;
 pub mod insert_spec;
 pub mod palette;

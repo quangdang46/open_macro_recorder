@@ -1,0 +1,410 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rand::Rng;
+
+use crate::host::{PlaybackHost, PlatformHost};
+use crate::primitives::{key_name_by_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes};
+use crate::settings::Settings;
+
+/// Row text color in the command list — mirrors `ListItemColorKind`.
+/// Delay + WAIT FOR CURSOR are Gray, Mouse is Green, Keyboard is Blue,
+/// everything else Red.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemColor {
+    Red,
+    Gray,
+    Green,
+    Blue,
+}
+
+/// Structural tag used by flow commands for the C# `is XCommand` checks
+/// (SkipToENDIF, nested-IF counting, DelayCommand's prev/next inspection and
+/// the playback engine's first-screen-command detection). Commands that don't
+/// override `kind()` report `Other`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandKind {
+    Other,
+    /// Any `IfMacroCommand` subclass (the 10 IF conditions).
+    If,
+    EndIf,
+    Else,
+    Repeat,
+    EndRepeat,
+    Label,
+    Keyboard,
+    Mouse,
+    FindPixel,
+    FindImage,
+    IfPixelColor,
+    IfImage,
+}
+
+/// Shared command slot. Commands live behind `Arc<Mutex<..>>` so the
+/// collection can be shared between the UI thread (editing, Describe) and
+/// the playback worker thread, and so `CommandContext` can hold read access
+/// to the list while one element is mutably borrowed for `process`.
+pub type SharedCommand = Arc<Mutex<dyn MacroCommand>>;
+
+/// Runtime state for one active REPEAT..ENDREPEAT loop. Mirrors the mutable
+/// fields the C# port keeps on `RepeatCommand` itself
+/// (`_internalLoopCounter`, `RepeatCount`, `CommandIndex`) — stored here
+/// because trait objects can't be kept on a stack alongside the list.
+#[derive(Debug, Clone)]
+pub struct RepeatState {
+    /// Index of the REPEAT command — the jump-back target for ENDOREPEAT.
+    pub command_index: usize,
+    /// RepeatCommand.RepeatCount at the time REPEAT executed (prompts,
+    /// clipboard and random counts are resolved before pushing).
+    pub repeat_count: i64,
+    /// RepeatCommand._internalLoopCounter.
+    pub iteration: i64,
+}
+
+impl RepeatState {
+    pub fn new(command_index: usize, repeat_count: i64) -> Self {
+        Self { command_index, repeat_count, iteration: 0 }
+    }
+
+    /// Port of `RepeatCommand.Iterate`: increments the counter, returns true
+    /// to loop again; resets the counter and returns false when done.
+    pub fn iterate(&mut self) -> bool {
+        self.iteration += 1;
+        if self.iteration > self.repeat_count - 1 {
+            self.iteration = 0;
+            return false;
+        }
+        true
+    }
+}
+
+/// Everything a command needs while executing — the Rust equivalent of the
+/// C# `PlayList` (MacroCommandsCollection) + static `Host`/`Settings`
+/// references that `MacroCommand.ProcessCommand` reaches through fields.
+pub struct CommandContext<'a> {
+    /// Index of the command currently executing (C# `CommandIndex`).
+    pub index: usize,
+    /// The command list. Read-only during playback; the collection owns it.
+    pub commands: &'a [SharedCommand],
+    /// Label name -> command index, maintained by the collection's Add.
+    pub label_commands: &'a HashMap<String, usize>,
+    /// Active REPEAT stack (C# `RepeatersStack`).
+    pub repeaters: &'a mut Vec<RepeatState>,
+    /// OS services (C# static `Host`).
+    pub host: &'a mut dyn PlatformHost,
+    /// Playback/UI callbacks (C# `PlayList.Host : IPlaybackHost`).
+    pub playback: &'a mut dyn PlaybackHost,
+    /// Application settings (C# static `Settings`).
+    pub settings: &'a Settings,
+}
+
+impl CommandContext<'_> {
+    pub fn command_count(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// Kind tag of the command at `index` — replaces C# `is XCommand`.
+    /// Briefly locks the command's mutex; never call while holding a lock.
+    pub fn command_kind(&self, index: usize) -> Option<CommandKind> {
+        self.commands.get(index)?.lock().ok().map(|c| c.kind())
+    }
+
+    /// `MouseCommand.MouseEventCode` of the command at `index`, if it is a
+    /// mouse command — used by DelayCommand's <30ms speedup check.
+    pub fn mouse_event_code(&self, index: usize) -> Option<MouseEventCodes> {
+        self.commands.get(index)?.lock().ok().and_then(|c| c.mouse_event_code())
+    }
+
+    /// Index of the command a LABEL name points to (C#
+    /// `LabelCommands[name].CommandIndex`).
+    pub fn label_index(&self, name: &str) -> Option<usize> {
+        self.label_commands.get(name).copied()
+    }
+
+    /// Convenience wrapper: `pause_execution(ms, rand_ms, playback)`.
+    pub fn pause(&self, milliseconds: i32, randomize_ms: i32) {
+        pause_execution(milliseconds, randomize_ms, Some(&*self.playback));
+    }
+}
+
+/// Port of the abstract `MacroCommand` class. Object-safe; the 48 concrete
+/// commands are `SharedCommand` (`Arc<Mutex<dyn MacroCommand>>`) slots in the
+/// collection, mirroring C# `List<MacroCommand>`.
+pub trait MacroCommand: Send {
+    /// Run the command. Return value mirrors `ProcessCommand() -> int?`:
+    /// `Some(i)` is an absolute jump target — the engine then does
+    /// `curr = i; curr += 1`, i.e. execution resumes at `i + 1` (so returning
+    /// a REPEAT/LABEL index skips re-running that command). `None` advances
+    /// to the next command.
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize>;
+
+    /// Display name verbatim (e.g. `"END IF"` while the file says `ENDIF`).
+    fn command_name(&self) -> &'static str;
+
+    /// Human-readable list columns `[type, detail1, detail2, detail3]`
+    /// (C# `Describe()`). Default is just the command name.
+    fn describe(&self) -> Vec<String> {
+        vec![self.command_name().to_string()]
+    }
+
+    fn item_color(&self) -> ItemColor {
+        ItemColor::Red
+    }
+
+    /// Serializer — the .mcr line for this command (C# `ToString()`).
+    fn to_line(&self) -> String;
+
+    /// Structural tag for flow commands; see `CommandKind`.
+    fn kind(&self) -> CommandKind {
+        CommandKind::Other
+    }
+
+    /// Label name for LABEL commands (used by the collection's label map).
+    fn label_name(&self) -> Option<&str> {
+        None
+    }
+
+    /// Mouse event code for MOUSE commands (DelayCommand speedup check).
+    fn mouse_event_code(&self) -> Option<MouseEventCodes> {
+        None
+    }
+}
+
+/// Port of `MacroCommand.SendControlV` — Ctrl+V with the original 100ms
+/// gaps, used by PASTE and the TYPE * commands.
+pub fn send_control_v(ctx: &mut CommandContext) {
+    ctx.host.send_key(0xA2, KeyboardEventType::KeyDown); // VK_LCONTROL
+    ctx.pause(100, 0);
+    ctx.host.send_key(0x56, KeyboardEventType::KeyDown); // 'V'
+    ctx.pause(100, 0);
+    ctx.host.send_key(0x56, KeyboardEventType::KeyUp);
+    ctx.pause(100, 0);
+    ctx.host.send_key(0xA2, KeyboardEventType::KeyUp);
+}
+
+/// Port of `MacroCommand.HotkeyString`: `"(none)"` or mods + key name.
+/// Original quirk kept verbatim: `vk <= 57` gets `Substring(1)` applied to
+/// the key name (so `D0` -> `"0"`, but also `Back` -> `"ack"`, `Menu` ->
+/// `"enue"` — faithful bug).
+pub fn hotkey_string(vk: i32, mods: HotkeyModifiers) -> String {
+    if vk == 0 {
+        return "(none)".to_string();
+    }
+    let mut name = key_name_by_vk(vk);
+    if vk <= 57 && !name.is_empty() {
+        name = name.chars().skip(1).collect();
+    }
+    let mut s = String::new();
+    if mods.contains(HotkeyModifiers::SHIFT) {
+        s += "Shift+";
+    }
+    if mods.contains(HotkeyModifiers::CONTROL) {
+        s += "Ctrl+";
+    }
+    if mods.contains(HotkeyModifiers::ALT) {
+        s += "Alt+";
+    }
+    if mods.contains(HotkeyModifiers::WIN) {
+        s += "Windows+";
+    }
+    s + &name
+}
+
+/// Port of `Ext.Like` — unanchored, case-insensitive wildcard match where
+/// `*` matches any run and `?` any single char; everything else literal.
+/// The text side is `Trim()`ed first, exactly like the C#.
+pub fn like(text: &str, pattern: &str) -> bool {
+    let text: Vec<char> = text.trim().to_lowercase().chars().collect();
+    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
+    // Unanchored IsMatch == the pattern matches some substring of text,
+    // i.e. some prefix of text[i..] for some start i.
+    (0..=text.len()).any(|start| glob_matches_prefix(&pattern, &text[start..]))
+}
+
+/// Whether `pattern` matches a prefix of `text` (pattern fully consumed;
+/// trailing text allowed). Iterative wildcard match with star backtracking.
+fn glob_matches_prefix(pattern: &[char], text: &[char]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star_p = usize::MAX;
+    let mut star_t = 0usize;
+    while t < text.len() {
+        if p == pattern.len() {
+            return true;
+        }
+        if pattern[p] == '?' || pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if pattern[p] == '*' {
+            star_p = p;
+            star_t = t;
+            p += 1;
+        } else if star_p != usize::MAX {
+            p = star_p + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// Port of `Ext.IsInteger`.
+pub fn is_integer(s: &str) -> bool {
+    !s.is_empty() && s.parse::<i64>().is_ok()
+}
+
+/// Port of `Ext.IsNumeric` (double.TryParse).
+pub fn is_numeric(s: &str) -> bool {
+    s.parse::<f64>().is_ok()
+}
+
+/// Escape a text payload for `to_line()` — the exact C# chain used by
+/// TYPE TEXT / SET CLIPBOARD / MESSAGE BOX etc:
+/// `Replace("\n", "{#crlf#}").Replace("\r", "").Replace(" : ", " :: ")`.
+pub fn escape_text(s: &str) -> String {
+    s.replace('\n', "{#crlf#}").replace('\r', "").replace(" : ", " :: ")
+}
+
+/// Port of `MacroCommand.Unescape` — inverse used by the parser:
+/// `{#crlf#}` -> CRLF first, then ` :: ` -> ` : `.
+pub fn unescape_text(s: &str) -> String {
+    s.replace("{#crlf#}", "\r\n").replace(" :: ", " : ")
+}
+
+/// Port of `MacroCommand.PauseExecution`: adds `rand(0..rand_ms)` when
+/// `rand_ms != 0`, returns immediately when the total is <= 2ms, otherwise
+/// sleeps in <=50ms slices checking the playback stop flag. Runs on the
+/// playback worker thread.
+pub fn pause_execution(milliseconds: i32, randomize_ms: i32, playback: Option<&dyn PlaybackHost>) {
+    let mut ms = milliseconds;
+    if randomize_ms != 0 {
+        ms += rand::rng().random_range(0..randomize_ms);
+    }
+    if ms <= 2 {
+        return;
+    }
+    let stopped = |p: Option<&dyn PlaybackHost>| p.is_some_and(|p| p.is_stopped());
+    let start = Instant::now();
+    while start.elapsed().as_millis() < ms as u128 {
+        if stopped(playback) {
+            return;
+        }
+        let remaining = ms as i128 - start.elapsed().as_millis() as i128;
+        let slice = remaining.min(50);
+        if slice > 0 {
+            std::thread::sleep(Duration::from_millis(slice as u64));
+        }
+        if stopped(playback) {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::vk_by_key_name;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MockPlayback {
+        stopped: AtomicBool,
+    }
+
+    impl PlaybackHost for MockPlayback {
+        fn is_stopped(&self) -> bool {
+            self.stopped.load(Ordering::Relaxed)
+        }
+        fn pause_playback(&mut self) {}
+        fn resume_playback(&mut self) {}
+        fn stop_playback(&mut self) {}
+        fn pause_play_wait_for_user(&mut self) {}
+        fn resume_play_wait_for_user(&mut self) {}
+    }
+
+    #[test]
+    fn like_unanchored_case_insensitive_wildcards() {
+        assert!(like("Notepad", "note*"));
+        assert!(like("Untitled - Notepad", "*notepad"));
+        assert!(like("  abc  ", "abc"));
+        assert!(like("xabcy", "abc"));
+        assert!(like("abc", "a?c"));
+        assert!(like("fbr", "f*r"));
+        assert!(like("a.b", "a.b"));
+        assert!(like("anything", "*"));
+        assert!(like("", "*"));
+        assert!(!like("abc", "a?d"));
+        assert!(!like("axb", "a.b"));
+        assert!(!like("abc", "bcd"));
+        assert!(!like("", "a"));
+    }
+
+    #[test]
+    fn hotkey_string_formats_mods_and_none() {
+        assert_eq!(hotkey_string(0, HotkeyModifiers::NONE), "(none)");
+        assert_eq!(hotkey_string(81, HotkeyModifiers::CONTROL), "Ctrl+Q");
+        assert_eq!(
+            hotkey_string(80, HotkeyModifiers::CONTROL | HotkeyModifiers::SHIFT),
+            "Shift+Ctrl+P"
+        );
+        assert_eq!(
+            hotkey_string(88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL),
+            "Ctrl+Alt+X"
+        );
+        assert_eq!(hotkey_string(91, HotkeyModifiers::WIN), "Windows+LWindows");
+        assert_eq!(hotkey_string(121, HotkeyModifiers::NONE), "F10");
+    }
+
+    #[test]
+    fn hotkey_string_vk_le_57_strips_first_char() {
+        // Quirk: D0 -> "0", PageUP -> "ageUP", Menu -> "enu", Space -> "pace".
+        assert_eq!(hotkey_string(48, HotkeyModifiers::NONE), "0");
+        assert_eq!(hotkey_string(33, HotkeyModifiers::NONE), "ageUP");
+        assert_eq!(hotkey_string(18, HotkeyModifiers::NONE), "enu");
+        assert_eq!(hotkey_string(32, HotkeyModifiers::NONE), "pace");
+    }
+
+    #[test]
+    fn vk_tables_roundtrip() {
+        assert_eq!(key_name_by_vk(8), "Back");
+        assert_eq!(key_name_by_vk(48), "D0");
+        assert_eq!(key_name_by_vk(0), "none");
+        assert_eq!(key_name_by_vk(999), "KeyCode999");
+        assert_eq!(vk_by_key_name("D0"), 48);
+        assert_eq!(vk_by_key_name("Return"), 13);
+        assert_eq!(vk_by_key_name("Enter"), 13);
+        assert_eq!(vk_by_key_name("KeyCode77"), 77);
+        assert_eq!(vk_by_key_name("Bogus"), 0);
+    }
+
+    #[test]
+    fn pause_execution_sleeps_and_honors_stop() {
+        let start = Instant::now();
+        pause_execution(40, 0, None);
+        assert!(start.elapsed() >= Duration::from_millis(30));
+
+        // <=2ms returns immediately.
+        let start = Instant::now();
+        pause_execution(2, 0, None);
+        assert!(start.elapsed() < Duration::from_millis(50));
+
+        // Randomized total still sleeps.
+        pause_execution(20, 5, None);
+
+        // Stopped host aborts a long delay quickly.
+        let host = MockPlayback { stopped: AtomicBool::new(true) };
+        let start = Instant::now();
+        pause_execution(60_000, 0, Some(&host));
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn escape_unescape_roundtrip() {
+        assert_eq!(escape_text("a\nb\r\nc : d"), "a{#crlf#}b{#crlf#}c :: d");
+        assert_eq!(unescape_text("a{#crlf#}b :: c"), "a\r\nb : c");
+    }
+}

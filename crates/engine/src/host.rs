@@ -1,0 +1,189 @@
+use std::any::Any;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
+
+/// Result of `PlatformHost::capture_screen_rgb24`: packed 24bpp RGB bytes,
+/// 3 bytes per pixel R,G,B, row-major, top-left origin (mirrors the C#
+/// `(int Width, int Height, byte[] Rgb24)` tuple).
+#[derive(Debug, Clone)]
+pub struct ScreenCaptureRgb24 {
+    pub width: i32,
+    pub height: i32,
+    pub rgb24: Vec<u8>,
+}
+
+/// RAII handle returned by `PlatformHost::watch_any_input`. Dropping it must
+/// stop the watch (port of the `IDisposable` returned by `Host.WatchAnyInput`).
+pub trait InputWatch: Send {}
+
+impl<T: Send> InputWatch for T {}
+
+/// Port of the `Host` static delegate bag (Host.cs): every OS service the
+/// engine needs, with `None`-equivalent defaults so unsupported operations
+/// are no-ops / empty results — matching the C# `?.Invoke()` null checks.
+/// All coordinates are global screen pixels, top-left origin.
+pub trait PlatformHost {
+    // ---- cursor / mouse ----
+    fn set_cursor_pos(&mut self, _x: i32, _y: i32) {}
+    fn get_cursor_pos(&self) -> Option<(i32, i32)> {
+        None
+    }
+    /// Inject a mouse button/wheel event at the current cursor position.
+    /// `delta` is the wheel delta in WHEEL_DELTA (120) units already applied.
+    fn send_mouse_button(&mut self, _code: MouseEventCodes, _delta: i32) {}
+    fn mouse_buttons_swapped(&self) -> bool {
+        false
+    }
+
+    // ---- keyboard ----
+    /// Inject a key event; `vk` is a Windows virtual-key code.
+    fn send_key(&mut self, _vk: i32, _event: KeyboardEventType) {}
+    /// Register a global hotkey; callback fires on the host's input thread.
+    fn try_register_hotkey(
+        &mut self,
+        _vk: i32,
+        _mods: HotkeyModifiers,
+        _on_press: Box<dyn FnMut() + Send>,
+    ) -> bool {
+        false
+    }
+    fn unregister_hotkey(&mut self, _vk: i32, _mods: HotkeyModifiers) {}
+    fn unregister_hotkeys(&mut self) {}
+    /// Watch for any user input; the callback fires once on the first event.
+    /// Returning `None` means unsupported (C# `WatchAnyInput` null).
+    fn watch_any_input(
+        &mut self,
+        _on_input: Box<dyn FnMut() + Send>,
+    ) -> Option<Box<dyn InputWatch>> {
+        None
+    }
+
+    // ---- clipboard (text) ----
+    fn clipboard_get_text(&self) -> Option<String> {
+        None
+    }
+    fn clipboard_set_text(&mut self, _text: &str) {}
+    fn clipboard_clear(&mut self) {}
+    /// Snapshot/restore of ALL clipboard formats (opaque payload). `None`
+    /// means unsupported; ClipboardHelper falls back to text-only.
+    fn clipboard_snapshot_formats(&self) -> Option<Box<dyn Any + Send>> {
+        None
+    }
+    fn clipboard_restore_formats(&mut self, _snapshot: Box<dyn Any + Send>) {}
+
+    // ---- screen ----
+    fn screen_width(&self) -> i32 {
+        0
+    }
+    fn screen_height(&self) -> i32 {
+        0
+    }
+    fn capture_screen_rgb24(&self, _rect: Rect) -> Option<ScreenCaptureRgb24> {
+        None
+    }
+    /// Single pixel as 0xRRGGBB.
+    fn get_pixel_rgb(&self, _x: i32, _y: i32) -> Option<u32> {
+        None
+    }
+    fn get_foreground_window_rect(&self) -> Option<Rect> {
+        None
+    }
+    /// True when the foreground window is the desktop, taskbar/Dock, or this
+    /// app itself — recording falls back to absolute coords for those.
+    fn is_foreground_window_special(&self) -> bool {
+        false
+    }
+
+    // ---- windows ----
+    /// Titles of visible top-level windows (window-picker combos).
+    fn window_titles(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn foreground_window_title(&self) -> Option<String> {
+        None
+    }
+    /// True if a window whose title matches exists.
+    fn window_exists(&self, _title: &str, _treat_as_regex: bool) -> bool {
+        false
+    }
+    fn close_window_by_title(&mut self, _title: &str, _treat_as_regex: bool) {}
+    fn switch_to_window_by_title(&mut self, _title: &str, _treat_as_regex: bool) {}
+    /// `state`: 0 normal, 1 minimized, 2 maximized (original codes). `rect` is
+    /// applied only for the normal state; `None` = change state without
+    /// moving/resizing.
+    fn set_window_rect_by_title(
+        &mut self,
+        _title: &str,
+        _treat_as_regex: bool,
+        _state: i32,
+        _rect: Option<Rect>,
+    ) {
+    }
+
+    // ---- processes ----
+    fn process_exists(&self, _name: &str, _treat_as_regex: bool) -> bool {
+        false
+    }
+
+    // ---- misc ----
+    fn is_wait_cursor(&self) -> bool {
+        false
+    }
+    fn open_url(&mut self, _url: &str) {}
+    /// `run_as_admin` is ignored on platforms without an equivalent.
+    fn open_file(&mut self, _path: &str, _arguments: &str, _run_as_admin: bool) {}
+    /// 1=shutdown 2=reboot 0=logout (original ShutdownSystem codes).
+    fn shutdown_system(&mut self, _code: i32) {}
+    fn lock_workstation(&mut self) {}
+    /// Millisecond tick count; only deltas are meaningful. Defaults to unix
+    /// epoch millis so `Environment.TickCount`-style deltas still work.
+    fn tick_count(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+    /// winmm timeBeginPeriod/timeEndPeriod — raises timer resolution during
+    /// playback. No-op on non-Windows.
+    fn time_begin_period(&mut self, _ms: u32) {}
+    fn time_end_period(&mut self, _ms: u32) {}
+    /// Block/unblock physical keyboard+mouse input (Win32 BlockInput).
+    /// Returns whether the call succeeded; default false = unsupported.
+    fn block_input(&mut self, _block: bool) -> bool {
+        false
+    }
+    /// Tick count of the last input event WE injected (playback). Used by the
+    /// pause-on-mouse poller to ignore self-inflicted cursor moves.
+    fn last_injected_input_ms(&self) -> i64 {
+        0
+    }
+    fn set_last_injected_input_ms(&mut self, _ms: i64) {}
+    /// Connect a dial-up/VPN entry by name (RASConnect command).
+    fn connect_vpn(&mut self, _name: &str) {}
+}
+
+/// Port of `IPlaybackHost` (MacroCommand.cs): callbacks the playback engine
+/// needs from the UI host. Kept separate from `PlatformHost` exactly like the
+/// C# split between the static `Host` bag and `PlayList.Host`.
+pub trait PlaybackHost {
+    fn is_stopped(&self) -> bool;
+    fn pause_playback(&mut self);
+    fn resume_playback(&mut self);
+    fn stop_playback(&mut self);
+    fn pause_play_wait_for_user(&mut self);
+    fn resume_play_wait_for_user(&mut self);
+    fn show_message(&self, _text: &str) {}
+    /// Yes/No dialog; returns true on Yes.
+    fn confirm_yes_no(&self, _text: &str) -> bool {
+        false
+    }
+    fn prompt_string(&self, _text: &str, _multiline: bool) -> String {
+        String::new()
+    }
+    fn prompt_int(&self, _text: &str, default_value: i32) -> i32 {
+        default_value
+    }
+    /// Marshal work onto the UI thread (no-op if already there).
+    fn run_on_ui_thread(&self, _action: Box<dyn FnOnce() + Send>) {}
+}

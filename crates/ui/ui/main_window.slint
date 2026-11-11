@@ -1,0 +1,354 @@
+// OpenMacroRecorder — main window shell (1:1 port of MainForm.cs).
+//
+// Window: ClientSize 1476x1172, MinimumSize 1114x816, MS Sans Serif 8.25
+// (~11px), app icon, title "OpenMacroRecorder - <file|Untitled>" +
+// licence suffix (" (UNLICENSED)" / " (licensed to X)").
+//
+// Layout (WinForms docking order): MenuStrip top, ToolStrip "standard"
+// toolbar (39px) below it, ToolStrip palette rail (60px) docked left,
+// ListView fills the rest. Slint lowers `MenuBar` + this content `Rectangle`
+// into a VerticalLayout, so `body` automatically starts below the menu bar.
+//
+// All menu/toolbar/palette activations are routed to Rust callbacks with
+// stable string ids — wiring lands in a later bead. Insert-menu entries emit
+// the SAME action ids as `insert_spec.rs` (via `insert-command`), matching
+// the palette rail's dispatch keys.
+
+import { PaletteRail, PaletteEntry, PaletteChild } from "palette_rail.slint";
+import { MenuRow, DropDownMenu } from "menus.slint";
+
+export component MainWindow inherits Window {
+    width: 1476px;
+    height: 1172px;
+    min-width: 1114px;
+    min-height: 816px;
+    default-font-size: 11px;
+    icon: @image-url("../../../assets/recorder/Icons/app_icon.png");
+
+    // "OpenMacroRecorder - Untitled (UNLICENSED)" pattern: parent sets
+    // `file-path` ("" => Untitled) and `title-suffix` once licensing is known.
+    in property <string> file-path: "";
+    in property <string> title-suffix: " (UNLICENSED)";
+    title: "OpenMacroRecorder - " + (file-path == "" ? "Untitled" : file-path) + title-suffix;
+
+    // ---- dynamic menu/toolbar state (fed from settings + command list) ----
+    in property <bool> undo-enabled: false;
+    in property <bool> redo-enabled: false;
+    // _needsCommands: empty command list disables PLAY and the special-carets.
+    in property <bool> has-commands: false;
+    // View > toolbar toggles (Settings.StandartToolbar / InsertToolbar).
+    in property <bool> standard-toolbar-visible: true;
+    in property <bool> insert-toolbar-visible: true;
+    in property <bool> is-admin: false;      // hides "Restart as administrator"
+    in property <bool> is-licensed: false;   // hides "Register..."
+    // Recent files submenu (max 5, registry RecentFile1..5 order).
+    in property <[string]> recent-files;
+
+    // ---- palette rail plumbing (owned by ui-palette / insert-spec beads) --
+    in property <[PaletteEntry]> palette-entries;
+    in property <length> palette-entries-height;
+    in-out property <int> palette-open-index: -1;
+    in-out property <length> palette-open-y: 0px;
+
+    // ---- callbacks (no-op until the wiring bead lands) --------------------
+    // Every MenuBar item routes here with a stable dotted id, e.g.
+    // "file.new", "edit.undo", "actions.record", "help.about".
+    callback menu-action(string);
+    // Top toolbar RECORD/PLAY/Settings buttons.
+    callback toolbar-action(string);
+    // Toolbar caret dropdown items (same ids as the Actions menu specials).
+    callback toolbar-menu-action(string);
+    // Insert-command dispatch — identical keys to the palette rail
+    // (insert_spec.rs action_id: "MouseCommand", "ENDIF", ...).
+    callback insert-command(string);
+
+    // Which toolbar caret dropdown is open: 0 = RECORD specials, 1 = PLAY
+    // specials, -1 = none (WinForms ToolStripDropDownButton state).
+    in-out property <int> open-menu: -1;
+
+    body := Rectangle {
+        background: #f0f0f0;
+
+        // Click-catcher to dismiss an open caret dropdown (declared first so
+        // it sits below every interactive element).
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.open-menu = -1; }
+        }
+
+        col := VerticalLayout {
+            spacing: 0px;
+
+            // ---------------- top toolbar (toolStrip1, height 39) --------
+            toolbar := Rectangle {
+                height: 39px;
+                width: 100%;
+                visible: root.standard-toolbar-visible;
+                background: #f0f0f0;
+
+                // RECORD split button: 120x36 bold + 18x36 caret.
+                rec-btn := Rectangle {
+                    x: 0px;
+                    y: (parent.height - 36px) / 2;
+                    width: 120px;
+                    height: 36px;
+                    background: rec-touch.has-hover ? #d6d6d6 : transparent;
+
+                    Image {
+                        source: @image-url("../../../assets/recorder/Icons/main_btnStartRec.png");
+                        x: 6px;
+                        y: (parent.height - 32px) / 2;
+                        width: 32px;
+                        height: 32px;
+                    }
+                    Text {
+                        x: 44px;
+                        y: (parent.height - 14px) / 2;
+                        text: "RECORD";
+                        color: #202020;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                    rec-touch := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.toolbar-action("record"); }
+                    }
+                }
+                rec-caret := Rectangle {
+                    x: rec-btn.x + rec-btn.width;
+                    y: rec-btn.y;
+                    width: 18px;
+                    height: 36px;
+                    background: caret-rec-touch.has-hover ? #d6d6d6 : transparent;
+
+                    Text {
+                        x: (parent.width - 8px) / 2;
+                        y: (parent.height - 10px) / 2;
+                        text: "▼";
+                        color: #404040;
+                        font-size: 8px;
+                    }
+                    caret-rec-touch := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => {
+                            root.open-menu = root.open-menu == 0 ? -1 : 0;
+                        }
+                    }
+                }
+
+                // PLAY split button: 91x36 bold + 18x36 caret.
+                play-btn := Rectangle {
+                    x: rec-caret.x + rec-caret.width + 10px; // ToolStripSeparator
+                    y: (parent.height - 36px) / 2;
+                    width: 91px;
+                    height: 36px;
+                    background: play-touch.has-hover ? #d6d6d6 : transparent;
+                    opacity: root.has-commands ? 1.0 : 0.4;
+
+                    Image {
+                        source: @image-url("../../../assets/recorder/Icons/main_playAllToolStripButton7.png");
+                        x: 4px;
+                        y: (parent.height - 32px) / 2;
+                        width: 32px;
+                        height: 32px;
+                    }
+                    Text {
+                        x: 40px;
+                        y: (parent.height - 14px) / 2;
+                        text: "PLAY";
+                        color: #202020;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                    play-touch := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        enabled: root.has-commands;
+                        clicked => { root.toolbar-action("play"); }
+                    }
+                }
+                play-caret := Rectangle {
+                    x: play-btn.x + play-btn.width;
+                    y: play-btn.y;
+                    width: 18px;
+                    height: 36px;
+                    background: caret-play-touch.has-hover ? #d6d6d6 : transparent;
+                    opacity: root.has-commands ? 1.0 : 0.4;
+
+                    Text {
+                        x: (parent.width - 8px) / 2;
+                        y: (parent.height - 10px) / 2;
+                        text: "▼";
+                        color: #404040;
+                        font-size: 8px;
+                    }
+                    caret-play-touch := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        enabled: root.has-commands;
+                        clicked => {
+                            root.open-menu = root.open-menu == 1 ? -1 : 1;
+                        }
+                    }
+                }
+
+                // Separator before Settings.
+                Rectangle {
+                    x: play-caret.x + play-caret.width + 10px;
+                    y: 6px;
+                    width: 8px;
+                    height: parent.height - 12px;
+                    Rectangle {
+                        x: (parent.width - 1px) / 2;
+                        width: 1px;
+                        height: parent.height;
+                        background: #a0a0a0;
+                    }
+                }
+
+                // Settings button: 112x36, normal weight.
+                settings-btn := Rectangle {
+                    x: parent.width - 112px - 4px;
+                    y: (parent.height - 36px) / 2;
+                    width: 112px;
+                    height: 36px;
+                    background: settings-touch.has-hover ? #d6d6d6 : transparent;
+
+                    Image {
+                        source: @image-url("../../../assets/recorder/Icons/main_toolStripButton8.png");
+                        x: 8px;
+                        y: (parent.height - 32px) / 2;
+                        width: 32px;
+                        height: 32px;
+                    }
+                    Text {
+                        x: 46px;
+                        y: (parent.height - 14px) / 2;
+                        text: "Settings";
+                        color: #202020;
+                        font-size: 12px;
+                    }
+                    settings-touch := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.toolbar-action("settings"); }
+                    }
+                }
+
+                // RECORD specials dropdown (ToolStripDropDownButton menu).
+                rec-menu := DropDownMenu {
+                    visible: root.open-menu == 0;
+                    x: rec-caret.x + rec-caret.width - 200px;
+                    y: toolbar.height;
+                    items: [
+                        { label: "Record at cursor (insert)"; shortcut: "Ctrl+F4"; action: "record.at-cursor"; enabled: true; },
+                        { label: "Record at the end (append to existing)"; shortcut: "Ctrl+Shift+F4"; action: "record.append"; enabled: true; },
+                        { label: "Play all then start recording (append to existing)"; shortcut: "Ctrl+Alt+Shift+F4"; action: "record.play-then-record"; enabled: root.has-commands; },
+                    ];
+                    item-activated(a) => { root.toolbar-menu-action(a); }
+                    dismissed => { root.open-menu = -1; }
+                }
+
+                // PLAY specials dropdown.
+                play-menu := DropDownMenu {
+                    visible: root.open-menu == 1;
+                    x: play-caret.x + play-caret.width - 200px;
+                    y: toolbar.height;
+                    items: [
+                        { label: "Play X times..."; shortcut: "Ctrl+Shift+F5"; action: "play.x-times"; enabled: true; },
+                        { label: "Play selection"; shortcut: "Ctrl+F5"; action: "play.selection"; enabled: true; },
+                        { label: "Play FROM cursor to the end"; shortcut: "Shift+F5"; action: "play.from-cursor"; enabled: true; },
+                        { label: "Play TO cursor from the start"; shortcut: ""; action: "play.to-cursor"; enabled: true; },
+                        { label: "Play AT cursor and move to the next (step-by-step)"; shortcut: ""; action: "play.step"; enabled: true; },
+                        { label: "Play all then start recording (append to existing)"; shortcut: ""; action: "play.play-then-record"; enabled: root.has-commands; },
+                    ];
+                    item-activated(a) => { root.toolbar-menu-action(a); }
+                    dismissed => { root.open-menu = -1; }
+                }
+            }
+
+            // ---------------- middle row: palette rail + command list ------
+            mid := HorizontalLayout {
+                spacing: 0px;
+
+                // _toolPalette — 60px docked-left strip. Entry tree is fed by
+                // palette.rs from insert_spec.rs; the rail component and its
+                // dropdown popup are owned by the ui-palette bead.
+                palette := PaletteRail {
+                    entries: root.palette-entries;
+                    entries-height: root.palette-entries-height;
+                    insert-toolbar-visible: root.insert-toolbar-visible;
+                    open-index <=> root.palette-open-index;
+                    open-y <=> root.palette-open-y;
+                    insert-command(cmd) => { root.insert-command(cmd); }
+                }
+
+                // listCommands ListView placeholder — the real 4-column
+                // details list (colors, indent, icons, DnD) lands in the
+                // ui-command-list bead.
+                list-area := Rectangle {
+                    background: white;
+                    border-width: 1px;
+                    border-color: #a0a0a0;
+                }
+            }
+        }
+    }
+
+    // ============================ MenuStrip ==============================
+    // Verbatim port of MainForm.BuildMenus (MainForm.cs L156-263).
+    // MenuItem.shortcut uses Slint `keys`; item text/order/separators match
+    // the C# ToolStripMenuItem text exactly (including "..." quirks).
+
+    MenuBar {
+        // ------------------------------ File -----------------------------
+        Menu {
+            title: "File";
+            MenuItem {
+                title: "New";
+                shortcut: @keys(Control + N);
+                activated => { root.menu-action("file.new"); }
+            }
+            MenuItem {
+                title: "Open...";
+                shortcut: @keys(Control + O);
+                activated => { root.menu-action("file.open"); }
+            }
+            Menu {
+                title: "Recent";
+                enabled: root.recent-files.length > 0;
+                for f in root.recent-files : MenuItem {
+                    title: f;
+                    activated => { root.menu-action("file.open-recent:" + f); }
+                }
+                MenuSeparator {}
+                MenuItem {
+                    title: "Clear recent items";
+                    activated => { root.menu-action("file.clear-recent"); }
+                }
+            }
+            MenuItem {
+                title: "Save";
+                shortcut: @keys(Control + S);
+                activated => { root.menu-action("file.save"); }
+            }
+            MenuItem {
+                title: "Save as...";
+                shortcut: @keys(Control + Shift + S);
+                activated => { root.menu-action("file.save-as"); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Compile to EXE...";
+                activated => { root.menu-action("file.compile-exe"); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Exit";
+                shortcut: @keys(Alt + F4);
+                activated => { root.menu-action("file.exit"); }
+            }
+        }

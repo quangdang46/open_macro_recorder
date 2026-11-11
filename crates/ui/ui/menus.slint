@@ -1,0 +1,71 @@
+// Shared dropdown-menu model + renderer for the top toolbar split buttons
+// (RECORD caret, PLAY caret). The WinForms `ToolStripDropDownButton` popups
+// are flat lists of `ToolStripMenuItem`s; `MenuRow` mirrors that.
+//
+// NOTE: the application `MenuBar` itself cannot live in this file — Slint
+// only allows `MenuBar` as a direct child of `Window`, so the seven menus
+// (File/Edit/View/Insert/Actions/Tools/Help) are declared inline in
+// `main_window.slint`.
+
+// One dropdown row. `shortcut` is displayed right-aligned in grey, matching
+// the WinForms shortcut column (e.g. "Ctrl+Shift+F5").
+export struct MenuRow {
+    label: string,
+    shortcut: string,
+    // Dispatch key forwarded through `item-activated`; empty = disabled row.
+    action: string,
+    enabled: bool,
+}
+
+// Flat popup list rendered inside the window (same visual language as the
+// palette rail's dropdown: white bg, 1px #a0a0a0 border, #316ac5 hover).
+// The parent toggles `visible` and positions it under the caret button.
+export component DropDownMenu inherits Rectangle {
+    in property <[MenuRow]> items;
+    // Total pixel height — 24px per row, matching WinForms menu item height.
+    height: items.length * 24px;
+    width: 200px;
+    background: white;
+    border-width: 1px;
+    border-color: #a0a0a0;
+
+    callback item-activated(string);
+    // Fired after any activation so the parent can close the popup.
+    callback dismissed();
+
+    for row[i] in root.items : Rectangle {
+        y: i * 24px;
+        width: 100%;
+        height: 24px;
+        background: touch.has-hover ? #316ac5 : transparent;
+        opacity: row.enabled ? 1.0 : 0.4;
+
+        Text {
+            x: 8px;
+            y: (parent.height - 12px) / 2;
+            text: row.label;
+            color: #202020;
+            font-size: 11px;
+            overflow: elide;
+            width: parent.width - 16px - (row.shortcut != "" ? 60px : 0px);
+        }
+
+        if row.shortcut != "" : Text {
+            x: parent.width - 8px - self.width;
+            y: (parent.height - 12px) / 2;
+            text: row.shortcut;
+            color: #606060;
+            font-size: 11px;
+        }
+
+        touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            enabled: row.enabled;
+            clicked => {
+                root.item-activated(row.action);
+                root.dismissed();
+            }
+        }
+    }
+}

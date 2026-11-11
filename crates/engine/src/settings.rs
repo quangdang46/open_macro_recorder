@@ -1,0 +1,154 @@
+use serde::{Deserialize, Serialize};
+
+use crate::primitives::HotkeyModifiers;
+
+/// Port of the `Settings` static class field set (Settings.cs) — all ~36
+/// values with the original defaults, including the preserved typos in the
+/// JSON names (`StandartToolbar`, `HideRecordingConfimation`). Persistence is
+/// a separate bead; this is the in-memory model only.
+///
+/// JSON field names use PascalCase via `rename_all` to match the C#
+/// `SettingsData` JSON store. The `PausePlayKey == 19 -> P+Ctrl` migration
+/// quirk belongs to the load path (settings bead), not this type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct Settings {
+    // ---- playback ----
+    /// 0 = infinite.
+    pub number_of_playbacks: i32,
+    /// Original Settings.PlaybackSpeed (0-9).
+    pub playback_speed: i32,
+    pub pause_on_mouse: bool,
+    pub block_input_on_playback: bool,
+    pub dont_restore_mouse_position_after_playback: bool,
+    pub hide_play_wnd: bool,
+    /// Original: SpeedCoefficient is 0 when true.
+    pub playback_ignore_timeouts: bool,
+
+    // ---- recording ----
+    pub enable_keyboard_recording: bool,
+    pub enable_mouse_recording: bool,
+    pub record_mouse_moves: bool,
+    pub record_mouse_offsets: bool,
+    pub record_relative_mouse_coords: bool,
+    pub invert_mouse_buttons: bool,
+    /// Registry/JSON keeps the original "HideRecordingConfimation" typo.
+    #[serde(rename = "HideRecordingConfimation")]
+    pub hide_recording_confirmation: bool,
+
+    // ---- hotkeys (Windows VK codes, mapped by host) ----
+    pub abort_play_key: i32,
+    pub pause_play_key: i32,
+    pub record_key: i32,
+    pub abort_play_key_mod: HotkeyModifiers,
+    pub pause_play_key_mod: HotkeyModifiers,
+    pub record_key_mod: HotkeyModifiers,
+    pub step_by_step_play_key_mod: HotkeyModifiers,
+    pub step_by_step_play_key: i32,
+    pub abort_rec_key: i32,
+    pub abort_rec_key_mod: HotkeyModifiers,
+
+    // ---- UI ----
+    pub auto_close_shell_open: bool,
+    pub play_rec_forms_on_the_right: bool,
+    pub start_maximized: bool,
+    pub disable_startup_screen: bool,
+    /// Hide the topmost "recording" bar.
+    pub spy_mode: bool,
+    pub auto_play_shell_open: bool,
+    /// Original spelling "StandartToolbar" preserved in JSON.
+    pub standart_toolbar: bool,
+    pub insert_toolbar: bool,
+    pub check_for_updates: bool,
+
+    // ---- window geometry (-1 = unset) ----
+    pub window_top: i32,
+    pub window_left: i32,
+    pub window_width: i32,
+    pub window_height: i32,
+}
+
+impl Default for Settings {
+    /// Mirrors the C# static-constructor defaults.
+    fn default() -> Self {
+        Self {
+            number_of_playbacks: 1,
+            playback_speed: 5,
+            pause_on_mouse: false,
+            block_input_on_playback: false,
+            dont_restore_mouse_position_after_playback: false,
+            hide_play_wnd: false,
+            playback_ignore_timeouts: false,
+            enable_keyboard_recording: true,
+            enable_mouse_recording: true,
+            record_mouse_moves: true,
+            record_mouse_offsets: false,
+            record_relative_mouse_coords: false,
+            invert_mouse_buttons: false,
+            hide_recording_confirmation: false,
+            abort_play_key: 0x51, // Q
+            pause_play_key: 0x50, // P
+            record_key: 0x52,     // R
+            abort_play_key_mod: HotkeyModifiers::CONTROL,
+            pause_play_key_mod: HotkeyModifiers::CONTROL,
+            record_key_mod: HotkeyModifiers::CONTROL,
+            step_by_step_play_key_mod: HotkeyModifiers::CONTROL | HotkeyModifiers::ALT,
+            step_by_step_play_key: 0x79, // F10
+            abort_rec_key: 0x51,         // Q
+            abort_rec_key_mod: HotkeyModifiers::CONTROL,
+            auto_close_shell_open: false,
+            play_rec_forms_on_the_right: false,
+            start_maximized: false,
+            disable_startup_screen: false,
+            spy_mode: false,
+            auto_play_shell_open: false,
+            standart_toolbar: true,
+            insert_toolbar: true,
+            check_for_updates: true,
+            window_top: -1,
+            window_left: -1,
+            window_width: -1,
+            window_height: -1,
+        }
+    }
+}
+
+impl Settings {
+    /// Original: `PlaybackIgnoreTimeouts ? 0 : 1.3^(PlaybackSpeed-5)`.
+    /// Only DELAY commands consume this.
+    pub fn speed_coefficient(&self) -> f64 {
+        if self.playback_ignore_timeouts {
+            0.0
+        } else {
+            1.3f64.powf(self.playback_speed as f64 - 5.0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speed_coefficient_matches_original() {
+        let s = Settings::default();
+        assert_eq!(s.speed_coefficient(), 1.0);
+        let mut fast = Settings::default();
+        fast.playback_speed = 9;
+        assert!((fast.speed_coefficient() - 1.3f64.powi(4)).abs() < 1e-9);
+        let mut ignored = Settings::default();
+        ignored.playback_ignore_timeouts = true;
+        assert_eq!(ignored.speed_coefficient(), 0.0);
+    }
+
+    #[test]
+    fn serde_uses_pascal_case_and_mods_as_int() {
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(json.contains("\"PlaybackSpeed\":5"));
+        assert!(json.contains("\"StandartToolbar\":true"));
+        assert!(json.contains("\"AbortPlayKeyMod\":2"));
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.abort_play_key, 0x51);
+        assert_eq!(back.step_by_step_play_key_mod, HotkeyModifiers::CONTROL | HotkeyModifiers::ALT);
+    }
+}
