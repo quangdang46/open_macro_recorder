@@ -93,6 +93,111 @@ export component WinSpinInt inherits Rectangle {
 }
 
 // ---------------------------------------------------------------------------
+// CheckBox approximation with multiline label support (the SettingsForm uses
+// 2-3 line checkbox captions; DlgCheckBox is single-line only). `checked` is
+// two-way bound by the parent; `toggled` fires on every click.
+// ---------------------------------------------------------------------------
+export component WinCheckBox inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <string> text: "";
+    height: 17px;
+
+    box-rect := Rectangle {
+        x: 0px;
+        y: max(1px, (parent.height - 13px) / 2);
+        width: 13px;
+        height: 13px;
+        background: #ffffff;
+        border-width: 1px;
+        border-color: root.enabled ? #7f7f7f : #a0a0a0;
+
+        if root.checked : Text {
+            width: 100%;
+            height: 100%;
+            text: "✓";
+            color: root.enabled ? #000000 : #808080;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 11px;
+        }
+    }
+
+    lbl := Text {
+        x: 19px;
+        y: 0px;
+        width: parent.width - 19px;
+        height: parent.height;
+        text: root.text;
+        color: root.enabled ? #000000 : #808080;
+        font-size: 11px;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            if (root.enabled) {
+                root.checked = !root.checked;
+                root.toggled();
+            }
+        }
+    }
+    callback toggled();
+}
+
+// ---------------------------------------------------------------------------
+// RadioButton approximation with multiline label support (SettingsForm's
+// mouse-mode radios are 2 lines tall). `checked` is an `in` property — the
+// parent owns exclusivity (bind `checked: sel == N`, `clicked => { sel = N; }`).
+// ---------------------------------------------------------------------------
+export component WinRadioML inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <string> text: "";
+    height: 17px;
+
+    circle := Rectangle {
+        x: 0px;
+        y: max(1px, (parent.height - 14px) / 2);
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        border-width: 1px;
+        border-color: root.enabled ? #7f7f7f : #a0a0a0;
+        background: #ffffff;
+
+        if root.checked : Rectangle {
+            width: 8px;
+            height: 8px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: root.enabled ? #000000 : #808080;
+        }
+    }
+
+    lbl := Text {
+        x: 20px;
+        y: 0px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.text;
+        color: root.enabled ? #000000 : #808080;
+        font-size: 11px;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+    callback clicked();
+}
+
+// ---------------------------------------------------------------------------
 // LinkLabel approximation: blue text + click callback. Width must be set by
 // the caller (or bind to preferred text width).
 // ---------------------------------------------------------------------------

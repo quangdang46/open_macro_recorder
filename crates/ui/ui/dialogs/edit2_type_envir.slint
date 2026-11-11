@@ -1,0 +1,28 @@
+// EditTypeEnvirForm — port of EditTypeEnvirForm.cs.
+// Type Environment Variable: editable sorted dropdown of env var names
+// (live-filled by the Rust side from the process environment).
+// Verbatim typos kept: "evironment" in title, "variale" in label.
+import { EditDialogBase, EditableCombo } from "../edit_dialog_base.slint";
+
+export component EditTypeEnvirForm inherits EditDialogBase {
+    title-text: "Macro Recorder will type an evironment variable by its name, into the active window";
+
+    in property <[string]> env-names: [];
+    in-out property <string> var-name-text;
+
+    // label1 "Environment variale name" @12,105 (sic, no colon)
+    Text {
+        x: 12px;
+        y: 105px;
+        text: "Environment variale name";
+    }
+
+    // cmbVarName @15,121 477x21 — declared last so the dropdown overlays.
+    var-combo := EditableCombo {
+        x: 15px;
+        y: 121px;
+        width: 477px;
+        values: root.env-names;
+        text <=> root.var-name-text;
+    }
+}

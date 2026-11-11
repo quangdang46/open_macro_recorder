@@ -28,7 +28,11 @@ fn escape_caption(s: &str) -> String {
 }
 
 fn flag(b: bool) -> &'static str {
-    if b { "1" } else { "0" }
+    if b {
+        "1"
+    } else {
+        "0"
+    }
 }
 
 // ---------- misc commands ----------
@@ -85,7 +89,8 @@ pub struct FileOpenCommand {
 impl MacroCommand for FileOpenCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         // C# wraps the host call in try/catch; the trait is non-throwing.
-        ctx.host.open_file(&self.filename, &self.arguments, self.run_as_administrator);
+        ctx.host
+            .open_file(&self.filename, &self.arguments, self.run_as_administrator);
         None
     }
     fn command_name(&self) -> &'static str {
@@ -141,9 +146,7 @@ pub struct CopyFileCommand {
 
 impl MacroCommand for CopyFileCommand {
     fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
-        if self.from_filename != self.to_filename
-            && Path::new(&self.from_filename).is_file()
-        {
+        if self.from_filename != self.to_filename && Path::new(&self.from_filename).is_file() {
             let _ = std::fs::copy(&self.from_filename, &self.to_filename);
         }
         None
@@ -175,7 +178,9 @@ pub struct ShutdownCommand {
 
 impl Default for ShutdownCommand {
     fn default() -> Self {
-        Self { shut_type: ShutdownType::ShutDown as i32 }
+        Self {
+            shut_type: ShutdownType::ShutDown as i32,
+        }
     }
 }
 
@@ -241,7 +246,8 @@ pub struct CloseWindowCommand {
 
 impl MacroCommand for CloseWindowCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        ctx.host.close_window_by_title(&self.window_caption, self.treat_as_regex);
+        ctx.host
+            .close_window_by_title(&self.window_caption, self.treat_as_regex);
         None
     }
     fn command_name(&self) -> &'static str {
@@ -267,7 +273,8 @@ pub struct SwitchToWindowCommand {
 
 impl MacroCommand for SwitchToWindowCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        ctx.host.switch_to_window_by_title(&self.window_caption, self.treat_as_regex);
+        ctx.host
+            .switch_to_window_by_title(&self.window_caption, self.treat_as_regex);
         None
     }
     fn command_name(&self) -> &'static str {
@@ -328,8 +335,17 @@ impl MacroCommand for MoveWindowCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         // Original: ShowWindow(state) always; the rect is applied
         // (ResizeWindowByCaption) only when State == Normal (0).
-        let rect = if self.state == 0 { Some(self.rect) } else { None };
-        ctx.host.set_window_rect_by_title(&self.window_caption, self.treat_as_regex, self.state, rect);
+        let rect = if self.state == 0 {
+            Some(self.rect)
+        } else {
+            None
+        };
+        ctx.host.set_window_rect_by_title(
+            &self.window_caption,
+            self.treat_as_regex,
+            self.state,
+            rect,
+        );
         None
     }
     fn command_name(&self) -> &'static str {
@@ -413,23 +429,13 @@ impl MacroCommand for FindPixelCommand {
 
 /// `FindImageCommand` — payload is base64-encoded image bytes (BMP on
 /// disk). `image_bytes: None` mirrors the C# `ImageBytes == null` path.
+#[derive(Default)]
 pub struct FindImageCommand {
     pub image_bytes: Option<Vec<u8>>,
     pub foreground_window_only: bool,
     pub similarity: i32,
     /// `L;T;W;H` region decoded to edges; `None` = whole screen.
     pub search_region: Option<Rect>,
-}
-
-impl Default for FindImageCommand {
-    fn default() -> Self {
-        Self {
-            image_bytes: None,
-            foreground_window_only: false,
-            similarity: 0,
-            search_region: None,
-        }
-    }
 }
 
 impl FindImageCommand {
@@ -441,27 +447,22 @@ impl FindImageCommand {
         } else {
             BASE64.decode(base64_image).ok()
         };
-        Self { image_bytes, ..Self::default() }
+        Self {
+            image_bytes,
+            ..Self::default()
+        }
     }
 }
 
 impl MacroCommand for FindImageCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        let Some(bytes) = self.image_bytes.as_deref() else {
-            return None;
-        };
+        let bytes = self.image_bytes.as_deref()?;
         // Region: foreground-window rect (None -> early return), else the
         // explicit region or full screen, clamped — `image_search_region`.
-        let Some(region) = image_search_region(self.foreground_window_only, self.search_region, ctx.host)
-        else {
-            return None;
-        };
-        let Some(small) = decode_to_rgb24(bytes) else {
-            return None;
-        };
-        let Some(cap) = capture_with_cursor_park(region, ctx.host) else {
-            return None;
-        };
+        let region =
+            image_search_region(self.foreground_window_only, self.search_region, ctx.host)?;
+        let small = decode_to_rgb24(bytes)?;
+        let cap = capture_with_cursor_park(region, ctx.host)?;
         if let Some(found) = search_bitmap(&small, &cap, self.similarity) {
             set_cursor_to_match(found, region, ctx.host);
         }
@@ -516,7 +517,9 @@ pub const RUN_CSHARP_UNSUPPORTED_MESSAGE: &str =
 
 impl Default for RunCSharpCommand {
     fn default() -> Self {
-        Self { csharp_code: DEFAULT_CSHARP_CODE.to_string() }
+        Self {
+            csharp_code: DEFAULT_CSHARP_CODE.to_string(),
+        }
     }
 }
 
@@ -540,13 +543,182 @@ impl MacroCommand for RunCSharpCommand {
     }
 }
 
+// ---------- .mcr parsing (mcr::CommandParser) ----------
+
+/// `CreateFromCommandString` coverage for this module's keywords — the
+/// `fields[0]` half of the C# `switch (array[0])`. Field access mirrors the
+/// C# `array[n]` indexing: a missing field is a parse error (the C# throw),
+/// while optional trailing fields use `fields.get(n)` like the C#
+/// `array.Length > n` guards.
+pub struct MiscCommandParser;
+
+fn field<'a>(fields: &[&'a str], i: usize) -> Result<&'a str, String> {
+    fields
+        .get(i)
+        .copied()
+        .ok_or_else(|| format!("array[{i}] out of range"))
+}
+
+/// `int.Parse`/`uint.Parse` equivalent — C# allows surrounding whitespace
+/// and a sign; anything else is a parse error.
+fn parse_int(s: &str) -> Result<i32, String> {
+    s.trim()
+        .parse::<i32>()
+        .map_err(|_| format!("int.Parse(`{s}`)"))
+}
+
+fn parse_uint(s: &str) -> Result<u32, String> {
+    s.trim()
+        .parse::<u32>()
+        .map_err(|_| format!("uint.Parse(`{s}`)"))
+}
+
+/// `array[n] == "1"` flag read — missing or non-"1" is false, matching the
+/// C# `try { x = array[n] == "1" } catch { }` pattern used for optional
+/// flags.
+fn flag_field(fields: &[&str], i: usize) -> bool {
+    fields.get(i).is_some_and(|s| *s == "1")
+}
+
+/// `new Rect(left, top, right, bottom)` from the `L ; T ; W ; H` parts —
+/// C# computes `right = left + width`, `bottom = top + height`.
+fn rect_wh(parts: &[&str]) -> Result<Rect, String> {
+    let l = parse_int(field(parts, 0)?)?;
+    let t = parse_int(field(parts, 1)?)?;
+    let w = parse_int(field(parts, 2)?)?;
+    let h = parse_int(field(parts, 3)?)?;
+    Ok(Rect::new(l, t, l + w, t + h))
+}
+
+impl CommandParser for MiscCommandParser {
+    fn field_keywords(&self) -> &'static [&'static str] {
+        &[
+            "MESSAGE BOX",
+            "OPEN WEBSITE",
+            "OPEN FILE",
+            "DELETE FILE",
+            "COPY FILE",
+            "SHUTDOWN",
+            "RASCONNECT",
+            "CLOSE WINDOW",
+            "SWITCH TO WINDOW",
+            "MOVE WINDOW",
+            "FIND PIXEL",
+            "FIND IMAGE",
+            "RUN CSHARP",
+        ]
+    }
+
+    fn build(&self, matched: MatchedLine<'_>) -> Result<SharedCommand, String> {
+        let MatchedLine::Fields { keyword, fields } = matched else {
+            return Err("unexpected match shape".to_string());
+        };
+        Ok(match keyword {
+            "MESSAGE BOX" => mcr::shared_command(MessageBoxCommand {
+                message_text: crate::unescape_text(field(&fields, 1)?),
+            }),
+            "OPEN WEBSITE" => mcr::shared_command(UrlCommand {
+                url: field(&fields, 1)?.to_string(),
+            }),
+            "OPEN FILE" => mcr::shared_command(FileOpenCommand {
+                filename: field(&fields, 1)?.to_string(),
+                arguments: fields.get(2).copied().unwrap_or("").to_string(),
+                run_as_administrator: flag_field(&fields, 3),
+            }),
+            "DELETE FILE" => mcr::shared_command(DeleteFileCommand {
+                filename: field(&fields, 1)?.to_string(),
+            }),
+            "COPY FILE" => mcr::shared_command(CopyFileCommand {
+                from_filename: field(&fields, 1)?.to_string(),
+                to_filename: field(&fields, 2)?.to_string(),
+            }),
+            "SHUTDOWN" => mcr::shared_command(ShutdownCommand {
+                shut_type: parse_int(field(&fields, 1)?)?,
+            }),
+            "RASCONNECT" => mcr::shared_command(RasCommand {
+                connection_name: field(&fields, 1)?.to_string(),
+            }),
+            "CLOSE WINDOW" => mcr::shared_command(CloseWindowCommand {
+                window_caption: mcr::unescape_title(field(&fields, 1)?),
+                treat_as_regex: flag_field(&fields, 2),
+            }),
+            "SWITCH TO WINDOW" => mcr::shared_command(SwitchToWindowCommand {
+                window_caption: mcr::unescape_title(field(&fields, 1)?),
+                treat_as_regex: flag_field(&fields, 2),
+            }),
+            "MOVE WINDOW" => {
+                let mut c = MoveWindowCommand {
+                    window_caption: mcr::unescape_title(field(&fields, 1)?),
+                    treat_as_regex: flag_field(&fields, 2),
+                    state: 0,
+                    rect: Rect::EMPTY,
+                };
+                c.set_state_code(parse_int(field(&fields, 3)?)?);
+                // File order `L : T : W : H`.
+                let l = parse_int(field(&fields, 4)?)?;
+                let t = parse_int(field(&fields, 5)?)?;
+                let w = parse_int(field(&fields, 6)?)?;
+                let h = parse_int(field(&fields, 7)?)?;
+                c.rect = Rect::new(l, t, l + w, t + h);
+                mcr::shared_command(c)
+            }
+            "FIND PIXEL" => {
+                // File field order `T : L : B : R` -> Rect(left, top,
+                // right, bottom); the rect is only read when fields[4..7]
+                // exist (C# `array.Length > 4` guard).
+                let rect = if fields.len() > 4 {
+                    Rect::new(
+                        parse_int(field(&fields, 5)?)?,
+                        parse_int(field(&fields, 4)?)?,
+                        parse_int(field(&fields, 7)?)?,
+                        parse_int(field(&fields, 6)?)?,
+                    )
+                } else {
+                    Rect::EMPTY
+                };
+                mcr::shared_command(FindPixelCommand {
+                    color: parse_uint(field(&fields, 1)?)?,
+                    foreground_window_only: flag_field(&fields, 2),
+                    search_in_rect: fields.get(3).is_some_and(|s| *s == "1"),
+                    rectangle_to_search_in: rect,
+                })
+            }
+            "FIND IMAGE" => {
+                let mut c = FindImageCommand::from_base64(field(&fields, 1)?);
+                c.foreground_window_only = flag_field(&fields, 2);
+                if fields.len() > 3 {
+                    c.similarity = parse_int(field(&fields, 3)?)?;
+                }
+                if fields.len() > 4 && !fields[4].is_empty() {
+                    // `L;T;W;H` semicolon-separated.
+                    let parts: Vec<&str> = fields[4].split(';').collect();
+                    c.search_region = Some(rect_wh(&parts)?);
+                }
+                mcr::shared_command(c)
+            }
+            // Only {#crlf#} is unescaped — " :: " survives literally.
+            "RUN CSHARP" => mcr::shared_command(RunCSharpCommand {
+                csharp_code: mcr::unescape_csharp(field(&fields, 1)?),
+            }),
+            _ => return Err(format!("no parser for `{keyword}`")),
+        })
+    }
+}
+
+/// Register this module's parser with the global `mcr` registry — called
+/// once from the engine assembly (`commands::register_parsers` or lib.rs).
+pub fn register_misc_parser() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| mcr::register_command_parser(Box::new(MiscCommandParser)));
+}
+
 // ---------- tests ----------
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::command::RepeatState;
-    use crate::host::{PlaybackHost, PlatformHost, ScreenCaptureRgb24};
+    use crate::host::{PlatformHost, PlaybackHost, ScreenCaptureRgb24};
     use crate::settings::Settings;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -598,13 +770,18 @@ mod tests {
                     rgb24.extend_from_slice(&self.pixels[i..i + 3]);
                 }
             }
-            Some(ScreenCaptureRgb24 { width: w, height: h, rgb24 })
+            Some(ScreenCaptureRgb24 {
+                width: w,
+                height: h,
+                rgb24,
+            })
         }
         fn open_url(&mut self, url: &str) {
             self.opened_urls.push(url.to_string());
         }
         fn open_file(&mut self, path: &str, args: &str, admin: bool) {
-            self.opened_files.push((path.to_string(), args.to_string(), admin));
+            self.opened_files
+                .push((path.to_string(), args.to_string(), admin));
         }
         fn shutdown_system(&mut self, code: i32) {
             self.shutdown_codes.push(code);
@@ -628,7 +805,8 @@ mod tests {
             state: i32,
             rect: Option<Rect>,
         ) {
-            self.window_ops.push(format!("move:{title}:state={state}:rect={rect:?}"));
+            self.window_ops
+                .push(format!("move:{title}:state={state}:rect={rect:?}"));
         }
     }
 
@@ -697,7 +875,11 @@ mod tests {
         }
     }
 
-    fn run(cmd: &mut dyn MacroCommand, host: &mut dyn PlatformHost, playback: &mut dyn PlaybackHost) {
+    fn run(
+        cmd: &mut dyn MacroCommand,
+        host: &mut dyn PlatformHost,
+        playback: &mut dyn PlaybackHost,
+    ) {
         let commands: Vec<crate::command::SharedCommand> = vec![Arc::new(Mutex::new(Shared))];
         let labels = HashMap::new();
         let mut repeaters: Vec<RepeatState> = Vec::new();
@@ -715,7 +897,10 @@ mod tests {
     }
 
     fn playback() -> MockPlayback {
-        MockPlayback { messages: Mutex::new(Vec::new()), stopped: AtomicBool::new(false) }
+        MockPlayback {
+            messages: Mutex::new(Vec::new()),
+            stopped: AtomicBool::new(false),
+        }
     }
 
     // ---------- to_line golden strings (fixture-verbatim) ----------
@@ -723,15 +908,24 @@ mod tests {
     #[test]
     fn to_line_golden_strings() {
         assert_eq!(
-            MessageBoxCommand { message_text: "multi\nline".into() }.to_line(),
+            MessageBoxCommand {
+                message_text: "multi\nline".into()
+            }
+            .to_line(),
             "MESSAGE BOX : multi{#crlf#}line"
         );
         assert_eq!(
-            MessageBoxCommand { message_text: "a : b".into() }.to_line(),
+            MessageBoxCommand {
+                message_text: "a : b".into()
+            }
+            .to_line(),
             "MESSAGE BOX : a :: b"
         );
         assert_eq!(
-            UrlCommand { url: "https://example.com".into() }.to_line(),
+            UrlCommand {
+                url: "https://example.com".into()
+            }
+            .to_line(),
             "OPEN WEBSITE : https://example.com"
         );
         assert_eq!(
@@ -744,27 +938,31 @@ mod tests {
             "OPEN FILE : C:\\Tools\\app.exe : --flag value : 1"
         );
         assert_eq!(
-            DeleteFileCommand { filename: "/tmp/junk.tmp".into() }.to_line(),
+            DeleteFileCommand {
+                filename: "/tmp/junk.tmp".into()
+            }
+            .to_line(),
             "DELETE FILE : /tmp/junk.tmp"
         );
         assert_eq!(
-            CopyFileCommand { from_filename: "/a.txt".into(), to_filename: "/b.txt".into() }
-                .to_line(),
+            CopyFileCommand {
+                from_filename: "/a.txt".into(),
+                to_filename: "/b.txt".into()
+            }
+            .to_line(),
             "COPY FILE : /a.txt : /b.txt"
         );
-        for (t, code) in [
-            (ShutdownType::ShutDown, 1),
-            (ShutdownType::Reboot, 2),
-            (ShutdownType::LogOff, 3),
-            (ShutdownType::Lock, 4),
-        ] {
+        for code in 1..=4 {
             assert_eq!(
-                ShutdownCommand { shut_type: t }.to_line(),
+                ShutdownCommand { shut_type: code }.to_line(),
                 format!("SHUTDOWN : {code}")
             );
         }
         assert_eq!(
-            RasCommand { connection_name: "Work Dial-up".into() }.to_line(),
+            RasCommand {
+                connection_name: "Work Dial-up".into()
+            }
+            .to_line(),
             "RASCONNECT : Work Dial-up"
         );
         assert_eq!(
@@ -858,7 +1056,9 @@ mod tests {
     fn message_box_shows_text() {
         let mut host = MockHost::new(10, 10);
         let mut pb = playback();
-        let mut c = MessageBoxCommand { message_text: "hi".into() };
+        let mut c = MessageBoxCommand {
+            message_text: "hi".into(),
+        };
         run(&mut c, &mut host, &mut pb);
         assert_eq!(pb.messages.lock().unwrap().as_slice(), ["hi"]);
     }
@@ -867,7 +1067,9 @@ mod tests {
     fn url_and_file_and_vpn_dispatch_to_host() {
         let mut host = MockHost::new(10, 10);
         let mut pb = playback();
-        let mut u = UrlCommand { url: "https://x".into() };
+        let mut u = UrlCommand {
+            url: "https://x".into(),
+        };
         run(&mut u, &mut host, &mut pb);
         let mut f = FileOpenCommand {
             filename: "/a".into(),
@@ -875,10 +1077,15 @@ mod tests {
             run_as_administrator: true,
         };
         run(&mut f, &mut host, &mut pb);
-        let mut r = RasCommand { connection_name: "VPN".into() };
+        let mut r = RasCommand {
+            connection_name: "VPN".into(),
+        };
         run(&mut r, &mut host, &mut pb);
         assert_eq!(host.opened_urls, ["https://x"]);
-        assert_eq!(host.opened_files, [("/a".to_string(), "-v".to_string(), true)]);
+        assert_eq!(
+            host.opened_files,
+            [("/a".to_string(), "-v".to_string(), true)]
+        );
         assert_eq!(host.vpn, ["VPN"]);
     }
 
@@ -886,18 +1093,19 @@ mod tests {
     fn shutdown_maps_to_original_host_codes() {
         let mut host = MockHost::new(10, 10);
         let mut pb = playback();
-        for (t, expected) in [
-            (ShutdownType::ShutDown, 1),
-            (ShutdownType::Reboot, 2),
-            (ShutdownType::LogOff, 0),
-        ] {
-            let mut c = ShutdownCommand { shut_type: t };
+        // ShutdownType discriminants 1=ShutDown 2=Reboot 3=LogOff 4=Lock.
+        for (code, expected) in [(1, 1), (2, 2), (3, 0)] {
+            let mut c = ShutdownCommand { shut_type: code };
             run(&mut c, &mut host, &mut pb);
             assert_eq!(host.shutdown_codes.last(), Some(&expected));
         }
-        let mut c = ShutdownCommand { shut_type: ShutdownType::Lock };
+        let mut c = ShutdownCommand { shut_type: 4 };
         run(&mut c, &mut host, &mut pb);
         assert!(host.locked);
+        assert_eq!(host.shutdown_codes.len(), 3);
+        // Out-of-range value: parses, inert at playback (C# enum cast).
+        let mut c = ShutdownCommand { shut_type: 9 };
+        run(&mut c, &mut host, &mut pb);
         assert_eq!(host.shutdown_codes.len(), 3);
     }
 
@@ -905,15 +1113,20 @@ mod tests {
     fn close_and_switch_window_dispatch() {
         let mut host = MockHost::new(10, 10);
         let mut pb = playback();
-        let mut c =
-            CloseWindowCommand { window_caption: "A : B".into(), treat_as_regex: true };
+        let mut c = CloseWindowCommand {
+            window_caption: "A : B".into(),
+            treat_as_regex: true,
+        };
         run(&mut c, &mut host, &mut pb);
         let mut s = SwitchToWindowCommand {
             window_caption: "N".into(),
             treat_as_regex: false,
         };
         run(&mut s, &mut host, &mut pb);
-        assert_eq!(host.window_ops, ["close:A : B".to_string(), "switch:N".to_string()]);
+        assert_eq!(
+            host.window_ops,
+            ["close:A : B".to_string(), "switch:N".to_string()]
+        );
     }
 
     #[test]
@@ -1046,7 +1259,9 @@ mod tests {
             "RUN CSHARP : public class Program{#crlf#}{{#crlf#}\tpublic static void Main(){#crlf#}\t{{#crlf#}\t\tSystem.Windows.Forms.MessageBox.Show(\"test\");{#crlf#}\t}{#crlf#}}"
         );
         // " :: " survives literally; {#crlf#} round-trips.
-        let mut c2 = RunCSharpCommand { csharp_code: "a :: b\r\nc".into() };
+        let mut c2 = RunCSharpCommand {
+            csharp_code: "a :: b\r\nc".into(),
+        };
         assert_eq!(c2.to_line(), "RUN CSHARP : a :: b{#crlf#}c");
         let mut host = MockHost::new(10, 10);
         let mut pb = playback();
@@ -1057,39 +1272,71 @@ mod tests {
         );
     }
 
+    /// Parse one line through the real `mcr` pipeline with only this
+    /// module's factory registered, returning the command's `to_line()`.
+    fn parse_to_line(line: &str) -> Option<String> {
+        let factories: Vec<Box<dyn CommandParser>> = vec![Box::new(MiscCommandParser)];
+        crate::mcr::parse_command_string(line, &factories)
+            .ok()
+            .flatten()
+            .map(|p| p.command.lock().unwrap().to_line())
+    }
+
+    #[test]
+    fn mcr_parse_roundtrips_fixture_lines() {
+        for line in [
+            "MESSAGE BOX : escaped :: colon inside",
+            "OPEN WEBSITE : https://example.com/path?q=1&r=2#frag",
+            "OPEN FILE : C:\\Tools\\app.exe : --flag value : 1",
+            "DELETE FILE : /tmp/junk.tmp",
+            "COPY FILE : C:\\src.dat : D:\\backup\\src.dat",
+            "RASCONNECT : Work Dial-up",
+            "SHUTDOWN : 4",
+            "CLOSE WINDOW : Untitled :: Doc : 1",
+            "SWITCH TO WINDOW : Window :: With :: Colons : 1",
+            "MOVE WINDOW : Untitled :: - Notepad : 1 : 2 : 0 : 0 : 1024 : 768",
+            "FIND PIXEL : 65280 : 0 : 1 : 100 : 200 : 300 : 400",
+            "FIND PIXEL : 255 : 0 : 0 : 0 : 0 : 0 : 0",
+        ] {
+            assert_eq!(parse_to_line(line).as_deref(), Some(line), "line: {line}");
+        }
+    }
+
     #[test]
     fn run_csharp_line_parse_matches_csharp_grammar() {
-        // Port of the parser's handling: optional trailing " :" strip, split
-        // on " : ", take field [1], unescape ONLY {#crlf#}.
-        fn parse(line: &str) -> Option<RunCSharpCommand> {
-            let mut v = line;
-            if v.ends_with(" :") {
-                v = &v[..v.len() - 2];
-            }
-            let array: Vec<&str> = v.split(" : ").collect();
-            if array[0] != "RUN CSHARP" {
-                return None;
-            }
-            Some(RunCSharpCommand {
-                csharp_code: array.get(1)?.replace("{#crlf#}", "\r\n"),
-            })
-        }
-        let c = parse("RUN CSHARP : var x = 1 + 1;").unwrap();
-        assert_eq!(c.csharp_code, "var x = 1 + 1;");
-        let c = parse("RUN CSHARP : line1{#crlf#}line2 :: kept").unwrap();
-        assert_eq!(c.csharp_code, "line1\r\nline2 :: kept");
+        // {#crlf#} -> CRLF; " :: " survives literally; round-trips via to_line.
+        assert_eq!(
+            parse_to_line("RUN CSHARP : var x = 1 + 1;"),
+            Some("RUN CSHARP : var x = 1 + 1;".to_string())
+        );
+        assert_eq!(
+            parse_to_line("RUN CSHARP : line1{#crlf#}line2 :: kept"),
+            Some("RUN CSHARP : line1{#crlf#}line2 :: kept".to_string())
+        );
         // Code containing an unescaped " : " is truncated at it (array[1]).
-        let c = parse("RUN CSHARP : a : b").unwrap();
-        assert_eq!(c.csharp_code, "a");
-        assert!(parse("DELAY : 5").is_none());
+        assert_eq!(
+            parse_to_line("RUN CSHARP : a : b"),
+            Some("RUN CSHARP : a".to_string())
+        );
+        // Not our keyword -> None.
+        assert!(parse_to_line("DELAY : 5").is_none());
+        // Missing payload -> parse error (C# array[1] throw), not None.
+        let factories: Vec<Box<dyn CommandParser>> = vec![Box::new(MiscCommandParser)];
+        assert!(crate::mcr::parse_command_string("RUN CSHARP", &factories).is_err());
     }
 
     #[test]
     fn command_names_match_csharp() {
         assert_eq!(UrlCommand { url: String::new() }.command_name(), "OPEN URL");
-        assert_eq!(RasCommand { connection_name: String::new() }.command_name(), "DIAL-UP/VPN");
         assert_eq!(
-            ShutdownCommand { shut_type: ShutdownType::LogOff }.describe(),
+            RasCommand {
+                connection_name: String::new()
+            }
+            .command_name(),
+            "DIAL-UP/VPN"
+        );
+        assert_eq!(
+            ShutdownCommand { shut_type: 3 }.describe(),
             vec!["SHUTDOWN".to_string(), "LogOff".to_string()]
         );
         assert_eq!(

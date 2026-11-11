@@ -1,0 +1,51 @@
+// EditSetClipForm — port of EditSetClipForm.cs.
+// Set Clipboard: multiline text box vs "Prompt the user for a value during
+// playback" radio + prompt-text field. txClipboardText enabled only for the
+// explicit radio; tbPromptText enabled only for the prompt radio.
+import { EditDialogBase, DlgEdit, DlgRadioButton } from "../edit_dialog_base.slint";
+
+export component EditSetClipForm inherits EditDialogBase {
+    title-text: "This command saves the specified text/number to the Clipboard";
+
+    in-out property <string> clip-text;
+    in-out property <bool> prompt-for-value: false;
+    in-out property <string> prompt-text;
+
+    // rbExplicit @15,90 "Store the following text/number in the clipboard:"
+    rb-explicit := DlgRadioButton {
+        x: 15px;
+        y: 90px;
+        text: "Store the following text/number in the clipboard:";
+        checked: !root.prompt-for-value;
+        clicked => { root.prompt-for-value = false; }
+    }
+
+    // txClipboardText @37,113 455x99 multiline (AcceptsReturn)
+    clip-edit := DlgEdit {
+        x: 37px;
+        y: 113px;
+        width: 455px;
+        height: 99px;
+        single-line: false;
+        text <=> root.clip-text;
+        enabled: !root.prompt-for-value;
+    }
+
+    // rbPromptForValue @12,236 "Prompt the user for a value during playback"
+    rb-prompt := DlgRadioButton {
+        x: 12px;
+        y: 236px;
+        text: "Prompt the user for a value during playback";
+        checked: root.prompt-for-value;
+        clicked => { root.prompt-for-value = true; }
+    }
+
+    // tbPromptText @248,235 244x20
+    prompt-edit := DlgEdit {
+        x: 248px;
+        y: 235px;
+        width: 244px;
+        text <=> root.prompt-text;
+        enabled: root.prompt-for-value;
+    }
+}

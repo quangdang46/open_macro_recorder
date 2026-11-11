@@ -319,7 +319,7 @@ impl MacroCommand for PlayMacroCommand {
 mod tests {
     use super::*;
     use crate::command::{ItemColor, RepeatState, SharedCommand};
-    use crate::host::{PlaybackHost, PlatformHost};
+    use crate::host::{PlatformHost, PlaybackHost};
     use crate::settings::Settings;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -379,7 +379,15 @@ mod tests {
         playback: &'a mut dyn PlaybackHost,
         settings: &'a Settings,
     ) -> CommandContext<'a> {
-        CommandContext { index, commands, label_commands: labels, repeaters, host, playback, settings }
+        CommandContext {
+            index,
+            commands,
+            label_commands: labels,
+            repeaters,
+            host,
+            playback,
+            settings,
+        }
     }
 
     #[test]
@@ -388,10 +396,23 @@ mod tests {
         let labels = HashMap::from([("start".to_string(), 1usize)]);
         let mut repeaters = Vec::new();
         let mut host = MockHost;
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
         let settings = Settings::default();
-        let mut c = GotoCommand { label_name: "start".into() };
-        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut c = GotoCommand {
+            label_name: "start".into(),
+        };
+        let mut cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(c.process(&mut cx), Some(1));
     }
 
@@ -401,10 +422,23 @@ mod tests {
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
         let mut host = MockHost;
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
         let settings = Settings::default();
-        let mut c = GotoCommand { label_name: "nope".into() };
-        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut c = GotoCommand {
+            label_name: "nope".into(),
+        };
+        let mut cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(c.process(&mut cx), None);
     }
 
@@ -422,10 +456,23 @@ mod tests {
         let labels = HashMap::from([("out".to_string(), 5usize)]);
         let mut repeaters = vec![RepeatState::new(0, 3)];
         let mut host = MockHost;
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
         let settings = Settings::default();
-        let mut c = GotoCommand { label_name: "out".into() };
-        let mut cx = ctx(1, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut c = GotoCommand {
+            label_name: "out".into(),
+        };
+        let mut cx = ctx(
+            1,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(c.process(&mut cx), Some(5));
         assert!(repeaters.is_empty());
     }
@@ -442,10 +489,23 @@ mod tests {
         let labels = HashMap::from([("in".to_string(), 2usize)]);
         let mut repeaters = vec![RepeatState::new(0, 3)];
         let mut host = MockHost;
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
         let settings = Settings::default();
-        let mut c = GotoCommand { label_name: "in".into() };
-        let mut cx = ctx(1, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut c = GotoCommand {
+            label_name: "in".into(),
+        };
+        let mut cx = ctx(
+            1,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(c.process(&mut cx), Some(2));
         assert_eq!(repeaters.len(), 1);
     }
@@ -465,24 +525,50 @@ mod tests {
         let labels = HashMap::new();
         let mut repeaters = vec![RepeatState::new(1, 2)];
         let mut host = MockHost;
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
         let settings = Settings::default();
         let mut c = ExitLoopCommand;
-        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(c.process(&mut cx), Some(5));
         assert!(repeaters.is_empty());
     }
 
     #[test]
     fn exit_loop_unterminated_returns_last_index() {
-        let commands = vec![cmd(CommandKind::Other), cmd(CommandKind::Other), cmd(CommandKind::Other)];
+        let commands = vec![
+            cmd(CommandKind::Other),
+            cmd(CommandKind::Other),
+            cmd(CommandKind::Other),
+        ];
         let labels = HashMap::new();
         let mut repeaters = vec![RepeatState::new(0, 2)];
         let mut host = MockHost;
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
         let settings = Settings::default();
         let mut c = ExitLoopCommand;
-        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(c.process(&mut cx), Some(2));
     }
 
@@ -499,10 +585,21 @@ mod tests {
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
         let mut host = MockHost;
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
         let settings = Settings::default();
         let mut c = ElseCommand;
-        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(c.process(&mut cx), Some(4));
     }
 
@@ -519,27 +616,61 @@ mod tests {
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
         let mut host = MockHost;
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
         let settings = Settings::default();
-        let cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(skip_to_else_or_endif(&cx), 1);
     }
 
     #[test]
     fn endrepeat_iterates_then_pops() {
-        let commands = vec![cmd(CommandKind::Repeat), cmd(CommandKind::Other), cmd(CommandKind::EndRepeat)];
+        let commands = vec![
+            cmd(CommandKind::Repeat),
+            cmd(CommandKind::Other),
+            cmd(CommandKind::EndRepeat),
+        ];
         let labels = HashMap::new();
         let mut repeaters = vec![RepeatState::new(0, 2)];
         let mut host = MockHost;
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
         let settings = Settings::default();
         let mut c = EndRepeatCommand;
         // First ENDOREPEAT: iteration 1 <= count-1 -> jump back to REPEAT@0.
-        let mut cx = ctx(2, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut cx = ctx(
+            2,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(c.process(&mut cx), Some(0));
         assert_eq!(repeaters.len(), 1);
         // Second: iteration 2 > count-1 -> reset + pop -> None.
-        let mut cx = ctx(2, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut cx = ctx(
+            2,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(c.process(&mut cx), None);
         assert!(repeaters.is_empty());
     }
@@ -550,10 +681,21 @@ mod tests {
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
         let mut host = MockHost;
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
         let settings = Settings::default();
         let mut c = EndRepeatCommand;
-        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(c.process(&mut cx), None);
     }
 
@@ -563,45 +705,109 @@ mod tests {
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
         let mut host = MockHost;
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
         let settings = Settings::default();
         let mut b = BreakpointCommand;
-        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(b.process(&mut cx), None);
         assert!(playback.stopped.load(Ordering::Relaxed));
 
         let mut p = PausePlaybackCommand;
-        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(p.process(&mut cx), None);
         assert!(playback.paused.load(Ordering::Relaxed));
     }
 
     #[test]
     fn to_line_and_describe_match_csharp() {
-        assert_eq!(LabelCommand { label_name: "start".into() }.to_line(), "LABEL : start");
-        assert_eq!(CommentCommand { text: "hi".into() }.to_line(), "COMMENT : hi");
+        assert_eq!(
+            LabelCommand {
+                label_name: "start".into()
+            }
+            .to_line(),
+            "LABEL : start"
+        );
+        assert_eq!(
+            CommentCommand { text: "hi".into() }.to_line(),
+            "COMMENT : hi"
+        );
         assert_eq!(BreakpointCommand.to_line(), "BREAKPOINT");
-        assert_eq!(GotoCommand { label_name: "l".into() }.to_line(), "GOTO : l");
+        assert_eq!(
+            GotoCommand {
+                label_name: "l".into()
+            }
+            .to_line(),
+            "GOTO : l"
+        );
         assert_eq!(ExitLoopCommand.to_line(), "EXIT LOOP");
         assert_eq!(ElseCommand.to_line(), "ELSE");
         assert_eq!(EndIfCommand.to_line(), "ENDIF");
         assert_eq!(EndIfCommand.command_name(), "END IF");
         assert_eq!(EndRepeatCommand.to_line(), "ENDREPEAT");
         assert_eq!(PausePlaybackCommand.to_line(), "PAUSE PLAYBACK");
-        assert_eq!(PlayMacroCommand { filename: "a.mcr".into() }.to_line(), "PLAY MACRO : a.mcr");
+        assert_eq!(
+            PlayMacroCommand {
+                filename: "a.mcr".into()
+            }
+            .to_line(),
+            "PLAY MACRO : a.mcr"
+        );
 
-        assert_eq!(LabelCommand { label_name: "s".into() }.describe(), vec!["LABEL", "s"]);
+        assert_eq!(
+            LabelCommand {
+                label_name: "s".into()
+            }
+            .describe(),
+            vec!["LABEL", "s"]
+        );
         assert_eq!(EndIfCommand.describe(), vec!["ENDIF"]);
-        assert_eq!(PlayMacroCommand { filename: "a.mcr".into() }.play_macro_path().as_deref(), Some("a.mcr"));
-        assert_eq!(LabelCommand { label_name: "x".into() }.kind(), CommandKind::Label);
+        assert_eq!(
+            PlayMacroCommand {
+                filename: "a.mcr".into()
+            }
+            .play_macro_path()
+            .as_deref(),
+            Some("a.mcr")
+        );
+        assert_eq!(
+            LabelCommand {
+                label_name: "x".into()
+            }
+            .kind(),
+            CommandKind::Label
+        );
         assert_eq!(EndRepeatCommand.kind(), CommandKind::EndRepeat);
-        assert_eq!(CommentCommand { text: "t".into() }.item_color(), ItemColor::Red);
+        assert_eq!(
+            CommentCommand { text: "t".into() }.item_color(),
+            ItemColor::Red
+        );
     }
 
     #[test]
     fn comment_payload_is_not_escaped_like_csharp() {
         // C# `ToString()` concatenates CommentText raw (no " : " escaping).
-        let c = CommentCommand { text: "a : b".into() };
+        let c = CommentCommand {
+            text: "a : b".into(),
+        };
         assert_eq!(c.to_line(), "COMMENT : a : b");
     }
 }

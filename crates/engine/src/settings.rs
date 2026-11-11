@@ -156,6 +156,9 @@ mod tests {
         assert!(json.contains("\"AbortPlayKeyMod\":2"));
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(back.abort_play_key, 0x51);
-        assert_eq!(back.step_by_step_play_key_mod, HotkeyModifiers::CONTROL | HotkeyModifiers::ALT);
+        assert_eq!(
+            back.step_by_step_play_key_mod,
+            HotkeyModifiers::CONTROL | HotkeyModifiers::ALT
+        );
     }
 }

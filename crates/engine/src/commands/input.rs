@@ -20,7 +20,9 @@ use crate::primitives::{key_name_by_vk, CoordinatesMode, KeyboardEventType, Mous
 /// `mm`, `ss`, `tt`, `ddd`, `MMMM`, `fff`, `zzz`, `K`), `"..."` is a quoted
 /// literal and `'x'` escapes one char; everything else is literal.
 fn format_local_now(format: &str) -> String {
-    chrono::Local::now().format(&dotnet_to_chrono_format(format)).to_string()
+    chrono::Local::now()
+        .format(&dotnet_to_chrono_format(format))
+        .to_string()
 }
 
 fn dotnet_to_chrono_format(fmt: &str) -> String {
@@ -89,7 +91,11 @@ fn push_literal(out: &mut String, c: char) {
 fn chrono_specifier(c: char, n: usize) -> &'static str {
     match c {
         'y' => {
-            if n == 2 { "%y" } else { "%Y" }
+            if n == 2 {
+                "%y"
+            } else {
+                "%Y"
+            }
         }
         'M' => match n {
             1 => "%-m",
@@ -104,16 +110,32 @@ fn chrono_specifier(c: char, n: usize) -> &'static str {
             _ => "%A",
         },
         'H' => {
-            if n == 1 { "%-H" } else { "%H" }
+            if n == 1 {
+                "%-H"
+            } else {
+                "%H"
+            }
         }
         'h' => {
-            if n == 1 { "%-I" } else { "%I" }
+            if n == 1 {
+                "%-I"
+            } else {
+                "%I"
+            }
         }
         'm' => {
-            if n == 1 { "%-M" } else { "%M" }
+            if n == 1 {
+                "%-M"
+            } else {
+                "%M"
+            }
         }
         's' => {
-            if n == 1 { "%-S" } else { "%S" }
+            if n == 1 {
+                "%-S"
+            } else {
+                "%S"
+            }
         }
         'f' => match n {
             1..=3 => "%3f",
@@ -123,7 +145,11 @@ fn chrono_specifier(c: char, n: usize) -> &'static str {
         't' => "%p",
         'K' | 'k' => "%:z",
         'z' => {
-            if n >= 3 { "%:z" } else { "%z" }
+            if n >= 3 {
+                "%:z"
+            } else {
+                "%z"
+            }
         }
         'g' | 'G' => "",
         // Unknown letter: .NET throws FormatException; caller emits it
@@ -167,7 +193,14 @@ impl MacroCommand for DelayCommand {
         }
         // C# `Math.Round` is banker's rounding — `round_ties_even` matches.
         let ms = (self.pause_in_milliseconds as f64 * coefficient).round_ties_even() as i32;
-        ctx.pause(ms, if self.randomize { self.randomize_milliseconds } else { 0 });
+        ctx.pause(
+            ms,
+            if self.randomize {
+                self.randomize_milliseconds
+            } else {
+                0
+            },
+        );
         None
     }
 
@@ -261,16 +294,20 @@ impl MacroCommand for MouseCommand {
                 ctx.host.send_mouse_button(self.mouse_event_code, 0);
             }
             MouseEventCodes::Wheel => {
-                ctx.host.send_mouse_button(MouseEventCodes::Wheel, self.wheel_delta * WHEEL_DELTA);
+                ctx.host
+                    .send_mouse_button(MouseEventCodes::Wheel, self.wheel_delta * WHEEL_DELTA);
             }
             MouseEventCodes::Click | MouseEventCodes::RightClick => {
                 let swapped = ctx.host.mouse_buttons_swapped();
                 let (down, up) = match (self.mouse_event_code, swapped) {
-                    (MouseEventCodes::Click, false)
-                    | (MouseEventCodes::RightClick, true) => {
-                        (MouseEventCodes::LeftButtonDown, MouseEventCodes::LeftButtonUp)
-                    }
-                    _ => (MouseEventCodes::RightButtonDown, MouseEventCodes::RightButtonUp),
+                    (MouseEventCodes::Click, false) | (MouseEventCodes::RightClick, true) => (
+                        MouseEventCodes::LeftButtonDown,
+                        MouseEventCodes::LeftButtonUp,
+                    ),
+                    _ => (
+                        MouseEventCodes::RightButtonDown,
+                        MouseEventCodes::RightButtonUp,
+                    ),
                 };
                 ctx.host.send_mouse_button(down, 0);
                 ctx.pause(80, 0);
@@ -298,16 +335,18 @@ impl MacroCommand for MouseCommand {
             ];
         }
         let (c2, c3) = match self.coordinates_mode {
-            CoordinatesMode::RelativeToForegroundWnd => {
-                (format!("Rel X = {}", self.mouse_x), format!("Rel Y = {}", self.mouse_y))
-            }
+            CoordinatesMode::RelativeToForegroundWnd => (
+                format!("Rel X = {}", self.mouse_x),
+                format!("Rel Y = {}", self.mouse_y),
+            ),
             CoordinatesMode::RelativeToCurrentMousePosition => (
                 format!("Offset X = {}", self.mouse_x),
                 format!("Offset Y = {}", self.mouse_y),
             ),
-            CoordinatesMode::Absolute => {
-                (format!("X = {}", self.mouse_x), format!("Y = {}", self.mouse_y))
-            }
+            CoordinatesMode::Absolute => (
+                format!("X = {}", self.mouse_x),
+                format!("Y = {}", self.mouse_y),
+            ),
         };
         vec!["MOUSE".to_string(), event.to_string(), c2, c3]
     }
@@ -328,7 +367,11 @@ impl MacroCommand for MouseCommand {
             y = self.mouse_y,
             event = self.mouse_event_code.name(),
             wheel = self.wheel_delta,
-            use_cur = if self.use_current_position_ignore_xy { "1" } else { "0" },
+            use_cur = if self.use_current_position_ignore_xy {
+                "1"
+            } else {
+                "0"
+            },
             rand = self.randomize_coordinates_by,
         )
     }
@@ -354,7 +397,10 @@ pub struct KeyboardCommand {
 
 impl Default for KeyboardCommand {
     fn default() -> Self {
-        Self { key_code: 65, key_event_type: KeyboardEventType::KeyPress }
+        Self {
+            key_code: 65,
+            key_event_type: KeyboardEventType::KeyPress,
+        }
     }
 }
 
@@ -446,7 +492,9 @@ pub struct TypeDateCommand {
 
 impl Default for TypeDateCommand {
     fn default() -> Self {
-        Self { format_string: "MM/dd/yyyy hh:mm:ss".to_string() }
+        Self {
+            format_string: "MM/dd/yyyy hh:mm:ss".to_string(),
+        }
     }
 }
 
@@ -638,8 +686,8 @@ impl MacroCommand for ClearClipboardCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{PlaybackHost, PlatformHost};
-    use crate::primitives::{Rect, vk_by_key_name};
+    use crate::host::{PlatformHost, PlaybackHost};
+    use crate::primitives::{vk_by_key_name, Rect};
     use crate::settings::Settings;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -718,7 +766,10 @@ mod tests {
     }
 
     fn mock_playback() -> MockPlayback {
-        MockPlayback { stopped: AtomicBool::new(false), prompt: "entered".to_string() }
+        MockPlayback {
+            stopped: AtomicBool::new(false),
+            prompt: "entered".to_string(),
+        }
     }
 
     fn shared(cmd: impl MacroCommand + 'static) -> crate::command::SharedCommand {
@@ -751,9 +802,17 @@ mod tests {
 
     #[test]
     fn delay_to_line() {
-        let d = DelayCommand { pause_in_milliseconds: 500, randomize: false, randomize_milliseconds: 0 };
+        let d = DelayCommand {
+            pause_in_milliseconds: 500,
+            randomize: false,
+            randomize_milliseconds: 0,
+        };
         assert_eq!(d.to_line(), "DELAY : 500");
-        let d = DelayCommand { pause_in_milliseconds: 500, randomize: true, randomize_milliseconds: 100 };
+        let d = DelayCommand {
+            pause_in_milliseconds: 500,
+            randomize: true,
+            randomize_milliseconds: 100,
+        };
         assert_eq!(d.to_line(), "DELAY : 500 : 1 : 100");
         assert_eq!(d.command_name(), "DELAY");
         assert_eq!(d.item_color(), ItemColor::Gray);
@@ -762,7 +821,11 @@ mod tests {
 
     #[test]
     fn mouse_to_line_modes() {
-        let mut m = MouseCommand { mouse_x: 10, mouse_y: -20, ..Default::default() };
+        let mut m = MouseCommand {
+            mouse_x: 10,
+            mouse_y: -20,
+            ..Default::default()
+        };
         m.mouse_event_code = MouseEventCodes::Click;
         assert_eq!(m.to_line(), "Mouse : 10 : -20 : Click : 0 : 0 : 0");
         m.coordinates_mode = CoordinatesMode::RelativeToForegroundWnd;
@@ -776,54 +839,79 @@ mod tests {
         assert_eq!(m.to_line(), "Mouse : C10 : C-20 : Wheel : 3 : 1 : 5");
         assert_eq!(m.command_name(), "MOUSE");
         assert_eq!(m.item_color(), ItemColor::Green);
-        assert_eq!(m.describe(), vec![
-            "MOUSE".to_string(),
-            "Wheel".to_string(),
-            "Wheel: 3".to_string(),
-            String::new(),
-        ]);
+        assert_eq!(
+            m.describe(),
+            vec![
+                "MOUSE".to_string(),
+                "Wheel".to_string(),
+                "Wheel: 3".to_string(),
+                String::new(),
+            ]
+        );
         m.mouse_event_code = MouseEventCodes::Move;
-        assert_eq!(m.describe(), vec![
-            "MOUSE".to_string(),
-            "Move".to_string(),
-            "Offset X = 10".to_string(),
-            "Offset Y = -20".to_string(),
-        ]);
+        assert_eq!(
+            m.describe(),
+            vec![
+                "MOUSE".to_string(),
+                "Move".to_string(),
+                "Offset X = 10".to_string(),
+                "Offset Y = -20".to_string(),
+            ]
+        );
     }
 
     #[test]
     fn keyboard_to_line() {
-        let k = KeyboardCommand { key_code: 65, key_event_type: KeyboardEventType::KeyPress };
+        let k = KeyboardCommand {
+            key_code: 65,
+            key_event_type: KeyboardEventType::KeyPress,
+        };
         assert_eq!(k.to_line(), "Keyboard : A : KeyPress");
-        let k = KeyboardCommand { key_code: 8, key_event_type: KeyboardEventType::KeyDown };
+        let k = KeyboardCommand {
+            key_code: 8,
+            key_event_type: KeyboardEventType::KeyDown,
+        };
         assert_eq!(k.to_line(), "Keyboard : Back : KeyDown");
-        let k = KeyboardCommand { key_code: 999, key_event_type: KeyboardEventType::KeyUp };
+        let k = KeyboardCommand {
+            key_code: 999,
+            key_event_type: KeyboardEventType::KeyUp,
+        };
         assert_eq!(k.to_line(), "Keyboard : KeyCode999 : KeyUp");
         // vk -> name -> vk round-trip incl. the KeyCode escape.
         assert_eq!(vk_by_key_name("KeyCode77"), 77);
         assert_eq!(k.command_name(), "KEYBOARD");
         assert_eq!(k.item_color(), ItemColor::Blue);
-        assert_eq!(k.describe(), vec![
-            "KEYBOARD".to_string(),
-            "KeyUp".to_string(),
-            "\"KeyCode999\"".to_string(),
-            String::new(),
-        ]);
+        assert_eq!(
+            k.describe(),
+            vec![
+                "KEYBOARD".to_string(),
+                "KeyUp".to_string(),
+                "\"KeyCode999\"".to_string(),
+                String::new(),
+            ]
+        );
         assert_eq!(k.kind(), CommandKind::Keyboard);
     }
 
     #[test]
     fn text_commands_to_line() {
-        let t = TypeTextCommand { text: "a : b\nc\rd".to_string() };
+        let t = TypeTextCommand {
+            text: "a : b\nc\rd".to_string(),
+        };
         // \n -> {#crlf#}, \r removed, " : " -> " :: ".
         assert_eq!(t.to_line(), "TYPE TEXT : a :: b{#crlf#}cd");
-        assert_eq!(t.describe(), vec!["TYPE TEXT".to_string(), "a : b\nc\rd".to_string()]);
+        assert_eq!(
+            t.describe(),
+            vec!["TYPE TEXT".to_string(), "a : b\nc\rd".to_string()]
+        );
 
         let d = TypeDateCommand::default();
         assert_eq!(d.format_string, "MM/dd/yyyy hh:mm:ss");
         assert_eq!(d.to_line(), "TYPE DATE : MM/dd/yyyy hh:mm:ss");
 
-        let e = TypeEnvironmentCommand { var_name: "PATH".to_string() };
+        let e = TypeEnvironmentCommand {
+            var_name: "PATH".to_string(),
+        };
         assert_eq!(e.to_line(), "TYPE ENVIRONMENT : PATH");
 
         let i = IncrementClipboardCommand { value: 5 };
@@ -863,7 +951,11 @@ mod tests {
         ];
         let mut host = mock_host();
         let mut playback = mock_playback();
-        let mut d = DelayCommand { pause_in_milliseconds: 29, randomize: false, randomize_milliseconds: 0 };
+        let mut d = DelayCommand {
+            pause_in_milliseconds: 29,
+            randomize: false,
+            randomize_milliseconds: 0,
+        };
 
         let start = std::time::Instant::now();
         run(&mut d, 1, &commands, &mut host, &mut playback, &settings);
@@ -884,7 +976,11 @@ mod tests {
         ];
         let mut host = mock_host();
         let mut playback = mock_playback();
-        let mut d = DelayCommand { pause_in_milliseconds: 29, randomize: false, randomize_milliseconds: 0 };
+        let mut d = DelayCommand {
+            pause_in_milliseconds: 29,
+            randomize: false,
+            randomize_milliseconds: 0,
+        };
         let start = std::time::Instant::now();
         run(&mut d, 1, &commands, &mut host, &mut playback, &settings);
         // 29 * 0.2695 ~= 7.8ms — well under the 25ms quirk threshold.
@@ -910,7 +1006,11 @@ mod tests {
         ];
         let mut host = mock_host();
         let mut playback = mock_playback();
-        let mut d = DelayCommand { pause_in_milliseconds: 29, randomize: false, randomize_milliseconds: 0 };
+        let mut d = DelayCommand {
+            pause_in_milliseconds: 29,
+            randomize: false,
+            randomize_milliseconds: 0,
+        };
         let start = std::time::Instant::now();
         run(&mut d, 1, &commands, &mut host, &mut playback, &settings);
         assert!(start.elapsed() < Duration::from_millis(25));
@@ -929,7 +1029,11 @@ mod tests {
         let commands: Vec<_> = vec![mouse(), mouse(), mouse()];
         let mut host = mock_host();
         let mut playback = mock_playback();
-        let mut d = DelayCommand { pause_in_milliseconds: 29, randomize: false, randomize_milliseconds: 0 };
+        let mut d = DelayCommand {
+            pause_in_milliseconds: 29,
+            randomize: false,
+            randomize_milliseconds: 0,
+        };
         let start = std::time::Instant::now();
         run(&mut d, 1, &commands, &mut host, &mut playback, &settings);
         assert!(start.elapsed() >= Duration::from_millis(25));
@@ -958,13 +1062,21 @@ mod tests {
         let mut host = mock_host();
         let mut playback = mock_playback();
         let settings = Settings::default();
-        let mut m = MouseCommand { mouse_x: 5, mouse_y: 6, ..Default::default() };
+        let mut m = MouseCommand {
+            mouse_x: 5,
+            mouse_y: 6,
+            ..Default::default()
+        };
         let start = std::time::Instant::now();
         run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
         assert!(start.elapsed() >= Duration::from_millis(75));
         assert_eq!(
             host.events,
-            vec!["cursor:5,6", "mouse:LeftButtonDown:0", "mouse:LeftButtonUp:0"]
+            vec![
+                "cursor:5,6",
+                "mouse:LeftButtonDown:0",
+                "mouse:LeftButtonUp:0"
+            ]
         );
     }
 
@@ -975,11 +1087,19 @@ mod tests {
         host.swapped = true;
         let mut playback = mock_playback();
         let settings = Settings::default();
-        let mut m = MouseCommand { mouse_x: 0, mouse_y: 0, ..Default::default() };
+        let mut m = MouseCommand {
+            mouse_x: 0,
+            mouse_y: 0,
+            ..Default::default()
+        };
         run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
         assert_eq!(
             host.events,
-            vec!["cursor:0,0", "mouse:RightButtonDown:0", "mouse:RightButtonUp:0"]
+            vec![
+                "cursor:0,0",
+                "mouse:RightButtonDown:0",
+                "mouse:RightButtonUp:0"
+            ]
         );
 
         // RightClick inverts the other way.
@@ -1053,22 +1173,28 @@ mod tests {
         let mut playback = mock_playback();
         let settings = Settings::default();
 
-        let mut k = KeyboardCommand { key_code: 65, key_event_type: KeyboardEventType::KeyDown };
+        let mut k = KeyboardCommand {
+            key_code: 65,
+            key_event_type: KeyboardEventType::KeyDown,
+        };
         run(&mut k, 0, &commands, &mut host, &mut playback, &settings);
         assert_eq!(host.events, vec!["key:65:KeyDown"]);
 
-        let mut k = KeyboardCommand { key_code: 66, key_event_type: KeyboardEventType::KeyUp };
+        let mut k = KeyboardCommand {
+            key_code: 66,
+            key_event_type: KeyboardEventType::KeyUp,
+        };
         run(&mut k, 0, &commands, &mut host, &mut playback, &settings);
         assert_eq!(host.events[1], "key:66:KeyUp");
 
         let start = std::time::Instant::now();
-        let mut k = KeyboardCommand { key_code: 67, key_event_type: KeyboardEventType::KeyPress };
+        let mut k = KeyboardCommand {
+            key_code: 67,
+            key_event_type: KeyboardEventType::KeyPress,
+        };
         run(&mut k, 0, &commands, &mut host, &mut playback, &settings);
         assert!(start.elapsed() >= Duration::from_millis(95));
-        assert_eq!(
-            &host.events[2..],
-            &["key:67:KeyDown", "key:67:KeyUp"]
-        );
+        assert_eq!(&host.events[2..], &["key:67:KeyDown", "key:67:KeyUp"]);
     }
 
     #[test]
@@ -1097,7 +1223,9 @@ mod tests {
         host.clipboard = Some("old".to_string());
         let mut playback = mock_playback();
         let settings = Settings::default();
-        let mut t = TypeTextCommand { text: "hi".to_string() };
+        let mut t = TypeTextCommand {
+            text: "hi".to_string(),
+        };
         run(&mut t, 0, &commands, &mut host, &mut playback, &settings);
         // clear -> set -> Ctrl+V -> restore set (snapshot/verify reads are
         // &self and unlogged).
@@ -1122,7 +1250,9 @@ mod tests {
         let mut host = mock_host();
         let mut playback = mock_playback();
         let settings = Settings::default();
-        let mut t = TypeTextCommand { text: String::new() };
+        let mut t = TypeTextCommand {
+            text: String::new(),
+        };
         run(&mut t, 0, &commands, &mut host, &mut playback, &settings);
         assert!(host.events.is_empty());
     }
@@ -1134,14 +1264,18 @@ mod tests {
         let mut host = mock_host();
         let mut playback = mock_playback();
         let settings = Settings::default();
-        let mut e = TypeEnvironmentCommand { var_name: "OPENREC_TEST_VAR".to_string() };
+        let mut e = TypeEnvironmentCommand {
+            var_name: "OPENREC_TEST_VAR".to_string(),
+        };
         run(&mut e, 0, &commands, &mut host, &mut playback, &settings);
         assert!(host.events.contains(&"clip:set:env-value".to_string()));
 
         // Missing var -> empty string is still pasted (C# has no empty
         // check on the env value).
         let mut host2 = mock_host();
-        let mut e2 = TypeEnvironmentCommand { var_name: "OPENREC_DEFINITELY_MISSING".to_string() };
+        let mut e2 = TypeEnvironmentCommand {
+            var_name: "OPENREC_DEFINITELY_MISSING".to_string(),
+        };
         run(&mut e2, 0, &commands, &mut host2, &mut playback, &settings);
         assert!(host2.events.contains(&"clip:set:".to_string()));
         assert_eq!(host2.clipboard.as_deref(), Some(""));

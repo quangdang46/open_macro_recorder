@@ -134,8 +134,8 @@ pub fn save_recent_files_to(path: &Path, files: &[String]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let json = serde_json::to_string(files)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let json =
+        serde_json::to_string(files).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     fs::write(path, json)
 }
 

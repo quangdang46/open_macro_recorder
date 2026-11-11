@@ -1,0 +1,38 @@
+// EditURLForm — port of EditForms/EditURLForm.cs.
+// URL command: web address + "Test launch" button.
+
+import { EditDialogBase, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
+
+export component EditURLForm inherits EditDialogBase {
+    title-text: "Launch a web site from your macro";
+
+    // URL.
+    in-out property <string> url: "";
+
+    // label1 "Web address:" at (13,125); txPath at (92,122,400x20).
+    Text {
+        x: 13px;
+        y: 125px;
+        text: "Web address:";
+        color: #000000;
+    }
+    DlgEdit {
+        x: 92px;
+        y: 122px;
+        width: 400px;
+        height: 20px;
+        text <=> root.url;
+    }
+
+    // btnTest at (16,339,75x23) — Process.Start(url), Rust side opens it.
+    DlgButton {
+        x: 16px;
+        y: 339px;
+        width: 75px;
+        height: 23px;
+        text: "Test launch";
+        clicked => { root.test-launch(); }
+    }
+
+    callback test-launch();
+}

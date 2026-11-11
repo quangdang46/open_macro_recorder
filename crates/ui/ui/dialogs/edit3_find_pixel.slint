@@ -1,0 +1,156 @@
+// EditFindPixelForm — port of EditFindPixelForm.cs.
+// Find Pixel: RGB color field + swatch + "Pick a color..." (ColorPickerForm),
+// "Search within foreground window only", "Search within a specified
+// rectangle" group (Top/Left/Bottom/Right + Capture... -> ImageOverlayForm).
+// F2 (VK113) picks color under cursor — host wires keys (KeyPreview).
+//
+// swatch-color is a `color` property the Rust side sets from the hex text
+// (Slint can't parse "#RRGGBB" strings). grpRect children are enabled only
+// when search-rect is checked (cbRectangle_CheckedChanged).
+import { EditDialogBase, GroupBoxPanel, DlgEdit, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
+
+export component EditFindPixelForm inherits EditDialogBase {
+    title-text: "This command searches for a pixel of a specific color and moves the mouse to it.";
+
+    in-out property <string> rgb-text;
+    in property <color> swatch-color: #ffffff;
+    in-out property <bool> search-in: false;
+    in-out property <bool> search-rect: false;
+    in-out property <string> top-text;
+    in-out property <string> left-text;
+    in-out property <string> bottom-text;
+    in-out property <string> right-text;
+
+    // btnCaptureColor -> ColorPickerForm; btnCaptureRect -> ImageOverlayForm.
+    callback pick-color();
+    callback capture-rect();
+
+    // label2 "RGB Color:" @12,60
+    Text {
+        x: 12px;
+        y: 60px;
+        text: "RGB Color:";
+    }
+
+    // tbRGBColor @78,57 116x20
+    rgb-edit := DlgEdit {
+        x: 78px;
+        y: 57px;
+        width: 116px;
+        text <=> root.rgb-text;
+    }
+
+    // picColor @200,57 68x20 — color swatch
+    Rectangle {
+        x: 200px;
+        y: 57px;
+        width: 68px;
+        height: 20px;
+        background: root.swatch-color;
+        border-width: 1px;
+        border-color: #a0a0a0;
+    }
+
+    // btnCaptureColor "Pick a color..." @274,55 116x23
+    DlgButton {
+        x: 274px;
+        y: 55px;
+        width: 116px;
+        height: 23px;
+        text: "Pick a color...";
+        clicked => { root.pick-color(); }
+    }
+
+    // cbSearchIn @15,118 "Search within foreground window only"
+    search-in-cb := DlgCheckBox {
+        x: 15px;
+        y: 118px;
+        text: "Search within foreground window only";
+        checked <=> root.search-in;
+    }
+
+    // cbRectangle @15,165 "Search within a specified rectangle"
+    rect-cb := DlgCheckBox {
+        x: 15px;
+        y: 165px;
+        text: "Search within a specified rectangle";
+        checked <=> root.search-rect;
+    }
+
+    // grpRect @15,180 477x75 (GroupBox, no caption text in C#)
+    grp := GroupBoxPanel {
+        x: 15px;
+        y: 180px;
+        width: 477px;
+        height: 75px;
+        title: "";
+
+        // Top row: label1 "Top:" @6,16 + tbTop @55,14 46x20
+        //           label4 "Left:" @113,16 + tbLeft @154,14 46x20
+        // Bottom row: label5 "Bottom:" @6,42 + tbBottom @55,40
+        //             label6 "Right:" @113,42 + tbRight @154,40
+        // btnCaptureRect @218,37 75x23 "Capture..."
+        // (children enabled only when cbRectangle checked)
+        Text {
+            x: 6px;
+            y: 16px;
+            text: "Top:";
+        }
+        top-edit := DlgEdit {
+            x: 55px;
+            y: 14px;
+            width: 46px;
+            text <=> root.top-text;
+            input-type: InputType.decimal;
+            enabled: root.search-rect;
+        }
+        Text {
+            x: 113px;
+            y: 16px;
+            text: "Left:";
+        }
+        left-edit := DlgEdit {
+            x: 154px;
+            y: 14px;
+            width: 46px;
+            text <=> root.left-text;
+            input-type: InputType.decimal;
+            enabled: root.search-rect;
+        }
+        Text {
+            x: 6px;
+            y: 42px;
+            text: "Bottom:";
+        }
+        bottom-edit := DlgEdit {
+            x: 55px;
+            y: 40px;
+            width: 46px;
+            text <=> root.bottom-text;
+            input-type: InputType.decimal;
+            enabled: root.search-rect;
+        }
+        Text {
+            x: 113px;
+            y: 42px;
+            text: "Right:";
+        }
+        right-edit := DlgEdit {
+            x: 154px;
+            y: 40px;
+            width: 46px;
+            text <=> root.right-text;
+            input-type: InputType.decimal;
+            enabled: root.search-rect;
+        }
+        DlgButton {
+            x: 218px;
+            y: 37px;
+            width: 75px;
+            height: 23px;
+            text: "Capture...";
+            enabled: root.search-rect;
+            clicked => { root.capture-rect(); }
+        }
+    }
+}

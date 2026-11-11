@@ -1,0 +1,27 @@
+// EditMessageBoxForm — port of EditForms/EditMessageBoxForm.cs.
+// MESSAGEBOX command: shows text + OK button.
+
+import { EditDialogBase, DlgEdit } from "../edit_dialog_base.slint";
+
+export component EditMessageBoxForm inherits EditDialogBase {
+    title-text: "Displays a message box that contains text and an \"OK\" button.";
+
+    // MessageText.
+    in-out property <string> message-text: "";
+
+    // label1 "Message:" at (16,86); txMessage multiline (16,105,476x74).
+    Text {
+        x: 16px;
+        y: 86px;
+        text: "Message:";
+        color: #000000;
+    }
+    DlgEdit {
+        x: 16px;
+        y: 105px;
+        width: 476px;
+        height: 74px;
+        single-line: false;
+        text <=> root.message-text;
+    }
+}

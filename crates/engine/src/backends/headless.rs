@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use crate::host::{PlaybackHost, PlatformHost};
+use crate::host::{PlatformHost, PlaybackHost};
 
 /// IPlaybackHost for headless playback (HeadlessHost.cs). `PlatformHost` is
 /// intentionally left at its trait defaults: every OS operation is a safe
@@ -49,10 +49,7 @@ impl PlatformHost for HeadlessHost {}
 impl PlaybackHost for HeadlessHost {
     /// `IsStopped => IsStoppedFunc?.Invoke() ?? true` — TRUE when unset.
     fn is_stopped(&self) -> bool {
-        self.is_stopped_func
-            .as_ref()
-            .map(|f| f())
-            .unwrap_or(true)
+        self.is_stopped_func.as_ref().map(|f| f()).unwrap_or(true)
     }
 
     /// `StopPlayback() => IsStoppedFunc?.Invoke()` — invokes the predicate

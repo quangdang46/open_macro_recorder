@@ -1,0 +1,123 @@
+// WelcomeForm — port of EditForms/WelcomeForm.cs (386x137 client).
+// Startup screen: big RECORD button, recent-files list (max 5),
+// "Don't show this at startup" checkbox, Close button.
+
+import { DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
+
+export component WelcomeForm inherits Window {
+    width: 386px;
+    height: 137px;
+    default-font-size: 11px;
+    background: #f0f0f0;
+    title: "Welcome to Macro Recorder!";
+
+    // RecentFiles (max 5); empty -> single disabled "none found" row,
+    // matching WelcomeForm_Load.
+    in property <[string]> recent-files: [];
+    in-out property <bool> disable-startup: false;
+    // True when the listbox is disabled (no recent files).
+    out property <bool> has-recent: root.recent-files.length > 0;
+
+    private property <[string]> shown-files:
+        root.recent-files.length > 0 ? root.recent-files : ["none found"];
+
+    callback record();
+    // Emitted with the picked path; Rust closes the dialog (C# closes on
+    // SelectedIndexChanged).
+    callback recent-picked(string);
+    callback closed();
+
+    // btnRecord — 175x72 @ (12,12), welcome_btnRecord image + text
+    // (ContentAlignment MiddleLeft; designer text has 14 leading spaces for
+    // the image gutter — reproduced via image + label offset instead).
+    rec-btn := Rectangle {
+        x: 12px;
+        y: 12px;
+        width: 175px;
+        height: 72px;
+        background: rec-touch.pressed ? #d0d0d0
+            : (rec-touch.has-hover ? #e5f1fb : #e1e1e1);
+        border-width: 1px;
+        border-color: #a0a0a0;
+
+        Image {
+            source: @image-url("../../../../assets/recorder/Icons/welcome_btnRecord.png");
+            x: 8px;
+            y: (parent.height - 32px) / 2;
+            width: 32px;
+            height: 32px;
+        }
+        Text {
+            x: 46px;
+            y: (parent.height - 14px) / 2;
+            width: parent.width - 52px;
+            text: "Record a new macro";
+            color: #000000;
+            font-size: 11px;
+            overflow: elide;
+        }
+        rec-touch := TouchArea {
+            clicked => { root.record(); }
+        }
+    }
+
+    // lblRecent "Or open a recent macro:" at (197,12).
+    Text {
+        x: 197px;
+        y: 12px;
+        text: "Or open a recent macro:";
+        color: root.has-recent ? #000000 : #808080;
+    }
+
+    // listRecent ListBox at (200,28,174x56), anchored all sides.
+    list-box := Rectangle {
+        x: 200px;
+        y: 28px;
+        width: 174px;
+        height: 56px;
+        background: #ffffff;
+        border-width: 1px;
+        border-color: #a0a0a0;
+        clip: true;
+
+        for item[i] in root.shown-files : Rectangle {
+            x: 0px;
+            y: i * 18px;
+            width: 100%;
+            height: 18px;
+            background: item-touch.has-hover && root.has-recent ? #dbe9f9 : transparent;
+
+            Text {
+                x: 4px;
+                y: (parent.height - self.height) / 2;
+                width: parent.width - 8px;
+                text: item;
+                color: root.has-recent ? #000000 : #808080;
+                font-size: 11px;
+                overflow: elide;
+            }
+            item-touch := TouchArea {
+                enabled: root.has-recent;
+                clicked => { root.recent-picked(item); }
+            }
+        }
+    }
+
+    // cbDisable at (12,106).
+    DlgCheckBox {
+        x: 12px;
+        y: 106px;
+        text: "Don't show this at startup";
+        checked <=> root.disable-startup;
+    }
+
+    // btnClose at (299,102,75x23), CancelButton.
+    DlgButton {
+        x: 299px;
+        y: 102px;
+        width: 75px;
+        height: 23px;
+        text: "Close";
+        clicked => { root.closed(); }
+    }
+}

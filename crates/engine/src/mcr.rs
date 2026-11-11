@@ -83,13 +83,21 @@ pub struct ParseError {
 
 impl ParseError {
     fn new(ctx: &LineCtx<'_>, message: impl Into<String>) -> Self {
-        Self { line: ctx.number, line_text: ctx.raw.to_string(), message: message.into() }
+        Self {
+            line: ctx.number,
+            line_text: ctx.raw.to_string(),
+            message: message.into(),
+        }
     }
 }
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} (line {}, `{}`)", self.message, self.line, self.line_text)
+        write!(
+            f,
+            "{} (line {}, `{}`)",
+            self.message, self.line, self.line_text
+        )
     }
 }
 
@@ -114,7 +122,10 @@ pub enum MatchedLine<'a> {
     /// The line was split on `" : "` after the trailing `" :"` strip;
     /// `fields[0]` is `keyword` and `fields` keeps every field verbatim,
     /// including empty ones (C# `StringSplitOptions.None`).
-    Fields { keyword: &'a str, fields: Vec<&'a str> },
+    Fields {
+        keyword: &'a str,
+        fields: Vec<&'a str>,
+    },
 }
 
 /// A successfully parsed line's output. The `*_detailed` variants return these
@@ -208,7 +219,10 @@ fn parsers() -> &'static Mutex<Vec<Box<dyn CommandParser>>> {
 /// (e.g. from `lib.rs` assembling the `commands` modules). Do NOT call while
 /// a parse is in flight — the registry lock is held for the whole parse.
 pub fn register_command_parser(parser: Box<dyn CommandParser>) {
-    parsers().lock().expect("mcr parser registry poisoned").push(parser);
+    parsers()
+        .lock()
+        .expect("mcr parser registry poisoned")
+        .push(parser);
 }
 
 // ---------------------------------------------------------------------------
@@ -238,17 +252,27 @@ fn substring_chars(s: &str, start: usize) -> Option<String> {
 /// Build a `DelayCommand` for the `<int> : ` prefix path by dispatching a
 /// synthesized `DELAY : <ms>` field line to the registered `DELAY` factory —
 /// the same route the `DELAY : 500` line itself takes.
-fn build_delay(ms: i32, factories: &[Box<dyn CommandParser>], ctx: &LineCtx<'_>) -> Result<SharedCommand, ParseError> {
+fn build_delay(
+    ms: i32,
+    factories: &[Box<dyn CommandParser>],
+    ctx: &LineCtx<'_>,
+) -> Result<SharedCommand, ParseError> {
     let ms_text = ms.to_string();
     let fields = vec!["DELAY", ms_text.as_str()];
     for f in factories {
         if f.field_keywords().contains(&"DELAY") {
             return f
-                .build(MatchedLine::Fields { keyword: "DELAY", fields })
+                .build(MatchedLine::Fields {
+                    keyword: "DELAY",
+                    fields,
+                })
                 .map_err(|m| ParseError::new(ctx, m));
         }
     }
-    Err(ParseError::new(ctx, "delay prefix present but no parser is registered for `DELAY`"))
+    Err(ParseError::new(
+        ctx,
+        "delay prefix present but no parser is registered for `DELAY`",
+    ))
 }
 
 fn build_matched(
@@ -257,7 +281,10 @@ fn build_matched(
     ctx: &LineCtx<'_>,
 ) -> Result<ParsedCommand, ParseError> {
     f.build(matched)
-        .map(|command| ParsedCommand { command, play_macro_file: None })
+        .map(|command| ParsedCommand {
+            command,
+            play_macro_file: None,
+        })
         .map_err(|m| ParseError::new(ctx, m))
 }
 
@@ -280,9 +307,22 @@ fn command_from_string(
         for &(prefix, offset) in f.line_prefixes() {
             if text.starts_with(prefix) {
                 let payload = substring_chars(text, offset).ok_or_else(|| {
-                    ParseError::new(ctx, format!("Substring({offset}) out of range for line starting with `{prefix}`"))
+                    ParseError::new(
+                        ctx,
+                        format!(
+                            "Substring({offset}) out of range for line starting with `{prefix}`"
+                        ),
+                    )
                 })?;
-                return build_matched(&**f, MatchedLine::Prefixed { keyword: prefix, payload }, ctx).map(Some);
+                return build_matched(
+                    &**f,
+                    MatchedLine::Prefixed {
+                        keyword: prefix,
+                        payload,
+                    },
+                    ctx,
+                )
+                .map(Some);
             }
         }
     }
@@ -297,7 +337,10 @@ fn command_from_string(
             let play_macro_file = f.play_macro_filename(&fields);
             let matched = MatchedLine::Fields { keyword, fields };
             let parsed = build_matched(&**f, matched, ctx)?;
-            return Ok(Some(ParsedCommand { play_macro_file, ..parsed }));
+            return Ok(Some(ParsedCommand {
+                play_macro_file,
+                ..parsed
+            }));
         }
     }
     Ok(None)
@@ -322,7 +365,10 @@ fn parse_raw_line(
         // Delay is emitted BEFORE the command parses — even when the command
         // turns out unknown (`100 : NOT A REAL COMMAND` -> delay only).
         if ms > 0 {
-            out.push(ParsedCommand { command: build_delay(ms, factories, ctx)?, play_macro_file: None });
+            out.push(ParsedCommand {
+                command: build_delay(ms, factories, ctx)?,
+                play_macro_file: None,
+            });
         }
         rest = &text[end..];
         // `if (text == "DELAY") continue;` — exact match, case-sensitive,
@@ -346,8 +392,18 @@ fn parse_raw_line(
 /// empty for blank/whitespace-only/unknown/consumed lines, one normally, two
 /// when a positive delay prefix precedes a command. Errors mirror the C#
 /// throws (`Err(ParseError)` with `line == 1`).
-pub fn parse_line(line: &str, factories: &[Box<dyn CommandParser>]) -> Result<Vec<ParsedCommand>, ParseError> {
-    parse_raw_line(line, factories, &LineCtx { number: 1, raw: line })
+pub fn parse_line(
+    line: &str,
+    factories: &[Box<dyn CommandParser>],
+) -> Result<Vec<ParsedCommand>, ParseError> {
+    parse_raw_line(
+        line,
+        factories,
+        &LineCtx {
+            number: 1,
+            raw: line,
+        },
+    )
 }
 
 /// Port of `CreateFromCommandString` for a single already-delay-stripped
@@ -359,7 +415,14 @@ pub fn parse_command_string(
     text: &str,
     factories: &[Box<dyn CommandParser>],
 ) -> Result<Option<ParsedCommand>, ParseError> {
-    command_from_string(text, factories, &LineCtx { number: 1, raw: text })
+    command_from_string(
+        text,
+        factories,
+        &LineCtx {
+            number: 1,
+            raw: text,
+        },
+    )
 }
 
 /// `ReadCommandsFromFile` port over in-memory text: skips `Trim() == ""`
@@ -381,8 +444,14 @@ pub fn parse_commands_detailed(text: &str) -> Result<Vec<ParsedCommand>, ParseEr
 
 /// [`parse_commands`] with an explicit factory table — the variant unit tests
 /// and lib.rs assembly use before/without touching the global registry.
-pub fn parse_commands_with(text: &str, factories: &[Box<dyn CommandParser>]) -> Result<Vec<SharedCommand>, ParseError> {
-    Ok(parse_commands_detailed_with(text, factories)?.into_iter().map(|p| p.command).collect())
+pub fn parse_commands_with(
+    text: &str,
+    factories: &[Box<dyn CommandParser>],
+) -> Result<Vec<SharedCommand>, ParseError> {
+    Ok(parse_commands_detailed_with(text, factories)?
+        .into_iter()
+        .map(|p| p.command)
+        .collect())
 }
 
 /// [`parse_commands_with`] returning [`ParsedCommand`]s (keeps
@@ -393,7 +462,10 @@ pub fn parse_commands_detailed_with(
 ) -> Result<Vec<ParsedCommand>, ParseError> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
-        let ctx = LineCtx { number: i + 1, raw: line };
+        let ctx = LineCtx {
+            number: i + 1,
+            raw: line,
+        };
         // `ReadCommandsFromFile`: `Trim() == ""` skip, untrimmed parse.
         if line.trim().is_empty() {
             continue;
@@ -418,7 +490,10 @@ pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
 /// Uses the global [`register_command_parser`] registry.
 pub fn parse_multiline(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
     let factories = parsers().lock().expect("mcr parser registry poisoned");
-    Ok(parse_multiline_with(text, &factories)?.into_iter().map(|p| p.command).collect())
+    Ok(parse_multiline_with(text, &factories)?
+        .into_iter()
+        .map(|p| p.command)
+        .collect())
 }
 
 /// [`parse_multiline`] with an explicit factory table, returning
@@ -435,7 +510,10 @@ pub fn parse_multiline_with(
             continue;
         }
         let line = segment.trim_end_matches('\r');
-        let ctx = LineCtx { number: i + 1, raw: line };
+        let ctx = LineCtx {
+            number: i + 1,
+            raw: line,
+        };
         if let Some(parsed) = command_from_string(line, factories, &ctx)? {
             out.push(parsed);
         }
@@ -485,7 +563,14 @@ mod tests {
             fields: &'static [&'static str],
             log: &Arc<StdMutex<Vec<String>>>,
         ) -> Self {
-            Self { bare, prefixes, fields, log: log.clone(), fail: false, play_file: false }
+            Self {
+                bare,
+                prefixes,
+                fields,
+                log: log.clone(),
+                fail: false,
+                play_file: false,
+            }
         }
     }
 
@@ -503,7 +588,9 @@ mod tests {
             let desc = match &matched {
                 MatchedLine::Bare { keyword } => format!("bare:{keyword}"),
                 MatchedLine::Prefixed { keyword, payload } => format!("prefix:{keyword}:{payload}"),
-                MatchedLine::Fields { keyword, fields } => format!("fields:{keyword}:{}", fields.join("|")),
+                MatchedLine::Fields { keyword, fields } => {
+                    format!("fields:{keyword}:{}", fields.join("|"))
+                }
             };
             self.log.lock().unwrap().push(desc);
             if self.fail {
@@ -512,13 +599,24 @@ mod tests {
             Ok(shared_command(Dummy))
         }
         fn play_macro_filename(&self, fields: &[&str]) -> Option<String> {
-            if self.play_file { fields.get(1).map(|s| s.to_string()) } else { None }
+            if self.play_file {
+                fields.get(1).map(|s| s.to_string())
+            } else {
+                None
+            }
         }
     }
 
     const BARE: &[&str] = &[
-        "BREAKPOINT", "ENDIF", "ELSE", "ENDREPEAT", "EXIT LOOP", "CLEAR CLIPBOARD",
-        "PAUSE PLAYBACK", "PASTE", "WAIT FOR CURSOR",
+        "BREAKPOINT",
+        "ENDIF",
+        "ELSE",
+        "ENDREPEAT",
+        "EXIT LOOP",
+        "CLEAR CLIPBOARD",
+        "PAUSE PLAYBACK",
+        "PASTE",
+        "WAIT FOR CURSOR",
     ];
     const PREFIXES: &[(&str, usize)] = &[("LABEL", 8), ("COMMENT", 10)];
 
@@ -527,7 +625,12 @@ mod tests {
     fn std_factories(log: &Arc<StdMutex<Vec<String>>>) -> Vec<Box<dyn CommandParser>> {
         vec![
             Box::new(Mock::new(&[], &[], &["DELAY"], log)),
-            Box::new(Mock::new(&[], &[], &["Mouse", "Keyboard", "TYPE TEXT", "GOTO"], log)),
+            Box::new(Mock::new(
+                &[],
+                &[],
+                &["Mouse", "Keyboard", "TYPE TEXT", "GOTO"],
+                log,
+            )),
             Box::new(Mock::new(BARE, &[], &[], log)),
             Box::new(Mock::new(&[], PREFIXES, &[], log)),
         ]
@@ -564,7 +667,11 @@ mod tests {
     fn delay_prefix_emits_delay_before_command() {
         let log = new_log();
         let f = std_factories(&log);
-        let cmds = parse_commands_with("100 : Mouse : 1 : 2 : Click\n250 : Keyboard : A : KeyPress\n", &f).unwrap();
+        let cmds = parse_commands_with(
+            "100 : Mouse : 1 : 2 : Click\n250 : Keyboard : A : KeyPress\n",
+            &f,
+        )
+        .unwrap();
         assert_eq!(cmds.len(), 4);
         assert_eq!(
             dump(&log),
@@ -652,7 +759,8 @@ mod tests {
     fn command_names_are_case_sensitive() {
         let log = new_log();
         let f = std_factories(&log);
-        let cmds = parse_commands_with("mouse : 1 : 2 : Click\nMOUSE : 1 : 2 : Click\n", &f).unwrap();
+        let cmds =
+            parse_commands_with("mouse : 1 : 2 : Click\nMOUSE : 1 : 2 : Click\n", &f).unwrap();
         assert!(cmds.is_empty());
         assert!(dump(&log).is_empty());
     }
@@ -661,7 +769,8 @@ mod tests {
     fn leading_whitespace_makes_line_unparseable() {
         let log = new_log();
         let f = std_factories(&log);
-        let cmds = parse_commands_with(" Mouse : 1 : 2 : Click\n\tKeyboard : A : KeyPress\n", &f).unwrap();
+        let cmds =
+            parse_commands_with(" Mouse : 1 : 2 : Click\n\tKeyboard : A : KeyPress\n", &f).unwrap();
         assert!(cmds.is_empty());
         assert!(dump(&log).is_empty());
     }
@@ -672,7 +781,10 @@ mod tests {
         let f = std_factories(&log);
         parse_commands_with("TYPE TEXT : a{#crlf#}b :: c\n", &f).unwrap();
         // mcr does NOT unescape — factories apply unescape_text themselves.
-        assert_eq!(dump(&log), vec!["fields:TYPE TEXT:TYPE TEXT|a{#crlf#}b :: c"]);
+        assert_eq!(
+            dump(&log),
+            vec!["fields:TYPE TEXT:TYPE TEXT|a{#crlf#}b :: c"]
+        );
     }
 
     #[test]
@@ -693,7 +805,10 @@ mod tests {
         let cmds = parse_commands_with("LABEL : start\nCOMMENT : hello world\n", &f).unwrap();
         assert_eq!(cmds.len(), 2);
         // `LABEL : ` is 8 chars, `COMMENT : ` is 10 — payload keeps the rest.
-        assert_eq!(dump(&log), vec!["prefix:LABEL:start", "prefix:COMMENT:hello world"]);
+        assert_eq!(
+            dump(&log),
+            vec!["prefix:LABEL:start", "prefix:COMMENT:hello world"]
+        );
     }
 
     #[test]
@@ -702,7 +817,10 @@ mod tests {
         let f = std_factories(&log);
         parse_commands_with("LABEL:no_space\nCOMMENT:no_space\n", &f).unwrap();
         // Substring(8)/Substring(10) eat into the payload — verbatim quirk.
-        assert_eq!(dump(&log), vec!["prefix:LABEL:_space", "prefix:COMMENT:_space"]);
+        assert_eq!(
+            dump(&log),
+            vec!["prefix:LABEL:_space", "prefix:COMMENT:_space"]
+        );
     }
 
     #[test]
@@ -735,7 +853,10 @@ mod tests {
         let mut bad = Mock::new(&[], &[], &["Mouse"], &log);
         bad.fail = true;
         let f: Vec<Box<dyn CommandParser>> = vec![Box::new(bad)];
-        let err = expect_err(parse_commands_with("ENDIF-ish unknown\nMouse : 1 : 2 : Click\n", &f));
+        let err = expect_err(parse_commands_with(
+            "ENDIF-ish unknown\nMouse : 1 : 2 : Click\n",
+            &f,
+        ));
         assert_eq!(err.line, 2);
         assert_eq!(err.line_text, "Mouse : 1 : 2 : Click");
         assert_eq!(err.message, "mock int.Parse failure");
@@ -775,7 +896,10 @@ mod tests {
         let parsed = parse_line("250 : GOTO : loop", &f).unwrap();
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].play_macro_file, None);
-        assert_eq!(dump(&log), vec!["fields:DELAY:DELAY|250", "fields:GOTO:GOTO|loop"]);
+        assert_eq!(
+            dump(&log),
+            vec!["fields:DELAY:DELAY|250", "fields:GOTO:GOTO|loop"]
+        );
     }
 
     #[test]
@@ -792,7 +916,9 @@ mod tests {
         let f = std_factories(&log);
         // CreateFromCommandString does NOT strip `<int> : ` prefixes —
         // `100 : GOTO : x` is just fields [`100`, `GOTO`, `x`] -> unknown.
-        assert!(parse_command_string("100 : GOTO : x", &f).unwrap().is_none());
+        assert!(parse_command_string("100 : GOTO : x", &f)
+            .unwrap()
+            .is_none());
         let p = parse_command_string("GOTO : x", &f).unwrap().unwrap();
         assert_eq!(p.play_macro_file, None);
         assert_eq!(dump(&log), vec!["fields:GOTO:GOTO|x"]);
@@ -808,7 +934,10 @@ mod tests {
         // `\r` is trimmed; `DELAY : 5` still parses as a field command.
         let cmds = parse_multiline_with("100 : GOTO : x\nGOTO : y\r\nDELAY : 5\n", &f).unwrap();
         assert_eq!(cmds.len(), 2);
-        assert_eq!(dump(&log), vec!["fields:GOTO:GOTO|y", "fields:DELAY:DELAY|5"]);
+        assert_eq!(
+            dump(&log),
+            vec!["fields:GOTO:GOTO|y", "fields:DELAY:DELAY|5"]
+        );
     }
 
     #[test]

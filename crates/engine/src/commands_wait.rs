@@ -12,7 +12,7 @@ use crate::command::{
     hotkey_string, is_integer, pause_execution, CommandContext, CommandKind, ItemColor,
     MacroCommand, RepeatState,
 };
-use crate::host::{PlaybackHost, PlatformHost};
+use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::HotkeyModifiers;
 
 /// Port of `RepeatCommand`. Runtime loop state lives in `RepeatState` on
@@ -227,10 +227,8 @@ impl MacroCommand for WaitForUserCommand {
         // abort/pause hotkeys are restored by ResumePlayWaitForUser.
         if !self.wait_for_anything {
             ctx.host.unregister_hotkey(self.key, self.modifiers);
-            ctx.host.unregister_hotkey(
-                ctx.settings.abort_play_key,
-                ctx.settings.abort_play_key_mod,
-            );
+            ctx.host
+                .unregister_hotkey(ctx.settings.abort_play_key, ctx.settings.abort_play_key_mod);
         }
         // C# calls PauseExecution(100) without a playback host: no stop check.
         pause_execution(100, 0, None);
@@ -261,10 +259,7 @@ impl MacroCommand for WaitForUserCommand {
     fn to_line(&self) -> String {
         format!(
             "WAIT FOR USER : {} : {} : {} : {}",
-            self.key,
-            self.modifiers.0,
-            self.wait_for_anything as i32,
-            self.pause_in_milliseconds
+            self.key, self.modifiers.0, self.wait_for_anything as i32, self.pause_in_milliseconds
         )
     }
 }
@@ -420,10 +415,7 @@ impl MacroCommand for WaitForProcessCommand {
     }
 
     fn describe(&self) -> Vec<String> {
-        vec![
-            "WAIT FOR PROCESS".to_string(),
-            self.process_name.clone(),
-        ]
+        vec!["WAIT FOR PROCESS".to_string(), self.process_name.clone()]
     }
 
     fn to_line(&self) -> String {
@@ -541,14 +533,16 @@ mod tests {
             &mut self,
             on_input: Box<dyn FnMut() + Send>,
         ) -> Option<Box<dyn InputWatch>> {
-            self.watch_any_input_calls.set(self.watch_any_input_calls.get() + 1);
+            self.watch_any_input_calls
+                .set(self.watch_any_input_calls.get() + 1);
             let mut on_input = on_input;
             on_input();
             Some(Box::new(()))
         }
 
         fn window_exists(&self, _title: &str, treat_as_regex: bool) -> bool {
-            self.window_exists_calls.set(self.window_exists_calls.get() + 1);
+            self.window_exists_calls
+                .set(self.window_exists_calls.get() + 1);
             self.last_window_regex.set(treat_as_regex);
             self.window_exists_result
         }
@@ -561,7 +555,8 @@ mod tests {
 
         fn is_wait_cursor(&self) -> bool {
             if self.wait_cursor_remaining.get() > 0 {
-                self.wait_cursor_remaining.set(self.wait_cursor_remaining.get() - 1);
+                self.wait_cursor_remaining
+                    .set(self.wait_cursor_remaining.get() - 1);
                 true
             } else {
                 false
@@ -728,10 +723,7 @@ mod tests {
         cmd.set_random_number_repeats(true);
         cmd.repeat_count = 4; // set after the mode flag: the setter zeroes it
         cmd.random_repeats_upper_limit = 9;
-        assert_eq!(
-            cmd.to_line(),
-            "REPEAT : 4 : 0 : 0 : a : b : 1 : 9"
-        );
+        assert_eq!(cmd.to_line(), "REPEAT : 4 : 0 : 0 : a : b : 1 : 9");
     }
 
     #[test]
@@ -758,7 +750,10 @@ mod tests {
 
         let registered = f.host.registered.borrow();
         assert_eq!(registered.len(), 2);
-        assert_eq!(registered[0], (88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL));
+        assert_eq!(
+            registered[0],
+            (88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL)
+        );
         assert_eq!(
             registered[1],
             (f.settings.abort_play_key, f.settings.abort_play_key_mod)
@@ -767,7 +762,10 @@ mod tests {
 
         let unregistered = f.host.unregistered.borrow();
         assert_eq!(unregistered.len(), 2);
-        assert_eq!(unregistered[0], (88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL));
+        assert_eq!(
+            unregistered[0],
+            (88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL)
+        );
         assert_eq!(
             unregistered[1],
             (f.settings.abort_play_key, f.settings.abort_play_key_mod)
@@ -911,10 +909,7 @@ mod tests {
         win.exists = false;
         win.pause_in_milliseconds = 250;
         win.treat_as_regex = true;
-        assert_eq!(
-            win.to_line(),
-            "WAIT FOR : a :: b : disappear : 250 : 1"
-        );
+        assert_eq!(win.to_line(), "WAIT FOR : a :: b : disappear : 250 : 1");
 
         let mut proc = WaitForProcessCommand::new();
         proc.process_name = "chrome.exe".to_string();

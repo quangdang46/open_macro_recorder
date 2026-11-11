@@ -128,10 +128,7 @@ impl MacroCommandsCollection {
             .lock()
             .ok()
             .and_then(|c| c.label_name().map(str::to_string));
-        let play_macro_path = command
-            .lock()
-            .ok()
-            .and_then(|c| c.play_macro_path());
+        let play_macro_path = command.lock().ok().and_then(|c| c.play_macro_path());
 
         if let Some(name) = label_name {
             // C# `LabelCommands.Add` throws ArgumentException on a duplicate
@@ -288,7 +285,11 @@ impl MacroCommandsCollection {
     /// i.e. everything from the start through the cursor INCLUSIVE. Pass
     /// that cursor index here.
     pub fn take(&self, cursor_index: usize) -> Vec<SharedCommand> {
-        self.commands.iter().take(cursor_index + 1).cloned().collect()
+        self.commands
+            .iter()
+            .take(cursor_index + 1)
+            .cloned()
+            .collect()
     }
 
     /// Single command at the cursor for `PlayAtCursorStep`
@@ -343,15 +344,21 @@ mod tests {
     }
 
     fn label(name: &str) -> SharedCommand {
-        Arc::new(Mutex::new(LabelCommand { label_name: name.to_string() }))
+        Arc::new(Mutex::new(LabelCommand {
+            label_name: name.to_string(),
+        }))
     }
 
     fn goto(name: &str) -> SharedCommand {
-        Arc::new(Mutex::new(GotoCommand { label_name: name.to_string() }))
+        Arc::new(Mutex::new(GotoCommand {
+            label_name: name.to_string(),
+        }))
     }
 
     fn play(path: &str) -> SharedCommand {
-        Arc::new(Mutex::new(PlayMacroCommand { filename: path.to_string() }))
+        Arc::new(Mutex::new(PlayMacroCommand {
+            filename: path.to_string(),
+        }))
     }
 
     /// Parser returning canned command lists keyed by path (missing path ->
@@ -413,9 +420,13 @@ mod tests {
         let mut c = MacroCommandsCollection::new();
         c.set_parser(parser(&[(
             "child.mcr",
-            vec![label("inner"), goto("inner"), Arc::new(Mutex::new(CommentCommand {
-                text: "hi".to_string(),
-            }))],
+            vec![
+                label("inner"),
+                goto("inner"),
+                Arc::new(Mutex::new(CommentCommand {
+                    text: "hi".to_string(),
+                })),
+            ],
         )]));
         c.add(label("top"));
         c.add(play("child.mcr"));
@@ -546,11 +557,10 @@ mod tests {
         let mut c = MacroCommandsCollection::new();
         c.add(label("start"));
         c.add(goto("start"));
-        c.add(Arc::new(Mutex::new(CommentCommand { text: "t".to_string() })));
-        assert_eq!(
-            c.to_lines(),
-            "LABEL : start\nGOTO : start\nCOMMENT : t\n"
-        );
+        c.add(Arc::new(Mutex::new(CommentCommand {
+            text: "t".to_string(),
+        })));
+        assert_eq!(c.to_lines(), "LABEL : start\nGOTO : start\nCOMMENT : t\n");
     }
 
     #[test]
@@ -575,6 +585,8 @@ mod tests {
         });
         let cmds = p.parse_file("tests/fixtures/mcr/playmacro_child.mcr");
         assert_eq!(cmds.len(), 3);
-        assert!(p.parse_file("tests/fixtures/mcr/does_not_exist.mcr").is_empty());
+        assert!(p
+            .parse_file("tests/fixtures/mcr/does_not_exist.mcr")
+            .is_empty());
     }
 }

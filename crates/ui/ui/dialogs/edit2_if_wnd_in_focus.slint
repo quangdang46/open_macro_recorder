@@ -1,0 +1,58 @@
+// EditIfWndInFocusForm — port of EditIfWndInFocusForm.cs (BaseEditIfForm).
+// IF Window In Focus: title dropdown, wildcard NOTE, regex cb, help+Test.
+import { EditDialogBase, DlgButton, DlgCheckBox, EditableCombo } from "../edit_dialog_base.slint";
+
+export component EditIfWndInFocusForm inherits EditDialogBase {
+    title-text: "Checks if the foreground window has the specified caption.";
+    show-if-chrome: true;
+
+    in property <[string]> window-titles: [];
+    in-out property <string> window-title-text;
+    in-out property <bool> treat-as-regex: false;
+
+    callback refresh-list();
+
+    // label1 "Window title:" @13,132
+    Text {
+        x: 13px;
+        y: 132px;
+        text: "Window title:";
+    }
+
+    // label2 wildcard NOTE @84,153 (ControlDarkDark, 2 lines)
+    Text {
+        x: 84px;
+        y: 153px;
+        width: 326px;
+        height: 26px;
+        text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
+        color: #404040;
+    }
+
+    // cbTreatAsRegex @91,226
+    regex-cb := DlgCheckBox {
+        x: 91px;
+        y: 226px;
+        text: "Treat the above as a Regular Expression (for advanced users)";
+        checked <=> root.treat-as-regex;
+    }
+
+    // btnRefresh "refresh" @417,127 75x22 (C# height 22)
+    DlgButton {
+        x: 417px;
+        y: 127px;
+        width: 75px;
+        height: 23px;
+        text: "refresh";
+        clicked => { root.refresh-list(); }
+    }
+
+    // cmbWindows @87,129 324x21 — declared last so the dropdown overlays.
+    windows-combo := EditableCombo {
+        x: 87px;
+        y: 129px;
+        width: 324px;
+        values: root.window-titles;
+        text <=> root.window-title-text;
+    }
+}

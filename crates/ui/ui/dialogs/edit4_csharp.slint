@@ -1,0 +1,74 @@
+// EditCSharpForm — port of EditForms/EditCSharpForm.cs.
+// RUN C# command editor. Unlike the other edit dialogs this one is a large
+// sizable form (ClientSize 756x577, MinimumSize 769x607 incl. chrome,
+// FormBorderStyle=SizableToolWindow, ShowIcon=false) and does NOT use the
+// 504x375 BaseEditForm metrics for its buttons — OK/Cancel are anchored
+// bottom-right (designer offsets: OK right-margin 93px, Cancel 12px,
+// bottom margin 12px from the 504x375 reference).
+
+import { DlgEdit, DlgButton } from "../edit_dialog_base.slint";
+
+export component EditCSharpForm inherits Window {
+    width: 756px;
+    height: 577px;
+    min-width: 756px;
+    min-height: 577px;
+    default-font-size: 11px;
+    background: #f0f0f0;
+    title: "Edit selected command";
+
+    // CSharpCode (multiline, accepts tabs in WinForms — Slint TextInput has
+    // no tab insertion, noted as a divergence).
+    in-out property <string> code: "";
+
+    // lblTitle at (12,9) — "Execute the following C#-code".
+    Text {
+        x: 12px;
+        y: 9px;
+        text: "Execute the following C#-code";
+        color: #000000;
+    }
+
+    // txCSharpCode at (22,38,714x404), multiline + vertical scrollbar.
+    DlgEdit {
+        x: 22px;
+        y: 38px;
+        width: 714px;
+        height: 404px;
+        single-line: false;
+        text <=> root.code;
+    }
+
+    // label1 at (18,449) — verbatim "contan" typo preserved.
+    Text {
+        x: 18px;
+        y: 449px;
+        width: 660px;
+        text: "IMPORTANT: This code MUST contan a class named \"Program\" with a static method \"Main\".";
+        color: #000000;
+        wrap: word-wrap;
+    }
+
+    // btnOk / btnCancel anchored Bottom|Right (AnchorStyles 10):
+    // reference 504x375 positions (336,340)/(417,340) 75x23 -> recomputed
+    // for the 756x577 client: OK (588,542), Cancel (669,542).
+    DlgButton {
+        x: 588px;
+        y: 542px;
+        width: 75px;
+        height: 23px;
+        text: "OK";
+        clicked => { root.ok(); }
+    }
+    DlgButton {
+        x: 669px;
+        y: 542px;
+        width: 75px;
+        height: 23px;
+        text: "Cancel";
+        clicked => { root.cancel(); }
+    }
+
+    callback ok();
+    callback cancel();
+}

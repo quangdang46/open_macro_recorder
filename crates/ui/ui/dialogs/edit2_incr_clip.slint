@@ -1,0 +1,23 @@
+// EditIncrClipForm — port of EditIncrClipForm.cs.
+// Increment Clipboard: single numeric field (may be negative).
+import { EditDialogBase, DlgEdit } from "../edit_dialog_base.slint";
+
+export component EditIncrClipForm inherits EditDialogBase {
+    title-text: "This command increments clipboard by a specified value\n(works only if clipboard contains a numeric integer value)";
+
+    in-out property <string> value-text;
+
+    // label1 "Increment by (can be negative):" @12,96 + nValue @175,94 120x20
+    Text {
+        x: 12px;
+        y: 96px;
+        text: "Increment by (can be negative):";
+    }
+    value-edit := DlgEdit {
+        x: 175px;
+        y: 94px;
+        width: 120px;
+        text <=> root.value-text;
+        input-type: InputType.decimal;
+    }
+}

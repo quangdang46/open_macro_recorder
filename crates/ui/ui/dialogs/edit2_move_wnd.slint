@@ -1,0 +1,172 @@
+// EditMoveWndForm — port of EditMoveWndForm.cs.
+// Move/resize Window: title dropdown + regex cb + "Move window to" group
+// (X/Y/Width/Height enabled only for Normal state) + Maximize/Minimize/
+// Normal radios + "Get current size from "<45chars>"" button.
+//
+// get-size-text mirrors btnGetWndPos.Text which C# rebuilds on
+// cmbWindows_SelectedIndexChanged ('Get current size from "<first 45 chars>"').
+import { EditDialogBase, GroupBoxPanel, DlgEdit, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
+
+export component EditMoveWndForm inherits EditDialogBase {
+    title-text: "Macro recorder will attempt to move/resize a window with the specified title";
+
+    in property <[string]> window-titles: [];
+    in-out property <string> window-title-text;
+    in-out property <bool> treat-as-regex: false;
+    in-out property <int> window-state: 2;   // 0 maximize, 1 minimize, 2 normal
+    in-out property <string> x-text;
+    in-out property <string> y-text;
+    in-out property <string> width-text;
+    in-out property <string> height-text;
+    in property <string> get-size-text: "Get current size from \"\"";
+
+    callback refresh-list();
+    callback get-size();
+
+    private property <bool> normal-state: root.window-state == 2;
+
+    // label1 "Window title:" @12,69
+    Text {
+        x: 12px;
+        y: 69px;
+        text: "Window title:";
+    }
+
+    // label2 wildcard NOTE @83,90 (ControlDarkDark, 2 lines)
+    Text {
+        x: 83px;
+        y: 90px;
+        width: 326px;
+        height: 26px;
+        text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
+        color: #404040;
+    }
+
+    // cbTreatAsRegex @86,135
+    regex-cb := DlgCheckBox {
+        x: 86px;
+        y: 135px;
+        text: "Treat the above as a Regular Expression (for advanced users)";
+        checked <=> root.treat-as-regex;
+    }
+
+    // groupBox1 "Move window to" @12,194 480x140
+    grp := GroupBoxPanel {
+        x: 12px;
+        y: 194px;
+        width: 480px;
+        height: 140px;
+        title: "Move window to";
+
+        // label3 "X:" @6,21 + numX @29,19 50x20
+        // label4 "Y:" @6,47 + numY @29,45
+        // label5 "Width:" @114,21 + numWidth @161,19
+        // label6 "Height:" @114,47 + numHeight @161,45
+        // (all four NumericUpDowns enabled only when rbNormal — C#
+        // rbMaximize_CheckedChanged chain)
+        Text {
+            x: 6px;
+            y: 21px;
+            text: "X:";
+        }
+        x-edit := DlgEdit {
+            x: 29px;
+            y: 19px;
+            width: 50px;
+            text <=> root.x-text;
+            input-type: InputType.decimal;
+            enabled: root.normal-state;
+        }
+        Text {
+            x: 6px;
+            y: 47px;
+            text: "Y:";
+        }
+        y-edit := DlgEdit {
+            x: 29px;
+            y: 45px;
+            width: 50px;
+            text <=> root.y-text;
+            input-type: InputType.decimal;
+            enabled: root.normal-state;
+        }
+        Text {
+            x: 114px;
+            y: 21px;
+            text: "Width:";
+        }
+        w-edit := DlgEdit {
+            x: 161px;
+            y: 19px;
+            width: 50px;
+            text <=> root.width-text;
+            input-type: InputType.decimal;
+            enabled: root.normal-state;
+        }
+        Text {
+            x: 114px;
+            y: 47px;
+            text: "Height:";
+        }
+        h-edit := DlgEdit {
+            x: 161px;
+            y: 45px;
+            width: 50px;
+            text <=> root.height-text;
+            input-type: InputType.decimal;
+            enabled: root.normal-state;
+        }
+
+        // rbMaximize @271,17 / rbMinimize @271,40 / rbNormal @271,64
+        rb-maximize := DlgRadioButton {
+            x: 271px;
+            y: 17px;
+            text: "Maximize";
+            checked: root.window-state == 0;
+            clicked => { root.window-state = 0; }
+        }
+        rb-minimize := DlgRadioButton {
+            x: 271px;
+            y: 40px;
+            text: "Minimize";
+            checked: root.window-state == 1;
+            clicked => { root.window-state = 1; }
+        }
+        rb-normal := DlgRadioButton {
+            x: 271px;
+            y: 64px;
+            text: "Normal";
+            checked: root.window-state == 2;
+            clicked => { root.window-state = 2; }
+        }
+
+        // btnGetWndPos @3,101 468x23 — label is dynamic (get-size-text)
+        DlgButton {
+            x: 3px;
+            y: 101px;
+            width: 468px;
+            height: 23px;
+            text: root.get-size-text;
+            clicked => { root.get-size(); }
+        }
+    }
+
+    // btnRefresh "refresh" @417,64 75x23
+    DlgButton {
+        x: 417px;
+        y: 64px;
+        width: 75px;
+        height: 23px;
+        text: "refresh";
+        clicked => { root.refresh-list(); }
+    }
+
+    // cmbWindows @86,66 324x21 — declared last so the dropdown overlays.
+    windows-combo := EditableCombo {
+        x: 86px;
+        y: 66px;
+        width: 324px;
+        values: root.window-titles;
+        text <=> root.window-title-text;
+    }
+}

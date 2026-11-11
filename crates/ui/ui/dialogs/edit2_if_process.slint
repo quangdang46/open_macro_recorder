@@ -1,0 +1,59 @@
+// EditIfProcessForm — port of EditIfProcessForm.cs (BaseEditIfForm).
+// IF Process Exists: process-name dropdown, wildcard NOTE, regex cb,
+// help link + Test button.
+import { EditDialogBase, DlgButton, DlgCheckBox, EditableCombo } from "../edit_dialog_base.slint";
+
+export component EditIfProcessForm inherits EditDialogBase {
+    title-text: "Checks if a process exists.\nIf it does, the IF Statement evaluates to TRUE, otherwise FALSE.";
+    show-if-chrome: true;
+
+    in property <[string]> process-names: [];
+    in-out property <string> process-name-text;
+    in-out property <bool> treat-as-regex: false;
+
+    callback refresh-list();
+
+    // label1 "Process name:" @12,146
+    Text {
+        x: 12px;
+        y: 146px;
+        text: "Process name:";
+    }
+
+    // label2 wildcard NOTE @92,167 (ControlDarkDark, 2 lines)
+    Text {
+        x: 92px;
+        y: 167px;
+        width: 326px;
+        height: 26px;
+        text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
+        color: #404040;
+    }
+
+    // cbTreatAsRegex @95,218
+    regex-cb := DlgCheckBox {
+        x: 95px;
+        y: 218px;
+        text: "Treat the above as a Regular Expression (for advanced users)";
+        checked <=> root.treat-as-regex;
+    }
+
+    // btnRefresh "refresh" @417,141 75x23
+    DlgButton {
+        x: 417px;
+        y: 141px;
+        width: 75px;
+        height: 23px;
+        text: "refresh";
+        clicked => { root.refresh-list(); }
+    }
+
+    // cmbProcesses @95,143 316x21 — declared last so the dropdown overlays.
+    processes-combo := EditableCombo {
+        x: 95px;
+        y: 143px;
+        width: 316px;
+        values: root.process-names;
+        text <=> root.process-name-text;
+    }
+}

@@ -35,7 +35,11 @@ fn if_process(ok: bool, ctx: &CommandContext) -> Option<usize> {
 }
 
 fn flag(b: bool) -> &'static str {
-    if b { "1" } else { "0" }
+    if b {
+        "1"
+    } else {
+        "0"
+    }
 }
 
 // ---------- IF MESSAGE ----------
@@ -167,7 +171,8 @@ impl MacroCommand for IfClipboardCommand {
             ClipboardCompareType::GreaterThan => {
                 is_numeric(&text)
                     && is_numeric(&self.compared_text)
-                    && text.parse::<f64>().unwrap_or(0.0) > self.compared_text.parse::<f64>().unwrap_or(0.0)
+                    && text.parse::<f64>().unwrap_or(0.0)
+                        > self.compared_text.parse::<f64>().unwrap_or(0.0)
             }
         };
         let ok = if self.not_equals { !flag } else { flag };
@@ -202,7 +207,9 @@ pub struct IfWindowExistsCommand {
 
 impl MacroCommand for IfWindowExistsCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        let ok = ctx.host.window_exists(&self.window_name, self.treat_as_regex);
+        let ok = ctx
+            .host
+            .window_exists(&self.window_name, self.treat_as_regex);
         if_process(ok, ctx)
     }
     fn command_name(&self) -> &'static str {
@@ -288,7 +295,9 @@ impl MacroCommand for IfProcessExistsCommand {
         // NOTE: C# falls back to a `ps` scan when Host.ProcessExists is null;
         // the PlatformHost trait cannot express "unsupported", so hosts that
         // don't implement process_exists report false (see bead report).
-        let ok = ctx.host.process_exists(&self.process_name, self.treat_as_regex);
+        let ok = ctx
+            .host
+            .process_exists(&self.process_name, self.treat_as_regex);
         if_process(ok, ctx)
     }
     fn command_name(&self) -> &'static str {
@@ -299,7 +308,10 @@ impl MacroCommand for IfProcessExistsCommand {
     }
     fn to_line(&self) -> String {
         // C# quirk kept verbatim: ToString drops the TreatAsRegex flag.
-        format!("IF PROCESS EXISTS : {}", self.process_name.replace(" : ", " :: "))
+        format!(
+            "IF PROCESS EXISTS : {}",
+            self.process_name.replace(" : ", " :: ")
+        )
     }
     fn kind(&self) -> CommandKind {
         CommandKind::If
@@ -331,7 +343,10 @@ impl MacroCommand for IfCurIterCommand {
         "IF ITERATION EQUALS"
     }
     fn describe(&self) -> Vec<String> {
-        vec!["IF ITERATION".to_string(), self.iteration_number.to_string()]
+        vec![
+            "IF ITERATION".to_string(),
+            self.iteration_number.to_string(),
+        ]
     }
     fn to_line(&self) -> String {
         format!(
@@ -365,7 +380,11 @@ impl MacroCommand for IfPixelColorCommand {
             None => false,
             Some(c) => {
                 let flag = self.color == c;
-                if self.not_equals { !flag } else { flag }
+                if self.not_equals {
+                    !flag
+                } else {
+                    flag
+                }
             }
         };
         if_process(ok, ctx)
@@ -545,7 +564,11 @@ impl IfImageCommand {
                 set_cursor_to_match(f, region, ctx.host);
             }
         }
-        if self.not_found { !flag } else { flag }
+        if self.not_found {
+            !flag
+        } else {
+            flag
+        }
     }
 }
 
@@ -555,7 +578,7 @@ impl IfImageCommand {
 mod tests {
     use super::*;
     use crate::command::{RepeatState, SharedCommand};
-    use crate::host::{PlaybackHost, PlatformHost, ScreenCaptureRgb24};
+    use crate::host::{PlatformHost, PlaybackHost, ScreenCaptureRgb24};
     use crate::settings::Settings;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -688,7 +711,11 @@ mod tests {
 
     // IF + ELSE + ENDIF layout: [0]=IF, [1]=ELSE, [2]=ENDIF.
     fn if_layout() -> Vec<SharedCommand> {
-        vec![cmd(CommandKind::If), cmd(CommandKind::Else), cmd(CommandKind::EndIf)]
+        vec![
+            cmd(CommandKind::If),
+            cmd(CommandKind::Else),
+            cmd(CommandKind::EndIf),
+        ]
     }
 
     #[test]
@@ -697,14 +724,33 @@ mod tests {
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
         let mut host = MockHost::default();
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: true };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: true,
+        };
         let settings = Settings::default();
-        let mut c = IfMessageCommand { message_text: "hi".into() };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut c = IfMessageCommand {
+            message_text: "hi".into(),
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
 
         playback.confirm = false;
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
     }
 
@@ -716,11 +762,36 @@ mod tests {
 
         let cases: Vec<(Option<String>, ClipboardCompareType, bool, bool)> = vec![
             // (clipboard, compare_type, not_equals, expect_true_branch)
-            (Some("hello".into()), ClipboardCompareType::Equals, false, true),
-            (Some("hello".into()), ClipboardCompareType::Equals, true, false),
-            (Some("say hello world".into()), ClipboardCompareType::Contains, false, true),
-            (Some("5".into()), ClipboardCompareType::GreaterThan, false, true), // 5 > 3
-            (Some("2".into()), ClipboardCompareType::GreaterThan, false, false),
+            (
+                Some("hello".into()),
+                ClipboardCompareType::Equals,
+                false,
+                true,
+            ),
+            (
+                Some("hello".into()),
+                ClipboardCompareType::Equals,
+                true,
+                false,
+            ),
+            (
+                Some("say hello world".into()),
+                ClipboardCompareType::Contains,
+                false,
+                true,
+            ),
+            (
+                Some("5".into()),
+                ClipboardCompareType::GreaterThan,
+                false,
+                true,
+            ), // 5 > 3
+            (
+                Some("2".into()),
+                ClipboardCompareType::GreaterThan,
+                false,
+                false,
+            ),
             (Some("".into()), ClipboardCompareType::Empty, false, true),
             (None, ClipboardCompareType::Empty, false, true),
             // Empty + NOTEquals inverts: "x" is not empty -> condition true.
@@ -728,8 +799,14 @@ mod tests {
         ];
         for (clip, ct, ne, expect_true_branch) in cases {
             let mut repeaters = Vec::new();
-            let mut host = MockHost { clipboard: clip, ..Default::default() };
-            let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: false };
+            let mut host = MockHost {
+                clipboard: clip,
+                ..Default::default()
+            };
+            let mut playback = MockPlayback {
+                stopped: AtomicBool::new(false),
+                confirm: false,
+            };
             let mut c = IfClipboardCommand {
                 compared_text: "3".into(),
                 contains: false,
@@ -741,7 +818,14 @@ mod tests {
             } else if ct == ClipboardCompareType::Equals {
                 c.compared_text = "hello".into();
             }
-            let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+            let parts = base_parts(
+                &commands,
+                &labels,
+                &mut repeaters,
+                &mut host,
+                &mut playback,
+                &settings,
+            );
             let got = run(0, parts, |cx| c.process(cx));
             assert_eq!(got.is_none(), expect_true_branch, "case {:?} {:?}", ct, ne);
             assert_eq!(got, if expect_true_branch { None } else { Some(1) });
@@ -753,31 +837,86 @@ mod tests {
         let commands = if_layout();
         let labels = HashMap::new();
         let mut host = MockHost::default();
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: false };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
         let settings = Settings::default();
 
         // Empty repeater stack -> false -> jump to ELSE.
         let mut repeaters = Vec::new();
-        let mut c = IfCurIterCommand { iteration_number: 2, mod_flag: false };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut c = IfCurIterCommand {
+            iteration_number: 2,
+            mod_flag: false,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
 
         // iteration counts 0-based; +1 == n.
-        let mut repeaters = vec![RepeatState { command_index: 0, repeat_count: 3, iteration: 1 }];
-        let mut c = IfCurIterCommand { iteration_number: 2, mod_flag: false };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut repeaters = vec![RepeatState {
+            command_index: 0,
+            repeat_count: 3,
+            iteration: 1,
+        }];
+        let mut c = IfCurIterCommand {
+            iteration_number: 2,
+            mod_flag: false,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
 
         // MOD: (iter+1) % n == 0 -> iter=2, n=3 -> 3%3==0 true.
-        let mut repeaters = vec![RepeatState { command_index: 0, repeat_count: 3, iteration: 2 }];
-        let mut c = IfCurIterCommand { iteration_number: 3, mod_flag: true };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut repeaters = vec![RepeatState {
+            command_index: 0,
+            repeat_count: 3,
+            iteration: 2,
+        }];
+        let mut c = IfCurIterCommand {
+            iteration_number: 3,
+            mod_flag: true,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
 
         // MOD miss: iter=1, n=3 -> 2%3 != 0.
-        let mut repeaters = vec![RepeatState { command_index: 0, repeat_count: 3, iteration: 1 }];
-        let mut c = IfCurIterCommand { iteration_number: 3, mod_flag: true };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut repeaters = vec![RepeatState {
+            command_index: 0,
+            repeat_count: 3,
+            iteration: 1,
+        }];
+        let mut c = IfCurIterCommand {
+            iteration_number: 3,
+            mod_flag: true,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
     }
 
@@ -789,31 +928,86 @@ mod tests {
 
         // Exact match.
         let mut repeaters = Vec::new();
-        let mut host = MockHost { fg_title: Some("Notepad".into()), ..Default::default() };
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: false };
-        let mut c = IfWindowInFocusCommand { window_name: "Notepad".into(), treat_as_regex: false };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut host = MockHost {
+            fg_title: Some("Notepad".into()),
+            ..Default::default()
+        };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
+        let mut c = IfWindowInFocusCommand {
+            window_name: "Notepad".into(),
+            treat_as_regex: false,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
 
         // Like() wildcard fallback.
         let mut repeaters = Vec::new();
-        let mut host = MockHost { fg_title: Some("Untitled - Notepad".into()), ..Default::default() };
-        let mut c = IfWindowInFocusCommand { window_name: "*notepad".into(), treat_as_regex: false };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut host = MockHost {
+            fg_title: Some("Untitled - Notepad".into()),
+            ..Default::default()
+        };
+        let mut c = IfWindowInFocusCommand {
+            window_name: "*notepad".into(),
+            treat_as_regex: false,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
 
         // Regex, case-insensitive.
         let mut repeaters = Vec::new();
-        let mut host = MockHost { fg_title: Some("My Document - Editor".into()), ..Default::default() };
-        let mut c = IfWindowInFocusCommand { window_name: "document.*editor".into(), treat_as_regex: true };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut host = MockHost {
+            fg_title: Some("My Document - Editor".into()),
+            ..Default::default()
+        };
+        let mut c = IfWindowInFocusCommand {
+            window_name: "document.*editor".into(),
+            treat_as_regex: true,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
 
         // No foreground title -> false.
         let mut repeaters = Vec::new();
-        let mut host = MockHost { fg_title: None, ..Default::default() };
-        let mut c = IfWindowInFocusCommand { window_name: "x".into(), treat_as_regex: false };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut host = MockHost {
+            fg_title: None,
+            ..Default::default()
+        };
+        let mut c = IfWindowInFocusCommand {
+            window_name: "x".into(),
+            treat_as_regex: false,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
     }
 
@@ -824,23 +1018,71 @@ mod tests {
         let settings = Settings::default();
 
         let mut repeaters = Vec::new();
-        let mut host = MockHost { pixel: Some(0x00FF00), ..Default::default() };
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: false };
-        let mut c = IfPixelColorCommand { relative_coordinates: false, x: 1, y: 2, color: 0x00FF00, not_equals: false };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut host = MockHost {
+            pixel: Some(0x00FF00),
+            ..Default::default()
+        };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
+        let mut c = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 1,
+            y: 2,
+            color: 0x00FF00,
+            not_equals: false,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
 
         let mut repeaters = Vec::new();
-        let mut host = MockHost { pixel: Some(0x00FF00), ..Default::default() };
-        let mut c = IfPixelColorCommand { relative_coordinates: true, x: 1, y: 2, color: 0xFF0000, not_equals: true };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut host = MockHost {
+            pixel: Some(0x00FF00),
+            ..Default::default()
+        };
+        let mut c = IfPixelColorCommand {
+            relative_coordinates: true,
+            x: 1,
+            y: 2,
+            color: 0xFF0000,
+            not_equals: true,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
 
         // No pixel available -> false.
         let mut repeaters = Vec::new();
         let mut host = MockHost::default();
-        let mut c = IfPixelColorCommand { relative_coordinates: false, x: 0, y: 0, color: 0, not_equals: false };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut c = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 0,
+            y: 0,
+            color: 0,
+            not_equals: false,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
     }
 
@@ -850,25 +1092,37 @@ mod tests {
         let labels = HashMap::new();
         let settings = Settings::default();
         // 2x2 capture: pixels at (0,0)=red,(1,0)=green,(0,1)=blue,(1,1)=white.
-        let rgb = vec![
-            0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF,
-        ];
+        let rgb = vec![0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
 
         let mut repeaters = Vec::new();
         let mut host = MockHost {
             width: 2,
             height: 2,
-            capture: Some(ScreenCaptureRgb24 { width: 2, height: 2, rgb24: rgb.clone() }),
+            capture: Some(ScreenCaptureRgb24 {
+                width: 2,
+                height: 2,
+                rgb24: rgb.clone(),
+            }),
             ..Default::default()
         };
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: false };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
         let mut c = IfPixelFoundCommand {
             color: 0x0000FF,
             foreground_window_only: false,
             search_in_rect: false,
             rectangle_to_search_in: Rect::EMPTY,
         };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
 
         // Absent color -> jump.
@@ -876,7 +1130,11 @@ mod tests {
         let mut host = MockHost {
             width: 2,
             height: 2,
-            capture: Some(ScreenCaptureRgb24 { width: 2, height: 2, rgb24: rgb }),
+            capture: Some(ScreenCaptureRgb24 {
+                width: 2,
+                height: 2,
+                rgb24: rgb,
+            }),
             ..Default::default()
         };
         let mut c = IfPixelFoundCommand {
@@ -885,7 +1143,14 @@ mod tests {
             search_in_rect: false,
             rectangle_to_search_in: Rect::EMPTY,
         };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
     }
 
@@ -904,22 +1169,44 @@ mod tests {
         ];
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
-        let mut host = MockHost { window_exists: false, ..Default::default() };
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: false };
+        let mut host = MockHost {
+            window_exists: false,
+            ..Default::default()
+        };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
         let settings = Settings::default();
-        let mut c = IfWindowExistsCommand { window_name: "nope".into(), treat_as_regex: false };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let mut c = IfWindowExistsCommand {
+            window_name: "nope".into(),
+            treat_as_regex: false,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(4));
     }
 
     #[test]
     fn to_line_formats_match_csharp() {
         assert_eq!(
-            IfMessageCommand { message_text: "a : b\nc".into() }.to_line(),
+            IfMessageCommand {
+                message_text: "a : b\nc".into()
+            }
+            .to_line(),
             "IF MESSAGE : a :: b{#crlf#}c"
         );
         assert_eq!(
-            IfFileExistsCommand { filename: "C:\\x\\*.txt".into() }.to_line(),
+            IfFileExistsCommand {
+                filename: "C:\\x\\*.txt".into()
+            }
+            .to_line(),
             "IF FILE EXISTS : C:\\x\\*.txt"
         );
         assert_eq!(
@@ -933,24 +1220,47 @@ mod tests {
             "IF CLIPBOARD EQUALS : hi :: there : 1 : 1"
         );
         assert_eq!(
-            IfWindowExistsCommand { window_name: "w".into(), treat_as_regex: true }.to_line(),
+            IfWindowExistsCommand {
+                window_name: "w".into(),
+                treat_as_regex: true
+            }
+            .to_line(),
             "IF WINDOW EXISTS : w : 1"
         );
         assert_eq!(
-            IfWindowInFocusCommand { window_name: "a : b".into(), treat_as_regex: false }.to_line(),
+            IfWindowInFocusCommand {
+                window_name: "a : b".into(),
+                treat_as_regex: false
+            }
+            .to_line(),
             "IF WINDOW IN FOCUS : a :: b : 0"
         );
         // C# quirk: no regex flag on the line.
         assert_eq!(
-            IfProcessExistsCommand { process_name: "p : q".into(), treat_as_regex: true }.to_line(),
+            IfProcessExistsCommand {
+                process_name: "p : q".into(),
+                treat_as_regex: true
+            }
+            .to_line(),
             "IF PROCESS EXISTS : p :: q"
         );
         assert_eq!(
-            IfCurIterCommand { iteration_number: 3, mod_flag: true }.to_line(),
+            IfCurIterCommand {
+                iteration_number: 3,
+                mod_flag: true
+            }
+            .to_line(),
             "IF ITERATION EQUALS : 3 : 1"
         );
         assert_eq!(
-            IfPixelColorCommand { relative_coordinates: true, x: 5, y: 6, color: 255, not_equals: false }.to_line(),
+            IfPixelColorCommand {
+                relative_coordinates: true,
+                x: 5,
+                y: 6,
+                color: 255,
+                not_equals: false
+            }
+            .to_line(),
             "IF PIXEL COLOR EQUALS : R5 : R6 : 255 : 0"
         );
         assert_eq!(
@@ -976,22 +1286,46 @@ mod tests {
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
         let mut host = MockHost::default();
-        let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: false };
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
         let settings = Settings::default();
 
         let pattern = format!("{}\\*.txt", dir.display());
         let mut c = IfFileExistsCommand { filename: pattern };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
 
         let pattern = format!("{}\\*.xyz", dir.display());
         let mut c = IfFileExistsCommand { filename: pattern };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
 
         let plain = dir.join("alpha.txt").display().to_string();
         let mut c = IfFileExistsCommand { filename: plain };
-        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &mut host,
+            &mut playback,
+            &settings,
+        );
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
 
         let _ = std::fs::remove_dir_all(&dir);

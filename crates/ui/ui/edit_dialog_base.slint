@@ -13,82 +13,6 @@
 // Controls are hand-rolled (Rectangle/Text/TextInput) rather than styled
 // widgets so the 20-23px control metrics match WinForms.
 
-/// Base chrome shared by every Edit*Form. Each dialog .slint file declares
-/// `export component XxxForm inherits EditDialogBase`, sets `title-text`
-/// (verbatim lblTitle text, typos included) and `show-if-chrome` for IF forms,
-/// then places its content controls. OK/Cancel/Test/Help clicks surface as
-/// callbacks; field values are exposed as in-out properties per dialog.
-export component EditDialogBase inherits Window {
-    width: 504px;
-    height: 375px;
-    min-width: 504px;
-    max-width: 504px;
-    min-height: 375px;
-    max-height: 375px;
-    default-font-size: 11px;
-    background: #f0f0f0;
-    title: "Edit selected command";
-
-    // lblTitle.Text — every subclass overrides with the verbatim string.
-    in property <string> title-text: "Edit the command";
-    // BaseEditIfForm chrome (help link + Test button).
-    in property <bool> show-if-chrome: false;
-
-    callback ok();
-    callback cancel();
-    callback test();
-    callback help();
-
-    lblTitle := Text {
-        x: 12px;
-        y: 9px;
-        text: root.title-text;
-        color: #000000;
-    }
-
-    // lblHelp (BaseEditIfForm): underlined HotTrack link in WinForms.
-    if root.show-if-chrome : lblHelp := Text {
-        x: 343px;
-        y: 9px;
-        text: "more help about IF statements";
-        color: #0000ee;
-    }
-    if root.show-if-chrome : TouchArea {
-        x: 343px;
-        y: 9px;
-        width: 160px;
-        height: 15px;
-        clicked => { root.help(); }
-    }
-
-    btnOk := DlgButton {
-        x: 336px;
-        y: 340px;
-        width: 75px;
-        height: 23px;
-        text: "OK";
-        clicked => { root.ok(); }
-    }
-
-    btnCancel := DlgButton {
-        x: 417px;
-        y: 340px;
-        width: 75px;
-        height: 23px;
-        text: "Cancel";
-        clicked => { root.cancel(); }
-    }
-
-    if root.show-if-chrome : btnTest := DlgButton {
-        x: 12px;
-        y: 340px;
-        width: 134px;
-        height: 23px;
-        text: "Test the IF statement...";
-        clicked => { root.test(); }
-    }
-}
-
 /// WinForms GroupBox approximation: 1px border with the caption drawn on the
 /// top border (caption background knocks out the border line). Children are
 /// placed in designer coords relative to the group box's top-left corner.
@@ -410,3 +334,76 @@ export component QuestionLink inherits Rectangle {
 
     callback clicked();
 }
+
+/// Base chrome shared by every Edit*Form. Each dialog .slint file declares
+/// `export component XxxForm inherits EditDialogBase`, sets `title-text`
+/// (verbatim lblTitle text, typos included) and `show-if-chrome` for IF forms,
+/// then places its content controls. OK/Cancel/Test/Help clicks surface as
+/// callbacks; field values are exposed as in-out properties per dialog.
+export component EditDialogBase inherits Window {
+    width: 504px;
+    height: 375px;
+    default-font-size: 11px;
+    background: #f0f0f0;
+    title: "Edit selected command";
+
+    // lblTitle.Text — every subclass overrides with the verbatim string.
+    in property <string> title-text: "Edit the command";
+    // BaseEditIfForm chrome (help link + Test button).
+    in property <bool> show-if-chrome: false;
+
+    callback ok();
+    callback cancel();
+    callback test();
+    callback help();
+
+    lblTitle := Text {
+        x: 12px;
+        y: 9px;
+        text: root.title-text;
+        color: #000000;
+    }
+
+    // lblHelp (BaseEditIfForm): underlined HotTrack link in WinForms.
+    if root.show-if-chrome : lblHelp := Text {
+        x: 343px;
+        y: 9px;
+        text: "more help about IF statements";
+        color: #0000ee;
+    }
+    if root.show-if-chrome : TouchArea {
+        x: 343px;
+        y: 9px;
+        width: 160px;
+        height: 15px;
+        clicked => { root.help(); }
+    }
+
+    btnOk := DlgButton {
+        x: 336px;
+        y: 340px;
+        width: 75px;
+        height: 23px;
+        text: "OK";
+        clicked => { root.ok(); }
+    }
+
+    btnCancel := DlgButton {
+        x: 417px;
+        y: 340px;
+        width: 75px;
+        height: 23px;
+        text: "Cancel";
+        clicked => { root.cancel(); }
+    }
+
+    if root.show-if-chrome : btnTest := DlgButton {
+        x: 12px;
+        y: 340px;
+        width: 134px;
+        height: 23px;
+        text: "Test the IF statement...";
+        clicked => { root.test(); }
+    }
+}
+

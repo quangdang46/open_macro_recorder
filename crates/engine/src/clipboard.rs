@@ -10,7 +10,7 @@ use std::any::Any;
 use std::time::{Duration, Instant};
 
 use crate::command::pause_execution;
-use crate::host::{PlaybackHost, PlatformHost};
+use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::{ClipboardCompareType, KeyboardEventType};
 
 /// How long `set_clipboard_value` polls for the clipboard to reflect the new
@@ -176,7 +176,11 @@ pub fn clipboard_matches(
     compared_text: &str,
     compare_type: ClipboardCompareType,
 ) -> bool {
-    clipboard_value_matches(host.clipboard_get_text().as_deref(), compared_text, compare_type)
+    clipboard_value_matches(
+        host.clipboard_get_text().as_deref(),
+        compared_text,
+        compare_type,
+    )
 }
 
 #[cfg(test)]
@@ -260,7 +264,9 @@ mod tests {
 
     impl MockPlayback {
         fn running() -> Self {
-            Self { stopped: AtomicBool::new(false) }
+            Self {
+                stopped: AtomicBool::new(false),
+            }
         }
     }
 
@@ -296,7 +302,10 @@ mod tests {
         let elapsed = start.elapsed();
 
         // 300 + 100 + (3x100 ctrl-v) + 1000 = ~1700ms of pauses.
-        assert!(elapsed >= Duration::from_millis(1600), "elapsed {elapsed:?}");
+        assert!(
+            elapsed >= Duration::from_millis(1600),
+            "elapsed {elapsed:?}"
+        );
 
         let expected = vec![
             "snapshot_formats".to_string(),
@@ -307,10 +316,8 @@ mod tests {
         // Filter out the interleaved Ctrl+V key events and compare the
         // clipboard-side skeleton.
         let entries = host.entries();
-        let clipboard_calls: Vec<&String> = entries
-            .iter()
-            .filter(|e| !e.starts_with("key("))
-            .collect();
+        let clipboard_calls: Vec<&String> =
+            entries.iter().filter(|e| !e.starts_with("key(")).collect();
         assert_eq!(clipboard_calls, expected.iter().collect::<Vec<_>>());
 
         // Ctrl+V sits between set_text and restore_formats.
@@ -332,7 +339,10 @@ mod tests {
         assert!(!entries.iter().any(|e| e.contains("formats")));
         // The typed text was set mid-dance, then the snapshot text restored.
         assert!(entries.contains(&"set_text(typed)".to_string()));
-        let last_set = entries.iter().rposition(|e| e.starts_with("set_text(")).unwrap();
+        let last_set = entries
+            .iter()
+            .rposition(|e| e.starts_with("set_text("))
+            .unwrap();
         assert_eq!(entries[last_set], "set_text(keep me)");
         assert_eq!(*host.text.borrow(), "keep me");
     }
@@ -433,8 +443,16 @@ mod tests {
     #[test]
     fn clipboard_matches_reads_host() {
         let host = MockHost::new(false).with_text("hello world");
-        assert!(clipboard_matches(&host, "world", ClipboardCompareType::Contains));
-        assert!(!clipboard_matches(&host, "bye", ClipboardCompareType::Equals));
+        assert!(clipboard_matches(
+            &host,
+            "world",
+            ClipboardCompareType::Contains
+        ));
+        assert!(!clipboard_matches(
+            &host,
+            "bye",
+            ClipboardCompareType::Equals
+        ));
     }
 
     #[test]

@@ -11,16 +11,34 @@ pub struct Rect {
 }
 
 impl Rect {
-    pub const EMPTY: Rect = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+    pub const EMPTY: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
 
     pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
-        Self { left, top, right, bottom }
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
     }
 
-    pub const fn x(self) -> i32 { self.left }
-    pub const fn y(self) -> i32 { self.top }
-    pub const fn width(self) -> i32 { self.right - self.left }
-    pub const fn height(self) -> i32 { self.bottom - self.top }
+    pub const fn x(self) -> i32 {
+        self.left
+    }
+    pub const fn y(self) -> i32 {
+        self.top
+    }
+    pub const fn width(self) -> i32 {
+        self.right - self.left
+    }
+    pub const fn height(self) -> i32 {
+        self.bottom - self.top
+    }
 
     /// Original `IsEmpty` quirk: true only when ALL edges are zero.
     pub const fn is_empty(self) -> bool {
@@ -29,7 +47,12 @@ impl Rect {
 
     /// Original `Ext.GetRectangle(top, left, bottom, right)` argument order.
     pub const fn from_edges(top: i32, left: i32, bottom: i32, right: i32) -> Self {
-        Self { left, top, right, bottom }
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
     }
 
     pub const fn contains(&self, x: i32, y: i32) -> bool {
@@ -179,16 +202,22 @@ impl HotkeyModifiers {
 
 impl std::ops::BitOr for HotkeyModifiers {
     type Output = Self;
-    fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
 }
 
 impl std::ops::BitOrAssign for HotkeyModifiers {
-    fn bitor_assign(&mut self, rhs: Self) { self.0 |= rhs.0; }
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
 }
 
 impl std::ops::BitAnd for HotkeyModifiers {
     type Output = Self;
-    fn bitand(self, rhs: Self) -> Self { Self(self.0 & rhs.0) }
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
 }
 
 /// Port of `KeyboardCommand.GetKeyByCode` — the full VK->name table used by

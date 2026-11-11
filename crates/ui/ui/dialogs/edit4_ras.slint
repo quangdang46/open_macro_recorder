@@ -1,0 +1,31 @@
+// EditRasForm — port of EditForms/EditRasForm.cs.
+// RAS/VPN/dial-up connection picker; `ras-values` is filled by Rust from the
+// RAS entries file (sorted, editable combo in WinForms).
+
+import { EditDialogBase, EditableCombo } from "../edit_dialog_base.slint";
+
+export component EditRasForm inherits EditDialogBase {
+    title-text: "This command activates a VPN connection or a Dial-Up connection by a name.";
+
+    // ConnectionName.
+    in property <[string]> ras-values: [];
+    in-out property <string> connection-name: "";
+    in-out property <int> connection-index: -1;
+
+    // label1 at (12,102); lstRASConnections at (15,118,311x21).
+    Text {
+        x: 12px;
+        y: 102px;
+        text: "List of available connections:";
+        color: #000000;
+    }
+    EditableCombo {
+        x: 15px;
+        y: 118px;
+        width: 311px;
+        height: 21px;
+        values <=> root.ras-values;
+        text <=> root.connection-name;
+        current-index <=> root.connection-index;
+    }
+}

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use rand::Rng;
 
-use crate::host::{PlaybackHost, PlatformHost};
+use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::{key_name_by_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes};
 use crate::settings::Settings;
 
@@ -64,7 +64,11 @@ pub struct RepeatState {
 
 impl RepeatState {
     pub fn new(command_index: usize, repeat_count: i64) -> Self {
-        Self { command_index, repeat_count, iteration: 0 }
+        Self {
+            command_index,
+            repeat_count,
+            iteration: 0,
+        }
     }
 
     /// Port of `RepeatCommand.Iterate`: increments the counter, returns true
@@ -113,7 +117,11 @@ impl CommandContext<'_> {
     /// `MouseCommand.MouseEventCode` of the command at `index`, if it is a
     /// mouse command — used by DelayCommand's <30ms speedup check.
     pub fn mouse_event_code(&self, index: usize) -> Option<MouseEventCodes> {
-        self.commands.get(index)?.lock().ok().and_then(|c| c.mouse_event_code())
+        self.commands
+            .get(index)?
+            .lock()
+            .ok()
+            .and_then(|c| c.mouse_event_code())
     }
 
     /// Index of the command a LABEL name points to (C#
@@ -280,7 +288,9 @@ pub fn is_numeric(s: &str) -> bool {
 /// TYPE TEXT / SET CLIPBOARD / MESSAGE BOX etc:
 /// `Replace("\n", "{#crlf#}").Replace("\r", "").Replace(" : ", " :: ")`.
 pub fn escape_text(s: &str) -> String {
-    s.replace('\n', "{#crlf#}").replace('\r', "").replace(" : ", " :: ")
+    s.replace('\n', "{#crlf#}")
+        .replace('\r', "")
+        .replace(" : ", " :: ")
 }
 
 /// Port of `MacroCommand.Unescape` — inverse used by the parser:
@@ -409,7 +419,9 @@ mod tests {
         pause_execution(20, 5, None);
 
         // Stopped host aborts a long delay quickly.
-        let host = MockPlayback { stopped: AtomicBool::new(true) };
+        let host = MockPlayback {
+            stopped: AtomicBool::new(true),
+        };
         let start = Instant::now();
         pause_execution(60_000, 0, Some(&host));
         assert!(start.elapsed() < Duration::from_millis(500));

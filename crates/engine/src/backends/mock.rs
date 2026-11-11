@@ -7,7 +7,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::time::Instant;
 
-use crate::host::{InputWatch, PlaybackHost, PlatformHost, ScreenCaptureRgb24};
+use crate::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
 /// One recorded host call, in call order.
@@ -109,7 +109,9 @@ impl MockHost {
 
     fn record(&self, name: &'static str, args: String) {
         let at_ms = self.started.elapsed().as_millis() as u64;
-        self.calls.borrow_mut().push(RecordedCall { name, args, at_ms });
+        self.calls
+            .borrow_mut()
+            .push(RecordedCall { name, args, at_ms });
     }
 
     /// All recorded calls, in order.
@@ -181,10 +183,7 @@ impl PlatformHost for MockHost {
     }
 
     fn send_mouse_button(&mut self, code: MouseEventCodes, delta: i32) {
-        self.record(
-            "send_mouse_button",
-            format!("({code:?}, delta={delta})"),
-        );
+        self.record("send_mouse_button", format!("({code:?}, delta={delta})"));
     }
 
     fn mouse_buttons_swapped(&self) -> bool {
@@ -255,7 +254,8 @@ impl PlatformHost for MockHost {
 
     fn clipboard_snapshot_formats(&self) -> Option<Box<dyn Any + Send>> {
         self.record("clipboard_snapshot_formats", "()".into());
-        self.clipboard_formats_supported.then(|| Box::new(Vec::<u8>::new()) as Box<dyn Any + Send>)
+        self.clipboard_formats_supported
+            .then(|| Box::new(Vec::<u8>::new()) as Box<dyn Any + Send>)
     }
 
     fn clipboard_restore_formats(&mut self, snapshot: Box<dyn Any + Send>) {
@@ -454,7 +454,10 @@ impl PlaybackHost for MockHost {
     }
 
     fn prompt_string(&self, text: &str, multiline: bool) -> String {
-        self.record("prompt_string", format!("({text:?}, multiline={multiline})"));
+        self.record(
+            "prompt_string",
+            format!("({text:?}, multiline={multiline})"),
+        );
         self.prompt_string_result.clone()
     }
 

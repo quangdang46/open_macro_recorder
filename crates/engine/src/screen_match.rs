@@ -54,7 +54,11 @@ impl Rgb24Data for ScreenCaptureRgb24 {
 
 impl From<&ScreenCaptureRgb24> for Rgb24Image {
     fn from(cap: &ScreenCaptureRgb24) -> Self {
-        Self { width: cap.width, height: cap.height, rgb24: cap.rgb24.clone() }
+        Self {
+            width: cap.width,
+            height: cap.height,
+            rgb24: cap.rgb24.clone(),
+        }
     }
 }
 
@@ -68,7 +72,11 @@ pub fn decode_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     let img = image::load_from_memory(encoded).ok()?;
     let rgb = img.to_rgb8();
     let (width, height) = (rgb.width() as i32, rgb.height() as i32);
-    Some(Rgb24Image { width, height, rgb24: rgb.into_raw() })
+    Some(Rgb24Image {
+        width,
+        height,
+        rgb24: rgb.into_raw(),
+    })
 }
 
 /// Port of `FindImageCommand.GetBitmapAsBase64`: re-encode the image as a
@@ -135,7 +143,12 @@ pub fn find_pixel(
         let fg = host.get_foreground_window_rect()?;
         (fg.left, fg.top, fg.right, fg.bottom)
     } else if search_in_rect {
-        (search_rect.left, search_rect.top, search_rect.right, search_rect.bottom)
+        (
+            search_rect.left,
+            search_rect.top,
+            search_rect.right,
+            search_rect.bottom,
+        )
     } else {
         (0, 0, w - 1, h - 1)
     };
@@ -349,11 +362,17 @@ mod tests {
             })
         }
         fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
-            self.events.borrow_mut().push(format!("capture:{}", rect.left));
+            self.events
+                .borrow_mut()
+                .push(format!("capture:{}", rect.left));
             let w = rect.width();
             let h = rect.height();
-            if w <= 0 || h <= 0 || rect.left < 0 || rect.top < 0
-                || rect.right > self.width || rect.bottom > self.height
+            if w <= 0
+                || h <= 0
+                || rect.left < 0
+                || rect.top < 0
+                || rect.right > self.width
+                || rect.bottom > self.height
             {
                 return None;
             }
@@ -364,12 +383,20 @@ mod tests {
                     rgb24.extend_from_slice(&self.pixels[i..i + 3]);
                 }
             }
-            Some(ScreenCaptureRgb24 { width: w, height: h, rgb24 })
+            Some(ScreenCaptureRgb24 {
+                width: w,
+                height: h,
+                rgb24,
+            })
         }
     }
 
     fn img(width: i32, height: i32, rgb24: Vec<u8>) -> Rgb24Image {
-        Rgb24Image { width, height, rgb24 }
+        Rgb24Image {
+            width,
+            height,
+            rgb24,
+        }
     }
 
     /// 4x4 haystack of zeros with a solid 2x2 red block at (1,2).

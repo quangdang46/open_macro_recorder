@@ -11,7 +11,7 @@ mod mock;
 pub use headless::HeadlessHost;
 pub use mock::{MockHost, MockInputWatch, RecordedCall};
 
-use crate::host::{PlaybackHost, PlatformHost};
+use crate::host::{PlatformHost, PlaybackHost};
 
 /// Factory for the platform backend used by the recorder UI and `--play`.
 ///
@@ -19,10 +19,7 @@ use crate::host::{PlaybackHost, PlatformHost};
 /// by their own beads; until then every OS gets a panic stub so callers can
 /// be wired up against the trait surface today.
 pub fn create_host() -> Box<dyn PlatformHost> {
-    unimplemented!(
-        "{} backend not yet implemented",
-        std::env::consts::OS
-    )
+    unimplemented!("{} backend not yet implemented", std::env::consts::OS)
 }
 
 /// Playback-side host for runs without the recorder UI (`--play`, scheduled

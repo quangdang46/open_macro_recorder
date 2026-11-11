@@ -1,0 +1,188 @@
+// EditFindImageForm — port of EditFindImageForm.cs.
+// Find Image: 150x88 preview + "Capture..." (ImageOverlayForm region capture),
+// similarity coefficient, three region radios (whole screen / foreground
+// window / specific region) — specific region fields + capture button
+// enabled only for rbSpecific (rbSpecific_CheckedChanged).
+//
+// preview-image / has-preview are set by the Rust side (the C# picImage
+// PictureBox shows a captured Bitmap or a blank placeholder).
+import { EditDialogBase, DlgEdit, DlgButton, DlgRadioButton } from "../edit_dialog_base.slint";
+
+export component EditFindImageForm inherits EditDialogBase {
+    title-text: "This command searches for a image on your screen (pixel by pixel) and moves the mouse to it.";
+
+    in property <image> preview-image;
+    in property <bool> has-preview: false;
+    in-out property <string> similarity-text;
+    in-out property <int> region-index: 0;   // 0 all screen, 1 foreground, 2 specific
+    in-out property <string> left-text;
+    in-out property <string> top-text;
+    in-out property <string> width-text;
+    in-out property <string> height-text;
+
+    // btnCapture -> ImageOverlayForm (full capture); btnCaptureRect -> region.
+    callback capture-image();
+    callback capture-rect();
+
+    private property <bool> specific-region: root.region-index == 2;
+
+    // label1 "Image to search for:" @12,61
+    Text {
+        x: 12px;
+        y: 61px;
+        text: "Image to search for:";
+    }
+
+    // picImage @15,77 150x88 — image preview
+    if root.has-preview : Rectangle {
+        x: 15px;
+        y: 77px;
+        width: 150px;
+        height: 88px;
+        border-width: 1px;
+        border-color: #a0a0a0;
+        background: #ffffff;
+
+        Image {
+            width: 100%;
+            height: 100%;
+            source: root.preview-image;
+            image-fit: contain;
+        }
+    }
+
+    // btnCapture "Capture..." @171,77 75x23
+    DlgButton {
+        x: 171px;
+        y: 77px;
+        width: 75px;
+        height: 23px;
+        text: "Capture...";
+        clicked => { root.capture-image(); }
+    }
+
+    // label2 @252,77 (ControlDarkDark, 2 lines, 112x30)
+    Text {
+        x: 252px;
+        y: 77px;
+        width: 112px;
+        height: 30px;
+        text: "Click \"capture\" then press and hold left\nmouse button to select an area on the screen.";
+        color: #404040;
+    }
+
+    // numSimilarity @15,181 39x20 + label4 @60,183
+    sim-edit := DlgEdit {
+        x: 15px;
+        y: 181px;
+        width: 39px;
+        text <=> root.similarity-text;
+        input-type: InputType.decimal;
+    }
+    Text {
+        x: 60px;
+        y: 183px;
+        text: "Similarity coefficient (\"0\" means \"identical\", and is recommended)";
+    }
+
+    // rbAllScreen @15,207 / rbForegroundWindow @15,230 / rbSpecific @15,253
+    rb-all := DlgRadioButton {
+        x: 15px;
+        y: 207px;
+        text: "Search the whole screen";
+        checked: root.region-index == 0;
+        clicked => { root.region-index = 0; }
+    }
+    rb-fg := DlgRadioButton {
+        x: 15px;
+        y: 230px;
+        text: "Search in foreground window only";
+        checked: root.region-index == 1;
+        clicked => { root.region-index = 1; }
+    }
+    rb-specific := DlgRadioButton {
+        x: 15px;
+        y: 253px;
+        text: "Search specific region:";
+        checked: root.region-index == 2;
+        clicked => { root.region-index = 2; }
+    }
+
+    // Specific-region fields (designer coords are absolute; all 39x20):
+    // label3 "Top:" @275,277; tbTop @296,275
+    // label6 "Left:" @351,277; tbLeft @387,275  (width 39 each)
+    // label7 "Width:" @275,302; tbWidth @315,300
+    // label8 "Height:" @351,302; tbHeight @394,300
+    // btnCaptureRect @358,272 75x23
+    Text {
+        x: 275px;
+        y: 277px;
+        text: "Top:";
+    }
+    top-edit := DlgEdit {
+        x: 296px;
+        y: 275px;
+        width: 39px;
+        text <=> root.top-text;
+        input-type: InputType.decimal;
+        enabled: root.specific-region;
+    }
+    Text {
+        x: 351px;
+        y: 277px;
+        text: "Left:";
+    }
+    left-edit := DlgEdit {
+        x: 387px;
+        y: 275px;
+        width: 39px;
+        text <=> root.left-text;
+        input-type: InputType.decimal;
+        enabled: root.specific-region;
+    }
+    Text {
+        x: 275px;
+        y: 302px;
+        text: "Width:";
+    }
+    w-edit := DlgEdit {
+        x: 315px;
+        y: 300px;
+        width: 39px;
+        text <=> root.width-text;
+        input-type: InputType.decimal;
+        enabled: root.specific-region;
+    }
+    Text {
+        x: 351px;
+        y: 302px;
+        text: "Height:";
+    }
+    h-edit := DlgEdit {
+        x: 394px;
+        y: 300px;
+        width: 39px;
+        text <=> root.height-text;
+        input-type: InputType.decimal;
+        enabled: root.specific-region;
+    }
+    DlgButton {
+        x: 358px;
+        y: 272px;
+        width: 75px;
+        height: 23px;
+        text: "Capture...";
+        enabled: root.specific-region;
+        clicked => { root.capture-rect(); }
+    }
+
+    // label3 "Be careful..." @168,139 (ControlDarkDark, 2 lines, 112x30)
+    Text {
+        x: 168px;
+        y: 139px;
+        width: 112px;
+        height: 30px;
+        text: "Be careful, selecting large images affects performance. Recommended size is 50x50 or less.";
+        color: #404040;
+    }
+}

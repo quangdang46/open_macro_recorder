@@ -1,5 +1,5 @@
-pub mod clipboard;
 pub mod backends;
+pub mod clipboard;
 pub mod collection;
 pub mod command;
 pub mod commands;
@@ -23,10 +23,10 @@ pub use collection::{
 };
 pub use command::{
     escape_text, hotkey_string, is_integer, is_numeric, like, pause_execution, send_control_v,
-    unescape_text,
-    CommandContext, CommandKind, ItemColor, MacroCommand, RepeatState, SharedCommand,
+    unescape_text, CommandContext, CommandKind, ItemColor, MacroCommand, RepeatState,
+    SharedCommand,
 };
-pub use host::{InputWatch, PlaybackHost, PlatformHost, ScreenCaptureRgb24};
+pub use host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
 pub use primitives::{
     key_name_by_vk, vk_by_key_name, ClipboardCompareType, CoordinatesMode, HotkeyModifiers,
     KeyboardEventType, MouseEventCodes, Rect, ShutdownType,
@@ -42,3 +42,10 @@ pub use settings_store::{
     load_settings_from, recent_path, record_recent_file, save_recent_files, save_recent_files_to,
     save_settings, save_settings_to, settings_path, MAX_RECENT_FILES,
 };
+
+/// Register every command module's `.mcr` parser with the `mcr` registry —
+/// call once before `mcr::parse_commands`/`parse_multiline` (each module's
+/// `register_*_parser` is idempotent).
+pub fn register_command_parsers() {
+    commands::misc::register_misc_parser();
+}
