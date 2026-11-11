@@ -1,0 +1,56 @@
+// ExceptionForm — port of EditForms/ExceptionForm.cs (643x333 client).
+// "Exception": read-only multiline error text + copy-details + close.
+
+import { DlgButton, DlgEdit } from "../edit_dialog_base.slint";
+
+export component ExceptionForm inherits Window {
+    width: 643px;
+    height: 333px;
+    default-font-size: 11px;
+    background: #f0f0f0;
+    title: "Exception";
+
+    in-out property <string> exception-text: "";
+    // btnCopy disables itself after one click in C#.
+    in property <bool> copy-enabled: true;
+
+    callback copy-details();
+    callback closed();
+
+    // label1 "Error!" at (12,9).
+    Text {
+        x: 12px;
+        y: 9px;
+        text: "Error!";
+        color: #000000;
+    }
+    // txException read-only multiline (12,34,619x258).
+    DlgEdit {
+        x: 12px;
+        y: 34px;
+        width: 619px;
+        height: 258px;
+        single-line: false;
+        read-only: true;
+        text <=> root.exception-text;
+    }
+    // btnCopy (351,298,199x23).
+    DlgButton {
+        x: 351px;
+        y: 298px;
+        width: 199px;
+        height: 23px;
+        text: "Copy error details to clipboard";
+        enabled: root.copy-enabled;
+        clicked => { root.copy-details(); }
+    }
+    // btnClose (556,298,75x23), AcceptButton.
+    DlgButton {
+        x: 556px;
+        y: 298px;
+        width: 75px;
+        height: 23px;
+        text: "Close";
+        clicked => { root.closed(); }
+    }
+}

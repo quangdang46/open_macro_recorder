@@ -675,7 +675,7 @@ mod tests {
         &'a [SharedCommand],
         &'a HashMap<String, usize>,
         &'a mut Vec<RepeatState>,
-        &'a mut dyn PlatformHost,
+        &'a dyn PlatformHost,
         &'a mut dyn PlaybackHost,
         &'a Settings,
     );
@@ -702,7 +702,7 @@ mod tests {
         commands: &'a [SharedCommand],
         labels: &'a HashMap<String, usize>,
         repeaters: &'a mut Vec<RepeatState>,
-        host: &'a mut MockHost,
+        host: &'a MockHost,
         playback: &'a mut MockPlayback,
         settings: &'a Settings,
     ) -> CtxParts<'a> {

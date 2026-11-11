@@ -48,8 +48,10 @@
 //!
 //! * Field-level unescaping — `mcr` hands factories the raw split fields:
 //!   - [`crate::unescape_text`] (`{#crlf#}` -> CRLF, then ` :: ` -> ` : `)
-//!     for text payloads: `MESSAGE BOX`, `TYPE TEXT`, `SET CLIPBOARD`,
-//!     `IF MESSAGE`, `IF CLIPBOARD EQUALS`.
+//!     for text payloads: `MESSAGE BOX`, `TYPE TEXT`, `IF MESSAGE`,
+//!     `IF CLIPBOARD EQUALS`. `SET CLIPBOARD` is the asymmetric exception —
+//!     its `to_line` writes `" : "` raw, so it unescapes `{#crlf#}` only
+//!     (same helper as [`unescape_csharp`]).
 //!   - [`unescape_title`] (` :: ` -> ` : ` only) for window/process titles:
 //!     `WAIT FOR`, `CLOSE WINDOW`, `SWITCH TO WINDOW`, `IF WINDOW EXISTS`,
 //!     `IF PROCESS EXISTS`, `WAIT FOR PROCESS`, `IF WINDOW IN FOCUS`,
@@ -431,6 +433,7 @@ pub fn parse_command_string(
 /// (the C# throw). Uses the global [`register_command_parser`] registry —
 /// see [`parse_commands_with`] to pass factories explicitly.
 pub fn parse_commands(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
+    crate::command_parsers::register_all();
     let factories = parsers().lock().expect("mcr parser registry poisoned");
     parse_commands_with(text, &factories)
 }
@@ -438,6 +441,7 @@ pub fn parse_commands(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
 /// [`parse_commands`] returning [`ParsedCommand`]s so callers keep the
 /// `PLAY MACRO` inlining marker.
 pub fn parse_commands_detailed(text: &str) -> Result<Vec<ParsedCommand>, ParseError> {
+    crate::command_parsers::register_all();
     let factories = parsers().lock().expect("mcr parser registry poisoned");
     parse_commands_detailed_with(text, &factories)
 }
@@ -489,6 +493,7 @@ pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
 /// [`parse_command_string`] — **no `<int> : ` delay prefix** (verbatim C#).
 /// Uses the global [`register_command_parser`] registry.
 pub fn parse_multiline(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
+    crate::command_parsers::register_all();
     let factories = parsers().lock().expect("mcr parser registry poisoned");
     Ok(parse_multiline_with(text, &factories)?
         .into_iter()

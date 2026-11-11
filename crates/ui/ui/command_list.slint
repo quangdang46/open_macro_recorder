@@ -1,0 +1,274 @@
+// Command list — 1:1 port of the `listCommands` ListView in MainForm.cs
+// (View.Details, FullRowSelect, GridLines, MultiSelect, SmallImageList 16x16,
+// AllowDrop, Margin 4,5,4,5).
+//
+// Slint has no native ListView, so this is a hand-rolled equivalent:
+//   * fixed 20px rows inside a Flickable (WinForms item height at 8.25pt)
+//   * 4 equal-width columns: max((client-width - 5px) / 4, 20px), where
+//     client-width = control width - 17px (SystemInformation.VerticalScrollBarWidth)
+//     — verbatim MainForm.LayoutColumns
+//   * 22px header row with "Command" + 3 unnamed columns (always visible in
+//     View.Details)
+//   * per-row icon (16x16), name in `color`, detail columns in
+//     `detail-color` (black for red rows — see command_list.rs)
+//   * `indent` * 20px left offset applied to EVERY column, matching the
+//     xplat Avalonia port's IndentMargin (indent level comes from
+//     RefreshGrid's IF/REPEAT open, ENDIF/ENDREPEAT close rule)
+//   * grid lines: 1px separators between columns and under every row
+//   * selection is OWNED BY RUST: `CommandRow.selected` drives the
+//     highlight; clicks are reported via `selection-changed(index, ctrl,
+//     shift)` and the parent recomputes `selected` flags + `current-index`.
+//     (Slint can't iterate a model to recompute multi-select itself.)
+//
+// Keyboard (FocusScope, like the WinForms listCommands_KeyPress):
+//   Enter -> activate(current-index)   (EditSelected)
+//   Backspace -> delete-request        (DeleteSelected)
+//   Delete is intentionally NOT bound — WinForms KeyPress never sees it.
+//
+// NOT YET IMPLEMENTED (follow-up beads):
+//   * drag reorder — `drag-request` is a stub callback; the original
+//     InsertionMark midpoint logic + "does NOT set dirty" quirk is pending.
+//   * .mcr file drop (AllowDrop) — pending.
+//   * context menu — owned by the ui-context-menu bead.
+
+export struct CommandRow {
+    name: string,        // column 0 — CommandName (NOT describe()[0])
+    col2: string,        // describe()[1] or ""
+    col3: string,        // describe()[2] or ""
+    col4: string,        // describe()[3] or ""
+    icon: image,         // 16x16 command icon (empty image => none)
+    color: color,        // column-0 text color (ItemColor)
+    detail-color: color, // columns 1-3 (== color unless the row is red)
+    indent: int,         // IF/REPEAT nesting level; 20px each
+    selected: bool,
+}
+
+export component CommandList inherits Rectangle {
+    background: white;
+
+    in property <[CommandRow]> rows;
+
+    /// Index of the row that receives Enter/keyboard actions — the last
+    /// clicked row (WinForms focused item). Rust may overwrite it.
+    in-out property <int> current-index: -1;
+
+    // Row click: parent recomputes the selection (ctrl toggles, shift
+    // selects the range from the anchor) and rewrites `rows` selected flags.
+    callback selection-changed(int, bool, bool);
+    // Enter or double-click on `current-index` — open the edit dialog.
+    callback activate(int);
+    // Backspace — delete the current selection.
+    callback delete-request();
+    // STUB: row drag started (drag reorder lands in a follow-up bead).
+    callback drag-request(int);
+
+    // ---- metrics (keep in sync with command_list.rs / MainForm.cs) ------
+    private property <length> row-h: 20px;      // WinForms item height
+    private property <length> header-h: 22px;   // ColumnHeader height
+    private property <length> scroll-w: 17px;   // SystemInformation.VerticalScrollBarWidth
+    private property <length> list-w: max(root.width - root.scroll-w, 0px);
+    // MainForm.LayoutColumns: (Width - VerticalScrollBarWidth - 5) / 4, min 20.
+    private property <length> col-w: max((root.list-w - 5px) / 4, 20px);
+    private property <length> content-h: root.rows.length * root.row-h;
+    private property <length> view-h: flick.height;
+    private property <length> max-scroll: max(root.content-h - root.view-h, 0px);
+    private property <length> track-h: root.view-h - 4px;
+    private property <length> thumb-h: max(
+        root.view-h * root.view-h / max(root.content-h, root.view-h), 24px);
+    private property <length> thumb-range: max(root.track-h - root.thumb-h, 0px);
+    private property <length> thumb-y: root.thumb-range == 0px ? 0px :
+        (-flick.content-y / root.max-scroll) * root.thumb-range;
+
+    // Drag state for the scrollbar thumb (content coords are negative).
+    private property <length> drag-start-y: 0px;
+    private property <length> drag-start-scroll: 0px;
+
+    // ------------------------- header ----------------------------------
+    header := Rectangle {
+        y: 0px;
+        width: root.list-w;
+        height: root.header-h;
+        background: white;
+
+        Text {
+            x: 4px;
+            y: (parent.height - 12px) / 2;
+            text: "Command";
+            color: #000000;
+            font-size: 11px;
+        }
+
+        // Column separators (same x as the row grid lines).
+        for k in [1, 2, 3] : Rectangle {
+            visible: k * root.col-w < root.list-w;
+            x: k * root.col-w;
+            width: 1px;
+            height: parent.height;
+            background: #a0a0a0;
+        }
+
+        // Stronger line under the header (WinForms header edge).
+        Rectangle {
+            y: parent.height - 1px;
+            width: parent.width;
+            height: 1px;
+            background: #a0a0a0;
+        }
+    }
+
+    // ------------------------- rows ------------------------------------
+    flick := Flickable {
+        y: root.header-h;
+        width: root.list-w;
+        height: parent.height - root.header-h;
+        content-width: root.list-w;
+        content-height: root.content-h;
+
+        for row[i] in root.rows : row-view := Rectangle {
+            y: i * root.row-h;
+            width: root.list-w;
+            height: root.row-h;
+            // FullRowSelect: highlight spans the whole client width.
+            background: row.selected ? #0078d7
+                : (row-ta.has-hover ? #e5f1fb : transparent);
+
+            // Column separators + horizontal grid line.
+            for k in [1, 2, 3] : Rectangle {
+                visible: k * root.col-w < root.list-w;
+                x: k * root.col-w;
+                width: 1px;
+                height: parent.height;
+                background: #d0d0d0;
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: #d0d0d0;
+            }
+
+            // Column 0: 16x16 icon + CommandName, whole row indented.
+            Image {
+                x: row.indent * 20px + 4px;
+                y: (parent.height - 16px) / 2;
+                width: 16px;
+                height: 16px;
+                source: row.icon;
+            }
+            Text {
+                x: row.indent * 20px + 24px;
+                y: (parent.height - 12px) / 2;
+                width: max(root.col-w - row.indent * 20px - 28px, 0px);
+                text: row.name;
+                color: row.selected ? white : row.color;
+                font-size: 11px;
+                overflow: elide;
+            }
+
+            // Columns 1-3: describe()[1..3].
+            Text {
+                x: root.col-w + row.indent * 20px + 4px;
+                y: (parent.height - 12px) / 2;
+                width: max(root.col-w - row.indent * 20px - 8px, 0px);
+                text: row.col2;
+                color: row.selected ? white : row.detail-color;
+                font-size: 11px;
+                overflow: elide;
+            }
+            Text {
+                x: 2 * root.col-w + row.indent * 20px + 4px;
+                y: (parent.height - 12px) / 2;
+                width: max(root.col-w - row.indent * 20px - 8px, 0px);
+                text: row.col3;
+                color: row.selected ? white : row.detail-color;
+                font-size: 11px;
+                overflow: elide;
+            }
+            Text {
+                x: 3 * root.col-w + row.indent * 20px + 4px;
+                y: (parent.height - 12px) / 2;
+                width: max(root.col-w - row.indent * 20px - 8px, 0px);
+                text: row.col4;
+                color: row.selected ? white : row.detail-color;
+                font-size: 11px;
+                overflow: elide;
+            }
+
+            row-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.up
+                        && ev.button == PointerEventButton.left) {
+                        root.current-index = i;
+                        fs.focus();
+                        root.selection-changed(i, ev.modifiers.control,
+                                               ev.modifiers.shift);
+                    }
+                }
+                double-clicked => {
+                    root.current-index = i;
+                    fs.focus();
+                    root.activate(i);
+                }
+            }
+        }
+    }
+
+    // --------------------- vertical scrollbar ---------------------------
+    // WinForms-style 17px track; thumb shown only when content overflows.
+    if root.content-h > root.view-h : scroll-track := Rectangle {
+        x: root.list-w;
+        y: root.header-h;
+        width: root.scroll-w;
+        height: root.view-h;
+        background: #f0f0f0;
+
+        thumb := Rectangle {
+            width: parent.width;
+            height: root.thumb-h;
+            y: root.thumb-y + 2px;
+            background: thumb-ta.pressed || thumb-ta.has-hover
+                ? #b8b8b8 : #d4d4d4;
+
+            thumb-ta := TouchArea {
+                width: 100%;
+                height: 100%;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        root.drag-start-y = thumb-ta.mouse-y;
+                        root.drag-start-scroll = -flick.content-y;
+                    } else if (ev.kind == PointerEventKind.move
+                               && thumb-ta.pressed) {
+                        let dy = thumb-ta.mouse-y - root.drag-start-y;
+                        if (root.thumb-range > 0px) {
+                            let scrolled = root.drag-start-scroll
+                                + dy * root.max-scroll / root.thumb-range;
+                            flick.content-y = -min(max(scrolled, 0px),
+                                                   root.max-scroll);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --------------------- keyboard (listCommands_KeyPress) -------------
+    // Sits below the rows in z-order; rows call fs.focus() on click.
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-click: false;
+
+        KeyBinding {
+            keys: @keys(Return);
+            enabled: root.current-index >= 0 && root.current-index < root.rows.length;
+            activated => { root.activate(root.current-index); }
+        }
+        KeyBinding {
+            keys: @keys(Backspace);
+            enabled: root.current-index >= 0 && root.current-index < root.rows.length;
+            activated => { root.delete-request(); }
+        }
+    }
+}

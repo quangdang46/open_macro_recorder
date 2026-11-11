@@ -375,7 +375,7 @@ mod tests {
         commands: &'a [SharedCommand],
         labels: &'a HashMap<String, usize>,
         repeaters: &'a mut Vec<RepeatState>,
-        host: &'a mut dyn PlatformHost,
+        host: &'a dyn PlatformHost,
         playback: &'a mut dyn PlaybackHost,
         settings: &'a Settings,
     ) -> CommandContext<'a> {

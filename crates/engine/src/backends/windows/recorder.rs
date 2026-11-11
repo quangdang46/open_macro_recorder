@@ -1,0 +1,212 @@
+//! `InputRecorder` implementation for Windows — the platform half of
+//! `WinInputHook` (WindowsInput.cs): WH_KEYBOARD_LL + WH_MOUSE_LL hooks
+//! (see `input::InputHook`) feeding the shared [`Recorder`] state machine
+//! in `crate::recording`.
+//!
+//! The C# hook gated events on `_recording && !_paused` inside the hook
+//! proc; here the gate lives in [`Recorder::on_*`] (`accepts_events`), so
+//! the hook can stay dumb and always forward — same observable behaviour.
+//!
+//! Divergence (documented): the C# mouse proc casts *every* unrecognized
+//! hook message to `MouseEventCodes` verbatim, producing dead-on-playback
+//! commands (XBUTTON etc.). `MouseEventCodes` can't represent arbitrary
+//! message ids, so unknown messages are dropped instead.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use windows::Win32::UI::WindowsAndMessaging::{
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+};
+
+use crate::backends::windows::input::{InputHook, RecordedInput};
+use crate::backends::windows::WindowsHost;
+use crate::command::SharedCommand;
+use crate::host::PlatformHost;
+use crate::primitives::MouseEventCodes;
+use crate::recording::{InputRecorder, Recorder, WheelScroll, WINDOWS_WHEEL_DELTA};
+use crate::settings::Settings;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Everything the dispatcher thread needs per event: the shared
+/// [`Recorder`], a `PlatformHost` for the `&dyn` parameters (a dedicated
+/// `WindowsHost` — every method the recorder calls is a stateless query or
+/// `tick_count`, so a second instance behaves identically to the UI's) and
+/// the live [`Settings`] snapshot.
+struct Shared {
+    recorder: Mutex<Recorder>,
+    host: WindowsHost,
+    settings: Mutex<Settings>,
+}
+
+/// Windows `IInputRecorder` — owns the LL hooks plus the shared
+/// [`Recorder`]. Construct with [`WinInputRecorder::new`], optionally call
+/// [`WinInputRecorder::set_settings`] before `start` so recording honours
+/// the app's current `Settings` (the `InputRecorder` trait has no settings
+/// parameter on `start`; events need them asynchronously).
+pub struct WinInputRecorder {
+    shared: Arc<Shared>,
+    hook: Option<InputHook>,
+}
+
+impl WinInputRecorder {
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                recorder: Mutex::new(Recorder::new()),
+                host: WindowsHost::new(),
+                settings: Mutex::new(Settings::default()),
+            }),
+            hook: None,
+        }
+    }
+
+    /// Update the settings snapshot used by hook events. Call before
+    /// `start` and whenever settings change mid-recording.
+    pub fn set_settings(&mut self, settings: Settings) {
+        *lock(&self.shared.settings) = settings;
+    }
+}
+
+impl Default for WinInputRecorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InputRecorder for WinInputRecorder {
+    fn is_recording(&self) -> bool {
+        lock(&self.shared.recorder).is_recording()
+    }
+
+    fn is_paused(&self) -> bool {
+        lock(&self.shared.recorder).is_paused()
+    }
+
+    fn set_commands_changed(&mut self, callback: Option<Box<dyn FnMut() + Send>>) {
+        lock(&self.shared.recorder).set_commands_changed(callback);
+    }
+
+    /// C# `WinInputHook.Start`: install both LL hooks on the pump thread
+    /// AND arm the core recorder. Returns false when hook installation
+    /// fails (`_recording = ok` in the C#).
+    fn start(&mut self, host: &dyn PlatformHost) -> bool {
+        let core_ok = lock(&self.shared.recorder).start(host);
+        if !core_ok {
+            return false;
+        }
+        let shared = Arc::clone(&self.shared);
+        match InputHook::start(move |ev| dispatch_event(&shared, ev)) {
+            Ok(hook) => {
+                self.hook = Some(hook);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn pause(&mut self) {
+        lock(&self.shared.recorder).pause();
+    }
+
+    fn resume(&mut self, host: &dyn PlatformHost) {
+        lock(&self.shared.recorder).resume(host);
+    }
+
+    fn clear(&mut self) {
+        lock(&self.shared.recorder).clear();
+    }
+
+    fn trim_last_key_event(&mut self, settings: &Settings) {
+        lock(&self.shared.recorder).trim_last_key_event(settings);
+    }
+
+    fn trim_last_mouse_clicks(&mut self, host: &dyn PlatformHost, settings: &Settings) {
+        lock(&self.shared.recorder)
+            .trim_last_mouse_clicks(host, settings);
+    }
+
+    /// C# `Stop`: unhook first, then trim trailing DELAYs and hand back the
+    /// recorded list.
+    fn stop(&mut self) -> Vec<SharedCommand> {
+        self.hook = None; // Drop unhooks + joins the pump/dispatcher threads.
+        lock(&self.shared.recorder).stop()
+    }
+}
+
+/// Translate one [`RecordedInput`] into the matching [`Recorder::on_*`]
+/// call. Runs on the hook dispatcher thread.
+fn dispatch_event(shared: &Shared, ev: RecordedInput) {
+    let settings = lock(&shared.settings);
+    let host: &dyn PlatformHost = &shared.host;
+    let mut rec = lock(&shared.recorder);
+    match ev {
+        RecordedInput::Key { vk, up, .. } => {
+            rec.on_key_event(
+                vk as i32,
+                if up {
+                    crate::primitives::KeyboardEventType::KeyUp
+                } else {
+                    crate::primitives::KeyboardEventType::KeyDown
+                },
+                host,
+                &settings,
+            );
+        }
+        RecordedInput::Mouse {
+            msg,
+            x,
+            y,
+            mouse_data,
+        } => match msg {
+            WM_MOUSEMOVE => rec.on_mouse_move(x, y, host, &settings),
+            WM_LBUTTONDOWN => {
+                rec.on_mouse_button(x, y, MouseEventCodes::LeftButtonDown, host, &settings)
+            }
+            WM_LBUTTONUP => {
+                rec.on_mouse_button(x, y, MouseEventCodes::LeftButtonUp, host, &settings)
+            }
+            WM_RBUTTONDOWN => {
+                rec.on_mouse_button(x, y, MouseEventCodes::RightButtonDown, host, &settings)
+            }
+            WM_RBUTTONUP => {
+                rec.on_mouse_button(x, y, MouseEventCodes::RightButtonUp, host, &settings)
+            }
+            WM_MBUTTONDOWN => {
+                rec.on_mouse_button(x, y, MouseEventCodes::MiddleButtonDown, host, &settings)
+            }
+            WM_MBUTTONUP => {
+                rec.on_mouse_button(x, y, MouseEventCodes::MiddleButtonUp, host, &settings)
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                // Signed high word of mouseData — `(short)(mouseData >> 16)`.
+                let raw = (mouse_data >> 16) as u16 as i16 as i32;
+                if raw != 0 {
+                    rec.on_mouse_wheel(
+                        x,
+                        y,
+                        WheelScroll {
+                            code: if msg == WM_MOUSEWHEEL {
+                                MouseEventCodes::Wheel
+                            } else {
+                                MouseEventCodes::HorizontalWheel
+                            },
+                            raw_delta: raw,
+                            units_per_notch: WINDOWS_WHEEL_DELTA,
+                            use_current_position: false,
+                        },
+                        host,
+                        &settings,
+                    );
+                }
+            }
+            // Unknown messages: dropped (see module docs — the C# recorded
+            // them as verbatim dead codes; MouseEventCodes can't express
+            // arbitrary message ids).
+            _ => {}
+        },
+    }
+}

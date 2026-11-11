@@ -552,7 +552,7 @@ impl MacroCommand for RunCSharpCommand {
 /// `array.Length > n` guards.
 pub struct MiscCommandParser;
 
-fn field<'a>(fields: &[&'a str], i: usize) -> Result<&'a str, String> {
+pub(crate) fn field<'a>(fields: &[&'a str], i: usize) -> Result<&'a str, String> {
     fields
         .get(i)
         .copied()
@@ -561,13 +561,13 @@ fn field<'a>(fields: &[&'a str], i: usize) -> Result<&'a str, String> {
 
 /// `int.Parse`/`uint.Parse` equivalent — C# allows surrounding whitespace
 /// and a sign; anything else is a parse error.
-fn parse_int(s: &str) -> Result<i32, String> {
+pub(crate) fn parse_int(s: &str) -> Result<i32, String> {
     s.trim()
         .parse::<i32>()
         .map_err(|_| format!("int.Parse(`{s}`)"))
 }
 
-fn parse_uint(s: &str) -> Result<u32, String> {
+pub(crate) fn parse_uint(s: &str) -> Result<u32, String> {
     s.trim()
         .parse::<u32>()
         .map_err(|_| format!("uint.Parse(`{s}`)"))
@@ -576,13 +576,13 @@ fn parse_uint(s: &str) -> Result<u32, String> {
 /// `array[n] == "1"` flag read — missing or non-"1" is false, matching the
 /// C# `try { x = array[n] == "1" } catch { }` pattern used for optional
 /// flags.
-fn flag_field(fields: &[&str], i: usize) -> bool {
+pub(crate) fn flag_field(fields: &[&str], i: usize) -> bool {
     fields.get(i).is_some_and(|s| *s == "1")
 }
 
 /// `new Rect(left, top, right, bottom)` from the `L ; T ; W ; H` parts —
 /// C# computes `right = left + width`, `bottom = top + height`.
-fn rect_wh(parts: &[&str]) -> Result<Rect, String> {
+pub(crate) fn rect_wh(parts: &[&str]) -> Result<Rect, String> {
     let l = parse_int(field(parts, 0)?)?;
     let t = parse_int(field(parts, 1)?)?;
     let w = parse_int(field(parts, 2)?)?;
@@ -678,14 +678,17 @@ impl CommandParser for MiscCommandParser {
                 };
                 mcr::shared_command(FindPixelCommand {
                     color: parse_uint(field(&fields, 1)?)?,
-                    foreground_window_only: flag_field(&fields, 2),
+                    // C# `ForegroundWindowOnly = array[2] == "1"` is
+                    // unguarded — a missing field is a parse error.
+                    foreground_window_only: field(&fields, 2)? == "1",
                     search_in_rect: fields.get(3).is_some_and(|s| *s == "1"),
                     rectangle_to_search_in: rect,
                 })
             }
             "FIND IMAGE" => {
                 let mut c = FindImageCommand::from_base64(field(&fields, 1)?);
-                c.foreground_window_only = flag_field(&fields, 2);
+                // Unguarded `array[2] == "1"` like FIND PIXEL.
+                c.foreground_window_only = field(&fields, 2)? == "1";
                 if fields.len() > 3 {
                     c.similarity = parse_int(field(&fields, 3)?)?;
                 }
@@ -724,27 +727,29 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
+    /// Test host — `PlatformHost` methods take `&self`, so the recorded
+    /// state lives behind `Mutex`/atomics.
     struct MockHost {
         screen_w: i32,
         screen_h: i32,
         pixels: Vec<u8>, // rgb24 buffer for capture_screen_rgb24
-        cursor: Option<(i32, i32)>,
-        pub set_cursor_calls: Vec<(i32, i32)>,
-        pub shutdown_codes: Vec<i32>,
-        pub locked: bool,
-        pub opened_urls: Vec<String>,
-        pub opened_files: Vec<(String, String, bool)>,
-        pub vpn: Vec<String>,
-        pub window_ops: Vec<String>,
+        cursor: Mutex<Option<(i32, i32)>>,
+        pub set_cursor_calls: Mutex<Vec<(i32, i32)>>,
+        pub shutdown_codes: Mutex<Vec<i32>>,
+        pub locked: AtomicBool,
+        pub opened_urls: Mutex<Vec<String>>,
+        pub opened_files: Mutex<Vec<(String, String, bool)>>,
+        pub vpn: Mutex<Vec<String>>,
+        pub window_ops: Mutex<Vec<String>>,
     }
 
     impl PlatformHost for MockHost {
-        fn set_cursor_pos(&mut self, x: i32, y: i32) {
-            self.cursor = Some((x, y));
-            self.set_cursor_calls.push((x, y));
+        fn set_cursor_pos(&self, x: i32, y: i32) {
+            *self.cursor.lock().unwrap() = Some((x, y));
+            self.set_cursor_calls.lock().unwrap().push((x, y));
         }
         fn get_cursor_pos(&self) -> Option<(i32, i32)> {
-            self.cursor
+            *self.cursor.lock().unwrap()
         }
         fn screen_width(&self) -> i32 {
             self.screen_w
@@ -776,36 +781,40 @@ mod tests {
                 rgb24,
             })
         }
-        fn open_url(&mut self, url: &str) {
-            self.opened_urls.push(url.to_string());
+        fn open_url(&self, url: &str) {
+            self.opened_urls.lock().unwrap().push(url.to_string());
         }
-        fn open_file(&mut self, path: &str, args: &str, admin: bool) {
+        fn open_file(&self, path: &str, args: &str, admin: bool) {
             self.opened_files
+                .lock()
+                .unwrap()
                 .push((path.to_string(), args.to_string(), admin));
         }
-        fn shutdown_system(&mut self, code: i32) {
-            self.shutdown_codes.push(code);
+        fn shutdown_system(&self, code: i32) {
+            self.shutdown_codes.lock().unwrap().push(code);
         }
-        fn lock_workstation(&mut self) {
-            self.locked = true;
+        fn lock_workstation(&self) {
+            self.locked.store(true, Ordering::SeqCst);
         }
-        fn connect_vpn(&mut self, name: &str) {
-            self.vpn.push(name.to_string());
+        fn connect_vpn(&self, name: &str) {
+            self.vpn.lock().unwrap().push(name.to_string());
         }
-        fn close_window_by_title(&mut self, title: &str, _regex: bool) {
-            self.window_ops.push(format!("close:{title}"));
+        fn close_window_by_title(&self, title: &str, _regex: bool) {
+            self.window_ops.lock().unwrap().push(format!("close:{title}"));
         }
-        fn switch_to_window_by_title(&mut self, title: &str, _regex: bool) {
-            self.window_ops.push(format!("switch:{title}"));
+        fn switch_to_window_by_title(&self, title: &str, _regex: bool) {
+            self.window_ops.lock().unwrap().push(format!("switch:{title}"));
         }
         fn set_window_rect_by_title(
-            &mut self,
+            &self,
             title: &str,
             _regex: bool,
             state: i32,
             rect: Option<Rect>,
         ) {
             self.window_ops
+                .lock()
+                .unwrap()
                 .push(format!("move:{title}:state={state}:rect={rect:?}"));
         }
     }
@@ -816,14 +825,14 @@ mod tests {
                 screen_w: w,
                 screen_h: h,
                 pixels: vec![0; (w * h * 3).max(0) as usize],
-                cursor: None,
-                set_cursor_calls: Vec::new(),
-                shutdown_codes: Vec::new(),
-                locked: false,
-                opened_urls: Vec::new(),
-                opened_files: Vec::new(),
-                vpn: Vec::new(),
-                window_ops: Vec::new(),
+                cursor: Mutex::new(None),
+                set_cursor_calls: Mutex::new(Vec::new()),
+                shutdown_codes: Mutex::new(Vec::new()),
+                locked: AtomicBool::new(false),
+                opened_urls: Mutex::new(Vec::new()),
+                opened_files: Mutex::new(Vec::new()),
+                vpn: Mutex::new(Vec::new()),
+                window_ops: Mutex::new(Vec::new()),
             }
         }
         /// Fill the capture buffer with a solid `0xRRGGBB` color.
@@ -877,7 +886,7 @@ mod tests {
 
     fn run(
         cmd: &mut dyn MacroCommand,
-        host: &mut dyn PlatformHost,
+        host: &dyn PlatformHost,
         playback: &mut dyn PlaybackHost,
     ) {
         let commands: Vec<crate::command::SharedCommand> = vec![Arc::new(Mutex::new(Shared))];
@@ -1039,15 +1048,15 @@ mod tests {
             rect: Rect::new(1, 2, 3, 4),
         };
         run(&mut c, &mut host, &mut pb);
-        assert_eq!(host.window_ops.len(), 1);
-        assert!(host.window_ops[0].contains("state=0"));
-        assert!(host.window_ops[0].contains("rect=Some"));
+        assert_eq!(host.window_ops.lock().unwrap().len(), 1);
+        assert!(host.window_ops.lock().unwrap()[0].contains("state=0"));
+        assert!(host.window_ops.lock().unwrap()[0].contains("rect=Some"));
 
         // state != 0 -> rect is None (ShowWindow only).
         c.state = 2;
         run(&mut c, &mut host, &mut pb);
-        assert!(host.window_ops[1].contains("state=2"));
-        assert!(host.window_ops[1].contains("rect=None"));
+        assert!(host.window_ops.lock().unwrap()[1].contains("state=2"));
+        assert!(host.window_ops.lock().unwrap()[1].contains("rect=None"));
     }
 
     // ---------- process behaviour ----------
@@ -1081,12 +1090,12 @@ mod tests {
             connection_name: "VPN".into(),
         };
         run(&mut r, &mut host, &mut pb);
-        assert_eq!(host.opened_urls, ["https://x"]);
+        assert_eq!(*host.opened_urls.lock().unwrap(), ["https://x"]);
         assert_eq!(
-            host.opened_files,
+            *host.opened_files.lock().unwrap(),
             [("/a".to_string(), "-v".to_string(), true)]
         );
-        assert_eq!(host.vpn, ["VPN"]);
+        assert_eq!(*host.vpn.lock().unwrap(), ["VPN"]);
     }
 
     #[test]
@@ -1097,16 +1106,16 @@ mod tests {
         for (code, expected) in [(1, 1), (2, 2), (3, 0)] {
             let mut c = ShutdownCommand { shut_type: code };
             run(&mut c, &mut host, &mut pb);
-            assert_eq!(host.shutdown_codes.last(), Some(&expected));
+            assert_eq!(host.shutdown_codes.lock().unwrap().last(), Some(&expected));
         }
         let mut c = ShutdownCommand { shut_type: 4 };
         run(&mut c, &mut host, &mut pb);
-        assert!(host.locked);
-        assert_eq!(host.shutdown_codes.len(), 3);
+        assert!(host.locked.load(Ordering::SeqCst));
+        assert_eq!(host.shutdown_codes.lock().unwrap().len(), 3);
         // Out-of-range value: parses, inert at playback (C# enum cast).
         let mut c = ShutdownCommand { shut_type: 9 };
         run(&mut c, &mut host, &mut pb);
-        assert_eq!(host.shutdown_codes.len(), 3);
+        assert_eq!(host.shutdown_codes.lock().unwrap().len(), 3);
     }
 
     #[test]
@@ -1124,7 +1133,7 @@ mod tests {
         };
         run(&mut s, &mut host, &mut pb);
         assert_eq!(
-            host.window_ops,
+            *host.window_ops.lock().unwrap(),
             ["close:A : B".to_string(), "switch:N".to_string()]
         );
     }
@@ -1182,7 +1191,7 @@ mod tests {
         };
         run(&mut c, &mut host, &mut pb);
         // Row-major first match is (0,0).
-        assert_eq!(host.set_cursor_calls.last(), Some(&(0, 0)));
+        assert_eq!(host.set_cursor_calls.lock().unwrap().last(), Some(&(0, 0)));
         assert_eq!(c.kind(), CommandKind::FindPixel);
     }
 
@@ -1213,7 +1222,7 @@ mod tests {
         };
         run(&mut c, &mut host, &mut pb);
         // Match at capture (2,3): cursor -> 2 + 1/2 + 0 = 2, 3 + 1/2 + 0 = 3.
-        assert_eq!(host.set_cursor_calls.last(), Some(&(2, 3)));
+        assert_eq!(host.set_cursor_calls.lock().unwrap().last(), Some(&(2, 3)));
         assert_eq!(c.kind(), CommandKind::FindImage);
 
         // to_line round-trips the payload through canonical BMP re-encode.

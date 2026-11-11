@@ -1,0 +1,514 @@
+//! Glue between [`openrecorder_engine::collection::MacroCommandsCollection`]
+//! and `ui/command_list.slint` — the port of `MainForm.RefreshGrid`
+//! (MainForm.cs L550-582) plus `ApplyItemColor`/`IconIndexFor`.
+//!
+//! Row model: the generated [`crate::CommandRow`] struct (re-exported by
+//! `main_window.rs`; the standalone `command_list_widget::CommandRow` is the
+//! same shape for direct `CommandList` use). Selection state lives in the
+//! `selected` flag — Slint can't iterate a model to recompute multi-select,
+//! so clicks arrive via `selection-changed(index, ctrl, shift)` and the
+//! parent applies [`click_selection`] + [`apply_selection`].
+//!
+//! C#-faithful details preserved here:
+//! - column 0 is `command_name()`; `describe()[0]` is IGNORED (it drifted
+//!   from CommandName in several commands — see xplat MainWindow.axaml.cs).
+//! - detail columns are `describe()[1..=3]`, missing entries -> "".
+//! - `EndIf`/`EndRepeat` dedent BEFORE their own row is measured, `If`/
+//!   `Repeat` indent AFTER theirs (so END IF aligns with its IF).
+//! - colors: Delay/WaitForCursor -> GrayText, Mouse -> RGB(0,128,0),
+//!   Keyboard -> Blue, everything else -> Red. Detail columns take the same
+//!   color EXCEPT red rows keep black details (the C# only recolours
+//!   subitems inside Mouse/Keyboard/Delay FormatListItemInternal).
+//! - icons: `iconNN.png` (16x16) per the `IconIndexFor` type switch,
+//!   matched here by `command_name()` since trait objects can't downcast.
+
+use openrecorder_engine::collection::MacroCommandsCollection;
+use openrecorder_engine::command::{CommandKind, ItemColor};
+use slint::{Color, SharedString};
+
+use crate::palette::icon_path;
+use crate::CommandRow;
+
+/// `SystemColors.GrayText` — WinForms default is RGB(109,109,109) (#696969),
+/// darker than `Color::Gray` (#808080) which the Avalonia port approximated.
+const GRAY_TEXT: Color = Color::from_rgb_u8(0x69, 0x69, 0x69);
+const DETAIL_BLACK: Color = Color::from_rgb_u8(0, 0, 0);
+
+/// `MacroCommand.ListItemColor` -> slint color (MainForm.ApplyItemColor).
+fn item_color_slint(kind: ItemColor) -> Color {
+    match kind {
+        ItemColor::Gray => GRAY_TEXT,
+        ItemColor::Green => Color::from_rgb_u8(0, 128, 0),
+        ItemColor::Blue => Color::from_rgb_u8(0, 0, 255),
+        ItemColor::Red => Color::from_rgb_u8(255, 0, 0),
+    }
+}
+
+/// `MainForm.IconIndexFor` — the C# switches on command TYPE; the Rust trait
+/// object only exposes `command_name()`, which is unique per command class,
+/// so the same mapping is expressed on names. `-1` = no icon (e.g. STUB).
+fn icon_index_for(command_name: &str) -> i32 {
+    match command_name {
+        "PLAY MACRO" => 1,
+        "MOUSE" => 3,
+        "KEYBOARD" => 4,
+        "BREAKPOINT" | "PAUSE PLAYBACK" => 5,
+        "LABEL" => 6,
+        "GOTO" => 7,
+        "WAIT FOR WINDOW" => 8,
+        "MESSAGE BOX" => 9,
+        "OPEN FILE" => 10,
+        "OPEN URL" => 11,
+        "TYPE DATE" | "TYPE ENVIRONMENT" | "TYPE TEXT" => 12,
+        "CLEAR CLIPBOARD" => 15,
+        "COPY FILE" | "INCREMENT CLIPBOARD" | "PASTE" | "SET CLIPBOARD" => 16,
+        "SHUTDOWN" => 18,
+        "CLOSE WINDOW" => 19,
+        "MOVE WINDOW" | "SWITCH TO WINDOW" => 21,
+        "WAIT FOR USER" => 24,
+        "ELSE" | "END IF" | "IF CLIPBOARD EQUALS" | "IF ITERATION EQUALS"
+        | "IF FILE EXISTS" | "IF MESSAGE" | "IF PIXEL COLOR EQUALS"
+        | "IF PROCESS EXISTS" | "IF WINDOW EXISTS" | "IF WINDOW IN FOCUS" => 25,
+        "DELETE FILE" => 27,
+        "DELAY" | "WAIT FOR CURSOR" => 28,
+        "END REPEAT" | "EXIT LOOP" | "REPEAT" => 29,
+        "DIAL-UP/VPN" => 30,
+        "FIND PIXEL" | "IF PIXEL FOUND" => 31,
+        "WAIT FOR PROCESS" => 32,
+        "COMMENT" => 33,
+        "FIND IMAGE" | "IF IMAGE" => 34,
+        "RUN CSHARP" => 35,
+        _ => -1,
+    }
+}
+
+/// `MainForm.CmdImageIndex` + `ImgIndex`: `icon{idx:D2}.png` from
+/// `assets/recorder/Icons`, 16x16. Missing file -> empty image (C# `ImgIndex`
+/// returns -1 and the item simply shows no icon).
+fn icon_for(command_name: &str) -> slint::Image {
+    let index = icon_index_for(command_name);
+    if index < 0 {
+        return slint::Image::default();
+    }
+    slint::Image::load_from_path(&icon_path(&format!("icon{index:02}")))
+        .unwrap_or_default()
+}
+
+/// Port of `MainForm.RefreshGrid`: one [`CommandRow`] per command with the
+/// IF/REPEAT indent level, describe split and colors resolved. `selected`
+/// starts false — apply [`apply_selection`] afterwards.
+pub fn rows_from_collection(collection: &MacroCommandsCollection) -> Vec<CommandRow> {
+    let mut rows = Vec::with_capacity(collection.len());
+    let mut indent = 0i32;
+    for shared in collection.commands() {
+        // A poisoned mutex means the command is being edited elsewhere; the
+        // C# has no equivalent (single-threaded UI). Skip the row's dynamic
+        // fields but keep a placeholder so indices stay aligned.
+        let Ok(command) = shared.lock() else {
+            rows.push(CommandRow {
+                name: SharedString::default(),
+                col2: SharedString::default(),
+                col3: SharedString::default(),
+                col4: SharedString::default(),
+                icon: slint::Image::default(),
+                color: item_color_slint(ItemColor::Red),
+                detail_color: DETAIL_BLACK,
+                indent,
+                selected: false,
+            });
+            continue;
+        };
+
+        let kind = command.kind();
+        // RedrawListViewIndent: ENDIF/ENDREPEAT close a level and align with
+        // the opener; IF/REPEAT open one AFTER their own row.
+        let level = if matches!(kind, CommandKind::EndIf | CommandKind::EndRepeat) {
+            indent = (indent - 1).max(0);
+            indent
+        } else {
+            indent
+        };
+
+        let describe = command.describe();
+        let item_color = command.item_color();
+        let name_color = item_color_slint(item_color);
+        // Only Mouse/Keyboard/Delay recolour their subitems in the C#; every
+        // other command leaves them at the default (black) — red rows
+        // therefore keep black details.
+        let detail_color = if item_color == ItemColor::Red {
+            DETAIL_BLACK
+        } else {
+            name_color
+        };
+
+        rows.push(CommandRow {
+            name: SharedString::from(command.command_name()),
+            col2: describe.get(1).cloned().unwrap_or_default().into(),
+            col3: describe.get(2).cloned().unwrap_or_default().into(),
+            col4: describe.get(3).cloned().unwrap_or_default().into(),
+            icon: icon_for(command.command_name()),
+            color: name_color,
+            detail_color,
+            indent: level,
+            selected: false,
+        });
+
+        if matches!(kind, CommandKind::If | CommandKind::Repeat) {
+            indent += 1;
+        }
+    }
+    rows
+}
+
+/// Indices of the rows currently flagged `selected`, ascending.
+pub fn selected_indices(rows: &[CommandRow]) -> Vec<usize> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, r)| r.selected)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Rewrite the `selected` flags from an index set (out-of-range ignored).
+pub fn apply_selection(rows: &mut [CommandRow], indices: &[usize]) {
+    for row in rows.iter_mut() {
+        row.selected = false;
+    }
+    for &i in indices {
+        if let Some(row) = rows.get_mut(i) {
+            row.selected = true;
+        }
+    }
+}
+
+/// WinForms ListView click semantics for `selection-changed`:
+/// - plain click: select only `index`, anchor := index
+/// - Ctrl+click: toggle `index`, anchor := index
+/// - Shift+click: select the anchor..=index range (anchor unchanged)
+///
+/// Returns `(new_selection_sorted, new_anchor)`. `anchor` is the index the
+/// last plain/Ctrl click landed on (WinForms `AnchorIndex`-ish).
+pub fn click_selection(
+    current: &[usize],
+    index: usize,
+    control: bool,
+    shift: bool,
+    anchor: usize,
+    count: usize,
+) -> (Vec<usize>, usize) {
+    if index >= count {
+        return (current.to_vec(), anchor);
+    }
+    if shift && anchor < count {
+        let (lo, hi) = if anchor <= index { (anchor, index) } else { (index, anchor) };
+        return ((lo..=hi).collect(), anchor);
+    }
+    let mut selection: Vec<usize> = if control {
+        let mut s = current.to_vec();
+        match s.iter().position(|&i| i == index) {
+            Some(pos) => {
+                s.remove(pos);
+                s
+            }
+            None => {
+                s.push(index);
+                s.sort_unstable();
+                s
+            }
+        }
+    } else {
+        vec![index]
+    };
+    selection.sort_unstable();
+    selection.dedup();
+    (selection, index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openrecorder_engine::collection::MacroCommandsCollection;
+    use openrecorder_engine::commands::flow::{CommentCommand, ElseCommand, EndIfCommand, EndRepeatCommand};
+    use openrecorder_engine::commands::input::{DelayCommand, KeyboardCommand, MouseCommand};
+    use openrecorder_engine::commands::misc::MessageBoxCommand;
+    use openrecorder_engine::commands_if::IfMessageCommand;
+    use openrecorder_engine::commands_wait::{RepeatCommand, WaitForCursorCommand};
+    use openrecorder_engine::primitives::{KeyboardEventType, MouseEventCodes};
+    use std::sync::{Arc, Mutex};
+
+    /// Command with no `IconIndexFor` mapping (C# `_ => -1`).
+    struct Stub;
+    impl openrecorder_engine::command::MacroCommand for Stub {
+        fn process(
+            &mut self,
+            _ctx: &mut openrecorder_engine::command::CommandContext,
+        ) -> Option<usize> {
+            None
+        }
+        fn command_name(&self) -> &'static str {
+            "STUB"
+        }
+        fn to_line(&self) -> String {
+            "STUB".to_string()
+        }
+    }
+
+    fn add<C: openrecorder_engine::command::MacroCommand + 'static>(
+        coll: &mut MacroCommandsCollection,
+        cmd: C,
+    ) {
+        coll.add(Arc::new(Mutex::new(cmd)));
+    }
+
+    fn delay(ms: i32) -> DelayCommand {
+        DelayCommand {
+            pause_in_milliseconds: ms,
+            randomize: false,
+            randomize_milliseconds: 0,
+        }
+    }
+
+    #[test]
+    fn colors_match_csharp_list_item_color() {
+        let mut coll = MacroCommandsCollection::new();
+        add(&mut coll, delay(100)); // Delay -> Gray
+        add(&mut coll, MouseCommand::default()); // Mouse -> Green
+        add(&mut coll, KeyboardCommand::default()); // Keyboard -> Blue
+        add(&mut coll, CommentCommand { text: "x".into() }); // other -> Red
+        add(&mut coll, WaitForCursorCommand::new()); // engine: Gray
+        add(&mut coll, MessageBoxCommand { message_text: "t".into() }); // Red
+
+        let rows = rows_from_collection(&coll);
+        assert_eq!(rows[0].color, GRAY_TEXT);
+        assert_eq!(rows[1].color, Color::from_rgb_u8(0, 128, 0));
+        assert_eq!(rows[2].color, Color::from_rgb_u8(0, 0, 255));
+        assert_eq!(rows[3].color, Color::from_rgb_u8(255, 0, 0));
+        assert_eq!(rows[4].color, GRAY_TEXT);
+        assert_eq!(rows[5].color, Color::from_rgb_u8(255, 0, 0));
+    }
+
+    #[test]
+    fn detail_columns_black_only_for_red_rows() {
+        let mut coll = MacroCommandsCollection::new();
+        add(&mut coll, delay(5));
+        add(&mut coll, KeyboardCommand::default());
+        add(&mut coll, CommentCommand { text: "x".into() });
+
+        let rows = rows_from_collection(&coll);
+        // Gray/Blue rows: details take the row color.
+        assert_eq!(rows[0].detail_color, GRAY_TEXT);
+        assert_eq!(rows[1].detail_color, Color::from_rgb_u8(0, 0, 255));
+        // Red row: details stay black (C# never recolours subitems there).
+        assert_eq!(rows[2].detail_color, DETAIL_BLACK);
+    }
+
+    #[test]
+    fn indent_tracks_if_repeat_nesting() {
+        let mut coll = MacroCommandsCollection::new();
+        add(&mut coll, CommentCommand { text: "a".into() });
+        add(&mut coll, RepeatCommand::new());
+        add(&mut coll, CommentCommand { text: "b".into() });
+        add(&mut coll, RepeatCommand::new());
+        add(&mut coll, CommentCommand { text: "c".into() });
+        add(&mut coll, EndRepeatCommand);
+        add(&mut coll, CommentCommand { text: "d".into() });
+        add(&mut coll, EndRepeatCommand);
+        add(&mut coll, CommentCommand { text: "e".into() });
+
+        let rows = rows_from_collection(&coll);
+        let indents: Vec<i32> = rows.iter().map(|r| r.indent).collect();
+        // REPEAT opens AFTER its row; END REPEAT dedents to the opener's level.
+        assert_eq!(indents, vec![0, 0, 1, 1, 2, 1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn indent_endif_dedents_and_clamps_at_zero() {
+        let mut coll = MacroCommandsCollection::new();
+        add(&mut coll, EndIfCommand); // unbalanced: clamps at 0
+        add(&mut coll, IfMessageCommand {
+            message_text: "q".into(),
+        });
+        add(&mut coll, ElseCommand);
+        add(&mut coll, EndIfCommand);
+        add(&mut coll, CommentCommand { text: "z".into() });
+
+        let rows = rows_from_collection(&coll);
+        let indents: Vec<i32> = rows.iter().map(|r| r.indent).collect();
+        // ELSE does not change depth; END IF aligns with its IF (level 0).
+        assert_eq!(indents, vec![0, 0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn describe_parts_fill_columns_2_to_4() {
+        let mut coll = MacroCommandsCollection::new();
+        add(
+            &mut coll,
+            KeyboardCommand {
+                key_code: 65,
+                key_event_type: KeyboardEventType::KeyPress,
+            },
+        );
+        add(&mut coll, delay(250));
+        add(&mut coll, CommentCommand { text: "note".into() });
+
+        let rows = rows_from_collection(&coll);
+        // describe() = ["KEYBOARD", type, "\"A\"", ""] -> cols 2..4.
+        assert_eq!(rows[0].name, "KEYBOARD");
+        assert_eq!(rows[0].col2, "KeyPress");
+        assert_eq!(rows[0].col3, "\"A\"");
+        assert_eq!(rows[0].col4, "");
+        // DELAY describe = ["DELAY", "250"] -> only col2 filled.
+        assert_eq!(rows[1].col2, "250");
+        assert_eq!(rows[1].col3, "");
+        // COMMENT describe = ["COMMENT", text] -> only col2 filled.
+        assert_eq!(rows[2].col2, "note");
+        assert_eq!(rows[2].col3, "");
+        assert_eq!(rows[2].col4, "");
+    }
+
+    #[test]
+    fn column_zero_uses_command_name_not_describe0() {
+        // Several commands' describe()[0] drifted from CommandName in C#;
+        // the list must show CommandName regardless.
+        let mut coll = MacroCommandsCollection::new();
+        add(
+            &mut coll,
+            MouseCommand {
+                mouse_event_code: MouseEventCodes::Wheel,
+                wheel_delta: 120,
+                ..Default::default()
+            },
+        );
+        let rows = rows_from_collection(&coll);
+        assert_eq!(rows[0].name, "MOUSE");
+        assert_eq!(rows[0].col2, "Wheel");
+    }
+
+    #[test]
+    fn icon_map_matches_csharp_icon_index_for() {
+        // Spot-check the IconIndexFor port (MainForm.cs L598-630).
+        assert_eq!(icon_index_for("PLAY MACRO"), 1);
+        assert_eq!(icon_index_for("MOUSE"), 3);
+        assert_eq!(icon_index_for("KEYBOARD"), 4);
+        assert_eq!(icon_index_for("BREAKPOINT"), 5);
+        assert_eq!(icon_index_for("PAUSE PLAYBACK"), 5);
+        assert_eq!(icon_index_for("LABEL"), 6);
+        assert_eq!(icon_index_for("GOTO"), 7);
+        assert_eq!(icon_index_for("WAIT FOR WINDOW"), 8);
+        assert_eq!(icon_index_for("MESSAGE BOX"), 9);
+        assert_eq!(icon_index_for("OPEN FILE"), 10);
+        assert_eq!(icon_index_for("OPEN URL"), 11);
+        assert_eq!(icon_index_for("TYPE TEXT"), 12);
+        assert_eq!(icon_index_for("TYPE DATE"), 12);
+        assert_eq!(icon_index_for("TYPE ENVIRONMENT"), 12);
+        assert_eq!(icon_index_for("CLEAR CLIPBOARD"), 15);
+        assert_eq!(icon_index_for("COPY FILE"), 16);
+        assert_eq!(icon_index_for("INCREMENT CLIPBOARD"), 16);
+        assert_eq!(icon_index_for("PASTE"), 16);
+        assert_eq!(icon_index_for("SET CLIPBOARD"), 16);
+        assert_eq!(icon_index_for("SHUTDOWN"), 18);
+        assert_eq!(icon_index_for("CLOSE WINDOW"), 19);
+        assert_eq!(icon_index_for("MOVE WINDOW"), 21);
+        assert_eq!(icon_index_for("SWITCH TO WINDOW"), 21);
+        assert_eq!(icon_index_for("WAIT FOR USER"), 24);
+        for name in [
+            "ELSE",
+            "END IF",
+            "IF CLIPBOARD EQUALS",
+            "IF ITERATION EQUALS",
+            "IF FILE EXISTS",
+            "IF MESSAGE",
+            "IF PIXEL COLOR EQUALS",
+            "IF PROCESS EXISTS",
+            "IF WINDOW EXISTS",
+            "IF WINDOW IN FOCUS",
+        ] {
+            assert_eq!(icon_index_for(name), 25, "{name}");
+        }
+        assert_eq!(icon_index_for("DELETE FILE"), 27);
+        assert_eq!(icon_index_for("DELAY"), 28);
+        assert_eq!(icon_index_for("WAIT FOR CURSOR"), 28);
+        for name in ["END REPEAT", "EXIT LOOP", "REPEAT"] {
+            assert_eq!(icon_index_for(name), 29, "{name}");
+        }
+        assert_eq!(icon_index_for("DIAL-UP/VPN"), 30);
+        for name in ["FIND PIXEL", "IF PIXEL FOUND"] {
+            assert_eq!(icon_index_for(name), 31, "{name}");
+        }
+        assert_eq!(icon_index_for("WAIT FOR PROCESS"), 32);
+        assert_eq!(icon_index_for("COMMENT"), 33);
+        for name in ["FIND IMAGE", "IF IMAGE"] {
+            assert_eq!(icon_index_for(name), 34, "{name}");
+        }
+        assert_eq!(icon_index_for("RUN CSHARP"), 35);
+        assert_eq!(icon_index_for("STUB"), -1);
+        assert_eq!(icon_index_for("NOT A COMMAND"), -1);
+    }
+
+    #[test]
+    fn icons_resolve_to_real_assets() {
+        let mut coll = MacroCommandsCollection::new();
+        add(&mut coll, delay(1)); // icon28
+        add(&mut coll, CommentCommand { text: "x".into() }); // icon33
+        add(&mut coll, Stub); // no icon
+        let rows = rows_from_collection(&coll);
+        // Loaded icons carry their source path; the unmapped STUB gets the
+        // default (empty) image like C# `ImgIndex == -1`.
+        assert!(rows[0].icon.path().is_some());
+        assert!(rows[1].icon.path().is_some());
+        assert!(rows[2].icon.path().is_none());
+        // Every mapped index must have a real 16x16 asset on disk.
+        for idx in [
+            1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 18, 19, 21, 24, 25, 27, 28, 29,
+            30, 31, 32, 33, 34, 35,
+        ] {
+            assert!(
+                icon_path(&format!("icon{idx:02}")).is_file(),
+                "missing icon{idx:02}.png"
+            );
+        }
+    }
+
+    #[test]
+    fn click_selection_semantics() {
+        // Plain click selects only the row.
+        let (sel, anchor) = click_selection(&[0, 1, 2], 2, false, false, 0, 5);
+        assert_eq!(sel, vec![2]);
+        assert_eq!(anchor, 2);
+        // Ctrl toggles.
+        let (sel, _) = click_selection(&[1, 3], 3, true, false, 1, 5);
+        assert_eq!(sel, vec![1]);
+        let (sel, _) = click_selection(&[1], 4, true, false, 1, 5);
+        assert_eq!(sel, vec![1, 4]);
+        // Shift selects anchor..=index range, anchor unchanged.
+        let (sel, anchor) = click_selection(&[4], 1, false, true, 3, 5);
+        assert_eq!(sel, vec![1, 2, 3]);
+        assert_eq!(anchor, 3);
+        // Out-of-range index is ignored.
+        let (sel, anchor) = click_selection(&[0], 9, false, false, 0, 3);
+        assert_eq!(sel, vec![0]);
+        assert_eq!(anchor, 0);
+    }
+
+    #[test]
+    fn apply_selection_roundtrip() {
+        let mut rows = vec![
+            CommandRow {
+                name: SharedString::default(),
+                col2: SharedString::default(),
+                col3: SharedString::default(),
+                col4: SharedString::default(),
+                icon: slint::Image::default(),
+                color: DETAIL_BLACK,
+                detail_color: DETAIL_BLACK,
+                indent: 0,
+                selected: false,
+            };
+            3
+        ];
+        apply_selection(&mut rows, &[0, 2, 7]);
+        assert_eq!(selected_indices(&rows), vec![0, 2]);
+        apply_selection(&mut rows, &[]);
+        assert!(selected_indices(&rows).is_empty());
+    }
+}

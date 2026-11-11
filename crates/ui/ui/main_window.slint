@@ -14,8 +14,9 @@
 // the SAME action ids as `insert_spec.rs` (via `insert-command`), matching
 // the palette rail's dispatch keys.
 
-import { PaletteRail, PaletteEntry, PaletteChild } from "palette_rail.slint";
-import { MenuRow, DropDownMenu } from "menus.slint";
+import { PaletteRail, PaletteEntry } from "palette_rail.slint";
+import { DropDownMenu } from "menus.slint";
+import { CommandList, CommandRow } from "command_list.slint";
 
 export component MainWindow inherits Window {
     preferred-width: 1476px;
@@ -61,6 +62,23 @@ export component MainWindow inherits Window {
     // Insert-command dispatch — identical keys to the palette rail
     // (insert_spec.rs action_id: "MouseCommand", "ENDIF", ...).
     callback insert-command(string);
+
+    // ---- command list (listCommands ListView port) ----------------------
+    // Row data is built by command_list.rs `rows_from_collection`; selection
+    // state lives in each row's `selected` flag (see command_list.slint for
+    // why Slint can't own multi-select itself).
+    in property <[CommandRow]> command-rows;
+    // Keyboard "cursor" — the row Enter/Backspace act on (last clicked row).
+    in-out property <int> command-current-index: -1;
+    // Row click — parent recomputes selection via command_list::click_selection.
+    callback command-selection-changed(int, bool, bool);
+    // Enter or double-click — open the edit dialog (EditSelected).
+    callback command-activate(int);
+    // Backspace — delete the selection (DeleteSelected).
+    callback command-delete-request();
+    // STUB: row drag started — drag reorder (InsertionMark midpoint logic)
+    // and .mcr file drop land in follow-up beads.
+    callback command-drag-request(int);
 
     // Which toolbar caret dropdown is open: 0 = RECORD specials, 1 = PLAY
     // specials, -1 = none (WinForms ToolStripDropDownButton state).
@@ -286,13 +304,18 @@ export component MainWindow inherits Window {
                     insert-command(cmd) => { root.insert-command(cmd); }
                 }
 
-                // listCommands ListView placeholder — the real 4-column
-                // details list (colors, indent, icons, DnD) lands in the
-                // ui-command-list bead.
-                list-area := Rectangle {
-                    background: white;
-                    border-width: 1px;
-                    border-color: #a0a0a0;
+                // listCommands ListView — 4-column details list with icons,
+                // per-command colors, IF/REPEAT indent, grid lines,
+                // multi-select and a vertical scrollbar (command_list.slint).
+                command-list := CommandList {
+                    rows: root.command-rows;
+                    current-index <=> root.command-current-index;
+                    selection-changed(i, c, s) => {
+                        root.command-selection-changed(i, c, s);
+                    }
+                    activate(i) => { root.command-activate(i); }
+                    delete-request() => { root.command-delete-request(); }
+                    drag-request(i) => { root.command-drag-request(i); }
                 }
             }
         }

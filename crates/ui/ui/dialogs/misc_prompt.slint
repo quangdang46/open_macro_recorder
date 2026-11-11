@@ -1,0 +1,66 @@
+// PromptForm — port of EditForms/PromptForm.cs (292x120 client, TopMost,
+// CenterScreen). Generic input prompt: integer / string / multiline modes,
+// single OK button with customizable text.
+
+import { DlgButton, DlgEdit } from "../edit_dialog_base.slint";
+import { WinSpinInt } from "misc_widgets.slint";
+
+export component PromptForm inherits Window {
+    width: 292px;
+    height: 120px;
+    default-font-size: 11px;
+    background: #f0f0f0;
+    // PromptText sets both the label and the window title in C#.
+    title: root.prompt-text == "" ? "Enter a value" : root.prompt-text;
+
+    // PromptMode: 0 = Integer, 1 = String, 2 = StringMultiLine.
+    in-out property <int> mode: 0;
+    in-out property <string> prompt-text: "";
+    in-out property <string> ok-button-text: "OK";
+    in-out property <int> min-value: 0;
+    in-out property <int> max-value: 100000;
+    in-out property <int> int-value: 1;
+    in-out property <string> string-value: "";
+
+    callback ok();
+
+    // lblPrompt at (12,14).
+    Text {
+        x: 12px;
+        y: 14px;
+        text: root.prompt-text == "" ? "Enter a value:" : root.prompt-text;
+        color: #000000;
+    }
+
+    // numericUpDown1 at (15,43,75x20) — visible only in Integer mode.
+    WinSpinInt {
+        x: 15px;
+        y: 43px;
+        width: 75px;
+        value <=> root.int-value;
+        min-value: root.min-value;
+        max-value: root.max-value;
+        visible: root.mode == 0;
+    }
+
+    // textBox1 at (13,31,267x48) — visible for String/StringMultiLine.
+    DlgEdit {
+        x: 13px;
+        y: 31px;
+        width: 267px;
+        height: 48px;
+        single-line: root.mode != 2;
+        text <=> root.string-value;
+        visible: root.mode != 0;
+    }
+
+    // btnOK at (205,85,75x23) — AcceptButton, customizable text.
+    DlgButton {
+        x: 205px;
+        y: 85px;
+        width: 75px;
+        height: 23px;
+        text: root.ok-button-text;
+        clicked => { root.ok(); }
+    }
+}

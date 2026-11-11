@@ -2,16 +2,26 @@ pub mod backends;
 pub mod clipboard;
 pub mod collection;
 pub mod command;
+pub mod command_parsers;
 pub mod commands;
 pub mod commands_if;
 pub mod commands_wait;
 pub mod host;
 pub mod mcr;
+pub mod mcr_write;
+pub mod playback;
 pub mod primitives;
+pub mod recording;
 pub mod screen_match;
 pub mod settings;
 pub mod settings_store;
+pub mod single_instance;
 
+#[cfg(target_os = "macos")]
+pub use backends::{
+    MacInputRecorder, MacOsPlaybackHost, MacosHost, RecordedInputEvent, RecordedMouseButton,
+    MACOS_SCROLL_UNITS_PER_NOTCH,
+};
 pub use backends::{create_host, create_playback_host, HeadlessHost, MockHost, RecordedCall};
 pub use clipboard::{
     clipboard_matches, clipboard_text, clipboard_value_matches, empty_clipboard,
@@ -27,9 +37,20 @@ pub use command::{
     SharedCommand,
 };
 pub use host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
+pub use mcr_write::{
+    extract_compiled_exe_trailer, parse_compiled_exe_trailer, serialize_commands,
+    serialize_commands_with_delay_prefixes, serialize_with_trailer, write_commands_to_file,
+    CompiledExeSettings,
+};
+pub use playback::{PlaybackEngine, PlaybackEvent};
 pub use primitives::{
     key_name_by_vk, vk_by_key_name, ClipboardCompareType, CoordinatesMode, HotkeyModifiers,
     KeyboardEventType, MouseEventCodes, Rect, ShutdownType,
+};
+pub use recording::{
+    merge_recorded, remove_last_key_event, remove_last_mouse_clicks, wheel_delta_units,
+    InputRecorder, MergeOutcome, RecordMergeMode, Recorder, RecordingMouse, WheelScroll,
+    WINDOWS_WHEEL_DELTA,
 };
 pub use screen_match::{
     capture_with_cursor_park, decode_base64_image, decode_to_rgb24, find_pixel,
@@ -42,10 +63,15 @@ pub use settings_store::{
     load_settings_from, recent_path, record_recent_file, save_recent_files, save_recent_files_to,
     save_settings, save_settings_to, settings_path, MAX_RECENT_FILES,
 };
+pub use single_instance::{
+    forward_to_instance, is_autoclose_after_playback, is_autoplay_file_on_start, parse_launch_args,
+    request_for_second_instance, send_request, AcquireError, InstanceKind, InstanceServer,
+    LaunchArgs, ShowMeRequest, SingleInstanceGuard, LAUNCHER_MUTEX_NAME, RECORDER_MUTEX_NAME,
+};
 
 /// Register every command module's `.mcr` parser with the `mcr` registry —
 /// call once before `mcr::parse_commands`/`parse_multiline` (each module's
 /// `register_*_parser` is idempotent).
 pub fn register_command_parsers() {
-    commands::misc::register_misc_parser();
+    command_parsers::register_all();
 }

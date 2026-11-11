@@ -1,0 +1,1092 @@
+//! Recording core — shared semantics ported from `RecordingMouse.cs`,
+//! `RecordingTrimmer.cs` and the duplicated state machines inside
+//! `WinInputHook` (WindowsInput.cs) and `MacInputRecorder` (MacInput.cs).
+//! Platform hooks/taps land in the `plat-macos-input` bead; they drive
+//! [`Recorder`] through the `on_*` event methods below.
+//!
+//! Faithful quirks kept from the C#:
+//! - `AddDelay` inserts a `DELAY` command before each recorded event only
+//!   when the wall-clock delta is **> 1 ms**, capped at `int.MaxValue`, and
+//!   does NOT fire `CommandsChanged` (only real commands do).
+//! - The first `KeyUp` after start/resume is skipped when the command list
+//!   is empty or `just_resumed` is set (the hotkey that started recording
+//!   must not be captured).
+//! - `Stop` trims trailing `DELAY` commands (`RemoveLastDelays`).
+//! - `RecordingMouse.Create` precedence: mouse-offsets delta ('C' mode) →
+//!   foreground-window-relative ('R' mode, only inside the fg rect and only
+//!   when the fg window is not desktop/taskbar/self) → absolute.
+//! - Left/right button codes are swapped when the OS reports swapped buttons
+//!   or `Settings.InvertMouseButtons` is on.
+//! - `flagsChanged` modifier inference stays platform-side: backends map
+//!   modifier events to plain VK `KeyDown`/`KeyUp` before calling
+//!   [`Recorder::on_key_event`]. `KeyPress` is never recorded.
+
+use std::sync::{Arc, Mutex};
+
+use crate::command::{MacroCommand, SharedCommand};
+use crate::commands::input::{DelayCommand, KeyboardCommand, MouseCommand};
+use crate::host::PlatformHost;
+use crate::primitives::{CoordinatesMode, KeyboardEventType, MouseEventCodes};
+use crate::settings::Settings;
+
+/// Windows `WHEEL_DELTA` — one wheel notch. Other platforms pass their own
+/// `units_per_notch` to [`Recorder::on_mouse_wheel`].
+pub const WINDOWS_WHEEL_DELTA: i32 = 120;
+
+fn shared(cmd: impl MacroCommand + 'static) -> SharedCommand {
+    Arc::new(Mutex::new(cmd))
+}
+
+// ---------- RecordingMouse (RecordingMouse.cs) ----------
+
+/// Port of `RecordingMouse` — coordinate-mode selection plus L/R button
+/// swap for every recorded mouse event (moves, buttons and wheel all record
+/// coordinates).
+#[derive(Debug, Default)]
+pub struct RecordingMouse {
+    last_x: Option<i32>,
+    last_y: Option<i32>,
+}
+
+impl RecordingMouse {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Original `RecordingMouse.Clear` — forgets the last point so the next
+    /// `create` in offsets mode falls through to the relative/absolute path.
+    pub fn clear(&mut self) {
+        self.last_x = None;
+        self.last_y = None;
+    }
+
+    /// Port of `RecordingMouse.Create`. `wheel_delta` is already normalized
+    /// to WHEEL_DELTA units by the caller (see [`wheel_delta_units`]); pass
+    /// 0 for non-wheel events.
+    ///
+    /// Coordinate precedence, verbatim from the C#:
+    /// 1. `Settings.RecordMouseOffsets` AND a previous point exists →
+    ///    `RelativeToCurrentMousePosition` ('C') with x/y as deltas.
+    /// 2. else `Settings.RecordRelativeMouseCoords` → `RelativeToForegroundWnd`
+    ///    ('R') when the point is inside the foreground window rect AND the
+    ///    foreground window is not special (desktop/taskbar/this app);
+    ///    otherwise `Absolute`.
+    /// 3. else `Absolute`.
+    ///
+    /// L/R down/up codes swap when `host.mouse_buttons_swapped()` or
+    /// `settings.invert_mouse_buttons`. The last point is always updated.
+    pub fn create(
+        &mut self,
+        x: i32,
+        y: i32,
+        code: MouseEventCodes,
+        wheel_delta: i32,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) -> MouseCommand {
+        let mut cmd = MouseCommand::default();
+        if settings.record_mouse_offsets && self.last_x.is_some() && self.last_y.is_some() {
+            // last_x/last_y are set/cleared together; unwrap is safe.
+            cmd.mouse_x = x - self.last_x.unwrap_or(x);
+            cmd.mouse_y = y - self.last_y.unwrap_or(y);
+            cmd.coordinates_mode = CoordinatesMode::RelativeToCurrentMousePosition;
+        } else if settings.record_relative_mouse_coords {
+            let fg = if host.is_foreground_window_special() {
+                None
+            } else {
+                host.get_foreground_window_rect()
+            };
+            match fg {
+                Some(rect) if rect.contains(x, y) => {
+                    cmd.mouse_x = x - rect.left;
+                    cmd.mouse_y = y - rect.top;
+                    cmd.coordinates_mode = CoordinatesMode::RelativeToForegroundWnd;
+                }
+                _ => {
+                    cmd.mouse_x = x;
+                    cmd.mouse_y = y;
+                    cmd.coordinates_mode = CoordinatesMode::Absolute;
+                }
+            }
+        } else {
+            cmd.mouse_x = x;
+            cmd.mouse_y = y;
+            cmd.coordinates_mode = CoordinatesMode::Absolute;
+        }
+
+        let code = if host.mouse_buttons_swapped() || settings.invert_mouse_buttons {
+            swap_mouse_buttons(code)
+        } else {
+            code
+        };
+
+        cmd.mouse_event_code = code;
+        cmd.wheel_delta = wheel_delta;
+        self.last_x = Some(x);
+        self.last_y = Some(y);
+        cmd
+    }
+}
+
+/// L/R down/up swap applied by `RecordingMouse.Create` — middle button,
+/// move and wheel codes pass through unchanged.
+fn swap_mouse_buttons(code: MouseEventCodes) -> MouseEventCodes {
+    match code {
+        MouseEventCodes::LeftButtonDown => MouseEventCodes::RightButtonDown,
+        MouseEventCodes::RightButtonDown => MouseEventCodes::LeftButtonDown,
+        MouseEventCodes::LeftButtonUp => MouseEventCodes::RightButtonUp,
+        MouseEventCodes::RightButtonUp => MouseEventCodes::LeftButtonUp,
+        _ => code,
+    }
+}
+
+/// Normalize a raw platform wheel delta to WHEEL_DELTA units — the C#
+/// `(short)mouseData / WHEEL_DELTA` integer division (truncates toward zero,
+/// same as Rust `/`). `units_per_notch` is platform-specific: 120 on Windows,
+/// a different scale on macOS (see `MacInputRecorder.RecordScroll`).
+pub fn wheel_delta_units(raw_delta: i32, units_per_notch: i32) -> i32 {
+    raw_delta / units_per_notch
+}
+
+// ---------- RecordingTrimmer (RecordingTrimmer.cs) ----------
+
+/// VK range treated as modifiers by `RemoveLastKeyEvent`
+/// (VK_LSHIFT..VK_RMENU = 0xA0..0xA5).
+const MODIFIER_VK_MIN: i32 = 160;
+const MODIFIER_VK_MAX: i32 = 165;
+
+fn keyboard_info(cmd: &SharedCommand) -> Option<(i32, KeyboardEventType)> {
+    cmd.lock().ok()?.keyboard_key_info()
+}
+
+fn is_mouse_click_code(code: MouseEventCodes, swapped: bool) -> bool {
+    match code {
+        MouseEventCodes::LeftButtonDown | MouseEventCodes::LeftButtonUp => !swapped,
+        MouseEventCodes::RightButtonDown | MouseEventCodes::RightButtonUp => swapped,
+        _ => false,
+    }
+}
+
+/// Port of `RecordingTrimmer.RemoveLastKeyEvent` — drops the hotkey's own
+/// key event when pausing/aborting. Scans only the last ~10 commands,
+/// removes modifier key events (VK 160-165) unconditionally and the FIRST
+/// non-modifier keyboard event found. Returns whether a key event was
+/// removed (the C# returns void; callers/UI may want the flag).
+///
+/// Gated on `Settings.EnableKeyboardRecording` like the original.
+pub fn remove_last_key_event(
+    commands: &mut Vec<SharedCommand>,
+    enable_keyboard_recording: bool,
+) -> bool {
+    // Original guard: `num <= 1` (i.e. fewer than 3 commands) -> nothing to trim.
+    if commands.len() <= 2 || !enable_keyboard_recording {
+        return false;
+    }
+    let count = commands.len();
+    let mut num = count - 1;
+    let mut removed = false;
+    // `num > count - 10` in C# int arithmetic; `num + 10 > count` is the
+    // underflow-free usize equivalent (also true for all num when count < 10).
+    while num > 0 && num + 10 > count {
+        if let Some((key_code, _event)) = keyboard_info(&commands[num]) {
+            let is_modifier = (MODIFIER_VK_MIN..=MODIFIER_VK_MAX).contains(&key_code);
+            if is_modifier {
+                commands.remove(num);
+            } else if !removed {
+                removed = true;
+                commands.remove(num);
+            }
+        }
+        num -= 1;
+    }
+    removed
+}
+
+/// Port of `RecordingTrimmer.RemoveLastMouseClicks` — drops up to 2 click
+/// down/up events so the button that triggered pause/stop isn't captured.
+/// POLISH FIX preserved: scans the ENTIRE tail down to index 1 and does NOT
+/// stop at the first non-matching command. Qualifying codes are Left* when
+/// buttons are not swapped and Right* when `mouse_buttons_swapped` — matching
+/// the swap `RecordingMouse.Create` already applied to stored commands.
+/// Middle button, move and wheel codes never qualify. Returns the number of
+/// commands removed. Gated on `Settings.EnableMouseRecording`.
+pub fn remove_last_mouse_clicks(
+    commands: &mut Vec<SharedCommand>,
+    mouse_buttons_swapped: bool,
+    enable_mouse_recording: bool,
+) -> usize {
+    // Original guard: `num2 <= 0` (fewer than 2 commands) -> nothing to trim.
+    if commands.len() <= 1 || !enable_mouse_recording {
+        return 0;
+    }
+    let mut removed = 0usize;
+    let mut num2 = commands.len() - 1;
+    while removed < 2 && num2 > 0 {
+        let code = commands[num2]
+            .lock()
+            .ok()
+            .and_then(|c| c.mouse_event_code());
+        if let Some(code) = code {
+            if is_mouse_click_code(code, mouse_buttons_swapped) {
+                removed += 1;
+                commands.remove(num2);
+            }
+        }
+        num2 -= 1;
+    }
+    removed
+}
+
+/// Wheel-scroll parameters for [`Recorder::on_mouse_wheel`] — bundles the
+/// platform-specific bits so the call stays readable.
+#[derive(Debug, Clone, Copy)]
+pub struct WheelScroll {
+    /// `MouseEventCodes::Wheel` or `HorizontalWheel`.
+    pub code: MouseEventCodes,
+    /// Platform raw scroll amount (e.g. `mouseData >> 16` on Windows,
+    /// `kCGScrollWheelEventDeltaAxis1` on macOS).
+    pub raw_delta: i32,
+    /// Normalizes `raw_delta` to WHEEL_DELTA units — [`WINDOWS_WHEEL_DELTA`]
+    /// (120) on Windows; macOS uses its own scale (see `MacInputRecorder`).
+    pub units_per_notch: i32,
+    /// `true` = macOS behaviour (`UseCurrentPositionIgnoreXY`, no coords);
+    /// `false` = Windows behaviour (coords recorded via `RecordingMouse`).
+    pub use_current_position: bool,
+}
+
+// ---------- Recorder state machine (WinInputHook / MacInputRecorder) ----------
+
+/// Port of `IInputRecorder` (PlatformHost.cs) — the contract platform input
+/// backends implement on top of [`Recorder`]. `host`/`settings` are explicit
+/// parameters where the C# reaches ambient statics (`Host`, `Settings`).
+pub trait InputRecorder {
+    fn is_recording(&self) -> bool;
+    fn is_paused(&self) -> bool;
+
+    /// C# `event Action CommandsChanged` — fired after each recorded command
+    /// (never for `DELAY` inserts, matching the original `Add` vs `AddDelay`).
+    fn set_commands_changed(&mut self, callback: Option<Box<dyn FnMut() + Send>>);
+
+    /// Install platform hooks and begin recording. Returns false when the
+    /// hook could not be installed (C# `Start()` bool). The core [`Recorder`]
+    /// always succeeds; platform backends AND their hook result with this.
+    fn start(&mut self, host: &dyn PlatformHost) -> bool;
+    fn pause(&mut self);
+    /// Clears `just_resumed` bookkeeping and resets the delay clock.
+    fn resume(&mut self, host: &dyn PlatformHost);
+    /// `RecordForm.Clear` — empties the recorded list; recording continues.
+    fn clear(&mut self);
+    /// Drop the hotkey's own key event (`_hkPause_Pressed`).
+    fn trim_last_key_event(&mut self, settings: &Settings);
+    /// Drop trailing click down/up events (pause/stop buttons).
+    fn trim_last_mouse_clicks(&mut self, host: &dyn PlatformHost, settings: &Settings);
+    /// Stop recording; trailing `DELAY` commands are trimmed (RemoveLastDelays).
+    fn stop(&mut self) -> Vec<SharedCommand>;
+}
+
+/// Shared recording state machine — the parts of `WinInputHook` /
+/// `MacInputRecorder` that are platform-independent: command accumulation,
+/// delay insertion, pause/resume gating, keyup suppression and the
+/// `CommandsChanged` notification. Platform backends own the actual OS hooks
+/// and translate raw events into the `on_*` calls below.
+pub struct Recorder {
+    commands: Vec<SharedCommand>,
+    mouse: RecordingMouse,
+    recording: bool,
+    paused: bool,
+    /// First keyup after start/resume is dropped (see module docs).
+    just_resumed: bool,
+    last_event_ms: i64,
+    commands_changed: Option<Box<dyn FnMut() + Send>>,
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Recorder {
+    pub fn new() -> Self {
+        Self {
+            commands: Vec::new(),
+            mouse: RecordingMouse::new(),
+            recording: false,
+            paused: false,
+            just_resumed: false,
+            last_event_ms: 0,
+            commands_changed: None,
+        }
+    }
+
+    /// Recorded commands so far (live view for the UI's record preview).
+    pub fn commands(&self) -> &[SharedCommand] {
+        &self.commands
+    }
+
+    pub fn command_count(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// Gate shared by every platform hook — C# `if (!_recording || _paused) return`.
+    fn accepts_events(&self) -> bool {
+        self.recording && !self.paused
+    }
+
+    /// `AddDelay` — inserts `DELAY : <delta>` before the next event only when
+    /// `delta > 1` ms (wall clock via `host.tick_count`). Always advances the
+    /// clock; never fires `CommandsChanged`, exactly like the C#.
+    fn add_delay(&mut self, host: &dyn PlatformHost) {
+        let now = host.tick_count();
+        let delta = now - self.last_event_ms;
+        self.last_event_ms = now;
+        if delta > 1 {
+            self.commands.push(shared(DelayCommand {
+                pause_in_milliseconds: delta.min(i32::MAX as i64) as i32,
+                randomize: false,
+                randomize_milliseconds: 0,
+            }));
+        }
+    }
+
+    /// `Add` — appends the command and fires `CommandsChanged`.
+    fn add(&mut self, cmd: SharedCommand) {
+        self.commands.push(cmd);
+        if let Some(cb) = &mut self.commands_changed {
+            cb();
+        }
+    }
+
+    /// Keyboard branch of `WinInputHook.KbdProc` / `MacInputRecorder.OnEvent`.
+    /// `vk` is a Windows VK code (platform backends map native codes first).
+    /// `KeyPress` is never recorded; `KeyUp` right after start/resume is
+    /// suppressed when the list is empty or `just_resumed` is set.
+    pub fn on_key_event(
+        &mut self,
+        vk: i32,
+        event: KeyboardEventType,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        if !self.accepts_events() || !settings.enable_keyboard_recording {
+            return;
+        }
+        if event == KeyboardEventType::KeyPress {
+            return;
+        }
+        // Original: skip keyup when the command list is empty or just resumed.
+        if event == KeyboardEventType::KeyUp && (self.just_resumed || self.commands.is_empty()) {
+            self.just_resumed = false;
+            return;
+        }
+        self.just_resumed = false;
+        self.add_delay(host);
+        self.add(shared(KeyboardCommand {
+            key_code: vk,
+            key_event_type: event,
+        }));
+    }
+
+    /// Mouse move — recorded only when `Settings.RecordMouseMoves` (the C#
+    /// checks this per hook message, so moves are opt-in while clicks are not).
+    pub fn on_mouse_move(&mut self, x: i32, y: i32, host: &dyn PlatformHost, settings: &Settings) {
+        if !self.accepts_events()
+            || !settings.enable_mouse_recording
+            || !settings.record_mouse_moves
+        {
+            return;
+        }
+        self.add_delay(host);
+        let cmd = self
+            .mouse
+            .create(x, y, MouseEventCodes::Move, 0, host, settings);
+        self.add(shared(cmd));
+    }
+
+    /// Mouse button down/up. `code` is the RAW unswapped code
+    /// (`LeftButtonDown`, `RightButtonUp`, `MiddleButtonDown`, ...);
+    /// [`RecordingMouse::create`] applies the L/R swap.
+    pub fn on_mouse_button(
+        &mut self,
+        x: i32,
+        y: i32,
+        code: MouseEventCodes,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        if !self.accepts_events() || !settings.enable_mouse_recording {
+            return;
+        }
+        self.add_delay(host);
+        let cmd = self.mouse.create(x, y, code, 0, host, settings);
+        self.add(shared(cmd));
+    }
+
+    /// Mouse wheel / horizontal wheel. Zero `raw_delta`s are dropped like the
+    /// original `(short)(mouseData >> 16) != 0` / `delta == 0` checks; the
+    /// stored `WheelDelta` is `raw_delta / units_per_notch` (see
+    /// [`wheel_delta_units`]). See [`WheelScroll`] for the platform split on
+    /// coordinate recording.
+    pub fn on_mouse_wheel(
+        &mut self,
+        x: i32,
+        y: i32,
+        scroll: WheelScroll,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        if !self.accepts_events() || !settings.enable_mouse_recording || scroll.raw_delta == 0 {
+            return;
+        }
+        let wheel_delta = wheel_delta_units(scroll.raw_delta, scroll.units_per_notch);
+        let cmd = if scroll.use_current_position {
+            MouseCommand {
+                mouse_event_code: scroll.code,
+                wheel_delta,
+                use_current_position_ignore_xy: true,
+                coordinates_mode: CoordinatesMode::Absolute,
+                ..Default::default()
+            }
+        } else {
+            self.mouse
+                .create(x, y, scroll.code, wheel_delta, host, settings)
+        };
+        self.add_delay(host);
+        self.add(shared(cmd));
+    }
+}
+
+impl InputRecorder for Recorder {
+    fn is_recording(&self) -> bool {
+        self.recording
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    fn set_commands_changed(&mut self, callback: Option<Box<dyn FnMut() + Send>>) {
+        self.commands_changed = callback;
+    }
+
+    /// C# `Start`: resets the delay clock and the delta-mode last point.
+    /// (`_paused`/`_justResumed` are intentionally left alone — the original
+    /// doesn't reset them either; backends install their hooks around this.)
+    fn start(&mut self, host: &dyn PlatformHost) -> bool {
+        self.last_event_ms = host.tick_count();
+        self.mouse.clear();
+        self.recording = true;
+        true
+    }
+
+    fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    /// C# `Resume`: unpauses, arms the keyup suppression and resets the clock
+    /// so the resume gap doesn't become a giant recorded delay.
+    fn resume(&mut self, host: &dyn PlatformHost) {
+        self.paused = false;
+        self.just_resumed = true;
+        self.last_event_ms = host.tick_count();
+    }
+
+    fn clear(&mut self) {
+        self.commands.clear();
+    }
+
+    fn trim_last_key_event(&mut self, settings: &Settings) {
+        remove_last_key_event(&mut self.commands, settings.enable_keyboard_recording);
+    }
+
+    fn trim_last_mouse_clicks(&mut self, host: &dyn PlatformHost, settings: &Settings) {
+        remove_last_mouse_clicks(
+            &mut self.commands,
+            host.mouse_buttons_swapped(),
+            settings.enable_mouse_recording,
+        );
+    }
+
+    /// C# `Stop` / `RemoveLastDelays`: trims trailing DELAY commands and
+    /// returns a copy of the recorded list (the internal list is kept, like
+    /// the C# `_commands`).
+    fn stop(&mut self) -> Vec<SharedCommand> {
+        self.recording = false;
+        while self
+            .commands
+            .last()
+            .map(|c| c.lock().map(|k| k.is_delay_command()).unwrap_or(false))
+            .unwrap_or(false)
+        {
+            self.commands.pop();
+        }
+        self.commands.clone()
+    }
+}
+
+// ---------- merge modes (MainForm.OnStopRecord / MainWindow merge) ----------
+
+/// Port of the WinForms `RecordMode` / Avalonia `RecordMode` enum. Note the
+/// original converts `PlayThenRecord` to `Append` when playback finishes —
+/// both merge identically here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordMergeMode {
+    /// Recording replaces the whole list.
+    Replace,
+    /// Insert after the first selected row; falls back to `Replace` when
+    /// nothing is selected (C# `RecordAt` early-returns to `Replace`).
+    InsertAtCursor,
+    /// Append to the end.
+    Append,
+    /// Playback finished, then append — merges exactly like `Append`.
+    PlayThenRecord,
+}
+
+/// Result of [`merge_recorded`]: the new command list plus the data the UI
+/// needs for its undo entry (C# `UndoEngine.LogAction(AddCommands, index,
+/// serialized)` — the serialized payload is the UI's job).
+pub struct MergeOutcome {
+    pub commands: Vec<SharedCommand>,
+    /// Index the undo action is anchored at (C# `undoIndex`).
+    pub undo_index: usize,
+    /// Human-readable summary, e.g. for status text or logging.
+    pub undo_description: String,
+}
+
+/// Merge freshly recorded commands into the existing list per `mode`.
+/// `selected_indices` are the UI's selected row indices (any order; the
+/// smallest is used, matching C#'s ascending `SelectedIndices`).
+///
+/// C# logs the undo action unconditionally — even an empty recording — so
+/// this always returns an outcome.
+pub fn merge_recorded(
+    existing: &[SharedCommand],
+    recorded: Vec<SharedCommand>,
+    mode: RecordMergeMode,
+    selected_indices: &[usize],
+) -> MergeOutcome {
+    let recorded_len = recorded.len();
+    let mut commands = existing.to_vec();
+
+    let (undo_index, description) = match mode {
+        RecordMergeMode::Replace => {
+            commands = recorded;
+            (0, format!("replace with {recorded_len} recorded commands"))
+        }
+        RecordMergeMode::InsertAtCursor => {
+            match selected_indices.iter().copied().min() {
+                // No selection -> Replace fallback (C# `RecordAt`).
+                None => {
+                    commands = recorded;
+                    (0, format!("replace with {recorded_len} recorded commands"))
+                }
+                Some(first) => {
+                    // C#: `sel[0] + 1`, clamped into range.
+                    let at = (first + 1).min(commands.len());
+                    for (offset, cmd) in recorded.into_iter().enumerate() {
+                        commands.insert(at + offset, cmd);
+                    }
+                    (
+                        at,
+                        format!("insert {recorded_len} recorded commands at index {at}"),
+                    )
+                }
+            }
+        }
+        RecordMergeMode::Append | RecordMergeMode::PlayThenRecord => {
+            let at = commands.len();
+            commands.extend(recorded);
+            (at, format!("append {recorded_len} recorded commands"))
+        }
+    };
+
+    MergeOutcome {
+        commands,
+        undo_index,
+        undo_description: description,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backends::MockHost;
+    use crate::primitives::Rect;
+
+    fn shared_cmd(cmd: impl MacroCommand + 'static) -> SharedCommand {
+        shared(cmd)
+    }
+
+    fn key(kb: &SharedCommand) -> (i32, KeyboardEventType) {
+        kb.lock().unwrap().keyboard_key_info().unwrap()
+    }
+
+    fn mouse_code(cmd: &SharedCommand) -> Option<MouseEventCodes> {
+        cmd.lock().unwrap().mouse_event_code()
+    }
+
+    #[test]
+    fn coord_absolute_by_default() {
+        let mut mouse = RecordingMouse::new();
+        let host = MockHost::new();
+        let settings = Settings::default();
+        let cmd = mouse.create(
+            100,
+            50,
+            MouseEventCodes::LeftButtonDown,
+            0,
+            &host,
+            &settings,
+        );
+        assert_eq!(cmd.coordinates_mode, CoordinatesMode::Absolute);
+        assert_eq!((cmd.mouse_x, cmd.mouse_y), (100, 50));
+    }
+
+    #[test]
+    fn coord_relative_to_foreground_inside_rect() {
+        let mut host = MockHost::new();
+        host.foreground_rect = Some(Rect::new(10, 20, 110, 120));
+        let mut settings = Settings::default();
+        settings.record_relative_mouse_coords = true;
+        let mut mouse = RecordingMouse::new();
+        let cmd = mouse.create(30, 40, MouseEventCodes::Move, 0, &host, &settings);
+        assert_eq!(
+            cmd.coordinates_mode,
+            CoordinatesMode::RelativeToForegroundWnd
+        );
+        assert_eq!((cmd.mouse_x, cmd.mouse_y), (20, 20)); // 30-10, 40-20
+    }
+
+    #[test]
+    fn coord_relative_falls_back_outside_rect_and_special() {
+        let mut host = MockHost::new();
+        host.foreground_rect = Some(Rect::new(10, 20, 110, 120));
+        let mut settings = Settings::default();
+        settings.record_relative_mouse_coords = true;
+        let mut mouse = RecordingMouse::new();
+        // Outside the fg rect -> absolute.
+        let cmd = mouse.create(500, 500, MouseEventCodes::Move, 0, &host, &settings);
+        assert_eq!(cmd.coordinates_mode, CoordinatesMode::Absolute);
+        assert_eq!((cmd.mouse_x, cmd.mouse_y), (500, 500));
+        // Special foreground (desktop/taskbar/self) -> absolute even inside.
+        host.foreground_special = true;
+        let cmd = mouse.create(30, 40, MouseEventCodes::Move, 0, &host, &settings);
+        assert_eq!(cmd.coordinates_mode, CoordinatesMode::Absolute);
+        assert_eq!((cmd.mouse_x, cmd.mouse_y), (30, 40));
+    }
+
+    #[test]
+    fn coord_offsets_delta_mode_and_first_event_fallthrough() {
+        let host = MockHost::new();
+        let mut settings = Settings::default();
+        settings.record_mouse_offsets = true;
+        let mut mouse = RecordingMouse::new();
+        // No last point yet -> falls through (relative off) to absolute.
+        let cmd = mouse.create(100, 100, MouseEventCodes::Move, 0, &host, &settings);
+        assert_eq!(cmd.coordinates_mode, CoordinatesMode::Absolute);
+        let cmd = mouse.create(130, 90, MouseEventCodes::Move, 0, &host, &settings);
+        assert_eq!(
+            cmd.coordinates_mode,
+            CoordinatesMode::RelativeToCurrentMousePosition
+        );
+        assert_eq!((cmd.mouse_x, cmd.mouse_y), (30, -10));
+        // Offsets win over relative mode when a last point exists.
+        settings.record_relative_mouse_coords = true;
+        let cmd = mouse.create(140, 95, MouseEventCodes::Move, 0, &host, &settings);
+        assert_eq!(
+            cmd.coordinates_mode,
+            CoordinatesMode::RelativeToCurrentMousePosition
+        );
+        assert_eq!((cmd.mouse_x, cmd.mouse_y), (10, 5));
+    }
+
+    #[test]
+    fn wheel_records_coords_too() {
+        let mut host = MockHost::new();
+        let mut settings = Settings::default();
+        settings.record_relative_mouse_coords = true;
+        host.foreground_rect = Some(Rect::new(0, 0, 200, 200));
+        let mut mouse = RecordingMouse::new();
+        let cmd = mouse.create(50, 60, MouseEventCodes::Wheel, 2, &host, &settings);
+        assert_eq!(cmd.mouse_event_code, MouseEventCodes::Wheel);
+        assert_eq!(cmd.wheel_delta, 2);
+        assert_eq!(
+            cmd.coordinates_mode,
+            CoordinatesMode::RelativeToForegroundWnd
+        );
+        assert_eq!((cmd.mouse_x, cmd.mouse_y), (50, 60));
+    }
+
+    #[test]
+    fn button_swap_left_right() {
+        let mut host = MockHost::new();
+        host.buttons_swapped = true;
+        let settings = Settings::default();
+        let mut mouse = RecordingMouse::new();
+        let cmd = mouse.create(0, 0, MouseEventCodes::LeftButtonDown, 0, &host, &settings);
+        assert_eq!(cmd.mouse_event_code, MouseEventCodes::RightButtonDown);
+        let cmd = mouse.create(0, 0, MouseEventCodes::RightButtonUp, 0, &host, &settings);
+        assert_eq!(cmd.mouse_event_code, MouseEventCodes::LeftButtonUp);
+        // Non-button codes unaffected.
+        let cmd = mouse.create(0, 0, MouseEventCodes::MiddleButtonDown, 0, &host, &settings);
+        assert_eq!(cmd.mouse_event_code, MouseEventCodes::MiddleButtonDown);
+        // settings.invert_mouse_buttons alone also swaps.
+        let mut host2 = MockHost::new();
+        host2.buttons_swapped = false;
+        let mut settings2 = Settings::default();
+        settings2.invert_mouse_buttons = true;
+        let cmd = mouse.create(0, 0, MouseEventCodes::LeftButtonUp, 0, &host2, &settings2);
+        assert_eq!(cmd.mouse_event_code, MouseEventCodes::RightButtonUp);
+    }
+
+    #[test]
+    fn wheel_delta_units_truncates_like_csharp() {
+        assert_eq!(wheel_delta_units(240, WINDOWS_WHEEL_DELTA), 2);
+        assert_eq!(wheel_delta_units(-130, WINDOWS_WHEEL_DELTA), -1);
+        assert_eq!(wheel_delta_units(0, WINDOWS_WHEEL_DELTA), 0);
+    }
+
+    // ---- Recorder state machine ----
+
+    fn started_recorder(tick: i64) -> (Recorder, MockHost, Settings) {
+        let mut host = MockHost::new();
+        host.tick_ms = tick;
+        let settings = Settings::default();
+        let mut rec = Recorder::new();
+        assert!(rec.start(&host));
+        assert!(rec.is_recording());
+        (rec, host, settings)
+    }
+
+    #[test]
+    fn delay_inserted_only_when_delta_over_1ms() {
+        let (mut rec, mut host, settings) = started_recorder(1000);
+        host.tick_ms = 1001; // delta = 1 -> no delay
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        assert_eq!(rec.command_count(), 1);
+        host.tick_ms = 1010; // delta = 9 -> delay 9 then key
+        rec.on_key_event(0x42, KeyboardEventType::KeyDown, &host, &settings);
+        assert_eq!(rec.command_count(), 3);
+        assert_eq!(rec.commands()[1].lock().unwrap().command_name(), "DELAY");
+        let d = rec.commands()[1].lock().unwrap();
+        assert!(d.describe()[1] == "9");
+    }
+
+    #[test]
+    fn delay_not_fired_to_commands_changed_but_command_is() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fired2 = fired.clone();
+        rec.set_commands_changed(Some(Box::new(move || {
+            fired2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })));
+        host.tick_ms = 50;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        assert_eq!(fired.load(std::sync::atomic::Ordering::Relaxed), 1); // only the key command, not the DELAY
+    }
+
+    #[test]
+    fn keyup_suppressed_on_empty_list_and_after_resume() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        // First keyup with empty list -> skipped.
+        host.tick_ms = 5;
+        rec.on_key_event(0x41, KeyboardEventType::KeyUp, &host, &settings);
+        assert_eq!(rec.command_count(), 0);
+        // Keydown recorded; following keyup recorded (list non-empty).
+        host.tick_ms = 10;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 12;
+        rec.on_key_event(0x41, KeyboardEventType::KeyUp, &host, &settings);
+        assert_eq!(rec.command_count(), 4); // delay+key @10, delay+keyup @12
+                                            // Pause + resume: next keyup skipped even though list is non-empty.
+        let before = rec.command_count();
+        rec.pause();
+        host.tick_ms = 20;
+        rec.resume(&host);
+        rec.on_key_event(0x42, KeyboardEventType::KeyUp, &host, &settings);
+        assert_eq!(rec.command_count(), before);
+        // A keydown clears just_resumed.
+        host.tick_ms = 25;
+        rec.on_key_event(0x42, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 27;
+        rec.on_key_event(0x42, KeyboardEventType::KeyUp, &host, &settings);
+        assert!(rec.command_count() > before);
+    }
+
+    #[test]
+    fn pause_and_recording_gate_events() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        rec.pause();
+        assert!(rec.is_paused());
+        host.tick_ms = 10;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        rec.on_mouse_move(1, 1, &host, &settings);
+        assert_eq!(rec.command_count(), 0);
+        rec.resume(&host);
+        host.tick_ms = 20;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        assert_eq!(rec.command_count(), 2); // delay(10ms resume gap) + keydown
+                                            // Not recording -> nothing.
+        rec.stop();
+        host.tick_ms = 30;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        assert_eq!(rec.command_count(), 2);
+    }
+
+    #[test]
+    fn keyboard_recording_disabled_and_keypress_never_recorded() {
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 5;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        assert_eq!(rec.command_count(), 0);
+        settings.enable_keyboard_recording = true;
+        rec.on_key_event(0x41, KeyboardEventType::KeyPress, &host, &settings);
+        assert_eq!(rec.command_count(), 0);
+    }
+
+    #[test]
+    fn mouse_move_requires_record_mouse_moves() {
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 5;
+        rec.on_mouse_move(10, 10, &host, &settings);
+        assert_eq!(rec.command_count(), 2); // delay(5ms) + move
+        settings.record_mouse_moves = false;
+        host.tick_ms = 10;
+        rec.on_mouse_move(11, 11, &host, &settings);
+        assert_eq!(rec.command_count(), 2); // skipped before AddDelay — clock untouched
+                                            // Buttons still record (delta measured from the last RECORDED event).
+        rec.on_mouse_button(12, 12, MouseEventCodes::LeftButtonDown, &host, &settings);
+        assert_eq!(rec.command_count(), 4); // delay(5ms) + button down
+    }
+
+    #[test]
+    fn mouse_wheel_zero_delta_dropped_and_units_normalized() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        let scroll = |raw| WheelScroll {
+            code: MouseEventCodes::Wheel,
+            raw_delta: raw,
+            units_per_notch: WINDOWS_WHEEL_DELTA,
+            use_current_position: false,
+        };
+        host.tick_ms = 5;
+        rec.on_mouse_wheel(1, 2, scroll(0), &host, &settings);
+        assert_eq!(rec.command_count(), 0);
+        host.tick_ms = 10;
+        rec.on_mouse_wheel(1, 2, scroll(240), &host, &settings);
+        assert_eq!(rec.command_count(), 2); // delay + wheel (delta 5ms)
+        let m = rec.commands()[1].lock().unwrap();
+        assert_eq!(m.mouse_event_code(), Some(MouseEventCodes::Wheel));
+        // Wheel describe column is "Wheel: <delta>".
+        assert_eq!(m.describe()[2], "Wheel: 2");
+    }
+
+    #[test]
+    fn stop_trims_trailing_delays() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 5;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        host.tick_ms = 50;
+        // Craft trailing delays directly (a real event always follows its
+        // delay, so the tail can only come from list edits):
+        rec.commands.push(shared_cmd(DelayCommand {
+            pause_in_milliseconds: 7,
+            randomize: false,
+            randomize_milliseconds: 0,
+        }));
+        rec.commands.push(shared_cmd(DelayCommand {
+            pause_in_milliseconds: 9,
+            randomize: false,
+            randomize_milliseconds: 0,
+        }));
+        let out = rec.stop();
+        assert!(!rec.is_recording());
+        assert_eq!(out.len(), 2); // keydown + its preceding? recount: delay5? let's see
+                                  // commands were: [delay?, keydown, delay, delay] -> trimmed to first two
+        assert_eq!(out[0].lock().unwrap().command_name(), "DELAY");
+        assert_eq!(out[1].lock().unwrap().command_name(), "KEYBOARD");
+    }
+
+    #[test]
+    fn trim_last_key_event_removes_modifiers_and_first_key() {
+        let mk = |vk: i32| {
+            shared_cmd(KeyboardCommand {
+                key_code: vk,
+                key_event_type: KeyboardEventType::KeyDown,
+            })
+        };
+        let mut cmds = vec![
+            mk(0x41), // 0 real key — kept (flag already consumed)
+            mk(160),  // 1 modifier — removed
+            mk(0x42), // 2 real key — removed (first non-modifier)
+            mk(163),  // 3 modifier — removed
+            shared_cmd(DelayCommand {
+                pause_in_milliseconds: 5,
+                randomize: false,
+                randomize_milliseconds: 0,
+            }), // 4 delay — kept
+        ];
+        assert!(remove_last_key_event(&mut cmds, true));
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(key(&cmds[0]), (0x41, KeyboardEventType::KeyDown));
+        assert_eq!(cmds[1].lock().unwrap().command_name(), "DELAY");
+        // Disabled setting -> no-op.
+        let mut cmds2 = vec![mk(0x41), mk(0x42), mk(0x43)];
+        assert!(!remove_last_key_event(&mut cmds2, false));
+        assert_eq!(cmds2.len(), 3);
+    }
+
+    #[test]
+    fn trim_last_mouse_clicks_scans_whole_tail_not_just_trailing() {
+        let mk = |code: MouseEventCodes| {
+            shared_cmd(MouseCommand {
+                mouse_event_code: code,
+                ..Default::default()
+            })
+        };
+        // Click down, unrelated move, click up — up removed at idx2, move
+        // skipped (scan continues!), down at idx0 survives because the loop
+        // stops at index 1 boundary... verify exact C# semantics:
+        // len=3: num2=2 -> up removed; num2=1 -> move skipped; num2=0 -> stop.
+        let mut cmds = vec![
+            mk(MouseEventCodes::LeftButtonDown),
+            mk(MouseEventCodes::Move),
+            mk(MouseEventCodes::LeftButtonUp),
+        ];
+        assert_eq!(remove_last_mouse_clicks(&mut cmds, false, true), 1);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(mouse_code(&cmds[0]), Some(MouseEventCodes::LeftButtonDown));
+        assert_eq!(mouse_code(&cmds[1]), Some(MouseEventCodes::Move));
+
+        // Non-trailing removal: click pair separated by other commands.
+        let mut cmds = vec![
+            shared_cmd(KeyboardCommand {
+                key_code: 1,
+                key_event_type: KeyboardEventType::KeyDown,
+            }), // 0
+            mk(MouseEventCodes::LeftButtonDown), // 1
+            mk(MouseEventCodes::Move),           // 2
+            mk(MouseEventCodes::LeftButtonUp),   // 3
+        ];
+        assert_eq!(remove_last_mouse_clicks(&mut cmds, false, true), 2);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(mouse_code(&cmds[1]), Some(MouseEventCodes::Move));
+    }
+
+    #[test]
+    fn trim_last_mouse_clicks_swap_aware() {
+        let mk = |code: MouseEventCodes| {
+            shared_cmd(MouseCommand {
+                mouse_event_code: code,
+                ..Default::default()
+            })
+        };
+        // Swapped: Right* codes qualify, Left* do not.
+        // [kb, RightDown, kb, RightUp] swapped -> removes the Right pair.
+        let mut cmds = vec![
+            shared_cmd(KeyboardCommand {
+                key_code: 1,
+                key_event_type: KeyboardEventType::KeyDown,
+            }),
+            mk(MouseEventCodes::RightButtonDown),
+            shared_cmd(KeyboardCommand {
+                key_code: 2,
+                key_event_type: KeyboardEventType::KeyDown,
+            }),
+            mk(MouseEventCodes::RightButtonUp),
+        ];
+        assert_eq!(remove_last_mouse_clicks(&mut cmds, true, true), 2);
+        assert_eq!(cmds.len(), 2);
+        // Same Left* commands unswapped -> qualify; swapped -> do not.
+        let mut cmds = vec![
+            mk(MouseEventCodes::LeftButtonDown),
+            shared_cmd(KeyboardCommand {
+                key_code: 1,
+                key_event_type: KeyboardEventType::KeyDown,
+            }),
+            mk(MouseEventCodes::LeftButtonUp),
+        ];
+        assert_eq!(remove_last_mouse_clicks(&mut cmds, false, true), 1);
+        let mut cmds = vec![
+            mk(MouseEventCodes::LeftButtonDown),
+            shared_cmd(KeyboardCommand {
+                key_code: 1,
+                key_event_type: KeyboardEventType::KeyDown,
+            }),
+            mk(MouseEventCodes::LeftButtonUp),
+        ];
+        assert_eq!(remove_last_mouse_clicks(&mut cmds, true, true), 0);
+        assert_eq!(cmds.len(), 3);
+    }
+
+    // ---- merge modes ----
+
+    fn merge_test_commands() -> (Vec<SharedCommand>, Vec<SharedCommand>) {
+        let existing = vec![
+            shared_cmd(KeyboardCommand {
+                key_code: 1,
+                key_event_type: KeyboardEventType::KeyDown,
+            }),
+            shared_cmd(KeyboardCommand {
+                key_code: 2,
+                key_event_type: KeyboardEventType::KeyDown,
+            }),
+            shared_cmd(KeyboardCommand {
+                key_code: 3,
+                key_event_type: KeyboardEventType::KeyDown,
+            }),
+        ];
+        let recorded = vec![
+            shared_cmd(KeyboardCommand {
+                key_code: 65,
+                key_event_type: KeyboardEventType::KeyDown,
+            }),
+            shared_cmd(KeyboardCommand {
+                key_code: 66,
+                key_event_type: KeyboardEventType::KeyDown,
+            }),
+        ];
+        (existing, recorded)
+    }
+
+    #[test]
+    fn merge_replace_append_playthenrecord() {
+        let (existing, recorded) = merge_test_commands();
+        let out = merge_recorded(&existing, recorded.clone(), RecordMergeMode::Replace, &[]);
+        assert_eq!(out.commands.len(), 2);
+        assert_eq!(out.undo_index, 0);
+        assert_eq!(key(&out.commands[0]), (65, KeyboardEventType::KeyDown));
+
+        let (existing, recorded) = merge_test_commands();
+        let out = merge_recorded(&existing, recorded.clone(), RecordMergeMode::Append, &[]);
+        assert_eq!(out.commands.len(), 5);
+        assert_eq!(out.undo_index, 3);
+
+        let (existing, recorded) = merge_test_commands();
+        let out = merge_recorded(&existing, recorded, RecordMergeMode::PlayThenRecord, &[]);
+        assert_eq!(out.commands.len(), 5);
+        assert_eq!(out.undo_index, 3);
+    }
+
+    #[test]
+    fn merge_insert_at_cursor_and_no_selection_fallback() {
+        let (existing, recorded) = merge_test_commands();
+        // Insert after first selected index (1) -> at index 2.
+        let out = merge_recorded(
+            &existing,
+            recorded.clone(),
+            RecordMergeMode::InsertAtCursor,
+            &[1],
+        );
+        assert_eq!(out.commands.len(), 5);
+        assert_eq!(out.undo_index, 2);
+        assert_eq!(key(&out.commands[2]), (65, KeyboardEventType::KeyDown));
+        assert_eq!(key(&out.commands[4]), (3, KeyboardEventType::KeyDown));
+
+        // No selection -> Replace fallback.
+        let (existing, recorded) = merge_test_commands();
+        let out = merge_recorded(&existing, recorded, RecordMergeMode::InsertAtCursor, &[]);
+        assert_eq!(out.commands.len(), 2);
+        assert_eq!(out.undo_index, 0);
+    }
+}

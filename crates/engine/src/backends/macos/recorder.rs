@@ -1,0 +1,281 @@
+//! Input recorder tap: a `CGEventTap` listener that converts raw
+//! `CGEvent`s into a minimal [`RecordedInputEvent`] stream.
+//!
+//! INTEGRATION POINT: `crate::recording` now exists — [`Recorder`]
+//! implements the `InputRecorder` trait and platform backends feed it via
+//! `on_key_event` / `on_mouse_move` / `on_mouse_button` / `on_mouse_wheel`.
+//! The glue (UI or a `MacOsInputRecorder` adapter bead) should drain
+//! [`MacInputRecorder::drain_events`] — typically on the UI thread — and
+//! map each [`RecordedInputEvent`]:
+//!
+//! - `Key { vk, down }` -> `Recorder::on_key_event(vk, KeyDown|KeyUp, host, settings)`
+//! - `Modifier { vk, down }` -> same (C# `RecordModifier` emits a plain
+//!   KeyboardCommand; `flagsChanged` inference already done here)
+//! - `MouseMove { x, y }` -> `Recorder::on_mouse_move`
+//! - `MouseButton { button, down, x, y }` -> `Recorder::on_mouse_button`
+//!   with `LeftButtonDown/Up`, `RightButtonDown/Up`, `MiddleButtonDown/Up`
+//! - `Scroll { delta_y }` -> `Recorder::on_mouse_wheel` with
+//!   `WheelScroll { code: Wheel, raw_delta: delta_y,
+//!   units_per_notch: MACOS_SCROLL_UNITS_PER_NOTCH, use_current_position: true }`
+//!   (note the C# `Math.Round` vs truncating `wheel_delta_units` caveat on
+//!   [`MACOS_SCROLL_UNITS_PER_NOTCH`])
+//!
+//! Events injected by this process (playback) are filtered out via
+//! [`is_injected_event`] — an improvement over the C# tap, which recorded
+//! its own injected events.
+
+use std::sync::{Arc, Mutex};
+
+use core_graphics::event::{CGEvent, CGEventFlags, CGEventType, EventField};
+
+use crate::primitives::MouseEventCodes;
+
+use super::input::{
+    all_input_event_types, is_injected_event, mac_keycode_to_vk, spawn_event_tap, InputTap,
+};
+
+/// Mouse button identity for recorded events (macOS has no separate
+/// "swapped buttons" concept — Left/Right are physical).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedMouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+impl RecordedMouseButton {
+    /// Engine `MouseEventCodes` for a down/up transition (raw, unswapped —
+    /// `RecordingMouse::create` applies the L/R swap).
+    pub fn event_code(self, down: bool) -> MouseEventCodes {
+        match (self, down) {
+            (Self::Left, true) => MouseEventCodes::LeftButtonDown,
+            (Self::Left, false) => MouseEventCodes::LeftButtonUp,
+            (Self::Right, true) => MouseEventCodes::RightButtonDown,
+            (Self::Right, false) => MouseEventCodes::RightButtonUp,
+            (Self::Middle, true) => MouseEventCodes::MiddleButtonDown,
+            (Self::Middle, false) => MouseEventCodes::MiddleButtonUp,
+        }
+    }
+}
+
+/// Scroll units per wheel notch for [`RecordedInputEvent::Scroll`].
+/// Port of `MacInputRecorder.RecordScroll`: the recorded `WheelDelta` is
+/// `round(delta / 3)` — playback sends `WheelDelta * 120` WHEEL_DELTA
+/// units, the injector maps that to `WheelDelta * 3` scroll lines, so /3
+/// round-trips faithfully. NOTE: the C# used `Math.Round`; the shared
+/// `recording::wheel_delta_units` truncates — glue code should round
+/// explicitly to match.
+pub const MACOS_SCROLL_UNITS_PER_NOTCH: i32 = 3;
+
+/// Minimal recorded-input vocabulary, decoupled from the (future)
+/// `recording.rs` `InputEvent` type. `vk` fields are Windows VK codes,
+/// matching the rest of the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedInputEvent {
+    /// Non-modifier key down/up. `vk` is a Win32 VK code.
+    Key { vk: i32, down: bool },
+    /// Modifier (Shift/Ctrl/Option/Cmd) state change inferred from a
+    /// `flagsChanged` event; `vk` is the mapped VK (left or right variant,
+    /// like `MacKeyMap.MacKeyCodeToVk`).
+    Modifier { vk: i32, down: bool },
+    /// Absolute cursor position (global points).
+    MouseMove { x: i32, y: i32 },
+    /// Button down/up at absolute position `x`,`y` (global points).
+    MouseButton {
+        button: RecordedMouseButton,
+        down: bool,
+        x: i32,
+        y: i32,
+    },
+    /// Vertical scroll wheel. `delta_y` is the raw
+    /// `kCGScrollWheelEventDeltaAxis1` value; convert with
+    /// `round(delta_y / MACOS_SCROLL_UNITS_PER_NOTCH)` and record with
+    /// `UseCurrentPositionIgnoreXY` semantics (C# `RecordScroll`).
+    Scroll { delta_y: i32 },
+}
+
+/// CGEventFlags bit for a modifier VK. Left and right variants share the
+/// same flag bit (the engine's `HotkeyModifiers` has no left/right
+/// distinction anyway).
+fn modifier_flag_for_vk(vk: i32) -> Option<CGEventFlags> {
+    match vk {
+        0xA0 | 0xA1 => Some(CGEventFlags::CGEventFlagShift),
+        0xA2 | 0xA3 => Some(CGEventFlags::CGEventFlagControl),
+        0xA4 | 0xA5 => Some(CGEventFlags::CGEventFlagAlternate),
+        0x5B => Some(CGEventFlags::CGEventFlagCommand),
+        _ => None,
+    }
+}
+
+fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEvent> {
+    let pos = event.location();
+    match etype {
+        CGEventType::KeyDown | CGEventType::KeyUp => {
+            let keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+            let vk = mac_keycode_to_vk(keycode)?;
+            Some(RecordedInputEvent::Key {
+                vk,
+                down: matches!(etype, CGEventType::KeyDown),
+            })
+        }
+        CGEventType::FlagsChanged => {
+            // flagsChanged carries no down/up; infer from the event's
+            // modifier flags (same approach as the C# MacInputRecorder).
+            let keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+            let vk = mac_keycode_to_vk(keycode)?;
+            let flag = modifier_flag_for_vk(vk)?;
+            let down = event.get_flags().contains(flag);
+            Some(RecordedInputEvent::Modifier { vk, down })
+        }
+        CGEventType::MouseMoved
+        | CGEventType::LeftMouseDragged
+        | CGEventType::RightMouseDragged
+        | CGEventType::OtherMouseDragged => Some(RecordedInputEvent::MouseMove {
+            x: pos.x.round() as i32,
+            y: pos.y.round() as i32,
+        }),
+        CGEventType::LeftMouseDown | CGEventType::LeftMouseUp => Some(
+            RecordedInputEvent::MouseButton {
+                button: RecordedMouseButton::Left,
+                down: matches!(etype, CGEventType::LeftMouseDown),
+                x: pos.x.round() as i32,
+                y: pos.y.round() as i32,
+            },
+        ),
+        CGEventType::RightMouseDown | CGEventType::RightMouseUp => Some(
+            RecordedInputEvent::MouseButton {
+                button: RecordedMouseButton::Right,
+                down: matches!(etype, CGEventType::RightMouseDown),
+                x: pos.x.round() as i32,
+                y: pos.y.round() as i32,
+            },
+        ),
+        CGEventType::OtherMouseDown | CGEventType::OtherMouseUp => Some(
+            RecordedInputEvent::MouseButton {
+                button: RecordedMouseButton::Middle,
+                down: matches!(etype, CGEventType::OtherMouseDown),
+                x: pos.x.round() as i32,
+                y: pos.y.round() as i32,
+            },
+        ),
+        CGEventType::ScrollWheel => {
+            let delta = event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1);
+            Some(RecordedInputEvent::Scroll { delta_y: delta as i32 })
+        }
+        _ => None,
+    }
+}
+
+/// RAII recorder: starts a `CGEventTap` on creation-via-`start`, buffers
+/// converted events, `stop()` (or drop) tears the tap down.
+///
+/// Requires Accessibility + Input Monitoring permission; `start` returns
+/// `false` when the tap cannot be created.
+pub struct MacInputRecorder {
+    tap: Option<InputTap>,
+    events: Arc<Mutex<Vec<RecordedInputEvent>>>,
+}
+
+impl MacInputRecorder {
+    pub fn new() -> Self {
+        Self {
+            tap: None,
+            events: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Start recording. Returns `false` on permission failure.
+    pub fn start(&mut self) -> bool {
+        if self.tap.is_some() {
+            return true;
+        }
+        let events = Arc::clone(&self.events);
+        match spawn_event_tap(all_input_event_types(), move |etype, event| {
+            if is_injected_event(event) {
+                return true;
+            }
+            if let Some(ev) = convert_event(etype, event) {
+                if let Ok(mut buf) = events.lock() {
+                    buf.push(ev);
+                }
+            }
+            true
+        }) {
+            Ok(tap) => {
+                self.tap = Some(tap);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Drain buffered events (order preserved).
+    pub fn drain_events(&self) -> Vec<RecordedInputEvent> {
+        self.events
+            .lock()
+            .map(|mut buf| std::mem::take(&mut *buf))
+            .unwrap_or_default()
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(tap) = self.tap.take() {
+            tap.stop(); // stops the runloop and joins the listener thread.
+        }
+    }
+}
+
+impl Default for MacInputRecorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for MacInputRecorder {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_flag_map() {
+        assert_eq!(
+            modifier_flag_for_vk(0xA0),
+            Some(CGEventFlags::CGEventFlagShift)
+        );
+        assert_eq!(
+            modifier_flag_for_vk(0xA1),
+            Some(CGEventFlags::CGEventFlagShift)
+        );
+        assert_eq!(
+            modifier_flag_for_vk(0xA2),
+            Some(CGEventFlags::CGEventFlagControl)
+        );
+        assert_eq!(
+            modifier_flag_for_vk(0xA3),
+            Some(CGEventFlags::CGEventFlagControl)
+        );
+        assert_eq!(
+            modifier_flag_for_vk(0xA4),
+            Some(CGEventFlags::CGEventFlagAlternate)
+        );
+        assert_eq!(
+            modifier_flag_for_vk(0xA5),
+            Some(CGEventFlags::CGEventFlagAlternate)
+        );
+        assert_eq!(
+            modifier_flag_for_vk(0x5B),
+            Some(CGEventFlags::CGEventFlagCommand)
+        );
+        assert_eq!(modifier_flag_for_vk(0x41), None);
+    }
+
+    #[test]
+    fn drain_empty_recorder() {
+        let rec = MacInputRecorder::new();
+        assert!(rec.drain_events().is_empty());
+    }
+}

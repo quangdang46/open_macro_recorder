@@ -233,7 +233,7 @@ pub fn search_bitmap(
 /// even when it was never parked, matching the C# `finally`.
 pub fn capture_with_cursor_park(
     region: Rect,
-    host: &mut dyn PlatformHost,
+    host: &dyn PlatformHost,
 ) -> Option<ScreenCaptureRgb24> {
     let cursor = host.get_cursor_pos();
     let parked = cursor.is_some_and(|(cx, cy)| region.contains(cx, cy));
@@ -300,7 +300,7 @@ pub fn match_center_screen_pos(found: Rect, region: Rect) -> (i32, i32) {
 /// Move the cursor to the centre of a `search_bitmap` hit (see
 /// `match_center_screen_pos`). No-op-safe: hosts without cursor support
 /// simply ignore `set_cursor_pos`.
-pub fn set_cursor_to_match(found: Rect, region: Rect, host: &mut dyn PlatformHost) {
+pub fn set_cursor_to_match(found: Rect, region: Rect, host: &dyn PlatformHost) {
     let (x, y) = match_center_screen_pos(found, region);
     host.set_cursor_pos(x, y);
 }
@@ -308,7 +308,7 @@ pub fn set_cursor_to_match(found: Rect, region: Rect, host: &mut dyn PlatformHos
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::sync::Mutex;
 
     /// Mock screen: a `w`x`h` RGB buffer plus cursor state and an event log
     /// so tests can assert park/capture/restore ordering.
@@ -316,9 +316,9 @@ mod tests {
         width: i32,
         height: i32,
         pixels: Vec<u8>, // w*h*3
-        cursor: Option<(i32, i32)>,
+        cursor: Mutex<Option<(i32, i32)>>,
         pixel_rgb: Option<u32>,
-        events: RefCell<Vec<String>>,
+        events: Mutex<Vec<String>>,
     }
 
     impl MockHost {
@@ -327,9 +327,9 @@ mod tests {
                 width,
                 height,
                 pixels: vec![fill; (width * height * 3) as usize],
-                cursor: None,
+                cursor: Mutex::new(None),
                 pixel_rgb: None,
-                events: RefCell::new(Vec::new()),
+                events: Mutex::new(Vec::new()),
             }
         }
 
@@ -342,12 +342,12 @@ mod tests {
     }
 
     impl PlatformHost for MockHost {
-        fn set_cursor_pos(&mut self, x: i32, y: i32) {
-            self.cursor = Some((x, y));
-            self.events.borrow_mut().push(format!("cursor:{x},{y}"));
+        fn set_cursor_pos(&self, x: i32, y: i32) {
+            *self.cursor.lock().unwrap() = Some((x, y));
+            self.events.lock().unwrap().push(format!("cursor:{x},{y}"));
         }
         fn get_cursor_pos(&self) -> Option<(i32, i32)> {
-            self.cursor
+            *self.cursor.lock().unwrap()
         }
         fn screen_width(&self) -> i32 {
             self.width
@@ -363,7 +363,8 @@ mod tests {
         }
         fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
             self.events
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .push(format!("capture:{}", rect.left));
             let w = rect.width();
             let h = rect.height();
@@ -500,39 +501,39 @@ mod tests {
 
     #[test]
     fn cursor_park_moves_out_and_restores() {
-        let mut host = MockHost::new(100, 100, 0);
+        let host = MockHost::new(100, 100, 0);
         // Cursor inside region (10,10)-(50,50): parked to left-100 = -90 <0
         // -> right+100 = 150, ny = top = 10.
-        host.cursor = Some((20, 20));
+        *host.cursor.lock().unwrap() = Some((20, 20));
         let region = Rect::new(10, 10, 50, 50);
-        let cap = capture_with_cursor_park(region, &mut host).unwrap();
+        let cap = capture_with_cursor_park(region, &host).unwrap();
         assert_eq!((cap.width, cap.height), (40, 40));
-        let events = host.events.borrow();
+        let events = host.events.lock().unwrap();
         // park -> capture -> restore ordering.
         assert_eq!(events[0], "cursor:150,10");
         assert_eq!(events[1], "capture:10");
         assert_eq!(events[2], "cursor:20,20");
-        assert_eq!(host.cursor, Some((20, 20)));
+        assert_eq!(*host.cursor.lock().unwrap(), Some((20, 20)));
     }
 
     #[test]
     fn cursor_park_left_side_when_room() {
-        let mut host = MockHost::new(300, 100, 0);
-        host.cursor = Some((200, 30));
+        let host = MockHost::new(300, 100, 0);
+        *host.cursor.lock().unwrap() = Some((200, 30));
         let region = Rect::new(150, 10, 250, 60);
-        capture_with_cursor_park(region, &mut host).unwrap();
-        let events = host.events.borrow();
+        capture_with_cursor_park(region, &host).unwrap();
+        let events = host.events.lock().unwrap();
         assert_eq!(events[0], "cursor:50,10"); // left-100
         assert_eq!(events[2], "cursor:200,30");
     }
 
     #[test]
     fn cursor_outside_region_not_parked_but_restored() {
-        let mut host = MockHost::new(100, 100, 0);
-        host.cursor = Some((5, 5));
+        let host = MockHost::new(100, 100, 0);
+        *host.cursor.lock().unwrap() = Some((5, 5));
         let region = Rect::new(50, 50, 90, 90);
-        capture_with_cursor_park(region, &mut host).unwrap();
-        let events = host.events.borrow();
+        capture_with_cursor_park(region, &host).unwrap();
+        let events = host.events.lock().unwrap();
         // No park move: first cursor event is the restore to the same pos.
         assert_eq!(events[0], "capture:50");
         assert_eq!(events[1], "cursor:5,5");
@@ -546,9 +547,9 @@ mod tests {
         let region = Rect::new(100, 200, 300, 300);
         assert_eq!(match_center_screen_pos(found, region), (112, 222));
 
-        let mut host = MockHost::new(400, 400, 0);
-        set_cursor_to_match(found, region, &mut host);
-        assert_eq!(host.cursor, Some((112, 222)));
+        let host = MockHost::new(400, 400, 0);
+        set_cursor_to_match(found, region, &host);
+        assert_eq!(*host.cursor.lock().unwrap(), Some((112, 222)));
     }
 
     #[test]

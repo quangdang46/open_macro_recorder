@@ -1,0 +1,788 @@
+//! macOS backend: `PlatformHost` + `PlaybackHost` implemented on top of
+//! CoreGraphics (`CGEvent` injection/taps, `CGWindowList` via xcap),
+//! `xcap` screen capture, `arboard` clipboard and `global-hotkey`.
+//!
+//! Port of `MacOSBackend.cs` / `MacInput.cs`. All input injection goes
+//! through `CGEventPost` on the HID event tap and is therefore safe to
+//! call from the playback worker thread — unlike enigo, which SIGTRAPs
+//! off the main thread (docs/spike-input-screen.md B1). No UI-thread
+//! dispatcher is required.
+//!
+//! ## Required macOS permissions (System Settings → Privacy & Security)
+//!
+//! - **Accessibility** — `CGEventPost` injection, `CGEventTap` listeners
+//!   (hotkeys via global-hotkey, `watch_any_input`, `MacInputRecorder`).
+//! - **Input Monitoring** — may additionally be prompted for `CGEventTap`
+//!   listeners on newer macOS.
+//! - **Screen Recording** — `xcap`/`CGWindowListCreateImage` capture;
+//!   without it captures return wallpaper-only images.
+//!
+//! Check helpers: [`permissions::preflight_*`] / [`permissions::request_*`].
+
+mod input;
+mod recorder;
+
+pub use recorder::{
+    MacInputRecorder, RecordedInputEvent, RecordedMouseButton, MACOS_SCROLL_UNITS_PER_NOTCH,
+};
+
+use std::collections::HashMap;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use arboard::Clipboard;
+use core_graphics::display::CGDisplay;
+use global_hotkey::hotkey::HotKey;
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use xcap::{Monitor, Window};
+
+use crate::command::like;
+use crate::host::{InputWatch, PlaybackHost, PlatformHost, ScreenCaptureRgb24};
+use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
+
+/// Millisecond tick count — same unix-epoch-millis default as the
+/// `PlatformHost::tick_count` trait method; only deltas are meaningful.
+fn tick_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Hotkey press callback stored per `HotKey::id`.
+type HotkeyCallback = Box<dyn FnMut() + Send>;
+/// Shared map the single `GlobalHotKeyEvent` handler dispatches through.
+type HotkeyCallbacks = Arc<Mutex<HashMap<u32, HotkeyCallback>>>;
+
+/// macOS `PlatformHost` (port of `MacOSBackend.Register`).
+///
+/// `PlatformHost` methods all take `&self` and the engine shares the host
+/// via `Arc` between the playback worker and the mouse-poll thread, so the
+/// mutable pieces live behind `Mutex`/atomics (the C# `Host` bag is a
+/// static delegate set with no locks).
+pub struct MacosHost {
+    /// Tick count of the last event WE injected (pause-on-mouse poller).
+    last_injected_input_ms: AtomicI64,
+    hotkey_manager: Mutex<Option<GlobalHotKeyManager>>,
+    /// (vk, modifiers) -> registered HotKey, for unregister.
+    hotkeys: Mutex<HashMap<(i32, HotkeyModifiers), HotKey>>,
+    /// HotKey.id -> press callback, dispatched by the single global handler.
+    hotkey_callbacks: HotkeyCallbacks,
+    hotkey_handler_installed: AtomicBool,
+}
+
+impl MacosHost {
+    pub fn new() -> Self {
+        Self {
+            last_injected_input_ms: AtomicI64::new(0),
+            hotkey_manager: Mutex::new(None),
+            hotkeys: Mutex::new(HashMap::new()),
+            hotkey_callbacks: Arc::new(Mutex::new(HashMap::new())),
+            hotkey_handler_installed: AtomicBool::new(false),
+        }
+    }
+
+    fn stamp_injected(&self) {
+        self.last_injected_input_ms
+            .store(tick_ms(), Ordering::Relaxed);
+    }
+
+    fn ensure_hotkey_handler(&self) -> bool {
+        if self.hotkey_handler_installed.load(Ordering::Acquire) {
+            return true;
+        }
+        let callbacks = Arc::clone(&self.hotkey_callbacks);
+        GlobalHotKeyEvent::set_event_handler(Some(Box::new(move |event: GlobalHotKeyEvent| {
+            if event.state() != HotKeyState::Pressed {
+                return;
+            }
+            if let Ok(mut map) = callbacks.lock() {
+                if let Some(cb) = map.get_mut(&event.id()) {
+                    cb();
+                }
+            }
+        })));
+        self.hotkey_handler_installed.store(true, Ordering::Release);
+        true
+    }
+}
+
+impl Default for MacosHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlatformHost for MacosHost {
+    // ---- cursor / mouse ----
+
+    fn set_cursor_pos(&self, x: i32, y: i32) {
+        self.stamp_injected();
+        input::warp_cursor(x, y);
+    }
+
+    fn get_cursor_pos(&self) -> Option<(i32, i32)> {
+        input::cursor_pos()
+    }
+
+    fn send_mouse_button(&self, code: MouseEventCodes, delta: i32) {
+        self.stamp_injected();
+        input::post_mouse_button(code, delta);
+    }
+
+    /// C# `MouseButtonsSwapped = false` on macOS.
+    fn mouse_buttons_swapped(&self) -> bool {
+        false
+    }
+
+    // ---- keyboard ----
+
+    fn send_key(&self, vk: i32, event: KeyboardEventType) {
+        self.stamp_injected();
+        input::post_key(vk, event);
+    }
+
+    fn try_register_hotkey(
+        &self,
+        vk: i32,
+        mods: HotkeyModifiers,
+        on_press: Box<dyn FnMut() + Send>,
+    ) -> bool {
+        let Some(hotkey) = input::hotkey_for(vk, mods) else {
+            return false;
+        };
+        {
+            let mut manager_slot = self.hotkey_manager.lock().unwrap();
+            if manager_slot.is_none() {
+                match GlobalHotKeyManager::new() {
+                    Ok(m) => *manager_slot = Some(m),
+                    Err(_) => return false,
+                }
+            }
+        }
+        if !self.ensure_hotkey_handler() {
+            return false;
+        }
+        let manager_guard = self.hotkey_manager.lock().unwrap();
+        let manager = match manager_guard.as_ref() {
+            Some(m) => m,
+            None => return false,
+        };
+        if manager.register(hotkey).is_err() {
+            return false;
+        }
+        if let Ok(mut map) = self.hotkey_callbacks.lock() {
+            map.insert(hotkey.id(), on_press);
+        }
+        self.hotkeys.lock().unwrap().insert((vk, mods), hotkey);
+        true
+    }
+
+    fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
+        let hotkey = self.hotkeys.lock().unwrap().remove(&(vk, mods));
+        if let Some(hotkey) = hotkey {
+            let id = hotkey.id();
+            if let Some(m) = self.hotkey_manager.lock().unwrap().as_ref() {
+                let _ = m.unregister(hotkey);
+            }
+            if let Ok(mut map) = self.hotkey_callbacks.lock() {
+                map.remove(&id);
+            }
+        }
+    }
+
+    fn unregister_hotkeys(&self) {
+        let keys: Vec<HotKey> = self
+            .hotkeys
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, h)| h)
+            .collect();
+        if let Some(m) = self.hotkey_manager.lock().unwrap().as_ref() {
+            let _ = m.unregister_all(&keys);
+        }
+        if let Ok(mut map) = self.hotkey_callbacks.lock() {
+            for h in &keys {
+                map.remove(&h.id());
+            }
+        }
+    }
+
+    /// Watch for any user input; fires once on the first event. Backed by
+    /// a `CGEventTap` listener thread (RAII — dropping the returned guard
+    /// stops the tap).
+    fn watch_any_input(
+        &self,
+        on_input: Box<dyn FnMut() + Send>,
+    ) -> Option<Box<dyn InputWatch>> {
+        let mut on_input = Some(on_input);
+        let tap = input::spawn_event_tap(input::all_input_event_types(), move |_, _| {
+            if let Some(mut cb) = on_input.take() {
+                cb();
+                false // stop after the first event
+            } else {
+                true
+            }
+        })
+        .ok()?;
+        Some(Box::new(tap))
+    }
+
+    // ---- clipboard (text) ----
+
+    fn clipboard_get_text(&self) -> Option<String> {
+        Clipboard::new().ok()?.get_text().ok()
+    }
+
+    fn clipboard_set_text(&self, text: &str) {
+        if let Ok(mut cb) = Clipboard::new() {
+            let _ = cb.set_text(text.to_string());
+        }
+    }
+
+    /// C# `ClipboardClear = () => ClipboardSet("")`.
+    fn clipboard_clear(&self) {
+        self.clipboard_set_text("");
+    }
+    // clipboard_snapshot_formats / restore stay `None` — text-only, like
+    // the C# backend (pbcopy/pbpaste can't round-trip arbitrary types).
+
+    // ---- screen ----
+
+    fn screen_width(&self) -> i32 {
+        CGDisplay::main().bounds().size.width as i32
+    }
+
+    fn screen_height(&self) -> i32 {
+        CGDisplay::main().bounds().size.height as i32
+    }
+
+    /// Capture `rect` (global points, exclusive right/bottom) to RGB24.
+    ///
+    /// Divergence: `xcap::Monitor::capture_region` is per-monitor, so a
+    /// rect spanning multiple displays is clamped to the monitor
+    /// containing the rect origin. The C# `CGWindowListCreateImage`
+    /// captured the whole global rect in one call.
+    ///
+    /// Pixel dims may exceed point dims on Retina displays (native
+    /// resolution), same as the C# backend returning raw `CGImage` pixels.
+    fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
+        if rect.width() <= 0 || rect.height() <= 0 {
+            return None;
+        }
+        // Clamp to the union of monitor bounds like the C# clamp to
+        // screen_width/height, but per-monitor.
+        let monitor = Monitor::from_point(rect.left, rect.top)
+            .ok()
+            .or_else(|| Monitor::all().ok()?.into_iter().next())?;
+        let (mx, my) = (monitor.x().ok()?, monitor.y().ok()?);
+        let (mw, mh) = (monitor.width().ok()? as i64, monitor.height().ok()? as i64);
+
+        let left = (rect.left as i64 - mx as i64).clamp(0, mw);
+        let top = (rect.top as i64 - my as i64).clamp(0, mh);
+        let right = ((rect.right as i64) - mx as i64).clamp(0, mw);
+        let bottom = ((rect.bottom as i64) - my as i64).clamp(0, mh);
+        if right <= left || bottom <= top {
+            return None;
+        }
+        let img = monitor
+            .capture_region(left as u32, top as u32, (right - left) as u32, (bottom - top) as u32)
+            .ok()?;
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let rgba = img.into_raw();
+        if rgba.len() < w * h * 4 {
+            return None;
+        }
+        let mut rgb24 = Vec::with_capacity(w * h * 3);
+        for &[r, g, b, _] in rgba.as_chunks::<4>().0 {
+            rgb24.extend_from_slice(&[r, g, b]);
+        }
+        Some(ScreenCaptureRgb24 {
+            width: w as i32,
+            height: h as i32,
+            rgb24,
+        })
+    }
+
+    /// 1x1 region capture -> 0xRRGGBB (C# `GetPixelRgb`).
+    fn get_pixel_rgb(&self, x: i32, y: i32) -> Option<u32> {
+        let cap = self.capture_screen_rgb24(Rect::new(x, y, x + 1, y + 1))?;
+        let b = cap.rgb24;
+        if b.len() < 3 {
+            return None;
+        }
+        Some(((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32)
+    }
+
+    // ---- windows (xcap::Window wraps CGWindowListCopyWindowInfo) ----
+
+    fn foreground_window_title(&self) -> Option<String> {
+        front_window().and_then(|w| w.title().ok()).filter(|t| !t.is_empty())
+    }
+
+    /// C# `IsForegroundWindowSpecial`: no front window, or the front
+    /// window belongs to this process.
+    fn is_foreground_window_special(&self) -> bool {
+        match front_window() {
+            None => true,
+            Some(w) => {
+                let self_name = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
+                match (w.app_name().ok(), self_name) {
+                    (Some(owner), Some(me)) => owner.eq_ignore_ascii_case(&me),
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    fn get_foreground_window_rect(&self) -> Option<Rect> {
+        let w = front_window()?;
+        Some(Rect::new(
+            w.x().ok()?,
+            w.y().ok()?,
+            w.x().ok()? + w.width().ok()? as i32,
+            w.y().ok()? + w.height().ok()? as i32,
+        ))
+    }
+
+    /// Layer-0 titled windows, topmost first; distinct titles.
+    fn window_titles(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for w in titled_windows() {
+            if let Ok(t) = w.title() {
+                if !t.is_empty() && !out.iter().any(|e| e == &t) {
+                    out.push(t);
+                }
+            }
+        }
+        out
+    }
+
+    fn window_exists(&self, title: &str, treat_as_regex: bool) -> bool {
+        find_window(title, treat_as_regex).is_some()
+    }
+
+    fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
+        // Port of MacOSBackend.CloseWindow: activate owner, Cmd+W.
+        let Some(w) = find_window(title, treat_as_regex) else { return };
+        let Some(owner) = w.app_name().ok() else { return };
+        activate_app(&owner);
+        apple_script(&format!(
+            "tell application \"System Events\" to tell (first process whose name is {}) to keystroke \"w\" using command down",
+            quote(&owner)
+        ));
+    }
+
+    fn switch_to_window_by_title(&self, title: &str, treat_as_regex: bool) {
+        // Port of MacOSBackend.SwitchToWindow.
+        if let Some(w) = find_window(title, treat_as_regex) {
+            if let Ok(owner) = w.app_name() {
+                activate_app(&owner);
+            }
+        }
+    }
+
+    /// Port of MacOSBackend.SetWindowRect — only acts when `rect` is
+    /// `Some` (the C# original ignores `state` entirely on macOS).
+    fn set_window_rect_by_title(
+        &self,
+        title: &str,
+        treat_as_regex: bool,
+        _state: i32,
+        rect: Option<Rect>,
+    ) {
+        let Some(w) = find_window(title, treat_as_regex) else { return };
+        let (Some(owner), Ok(name)) = (w.app_name().ok(), w.title()) else {
+            return;
+        };
+        let Some(r) = rect else { return };
+        activate_app(&owner);
+        apple_script(&format!(
+            "tell application \"System Events\" to tell (first process whose name is {}) \
+             to tell window {} to set {{position, size}} to {{{{{}, {}}}, {{{}, {}}}}}",
+            quote(&owner),
+            quote(&name),
+            r.left,
+            r.top,
+            r.width(),
+            r.height(),
+        ));
+    }
+
+    // ---- processes ----
+    // `process_exists` keeps the trait default (false): the C#
+    // MacOSBackend never registered `Host.ProcessExists` either.
+
+    // ---- misc ----
+
+    /// C# `IsWaitCursor = () => false`.
+    fn is_wait_cursor(&self) -> bool {
+        false
+    }
+
+    fn open_url(&self, url: &str) {
+        run_tool("/usr/bin/open", &[url]);
+    }
+
+    /// C# `OpenFile`: `open <file> <args>` (`run_as_admin` ignored). The
+    /// C# concatenated args into a shell string; we split on whitespace.
+    fn open_file(&self, path: &str, arguments: &str, _run_as_admin: bool) {
+        let mut cmd = Command::new("/usr/bin/open");
+        cmd.arg(path);
+        cmd.args(arguments.split_whitespace());
+        let _ = cmd.output();
+    }
+
+    /// Port of MacOSBackend.Shutdown: 2 -> restart, 0 -> log out, else shut down.
+    fn shutdown_system(&self, code: i32) {
+        let event = match code {
+            2 => "restart",
+            0 => "log out",
+            _ => "shut down",
+        };
+        apple_script(&format!(
+            "tell application \"System Events\" to {event}"
+        ));
+    }
+
+    /// C# `LockWorkStation` -> CGSession -suspend.
+    fn lock_workstation(&self) {
+        run_tool(
+            "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession",
+            &["-suspend"],
+        );
+    }
+
+    /// C# `ConnectVpn` -> `scutil --nc start <name>`.
+    fn connect_vpn(&self, name: &str) {
+        run_tool("/usr/sbin/scutil", &["--nc", "start", name]);
+    }
+
+    /// No macOS equivalent of Win32 BlockInput. `CGEventTap` posting
+    /// could theoretically suppress HID events but requires Accessibility
+    /// and is fragile; documented as unsupported (returns false).
+    fn block_input(&self, _block: bool) -> bool {
+        false
+    }
+
+    fn last_injected_input_ms(&self) -> i64 {
+        self.last_injected_input_ms.load(Ordering::Relaxed)
+    }
+
+    fn set_last_injected_input_ms(&self, ms: i64) {
+        self.last_injected_input_ms.store(ms, Ordering::Relaxed);
+    }
+}
+
+// ----------------------------------------------------------- windows -----
+
+/// On-screen windows with a non-empty title, topmost first (xcap returns
+/// CGWindowList order, which is z-order top->bottom).
+fn titled_windows() -> Vec<Window> {
+    Window::all()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|w| w.title().map(|t| !t.is_empty()).unwrap_or(false))
+        .collect()
+}
+
+/// The front window: the focused titled window if the WindowServer
+/// reports one, else the topmost titled window — matching the C#
+/// `GetFrontWindow` (first layer-0 window with a name in z-order).
+/// `xcap::Window` is not `Clone`, so each probe re-queries the window
+/// list (cheap relative to a capture).
+fn front_window() -> Option<Window> {
+    Window::all()
+        .ok()?
+        .into_iter()
+        .find(|w| w.is_focused().unwrap_or(false) && has_title(w))
+        .or_else(|| Window::all().ok()?.into_iter().find(has_title))
+}
+
+fn has_title(w: &Window) -> bool {
+    w.title().map(|t| !t.is_empty()).unwrap_or(false)
+}
+
+fn window_title_matches(title: &str, candidate: &str, treat_as_regex: bool) -> bool {
+    if treat_as_regex {
+        regex::Regex::new(title)
+            .map(|re| re.is_match(candidate))
+            .unwrap_or(false)
+    } else {
+        candidate.eq_ignore_ascii_case(title) || like(candidate, title)
+    }
+}
+
+/// Port of `MacOSBackend.FindWindow` — first titled window whose name
+/// equals (case-insensitive), wildcard-`like`s, or regex-matches `title`.
+fn find_window(title: &str, treat_as_regex: bool) -> Option<Window> {
+    Window::all().ok()?.into_iter().find(|w| {
+        w.title()
+            .map(|name| !name.is_empty() && window_title_matches(title, &name, treat_as_regex))
+            .unwrap_or(false)
+    })
+}
+
+// ------------------------------------------------------------ osascript ---
+
+fn quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn apple_script(script: &str) {
+    let _ = Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(script)
+        .output();
+}
+
+fn activate_app(owner: &str) {
+    apple_script(&format!(
+        "tell application \"System Events\" to set frontmost of (first process whose name is {}) to true",
+        quote(owner)
+    ));
+}
+
+fn run_tool(exe: &str, args: &[&str]) {
+    let _ = Command::new(exe).args(args).output();
+}
+
+// -------------------------------------------------------- permissions ----
+
+/// macOS TCC permission checks. No prompting UI yet — the `request_*`
+/// helpers return the preflight result after triggering the system prompt
+/// where the API supports it.
+pub mod permissions {
+    use core_foundation::base::TCFType;
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+    use core_foundation::string::{CFString, CFStringRef};
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+        fn CGPreflightListenEventAccess() -> bool;
+        fn CGRequestListenEventAccess() -> bool;
+        static kAXTrustedCheckOptionPrompt: CFStringRef;
+    }
+
+    /// Accessibility trust — required for `CGEventPost` injection and
+    /// `CGEventTap` listeners (hotkeys, watch_any_input, recorder).
+    pub fn preflight_accessibility() -> bool {
+        unsafe { AXIsProcessTrusted() }
+    }
+
+    /// Prompt for Accessibility if needed; returns current trust status
+    /// (the prompt is asynchronous — re-check after the user acts).
+    pub fn request_accessibility() -> bool {
+        unsafe {
+            let key = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt);
+            let value = CFBoolean::true_value();
+            let dict = CFDictionary::from_CFType_pairs(&[(key, value)]);
+            AXIsProcessTrustedWithOptions(dict.as_concrete_TypeRef())
+        }
+    }
+
+    /// Screen Recording trust — required for `xcap` capture.
+    pub fn preflight_screen_recording() -> bool {
+        core_graphics::access::ScreenCaptureAccess.preflight()
+    }
+
+    /// Prompt for Screen Recording if needed (opens System Settings).
+    pub fn request_screen_recording() -> bool {
+        core_graphics::access::ScreenCaptureAccess.request()
+    }
+
+    /// Input Monitoring trust — required by `CGEventTap` listeners on
+    /// macOS 10.15+ (rdev/global-hotkey taps).
+    pub fn preflight_input_monitoring() -> bool {
+        unsafe { CGPreflightListenEventAccess() }
+    }
+
+    /// Prompt for Input Monitoring if needed.
+    pub fn request_input_monitoring() -> bool {
+        unsafe { CGRequestListenEventAccess() }
+    }
+}
+
+// --------------------------------------------------------- playback ------
+
+type UiDispatcher = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
+type MessageHandler = Box<dyn Fn(&str) + Send>;
+type ConfirmHandler = Box<dyn Fn(&str) -> bool + Send>;
+type PromptHandler = Box<dyn Fn(&str, bool) -> String + Send>;
+type PromptIntHandler = Box<dyn Fn(&str, i32) -> i32 + Send>;
+
+/// `PlaybackHost` for macOS app runs. The UI shell normally supplies its
+/// own implementation; this is the default wired into
+/// `create_playback_host()` on macOS (replaces the bare `HeadlessHost`
+/// there because it carries stop/pause state the runner can drive).
+///
+/// Interactive prompts resolve through optional callbacks the UI installs
+/// later; unset callbacks fall back to the trait defaults (false / "" /
+/// default value / stderr message) — same answers as `HeadlessHost`.
+pub struct MacOsPlaybackHost {
+    stopped: AtomicBool,
+    pause_play_wait_for_user_active: AtomicBool,
+    /// Optional UI-thread dispatcher for `run_on_ui_thread`. When unset,
+    /// actions run inline (documented risk: callers on the playback
+    /// worker must not assume a real UI thread exists).
+    ui_dispatcher: Mutex<Option<UiDispatcher>>,
+    message_handler: Mutex<Option<MessageHandler>>,
+    confirm_handler: Mutex<Option<ConfirmHandler>>,
+    prompt_handler: Mutex<Option<PromptHandler>>,
+    prompt_int_handler: Mutex<Option<PromptIntHandler>>,
+}
+
+impl MacOsPlaybackHost {
+    pub fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            pause_play_wait_for_user_active: AtomicBool::new(false),
+            ui_dispatcher: Mutex::new(None),
+            message_handler: Mutex::new(None),
+            confirm_handler: Mutex::new(None),
+            prompt_handler: Mutex::new(None),
+            prompt_int_handler: Mutex::new(None),
+        }
+    }
+
+    /// Install the UI-thread dispatcher (e.g. a Slint `Timer` pump). Called
+    /// once by the app shell; `run_on_ui_thread` then marshals through it.
+    pub fn set_ui_dispatcher(
+        &self,
+        dispatcher: impl Fn(Box<dyn FnOnce() + Send>) + Send + Sync + 'static,
+    ) {
+        if let Ok(mut slot) = self.ui_dispatcher.lock() {
+            *slot = Some(Arc::new(dispatcher));
+        }
+    }
+
+    pub fn set_message_handler(&self, f: impl Fn(&str) + Send + 'static) {
+        if let Ok(mut slot) = self.message_handler.lock() {
+            *slot = Some(Box::new(f));
+        }
+    }
+
+    pub fn set_confirm_handler(&self, f: impl Fn(&str) -> bool + Send + 'static) {
+        if let Ok(mut slot) = self.confirm_handler.lock() {
+            *slot = Some(Box::new(f));
+        }
+    }
+
+    pub fn set_prompt_handler(&self, f: impl Fn(&str, bool) -> String + Send + 'static) {
+        if let Ok(mut slot) = self.prompt_handler.lock() {
+            *slot = Some(Box::new(f));
+        }
+    }
+
+    pub fn set_prompt_int_handler(&self, f: impl Fn(&str, i32) -> i32 + Send + 'static) {
+        if let Ok(mut slot) = self.prompt_int_handler.lock() {
+            *slot = Some(Box::new(f));
+        }
+    }
+
+    /// External stop request (runner/UI stop button).
+    pub fn request_stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    pub fn clear_stop(&self) {
+        self.stopped.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether a "pause until user resumes" wait is currently active.
+    pub fn pause_play_wait_for_user_active(&self) -> bool {
+        self.pause_play_wait_for_user_active.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for MacOsPlaybackHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlaybackHost for MacOsPlaybackHost {
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    fn pause_playback(&mut self) {}
+    fn resume_playback(&mut self) {}
+
+    /// `StopPlayback` — latches the stopped flag so `is_stopped` polls
+    /// observe it (HeadlessHost delegates to an installed func instead).
+    fn stop_playback(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// Latch the wait-for-user flag; the actual resume is driven by the
+    /// WAIT command's hotkey/watch path plus `resume_play_wait_for_user`.
+    fn pause_play_wait_for_user(&mut self) {
+        self.pause_play_wait_for_user_active.store(true, Ordering::SeqCst);
+    }
+
+    fn resume_play_wait_for_user(&mut self) {
+        self.pause_play_wait_for_user_active.store(false, Ordering::SeqCst);
+    }
+
+    /// stderr + optional UI message handler (native dialogs need the UI
+    /// crate; stderr keeps `--play` runs debuggable).
+    fn show_message(&self, text: &str) {
+        eprintln!("{text}");
+        if let Ok(slot) = self.message_handler.lock() {
+            if let Some(f) = slot.as_ref() {
+                f(text);
+            }
+        }
+    }
+
+    fn confirm_yes_no(&self, text: &str) -> bool {
+        self.confirm_handler
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|f| f(text)))
+            .unwrap_or(false)
+    }
+
+    fn prompt_string(&self, text: &str, multiline: bool) -> String {
+        self.prompt_handler
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|f| f(text, multiline)))
+            .unwrap_or_default()
+    }
+
+    fn prompt_int(&self, text: &str, default_value: i32) -> i32 {
+        self.prompt_int_handler
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|f| f(text, default_value)))
+            .unwrap_or(default_value)
+    }
+
+    /// Marshal onto the UI thread via the installed dispatcher; runs
+    /// inline when none is installed. NOTE: unlike the enigo design there
+    /// is no deadlock risk from calling this ON the UI thread itself —
+    /// `CGEvent` calls are thread-agnostic — but a dispatcher that queues
+    /// onto the same thread would deadlock if the caller blocks on the
+    /// result; our actions are `FnOnce` fire-and-forget so this is safe.
+    fn run_on_ui_thread(&self, action: Box<dyn FnOnce() + Send>) {
+        let dispatcher = self
+            .ui_dispatcher
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        match dispatcher {
+            Some(d) => d(action),
+            None => action(),
+        }
+    }
+}
+

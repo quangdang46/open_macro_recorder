@@ -3,7 +3,7 @@
 //! `ClearClipboardCommand`, `SetClipboardCommand`, `IncrementClpbrdCommand`,
 //! `IfClipboardCommand`). All OS calls go through `PlatformHost`; the UI-thread
 //! marshalling the C# does via `IPlaybackHost.RunOnUiThread` is the host
-//! implementation's concern (the trait has no way to lend `&mut host` into a
+//! implementation's concern (the trait has no way to lend `&host` into a
 //! `Send` closure).
 
 use std::any::Any;
@@ -43,7 +43,7 @@ pub fn snapshot_all(host: &dyn PlatformHost) -> ClipboardSnapshot {
 
 /// Port of `ClipboardHelper.Restore()`: string snapshots go back through
 /// `clipboard_set_text`; format snapshots through `clipboard_restore_formats`.
-pub fn restore(snapshot: ClipboardSnapshot, host: &mut dyn PlatformHost) {
+pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
     match snapshot {
         ClipboardSnapshot::Formats(snap) => host.clipboard_restore_formats(snap),
         ClipboardSnapshot::Text(Some(text)) => host.clipboard_set_text(&text),
@@ -55,7 +55,7 @@ pub fn restore(snapshot: ClipboardSnapshot, host: &mut dyn PlatformHost) {
 /// to 1s until `clipboard_get_text` reflects it (the C# waits because the set
 /// may be marshalled asynchronously through the UI host). Sleeps 10ms between
 /// checks and gives up silently on timeout — same as the C# `while` loop.
-pub fn set_clipboard_value(text: &str, host: &mut dyn PlatformHost) {
+pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) {
     host.clipboard_set_text(text);
     let deadline = Instant::now() + SET_CLIPBOARD_TIMEOUT;
     loop {
@@ -72,7 +72,7 @@ pub fn set_clipboard_value(text: &str, host: &mut dyn PlatformHost) {
 
 /// Port of `MacroCommand.SendControlV` for callers that don't have a
 /// `CommandContext` — same VK_LCONTROL/'V' sequence with 100ms gaps.
-fn send_control_v(host: &mut dyn PlatformHost, playback: &mut dyn PlaybackHost) {
+fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
     host.send_key(0xA2, KeyboardEventType::KeyDown); // VK_LCONTROL
     pause_execution(100, 0, Some(&*playback));
     host.send_key(0x56, KeyboardEventType::KeyDown); // 'V'
@@ -92,7 +92,7 @@ fn send_control_v(host: &mut dyn PlatformHost, playback: &mut dyn PlaybackHost) 
 /// helper performs the full sequence unconditionally.
 pub fn type_text_via_clipboard(
     text: &str,
-    host: &mut dyn PlatformHost,
+    host: &dyn PlatformHost,
     playback: &mut dyn PlaybackHost,
 ) {
     let snapshot = snapshot_all(host);
@@ -106,13 +106,13 @@ pub fn type_text_via_clipboard(
 }
 
 /// Port of `PasteCommand.ProcessCommand` — just the Ctrl+V sequence.
-pub fn paste(host: &mut dyn PlatformHost, playback: &mut dyn PlaybackHost) {
+pub fn paste(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
     send_control_v(host, playback);
 }
 
 /// Port of `ClearClipboardCommand.ProcessCommand` /
 /// `ClipboardHelper.EmptyClipboard`.
-pub fn empty_clipboard(host: &mut dyn PlatformHost) {
+pub fn empty_clipboard(host: &dyn PlatformHost) {
     host.clipboard_clear();
 }
 
@@ -123,7 +123,7 @@ pub fn empty_clipboard(host: &mut dyn PlatformHost) {
 ///
 /// The C# uses `int.TryParse`; this port accepts any `i64` (the command's
 /// `Value` field is `i32`, matching the original `int.Parse` on load).
-pub fn increment_clipboard(value: i64, host: &mut dyn PlatformHost) -> bool {
+pub fn increment_clipboard(value: i64, host: &dyn PlatformHost) -> bool {
     let Some(text) = host.clipboard_get_text() else {
         return false;
     };
@@ -188,32 +188,32 @@ mod tests {
     use super::*;
     use crate::command::is_numeric;
     use crate::primitives::KeyboardEventType;
-    use std::cell::{Cell, RefCell};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Mutex;
 
     /// Records every clipboard/keyboard call in order.
     struct MockHost {
-        log: RefCell<Vec<String>>,
-        text: RefCell<String>,
+        log: Mutex<Vec<String>>,
+        text: Mutex<String>,
         formats_supported: bool,
         /// When false, `clipboard_set_text` does NOT update `text`, so the
         /// set-clipboard poll runs to its 1s deadline.
         set_updates_text: bool,
-        reads: Cell<u64>,
+        reads: AtomicU64,
     }
 
     impl MockHost {
         fn new(formats_supported: bool) -> Self {
             Self {
-                log: RefCell::new(Vec::new()),
-                text: RefCell::new(String::new()),
+                log: Mutex::new(Vec::new()),
+                text: Mutex::new(String::new()),
                 formats_supported,
                 set_updates_text: true,
-                reads: Cell::new(0),
+                reads: AtomicU64::new(0),
             }
         }
         fn with_text(self, text: &str) -> Self {
-            *self.text.borrow_mut() = text.to_string();
+            *self.text.lock().unwrap() = text.to_string();
             self
         }
         fn not_updating(mut self) -> Self {
@@ -221,40 +221,40 @@ mod tests {
             self
         }
         fn entries(&self) -> Vec<String> {
-            self.log.borrow().clone()
+            self.log.lock().unwrap().clone()
         }
     }
 
     impl PlatformHost for MockHost {
         fn clipboard_get_text(&self) -> Option<String> {
-            self.reads.set(self.reads.get() + 1);
-            Some(self.text.borrow().clone())
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Some(self.text.lock().unwrap().clone())
         }
-        fn clipboard_set_text(&mut self, text: &str) {
-            self.log.borrow_mut().push(format!("set_text({text})"));
+        fn clipboard_set_text(&self, text: &str) {
+            self.log.lock().unwrap().push(format!("set_text({text})"));
             if self.set_updates_text {
-                *self.text.borrow_mut() = text.to_string();
+                *self.text.lock().unwrap() = text.to_string();
             }
         }
-        fn clipboard_clear(&mut self) {
-            self.log.borrow_mut().push("clear".to_string());
-            self.text.borrow_mut().clear();
+        fn clipboard_clear(&self) {
+            self.log.lock().unwrap().push("clear".to_string());
+            self.text.lock().unwrap().clear();
         }
         fn clipboard_snapshot_formats(&self) -> Option<Box<dyn Any + Send>> {
             if !self.formats_supported {
                 return None;
             }
-            self.log.borrow_mut().push("snapshot_formats".to_string());
+            self.log.lock().unwrap().push("snapshot_formats".to_string());
             Some(Box::new("snap".to_string()) as Box<dyn Any + Send>)
         }
-        fn clipboard_restore_formats(&mut self, snapshot: Box<dyn Any + Send>) {
-            self.log.borrow_mut().push("restore_formats".to_string());
+        fn clipboard_restore_formats(&self, snapshot: Box<dyn Any + Send>) {
+            self.log.lock().unwrap().push("restore_formats".to_string());
             if let Ok(saved) = snapshot.downcast::<String>() {
-                *self.text.borrow_mut() = *saved;
+                *self.text.lock().unwrap() = *saved;
             }
         }
-        fn send_key(&mut self, vk: i32, event: KeyboardEventType) {
-            self.log.borrow_mut().push(format!("key({vk},{event:?})"));
+        fn send_key(&self, vk: i32, event: KeyboardEventType) {
+            self.log.lock().unwrap().push(format!("key({vk},{event:?})"));
         }
     }
 
@@ -344,7 +344,7 @@ mod tests {
             .rposition(|e| e.starts_with("set_text("))
             .unwrap();
         assert_eq!(entries[last_set], "set_text(keep me)");
-        assert_eq!(*host.text.borrow(), "keep me");
+        assert_eq!(host.text.lock().unwrap().clone(), "keep me");
     }
 
     #[test]
@@ -353,9 +353,9 @@ mod tests {
         let start = Instant::now();
         set_clipboard_value("abc", &mut host);
         assert!(start.elapsed() < Duration::from_millis(500));
-        assert_eq!(*host.text.borrow(), "abc");
+        assert_eq!(host.text.lock().unwrap().clone(), "abc");
         // One set + at least one confirming read.
-        assert!(host.reads.get() >= 1);
+        assert!(host.reads.load(Ordering::Relaxed) >= 1);
     }
 
     #[test]
@@ -367,7 +367,7 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(900), "elapsed {elapsed:?}");
         assert!(elapsed < Duration::from_millis(1500), "elapsed {elapsed:?}");
         // It kept polling (~100 reads at 10ms) rather than giving up early.
-        assert!(host.reads.get() > 10, "reads {}", host.reads.get());
+        assert!(host.reads.load(Ordering::Relaxed) > 10, "reads {}", host.reads.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -382,12 +382,12 @@ mod tests {
     fn increment_clipboard_adds_and_writes_back() {
         let mut host = MockHost::new(false).with_text("41");
         assert!(increment_clipboard(1, &mut host));
-        assert_eq!(*host.text.borrow(), "42");
+        assert_eq!(host.text.lock().unwrap().clone(), "42");
         assert!(host.entries().contains(&"set_text(42)".to_string()));
 
         // Negative values work too.
         assert!(increment_clipboard(-50, &mut host));
-        assert_eq!(*host.text.borrow(), "-8");
+        assert_eq!(host.text.lock().unwrap().clone(), "-8");
     }
 
     #[test]
@@ -399,7 +399,7 @@ mod tests {
                 !host.entries().iter().any(|e| e.starts_with("set_text(")),
                 "input {bad:?} must not write"
             );
-            assert_eq!(*host.text.borrow(), bad);
+            assert_eq!(host.text.lock().unwrap().clone(), bad);
         }
         // None clipboard text also does nothing.
         struct NoClipboard;
@@ -413,9 +413,9 @@ mod tests {
         let mut host = MockHost::new(false).with_text("original");
         let snap = snapshot_all(&host);
         host.clipboard_clear();
-        *host.text.borrow_mut() = "changed".to_string();
+        *host.text.lock().unwrap() = "changed".to_string();
         restore(snap, &mut host);
-        assert_eq!(*host.text.borrow(), "original");
+        assert_eq!(host.text.lock().unwrap().clone(), "original");
     }
 
     #[test]

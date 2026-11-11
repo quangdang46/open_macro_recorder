@@ -1,0 +1,197 @@
+//! Clipboard for the Windows backend — port of `WindowsBackend`'s
+//! `ClipboardGet`/`ClipboardSet`/`ClipboardClear`/`ClipboardSnapshotAll`/
+//! `ClipboardRestoreAll` (CF_UNICODETEXT text plus an all-formats
+//! HGLOBAL snapshot).
+
+use std::time::Duration;
+
+use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
+    SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GLOBAL_ALLOC_FLAGS,
+};
+
+/// `CF_UNICODETEXT`.
+const CF_UNICODETEXT: u32 = 13;
+/// `GMEM_MOVEABLE | GMEM_ZEROINIT` — the flags the C# `GlobalAlloc(0x2002)`
+/// used for clipboard payloads.
+const GMEM_FLAGS: u32 = 0x2002;
+/// GDI-handle clipboard formats that cannot round-trip through HGLOBAL
+/// memory — skipped by the snapshot, exactly like the C#
+/// (`CF_BITMAP`=2, `CF_METAFILEPICT`=3, `CF_PALETTE`=9, `CF_ENHMETAFILE`=14).
+const SKIPPED_FORMATS: [u32; 4] = [2, 3, 9, 14];
+
+/// `OpenClipboardSafe` — retry for ~100 ms like the C# (another process may
+/// hold the clipboard briefly).
+fn open_clipboard() -> bool {
+    for _ in 0..10 {
+        // SAFETY: NULL owner = associate with the current task.
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+fn close_clipboard() {
+    // SAFETY: balances a successful OpenClipboard.
+    unsafe {
+        let _ = CloseClipboard();
+    }
+}
+
+/// `ClipboardGet` — CF_UNICODETEXT as a Rust String. `None` when the
+/// clipboard can't be opened or holds no text (the C# returned "").
+pub fn clipboard_get_text() -> Option<String> {
+    if !open_clipboard() {
+        return None;
+    }
+    let result = (|| {
+        // SAFETY: clipboard is open; handle is valid until CloseClipboard.
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT) }.ok()?;
+        let hglobal = HGLOBAL(handle.0);
+        let ptr = unsafe { GlobalLock(hglobal) };
+        if ptr.is_null() {
+            return None;
+        }
+        // Read UTF-16 code units up to the NUL terminator.
+        let mut len = 0usize;
+        // SAFETY: GlobalLock'ed clipboard data is NUL-terminated UTF-16
+        // for CF_UNICODETEXT.
+        let wide = ptr as *const u16;
+        while unsafe { *wide.add(len) } != 0 {
+            len += 1;
+            if len > 1_000_000 {
+                break; // paranoia bound
+            }
+        }
+        let units = unsafe { std::slice::from_raw_parts(ptr as *const u16, len) };
+        let text = String::from_utf16_lossy(units);
+        // SAFETY: balances GlobalLock.
+        unsafe {
+            let _ = GlobalUnlock(hglobal);
+        };
+        Some(text)
+    })();
+    close_clipboard();
+    result
+}
+
+/// `ClipboardSet` — EmptyClipboard + SetClipboardData(CF_UNICODETEXT) with a
+/// NUL-terminated UTF-16 HGLOBAL payload.
+pub fn clipboard_set_text(text: &str) {
+    if !open_clipboard() {
+        return;
+    }
+    // SAFETY: clipboard is open.
+    unsafe {
+        let _ = EmptyClipboard();
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        units.push(0); // NUL terminator
+        let bytes = units.len() * 2;
+        let hmem = match GlobalAlloc(GLOBAL_ALLOC_FLAGS(GMEM_FLAGS), bytes) {
+            Ok(h) => h,
+            Err(_) => {
+                close_clipboard();
+                return;
+            }
+        };
+        let ptr = GlobalLock(hmem);
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, ptr as *mut u8, bytes);
+            let _ = GlobalUnlock(hmem);
+            // SetClipboardData takes ownership of the handle on success;
+            // it wants Option<HANDLE>.
+            let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)));
+        } else {
+            let _ = GlobalUnlock(hmem);
+        }
+    }
+    close_clipboard();
+}
+
+/// `ClipboardClear` — open + EmptyClipboard + close.
+pub fn clipboard_clear() {
+    if open_clipboard() {
+        // SAFETY: clipboard is open.
+        unsafe {
+            let _ = EmptyClipboard();
+        }
+        close_clipboard();
+    }
+}
+
+/// One clipboard format payload — `(format, raw bytes)` pairs, the Rust
+/// equivalent of the C# `List<ClipFormat>`.
+pub type ClipboardSnapshot = Vec<(u32, Vec<u8>)>;
+
+/// `ClipboardSnapshotAll` — enumerate every clipboard format, skipping the
+/// GDI-handle formats, and copy each HGLOBAL payload. Returns an empty vec
+/// when the clipboard can't be opened (C# returned an empty list, not null).
+pub fn clipboard_snapshot_formats() -> ClipboardSnapshot {
+    let mut list = ClipboardSnapshot::new();
+    if !open_clipboard() {
+        return list;
+    }
+    // SAFETY: clipboard is open for the duration of the enumeration.
+    unsafe {
+        let mut format = 0u32;
+        loop {
+            format = EnumClipboardFormats(format);
+            if format == 0 {
+                break;
+            }
+            if SKIPPED_FORMATS.contains(&format) {
+                continue;
+            }
+            let Ok(handle) = GetClipboardData(format) else {
+                continue;
+            };
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal);
+            if ptr.is_null() {
+                // Not an HGLOBAL-backed format (e.g. owner-drawn).
+                continue;
+            }
+            let size = GlobalSize(hglobal);
+            if size <= isize::MAX as usize {
+                let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
+                list.push((format, bytes));
+            }
+            let _ = GlobalUnlock(hglobal);
+        }
+    }
+    close_clipboard();
+    list
+}
+
+/// `ClipboardRestoreAll` — EmptyClipboard then re-set every snapshotted
+/// format from freshly allocated HGLOBALs.
+pub fn clipboard_restore_formats(snapshot: ClipboardSnapshot) {
+    if !open_clipboard() {
+        return;
+    }
+    // SAFETY: clipboard is open.
+    unsafe {
+        let _ = EmptyClipboard();
+        for (format, data) in snapshot {
+            let bytes = data.len();
+            let Ok(hmem) = GlobalAlloc(GLOBAL_ALLOC_FLAGS(GMEM_FLAGS), bytes.max(1)) else {
+                continue;
+            };
+            if bytes > 0 {
+                let ptr = GlobalLock(hmem);
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, bytes);
+                    let _ = GlobalUnlock(hmem);
+                }
+            }
+            let _ = SetClipboardData(format, Some(HANDLE(hmem.0)));
+        }
+    }
+    close_clipboard();
+}

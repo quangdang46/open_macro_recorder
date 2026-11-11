@@ -23,37 +23,42 @@ impl<T: Send> InputWatch for T {}
 /// engine needs, with `None`-equivalent defaults so unsupported operations
 /// are no-ops / empty results — matching the C# `?.Invoke()` null checks.
 /// All coordinates are global screen pixels, top-left origin.
-pub trait PlatformHost {
+///
+/// Every method takes `&self` (the C# bag is a static delegate set with no
+/// locks): implementations keep mutable state behind interior mutability so
+/// the engine can share one `Arc<dyn PlatformHost>` between the playback
+/// worker and the mouse-poll thread without a mutex serialising them.
+pub trait PlatformHost: Send + Sync {
     // ---- cursor / mouse ----
-    fn set_cursor_pos(&mut self, _x: i32, _y: i32) {}
+    fn set_cursor_pos(&self, _x: i32, _y: i32) {}
     fn get_cursor_pos(&self) -> Option<(i32, i32)> {
         None
     }
     /// Inject a mouse button/wheel event at the current cursor position.
     /// `delta` is the wheel delta in WHEEL_DELTA (120) units already applied.
-    fn send_mouse_button(&mut self, _code: MouseEventCodes, _delta: i32) {}
+    fn send_mouse_button(&self, _code: MouseEventCodes, _delta: i32) {}
     fn mouse_buttons_swapped(&self) -> bool {
         false
     }
 
     // ---- keyboard ----
     /// Inject a key event; `vk` is a Windows virtual-key code.
-    fn send_key(&mut self, _vk: i32, _event: KeyboardEventType) {}
+    fn send_key(&self, _vk: i32, _event: KeyboardEventType) {}
     /// Register a global hotkey; callback fires on the host's input thread.
     fn try_register_hotkey(
-        &mut self,
+        &self,
         _vk: i32,
         _mods: HotkeyModifiers,
         _on_press: Box<dyn FnMut() + Send>,
     ) -> bool {
         false
     }
-    fn unregister_hotkey(&mut self, _vk: i32, _mods: HotkeyModifiers) {}
-    fn unregister_hotkeys(&mut self) {}
+    fn unregister_hotkey(&self, _vk: i32, _mods: HotkeyModifiers) {}
+    fn unregister_hotkeys(&self) {}
     /// Watch for any user input; the callback fires once on the first event.
     /// Returning `None` means unsupported (C# `WatchAnyInput` null).
     fn watch_any_input(
-        &mut self,
+        &self,
         _on_input: Box<dyn FnMut() + Send>,
     ) -> Option<Box<dyn InputWatch>> {
         None
@@ -63,14 +68,14 @@ pub trait PlatformHost {
     fn clipboard_get_text(&self) -> Option<String> {
         None
     }
-    fn clipboard_set_text(&mut self, _text: &str) {}
-    fn clipboard_clear(&mut self) {}
+    fn clipboard_set_text(&self, _text: &str) {}
+    fn clipboard_clear(&self) {}
     /// Snapshot/restore of ALL clipboard formats (opaque payload). `None`
     /// means unsupported; ClipboardHelper falls back to text-only.
     fn clipboard_snapshot_formats(&self) -> Option<Box<dyn Any + Send>> {
         None
     }
-    fn clipboard_restore_formats(&mut self, _snapshot: Box<dyn Any + Send>) {}
+    fn clipboard_restore_formats(&self, _snapshot: Box<dyn Any + Send>) {}
 
     // ---- screen ----
     fn screen_width(&self) -> i32 {
@@ -107,13 +112,13 @@ pub trait PlatformHost {
     fn window_exists(&self, _title: &str, _treat_as_regex: bool) -> bool {
         false
     }
-    fn close_window_by_title(&mut self, _title: &str, _treat_as_regex: bool) {}
-    fn switch_to_window_by_title(&mut self, _title: &str, _treat_as_regex: bool) {}
+    fn close_window_by_title(&self, _title: &str, _treat_as_regex: bool) {}
+    fn switch_to_window_by_title(&self, _title: &str, _treat_as_regex: bool) {}
     /// `state`: 0 normal, 1 minimized, 2 maximized (original codes). `rect` is
     /// applied only for the normal state; `None` = change state without
     /// moving/resizing.
     fn set_window_rect_by_title(
-        &mut self,
+        &self,
         _title: &str,
         _treat_as_regex: bool,
         _state: i32,
@@ -130,12 +135,12 @@ pub trait PlatformHost {
     fn is_wait_cursor(&self) -> bool {
         false
     }
-    fn open_url(&mut self, _url: &str) {}
+    fn open_url(&self, _url: &str) {}
     /// `run_as_admin` is ignored on platforms without an equivalent.
-    fn open_file(&mut self, _path: &str, _arguments: &str, _run_as_admin: bool) {}
+    fn open_file(&self, _path: &str, _arguments: &str, _run_as_admin: bool) {}
     /// 1=shutdown 2=reboot 0=logout (original ShutdownSystem codes).
-    fn shutdown_system(&mut self, _code: i32) {}
-    fn lock_workstation(&mut self) {}
+    fn shutdown_system(&self, _code: i32) {}
+    fn lock_workstation(&self) {}
     /// Millisecond tick count; only deltas are meaningful. Defaults to unix
     /// epoch millis so `Environment.TickCount`-style deltas still work.
     fn tick_count(&self) -> i64 {
@@ -146,11 +151,11 @@ pub trait PlatformHost {
     }
     /// winmm timeBeginPeriod/timeEndPeriod — raises timer resolution during
     /// playback. No-op on non-Windows.
-    fn time_begin_period(&mut self, _ms: u32) {}
-    fn time_end_period(&mut self, _ms: u32) {}
+    fn time_begin_period(&self, _ms: u32) {}
+    fn time_end_period(&self, _ms: u32) {}
     /// Block/unblock physical keyboard+mouse input (Win32 BlockInput).
     /// Returns whether the call succeeded; default false = unsupported.
-    fn block_input(&mut self, _block: bool) -> bool {
+    fn block_input(&self, _block: bool) -> bool {
         false
     }
     /// Tick count of the last input event WE injected (playback). Used by the
@@ -158,15 +163,15 @@ pub trait PlatformHost {
     fn last_injected_input_ms(&self) -> i64 {
         0
     }
-    fn set_last_injected_input_ms(&mut self, _ms: i64) {}
+    fn set_last_injected_input_ms(&self, _ms: i64) {}
     /// Connect a dial-up/VPN entry by name (RASConnect command).
-    fn connect_vpn(&mut self, _name: &str) {}
+    fn connect_vpn(&self, _name: &str) {}
 }
 
 /// Port of `IPlaybackHost` (MacroCommand.cs): callbacks the playback engine
 /// needs from the UI host. Kept separate from `PlatformHost` exactly like the
 /// C# split between the static `Host` bag and `PlayList.Host`.
-pub trait PlaybackHost {
+pub trait PlaybackHost: Send {
     fn is_stopped(&self) -> bool;
     fn pause_playback(&mut self);
     fn resume_playback(&mut self);

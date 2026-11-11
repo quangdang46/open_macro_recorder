@@ -1,0 +1,129 @@
+// UpdateFailForm — port of EditForms/UpdateFailForm.cs (516x392 client).
+// "Updates expired": sad face, 3 radio choices, serial-entry group, OK.
+
+import { GroupBoxPanel, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
+import { WinRadioML } from "misc_widgets.slint";
+
+export component UpdateFailForm inherits Window {
+    width: 516px;
+    height: 392px;
+    default-font-size: 11px;
+    background: #f0f0f0;
+    title: "Updates expired";
+
+    // Choice: 0 = rbCheckPricing (default checked), 1 = rbDismiss,
+    // 2 = rbEnterSerial (enables grpSerial).
+    in-out property <int> choice: 0;
+    in-out property <string> username: "";
+    in-out property <string> serial: "";
+
+    callback ok();
+
+    // label1 ":(" — MS Sans Serif 72pt (~96px), autosize 104x108 @ (12,9).
+    Text {
+        x: 12px;
+        y: 9px;
+        text: ":(";
+        color: #000000;
+        font-size: 96px;
+    }
+    // label2 at (122,20) — 4-line caption.
+    Text {
+        x: 122px;
+        y: 20px;
+        width: 340px;
+        text: "A new, even more awesome version of Macro Recorder was detected.\nBut unfortunately your 1-year \"free-upgrades\" period is over.\n\nWhat would you like to do?";
+        color: #000000;
+        wrap: word-wrap;
+    }
+
+    // rbCheckPricing (125,100); rbDismiss (125,134,~339x43);
+    // rbEnterSerial (125,193).
+    WinRadioML {
+        x: 125px;
+        y: 100px;
+        width: 170px;
+        text: "Check the upgrade pricing";
+        checked: root.choice == 0;
+        clicked => { root.choice = 0; }
+    }
+    WinRadioML {
+        x: 125px;
+        y: 134px;
+        width: 350px;
+        height: 43px;
+        text: "Dismiss this message and stop checking for updates for some time.\nIt's fine, you can continue using this version.\nWe still love you and will continue providing technical support!";
+        checked: root.choice == 1;
+        clicked => { root.choice = 1; }
+    }
+    WinRadioML {
+        x: 125px;
+        y: 193px;
+        width: 190px;
+        text: "Enter a new serial if you have it";
+        checked: root.choice == 2;
+        clicked => { root.choice = 2; }
+    }
+
+    // grpSerial (144,216,266x76) — no caption; children group coords:
+    // label3 "Username:" (6,22), tbUsername (70,19,190x20),
+    // label4 "Serial:" (6,49), tbSerial (70,46,190x20). Enabled iff
+    // rbEnterSerial.Checked.
+    GroupBoxPanel {
+        x: 144px;
+        y: 216px;
+        width: 266px;
+        height: 76px;
+        title: "";
+        opacity: root.choice == 2 ? 1.0 : 0.55;
+
+        Text {
+            x: 6px;
+            y: 22px;
+            text: "Username:";
+            color: root.choice == 2 ? #000000 : #808080;
+        }
+        DlgEdit {
+            x: 70px;
+            y: 19px;
+            width: 190px;
+            height: 20px;
+            text <=> root.username;
+            enabled: root.choice == 2;
+        }
+        Text {
+            x: 6px;
+            y: 49px;
+            text: "Serial:";
+            color: root.choice == 2 ? #000000 : #808080;
+        }
+        DlgEdit {
+            x: 70px;
+            y: 46px;
+            width: 190px;
+            height: 20px;
+            text <=> root.serial;
+            enabled: root.choice == 2;
+        }
+    }
+
+    // btnOK (387,307,75x23).
+    DlgButton {
+        x: 387px;
+        y: 307px;
+        width: 75px;
+        height: 23px;
+        text: "OK";
+        clicked => { root.ok(); }
+    }
+
+    // label5 (12,357) GrayText 2-line footer.
+    Text {
+        x: 12px;
+        y: 357px;
+        width: 350px;
+        text: "PS. And remember, you can always send a note to support@OpenMacroRecorder.com...\nTalk to us, we're friendly people!";
+        color: #808080;
+        wrap: word-wrap;
+    }
+}

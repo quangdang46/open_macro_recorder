@@ -1,0 +1,784 @@
+//! Input injection + global-input observation for the Windows backend.
+//!
+//! Ports `WindowsBackend.SendMouseButton`/`SendKey`/`SetCursorPos` (now via
+//! `SendInput` `INPUT` structs instead of `mouse_event`/`SetCursorPos`),
+//! `WinHotkeyManager` (RegisterHotKey on a dedicated message-pump thread) and
+//! `WinInputHook`'s WH_KEYBOARD_LL/WH_MOUSE_LL hooks + polling
+//! `WatchAnyInput` (WindowsInput.cs).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, MapVirtualKeyW, MAP_VIRTUAL_KEY_TYPE, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, KBDLLHOOKSTRUCT,
+    MSLLHOOKSTRUCT, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    HC_ACTION, HHOOK, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_USER, WH_KEYBOARD_LL, WH_MOUSE_LL,
+};
+
+use crate::backends::windows_pure as pure;
+use crate::host::InputWatch;
+use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes};
+
+// ---------------------------------------------------------------------------
+// SendInput helpers
+// ---------------------------------------------------------------------------
+
+fn send_inputs(inputs: &[INPUT]) -> u32 {
+    if inputs.is_empty() {
+        return 0;
+    }
+    // SAFETY: `inputs` is a valid slice for the duration of the call; cbSize
+    // matches size_of::<INPUT>() as SendInput requires.
+    unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) }
+}
+
+fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> INPUT {
+    let mut input = INPUT::default();
+    input.r#type = INPUT_MOUSE;
+    input.Anonymous = INPUT_0 {
+        mi: MOUSEINPUT {
+            dx,
+            dy,
+            mouseData: mouse_data,
+            dwFlags: MOUSE_EVENT_FLAGS(flags),
+            time: 0,
+            dwExtraInfo: 0,
+        },
+    };
+    input
+}
+
+fn keyboard_input(vk: u16, scan: u16, flags: u32) -> INPUT {
+    let mut input = INPUT::default();
+    input.r#type = INPUT_KEYBOARD;
+    input.Anonymous = INPUT_0 {
+        ki: KEYBDINPUT {
+            wVk: VIRTUAL_KEY(vk),
+            wScan: scan,
+            dwFlags: KEYBD_EVENT_FLAGS(flags),
+            time: 0,
+            dwExtraInfo: 0,
+        },
+    };
+    input
+}
+
+/// Virtual-screen rect (origin + size) used to normalize absolute mouse
+/// coordinates. `MOUSEEVENTF_VIRTUALDESK` expects normalization over the whole
+/// virtual screen so multi-monitor setups land correctly.
+fn virtual_screen() -> (i32, i32, i32, i32) {
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    // SAFETY: `pt` is a valid out-param.
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
+}
+
+/// `Host.SetCursorPos` — via `SendInput` absolute move (normalized 0..=65535
+/// over the virtual screen) rather than `SetCursorPos`, per the bead spec.
+pub fn set_cursor_pos(x: i32, y: i32) {
+    let (ox, oy, w, h) = virtual_screen();
+    let nx = pure::abs_coord_65535(x, ox, w);
+    let ny = pure::abs_coord_65535(y, oy, h);
+    let flags = pure::MOUSEEVENTF_ABSOLUTE
+        | pure::MOUSEEVENTF_MOVE
+        | pure::MOUSEEVENTF_VIRTUALDESK;
+    send_inputs(&[mouse_input(nx as i32, ny as i32, 0, flags)]);
+}
+
+/// `Host.SendMouseButton` — `mouse_event` flags equivalent via `SendInput`.
+/// `delta` is already in WHEEL_DELTA (120) units (engine multiplies).
+pub fn send_mouse_button(code: MouseEventCodes, delta: i32) {
+    let Some(flags) = pure::mouse_button_dword_flags(code) else {
+        return;
+    };
+    send_inputs(&[mouse_input(0, 0, delta as u32, flags)]);
+}
+
+/// `Host.SendKey` — VK quirk + MapVirtualKey scan code + extended-key flag,
+/// sent as one `INPUT_KEYBOARD` via `SendInput`.
+pub fn send_key(vk: i32, event: KeyboardEventType) {
+    let num = pure::keyboard_send_vk(vk);
+    // SAFETY: MapVirtualKeyW is a pure lookup; MAPVK_VK_TO_VSC = 0.
+    let scan = unsafe { MapVirtualKeyW((num & 0xFF) as u32, MAP_VIRTUAL_KEY_TYPE(0)) } as u16;
+    let flags = pure::keyboard_event_flags(num, event == KeyboardEventType::KeyUp);
+    send_inputs(&[keyboard_input(num as u16, scan, flags)]);
+}
+
+/// Extra surface (not in `PlatformHost`): type `text` as UTF-16
+/// `KEYEVENTF_UNICODE` key events — the C# original has no equivalent (it
+/// always pastes via clipboard), provided for future use.
+pub fn send_text(text: &str) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.is_empty() {
+        return;
+    }
+    let mut inputs = Vec::with_capacity(units.len() * 2);
+    for &unit in &units {
+        inputs.push(keyboard_input(0, unit, pure::KEYBD_EVENT_FLAG_UNICODE));
+        inputs.push(keyboard_input(
+            0,
+            unit,
+            pure::KEYBD_EVENT_FLAG_UNICODE | pure::KEYBD_EVENT_FLAG_KEYUP,
+        ));
+    }
+    send_inputs(&inputs);
+}
+
+// ---------------------------------------------------------------------------
+// Global hotkeys (WinHotkeyManager port)
+// ---------------------------------------------------------------------------
+
+const WM_HOTKEY_WAKE: u32 = WM_USER + 1;
+/// Hotkey ids wrap inside the valid RegisterHotKey range 0x0000..=0xBFFF.
+const HOTKEY_ID_WRAP: i32 = pure::HOTKEY_ID_MAX;
+
+enum HotkeyOp {
+    Register {
+        vk: i32,
+        mods: HotkeyModifiers,
+        callback: Box<dyn FnMut() + Send>,
+        reply: Sender<bool>,
+    },
+    Unregister {
+        vk: i32,
+        mods: HotkeyModifiers,
+    },
+    UnregisterAll,
+    /// Unregister everything, then exit the message loop.
+    Shutdown,
+}
+
+/// Port of `WinHotkeyManager`. All `RegisterHotKey`/`UnregisterHotKey` calls
+/// happen on a dedicated STA message-pump thread so `WM_HOTKEY` is delivered
+/// to a queue we own (RegisterHotKey posts to the *calling* thread's queue —
+/// doing it on the pump thread is the only race-free arrangement).
+pub struct HotkeyManager {
+    ops: Arc<Mutex<VecDeque<HotkeyOp>>>,
+    thread_id: AtomicU32,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl HotkeyManager {
+    pub fn new() -> Self {
+        Self {
+            ops: Arc::new(Mutex::new(VecDeque::new())),
+            thread_id: AtomicU32::new(0),
+            join: Mutex::new(None),
+        }
+    }
+
+    fn ensure_thread(&self) -> bool {
+        if self.thread_id.load(Ordering::Acquire) != 0 {
+            return true;
+        }
+        let (ready_tx, ready_rx) = channel::<u32>();
+        let ops = Arc::clone(&self.ops);
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let tid_for_thread = Arc::clone(&thread_id);
+        let spawned = std::thread::Builder::new()
+            .name("WinHotkey".into())
+            .spawn(move || hotkey_pump(ops, tid_for_thread, ready_tx));
+        let Ok(handle) = spawned else {
+            return false;
+        };
+        // Wait (bounded) until the pump reports its thread id.
+        match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(tid) => {
+                self.thread_id.store(tid, Ordering::Release);
+                *self.join.lock().unwrap() = Some(handle);
+                true
+            }
+            Err(_) => {
+                // Thread is stuck before signalling; leave `thread_id` 0 so
+                // the next call retries with a fresh pump.
+                false
+            }
+        }
+    }
+
+    fn post_wake(&self) {
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid != 0 {
+            // SAFETY: PostThreadMessageW with a valid thread id.
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_HOTKEY_WAKE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    pub fn try_register(
+        &self,
+        vk: i32,
+        mods: HotkeyModifiers,
+        callback: Box<dyn FnMut() + Send>,
+    ) -> bool {
+        if !self.ensure_thread() {
+            return false;
+        }
+        let (reply_tx, reply_rx) = channel::<bool>();
+        self.ops.lock().unwrap().push_back(HotkeyOp::Register {
+            vk,
+            mods,
+            callback,
+            reply: reply_tx,
+        });
+        self.post_wake();
+        // The pump answers promptly; a dead pump yields `false` like a
+        // failed RegisterHotKey.
+        reply_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+    }
+
+    pub fn unregister(&self, vk: i32, mods: HotkeyModifiers) {
+        if self.thread_id.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        self.ops
+            .lock()
+            .unwrap()
+            .push_back(HotkeyOp::Unregister { vk, mods });
+        self.post_wake();
+    }
+
+    pub fn unregister_all(&self) {
+        if self.thread_id.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        self.ops.lock().unwrap().push_back(HotkeyOp::UnregisterAll);
+        self.post_wake();
+    }
+}
+
+impl Drop for HotkeyManager {
+    fn drop(&mut self) {
+        let tid = self.thread_id.swap(0, Ordering::AcqRel);
+        if tid == 0 {
+            return;
+        }
+        self.ops.lock().unwrap().push_back(HotkeyOp::Shutdown);
+        // SAFETY: PostThreadMessageW with a valid thread id.
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_HOTKEY_WAKE, WPARAM(0), LPARAM(0));
+        }
+        if let Some(handle) = self.join.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn hotkey_pump(
+    ops: Arc<Mutex<VecDeque<HotkeyOp>>>,
+    thread_id: Arc<AtomicU32>,
+    ready: Sender<u32>,
+) {
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    let tid = unsafe { GetCurrentThreadId() };
+    thread_id.store(tid, Ordering::Release);
+    let _ = ready.send(tid);
+
+    // id -> (vk, mods, callback). Owned entirely by this thread.
+    let mut entries: HashMap<i32, (i32, HotkeyModifiers, Box<dyn FnMut() + Send>)> =
+        HashMap::new();
+    let mut next_id: i32 = 1;
+
+    // SAFETY: standard message loop; `msg` is a valid out-param.
+    unsafe {
+        let mut msg = MSG::default();
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0);
+            if ret.0 <= 0 {
+                break; // 0 = WM_QUIT, -1 = error
+            }
+            match msg.message {
+                WM_HOTKEY => {
+                    let id = msg.wParam.0 as i32;
+                    if let Some(entry) = entries.get_mut(&id) {
+                        // C# wraps the invoke in try/catch — a panicking
+                        // callback must not kill the pump.
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            || (entry.2)(),
+                        ));
+                        let _ = result;
+                    }
+                }
+                WM_HOTKEY_WAKE => {
+                    loop {
+                        let op = ops.lock().unwrap().pop_front();
+                        let Some(op) = op else { break };
+                        match op {
+                            HotkeyOp::Register {
+                                vk,
+                                mods,
+                                callback,
+                                reply,
+                            } => {
+                                let id = next_id;
+                                next_id = if next_id >= HOTKEY_ID_WRAP {
+                                    1
+                                } else {
+                                    next_id + 1
+                                };
+                                // SAFETY: hwnd NULL = global hotkey; mods is
+                                // already the MOD_* bit pattern (HotkeyModifiers
+                                // bits == MOD_ALT/CONTROL/SHIFT/WIN).
+                                let ok = RegisterHotKey(
+                                    None,
+                                    id,
+                                    HOT_KEY_MODIFIERS(pure::hotkey_fs_modifiers(mods)),
+                                    vk as u32,
+                                )
+                                .is_ok();
+                                let _ = reply.send(ok);
+                                if ok {
+                                    entries.insert(id, (vk, mods, callback));
+                                }
+                            }
+                            HotkeyOp::Unregister { vk, mods } => {
+                                let ids: Vec<i32> = entries
+                                    .iter()
+                                    .filter(|(_, (v, m, _))| *v == vk && *m == mods)
+                                    .map(|(id, _)| *id)
+                                    .collect();
+                                for id in ids {
+                                    entries.remove(&id);
+                                    // SAFETY: unregistering a hotkey we own.
+                                    let _ = UnregisterHotKey(None, id);
+                                }
+                            }
+                            HotkeyOp::UnregisterAll => {
+                                for (id, _) in entries.drain() {
+                                    // SAFETY: see above.
+                                    let _ = UnregisterHotKey(None, id);
+                                }
+                            }
+                            HotkeyOp::Shutdown => {
+                                for (id, _) in entries.drain() {
+                                    // SAFETY: see above.
+                                    let _ = UnregisterHotKey(None, id);
+                                }
+                                // Exit the loop; GetMessageW will not be
+                                // called again.
+                                return;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let _ = TranslateMessage(&msg);
+                    let _ = DispatchMessageW(&msg);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WH_KEYBOARD_LL / WH_MOUSE_LL recorder hooks (WinInputHook port)
+// ---------------------------------------------------------------------------
+
+/// One observed low-level input event, delivered on the hook dispatcher
+/// thread. Carries raw Win32 values so the future `InputRecorder` bead can
+/// build `KeyboardCommand`/`MouseCommand`s with full fidelity (including
+/// "every other mouse message recorded verbatim" compatibility).
+#[derive(Debug, Clone)]
+pub enum RecordedInput {
+    /// `flags` is the raw KBDLLHOOKSTRUCT.flags (injected/up bits included).
+    Key {
+        vk: u32,
+        scan: u32,
+        flags: u32,
+        up: bool,
+    },
+    /// `msg` is the raw WM_* mouse message; `mouse_data` the raw
+    /// MSLLHOOKSTRUCT.mouseData (wheel delta in the signed high word).
+    Mouse {
+        msg: u32,
+        x: i32,
+        y: i32,
+        mouse_data: u32,
+    },
+}
+
+impl RecordedInput {
+    /// True for key events injected by SendInput/keybd_event — the
+    /// `LLKHF_INJECTED` (0x10) skip in `KbdProc` so playback isn't
+    /// self-recorded.
+    pub fn key_is_injected(&self) -> bool {
+        matches!(self, Self::Key { flags, .. } if flags & pure::LLKHF_INJECTED != 0)
+    }
+
+    /// `KeyboardEventType` for a key event (up flag -> KeyUp else KeyDown).
+    pub fn key_event_type(&self) -> Option<KeyboardEventType> {
+        match self {
+            Self::Key { up: true, .. } => Some(KeyboardEventType::KeyUp),
+            Self::Key { .. } => Some(KeyboardEventType::KeyDown),
+            _ => None,
+        }
+    }
+
+    /// VK code for a key event.
+    pub fn key_vk(&self) -> Option<u32> {
+        match self {
+            Self::Key { vk, .. } => Some(*vk),
+            _ => None,
+        }
+    }
+
+    /// C# `MouseProc` message mapping: known button/move messages map to a
+    /// `MouseEventCodes`; wheel messages yield `Wheel`/`HorizontalWheel`;
+    /// every other message is `Some(MouseEventCodes)` only when it fits the
+    /// enum — the C# records the raw int verbatim, which we surface via
+    /// [`RecordedInput::Mouse::msg`] for the recorder to interpret.
+    pub fn mouse_event_code(&self) -> Option<MouseEventCodes> {
+        let Self::Mouse { msg, mouse_data, .. } = self else {
+            return None;
+        };
+        Some(match *msg {
+            WM_LBUTTONDOWN => MouseEventCodes::LeftButtonDown,
+            WM_LBUTTONUP => MouseEventCodes::LeftButtonUp,
+            WM_RBUTTONDOWN => MouseEventCodes::RightButtonDown,
+            WM_RBUTTONUP => MouseEventCodes::RightButtonUp,
+            WM_MBUTTONDOWN => MouseEventCodes::MiddleButtonDown,
+            WM_MBUTTONUP => MouseEventCodes::MiddleButtonUp,
+            WM_MOUSEMOVE => MouseEventCodes::Move,
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                if pure::wheel_delta_units(*mouse_data) == 0 {
+                    // C# skips zero-delta wheel messages entirely.
+                    return None;
+                }
+                if *msg == WM_MOUSEWHEEL {
+                    MouseEventCodes::Wheel
+                } else {
+                    MouseEventCodes::HorizontalWheel
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// Wheel delta in WHEEL_DELTA units for wheel messages (0 otherwise),
+    /// matching `(short)(mouseData >> 16) / 120`.
+    pub fn mouse_wheel_delta(&self) -> i32 {
+        match self {
+            Self::Mouse {
+                msg: WM_MOUSEWHEEL | WM_MOUSEHWHEEL,
+                mouse_data,
+                ..
+            } => pure::wheel_delta_units(*mouse_data),
+            _ => 0,
+        }
+    }
+
+    /// Raw signed wheel delta (the high word of `mouseData`, i.e. counts of
+    /// 1/120 notch — 120 per notch) for wheel messages; 0 otherwise. This is
+    /// the `raw_delta` `WheelScroll` expects before unit normalization.
+    pub fn mouse_wheel_raw_delta(&self) -> i32 {
+        match self {
+            Self::Mouse {
+                msg: WM_MOUSEWHEEL | WM_MOUSEHWHEEL,
+                mouse_data,
+                ..
+            } => (*mouse_data >> 16) as u16 as i16 as i32,
+            _ => 0,
+        }
+    }
+}
+
+/// RAII recorder: WH_KEYBOARD_LL + WH_MOUSE_LL hooks on a dedicated STA
+/// message-pump thread (WinInputHook.Start/Stop). Events are forwarded to
+/// `on_event` on a separate dispatcher thread so hook callbacks stay fast.
+///
+/// Compatibility notes vs the C# `WinInputHook`:
+/// - Keyboard: `LLKHF_INJECTED` events are NOT delivered (self-recording
+///   guard); up/down from `LLKHF_UP`. The C# recording/pause gating and
+///   delay-command insertion are recorder concerns, not hook concerns.
+/// - Mouse: EVERY hook message is delivered verbatim (the C# default branch
+///   records unknown messages as raw codes); zero-delta wheel messages are
+///   still delivered and the consumer decides (see `mouse_event_code`).
+/// - The C# hook always returns `CallNextHookEx` — recording never
+///   suppresses events.
+pub struct InputHook {
+    dispatcher_quit: Option<Sender<()>>,
+    pump_thread_id: u32,
+    join: Option<JoinHandle<()>>,
+    dispatcher: Option<JoinHandle<()>>,
+}
+
+/// Single global slot for the event channel: hook procs are plain
+/// `extern "system"` fns and LL hook callbacks always run on the installing
+/// (pump) thread, so one recorder at a time is the supported configuration
+/// (same effective limitation as the C# single `WinInputHook` instance).
+static RECORDER_TX: Mutex<Option<Sender<RecordedInput>>> = Mutex::new(None);
+
+impl InputHook {
+    /// Install both LL hooks. `on_event` is invoked on the dispatcher thread
+    /// once per observed input event until the recorder is dropped.
+    /// Returns `Err` if either hook fails to install.
+    pub fn start(
+        on_event: impl FnMut(RecordedInput) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (events_tx, events_rx) = std::sync::mpsc::channel::<RecordedInput>();
+        let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
+        let (dispatcher_quit_tx, dispatcher_quit_rx) = channel::<()>();
+
+        let pump = std::thread::Builder::new()
+            .name("WinInputHook".into())
+            .spawn(move || {
+                let tid = unsafe { GetCurrentThreadId() };
+                // Publish the event channel BEFORE installing the hooks so no
+                // early event can be lost.
+                *RECORDER_TX.lock().unwrap() = Some(events_tx);
+                // SAFETY: LL hooks with hMod NULL install for the calling
+                // thread; the procs are 'static fns.
+                let kbd = unsafe {
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook_proc), None, 0)
+                };
+                let mouse = unsafe {
+                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0)
+                };
+                match (kbd, mouse) {
+                    (Ok(k), Ok(m)) => {
+                        let _ = ready_tx.send(Ok(tid));
+                        hook_pump_loop(k, m);
+                    }
+                    (k, m) => {
+                        if let Ok(h) = k {
+                            // SAFETY: unhooking a hook we just installed.
+                            let _ = unsafe { UnhookWindowsHookEx(h) };
+                        }
+                        if let Ok(h) = m {
+                            // SAFETY: see above.
+                            let _ = unsafe { UnhookWindowsHookEx(h) };
+                        }
+                        *RECORDER_TX.lock().unwrap() = None;
+                        let _ = ready_tx.send(Err("SetWindowsHookEx failed".into()));
+                    }
+                }
+            })?;
+
+        let tid = match ready_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(tid)) => tid,
+            _ => {
+                // Pump thread is wedged before signalling; nothing to join
+                // safely, but try anyway.
+                let _ = pump.join();
+                *RECORDER_TX.lock().unwrap() = None;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "input hook thread failed to start",
+                ));
+            }
+        };
+
+        // Dispatcher thread: forwards channel events to the user callback.
+        // mpsc has no select!, so poll the receiver with a short timeout and
+        // check the quit channel in between.
+        let dispatcher = std::thread::Builder::new()
+            .name("WinInputDispatch".into())
+            .spawn(move || {
+                let mut on_event = on_event;
+                loop {
+                    match events_rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(ev) => {
+                            let _ = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| on_event(ev)),
+                            );
+                        }
+                        Err(_) => {
+                            if dispatcher_quit_rx.try_recv().is_ok() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            dispatcher_quit: Some(dispatcher_quit_tx),
+            pump_thread_id: tid,
+            join: Some(pump),
+            dispatcher: Some(dispatcher),
+        })
+    }
+}
+
+impl Drop for InputHook {
+    fn drop(&mut self) {
+        // Posting WM_QUIT ends the pump's GetMessage loop, which then
+        // unhooks both hooks and clears RECORDER_TX.
+        if self.pump_thread_id != 0 {
+            // SAFETY: valid thread id of our pump thread.
+            unsafe {
+                let _ = PostThreadMessageW(self.pump_thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(tx) = self.dispatcher_quit.take() {
+            let _ = tx.send(());
+        }
+        if let Some(d) = self.dispatcher.take() {
+            let _ = d.join();
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        // Safety net if the pump died abnormally.
+        *RECORDER_TX.lock().unwrap() = None;
+    }
+}
+
+/// Message loop for the hook thread; unhooks on exit.
+fn hook_pump_loop(kbd: HHOOK, mouse: HHOOK) {
+    // SAFETY: standard pump; hooks are removed when the thread exits but we
+    // unhook explicitly first for cleanliness.
+    unsafe {
+        let mut msg = MSG::default();
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0);
+            if ret.0 <= 0 {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+        let _ = UnhookWindowsHookEx(kbd);
+        let _ = UnhookWindowsHookEx(mouse);
+    }
+    *RECORDER_TX.lock().unwrap() = None;
+}
+
+unsafe extern "system" fn kbd_hook_proc(
+    n_code: i32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    // SAFETY: for HC_ACTION, l_param points to a KBDLLHOOKSTRUCT for the
+    // duration of the callback (guaranteed by Win32 for LL hooks).
+    if n_code == HC_ACTION as i32 {
+        let s = unsafe { *(l_param.0 as *const KBDLLHOOKSTRUCT) };
+        // Skip injected events (LLKHF_INJECTED = 0x10) so our own playback
+        // isn't self-recorded — same as KbdProc.
+        let flags = s.flags.0;
+        if flags & pure::LLKHF_INJECTED == 0 {
+            let ev = RecordedInput::Key {
+                vk: s.vkCode,
+                scan: s.scanCode,
+                flags,
+                up: flags & pure::LLKHF_UP != 0,
+            };
+            if let Some(tx) = RECORDER_TX.lock().unwrap().as_ref() {
+                let _ = tx.send(ev);
+            }
+        }
+    }
+    // Always pass through: recording observes, never suppresses
+    // (C# returns CallNextHookEx unconditionally).
+    unsafe { CallNextHookEx(None, n_code, w_param, l_param) }
+}
+
+unsafe extern "system" fn mouse_hook_proc(
+    n_code: i32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    // SAFETY: for HC_ACTION, l_param points to a MSLLHOOKSTRUCT for the
+    // duration of the callback.
+    if n_code == HC_ACTION as i32 {
+        let s = unsafe { *(l_param.0 as *const MSLLHOOKSTRUCT) };
+        let ev = RecordedInput::Mouse {
+            msg: w_param.0 as u32,
+            x: s.pt.x,
+            y: s.pt.y,
+            mouse_data: s.mouseData,
+        };
+        if let Some(tx) = RECORDER_TX.lock().unwrap().as_ref() {
+            let _ = tx.send(ev);
+        }
+    }
+    unsafe { CallNextHookEx(None, n_code, w_param, l_param) }
+}
+
+// ---------------------------------------------------------------------------
+// WatchAnyInput (polling port of WinInputHook.WatchAnyInput)
+// ---------------------------------------------------------------------------
+
+/// RAII guard for [`watch_any_input`]; dropping cancels the poll loop.
+pub struct AnyInputWatch {
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Drop for AnyInputWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+/// Port of `WinInputHook.WatchAnyInput`: polls `GetAsyncKeyState` for every
+/// VK 1..0xFE (the explicit mouse-button VKs 1,2,4,5,6 are inside that range)
+/// plus cursor-position changes every 25 ms; fires `on_input` once on the
+/// first hit. Wheel has no async state — same blind spot as the C#.
+pub fn watch_any_input(on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = Arc::clone(&stop);
+    let handle = std::thread::Builder::new()
+        .name("WatchAnyInput".into())
+        .spawn(move || {
+            let mut last_pos = cursor_pos();
+            let mut on_input = on_input;
+            while !stop2.load(Ordering::Relaxed) {
+                let mut hit = false;
+                // SAFETY: GetAsyncKeyState is a pure query.
+                for vk in 1..0xFFi32 {
+                    if (unsafe { GetAsyncKeyState(vk) } as u16) & 0x8000 != 0 {
+                        hit = true;
+                        break;
+                    }
+                }
+                let pos = cursor_pos();
+                if pos.is_some() && last_pos.is_some() && pos != last_pos {
+                    hit = true;
+                }
+                last_pos = pos;
+                if hit {
+                    on_input();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        })
+        .ok()?;
+    Some(Box::new(AnyInputWatch {
+        stop,
+        join: Some(handle),
+    }))
+}

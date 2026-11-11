@@ -216,12 +216,27 @@ impl MacroCommand for DelayCommand {
         ItemColor::Gray
     }
 
+    fn is_delay_command(&self) -> bool {
+        true
+    }
+
     fn to_line(&self) -> String {
         let mut s = format!("DELAY : {}", self.pause_in_milliseconds);
         if self.randomize {
             s += &format!(" : 1 : {}", self.randomize_milliseconds);
         }
         s
+    }
+
+    fn delay_prefix_ms(&self) -> Option<i32> {
+        // Only a plain positive delay folds into `"<ms> : <line>"`; a
+        // randomize flag or ms <= 0 has no prefix equivalent (`0 : X`
+        // consumes the prefix without emitting a delay).
+        if self.randomize || self.pause_in_milliseconds <= 0 {
+            None
+        } else {
+            Some(self.pause_in_milliseconds)
+        }
     }
 }
 
@@ -450,6 +465,10 @@ impl MacroCommand for KeyboardCommand {
 
     fn kind(&self) -> CommandKind {
         CommandKind::Keyboard
+    }
+
+    fn keyboard_key_info(&self) -> Option<(i32, KeyboardEventType)> {
+        Some((self.key_code, self.key_event_type))
     }
 }
 
@@ -696,41 +715,47 @@ mod tests {
 
     /// Records every host call as `kind:detail` strings.
     struct MockHost {
-        events: Vec<String>,
-        cursor: Option<(i32, i32)>,
+        events: Mutex<Vec<String>>,
+        cursor: Mutex<Option<(i32, i32)>>,
         fg_rect: Option<Rect>,
         swapped: bool,
-        clipboard: Option<String>,
+        clipboard: Mutex<Option<String>>,
     }
 
     impl PlatformHost for MockHost {
-        fn set_cursor_pos(&mut self, x: i32, y: i32) {
-            self.events.push(format!("cursor:{x},{y}"));
-            self.cursor = Some((x, y));
+        fn set_cursor_pos(&self, x: i32, y: i32) {
+            self.events.lock().unwrap().push(format!("cursor:{x},{y}"));
+            *self.cursor.lock().unwrap() = Some((x, y));
         }
         fn get_cursor_pos(&self) -> Option<(i32, i32)> {
-            self.cursor
+            *self.cursor.lock().unwrap()
         }
-        fn send_mouse_button(&mut self, code: MouseEventCodes, delta: i32) {
-            self.events.push(format!("mouse:{}:{delta}", code.name()));
+        fn send_mouse_button(&self, code: MouseEventCodes, delta: i32) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("mouse:{}:{delta}", code.name()));
         }
         fn mouse_buttons_swapped(&self) -> bool {
             self.swapped
         }
-        fn send_key(&mut self, vk: i32, event: KeyboardEventType) {
-            self.events.push(format!("key:{vk}:{:?}", event));
+        fn send_key(&self, vk: i32, event: KeyboardEventType) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("key:{vk}:{:?}", event));
         }
         fn clipboard_get_text(&self) -> Option<String> {
             // &self — reads aren't logged; writers are.
-            self.clipboard.clone()
+            self.clipboard.lock().unwrap().clone()
         }
-        fn clipboard_set_text(&mut self, text: &str) {
-            self.events.push(format!("clip:set:{text}"));
-            self.clipboard = Some(text.to_string());
+        fn clipboard_set_text(&self, text: &str) {
+            self.events.lock().unwrap().push(format!("clip:set:{text}"));
+            *self.clipboard.lock().unwrap() = Some(text.to_string());
         }
-        fn clipboard_clear(&mut self) {
-            self.events.push("clip:clear".to_string());
-            self.clipboard = None;
+        fn clipboard_clear(&self) {
+            self.events.lock().unwrap().push("clip:clear".to_string());
+            *self.clipboard.lock().unwrap() = None;
         }
         fn get_foreground_window_rect(&self) -> Option<Rect> {
             self.fg_rect
@@ -757,11 +782,11 @@ mod tests {
 
     fn mock_host() -> MockHost {
         MockHost {
-            events: Vec::new(),
-            cursor: None,
+            events: Mutex::new(Vec::new()),
+            cursor: Mutex::new(None),
             fg_rect: None,
             swapped: false,
-            clipboard: None,
+            clipboard: Mutex::new(None),
         }
     }
 
@@ -780,7 +805,7 @@ mod tests {
         cmd: &mut dyn MacroCommand,
         index: usize,
         commands: &[crate::command::SharedCommand],
-        host: &mut MockHost,
+        host: &MockHost,
         playback: &mut MockPlayback,
         settings: &Settings,
     ) -> Option<usize> {
@@ -1052,8 +1077,8 @@ mod tests {
             ..Default::default()
         };
         run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
-        assert_eq!(host.cursor, Some((100, 200)));
-        assert_eq!(host.events, vec!["cursor:100,200"]);
+        assert_eq!(*host.cursor.lock().unwrap(), Some((100, 200)));
+        assert_eq!(*host.events.lock().unwrap(), vec!["cursor:100,200"]);
     }
 
     #[test]
@@ -1071,7 +1096,7 @@ mod tests {
         run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
         assert!(start.elapsed() >= Duration::from_millis(75));
         assert_eq!(
-            host.events,
+            *host.events.lock().unwrap(),
             vec![
                 "cursor:5,6",
                 "mouse:LeftButtonDown:0",
@@ -1094,7 +1119,7 @@ mod tests {
         };
         run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
         assert_eq!(
-            host.events,
+            *host.events.lock().unwrap(),
             vec![
                 "cursor:0,0",
                 "mouse:RightButtonDown:0",
@@ -1112,7 +1137,7 @@ mod tests {
         };
         run(&mut m2, 0, &commands, &mut host2, &mut playback, &settings);
         assert_eq!(
-            host2.events,
+            *host2.events.lock().unwrap(),
             vec!["mouse:LeftButtonDown:0", "mouse:LeftButtonUp:0"]
         );
     }
@@ -1130,7 +1155,7 @@ mod tests {
             ..Default::default()
         };
         run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
-        assert_eq!(host.events, vec!["mouse:Wheel:-240"]);
+        assert_eq!(*host.events.lock().unwrap(), vec!["mouse:Wheel:-240"]);
     }
 
     #[test]
@@ -1141,7 +1166,7 @@ mod tests {
         // R = relative to foreground window rect.
         let mut host = mock_host();
         host.fg_rect = Some(Rect::new(1000, 500, 1900, 1300));
-        host.cursor = Some((50, 60));
+        *host.cursor.lock().unwrap() = Some((50, 60));
         let mut playback = mock_playback();
         let mut m = MouseCommand {
             mouse_x: 10,
@@ -1150,11 +1175,11 @@ mod tests {
             ..Default::default()
         };
         run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
-        assert_eq!(host.cursor, Some((1010, 520)));
+        assert_eq!(*host.cursor.lock().unwrap(), Some((1010, 520)));
 
         // C = relative to current cursor position.
         let mut host = mock_host();
-        host.cursor = Some((50, 60));
+        *host.cursor.lock().unwrap() = Some((50, 60));
         let mut playback = mock_playback();
         let mut m = MouseCommand {
             mouse_x: 10,
@@ -1163,7 +1188,7 @@ mod tests {
             ..Default::default()
         };
         run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
-        assert_eq!(host.cursor, Some((60, 80)));
+        assert_eq!(*host.cursor.lock().unwrap(), Some((60, 80)));
     }
 
     #[test]
@@ -1178,14 +1203,14 @@ mod tests {
             key_event_type: KeyboardEventType::KeyDown,
         };
         run(&mut k, 0, &commands, &mut host, &mut playback, &settings);
-        assert_eq!(host.events, vec!["key:65:KeyDown"]);
+        assert_eq!(*host.events.lock().unwrap(), vec!["key:65:KeyDown"]);
 
         let mut k = KeyboardCommand {
             key_code: 66,
             key_event_type: KeyboardEventType::KeyUp,
         };
         run(&mut k, 0, &commands, &mut host, &mut playback, &settings);
-        assert_eq!(host.events[1], "key:66:KeyUp");
+        assert_eq!(host.events.lock().unwrap()[1], "key:66:KeyUp");
 
         let start = std::time::Instant::now();
         let mut k = KeyboardCommand {
@@ -1194,7 +1219,7 @@ mod tests {
         };
         run(&mut k, 0, &commands, &mut host, &mut playback, &settings);
         assert!(start.elapsed() >= Duration::from_millis(95));
-        assert_eq!(&host.events[2..], &["key:67:KeyDown", "key:67:KeyUp"]);
+        assert_eq!(&host.events.lock().unwrap()[2..], &["key:67:KeyDown", "key:67:KeyUp"]);
     }
 
     #[test]
@@ -1206,7 +1231,7 @@ mod tests {
         let mut p = PasteCommand;
         run(&mut p, 0, &commands, &mut host, &mut playback, &settings);
         assert_eq!(
-            host.events,
+            *host.events.lock().unwrap(),
             vec![
                 "key:162:KeyDown",
                 "key:86:KeyDown",
@@ -1220,7 +1245,7 @@ mod tests {
     fn type_text_clipboard_dance_order() {
         let commands = Vec::new();
         let mut host = mock_host();
-        host.clipboard = Some("old".to_string());
+        *host.clipboard.lock().unwrap() = Some("old".to_string());
         let mut playback = mock_playback();
         let settings = Settings::default();
         let mut t = TypeTextCommand {
@@ -1230,7 +1255,7 @@ mod tests {
         // clear -> set -> Ctrl+V -> restore set (snapshot/verify reads are
         // &self and unlogged).
         assert_eq!(
-            host.events,
+            *host.events.lock().unwrap(),
             vec![
                 "clip:clear",
                 "clip:set:hi",
@@ -1241,7 +1266,7 @@ mod tests {
                 "clip:set:old",
             ]
         );
-        assert_eq!(host.clipboard.as_deref(), Some("old"));
+        assert_eq!(host.clipboard.lock().unwrap().as_deref(), Some("old"));
     }
 
     #[test]
@@ -1254,7 +1279,7 @@ mod tests {
             text: String::new(),
         };
         run(&mut t, 0, &commands, &mut host, &mut playback, &settings);
-        assert!(host.events.is_empty());
+        assert!(host.events.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1268,7 +1293,7 @@ mod tests {
             var_name: "OPENREC_TEST_VAR".to_string(),
         };
         run(&mut e, 0, &commands, &mut host, &mut playback, &settings);
-        assert!(host.events.contains(&"clip:set:env-value".to_string()));
+        assert!(host.events.lock().unwrap().contains(&"clip:set:env-value".to_string()));
 
         // Missing var -> empty string is still pasted (C# has no empty
         // check on the env value).
@@ -1277,8 +1302,8 @@ mod tests {
             var_name: "OPENREC_DEFINITELY_MISSING".to_string(),
         };
         run(&mut e2, 0, &commands, &mut host2, &mut playback, &settings);
-        assert!(host2.events.contains(&"clip:set:".to_string()));
-        assert_eq!(host2.clipboard.as_deref(), Some(""));
+        assert!(host2.events.lock().unwrap().contains(&"clip:set:".to_string()));
+        assert_eq!(host2.clipboard.lock().unwrap().as_deref(), Some(""));
     }
 
     #[test]
@@ -1292,14 +1317,14 @@ mod tests {
         let mut s = SetClipboardCommand::new("ignored");
         s.set_prompt_for_value(true);
         run(&mut s, 0, &commands, &mut host, &mut playback, &settings);
-        assert_eq!(host.clipboard.as_deref(), Some("entered"));
+        assert_eq!(host.clipboard.lock().unwrap().as_deref(), Some("entered"));
         assert_eq!(s.text(), "entered");
 
         // Plain set.
         let mut host2 = mock_host();
         let mut s2 = SetClipboardCommand::new("plain");
         run(&mut s2, 0, &commands, &mut host2, &mut playback, &settings);
-        assert_eq!(host2.clipboard.as_deref(), Some("plain"));
+        assert_eq!(host2.clipboard.lock().unwrap().as_deref(), Some("plain"));
     }
 
     #[test]
@@ -1308,31 +1333,31 @@ mod tests {
         let settings = Settings::default();
 
         let mut host = mock_host();
-        host.clipboard = Some("41".to_string());
+        *host.clipboard.lock().unwrap() = Some("41".to_string());
         let mut playback = mock_playback();
         let mut i = IncrementClipboardCommand { value: 1 };
         run(&mut i, 0, &commands, &mut host, &mut playback, &settings);
-        assert_eq!(host.clipboard.as_deref(), Some("42"));
+        assert_eq!(host.clipboard.lock().unwrap().as_deref(), Some("42"));
 
         let mut host2 = mock_host();
-        host2.clipboard = Some("abc".to_string());
+        *host2.clipboard.lock().unwrap() = Some("abc".to_string());
         let mut i2 = IncrementClipboardCommand { value: 1 };
         run(&mut i2, 0, &commands, &mut host2, &mut playback, &settings);
-        assert_eq!(host2.clipboard.as_deref(), Some("abc"));
-        assert!(!host2.events.iter().any(|e| e.starts_with("clip:set:")));
+        assert_eq!(host2.clipboard.lock().unwrap().as_deref(), Some("abc"));
+        assert!(!host2.events.lock().unwrap().iter().any(|e| e.starts_with("clip:set:")));
     }
 
     #[test]
     fn clear_clipboard() {
         let commands = Vec::new();
         let mut host = mock_host();
-        host.clipboard = Some("x".to_string());
+        *host.clipboard.lock().unwrap() = Some("x".to_string());
         let mut playback = mock_playback();
         let settings = Settings::default();
         let mut c = ClearClipboardCommand;
         run(&mut c, 0, &commands, &mut host, &mut playback, &settings);
-        assert_eq!(host.clipboard, None);
-        assert_eq!(host.events, vec!["clip:clear"]);
+        assert_eq!(*host.clipboard.lock().unwrap(), None);
+        assert_eq!(*host.events.lock().unwrap(), vec!["clip:clear"]);
     }
 
     // ---------- date formatting ----------

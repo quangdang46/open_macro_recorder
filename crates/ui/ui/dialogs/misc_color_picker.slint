@@ -1,0 +1,97 @@
+// ColorPickerForm — port of EditForms/ColorPickerForm.cs (284x122 client,
+// FixedToolWindow, TopMost). Live "color under mouse" readout: the WinForms
+// 50ms timer samples GetCursorPos/GetPixel; here Rust owns sampling and
+// writes the properties, `poll` fires every 50ms as the tick.
+
+export component ColorPickerForm inherits Window {
+    width: 284px;
+    height: 122px;
+    default-font-size: 11px;
+    background: #f0f0f0;
+    title: "Color picker";
+
+    // Driven by the Rust sampler (timer1_Tick equivalent).
+    in-out property <string> cursor-x: "";
+    in-out property <string> cursor-y: "";
+    in-out property <color> sampled-color: #ffffff;
+    // F2 confirms (KeyUp KeyCode==113); Escape is ignored by the original.
+    in-out property <int> last-x: 0;
+    in-out property <int> last-y: 0;
+    in-out property <int> last-rgb: 0;
+
+    // 50ms poll tick — Rust samples cursor pixel and writes the props above.
+    callback poll();
+    // F2 pressed (or Rust-driven confirm).
+    callback confirm();
+
+    poll-timer := Timer {
+        interval: 50ms;
+        triggered => { root.poll(); }
+    }
+
+    key-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.F2) {
+                root.confirm();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    // X:/Y: row at y=9.
+    Text {
+        x: 12px;
+        y: 9px;
+        text: "X:";
+        color: #000000;
+    }
+    Text {
+        x: 35px;
+        y: 9px;
+        text: root.cursor-x;
+        color: #000000;
+    }
+    Text {
+        x: 116px;
+        y: 9px;
+        text: "Y:";
+        color: #000000;
+    }
+    Text {
+        x: 139px;
+        y: 9px;
+        text: root.cursor-y;
+        color: #000000;
+    }
+
+    // lblColor 260x60 @ (12,29), white bg, sunken border, centered text.
+    Rectangle {
+        x: 12px;
+        y: 29px;
+        width: 260px;
+        height: 60px;
+        background: root.sampled-color;
+        border-width: 1px;
+        border-color: #7f7f7f;
+        Text {
+            width: 100%;
+            height: 100%;
+            text: "Color under mouse";
+            color: #000000;
+            font-size: 15px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    // label3 "Press F2 when done" at (12,100).
+    Text {
+        x: 12px;
+        y: 100px;
+        text: "Press F2 when done";
+        color: #000000;
+    }
+}

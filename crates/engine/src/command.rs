@@ -95,8 +95,10 @@ pub struct CommandContext<'a> {
     pub label_commands: &'a HashMap<String, usize>,
     /// Active REPEAT stack (C# `RepeatersStack`).
     pub repeaters: &'a mut Vec<RepeatState>,
-    /// OS services (C# static `Host`).
-    pub host: &'a mut dyn PlatformHost,
+    /// OS services (C# static `Host`). Shared `&` reference — `PlatformHost`
+    /// methods all take `&self`, so the playback worker does NOT hold a lock
+    /// across `process()` and the mouse-poll thread stays responsive.
+    pub host: &'a dyn PlatformHost,
     /// Playback/UI callbacks (C# `PlayList.Host : IPlaybackHost`).
     pub playback: &'a mut dyn PlaybackHost,
     /// Application settings (C# static `Settings`).
@@ -178,6 +180,18 @@ pub trait MacroCommand: Send {
         None
     }
 
+    /// `(VK, event type)` for KEYBOARD commands — used by the recording
+    /// trimmer (`RemoveLastKeyEvent`) which can't downcast trait objects.
+    fn keyboard_key_info(&self) -> Option<(i32, KeyboardEventType)> {
+        None
+    }
+
+    /// True for DELAY commands — `Recorder::stop` trims the trailing run
+    /// (`RemoveLastDelays`).
+    fn is_delay_command(&self) -> bool {
+        false
+    }
+
     /// File path for PLAY MACRO commands (`Some` only there) — lets the
     /// collection inline the referenced macro at load time; the command
     /// itself is a runtime no-op like the C# `ProcessCommand() => null`.
@@ -190,6 +204,15 @@ pub trait MacroCommand: Send {
     /// from an inlined .mcr file can't collide with the parent's. Only
     /// LABEL and GOTO commands override; everything else is a no-op.
     fn apply_import_suffix(&mut self, _suffix: &str) {}
+
+    /// `.mcr` writer hook for the `<int> : ` delay-prefix form: `Some(ms)`
+    /// when this command is a plain `DELAY : <ms>` (positive, no randomize)
+    /// that `mcr_write::serialize_commands_with_delay_prefixes` may fold into
+    /// a `"<ms> : <next line>"` prefix. `None` everywhere else — a
+    /// randomizing or non-positive delay must keep its own `to_line()`.
+    fn delay_prefix_ms(&self) -> Option<i32> {
+        None
+    }
 }
 
 /// Port of `MacroCommand.SendControlV` — Ctrl+V with the original 100ms

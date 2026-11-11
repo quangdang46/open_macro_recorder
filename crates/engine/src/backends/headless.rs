@@ -13,8 +13,9 @@ use crate::host::{PlatformHost, PlaybackHost};
 /// `null` in a console run.
 pub struct HeadlessHost {
     /// Port of `HeadlessHost.IsStoppedFunc`. `None` means "always stopped",
-    /// matching `IsStoppedFunc?.Invoke() ?? true`.
-    is_stopped_func: Option<Box<dyn Fn() -> bool + Send>>,
+    /// matching `IsStoppedFunc?.Invoke() ?? true`. `Sync` because
+    /// `PlatformHost` requires it (the host is shared via `Arc`).
+    is_stopped_func: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl HeadlessHost {
@@ -25,7 +26,10 @@ impl HeadlessHost {
     }
 
     /// Install the stop predicate (e.g. a shutdown flag polled by the runner).
-    pub fn set_is_stopped_func(&mut self, func: impl Fn() -> bool + Send + 'static) {
+    pub fn set_is_stopped_func(
+        &mut self,
+        func: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
         self.is_stopped_func = Some(Box::new(func));
     }
 }
@@ -111,7 +115,7 @@ mod tests {
 
     #[test]
     fn platform_ops_are_safe_noops() {
-        let mut host = HeadlessHost::new();
+        let host = HeadlessHost::new();
         assert_eq!(host.get_cursor_pos(), None);
         assert_eq!(host.screen_width(), 0);
         assert!(!host.window_exists("x", false));

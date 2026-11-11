@@ -274,7 +274,7 @@ fn escape_caption(s: &str) -> String {
 /// while the existence check disagrees with the target, the (abs'd) timeout
 /// hasn't elapsed and playback isn't stopped.
 fn wait_loop(
-    host: &mut dyn PlatformHost,
+    host: &dyn PlatformHost,
     playback: &dyn PlaybackHost,
     timeout_ms: i64,
     target: bool,
@@ -323,7 +323,7 @@ impl MacroCommand for WaitForWindowCommand {
         let caption = self.window_caption.clone();
         let regex = self.treat_as_regex;
         wait_loop(
-            &mut *ctx.host,
+            ctx.host,
             &*ctx.playback,
             self.pause_in_milliseconds,
             self.exists,
@@ -401,7 +401,7 @@ impl MacroCommand for WaitForProcessCommand {
         };
         let regex = self.treat_as_regex;
         wait_loop(
-            &mut *ctx.host,
+            ctx.host,
             &*ctx.playback,
             self.pause_in_milliseconds,
             self.exists,
@@ -468,20 +468,24 @@ mod tests {
     use crate::settings::Settings;
     use std::cell::Cell;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
+    /// `PlatformHost` methods take `&self` — counters/logs live behind
+    /// atomics/`Mutex`.
     struct MockHost {
-        clipboard: Option<String>,
+        clipboard: Mutex<Option<String>>,
         window_exists_result: bool,
-        window_exists_calls: Cell<usize>,
-        last_window_regex: Cell<bool>,
+        window_exists_calls: AtomicUsize,
+        last_window_regex: AtomicBool,
         process_exists_result: bool,
-        last_process_name: std::cell::RefCell<String>,
-        last_process_regex: Cell<bool>,
-        wait_cursor_remaining: Cell<usize>,
-        watch_any_input_calls: Cell<usize>,
-        registered: std::cell::RefCell<Vec<(i32, HotkeyModifiers)>>,
-        unregistered: std::cell::RefCell<Vec<(i32, HotkeyModifiers)>>,
+        last_process_name: Mutex<String>,
+        last_process_regex: AtomicBool,
+        wait_cursor_remaining: AtomicUsize,
+        watch_any_input_calls: AtomicUsize,
+        registered: Mutex<Vec<(i32, HotkeyModifiers)>>,
+        unregistered: Mutex<Vec<(i32, HotkeyModifiers)>>,
         register_result: bool,
         /// VK codes whose `on_press` fires synchronously on registration.
         fire_on_register: Vec<i32>,
@@ -490,17 +494,17 @@ mod tests {
     impl MockHost {
         fn new() -> Self {
             Self {
-                clipboard: None,
+                clipboard: Mutex::new(None),
                 window_exists_result: false,
-                window_exists_calls: Cell::new(0),
-                last_window_regex: Cell::new(false),
+                window_exists_calls: AtomicUsize::new(0),
+                last_window_regex: AtomicBool::new(false),
                 process_exists_result: false,
-                last_process_name: std::cell::RefCell::new(String::new()),
-                last_process_regex: Cell::new(false),
-                wait_cursor_remaining: Cell::new(0),
-                watch_any_input_calls: Cell::new(0),
-                registered: std::cell::RefCell::new(Vec::new()),
-                unregistered: std::cell::RefCell::new(Vec::new()),
+                last_process_name: Mutex::new(String::new()),
+                last_process_regex: AtomicBool::new(false),
+                wait_cursor_remaining: AtomicUsize::new(0),
+                watch_any_input_calls: AtomicUsize::new(0),
+                registered: Mutex::new(Vec::new()),
+                unregistered: Mutex::new(Vec::new()),
                 register_result: true,
                 fire_on_register: Vec::new(),
             }
@@ -509,58 +513,55 @@ mod tests {
 
     impl PlatformHost for MockHost {
         fn clipboard_get_text(&self) -> Option<String> {
-            self.clipboard.clone()
+            self.clipboard.lock().unwrap().clone()
         }
 
         fn try_register_hotkey(
-            &mut self,
+            &self,
             vk: i32,
             mods: HotkeyModifiers,
             mut on_press: Box<dyn FnMut() + Send>,
         ) -> bool {
-            self.registered.borrow_mut().push((vk, mods));
+            self.registered.lock().unwrap().push((vk, mods));
             if self.register_result && self.fire_on_register.contains(&vk) {
                 on_press();
             }
             self.register_result
         }
 
-        fn unregister_hotkey(&mut self, vk: i32, mods: HotkeyModifiers) {
-            self.unregistered.borrow_mut().push((vk, mods));
+        fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
+            self.unregistered.lock().unwrap().push((vk, mods));
         }
 
         fn watch_any_input(
-            &mut self,
+            &self,
             on_input: Box<dyn FnMut() + Send>,
         ) -> Option<Box<dyn InputWatch>> {
-            self.watch_any_input_calls
-                .set(self.watch_any_input_calls.get() + 1);
+            self.watch_any_input_calls.fetch_add(1, Ordering::SeqCst);
             let mut on_input = on_input;
             on_input();
             Some(Box::new(()))
         }
 
         fn window_exists(&self, _title: &str, treat_as_regex: bool) -> bool {
-            self.window_exists_calls
-                .set(self.window_exists_calls.get() + 1);
-            self.last_window_regex.set(treat_as_regex);
+            self.window_exists_calls.fetch_add(1, Ordering::SeqCst);
+            self.last_window_regex.store(treat_as_regex, Ordering::SeqCst);
             self.window_exists_result
         }
 
         fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
-            *self.last_process_name.borrow_mut() = name.to_string();
-            self.last_process_regex.set(treat_as_regex);
+            *self.last_process_name.lock().unwrap() = name.to_string();
+            self.last_process_regex
+                .store(treat_as_regex, Ordering::SeqCst);
             self.process_exists_result
         }
 
         fn is_wait_cursor(&self) -> bool {
-            if self.wait_cursor_remaining.get() > 0 {
-                self.wait_cursor_remaining
-                    .set(self.wait_cursor_remaining.get() - 1);
-                true
-            } else {
-                false
-            }
+            self.wait_cursor_remaining
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    n.checked_sub(1)
+                })
+                .is_ok()
         }
     }
 
@@ -631,7 +632,7 @@ mod tests {
                 commands: &self.commands,
                 label_commands: &self.labels,
                 repeaters: &mut self.repeaters,
-                host: &mut self.host,
+                host: &self.host,
                 playback: &mut self.playback,
                 settings: &self.settings,
             }
@@ -686,7 +687,7 @@ mod tests {
     #[test]
     fn repeat_clipboard_count_parses_int_and_keeps_on_garbage() {
         let mut f = Fixture::new();
-        f.host.clipboard = Some("7".to_string());
+        *f.host.clipboard.lock().unwrap() = Some("7".to_string());
         let mut cmd = RepeatCommand::new();
         cmd.repeat_count = 4;
         cmd.set_clipboard_number_repeats(true);
@@ -697,7 +698,7 @@ mod tests {
         // assign). Set the count AFTER enabling the mode — the setter zeroes
         // it, like the C# property setter.
         let mut f2 = Fixture::new();
-        f2.host.clipboard = Some("abc".to_string());
+        *f2.host.clipboard.lock().unwrap() = Some("abc".to_string());
         let mut cmd2 = RepeatCommand::new();
         cmd2.set_clipboard_number_repeats(true);
         cmd2.repeat_count = 4;
@@ -733,8 +734,8 @@ mod tests {
         let start = Instant::now();
         assert!(cmd.process(&mut f.ctx()).is_none());
         assert!(start.elapsed() < Duration::from_secs(2));
-        assert_eq!(f.host.watch_any_input_calls.get(), 1);
-        assert!(f.host.registered.borrow().is_empty());
+        assert_eq!(f.host.watch_any_input_calls.load(Ordering::SeqCst), 1);
+        assert!(f.host.registered.lock().unwrap().is_empty());
         assert_eq!(f.playback.pause_wait_calls.get(), 1);
         assert_eq!(f.playback.resume_wait_calls.get(), 1);
         assert_eq!(f.playback.stop_calls.get(), 0);
@@ -748,7 +749,7 @@ mod tests {
         cmd.wait_for_anything = false;
         cmd.process(&mut f.ctx());
 
-        let registered = f.host.registered.borrow();
+        let registered = f.host.registered.lock().unwrap();
         assert_eq!(registered.len(), 2);
         assert_eq!(
             registered[0],
@@ -760,7 +761,7 @@ mod tests {
         );
         drop(registered);
 
-        let unregistered = f.host.unregistered.borrow();
+        let unregistered = f.host.unregistered.lock().unwrap();
         assert_eq!(unregistered.len(), 2);
         assert_eq!(
             unregistered[0],
@@ -770,7 +771,7 @@ mod tests {
             unregistered[1],
             (f.settings.abort_play_key, f.settings.abort_play_key_mod)
         );
-        assert_eq!(f.host.watch_any_input_calls.get(), 0);
+        assert_eq!(f.host.watch_any_input_calls.load(Ordering::SeqCst), 0);
         assert_eq!(f.playback.resume_wait_calls.get(), 1);
     }
 
@@ -784,8 +785,8 @@ mod tests {
         cmd.process(&mut f.ctx());
         assert!(start.elapsed() < Duration::from_millis(500));
         // Only the failed own-hotkey attempt; abort hotkey never registered.
-        assert_eq!(f.host.registered.borrow().len(), 1);
-        assert!(f.host.unregistered.borrow().is_empty());
+        assert_eq!(f.host.registered.lock().unwrap().len(), 1);
+        assert!(f.host.unregistered.lock().unwrap().is_empty());
         assert_eq!(f.playback.pause_wait_calls.get(), 1);
         assert_eq!(f.playback.resume_wait_calls.get(), 1);
     }
@@ -813,8 +814,8 @@ mod tests {
         let start = Instant::now();
         assert!(cmd.process(&mut f.ctx()).is_none());
         assert!(start.elapsed() < Duration::from_millis(200));
-        assert_eq!(f.host.window_exists_calls.get(), 1);
-        assert!(f.host.last_window_regex.get());
+        assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 1);
+        assert!(f.host.last_window_regex.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -832,7 +833,7 @@ mod tests {
         // short-circuits so window_exists is polled once per iteration.
         assert!(elapsed >= Duration::from_millis(400));
         assert!(elapsed < Duration::from_secs(3));
-        assert!(f.host.window_exists_calls.get() >= 1);
+        assert!(f.host.window_exists_calls.load(Ordering::SeqCst) >= 1);
     }
 
     #[test]
@@ -855,8 +856,8 @@ mod tests {
         cmd.process_name = "Notepad.EXE".to_string();
         cmd.exists = true;
         cmd.process(&mut f.ctx());
-        assert_eq!(*f.host.last_process_name.borrow(), "Notepad");
-        assert!(!f.host.last_process_regex.get());
+        assert_eq!(f.host.last_process_name.lock().unwrap().clone(), "Notepad");
+        assert!(!f.host.last_process_regex.load(Ordering::SeqCst));
 
         // Regex lookups keep the raw name.
         let mut f2 = Fixture::new();
@@ -865,14 +866,14 @@ mod tests {
         cmd2.process_name = "note.*".to_string();
         cmd2.treat_as_regex = true;
         cmd2.process(&mut f2.ctx());
-        assert_eq!(*f2.host.last_process_name.borrow(), "note.*");
-        assert!(f2.host.last_process_regex.get());
+        assert_eq!(f2.host.last_process_name.lock().unwrap().clone(), "note.*");
+        assert!(f2.host.last_process_regex.load(Ordering::SeqCst));
     }
 
     #[test]
     fn wait_for_cursor_loops_while_cursor_is_wait() {
         let mut f = Fixture::new();
-        f.host.wait_cursor_remaining.set(1); // one 500ms slice
+        f.host.wait_cursor_remaining.store(1, Ordering::SeqCst); // one 500ms slice
         let mut cmd = WaitForCursorCommand::new();
         let start = Instant::now();
         assert!(cmd.process(&mut f.ctx()).is_none());

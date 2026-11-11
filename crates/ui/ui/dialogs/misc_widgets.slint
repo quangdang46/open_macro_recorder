@@ -19,9 +19,9 @@ export component WinSpinInt inherits Rectangle {
     border-width: 1px;
     border-color: #a0a0a0;
 
-    changed root.value => {
+    changed value => {
         root.value = min(max(root.value, root.min-value), root.max-value);
-        root.text = root.value.to-string-unlocalized;
+        root.text = root.value.to-string-unlocalized();
     }
 
     field := TextInput {
@@ -37,8 +37,8 @@ export component WinSpinInt inherits Rectangle {
         vertical-alignment: center;
         // Best-effort parse of typed input back into `value`.
         edited => {
-            if (root.text.is-float) {
-                root.value = root.text.to-float;
+            if (root.text.is-float()) {
+                root.value = root.text.to-float();
             }
         }
     }

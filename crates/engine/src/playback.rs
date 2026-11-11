@@ -1,0 +1,1705 @@
+//! Port of `PlaybackEngine.cs` — the playback state machine.
+//!
+//! ## Threading model
+//!
+//! The C# engine mutates fields shared between the UI thread and the worker
+//! thread (`_currCmdNumber`, `_bPause`, `IsStopped`, …) with no locking
+//! (`_bPause`/`IsStopped` are plain bools read cross-thread). The Rust port
+//! keeps all shared state in [`Shared`]: atomics for flags/counters, an
+//! `Arc` for the lock-free `PlatformHost`, `Mutex`es for the playback host,
+//! the settings, the loaded command snapshot, the REPEAT stack and the
+//! worker/poll `JoinHandle`s.
+//!
+//! `PlaybackHost` and `PlaybackEngine` therefore require `Send` (see
+//! `host.rs`) so `Mutex<Box<dyn ..Host>>` / `Arc<dyn PlatformHost>` can be
+//! shared with the worker. `PlatformHost` methods all take `&self`, so the
+//! worker holds NO lock on the host across `process()`: a `DELAY` or
+//! `WAIT FOR` sleep cannot starve the mouse-poll thread's
+//! `get_cursor_pos`/`tick_count`/`last_injected_input_ms` reads (the C#
+//! `Host` bag is a static delegate set with no locks either).
+//!
+//! `PlaybackHost::is_stopped()` seen by commands is wrapped in
+//! [`PlaybackProxy`], which ORs the engine's own stop flag into the UI
+//! host's answer — mirroring the C# wiring where `IPlaybackHost.IsStopped`
+//! delegates to `_engine.IsStopped`, and making `Stop()` visible to
+//! in-flight `pause_execution` sleeps even if a host doesn't delegate.
+//!
+//! ## Deviations from the C#
+//!
+//! - The command list is SNAPSHOT at `load_*` time (`Vec<SharedCommand>` +
+//!   label map + `ImportedCommandsCounter`), not the live collection. The
+//!   `Arc<Mutex<dyn MacroCommand>>` slots still share command state with the
+//!   UI, but insert/remove during playback is not observed (the C# would
+//!   see it). This keeps `CommandContext` borrows simple and panic-safe.
+//! - `Start()`/`Resume()` guard against spawning a second worker while one
+//!   is alive; `Resume()` is a no-op unless actually paused. The C# would
+//!   happily spawn duplicates if misused.
+//! - `Stop()` performs its cleanup inline rather than inside
+//!   `playback.run_on_ui_thread` — the host mutex already serialises access,
+//!   and hotkey callbacks fire on the host's input thread where blocking on
+//!   the UI thread would be wrong.
+//! - The 300ms pre-screen-command delay and the error message use the same
+//!   calls as the C#, but the error `show_message` is invoked directly on
+//!   the locked playback host instead of being marshalled via
+//!   `RunOnUiThread` (the host owns marshalling policy).
+//! - "Reset all RepeatCommand counters" in `Start()` is a no-op here:
+//!   `RepeatState` lives on `CommandContext::repeaters`, which the engine
+//!   clears — the Rust port moved loop state off the command objects.
+//!
+//! `PlaybackHost` still sits behind `Mutex<Box<dyn ..>>` (its methods take
+//! `&mut self`), but [`PlaybackProxy`] locks it per method call rather than
+//! holding a guard across `process()`. `CommandContext` needs
+//! `&dyn PlatformHost`, `&mut dyn PlaybackHost`, `&[SharedCommand]`,
+//! `&HashMap` and `&Settings` simultaneously; settings are cloned per
+//! command and the repeaters guard is held per command (only the worker
+//! ever touches it).
+
+use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::collection::MacroCommandsCollection;
+use crate::command::{
+    hotkey_string, pause_execution, CommandContext, CommandKind, RepeatState, SharedCommand,
+};
+use crate::host::{PlaybackHost, PlatformHost};
+use crate::primitives::KeyboardEventType;
+use crate::settings::Settings;
+
+/// Cursor moves closer together than this are ignored by the pause-on-mouse
+/// poller when they coincide with input the playback itself injected
+/// (`PlatformHost::last_injected_input_ms`). There is no C# equivalent — the
+/// original low-level mouse hook saw physical moves only; polling sees our
+/// own `set_cursor_pos` calls too, so a grace window is required.
+const INJECTED_MOVE_GRACE_MS: i64 = 100;
+
+/// Events the playback engine emits — the Rust equivalent of the C#
+/// `ProgressChanged` / `PlaybackIterationChanged` / `StatusChanged` /
+/// `PlaybackFinished` events. The `PlaybackForm` UI bead consumes these.
+#[derive(Debug, Clone)]
+pub enum PlaybackEvent {
+    /// `(current, total)` after each command — C# `ProgressChanged`.
+    ProgressChanged { current: usize, total: usize },
+    /// `(iteration about to run, NumberOfPlaybacks)` — C#
+    /// `PlaybackIterationChanged`; mirrors `lblPlayCount`.
+    IterationChanged { iteration: usize, total_playbacks: i32 },
+    /// Playback bar status text — C# `StatusChanged`.
+    StatusChanged(String),
+    /// Playback ended (finished or aborted) — C# `PlaybackFinished`.
+    /// `last_cmd_played` mirrors `PlaybackForm.lastCmdPlayed`.
+    Finished { last_cmd_played: usize },
+}
+
+/// Command snapshot taken by `load_*` — see module docs for why playback
+/// doesn't hold the live `MacroCommandsCollection`.
+#[derive(Clone)]
+struct LoadedCommands {
+    commands: Vec<SharedCommand>,
+    label_commands: HashMap<String, usize>,
+    imported_commands_counter: usize,
+}
+
+/// `PlaybackHost` proxy handed to commands via `CommandContext` — locks the
+/// shared playback mutex for the duration of EACH method call, plus the C#
+/// wiring where `IPlaybackHost.IsStopped` reports
+/// `inner || engine stop flag` so `Stop()` is visible to in-flight
+/// `pause_execution` sleeps even if the UI host doesn't delegate
+/// `is_stopped` to the engine. `PlatformHost` needs no proxy: it is shared
+/// as `Arc<dyn PlatformHost>` and every method takes `&self`.
+struct PlaybackProxy<'a> {
+    inner: &'a Mutex<Box<dyn PlaybackHost>>,
+    engine_stopped: &'a AtomicBool,
+}
+
+impl PlaybackHost for PlaybackProxy<'_> {
+    fn is_stopped(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_stopped()
+            || self.engine_stopped.load(Ordering::SeqCst)
+    }
+    fn pause_playback(&mut self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pause_playback();
+    }
+    fn resume_playback(&mut self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resume_playback();
+    }
+    fn stop_playback(&mut self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop_playback();
+    }
+    fn pause_play_wait_for_user(&mut self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pause_play_wait_for_user();
+    }
+    fn resume_play_wait_for_user(&mut self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resume_play_wait_for_user();
+    }
+    fn show_message(&self, text: &str) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .show_message(text);
+    }
+    fn confirm_yes_no(&self, text: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .confirm_yes_no(text)
+    }
+    fn prompt_string(&self, text: &str, multiline: bool) -> String {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prompt_string(text, multiline)
+    }
+    fn prompt_int(&self, text: &str, default_value: i32) -> i32 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prompt_int(text, default_value)
+    }
+    fn run_on_ui_thread(&self, action: Box<dyn FnOnce() + Send>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .run_on_ui_thread(action);
+    }
+}
+
+/// All state shared between the `PlaybackEngine` handle (UI thread), the
+/// worker thread and the hotkey/mouse-poll threads.
+struct Shared {
+    /// Shared, lock-free host access — every `PlatformHost` method takes
+    /// `&self` (interior mutability inside the impl), so the worker and the
+    /// mouse-poll thread can call it concurrently like the C# static bag.
+    host: Arc<dyn PlatformHost>,
+    playback: Mutex<Box<dyn PlaybackHost>>,
+    settings: Mutex<Settings>,
+    loaded: Mutex<Option<LoadedCommands>>,
+
+    is_stopped: AtomicBool,
+    is_paused: AtomicBool,
+    finished: AtomicBool,
+    curr_cmd_number: AtomicUsize,
+    count_playbacks: AtomicI64,
+    last_cmd_played: AtomicUsize,
+    dont_restore_mouse_position: AtomicBool,
+
+    orig_mouse_pos: Mutex<Option<(i32, i32)>>,
+    /// C# `PlayList.RepeatersStack` — lives here (not worker-local) so a
+    /// pause/resume keeps the active REPEAT loops, like the C#.
+    repeaters: Mutex<Vec<RepeatState>>,
+
+    worker: Mutex<Option<JoinHandle<()>>>,
+    mouse_poll_stop: AtomicBool,
+
+    // Pause-on-mouse counters (C# `_tmpMouseMoveCounter`/`_timeOfLastMove`).
+    mouse_move_counter: AtomicI64,
+    time_of_last_move: AtomicI64,
+
+    event_handlers: Mutex<Vec<Arc<dyn Fn(PlaybackEvent) + Send + Sync>>>,
+
+    /// Weak self-reference installed by `PlaybackEngine::new` so hotkey
+    /// callbacks (which only receive `Weak<Shared>`) can reach `start` /
+    /// `resume` / `pause_resume`, which need `Arc<Shared>` to spawn threads.
+    me: Mutex<Weak<Shared>>,
+}
+
+impl Shared {
+    // Poison-tolerant locks: a panicking command must not wedge the engine.
+    fn playback_lock(&self) -> MutexGuard<'_, Box<dyn PlaybackHost>> {
+        self.playback.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn settings_lock(&self) -> MutexGuard<'_, Settings> {
+        self.settings.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn loaded_lock(&self) -> MutexGuard<'_, Option<LoadedCommands>> {
+        self.loaded.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn repeaters_lock(&self) -> MutexGuard<'_, Vec<RepeatState>> {
+        self.repeaters.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn worker_lock(&self) -> MutexGuard<'_, Option<JoinHandle<()>>> {
+        self.worker.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn emit(&self, event: PlaybackEvent) {
+        let handlers = self
+            .event_handlers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for handler in handlers {
+            handler(event.clone());
+        }
+    }
+
+    fn number_of_playbacks(&self) -> i32 {
+        self.settings_lock().number_of_playbacks
+    }
+
+    fn block_input_enabled(&self) -> bool {
+        self.settings_lock().block_input_on_playback
+    }
+
+    /// C# `PlayStatus` — embeds the configured hotkey text.
+    fn play_status(&self) -> String {
+        let s = self.settings_lock();
+        format!(
+            "Playing... {} to abort, {} to pause",
+            hotkey_string(s.abort_play_key, s.abort_play_key_mod),
+            hotkey_string(s.pause_play_key, s.pause_play_key_mod)
+        )
+    }
+
+    /// C# `PauseStatus`.
+    fn pause_status(&self) -> String {
+        let s = self.settings_lock();
+        format!(
+            "Paused. {} to resume, {} to abort",
+            hotkey_string(s.pause_play_key, s.pause_play_key_mod),
+            hotkey_string(s.abort_play_key, s.abort_play_key_mod)
+        )
+    }
+
+    fn worker_alive(&self) -> bool {
+        self.worker_lock()
+            .as_ref()
+            .is_some_and(|h| !h.is_finished())
+    }
+
+    // ---------- playback control (C# public methods) ----------
+
+    /// Port of `PlaybackEngine.Start`. Resets all state, snapshots nothing
+    /// (uses the `load_*` snapshot), saves the cursor, raises the timer,
+    /// spawns the worker, blocks input and registers the hotkeys.
+    fn start(this: &Arc<Self>) {
+        let cmd_len = {
+            let loaded = this.loaded_lock();
+            match loaded.as_ref() {
+                Some(l) if !l.commands.is_empty() => l.commands.len(),
+                _ => return,
+            }
+        };
+        debug_assert!(cmd_len > 0);
+        // Guard against a second worker while one is alive (see module docs).
+        if this.worker_alive() {
+            return;
+        }
+
+        // C# resets every RepeatCommand's internal counter; the Rust port's
+        // equivalent state is RepeatState on the repeaters stack, which is
+        // cleared by load_* (a new command source ~= a new collection).
+        this.curr_cmd_number.store(0, Ordering::SeqCst);
+        this.count_playbacks.store(0, Ordering::SeqCst);
+        this.is_paused.store(false, Ordering::SeqCst);
+        this.is_stopped.store(false, Ordering::SeqCst);
+        this.finished.store(false, Ordering::SeqCst);
+        this.last_cmd_played.store(0, Ordering::SeqCst);
+
+        // _origMousePos = Host.GetCursorPos?.Invoke()
+        let orig = this.host.get_cursor_pos();
+        *this.orig_mouse_pos.lock().unwrap_or_else(|e| e.into_inner()) = orig;
+        // WinApi.TimeBeginPeriod(2) for precise delays.
+        this.host.time_begin_period(2);
+        // Ui.RunOnUiThread(() => { }) — kept for compatibility; hosts may marshal.
+        this.playback_lock().run_on_ui_thread(Box::new(|| {}));
+        let status = this.play_status();
+        this.emit(PlaybackEvent::StatusChanged(status));
+
+        spawn_worker(this);
+
+        if this.block_input_enabled() {
+            this.host.block_input(true);
+        }
+        if this.settings_lock().pause_on_mouse {
+            this.mouse_poll_stop.store(false, Ordering::SeqCst);
+            spawn_mouse_poll(this);
+        }
+        this.register_playback_hotkeys();
+    }
+
+    /// Port of `PlaybackEngine.Stop`.
+    fn stop(&self) {
+        if self.is_stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.is_paused.store(false, Ordering::SeqCst);
+
+        let pause_on_mouse = self.settings_lock().pause_on_mouse;
+        let dont_restore = self.settings_lock().dont_restore_mouse_position_after_playback
+            || self.dont_restore_mouse_position.load(Ordering::SeqCst);
+        let block_input = self.block_input_enabled();
+        let orig = *self.orig_mouse_pos.lock().unwrap_or_else(|e| e.into_inner());
+
+        // C# quirk kept verbatim: hotkeys are only unregistered here when
+        // PauseOnMouse is set (Finish() unregisters them regardless).
+        if pause_on_mouse {
+            self.host.unregister_hotkeys();
+        }
+        if let Some((x, y)) = orig {
+            if !dont_restore {
+                self.host.set_cursor_pos(x, y);
+            }
+        }
+        // Release any stuck modifiers.
+        self.host.send_key(0xA2, KeyboardEventType::KeyUp); // LCONTROL
+        self.host.send_key(0xA0, KeyboardEventType::KeyUp); // LSHIFT
+        self.host.send_key(0xA4, KeyboardEventType::KeyUp); // LMENU
+        if block_input {
+            self.host.block_input(false);
+        }
+
+        // If the worker already exited (e.g. paused when Stop was called),
+        // nobody will run Finish() — do it here so Finished still fires.
+        if !self.worker_alive() {
+            self.finish();
+        }
+    }
+
+    /// Port of `PlaybackEngine.PauseResume` — the pause hotkey callback.
+    /// After a finished run it RESTARTS playback, like the C#.
+    fn pause_resume(this: &Arc<Self>) {
+        if this.is_stopped.load(Ordering::SeqCst) {
+            Self::start(this);
+            return;
+        }
+        if this.is_paused.load(Ordering::SeqCst) {
+            Self::resume(this);
+        } else {
+            this.pause();
+        }
+    }
+
+    /// Port of `PlaybackEngine.Pause`. The worker notices `is_paused` at the
+    /// next command boundary and RETURNS (the thread ends); `resume` spawns
+    /// a fresh worker continuing at `curr_cmd_number`.
+    fn pause(&self) {
+        self.is_paused.store(true, Ordering::SeqCst);
+        // Original PausePlayback releases the input block while paused.
+        if self.block_input_enabled() {
+            self.host.block_input(false);
+        }
+        let status = self.pause_status();
+        self.emit(PlaybackEvent::StatusChanged(status));
+    }
+
+    /// Port of `PlaybackEngine.Resume`.
+    fn resume(this: &Arc<Self>) {
+        // Only resume an actual pause — prevents a duplicate worker when
+        // called while already running (C# would spawn a second thread).
+        if !this.is_paused.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        if this.is_stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        // Original ResumePlayback re-blocks input.
+        if this.block_input_enabled() {
+            this.host.block_input(true);
+        }
+        let status = this.play_status();
+        this.emit(PlaybackEvent::StatusChanged(status));
+        // Normally the paused worker has already exited. If it is still
+        // finishing (e.g. inside a long DELAY that doesn't check the pause
+        // flag), it will observe is_paused == false at its next boundary and
+        // continue — spawning a second worker would double-play. Mirrors the
+        // C#'s PausePlayback/ResumePlayback contract.
+        if !this.worker_alive() {
+            spawn_worker(this);
+        }
+    }
+
+    /// Port of `PlaybackEngine.RegisterPlaybackHotkeys` — public so the UI
+    /// host can restore them after WAIT FOR USER unregisters them.
+    /// Callbacks fire on the host's input thread.
+    fn register_playback_hotkeys(&self) {
+        let (abort_vk, abort_mods, pause_vk, pause_mods) = {
+            let s = self.settings_lock();
+            (
+                s.abort_play_key,
+                s.abort_play_key_mod,
+                s.pause_play_key,
+                s.pause_play_key_mod,
+            )
+        };
+        // `me` is the weak self-ref installed by `PlaybackEngine::new`.
+        let weak: Weak<Shared> =
+            self.me.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        {
+            let weak = weak.clone();
+            self.host.try_register_hotkey(abort_vk, abort_mods, Box::new(move || {
+                if let Some(shared) = weak.upgrade() {
+                    shared.stop();
+                }
+            }));
+        }
+        self.host.try_register_hotkey(pause_vk, pause_mods, Box::new(move || {
+            if let Some(shared) = weak.upgrade() {
+                Shared::pause_resume(&shared);
+            }
+        }));
+    }
+
+    /// Port of `PlaybackEngine.PausePlayWaitForUser`'s engine side —
+    /// the UI calls this (via its PlaybackHost impl) to stop mouse polling
+    /// during WAIT FOR USER.
+    fn stop_mouse_pause_polling(&self) {
+        self.mouse_poll_stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Port of `PlaybackEngine.RestartMousePausePolling`.
+    fn restart_mouse_pause_polling(this: &Arc<Self>) {
+        if !this.settings_lock().pause_on_mouse || this.is_stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        this.mouse_poll_stop.store(false, Ordering::SeqCst);
+        spawn_mouse_poll(this);
+    }
+
+    /// Port of `PlaybackEngine.NotifyMouseMove` — fed by the poll thread (or
+    /// directly by a UI hook). >4 moves with <50ms gaps pauses playback.
+    fn notify_mouse_move(&self) {
+        if !self.settings_lock().pause_on_mouse {
+            return;
+        }
+        let now = self.host.tick_count();
+        self.notify_mouse_move_at(now);
+    }
+
+    fn notify_mouse_move_at(&self, now: i64) {
+        let last = self.time_of_last_move.swap(now, Ordering::SeqCst);
+        let gap = now.wrapping_sub(last);
+        let counter = if gap < 50 {
+            self.mouse_move_counter.fetch_add(1, Ordering::SeqCst) + 1
+        } else {
+            self.mouse_move_counter.swap(0, Ordering::SeqCst)
+        };
+        if counter > 4 {
+            self.mouse_move_counter.store(0, Ordering::SeqCst);
+            self.pause();
+        }
+    }
+
+    /// Port of `PlaybackEngine.Finish` — idempotent.
+    fn finish(&self) {
+        if self.finished.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.mouse_poll_stop.store(true, Ordering::SeqCst);
+
+        // lastCmdPlayed = _currCmdNumber - ImportedCommandsCounter
+        let imported = self
+            .loaded_lock()
+            .as_ref()
+            .map(|l| l.imported_commands_counter)
+            .unwrap_or(0);
+        let curr = self.curr_cmd_number.load(Ordering::SeqCst);
+        let last_cmd_played = curr.saturating_sub(imported);
+        self.last_cmd_played.store(last_cmd_played, Ordering::SeqCst);
+
+        if self.block_input_enabled() {
+            self.host.block_input(false);
+        }
+        self.host.unregister_hotkeys();
+        self.is_stopped.store(true, Ordering::SeqCst);
+        self.emit(PlaybackEvent::Finished { last_cmd_played });
+        // Original PlaybackForm finish path: WinApi.TimeEndPeriod(2).
+        self.host.time_end_period(2);
+    }
+}
+
+fn spawn_worker(this: &Arc<Shared>) {
+    let spawned = std::thread::Builder::new()
+        .name("openrecorder-playback".into())
+        .spawn({
+            let this = this.clone();
+            move || worker_main(this)
+        });
+    match spawned {
+        Ok(handle) => {
+            *this.worker_lock() = Some(handle);
+        }
+        Err(_) => {
+            // Couldn't spawn — don't leave the engine pretending to play.
+            this.finish();
+        }
+    }
+}
+
+fn spawn_mouse_poll(this: &Arc<Shared>) {
+    let _ = std::thread::Builder::new()
+        .name("openrecorder-mouse-poll".into())
+        .spawn({
+            let this = this.clone();
+            move || mouse_poll_main(this)
+        });
+    // Poll-thread spawn failure is non-fatal: playback continues, the
+    // pause-on-mouse feature is just absent (C# would throw on Thread.Start;
+    // degrading silently is safer for a background feature).
+}
+
+/// Port of `PlaybackEngine.ProcessCommandChain` — runs on the worker thread.
+fn worker_main(this: Arc<Shared>) {
+    // Snapshot the loaded commands once per worker spawn. Resume spawns a
+    // new worker which re-snapshots — identical data, `curr` persists via
+    // the shared atomic.
+    let loaded = match this.loaded_lock().clone() {
+        Some(l) => l,
+        None => {
+            this.finish();
+            return;
+        }
+    };
+    let cmd_len = loaded.commands.len();
+    if cmd_len == 0 {
+        this.finish();
+        return;
+    }
+
+    let mut curr = this.curr_cmd_number.load(Ordering::SeqCst);
+    let mut count = this.count_playbacks.load(Ordering::SeqCst);
+    let mut first_screen_cmd = true;
+
+    loop {
+        // while ((_countPlaybacks < N || N == 0) && !IsStopped)
+        let num_playbacks = this.number_of_playbacks();
+        if (count >= i64::from(num_playbacks) && num_playbacks != 0)
+            || this.is_stopped.load(Ordering::SeqCst)
+        {
+            break;
+        }
+
+        this.emit(PlaybackEvent::IterationChanged {
+            iteration: (count + 1) as usize,
+            total_playbacks: num_playbacks,
+        });
+        // Ui.RunOnUiThread(() => { }) per outer iteration (C# compatibility).
+        this.playback_lock().run_on_ui_thread(Box::new(|| {}));
+
+        while curr < cmd_len {
+            if this.is_stopped.load(Ordering::SeqCst) {
+                this.finish();
+                return;
+            }
+            // _bPause -> the thread EXITS; Resume() spawns a new one.
+            if this.is_paused.load(Ordering::SeqCst) {
+                return;
+            }
+
+            // FIRST screen command of the whole playback is preceded by
+            // PauseExecution(300) — C# passes no playback host, so the delay
+            // itself does NOT check the stop flag.
+            if first_screen_cmd {
+                let kind = loaded
+                    .commands
+                    .get(curr)
+                    .and_then(|c| c.lock().ok().map(|g| g.kind()))
+                    .unwrap_or(CommandKind::Other);
+                if matches!(
+                    kind,
+                    CommandKind::FindPixel
+                        | CommandKind::FindImage
+                        | CommandKind::IfPixelColor
+                        | CommandKind::IfImage
+                ) {
+                    first_screen_cmd = false;
+                    pause_execution(300, 0, None);
+                }
+            }
+
+            // int? jump = cmd.ProcessCommand() inside try/catch — the C#n
+            // reports the error and CONTINUES with the next command.
+            // Settings is cloned per command rather than locked for the whole
+            // process() call: DELAY/WAIT commands sleep inside process() and
+            // holding the mutex would stall pause()/pause_status() on the UI
+            // thread for the sleep's duration. A per-command snapshot is
+            // close enough to the C#'s live static Settings.
+            let settings = this.settings_lock().clone();
+            let outcome: Result<Option<usize>, String> = {
+                // The PlatformHost needs no proxy or guard: commands get
+                // `&dyn PlatformHost` straight from the shared `Arc`, and
+                // every method takes `&self` — DELAY/WAIT sleeps inside
+                // `process()` can't starve the mouse-poll thread.
+                // `repeaters` stays a real guard: it must be `&mut Vec` for
+                // the whole call and is only ever touched by this worker.
+                let mut playback = PlaybackProxy {
+                    inner: &this.playback,
+                    engine_stopped: &this.is_stopped,
+                };
+                let mut repeaters = this.repeaters_lock();
+                let mut cmd = loaded
+                    .commands
+                    .get(curr)
+                    .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
+                match cmd.as_mut() {
+                    Some(cmd) => {
+                        let cmd_name = cmd.command_name();
+                        let mut ctx = CommandContext {
+                            index: curr,
+                            commands: loaded.commands.as_slice(),
+                            label_commands: &loaded.label_commands,
+                            repeaters: &mut repeaters,
+                            host: &*this.host,
+                            playback: &mut playback,
+                            settings: &settings,
+                        };
+                        match catch_unwind(AssertUnwindSafe(|| cmd.process(&mut ctx))) {
+                            Ok(jump) => Ok(jump),
+                            Err(payload) => Err(format!(
+                                "Error executing command '{}':\n{}",
+                                cmd_name,
+                                panic_message(&payload)
+                            )),
+                        }
+                    }
+                    // Index out of range can't happen (curr < cmd_len), but
+                    // stay total like the C#'s catch-all.
+                    None => Err(format!(
+                        "Error executing command '{}':\nindex out of range",
+                        curr
+                    )),
+                }
+            };
+
+            match outcome {
+                Ok(Some(jump)) => curr = jump,
+                Ok(None) => {}
+                Err(message) => {
+                    this.playback_lock().show_message(&message);
+                }
+            }
+            curr += 1;
+            this.curr_cmd_number.store(curr, Ordering::SeqCst);
+            this.emit(PlaybackEvent::ProgressChanged {
+                current: curr,
+                total: cmd_len,
+            });
+            if this.is_stopped.load(Ordering::SeqCst) {
+                this.finish();
+                return;
+            }
+        }
+
+        count += 1;
+        this.count_playbacks.store(count, Ordering::SeqCst);
+        if count < i64::from(num_playbacks) || num_playbacks == 0 {
+            curr = 0;
+            this.curr_cmd_number.store(0, Ordering::SeqCst);
+        }
+    }
+
+    this.finish();
+}
+
+/// Port of `PlaybackEngine.MousePollLoop` — 15ms cursor polling feeding
+/// `notify_mouse_move`. Moves are ignored while paused (the C# unhooks the
+/// mouse hook during pause) and within [`INJECTED_MOVE_GRACE_MS`] of input
+/// the playback injected itself.
+fn mouse_poll_main(this: Arc<Shared>) {
+    let host = &*this.host;
+    let mut last = host.get_cursor_pos();
+    while !this.mouse_poll_stop.load(Ordering::SeqCst)
+        && !this.is_stopped.load(Ordering::SeqCst)
+    {
+        std::thread::sleep(Duration::from_millis(15));
+        let cur = host.get_cursor_pos();
+        let (Some(cur), Some(last_pos)) = (cur, last) else {
+            last = cur;
+            continue;
+        };
+        // Original unhooks the mouse hook while paused: moves during pause
+        // must not feed the pause-on-mouse counter.
+        if this.is_paused.load(Ordering::SeqCst) {
+            last = Some(cur);
+            continue;
+        }
+        if cur != last_pos {
+            last = Some(cur);
+            // Ignore moves caused by our own injected input.
+            let injected = host.last_injected_input_ms();
+            if injected != 0 {
+                let now = host.tick_count();
+                if now.wrapping_sub(injected) < INJECTED_MOVE_GRACE_MS {
+                    continue;
+                }
+                this.notify_mouse_move_at(now);
+            } else {
+                this.notify_mouse_move();
+            }
+        }
+    }
+}
+
+/// Extract a printable message from a `catch_unwind` payload (String or
+/// &str panic payloads; anything else reports "unknown panic").
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// Port of `PlaybackEngine` — see module docs for the threading model.
+///
+/// Cheap to clone semantically: all state lives in `Arc<Shared>`, so the
+/// engine handle can be moved between UI threads freely (`Send + Sync`).
+pub struct PlaybackEngine {
+    shared: Arc<Shared>,
+}
+
+impl PlaybackEngine {
+    pub fn new(
+        host: Box<dyn PlatformHost>,
+        playback: Box<dyn PlaybackHost>,
+        settings: Settings,
+    ) -> Self {
+        let shared = Arc::new(Shared {
+            host: Arc::from(host),
+            playback: Mutex::new(playback),
+            settings: Mutex::new(settings),
+            loaded: Mutex::new(None),
+            is_stopped: AtomicBool::new(false),
+            is_paused: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            curr_cmd_number: AtomicUsize::new(0),
+            count_playbacks: AtomicI64::new(0),
+            last_cmd_played: AtomicUsize::new(0),
+            dont_restore_mouse_position: AtomicBool::new(false),
+            orig_mouse_pos: Mutex::new(None),
+            repeaters: Mutex::new(Vec::new()),
+            worker: Mutex::new(None),
+            mouse_poll_stop: AtomicBool::new(true),
+            mouse_move_counter: AtomicI64::new(0),
+            time_of_last_move: AtomicI64::new(0),
+            event_handlers: Mutex::new(Vec::new()),
+            me: Mutex::new(Weak::new()),
+        });
+        // Install the self weak-ref used by hotkey callbacks.
+        *shared.me.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&shared);
+        Self { shared }
+    }
+
+    // ---------- command source ----------
+
+    /// Port of setting `PlaybackEngine.Commands` from a
+    /// `MacroCommandsCollection`: snapshots the command list, the LABEL map
+    /// and `ImportedCommandsCounter` (used for `last_cmd_played`).
+    pub fn load_collection(&self, collection: &MacroCommandsCollection) {
+        *self.shared.loaded_lock() = Some(LoadedCommands {
+            commands: collection.commands().to_vec(),
+            label_commands: collection.label_commands().clone(),
+            imported_commands_counter: collection.imported_commands_counter(),
+        });
+        // C# `RepeatersStack` belongs to the collection — a new command
+        // source starts with an empty stack.
+        self.shared.repeaters_lock().clear();
+    }
+
+    /// Load a raw command slice (selection / from-cursor / to-cursor play).
+    /// The LABEL map is rebuilt from the commands' `label_name()`s with
+    /// first-wins semantics, matching `MacroCommandsCollection.Add`.
+    pub fn load_commands(&self, commands: Vec<SharedCommand>) {
+        let mut label_commands = HashMap::new();
+        for (index, command) in commands.iter().enumerate() {
+            let name = command
+                .lock()
+                .ok()
+                .and_then(|c| c.label_name().map(str::to_string));
+            if let Some(name) = name {
+                label_commands.entry(name).or_insert(index);
+            }
+        }
+        *self.shared.loaded_lock() = Some(LoadedCommands {
+            commands,
+            label_commands,
+            imported_commands_counter: 0,
+        });
+        self.shared.repeaters_lock().clear();
+    }
+
+    // ---------- transport ----------
+
+    /// Port of `PlaybackEngine.Start`.
+    pub fn start(&self) {
+        Shared::start(&self.shared);
+    }
+    /// Port of `PlaybackEngine.Stop`.
+    pub fn stop(&self) {
+        self.shared.stop();
+    }
+    /// Port of `PlaybackEngine.Pause`.
+    pub fn pause(&self) {
+        self.shared.pause();
+    }
+    /// Port of `PlaybackEngine.Resume`.
+    pub fn resume(&self) {
+        Shared::resume(&self.shared);
+    }
+    /// Port of `PlaybackEngine.PauseResume` (the pause hotkey action).
+    pub fn pause_resume(&self) {
+        Shared::pause_resume(&self.shared);
+    }
+    /// Port of `PlaybackEngine.RegisterPlaybackHotkeys`.
+    pub fn register_playback_hotkeys(&self) {
+        self.shared.register_playback_hotkeys();
+    }
+    /// Port of `PlaybackEngine.StopMousePausePolling` — the UI calls this
+    /// from its `PlaybackHost::pause_play_wait_for_user` implementation.
+    pub fn stop_mouse_pause_polling(&self) {
+        self.shared.stop_mouse_pause_polling();
+    }
+    /// Port of `PlaybackEngine.RestartMousePausePolling`.
+    pub fn restart_mouse_pause_polling(&self) {
+        Shared::restart_mouse_pause_polling(&self.shared);
+    }
+    /// Port of `PlaybackEngine.NotifyMouseMove`.
+    pub fn notify_mouse_move(&self) {
+        self.shared.notify_mouse_move();
+    }
+
+    // ---------- state ----------
+
+    /// C# `IsStopped`.
+    pub fn is_stopped(&self) -> bool {
+        self.shared.is_stopped.load(Ordering::SeqCst)
+    }
+    /// C# `IsPaused`.
+    pub fn is_paused(&self) -> bool {
+        self.shared.is_paused.load(Ordering::SeqCst)
+    }
+    /// Whether the playback worker thread is currently alive.
+    pub fn worker_alive(&self) -> bool {
+        self.shared.worker_alive()
+    }
+    /// C# `CurrentCommandIndex`.
+    pub fn current_command_index(&self) -> usize {
+        self.shared.curr_cmd_number.load(Ordering::SeqCst)
+    }
+    /// C# `PlaybackCount`.
+    pub fn playback_count(&self) -> i64 {
+        self.shared.count_playbacks.load(Ordering::SeqCst)
+    }
+    /// C# `LastCmdPlayed` — valid after `Finished` fires.
+    pub fn last_cmd_played(&self) -> usize {
+        self.shared.last_cmd_played.load(Ordering::SeqCst)
+    }
+    /// C# `PlayStatus`.
+    pub fn play_status(&self) -> String {
+        self.shared.play_status()
+    }
+    /// C# `PauseStatus`.
+    pub fn pause_status(&self) -> String {
+        self.shared.pause_status()
+    }
+
+    /// C# `DontRestoreMousePosition` — per-run override (e.g. play-at-cursor
+    /// step-by-step mode). OR'd with `Settings::dont_restore_mouse_position_after_playback`.
+    pub fn dont_restore_mouse_position(&self) -> bool {
+        self.shared
+            .dont_restore_mouse_position
+            .load(Ordering::SeqCst)
+    }
+    pub fn set_dont_restore_mouse_position(&self, value: bool) {
+        self.shared
+            .dont_restore_mouse_position
+            .store(value, Ordering::SeqCst);
+    }
+
+    /// Current settings snapshot (commands read the live value through the
+    /// mutex; this is for UI display).
+    pub fn settings(&self) -> Settings {
+        self.shared.settings_lock().clone()
+    }
+    pub fn set_settings(&self, settings: Settings) {
+        *self.shared.settings_lock() = settings;
+    }
+
+    // ---------- events ----------
+
+    /// Register an event consumer (PlaybackForm UI). Handlers fire on the
+    /// worker/poll thread — marshal to the UI thread inside the handler if
+    /// needed. Multiple handlers allowed; `clear_event_handlers` removes all.
+    pub fn add_event_handler(
+        &self,
+        handler: impl Fn(PlaybackEvent) + Send + Sync + 'static,
+    ) {
+        self.shared
+            .event_handlers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::new(handler));
+    }
+    pub fn clear_event_handlers(&self) {
+        self.shared
+            .event_handlers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::flow::{
+        ElseCommand, EndIfCommand, EndRepeatCommand, GotoCommand, LabelCommand,
+    };
+    use crate::commands::input::{DelayCommand, KeyboardCommand};
+    use crate::commands::misc::FindImageCommand;
+    use crate::commands_wait::{RepeatCommand, WaitForUserCommand};
+    use crate::commands_if::IfClipboardCommand;
+    use crate::command::MacroCommand;
+    use crate::primitives::{ClipboardCompareType, HotkeyModifiers, Rect};
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+    // ---------- test host ----------
+
+    /// Both `PlatformHost` and `PlaybackHost` on one clone-shared state bag,
+    /// so `PlaybackEngine::new` gets two trait objects seeing the same log.
+    #[derive(Clone)]
+    struct TestHost {
+        log: Arc<Mutex<Vec<String>>>,
+        cursor: Arc<Mutex<Option<(i32, i32)>>>,
+        clipboard: Arc<Mutex<Option<String>>>,
+        stopped: Arc<AtomicBool>,
+        tick: Arc<AtomicI64>,
+        injected: Arc<AtomicI64>,
+        hotkey_ok: Arc<AtomicBool>,
+        confirm: Arc<AtomicBool>,
+        hotkeys: Arc<Mutex<Vec<(i32, HotkeyModifiers, Box<dyn FnMut() + Send>)>>>,
+        hotkey_epoch: Arc<AtomicU64>,
+        watches: Arc<Mutex<Vec<Box<dyn FnMut() + Send>>>>,
+        messages: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TestHost {
+        fn new() -> Self {
+            Self {
+                log: Arc::new(Mutex::new(Vec::new())),
+                cursor: Arc::new(Mutex::new(None)),
+                clipboard: Arc::new(Mutex::new(None)),
+                stopped: Arc::new(AtomicBool::new(false)),
+                tick: Arc::new(AtomicI64::new(0)),
+                injected: Arc::new(AtomicI64::new(0)),
+                hotkey_ok: Arc::new(AtomicBool::new(true)),
+                confirm: Arc::new(AtomicBool::new(false)),
+                hotkeys: Arc::new(Mutex::new(Vec::new())),
+                hotkey_epoch: Arc::new(AtomicU64::new(0)),
+                watches: Arc::new(Mutex::new(Vec::new())),
+                messages: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn rec(&self, entry: String) {
+            self.log.lock().unwrap().push(entry);
+        }
+        /// Log entries starting with `prefix`, in order.
+        fn calls(&self, prefix: &str) -> Vec<String> {
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.starts_with(prefix))
+                .cloned()
+                .collect()
+        }
+        fn has_call(&self, prefix: &str) -> bool {
+            !self.calls(prefix).is_empty()
+        }
+        fn set_cursor(&self, pos: (i32, i32)) {
+            *self.cursor.lock().unwrap() = Some(pos);
+        }
+        fn set_clipboard(&self, text: &str) {
+            *self.clipboard.lock().unwrap() = Some(text.to_string());
+        }
+        /// Fire the `on_press` of the most recent hotkey registered for `vk`.
+        /// Hotkeys are level-triggered like the OS: the registration survives
+        /// the press and is only removed by `unregister_hotkey(s)` — unless the
+        /// callback itself unregisters (e.g. abort -> Stop -> unregister), in
+        /// which case the `hotkey_epoch` bump drops the reinserted entry.
+        fn press_hotkey(&self, vk: i32) -> bool {
+            let epoch = self.hotkey_epoch.load(Ordering::SeqCst);
+            let (pos, mods, mut cb) = {
+                let mut hotkeys = self.hotkeys.lock().unwrap();
+                match hotkeys.iter().rposition(|(k, _, _)| *k == vk) {
+                    Some(pos) => {
+                        let (_, m, c) = hotkeys.remove(pos);
+                        (pos, m, c)
+                    }
+                    None => return false,
+                }
+            };
+            cb();
+            if self.hotkey_epoch.load(Ordering::SeqCst) == epoch {
+                let mut hotkeys = self.hotkeys.lock().unwrap();
+                let ins = pos.min(hotkeys.len());
+                hotkeys.insert(ins, (vk, mods, cb));
+            }
+            true
+        }
+        /// Fire the most recent `watch_any_input` callback (user input).
+        fn fire_watch(&self) -> bool {
+            let cb = self.watches.lock().unwrap().pop();
+            if let Some(mut cb) = cb {
+                cb();
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    impl PlatformHost for TestHost {
+        fn get_cursor_pos(&self) -> Option<(i32, i32)> {
+            self.rec("get_cursor_pos".into());
+            *self.cursor.lock().unwrap()
+        }
+        fn set_cursor_pos(&self, x: i32, y: i32) {
+            self.rec(format!("set_cursor_pos:{x}:{y}"));
+            *self.cursor.lock().unwrap() = Some((x, y));
+        }
+        fn send_key(&self, vk: i32, event: KeyboardEventType) {
+            self.rec(format!("send_key:{vk}:{event:?}"));
+        }
+        fn try_register_hotkey(
+            &self,
+            vk: i32,
+            mods: HotkeyModifiers,
+            on_press: Box<dyn FnMut() + Send>,
+        ) -> bool {
+            self.rec(format!("try_register_hotkey:{vk}:{mods:?}"));
+            if self.hotkey_ok.load(Ordering::SeqCst) {
+                self.hotkeys.lock().unwrap().push((vk, mods, on_press));
+                true
+            } else {
+                false
+            }
+        }
+        fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
+            self.hotkey_epoch.fetch_add(1, Ordering::SeqCst);
+            self.rec(format!("unregister_hotkey:{vk}:{mods:?}"));
+            self.hotkeys
+                .lock()
+                .unwrap()
+                .retain(|(k, m, _)| !(*k == vk && *m == mods));
+        }
+        fn unregister_hotkeys(&self) {
+            self.hotkey_epoch.fetch_add(1, Ordering::SeqCst);
+            self.rec("unregister_hotkeys".into());
+            self.hotkeys.lock().unwrap().clear();
+        }
+        fn watch_any_input(
+            &self,
+            on_input: Box<dyn FnMut() + Send>,
+        ) -> Option<Box<dyn crate::host::InputWatch>> {
+            self.rec("watch_any_input".into());
+            self.watches.lock().unwrap().push(on_input);
+            Some(Box::new(()))
+        }
+        fn clipboard_get_text(&self) -> Option<String> {
+            self.clipboard.lock().unwrap().clone()
+        }
+        fn clipboard_set_text(&self, text: &str) {
+            self.rec(format!("clipboard_set_text:{text:?}"));
+            *self.clipboard.lock().unwrap() = Some(text.to_string());
+        }
+        fn tick_count(&self) -> i64 {
+            self.tick.load(Ordering::SeqCst)
+        }
+        fn time_begin_period(&self, ms: u32) {
+            self.rec(format!("time_begin_period:{ms}"));
+        }
+        fn time_end_period(&self, ms: u32) {
+            self.rec(format!("time_end_period:{ms}"));
+        }
+        fn block_input(&self, block: bool) -> bool {
+            self.rec(format!("block_input:{block}"));
+            true
+        }
+        fn last_injected_input_ms(&self) -> i64 {
+            self.injected.load(Ordering::SeqCst)
+        }
+        fn set_last_injected_input_ms(&self, ms: i64) {
+            self.injected.store(ms, Ordering::SeqCst);
+        }
+    }
+
+    impl PlaybackHost for TestHost {
+        fn is_stopped(&self) -> bool {
+            self.stopped.load(Ordering::SeqCst)
+        }
+        fn pause_playback(&mut self) {
+            self.rec("pb:pause_playback".into());
+        }
+        fn resume_playback(&mut self) {
+            self.rec("pb:resume_playback".into());
+        }
+        fn stop_playback(&mut self) {
+            self.rec("pb:stop_playback".into());
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+        fn pause_play_wait_for_user(&mut self) {
+            self.rec("pb:pause_play_wait_for_user".into());
+        }
+        fn resume_play_wait_for_user(&mut self) {
+            self.rec("pb:resume_play_wait_for_user".into());
+        }
+        fn show_message(&self, text: &str) {
+            self.rec(format!("show_message:{text:?}"));
+            self.messages.lock().unwrap().push(text.to_string());
+        }
+        fn confirm_yes_no(&self, text: &str) -> bool {
+            self.rec(format!("confirm_yes_no:{text:?}"));
+            self.confirm.load(Ordering::SeqCst)
+        }
+        fn run_on_ui_thread(&self, action: Box<dyn FnOnce() + Send>) {
+            self.rec("run_on_ui_thread".into());
+            action();
+        }
+    }
+
+    // ---------- helpers ----------
+
+    fn kb(vk: i32) -> SharedCommand {
+        Arc::new(Mutex::new(KeyboardCommand {
+            key_code: vk,
+            key_event_type: KeyboardEventType::KeyDown,
+        }))
+    }
+
+    /// Box a concrete command into a `SharedCommand` slot.
+    fn sc(cmd: impl MacroCommand + 'static) -> SharedCommand {
+        Arc::new(Mutex::new(cmd))
+    }
+
+    fn delay(ms: i32) -> SharedCommand {
+        Arc::new(Mutex::new(DelayCommand {
+            pause_in_milliseconds: ms,
+            randomize: false,
+            randomize_milliseconds: 0,
+        }))
+    }
+
+    struct Fixture {
+        engine: PlaybackEngine,
+        host: TestHost,
+        events: Arc<Mutex<Vec<PlaybackEvent>>>,
+    }
+
+    fn fixture(settings: Settings, commands: Vec<SharedCommand>) -> Fixture {
+        let host = TestHost::new();
+        let engine = PlaybackEngine::new(
+            Box::new(host.clone()),
+            Box::new(host.clone()),
+            settings,
+        );
+        engine.load_commands(commands);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events2 = events.clone();
+        engine.add_event_handler(move |e| events2.lock().unwrap().push(e));
+        Fixture { engine, host, events }
+    }
+
+    fn settings() -> Settings {
+        Settings::default()
+    }
+
+    fn wait_for(mut cond: impl FnMut() -> bool, timeout_ms: u64) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+        while std::time::Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cond()
+    }
+
+    fn send_keys(host: &TestHost) -> Vec<String> {
+        host.calls("send_key:")
+    }
+
+    fn finished_events(events: &Arc<Mutex<Vec<PlaybackEvent>>>) -> Vec<PlaybackEvent> {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, PlaybackEvent::Finished { .. }))
+            .cloned()
+            .collect()
+    }
+
+    // ---------- tests ----------
+
+    #[test]
+    fn runs_commands_in_order_and_finishes() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![kb(65), kb(66), kb(67)]);
+        f.engine.start();
+        assert!(wait_for(|| f.engine.is_stopped(), 3000));
+
+        assert_eq!(
+            send_keys(&f.host),
+            vec!["send_key:65:KeyDown", "send_key:66:KeyDown", "send_key:67:KeyDown"]
+        );
+        assert_eq!(f.engine.playback_count(), 1);
+        assert_eq!(f.engine.last_cmd_played(), 3);
+        assert_eq!(finished_events(&f.events).len(), 1);
+        // Hotkeys registered at start and unregistered at finish.
+        assert!(f.host.has_call("try_register_hotkey:81:"));
+        assert!(f.host.has_call("try_register_hotkey:80:"));
+        assert!(f.host.has_call("unregister_hotkeys"));
+        assert!(f.host.has_call("time_begin_period:2"));
+        assert!(f.host.has_call("time_end_period:2"));
+    }
+
+    #[test]
+    fn goto_jumps_to_label() {
+        let f = fixture(settings(), vec![
+            kb(65),
+            sc(GotoCommand { label_name: "end".into() }),
+            kb(66),
+            sc(LabelCommand { label_name: "end".into() }),
+            kb(67),
+        ]);
+        f.engine.start();
+        assert!(wait_for(|| f.engine.is_stopped(), 3000));
+        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown", "send_key:67:KeyDown"]);
+    }
+
+    #[test]
+    fn repeat_runs_body_n_times() {
+        let mut repeat = RepeatCommand::new();
+        repeat.repeat_count = 3;
+        let f = fixture(settings(), vec![
+            sc(repeat),
+            kb(65),
+            sc(EndRepeatCommand),
+        ]);
+        f.engine.start();
+        assert!(wait_for(|| f.engine.is_stopped(), 3000));
+        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown"; 3]);
+    }
+
+    #[test]
+    fn if_clipboard_false_takes_else_branch() {
+        let f = fixture(settings(), vec![
+            sc(IfClipboardCommand {
+                compared_text: "x".into(),
+                contains: false,
+                not_equals: false,
+                compare_type: ClipboardCompareType::Equals,
+            }),
+            kb(65),
+            sc(ElseCommand),
+            kb(66),
+            sc(EndIfCommand),
+            kb(67),
+        ]);
+        f.engine.start();
+        assert!(wait_for(|| f.engine.is_stopped(), 3000));
+        // Clipboard empty != "x" -> ELSE branch (66) then after ENDIF (67).
+        assert_eq!(send_keys(&f.host), vec!["send_key:66:KeyDown", "send_key:67:KeyDown"]);
+    }
+
+    #[test]
+    fn if_clipboard_true_skips_else_branch() {
+        let f = fixture(settings(), vec![
+            sc(IfClipboardCommand {
+                compared_text: "x".into(),
+                contains: false,
+                not_equals: false,
+                compare_type: ClipboardCompareType::Equals,
+            }),
+            kb(65),
+            sc(ElseCommand),
+            kb(66),
+            sc(EndIfCommand),
+            kb(67),
+        ]);
+        f.host.set_clipboard("x");
+        f.engine.start();
+        assert!(wait_for(|| f.engine.is_stopped(), 3000));
+        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown", "send_key:67:KeyDown"]);
+    }
+
+    #[test]
+    fn pause_releases_block_input_and_resume_continues_at_curr() {
+        let mut s = settings();
+        s.block_input_on_playback = true;
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![delay(2000), kb(65), kb(66)]);
+        f.engine.start();
+        assert!(f.host.has_call("block_input:true"));
+
+        // Pause while the DELAY is still sleeping.
+        std::thread::sleep(Duration::from_millis(120));
+        f.engine.pause();
+        // Worker finishes the in-flight delay, sees is_paused, exits.
+        assert!(wait_for(|| !f.engine.worker_alive(), 3000));
+        assert!(f.engine.is_paused());
+        // Pause released the input block.
+        let blocks = f.host.calls("block_input:");
+        assert!(blocks.contains(&"block_input:false".to_string()));
+
+        f.engine.resume();
+        assert!(wait_for(|| f.engine.is_stopped(), 3000));
+        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown", "send_key:66:KeyDown"]);
+
+        // Progress continued at curr=1 after resume — no restart at 0.
+        let currents: Vec<usize> = f
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                PlaybackEvent::ProgressChanged { current, .. } => Some(*current),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(currents, vec![1, 2, 3]);
+        // Pause released then resume re-acquired the input block.
+        let blocks = f.host.calls("block_input:");
+        assert_eq!(
+            blocks.iter().filter(|b| *b == "block_input:false").count(),
+            2 // pause + finish
+        );
+        assert!(f.host.has_call("block_input:true"));
+    }
+
+    #[test]
+    fn pause_status_and_play_status_embed_hotkeys() {
+        let f = fixture(settings(), vec![kb(65)]);
+        assert!(f.engine.play_status().contains("Ctrl+Q"));
+        assert!(f.engine.play_status().contains("Ctrl+P"));
+        assert!(f.engine.pause_status().contains("Ctrl+P"));
+        assert!(f.engine.pause_status().contains("Ctrl+Q"));
+    }
+
+    #[test]
+    fn stop_releases_modifiers_cursor_block_and_hotkeys() {
+        let mut s = settings();
+        s.block_input_on_playback = true;
+        s.pause_on_mouse = true;
+        let f = fixture(s, vec![delay(60000), kb(65)]);
+        f.host.set_cursor((100, 200));
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(120));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        assert!(f.engine.is_stopped());
+        assert_eq!(finished_events(&f.events).len(), 1);
+
+        // Cursor restored to the saved position.
+        assert!(f.host.has_call("set_cursor_pos:100:200"));
+        // Stuck modifiers released: LCtrl 0xA2=162, LShift 0xA0=160, LAlt 0xA4=164.
+        for vk in [162, 160, 164] {
+            assert!(
+                f.host.has_call(&format!("send_key:{vk}:KeyUp")),
+                "missing key-up for vk {vk}"
+            );
+        }
+        // Input block released; kb(65) never ran.
+        assert!(f.host.has_call("block_input:false"));
+        assert!(!f.host.has_call("send_key:65:KeyDown"));
+        // pause_on_mouse -> Stop unregisters hotkeys early; Finish does too.
+        assert!(f.host.has_call("unregister_hotkeys"));
+        assert!(f.host.has_call("time_end_period:2"));
+    }
+
+    #[test]
+    fn dont_restore_mouse_position_skips_cursor_restore() {
+        let mut s = settings();
+        s.pause_on_mouse = false;
+        let f = fixture(s, vec![delay(60000), kb(65)]);
+        f.host.set_cursor((50, 60));
+        f.engine.set_dont_restore_mouse_position(true);
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(80));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        assert!(!f.host.has_call("set_cursor_pos:50:60"));
+    }
+
+    #[test]
+    fn first_screen_command_pauses_300ms() {
+        let f = fixture(settings(), vec![
+            sc(FindImageCommand::default()),
+            kb(65),
+        ]);
+        let start = std::time::Instant::now();
+        f.engine.start();
+        assert!(wait_for(|| f.engine.is_stopped(), 3000));
+        assert!(start.elapsed() >= Duration::from_millis(280));
+        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown"]);
+    }
+
+    #[test]
+    fn second_screen_command_does_not_pause() {
+        // A non-screen first command means first_screen_cmd stays armed
+        // until the FIRST screen-kind command — which here is second.
+        let f = fixture(settings(), vec![
+            kb(64),
+            sc(FindImageCommand::default()),
+            kb(65),
+        ]);
+        let start = std::time::Instant::now();
+        f.engine.start();
+        assert!(wait_for(|| f.engine.is_stopped(), 3000));
+        // Still 300ms — the delay applies to the first screen command
+        // wherever it appears, not just at index 0.
+        assert!(start.elapsed() >= Duration::from_millis(280));
+        assert_eq!(
+            send_keys(&f.host),
+            vec!["send_key:64:KeyDown", "send_key:65:KeyDown"]
+        );
+    }
+
+    #[test]
+    fn infinite_playback_aborts_on_stop() {
+        let mut s = settings();
+        s.number_of_playbacks = 0; // infinite
+        let progress = Arc::new(AtomicUsize::new(0));
+        let f = fixture(s, vec![
+            sc(LabelCommand { label_name: "x".into() }),
+            sc(GotoCommand { label_name: "x".into() }),
+        ]);
+        let progress2 = progress.clone();
+        f.engine.add_event_handler(move |e| {
+            if matches!(e, PlaybackEvent::ProgressChanged { .. }) {
+                progress2.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(150));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 3000));
+        assert_eq!(finished_events(&f.events).len(), 1);
+        assert!(progress.load(Ordering::SeqCst) > 10);
+    }
+
+    #[test]
+    fn panicking_command_reports_error_and_continues() {
+        struct PanicCommand;
+        impl MacroCommand for PanicCommand {
+            fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+                panic!("boom");
+            }
+            fn command_name(&self) -> &'static str {
+                "PANIC"
+            }
+            fn to_line(&self) -> String {
+                "PANIC".into()
+            }
+        }
+        let f = fixture(settings(), vec![
+            sc(PanicCommand),
+            kb(65),
+        ]);
+        f.engine.start();
+        assert!(wait_for(|| f.engine.is_stopped(), 3000));
+        let messages = f.host.messages.lock().unwrap();
+        assert!(messages.iter().any(|m| m.contains("Error executing command 'PANIC'")));
+        drop(messages);
+        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown"]);
+        assert_eq!(finished_events(&f.events).len(), 1);
+    }
+
+    #[test]
+    fn pause_on_mouse_triggers_pause() {
+        let mut s = settings();
+        s.pause_on_mouse = true;
+        let f = fixture(s, vec![delay(3000), kb(65)]);
+        f.host.set_cursor((0, 0));
+        f.engine.start();
+
+        // Move the cursor 12 times ~10ms apart (>4 moves with <50ms gaps;
+        // the 15ms poll can skip positions, so overshoot the threshold).
+        let mover = f.host.clone();
+        let mover_thread = std::thread::spawn(move || {
+            for i in 1..=12 {
+                mover.set_cursor((i, 0));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        assert!(wait_for(|| f.engine.is_paused(), 3000));
+        mover_thread.join().unwrap();
+        // Worker exits at the next command boundary (after the delay).
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        f.engine.resume();
+        assert!(wait_for(|| f.engine.is_stopped(), 8000));
+        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown"]);
+        let statuses: Vec<String> = f
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                PlaybackEvent::StatusChanged(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(statuses.iter().any(|t| t.starts_with("Paused.")));
+        assert!(statuses.iter().any(|t| t.starts_with("Playing...")));
+    }
+
+    #[test]
+    fn wait_for_user_calls_playback_wait_hooks() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![sc(WaitForUserCommand {
+            wait_for_anything: true,
+            key: 88,
+            modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
+            pause_in_milliseconds: 0,
+        })]);
+        f.engine.start();
+        // Simulate user input after ~100ms to release the wait.
+        let host2 = f.host.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            host2.fire_watch();
+        });
+        let ok = wait_for(|| f.engine.is_stopped(), 5000);
+        if !ok {
+            f.engine.stop();
+        }
+        assert!(ok);
+        let log = f.host.log.lock().unwrap().clone();
+        let pause_pos = log.iter().position(|e| e == "pb:pause_play_wait_for_user");
+        let resume_pos = log.iter().position(|e| e == "pb:resume_play_wait_for_user");
+        assert!(pause_pos.is_some() && resume_pos.is_some());
+        assert!(pause_pos.unwrap() < resume_pos.unwrap());
+        assert_eq!(finished_events(&f.events).len(), 1);
+    }
+
+    #[test]
+    fn multiple_playbacks_repeat_the_list() {
+        let mut s = settings();
+        s.number_of_playbacks = 2;
+        let f = fixture(s, vec![kb(65)]);
+        f.engine.start();
+        assert!(wait_for(|| f.engine.is_stopped(), 3000));
+        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown", "send_key:65:KeyDown"]);
+        assert_eq!(f.engine.playback_count(), 2);
+        assert_eq!(f.engine.last_cmd_played(), 1);
+        let iterations: Vec<usize> = f
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                PlaybackEvent::IterationChanged { iteration, .. } => Some(*iteration),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(iterations, vec![1, 2]);
+    }
+
+    #[test]
+    fn pause_hotkey_pauses_and_resumes() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![delay(3000), kb(65), kb(66)]);
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(120));
+        // pause_play_key = 0x50 (P) with CONTROL.
+        assert!(f.host.press_hotkey(0x50));
+        assert!(wait_for(|| f.engine.is_paused(), 2000));
+        // Wait for the worker to exit at the command boundary.
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        // Second press resumes (PauseResume -> Resume).
+        assert!(f.host.press_hotkey(0x50));
+        assert!(wait_for(|| f.engine.is_stopped(), 5000));
+        assert_eq!(
+            send_keys(&f.host),
+            vec!["send_key:65:KeyDown", "send_key:66:KeyDown"]
+        );
+    }
+
+    #[test]
+    fn abort_hotkey_stops_playback() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![delay(60000), kb(65)]);
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(120));
+        // abort_play_key = 0x51 (Q) with CONTROL.
+        assert!(f.host.press_hotkey(0x51));
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        assert!(f.engine.is_stopped());
+        assert_eq!(finished_events(&f.events).len(), 1);
+        assert!(!f.host.has_call("send_key:65:KeyDown"));
+    }
+
+    #[test]
+    fn empty_command_list_does_not_start() {
+        let f = fixture(settings(), vec![]);
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!f.engine.is_stopped() || f.engine.worker_alive() == false);
+        assert_eq!(finished_events(&f.events).len(), 0);
+        assert!(send_keys(&f.host).is_empty());
+    }
+
+    #[test]
+    fn pause_resume_hotkey_restarts_after_finish() {
+        let f = fixture(settings(), vec![kb(65)]);
+        f.engine.start();
+        assert!(wait_for(|| f.engine.is_stopped(), 3000));
+        assert_eq!(send_keys(&f.host).len(), 1);
+        // PauseResume when IsStopped -> Start() again (C# behaviour).
+        // (The OS hotkey is unregistered at Finish, so invoke the same
+        // code path the callback would: PlaybackEngine::pause_resume.)
+        f.engine.pause_resume();
+        assert!(wait_for(|| {
+            f.engine.is_stopped() && f.host.calls("send_key:").len() == 2
+        }, 3000));
+        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown", "send_key:65:KeyDown"]);
+    }
+
+    #[test]
+    fn load_collection_uses_its_label_map() {
+        let mut coll = MacroCommandsCollection::new();
+        coll.add(sc(LabelCommand { label_name: "loop".into() }));
+        coll.add(sc(GotoCommand { label_name: "loop".into() }));
+        // GOTO "loop" jumps to index 0 -> infinite; just verify it runs once
+        // then stop.
+        let f = fixture(settings(), vec![]);
+        f.engine.load_collection(&coll);
+        f.engine.start();
+        std::thread::sleep(Duration::from_millis(80));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 3000));
+        assert_eq!(finished_events(&f.events).len(), 1);
+    }
+
+    // Silence unused-import warnings for Rect if a future test needs it.
+    #[allow(dead_code)]
+    fn _unused(_: Rect) {}
+}

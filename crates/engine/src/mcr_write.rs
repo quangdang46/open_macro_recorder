@@ -1,0 +1,625 @@
+//! `.mcr` / compiled-EXE **writer** — the `ToString()`-per-line
+//! serialization side of `MacroCommand.ReadCommandsFromFile`'s inverse
+//! (C# `MainForm.cs`/`MainWindow.axaml.cs` `foreach (var c in _commands)
+//! w.WriteLine(c.ToString())` and `CompileMacro.cs` `commands[i].ToString()
+//! + "\n"`).
+//!
+//! Every command's line text comes from [`MacroCommand::to_line`]; this
+//! module only owns the framing:
+//!
+//! * [`serialize_commands`] — one `to_line()` + `'\n'` per command. Newline
+//!   is always LF: the C# file-save path uses `StreamWriter.WriteLine`
+//!   (`Environment.NewLine`), but the fixture corpus is LF-only and the
+//!   compiled-EXE writer hardcodes `"\n"` (`CompileMacro.cs:53`), so LF is
+//!   the canonical port output on every platform.
+//! * [`serialize_commands_with_delay_prefixes`] — same, but a plain
+//!   `DELAY : <ms>` (no randomize, ms > 0) immediately followed by another
+//!   command folds into the recorder's `"<ms> : <line>"` prefix form, which
+//!   the parser reads back as `DelayCommand` + command.
+//! * [`write_commands_to_file`] — the `.mcr` save path.
+//! * [`CompiledExeSettings`] / [`parse_compiled_exe_trailer`] /
+//!   [`extract_compiled_exe_trailer`] / [`serialize_with_trailer`] — the
+//!   `abortkey=…;pausekey=…;hideplaybox=…;blockinput=…` trailer
+//!   (`CompileMacro.cs:53-64` writer, `MacroRunner/Program.cs` reader).
+//!
+//! Round-trip notes (intentional normalizations, all parse-equivalent):
+//! * `"500 : DELAY"` parses to `DelayCommand(500)` and serializes back as
+//!   `"DELAY : 500"` — the two source forms are not distinguished.
+//! * Blank/whitespace lines and unknown commands never reach the command
+//!   list, so they cannot be re-emitted.
+//! * Commands whose `to_line()` is lossy by design (e.g. `REPEAT`'s raw
+//!   `PromptText`, `SET CLIPBOARD`'s unescaped `" : "`) serialize the same
+//!   flawed text the C# `ToString()` produces.
+
+use std::io;
+use std::path::Path;
+
+use crate::command::SharedCommand;
+use crate::primitives::HotkeyModifiers;
+use crate::settings::Settings;
+
+/// Serialize commands to `.mcr` text: `to_line()` + `'\n'` per command,
+/// LF newlines (see module docs). Mirror of the C#
+/// `w.WriteLine(c.ToString())` loop.
+pub fn serialize_commands(commands: &[SharedCommand]) -> String {
+    let mut out = String::new();
+    for cmd in commands {
+        if let Ok(c) = cmd.lock() {
+            out.push_str(&c.to_line());
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// [`serialize_commands`] with the `<int> : ` delay-prefix form: a command
+/// reporting [`MacroCommand::delay_prefix_ms`] (plain `DELAY : <ms>`,
+/// ms > 0, no randomize) that is immediately followed by another command is
+/// written as `"<ms> : <next to_line>"` instead of two lines. A trailing or
+/// randomizing/zero delay keeps its own `DELAY : …` line.
+pub fn serialize_commands_with_delay_prefixes(commands: &[SharedCommand]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < commands.len() {
+        // The guard is dropped at the end of this statement so the `next`
+        // lock below can never deadlock on a duplicated SharedCommand.
+        let ms = commands[i].lock().ok().and_then(|c| c.delay_prefix_ms());
+        if let Some(ms) = ms {
+            if let Some(next) = commands.get(i + 1) {
+                if let Ok(n) = next.lock() {
+                    out.push_str(&format!("{ms} : {}\n", n.to_line()));
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if let Ok(c) = commands[i].lock() {
+            out.push_str(&c.to_line());
+            out.push('\n');
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Write `commands` to `path` as `.mcr` text — [`serialize_commands`]
+/// output verbatim (LF newlines, UTF-8, no BOM). Mirrors the C#
+/// `StreamWriter(path)` + `WriteLine` save; IO errors propagate.
+pub fn write_commands_to_file(
+    path: impl AsRef<Path>,
+    commands: &[SharedCommand],
+) -> io::Result<()> {
+    std::fs::write(path, serialize_commands(commands))
+}
+
+// ---------------------------------------------------------------------------
+// Compiled-EXE trailer (CompileMacro.cs writer / MacroRunner Program.cs reader)
+// ---------------------------------------------------------------------------
+
+/// Settings trailer appended after the command lines when compiling a macro
+/// to a standalone EXE — `CompileMacro.cs:53-64`:
+/// `abortkey=N;abortkeymod=N;pausekey=N;pausekeymod=N;hideplaybox=0|1;blockinput=0|1`
+/// (no trailing newline; the runner finds it as the last line starting with
+/// `"abortkey="`). Field names mirror [`Settings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledExeSettings {
+    /// `abortkey` — VK code that aborts playback.
+    pub abort_play_key: i32,
+    pub abort_play_key_mod: HotkeyModifiers,
+    /// `pausekey` — VK code that pauses/resumes playback.
+    pub pause_play_key: i32,
+    pub pause_play_key_mod: HotkeyModifiers,
+    /// `hideplaybox` — hide the playback progress window.
+    pub hide_play_wnd: bool,
+    /// `blockinput` — block user input during playback.
+    pub block_input_on_playback: bool,
+}
+
+impl Default for CompiledExeSettings {
+    /// Same defaults as [`Settings::default`] (Q/Ctrl abort, P/Ctrl pause).
+    fn default() -> Self {
+        let s = Settings::default();
+        Self {
+            abort_play_key: s.abort_play_key,
+            abort_play_key_mod: s.abort_play_key_mod,
+            pause_play_key: s.pause_play_key,
+            pause_play_key_mod: s.pause_play_key_mod,
+            hide_play_wnd: s.hide_play_wnd,
+            block_input_on_playback: s.block_input_on_playback,
+        }
+    }
+}
+
+impl From<&Settings> for CompiledExeSettings {
+    fn from(s: &Settings) -> Self {
+        Self {
+            abort_play_key: s.abort_play_key,
+            abort_play_key_mod: s.abort_play_key_mod,
+            pause_play_key: s.pause_play_key,
+            pause_play_key_mod: s.pause_play_key_mod,
+            hide_play_wnd: s.hide_play_wnd,
+            block_input_on_playback: s.block_input_on_playback,
+        }
+    }
+}
+
+impl CompiledExeSettings {
+    /// The trailer line exactly as `CompileMacro.cs` writes it —
+    /// `string.Format("abortkey={0};abortkeymod={1};pausekey={2};pausekeymod={3};hideplaybox={4};blockinput={5}", …)`
+    /// with bools as `"1"`/`"0"` and NO trailing newline.
+    pub fn trailer_line(&self) -> String {
+        format!(
+            "abortkey={};abortkeymod={};pausekey={};pausekeymod={};hideplaybox={};blockinput={}",
+            self.abort_play_key,
+            self.abort_play_key_mod.0 as i32,
+            self.pause_play_key,
+            self.pause_play_key_mod.0 as i32,
+            if self.hide_play_wnd { "1" } else { "0" },
+            if self.block_input_on_playback {
+                "1"
+            } else {
+                "0"
+            },
+        )
+    }
+}
+
+/// Parse one trailer line — the `MacroRunner/Program.cs` `ApplySettings`
+/// port: `;`-separated `k=v` pairs, `int.TryParse` per value (unparseable or
+/// unknown keys are skipped), `hideplaybox`/`blockinput` are `v != 0`, and
+/// the `*mod` values cast to [`HotkeyModifiers`]. Missing keys keep
+/// [`CompiledExeSettings::default`]. Returns `None` unless the trimmed line
+/// starts with `"abortkey="` (the runner's `FindLastIndex` gate).
+pub fn parse_compiled_exe_trailer(line: &str) -> Option<CompiledExeSettings> {
+    let line = line.trim();
+    if !line.starts_with("abortkey=") {
+        return None;
+    }
+    let mut s = CompiledExeSettings::default();
+    for part in line.split(';').filter(|p| !p.is_empty()) {
+        // C# `part.Split('=', 2)` — at most two fields, so a value may
+        // contain '=' (it then fails int.TryParse and is skipped).
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        // int.TryParse semantics: surrounding whitespace allowed.
+        let Ok(v) = value.trim().parse::<i32>() else {
+            continue;
+        };
+        match key {
+            "abortkey" => s.abort_play_key = v,
+            "pausekey" => s.pause_play_key = v,
+            "hideplaybox" => s.hide_play_wnd = v != 0,
+            "blockinput" => s.block_input_on_playback = v != 0,
+            "abortkeymod" => s.abort_play_key_mod = HotkeyModifiers(v as u8),
+            "pausekeymod" => s.pause_play_key_mod = HotkeyModifiers(v as u8),
+            _ => {}
+        }
+    }
+    Some(s)
+}
+
+/// Split a compiled-EXE payload into `(macro_text, settings)` — the
+/// `MacroRunner/Program.cs` trailer split: the LAST `'\n'`-separated line
+/// starting with `"abortkey="` is the trailer; everything before it is macro
+/// text (re-joined with `'\n'`, trailing empty segments preserved like the
+/// C# `Take(trailerIdx)` + `Join`). No trailer -> `(payload, None)`.
+pub fn extract_compiled_exe_trailer(payload: &str) -> (String, Option<CompiledExeSettings>) {
+    let lines: Vec<&str> = payload.split('\n').collect();
+    if let Some(idx) = lines.iter().rposition(|l| l.starts_with("abortkey=")) {
+        let macro_text = lines[..idx].join("\n");
+        (macro_text, parse_compiled_exe_trailer(lines[idx]))
+    } else {
+        (payload.to_string(), None)
+    }
+}
+
+/// Serialize for compile-to-EXE: command lines (`serialize_commands`,
+/// each `to_line()` + `'\n'`) followed by the settings trailer with NO
+/// trailing newline — byte-for-byte the `CompileMacro.cs` resource layout.
+pub fn serialize_with_trailer(
+    commands: &[SharedCommand],
+    settings: &CompiledExeSettings,
+) -> String {
+    let mut out = serialize_commands(commands);
+    out.push_str(&settings.trailer_line());
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::MacroCommand;
+    use crate::commands::flow::{CommentCommand, EndIfCommand, GotoCommand, LabelCommand};
+    use crate::commands::input::{DelayCommand, KeyboardCommand, MouseCommand, TypeTextCommand};
+    use crate::commands::misc::{MessageBoxCommand, UrlCommand};
+    use crate::commands_if::IfClipboardCommand;
+    use crate::mcr;
+    use crate::primitives::{
+        ClipboardCompareType, CoordinatesMode, KeyboardEventType, MouseEventCodes,
+    };
+    use std::sync::{Arc, Mutex};
+
+    fn cmd(c: impl MacroCommand + Send + 'static) -> SharedCommand {
+        Arc::new(Mutex::new(c))
+    }
+
+    fn delay(ms: i32) -> SharedCommand {
+        cmd(DelayCommand {
+            pause_in_milliseconds: ms,
+            randomize: false,
+            randomize_milliseconds: 0,
+        })
+    }
+
+    // ---------- golden: serialize_commands ----------
+
+    #[test]
+    fn serialize_commands_golden_lines() {
+        let commands = vec![
+            cmd(LabelCommand {
+                label_name: "start".into(),
+            }),
+            cmd(CommentCommand { text: "hi".into() }),
+            cmd(GotoCommand {
+                label_name: "start".into(),
+            }),
+            cmd(EndIfCommand),
+            cmd(DelayCommand {
+                pause_in_milliseconds: 500,
+                randomize: false,
+                randomize_milliseconds: 0,
+            }),
+            cmd(DelayCommand {
+                pause_in_milliseconds: 250,
+                randomize: true,
+                randomize_milliseconds: 100,
+            }),
+            cmd(MouseCommand {
+                mouse_x: -10,
+                mouse_y: 20,
+                mouse_event_code: MouseEventCodes::Click,
+                wheel_delta: 0,
+                use_current_position_ignore_xy: false,
+                coordinates_mode: CoordinatesMode::RelativeToForegroundWnd,
+                randomize_coordinates_by: 5,
+            }),
+            cmd(KeyboardCommand {
+                key_code: 65,
+                key_event_type: KeyboardEventType::KeyPress,
+            }),
+            cmd(TypeTextCommand {
+                text: "hello".into(),
+            }),
+        ];
+        assert_eq!(
+            serialize_commands(&commands),
+            "LABEL : start\n\
+             COMMENT : hi\n\
+             GOTO : start\n\
+             ENDIF\n\
+             DELAY : 500\n\
+             DELAY : 250 : 1 : 100\n\
+             Mouse : R-10 : R20 : Click : 0 : 0 : 5\n\
+             Keyboard : A : KeyPress\n\
+             TYPE TEXT : hello\n"
+        );
+    }
+
+    #[test]
+    fn serialize_commands_empty_is_empty() {
+        assert_eq!(serialize_commands(&[]), "");
+    }
+
+    // ---------- golden: escaping (asymmetric per command, preserved) ----------
+
+    #[test]
+    fn serialize_escapes_match_csharp_asymmetries() {
+        // MESSAGE BOX / TYPE TEXT: full escape_text chain.
+        assert_eq!(
+            serialize_commands(&[cmd(MessageBoxCommand {
+                message_text: "a : b\nc\rd".into()
+            })]),
+            "MESSAGE BOX : a :: b{#crlf#}cd\n"
+        );
+        // IF CLIPBOARD EQUALS: same chain + flag + compare type.
+        assert_eq!(
+            serialize_commands(&[cmd(IfClipboardCommand {
+                compared_text: "x : y".into(),
+                contains: true,
+                not_equals: true,
+                compare_type: ClipboardCompareType::Contains,
+            })]),
+            "IF CLIPBOARD EQUALS : x :: y : 1 : 1\n"
+        );
+    }
+
+    // ---------- golden: delay-prefix writer ----------
+
+    #[test]
+    fn delay_prefix_writer_folds_plain_positive_delay() {
+        let commands = vec![
+            delay(100),
+            cmd(MouseCommand {
+                mouse_x: 10,
+                mouse_y: 20,
+                mouse_event_code: MouseEventCodes::Click,
+                wheel_delta: 0,
+                use_current_position_ignore_xy: false,
+                coordinates_mode: CoordinatesMode::Absolute,
+                randomize_coordinates_by: 0,
+            }),
+            cmd(DelayCommand {
+                pause_in_milliseconds: 250,
+                randomize: true,
+                randomize_milliseconds: 50,
+            }),
+            cmd(KeyboardCommand {
+                key_code: 13,
+                key_event_type: KeyboardEventType::KeyPress,
+            }),
+            delay(0), // non-positive: no prefix equivalent
+            cmd(EndIfCommand),
+            delay(500), // trailing delay keeps its own line
+        ];
+        assert_eq!(
+            serialize_commands_with_delay_prefixes(&commands),
+            "100 : Mouse : 10 : 20 : Click : 0 : 0 : 0\n\
+             DELAY : 250 : 1 : 50\n\
+             Keyboard : Enter : KeyPress\n\
+             DELAY : 0\n\
+             ENDIF\n\
+             DELAY : 500\n"
+        );
+        // Plain serializer never folds.
+        assert!(serialize_commands(&commands).starts_with("DELAY : 100\nMouse :"));
+    }
+
+    #[test]
+    fn delay_prefix_writer_delay_before_delay() {
+        // `500 : DELAY : 250` parses back to Delay(500) + Delay(250).
+        let commands = vec![delay(500), delay(250), cmd(EndIfCommand)];
+        assert_eq!(
+            serialize_commands_with_delay_prefixes(&commands),
+            "500 : DELAY : 250\nENDIF\n"
+        );
+    }
+
+    // ---------- golden: write_commands_to_file ----------
+
+    #[test]
+    fn write_commands_to_file_writes_lf_text() {
+        let path = std::env::temp_dir().join(format!("mcr_write_test_{}.mcr", std::process::id()));
+        let commands = vec![
+            cmd(LabelCommand {
+                label_name: "a".into(),
+            }),
+            cmd(EndIfCommand),
+        ];
+        write_commands_to_file(&path, &commands).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "LABEL : a\nENDIF\n"
+        );
+        assert!(!std::fs::read(&path).unwrap().contains(&b'\r'));
+        std::fs::remove_file(&path).ok();
+    }
+
+    // ---------- compiled-EXE trailer ----------
+
+    #[test]
+    fn trailer_parse_and_serialize_golden() {
+        // Verbatim trailer from tests/fixtures/mcr/15-compiled-exe-trailer.mcr.
+        let s = parse_compiled_exe_trailer(
+            "abortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=1",
+        )
+        .unwrap();
+        assert_eq!(s.abort_play_key, 81);
+        assert_eq!(s.abort_play_key_mod, HotkeyModifiers::CONTROL);
+        assert_eq!(s.pause_play_key, 80);
+        assert_eq!(s.pause_play_key_mod, HotkeyModifiers::CONTROL);
+        assert!(!s.hide_play_wnd);
+        assert!(s.block_input_on_playback);
+        assert_eq!(
+            s.trailer_line(),
+            "abortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=1"
+        );
+    }
+
+    #[test]
+    fn trailer_parse_is_lenient_and_gated() {
+        // Not a trailer line.
+        assert_eq!(parse_compiled_exe_trailer("DELAY : 500"), None);
+        assert_eq!(parse_compiled_exe_trailer("xabortkey=1"), None);
+        // Unknown keys, bad ints and missing keys are skipped (defaults kept).
+        let s =
+            parse_compiled_exe_trailer("abortkey=65;bogus=1;pausekey=xx;hideplaybox=7").unwrap();
+        assert_eq!(s.abort_play_key, 65);
+        assert_eq!(s.pause_play_key, Settings::default().pause_play_key);
+        assert!(s.hide_play_wnd); // v != 0
+                                  // Value containing '=' fails int.TryParse like the C#.
+        let s = parse_compiled_exe_trailer("abortkey=1=2").unwrap();
+        assert_eq!(s.abort_play_key, Settings::default().abort_play_key);
+    }
+
+    #[test]
+    fn extract_trailer_splits_last_abortkey_line() {
+        let payload = "LABEL : a\nENDIF\nabortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=1\n";
+        let (text, settings) = extract_compiled_exe_trailer(payload);
+        // C# `Take(trailerIdx)` + `Join('\n')` — no trailing newline.
+        assert_eq!(text, "LABEL : a\nENDIF");
+        assert!(settings.unwrap().block_input_on_playback);
+        // No trailer -> whole payload is macro text.
+        let (text, settings) = extract_compiled_exe_trailer("ENDIF\n");
+        assert_eq!(text, "ENDIF\n");
+        assert_eq!(settings, None);
+        // LAST abortkey= line wins; earlier ones stay in the macro text.
+        let (text, settings) = extract_compiled_exe_trailer("abortkey=1\nabortkey=2");
+        assert_eq!(text, "abortkey=1");
+        assert_eq!(settings.unwrap().abort_play_key, 2);
+    }
+
+    #[test]
+    fn serialize_with_trailer_matches_compile_macro_layout() {
+        let commands = vec![
+            cmd(DelayCommand {
+                pause_in_milliseconds: 500,
+                randomize: false,
+                randomize_milliseconds: 0,
+            }),
+            cmd(KeyboardCommand {
+                key_code: 65,
+                key_event_type: KeyboardEventType::KeyPress,
+            }),
+        ];
+        let settings = CompiledExeSettings {
+            abort_play_key: 81,
+            abort_play_key_mod: HotkeyModifiers::CONTROL,
+            pause_play_key: 80,
+            pause_play_key_mod: HotkeyModifiers::CONTROL,
+            hide_play_wnd: false,
+            block_input_on_playback: true,
+        };
+        // Commands each get "\n"; trailer has NO trailing newline.
+        assert_eq!(
+            serialize_with_trailer(&commands, &settings),
+            "DELAY : 500\nKeyboard : A : KeyPress\n\
+             abortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=1"
+        );
+    }
+
+    // ---------- round-trip ----------
+
+    /// Tolerant per-line parse (the collection's "never an error" contract):
+    /// lines that error are skipped. `mcr::parse_commands` auto-registers the
+    /// full `command_parsers` registry, so delay prefixes and every command
+    /// family are covered; per-line isolation keeps malformed lines (fixture
+    /// 16) from aborting the sweep.
+    fn parse_tolerant(text: &str) -> Vec<SharedCommand> {
+        let mut out = Vec::new();
+        for line in text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(cmds) = mcr::parse_commands(line) {
+                out.extend(cmds);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn roundtrip_serialize_parse_serialize_is_stable() {
+        let commands = vec![
+            cmd(MessageBoxCommand {
+                message_text: "a : b\nc".into(),
+            }),
+            // NB: OPEN WEBSITE's to_line writes the URL raw — an embedded
+            // " : " would not survive the parser (preserved C# flaw).
+            cmd(UrlCommand {
+                url: "https://example.com/x".into(),
+            }),
+            cmd(IfClipboardCommand {
+                compared_text: "clip".into(),
+                contains: false,
+                not_equals: false,
+                compare_type: ClipboardCompareType::Equals,
+            }),
+        ];
+        let text1 = serialize_commands(&commands);
+        let parsed = parse_tolerant(&text1);
+        assert_eq!(parsed.len(), 3);
+        let text2 = serialize_commands(&parsed);
+        // Full registry: every command round-trips byte-identically.
+        assert_eq!(text2, text1);
+        assert_eq!(serialize_commands(&parse_tolerant(&text2)), text2);
+    }
+
+    #[test]
+    fn roundtrip_misc_commands_parse_back_identically() {
+        let commands = vec![
+            cmd(MessageBoxCommand {
+                message_text: "plain".into(),
+            }),
+            cmd(UrlCommand {
+                url: "https://example.com".into(),
+            }),
+        ];
+        let text = serialize_commands(&commands);
+        let parsed = parse_tolerant(&text);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(serialize_commands(&parsed), text);
+    }
+
+    /// Fixture sweep: for every `.mcr` corpus file, iterating
+    /// `serialize . parse_tolerant` must converge to a fixpoint. Lossy-by-C#-design
+    /// commands (`SET CLIPBOARD`/`OPEN WEBSITE` text containing a raw `" : "`)
+    /// may need one normalization pass — the first re-parse truncates at the
+    /// unescaped separator — after which the text is stable.
+    ///
+    /// Intentional normalizations vs the raw fixture bytes (documented, all
+    /// parse-equivalent):
+    /// * `"500 : DELAY"` -> `"DELAY : 500"` (the delay-prefix and bare forms
+    ///   are not distinguished once parsed).
+    /// * Lines that fail to parse (fixture 16's malformed edge cases, bare
+    ///   `LABEL`/`COMMENT`, unknown commands) drop out on the first pass.
+    /// * Commands with lossy `to_line()` by C# design (`REPEAT` raw
+    ///   `PromptText`, unescaped `" : "` in `SET CLIPBOARD`/`OPEN WEBSITE`)
+    ///   serialize the same flawed text the C# writes — and re-parse
+    ///   corrupted exactly like the C# would.
+    #[test]
+    fn fixture_corpus_roundtrip_fixpoint() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/mcr");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().map_or(true, |e| e != "mcr") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut current = serialize_commands(&parse_tolerant(&text));
+            let mut passes = 0;
+            loop {
+                let next = serialize_commands(&parse_tolerant(&current));
+                passes += 1;
+                if next == current {
+                    break;
+                }
+                assert!(
+                    passes < 10,
+                    "no fixpoint after {passes} passes for {}",
+                    path.display()
+                );
+                current = next;
+            }
+            checked += 1;
+        }
+        assert!(
+            checked >= 15,
+            "expected the full fixture corpus, got {checked}"
+        );
+    }
+
+    /// Fixture 15 end-to-end: commands serialize to the exact file bytes
+    /// minus the trailer, and the trailer round-trips through
+    /// `extract_compiled_exe_trailer`.
+    #[test]
+    fn fixture_15_compiled_exe_layout() {
+        let payload = include_str!("../../../tests/fixtures/mcr/15-compiled-exe-trailer.mcr");
+        let (macro_text, settings) = extract_compiled_exe_trailer(payload);
+        assert_eq!(
+            macro_text,
+            // No trailing newline — same `Take`/`Join` semantics as above.
+            "DELAY : 500\nMouse : 100 : 200 : Click : 0 : 0 : 0\nKeyboard : A : KeyPress\nTYPE TEXT : hello{#crlf#}world :: !"
+        );
+        let settings = settings.unwrap();
+        assert_eq!(
+            settings.trailer_line(),
+            payload.trim_end().rsplit('\n').next().unwrap()
+        );
+    }
+}

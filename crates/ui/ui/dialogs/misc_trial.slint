@@ -1,0 +1,127 @@
+// TrialForm — port of EditForms/TrialForm.cs (305x217 client).
+// "OpenMacroRecorder - evaluation": Evaluate / purchase, register group,
+// expired-state captions.
+
+import { GroupBoxPanel, DlgButton, DlgEdit, DlgCheckBox } from "../edit_dialog_base.slint";
+
+export component TrialForm inherits Window {
+    width: 305px;
+    height: 217px;
+    default-font-size: 11px;
+    background: #f0f0f0;
+    title: "OpenMacroRecorder - evaluation";
+
+    // Trial state driven by the licensing stub:
+    //   trial-note appended to lblTitle (" You have N trial days left.")
+    //   show-serial-expired / show-trial-expired swap the top captions
+    //   evaluate-enabled = !DisableEvaluateBtn()
+    in property <string> trial-note: "";
+    in property <bool> show-serial-expired: false;
+    in property <bool> show-trial-expired: false;
+    in property <bool> evaluate-enabled: true;
+
+    in-out property <string> username: "";
+    in-out property <string> serial: "";
+
+    callback evaluate();
+    callback purchase();
+    callback register();
+
+    // lblTitle (15,9) — hidden when an expired caption is shown.
+    Text {
+        x: 15px;
+        y: 9px;
+        width: 275px;
+        visible: !root.show-serial-expired && !root.show-trial-expired;
+        text: "Hi! Thanks for trying our product! We LOVE new users.\nPress \"evaluate\" to continue." + root.trial-note;
+        color: #000000;
+        wrap: word-wrap;
+    }
+    // lblSerialExpired (15,9) red, 2 lines.
+    Text {
+        x: 15px;
+        y: 9px;
+        width: 280px;
+        visible: root.show-serial-expired;
+        text: "Gosh, sorry, your serial number is not valid for this version.\nPlease use an older version, or upgrade.";
+        color: #ff0000;
+        wrap: word-wrap;
+    }
+    // lblTrialExpired (15,9), 3 lines.
+    Text {
+        x: 15px;
+        y: 9px;
+        width: 240px;
+        visible: root.show-trial-expired;
+        text: "TRIAL EXPIRED.\nWe hope we saved you some time with our tool.\nPlease consider buying it.";
+        color: #000000;
+        wrap: word-wrap;
+    }
+
+    // btnEvaluate (18,62,124x23) bold in WinForms.
+    DlgButton {
+        x: 18px;
+        y: 62px;
+        width: 124px;
+        height: 23px;
+        text: "Evaluate";
+        enabled: root.evaluate-enabled;
+        clicked => { root.evaluate(); }
+    }
+    // btnPurchase (164,62,124x23) "See pricing && buy" (sic &&).
+    DlgButton {
+        x: 164px;
+        y: 62px;
+        width: 124px;
+        height: 23px;
+        text: "See pricing && buy";
+        clicked => { root.purchase(); }
+    }
+
+    // groupBox1 "Register" (16,103,272x102); children in group coords.
+    GroupBoxPanel {
+        x: 16px;
+        y: 103px;
+        width: 272px;
+        height: 102px;
+        title: "Register";
+
+        // label2 "Username:" (35,24); tbUserName (99,21,167x20).
+        Text {
+            x: 35px;
+            y: 24px;
+            text: "Username:";
+            color: #000000;
+        }
+        DlgEdit {
+            x: 99px;
+            y: 21px;
+            width: 167px;
+            height: 20px;
+            text <=> root.username;
+        }
+        // label3 "Serial Number:" (17,50); tbSerial (99,47,167x20).
+        Text {
+            x: 17px;
+            y: 50px;
+            text: "Serial Number:";
+            color: #000000;
+        }
+        DlgEdit {
+            x: 99px;
+            y: 47px;
+            width: 167px;
+            height: 20px;
+            text <=> root.serial;
+        }
+        // btnRegister (191,73,75x23).
+        DlgButton {
+            x: 191px;
+            y: 73px;
+            width: 75px;
+            height: 23px;
+            text: "Register";
+            clicked => { root.register(); }
+        }
+    }
+}

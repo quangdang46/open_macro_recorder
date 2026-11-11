@@ -4,10 +4,15 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/main_window.slint");
     println!("cargo:rerun-if-changed=ui/menus.slint");
     println!("cargo:rerun-if-changed=ui/palette_rail.slint");
+    println!("cargo:rerun-if-changed=ui/command_list.slint");
     slint_build::compile("src/hotkey_control.slint").unwrap();
     slint_build::compile("src/demo.slint").unwrap();
     slint_build::compile("ui/menus.slint").unwrap();
     slint_build::compile("ui/palette_rail.slint").unwrap();
+    // CommandList is also imported by main_window.slint (its CommandRow
+    // struct lands in main_window.rs's public API); lib.rs wraps this
+    // generated file in `command_list_widget` to avoid the collision.
+    slint_build::compile("ui/command_list.slint").unwrap();
     slint_build::compile("ui/main_window.slint").unwrap();
 
     // Edit*Form dialogs (beads edit1/edit2/edit3). Each file is its own
@@ -42,4 +47,36 @@ fn main() {
     slint_build::compile("ui/dialogs/edit3_if_pixel_found.slint").unwrap();
     slint_build::compile("ui/dialogs/edit3_find_image.slint").unwrap();
     slint_build::compile("ui/dialogs/edit3_if_image.slint").unwrap();
+
+    // Edit*Form dialogs batch 4 (bead edit4-r2x): IF/repeat/flow/misc.
+    slint_build::compile("ui/dialogs/edit4_if_message.slint").unwrap();
+    slint_build::compile("ui/dialogs/edit4_if_clip.slint").unwrap();
+    slint_build::compile("ui/dialogs/edit4_if_cur_iter.slint").unwrap();
+    slint_build::compile("ui/dialogs/edit4_repeat.slint").unwrap();
+    slint_build::compile("ui/dialogs/edit4_goto.slint").unwrap();
+    slint_build::compile("ui/dialogs/edit4_label.slint").unwrap();
+    slint_build::compile("ui/dialogs/edit4_comment.slint").unwrap();
+    slint_build::compile("ui/dialogs/edit4_shutdown.slint").unwrap();
+    slint_build::compile("ui/dialogs/edit4_ras.slint").unwrap();
+    slint_build::compile("ui/dialogs/edit4_message_box.slint").unwrap();
+    slint_build::compile("ui/dialogs/edit4_url.slint").unwrap();
+    slint_build::compile("ui/dialogs/edit4_play_macro.slint").unwrap();
+    slint_build::compile("ui/dialogs/edit4_csharp.slint").unwrap();
+
+    // Misc dialogs (bead misc-k3x). misc_widgets.slint is an import-only
+    // helper (WinSpinInt/WinRadioML/WinCheckBox/WinLink) and needs no entry.
+    slint_build::compile("ui/dialogs/misc_welcome.slint").unwrap();
+    slint_build::compile("ui/dialogs/misc_settings.slint").unwrap();
+    slint_build::compile("ui/dialogs/misc_schedule.slint").unwrap();
+    slint_build::compile("ui/dialogs/misc_bulk_timeouts.slint").unwrap();
+    slint_build::compile("ui/dialogs/misc_prompt.slint").unwrap();
+    slint_build::compile("ui/dialogs/misc_about.slint").unwrap();
+    slint_build::compile("ui/dialogs/misc_trial.slint").unwrap();
+    slint_build::compile("ui/dialogs/misc_update_progress.slint").unwrap();
+    slint_build::compile("ui/dialogs/misc_update_fail.slint").unwrap();
+    slint_build::compile("ui/dialogs/misc_exception.slint").unwrap();
+    slint_build::compile("ui/dialogs/misc_color_picker.slint").unwrap();
+    slint_build::compile("ui/dialogs/misc_image_overlay.slint").unwrap();
+    slint_build::compile("ui/dialogs/misc_hotkey_bind.slint").unwrap();
+    slint_build::compile("ui/dialogs/misc_input_box.slint").unwrap();
 }

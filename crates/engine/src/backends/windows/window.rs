@@ -1,0 +1,255 @@
+//! Window management for the Windows backend — port of the
+//! `EnumWindows`/`FindWindowByTitle`/`ShowWindow`/`SetWindowPos`/`PostMessage`
+//! half of `WindowsBackend.cs` plus `GetForegroundWindow*` queries and the
+//! foreground-window "special" check (desktop / taskbar / own process).
+
+use regex::Regex;
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowW, GetForegroundWindow, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNORMAL, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
+};
+use windows::core::{BOOL, HSTRING, PCWSTR};
+
+use crate::command::like;
+use crate::primitives::Rect;
+
+/// `WM_CLOSE`.
+const WM_CLOSE: u32 = 0x0010;
+/// `Shell_TrayWnd` — the taskbar window class.
+const TRAY_WND_CLASS: &str = "Shell_TrayWnd";
+
+/// Callback context threaded through `EnumWindows` via LPARAM.
+struct EnumCtx {
+    /// When set, enumeration stops at the first window whose title
+    /// satisfies `matches`.
+    matcher: Option<TitleMatcher>,
+    /// Collect mode: every visible non-empty title.
+    titles: Vec<String>,
+    found: HWND,
+}
+
+struct TitleMatcher {
+    pattern: String,
+    regex: Option<Regex>,
+}
+
+impl TitleMatcher {
+    /// C# `FindWindowByTitle`: regex uses `RegexOptions.IgnoreCase`;
+    /// invalid patterns never match. Non-regex is
+    /// `Equals(OrdinalIgnoreCase) || Like` (Like is itself
+    /// case-insensitive).
+    fn is_match(&self, title: &str) -> bool {
+        if let Some(re) = &self.regex {
+            return re.is_match(title);
+        }
+        // OrdinalIgnoreCase full-match, then Ext.Like wildcard.
+        title.to_lowercase() == self.pattern.to_lowercase() || like(title, &self.pattern)
+    }
+}
+
+fn build_matcher(title: &str, treat_as_regex: bool) -> TitleMatcher {
+    let regex = if treat_as_regex {
+        build_case_insensitive_regex(title)
+    } else {
+        None
+    };
+    TitleMatcher {
+        pattern: title.to_string(),
+        regex,
+    }
+}
+
+/// `new Regex(title, RegexOptions.IgnoreCase)`; invalid pattern -> None
+/// (the C# `catch { match = false }`).
+fn build_case_insensitive_regex(pattern: &str) -> Option<Regex> {
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .build()
+        .ok()
+}
+
+/// `EnumWindows` callback: `lParam` is `*mut EnumCtx`.
+unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lparam is the EnumCtx pointer passed to EnumWindows.
+    let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx) };
+    // SAFETY: plain Win32 queries on a valid HWND.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len <= 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        if title.is_empty() {
+            return BOOL(1);
+        }
+        if let Some(m) = &ctx.matcher {
+            if m.is_match(&title) {
+                ctx.found = hwnd;
+                return BOOL(0); // stop enumeration
+            }
+        } else {
+            ctx.titles.push(title);
+        }
+    }
+    BOOL(1)
+}
+
+/// Run `EnumWindows` with `ctx`; enumeration errors are ignored like the
+/// C# (the callback return value is the only control flow).
+fn enum_windows(ctx: &mut EnumCtx) {
+    let ptr = ctx as *mut EnumCtx;
+    // SAFETY: ctx outlives the call; the callback only touches it.
+    unsafe {
+        let _ = EnumWindows(Some(enum_windows_proc), LPARAM(ptr as isize));
+    }
+}
+
+/// Titles of all visible top-level windows with a non-empty title —
+/// `Host.GetWindowTitles`.
+pub fn window_titles() -> Vec<String> {
+    let mut ctx = EnumCtx {
+        matcher: None,
+        titles: Vec::new(),
+        found: HWND::default(),
+    };
+    enum_windows(&mut ctx);
+    ctx.titles
+}
+
+/// `Host.GetForegroundWindowTitle` — "" becomes `None` for the trait's
+/// `Option<String>` (the C# returned "" but callers treat empty as absent).
+pub fn foreground_window_title() -> Option<String> {
+    // SAFETY: plain Win32 calls.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len <= 0 {
+            return None;
+        }
+        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        if title.is_empty() {
+            None
+        } else {
+            Some(title)
+        }
+    }
+}
+
+/// `Host.IsForegroundWindowSpecial` — true when the foreground window is
+/// the desktop, the taskbar (`Shell_TrayWnd`), or owned by this process.
+/// (The bead mentions fullscreen detection via SHQueryUserNotificationState;
+/// the C# never did that — this port keeps the C# three-way check exactly.
+/// Fullscreen detection, if ever wanted, belongs in `screen_match`.)
+pub fn is_foreground_window_special() -> bool {
+    // SAFETY: plain Win32 calls.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return true;
+        }
+        if hwnd == windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow() {
+            return true;
+        }
+        let tray_class = HSTRING::from(TRAY_WND_CLASS);
+        // C# `FindWindow("Shell_TrayWnd", null)` — class name, not title.
+        let tray = FindWindowW(
+            PCWSTR(tray_class.as_ptr()),
+            PCWSTR::null(),
+        );
+        if let Ok(tray) = tray {
+            if !tray.is_invalid() && hwnd == tray {
+                return true;
+            }
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid == std::process::id()
+    }
+}
+
+/// `WindowTitleExists` — first visible window whose title matches.
+pub fn window_exists(title: &str, treat_as_regex: bool) -> bool {
+    find_window_by_title(title, treat_as_regex).is_some()
+}
+
+/// `FindWindowByTitle` — `None` when nothing matches.
+pub fn find_window_by_title(title: &str, treat_as_regex: bool) -> Option<HWND> {
+    let mut ctx = EnumCtx {
+        matcher: Some(build_matcher(title, treat_as_regex)),
+        titles: Vec::new(),
+        found: HWND::default(),
+    };
+    enum_windows(&mut ctx);
+    if ctx.found.is_invalid() {
+        None
+    } else {
+        Some(ctx.found)
+    }
+}
+
+/// `CloseWindowByTitle` — `PostMessage(WM_CLOSE)`.
+pub fn close_window_by_title(title: &str, treat_as_regex: bool) {
+    if let Some(hwnd) = find_window_by_title(title, treat_as_regex) {
+        // SAFETY: posting to a valid top-level window handle.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// `SwitchToWindowByTitle` — SW_RESTORE + SetForegroundWindow.
+pub fn switch_to_window_by_title(title: &str, treat_as_regex: bool) {
+    if let Some(hwnd) = find_window_by_title(title, treat_as_regex) {
+        // SAFETY: valid window handle.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+/// `SetWindowRectByTitle` — original state codes: 2=Maximized, 1=Minimized,
+/// anything else = normal. `rect` applies only to the normal state (the
+/// C# `rect.HasValue` check happens after ShowWindow regardless of state —
+/// preserved: rect is applied whenever provided).
+pub fn set_window_rect_by_title(
+    title: &str,
+    treat_as_regex: bool,
+    state: i32,
+    rect: Option<Rect>,
+) {
+    let Some(hwnd) = find_window_by_title(title, treat_as_regex) else {
+        return;
+    };
+    // SAFETY: valid window handle.
+    unsafe {
+        let sw = match state {
+            2 => SW_SHOWMAXIMIZED,
+            1 => SW_SHOWMINIMIZED,
+            _ => SW_SHOWNORMAL,
+        };
+        let _ = ShowWindow(hwnd, sw);
+        if let Some(r) = rect {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                r.left,
+                r.top,
+                r.width(),
+                r.height(),
+                SWP_SHOWWINDOW,
+            );
+        }
+    }
+}

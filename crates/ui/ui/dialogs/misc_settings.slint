@@ -1,0 +1,558 @@
+// SettingsForm — port of EditForms/SettingsForm.cs (499x377 client).
+// TabControl 475x324 @ (12,12) with FOUR tabs in designer add-order:
+//   General (tabPage3), Recording settings (tabPage1),
+//   Playback settings (tabPage2), Keyboard shortcuts (hotkeys) (tabPage4).
+// OK (331,342) / Cancel (412,342). All captions verbatim (typos included:
+// "Confirmattion", "reciepies" n/a here).
+//
+// Interactive state is exposed as in-out properties (mirroring Settings.*)
+// plus callbacks for the link labels; duplicate-hotkey validation stays on
+// the Rust side (ValidateHotkeys).
+
+import { GroupBoxPanel, DlgButton } from "../edit_dialog_base.slint";
+import { WinCheckBox, WinRadioML, WinSpinInt, WinLink } from "misc_widgets.slint";
+import { HotkeyControl } from "../../src/hotkey_control.slint";
+import { Slider } from "std-widgets.slint";
+
+// One tab header in the TabControl strip.
+component SettingsTabHeader inherits Rectangle {
+    in property <string> title: "";
+    in property <bool> selected: false;
+    height: 21px;
+    background: root.selected ? #ffffff : #e1e1e1;
+    border-width: 1px;
+    border-color: #a0a0a0;
+
+    // "Open" the bottom border of the selected tab into the page below.
+    if root.selected : Rectangle {
+        y: parent.height - 1px;
+        width: 100%;
+        height: 2px;
+        background: #ffffff;
+    }
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.title;
+        color: #000000;
+        font-size: 11px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    TouchArea {
+        clicked => { root.activate(); }
+    }
+    callback activate();
+}
+
+export component SettingsForm inherits Window {
+    width: 499px;
+    height: 377px;
+    default-font-size: 11px;
+    background: #f0f0f0;
+    title: "Settings";
+
+    in-out property <int> current-tab: 0;
+
+    // ---- General tab (tabPage3) -----------------------------------------
+    in-out property <bool> auto-play-shell-open: false;
+    in-out property <bool> auto-close-shell-open: false;
+    in-out property <bool> disable-startup-screen: false;
+    in-out property <bool> play-rec-forms-on-right: false;
+    in-out property <bool> hide-rec-confirmation: false;
+
+    // ---- Recording tab (tabPage1) ---------------------------------------
+    in-out property <bool> enable-mouse-rec: false;
+    in-out property <bool> enable-keyboard-rec: false;
+    in-out property <bool> spy-mode: false;
+    // rbRecMouse.Checked == Settings.RecordMouseMoves.
+    in-out property <bool> record-mouse-moves: false;
+    in-out property <bool> record-mouse-relative-coords: false;
+    in-out property <bool> record-mouse-offsets: false;
+    in-out property <bool> inverted-mouse: false;
+
+    // ---- Playback tab (tabPage2) ----------------------------------------
+    in-out property <bool> hide-play-wnd: false;
+    in-out property <bool> block-keyboard: false;
+    in-out property <bool> pause-on-mouse: false;
+    in-out property <bool> dont-restore-position: false;
+    in-out property <bool> playback-ignore-timeouts: false;
+    // trackBar1.Value (1..9); Rust maps PlaybackSpeed = 10 - value.
+    in-out property <float> speed-position: 1.0;
+    in-out property <int> number-of-playbacks: 1;
+
+    // ---- Keyboard shortcuts tab (tabPage4) -------------------------------
+    // HotkeyControl chord state per action (vk-code + modifier-flags).
+    in-out property <int> hk-pause-play-vk: 0;
+    in-out property <int> hk-pause-play-mods: 0;
+    in-out property <int> hk-abort-play-vk: 0;
+    in-out property <int> hk-abort-play-mods: 0;
+    in-out property <int> hk-record-vk: 0;
+    in-out property <int> hk-record-mods: 0;
+    in-out property <int> hk-abort-rec-vk: 0;
+    in-out property <int> hk-abort-rec-mods: 0;
+    in-out property <int> hk-step-by-step-vk: 0;
+    in-out property <int> hk-step-by-step-mods: 0;
+
+    callback smart-rec-info();
+    callback ok();
+    callback cancel();
+
+    // cbAutoPlayShellOpen_CheckedChanged: disabling autoplay also clears and
+    // disables autoclose.
+    changed auto-play-shell-open => {
+        if (!root.auto-play-shell-open) {
+            root.auto-close-shell-open = false;
+        }
+    }
+    // cbBlockKeyboard_CheckedChanged: pause-on-mouse disabled while blocking.
+    changed block-keyboard => {
+        if (root.block-keyboard) {
+            root.pause-on-mouse = false;
+        }
+    }
+
+    // ---- TabControl frame + strip ----------------------------------------
+    tab-frame := Rectangle {
+        x: 12px;
+        y: 12px;
+        width: 475px;
+        height: 324px;
+        border-width: 1px;
+        border-color: #a0a0a0;
+        background: transparent;
+    }
+    tab-strip := HorizontalLayout {
+        x: 13px;
+        y: 13px;
+        height: 21px;
+        spacing: 0px;
+
+        SettingsTabHeader {
+            title: "General";
+            selected: root.current-tab == 0;
+            horizontal-stretch: 57;
+            activate => { root.current-tab = 0; }
+        }
+        SettingsTabHeader {
+            title: "Recording settings";
+            selected: root.current-tab == 1;
+            horizontal-stretch: 136;
+            activate => { root.current-tab = 1; }
+        }
+        SettingsTabHeader {
+            title: "Playback settings";
+            selected: root.current-tab == 2;
+            horizontal-stretch: 129;
+            activate => { root.current-tab = 2; }
+        }
+        SettingsTabHeader {
+            title: "Keyboard shortcuts (hotkeys)";
+            selected: root.current-tab == 3;
+            horizontal-stretch: 200;
+            activate => { root.current-tab = 3; }
+        }
+    }
+
+    // ======================= tabPage3: General =============================
+    page-general := Rectangle {
+        x: 16px;
+        y: 34px;
+        width: 467px;
+        height: 298px;
+        visible: root.current-tab == 0;
+        background: #ffffff;
+        clip: true;
+
+        // All coords are tabPage-local (designer values).
+        WinCheckBox {
+            x: 75px;
+            y: 32px;
+            width: 320px;
+            height: 43px;
+            text: "Automatically start playback when a macro file is opened from\nWindows Shell (for example: when you click a *.mcr file in\nWindows Explorer)";
+            checked <=> root.auto-play-shell-open;
+        }
+        WinCheckBox {
+            x: 75px;
+            y: 100px;
+            width: 310px;
+            height: 30px;
+            text: "Automatically close Macro Recorder after running a macro\nthat was auto-started as described above";
+            checked <=> root.auto-close-shell-open;
+            enabled: root.auto-play-shell-open;
+        }
+        WinCheckBox {
+            x: 75px;
+            y: 163px;
+            width: 300px;
+            text: "Disable the welcome screen";
+            checked <=> root.disable-startup-screen;
+        }
+        WinCheckBox {
+            x: 75px;
+            y: 203px;
+            width: 320px;
+            text: "Move the \"playback\"/\"recording\" toolbars to the right side";
+            checked <=> root.play-rec-forms-on-right;
+        }
+        WinCheckBox {
+            x: 75px;
+            y: 243px;
+            width: 300px;
+            text: "Disable the recording confirmation";
+            checked <=> root.hide-rec-confirmation;
+        }
+    }
+
+    // =================== tabPage1: Recording settings ======================
+    page-recording := Rectangle {
+        x: 16px;
+        y: 34px;
+        width: 467px;
+        height: 298px;
+        visible: root.current-tab == 1;
+        background: #ffffff;
+        clip: true;
+
+        WinCheckBox {
+            x: 20px;
+            y: 14px;
+            width: 200px;
+            text: "Hide the topmost \"recording\" bar";
+            checked <=> root.spy-mode;
+        }
+        WinCheckBox {
+            x: 20px;
+            y: 45px;
+            width: 200px;
+            text: "Record keyboard";
+            checked <=> root.enable-keyboard-rec;
+        }
+        WinCheckBox {
+            x: 20px;
+            y: 75px;
+            width: 200px;
+            text: "Record mouse";
+            checked <=> root.enable-mouse-rec;
+        }
+
+        // grpMouse "Mouse recording" (130,77,331x215), enabled by cbEnableMouseRec.
+        grp-mouse := GroupBoxPanel {
+            x: 130px;
+            y: 77px;
+            width: 331px;
+            height: 215px;
+            title: "Mouse recording";
+            opacity: root.enable-mouse-rec ? 1.0 : 0.55;
+
+            // rbNoRecMouse (42,19,~219x30) / rbRecMouse (42,55,~221x30),
+            // 2-line captions; record-mouse-moves == rbRecMouse.Checked.
+            WinRadioML {
+                x: 42px;
+                y: 19px;
+                width: 220px;
+                height: 30px;
+                text: "Record mouse clicks only (recommended\nto record fast resource-intensive scripts)";
+                checked: !root.record-mouse-moves;
+                enabled: root.enable-mouse-rec;
+                clicked => { root.record-mouse-moves = false; }
+            }
+            WinRadioML {
+                x: 42px;
+                y: 55px;
+                width: 220px;
+                height: 30px;
+                text: "Record mouse movement also\n(recommended for tutorials, presentations)";
+                checked: root.record-mouse-moves;
+                enabled: root.enable-mouse-rec;
+                clicked => { root.record-mouse-moves = true; }
+            }
+            WinCheckBox {
+                x: 42px;
+                y: 91px;
+                width: 230px;
+                text: "Record inverted mouse buttons (for lefties)";
+                checked <=> root.inverted-mouse;
+                enabled: root.enable-mouse-rec;
+            }
+
+            // grpAdvanced "Advanced" (35,114,254x95).
+            GroupBoxPanel {
+                x: 35px;
+                y: 114px;
+                width: 254px;
+                height: 95px;
+                title: "Advanced";
+                opacity: root.enable-mouse-rec ? 1.0 : 0.55;
+
+                WinCheckBox {
+                    x: 9px;
+                    y: 19px;
+                    width: 235px;
+                    height: 30px;
+                    text: "Record window-relative mouse coordinates\n(\"SMART-Rec\")";
+                    checked <=> root.record-mouse-relative-coords;
+                    enabled: root.enable-mouse-rec;
+                }
+                WinCheckBox {
+                    x: 9px;
+                    y: 55px;
+                    width: 235px;
+                    height: 30px;
+                    text: "Record offsets to previous mouse positions\ninstead of recording coordinates";
+                    checked <=> root.record-mouse-offsets;
+                    enabled: root.enable-mouse-rec;
+                }
+                WinLink {
+                    x: 174px;
+                    y: 32px;
+                    width: 60px;
+                    text: "more info...";
+                    enabled: root.enable-mouse-rec;
+                    clicked-link => { root.smart-rec-info(); }
+                }
+            }
+        }
+    }
+
+    // ================== tabPage2: Playback settings =========================
+    page-playback := Rectangle {
+        x: 16px;
+        y: 34px;
+        width: 467px;
+        height: 298px;
+        visible: root.current-tab == 2;
+        background: #ffffff;
+        clip: true;
+
+        // groupBox2 "Playback speed" (28,6,409x97).
+        GroupBoxPanel {
+            x: 28px;
+            y: 6px;
+            width: 409px;
+            height: 97px;
+            title: "Playback speed";
+
+            // trackBar1 TransparentTrackBar (119,16,156x45) horizontal,
+            // Min=1 Max=9 Value=1.
+            Slider {
+                x: 119px;
+                y: 16px;
+                width: 156px;
+                height: 45px;
+                orientation: Orientation.horizontal;
+                minimum: 1;
+                maximum: 9;
+                step: 1;
+                value <=> root.speed-position;
+                enabled: !root.playback-ignore-timeouts;
+            }
+            Text {
+                x: 116px;
+                y: 51px;
+                text: "Slow";
+                color: root.playback-ignore-timeouts ? #808080 : #000000;
+            }
+            Text {
+                x: 176px;
+                y: 51px;
+                text: "Normal";
+                color: root.playback-ignore-timeouts ? #808080 : #000000;
+            }
+            Text {
+                x: 248px;
+                y: 51px;
+                text: "Fast";
+                color: root.playback-ignore-timeouts ? #808080 : #000000;
+            }
+            WinCheckBox {
+                x: 65px;
+                y: 68px;
+                width: 320px;
+                text: "Ignore timeouts entirely (superfast, but NOT recommended)";
+                checked <=> root.playback-ignore-timeouts;
+            }
+        }
+
+        // groupBox3 "Continuous replay" (28,109,409x69).
+        GroupBoxPanel {
+            x: 28px;
+            y: 109px;
+            width: 409px;
+            height: 69px;
+            title: "Continuous replay";
+
+            Text {
+                x: 105px;
+                y: 21px;
+                text: "replay";
+                color: #000000;
+            }
+            // tbNumberOfPlaybacks NumericUpDown (146,19,66x20) max 99999.
+            WinSpinInt {
+                x: 146px;
+                y: 19px;
+                width: 66px;
+                value <=> root.number-of-playbacks;
+                min-value: 0;
+                max-value: 99999;
+            }
+            Text {
+                x: 218px;
+                y: 21px;
+                text: "times";
+                color: #000000;
+            }
+            Text {
+                x: 105px;
+                y: 42px;
+                width: 300px;
+                text: "(set to '0' for infinite playback, until aborted)";
+                color: #000000;
+            }
+        }
+
+        WinCheckBox {
+            x: 28px;
+            y: 194px;
+            width: 260px;
+            text: "Hide the topmost \"playing...\" bar";
+            checked <=> root.hide-play-wnd;
+        }
+        WinCheckBox {
+            x: 28px;
+            y: 217px;
+            width: 260px;
+            text: "Block keyboard/mouse input during playback";
+            checked <=> root.block-keyboard;
+        }
+        WinCheckBox {
+            x: 28px;
+            y: 240px;
+            width: 260px;
+            text: "Pause playback when a user moves the mouse";
+            checked <=> root.pause-on-mouse;
+            enabled: !root.block-keyboard;
+        }
+        WinCheckBox {
+            x: 28px;
+            y: 262px;
+            width: 300px;
+            text: "Do not restore original mouse position after playback";
+            checked <=> root.dont-restore-position;
+        }
+    }
+
+    // ============== tabPage4: Keyboard shortcuts (hotkeys) =================
+    page-hotkeys := Rectangle {
+        x: 16px;
+        y: 34px;
+        width: 467px;
+        height: 298px;
+        visible: root.current-tab == 3;
+        background: #ffffff;
+        clip: true;
+
+        // label9 at (59,21) — system-wide note.
+        Text {
+            x: 59px;
+            y: 21px;
+            width: 342px;
+            text: "These keyboard shortcuts are \"system-wide\". This means they are fired\neven if Macro Recorder is not the foreground window.";
+            color: #000000;
+            wrap: word-wrap;
+        }
+
+        // Row: caption label at x=42, HotkeyControl at (218,y,172x20).
+        Text {
+            x: 42px;
+            y: 77px;
+            text: "Play / Pause / Resume playback:";
+            color: #000000;
+        }
+        HotkeyControl {
+            x: 218px;
+            y: 74px;
+            width: 172px;
+            height: 20px;
+            vk-code <=> root.hk-pause-play-vk;
+            modifier-flags <=> root.hk-pause-play-mods;
+        }
+        Text {
+            x: 42px;
+            y: 104px;
+            text: "Abort playback:";
+            color: #000000;
+        }
+        HotkeyControl {
+            x: 218px;
+            y: 101px;
+            width: 172px;
+            height: 20px;
+            vk-code <=> root.hk-abort-play-vk;
+            modifier-flags <=> root.hk-abort-play-mods;
+        }
+        Text {
+            x: 42px;
+            y: 130px;
+            text: "Step-by-step playback";
+            color: #000000;
+        }
+        HotkeyControl {
+            x: 218px;
+            y: 127px;
+            width: 172px;
+            height: 20px;
+            vk-code <=> root.hk-step-by-step-vk;
+            modifier-flags <=> root.hk-step-by-step-mods;
+        }
+        Text {
+            x: 42px;
+            y: 189px;
+            text: "Start / Pause / Resume recording:";
+            color: #000000;
+        }
+        HotkeyControl {
+            x: 218px;
+            y: 186px;
+            width: 172px;
+            height: 20px;
+            vk-code <=> root.hk-record-vk;
+            modifier-flags <=> root.hk-record-mods;
+        }
+        Text {
+            x: 42px;
+            y: 215px;
+            text: "Abort recording:";
+            color: #000000;
+        }
+        HotkeyControl {
+            x: 218px;
+            y: 212px;
+            width: 172px;
+            height: 20px;
+            vk-code <=> root.hk-abort-rec-vk;
+            modifier-flags <=> root.hk-abort-rec-mods;
+        }
+    }
+
+    // btnOK (331,342) / btnCancel (412,342).
+    DlgButton {
+        x: 331px;
+        y: 342px;
+        width: 75px;
+        height: 23px;
+        text: "OK";
+        clicked => { root.ok(); }
+    }
+    DlgButton {
+        x: 412px;
+        y: 342px;
+        width: 75px;
+        height: 23px;
+        text: "Cancel";
+        clicked => { root.cancel(); }
+    }
+}

@@ -1,0 +1,78 @@
+// AboutForm — port of EditForms/AboutForm.cs (379x198 client).
+// "About Macro Recorder" — picture, version, copyright, registration line.
+
+import { DlgButton } from "../edit_dialog_base.slint";
+
+export component AboutForm inherits Window {
+    width: 379px;
+    height: 198px;
+    default-font-size: 11px;
+    background: #f0f0f0;
+    title: "About Macro Recorder";
+
+    // lblVersion — designer "2.2.2.2", ctor overwrites with assembly
+    // version; kept hardcoded per spec.
+    in property <string> version-text: "2.2.2.2";
+    // lblDescription — "Registered to: \n<user>" or "UNREGISTERED".
+    in property <string> description-text: "UNREGISTERED";
+
+    callback ok();
+
+    // pictureBox1 128x128 @ (12,12), about_picture.png.
+    Image {
+        source: @image-url("../../../../assets/recorder/Icons/about_picture.png");
+        x: 12px;
+        y: 12px;
+        width: 128px;
+        height: 128px;
+    }
+
+    // label1 "Macro Recorder" (160,13).
+    Text {
+        x: 160px;
+        y: 13px;
+        text: "Macro Recorder";
+        color: #000000;
+        font-size: 12px;
+    }
+    // label2 "Version" (160,48); lblVersion (208,48).
+    Text {
+        x: 160px;
+        y: 48px;
+        text: "Version";
+        color: #000000;
+    }
+    Text {
+        x: 208px;
+        y: 48px;
+        text: root.version-text;
+        color: #000000;
+    }
+    // label3 (160,80).
+    Text {
+        x: 160px;
+        y: 80px;
+        width: 200px;
+        text: "Copyright OpenMacroRecorder Software 2004-2011";
+        color: #000000;
+    }
+    // lblDescription (160,115) — may be 2 lines when registered.
+    Text {
+        x: 160px;
+        y: 115px;
+        width: 200px;
+        text: root.description-text;
+        color: #000000;
+        wrap: word-wrap;
+    }
+
+    // btnOK (291,164,75x23) — AcceptButton+CancelButton.
+    DlgButton {
+        x: 291px;
+        y: 164px;
+        width: 75px;
+        height: 23px;
+        text: "OK";
+        clicked => { root.ok(); }
+    }
+}

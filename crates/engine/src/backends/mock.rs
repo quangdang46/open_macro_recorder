@@ -4,7 +4,8 @@
 //! differential test harness (`eng-tests`).
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
@@ -28,15 +29,17 @@ pub struct MockInputWatch;
 /// Recording `PlatformHost` + `PlaybackHost` for tests and dev tooling.
 ///
 /// All return values are plain configurable fields; mutate them between
-/// calls to script host behaviour. Call history lives behind `RefCell` so
-/// `&self` trait methods can record too.
+/// calls to script host behaviour. Call history and the mutable state live
+/// behind `Mutex`/atomics so `&self` trait methods can record and update —
+/// `PlatformHost` requires `Send + Sync` (shared via `Arc` between the
+/// playback worker and the mouse-poll thread).
 pub struct MockHost {
-    calls: RefCell<Vec<RecordedCall>>,
+    calls: Mutex<Vec<RecordedCall>>,
     started: Instant,
 
     // ---- PlatformHost configuration ----
-    pub cursor_pos: Option<(i32, i32)>,
-    pub clipboard_text: Option<String>,
+    cursor_pos: Mutex<Option<(i32, i32)>>,
+    clipboard_text: Mutex<Option<String>>,
     /// Return `Some` from `clipboard_snapshot_formats` (text-only fallback
     /// still applies when `false`).
     pub clipboard_formats_supported: bool,
@@ -53,19 +56,19 @@ pub struct MockHost {
     pub buttons_swapped: bool,
     pub tick_ms: i64,
     pub block_input_result: bool,
-    pub last_injected_ms: i64,
+    last_injected_ms: AtomicI64,
     pub hotkey_registration_ok: bool,
     pub watch_supported: bool,
 
     // ---- PlaybackHost configuration ----
-    is_stopped: std::cell::Cell<bool>,
+    is_stopped: AtomicBool,
     pub confirm_yes_no_result: bool,
     pub prompt_string_result: String,
     pub prompt_int_result: Option<i32>,
 
     // Callbacks handed to us, kept so tests can fire them.
-    hotkeys: RefCell<Vec<(i32, HotkeyModifiers, Box<dyn FnMut() + Send>)>>,
-    input_watches: RefCell<Vec<Box<dyn FnMut() + Send>>>,
+    hotkeys: Mutex<Vec<(i32, HotkeyModifiers, Box<dyn FnMut() + Send>)>>,
+    input_watches: Mutex<Vec<Box<dyn FnMut() + Send>>>,
 }
 
 impl Default for MockHost {
@@ -77,10 +80,10 @@ impl Default for MockHost {
 impl MockHost {
     pub fn new() -> Self {
         Self {
-            calls: RefCell::new(Vec::new()),
+            calls: Mutex::new(Vec::new()),
             started: Instant::now(),
-            cursor_pos: None,
-            clipboard_text: None,
+            cursor_pos: Mutex::new(None),
+            clipboard_text: Mutex::new(None),
             clipboard_formats_supported: false,
             screen_size: (0, 0),
             capture: None,
@@ -95,39 +98,41 @@ impl MockHost {
             buttons_swapped: false,
             tick_ms: 0,
             block_input_result: false,
-            last_injected_ms: 0,
+            last_injected_ms: AtomicI64::new(0),
             hotkey_registration_ok: false,
             watch_supported: false,
-            is_stopped: std::cell::Cell::new(false),
+            is_stopped: AtomicBool::new(false),
             confirm_yes_no_result: false,
             prompt_string_result: String::new(),
             prompt_int_result: None,
-            hotkeys: RefCell::new(Vec::new()),
-            input_watches: RefCell::new(Vec::new()),
+            hotkeys: Mutex::new(Vec::new()),
+            input_watches: Mutex::new(Vec::new()),
         }
     }
 
     fn record(&self, name: &'static str, args: String) {
         let at_ms = self.started.elapsed().as_millis() as u64;
         self.calls
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .push(RecordedCall { name, args, at_ms });
     }
 
     /// All recorded calls, in order.
     pub fn calls(&self) -> Vec<RecordedCall> {
-        self.calls.borrow().clone()
+        self.calls.lock().unwrap().clone()
     }
 
     /// Just the method names, in order — handy for `assert_eq!` on sequences.
     pub fn call_names(&self) -> Vec<&'static str> {
-        self.calls.borrow().iter().map(|c| c.name).collect()
+        self.calls.lock().unwrap().iter().map(|c| c.name).collect()
     }
 
     /// Recorded calls filtered to one method name.
     pub fn calls_named(&self, name: &str) -> Vec<RecordedCall> {
         self.calls
-            .borrow()
+            .lock()
+            .unwrap()
             .iter()
             .filter(|c| c.name == name)
             .cloned()
@@ -135,17 +140,17 @@ impl MockHost {
     }
 
     pub fn clear_calls(&self) {
-        self.calls.borrow_mut().clear();
+        self.calls.lock().unwrap().clear();
     }
 
     pub fn set_is_stopped(&self, stopped: bool) {
-        self.is_stopped.set(stopped);
+        self.is_stopped.store(stopped, Ordering::SeqCst);
     }
 
     /// Fire the `on_press` callback of the most recent successful
     /// `try_register_hotkey` for `vk`, if any. Returns whether one ran.
-    pub fn press_registered_hotkey(&mut self, vk: i32) -> bool {
-        let mut hotkeys = self.hotkeys.borrow_mut();
+    pub fn press_registered_hotkey(&self, vk: i32) -> bool {
+        let mut hotkeys = self.hotkeys.lock().unwrap();
         if let Some(pos) = hotkeys.iter().rposition(|(k, _, _)| *k == vk) {
             let (_, _, cb) = hotkeys.remove(pos);
             drop(hotkeys);
@@ -159,8 +164,8 @@ impl MockHost {
 
     /// Fire the callback passed to `watch_any_input`, simulating user input.
     /// Returns whether a watch callback was pending.
-    pub fn fire_input_watch(&mut self) -> bool {
-        let cb = self.input_watches.borrow_mut().pop();
+    pub fn fire_input_watch(&self) -> bool {
+        let cb = self.input_watches.lock().unwrap().pop();
         if let Some(mut cb) = cb {
             cb();
             true
@@ -172,17 +177,17 @@ impl MockHost {
 
 impl PlatformHost for MockHost {
     // ---- cursor / mouse ----
-    fn set_cursor_pos(&mut self, x: i32, y: i32) {
+    fn set_cursor_pos(&self, x: i32, y: i32) {
         self.record("set_cursor_pos", format!("({x}, {y})"));
-        self.cursor_pos = Some((x, y));
+        *self.cursor_pos.lock().unwrap() = Some((x, y));
     }
 
     fn get_cursor_pos(&self) -> Option<(i32, i32)> {
         self.record("get_cursor_pos", "()".into());
-        self.cursor_pos
+        *self.cursor_pos.lock().unwrap()
     }
 
-    fn send_mouse_button(&mut self, code: MouseEventCodes, delta: i32) {
+    fn send_mouse_button(&self, code: MouseEventCodes, delta: i32) {
         self.record("send_mouse_button", format!("({code:?}, delta={delta})"));
     }
 
@@ -192,44 +197,45 @@ impl PlatformHost for MockHost {
     }
 
     // ---- keyboard ----
-    fn send_key(&mut self, vk: i32, event: KeyboardEventType) {
+    fn send_key(&self, vk: i32, event: KeyboardEventType) {
         self.record("send_key", format!("(vk={vk}, {event:?})"));
     }
 
     fn try_register_hotkey(
-        &mut self,
+        &self,
         vk: i32,
         mods: HotkeyModifiers,
         on_press: Box<dyn FnMut() + Send>,
     ) -> bool {
         self.record("try_register_hotkey", format!("(vk={vk}, mods={mods:?})"));
         if self.hotkey_registration_ok {
-            self.hotkeys.borrow_mut().push((vk, mods, on_press));
+            self.hotkeys.lock().unwrap().push((vk, mods, on_press));
             true
         } else {
             false
         }
     }
 
-    fn unregister_hotkey(&mut self, vk: i32, mods: HotkeyModifiers) {
+    fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
         self.record("unregister_hotkey", format!("(vk={vk}, mods={mods:?})"));
         self.hotkeys
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .retain(|(k, m, _)| !(*k == vk && *m == mods));
     }
 
-    fn unregister_hotkeys(&mut self) {
+    fn unregister_hotkeys(&self) {
         self.record("unregister_hotkeys", "()".into());
-        self.hotkeys.borrow_mut().clear();
+        self.hotkeys.lock().unwrap().clear();
     }
 
     fn watch_any_input(
-        &mut self,
+        &self,
         on_input: Box<dyn FnMut() + Send>,
     ) -> Option<Box<dyn InputWatch>> {
         self.record("watch_any_input", "<callback>".into());
         if self.watch_supported {
-            self.input_watches.borrow_mut().push(on_input);
+            self.input_watches.lock().unwrap().push(on_input);
             Some(Box::new(MockInputWatch))
         } else {
             None
@@ -239,17 +245,17 @@ impl PlatformHost for MockHost {
     // ---- clipboard ----
     fn clipboard_get_text(&self) -> Option<String> {
         self.record("clipboard_get_text", "()".into());
-        self.clipboard_text.clone()
+        self.clipboard_text.lock().unwrap().clone()
     }
 
-    fn clipboard_set_text(&mut self, text: &str) {
+    fn clipboard_set_text(&self, text: &str) {
         self.record("clipboard_set_text", format!("({text:?})"));
-        self.clipboard_text = Some(text.to_string());
+        *self.clipboard_text.lock().unwrap() = Some(text.to_string());
     }
 
-    fn clipboard_clear(&mut self) {
+    fn clipboard_clear(&self) {
         self.record("clipboard_clear", "()".into());
-        self.clipboard_text = None;
+        *self.clipboard_text.lock().unwrap() = None;
     }
 
     fn clipboard_snapshot_formats(&self) -> Option<Box<dyn Any + Send>> {
@@ -258,7 +264,7 @@ impl PlatformHost for MockHost {
             .then(|| Box::new(Vec::<u8>::new()) as Box<dyn Any + Send>)
     }
 
-    fn clipboard_restore_formats(&mut self, snapshot: Box<dyn Any + Send>) {
+    fn clipboard_restore_formats(&self, snapshot: Box<dyn Any + Send>) {
         self.record(
             "clipboard_restore_formats",
             format!("<{} bytes>", snapshot_size_hint(&snapshot)),
@@ -315,14 +321,14 @@ impl PlatformHost for MockHost {
         self.window_exists_result
     }
 
-    fn close_window_by_title(&mut self, title: &str, treat_as_regex: bool) {
+    fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
         self.record(
             "close_window_by_title",
             format!("({title:?}, regex={treat_as_regex})"),
         );
     }
 
-    fn switch_to_window_by_title(&mut self, title: &str, treat_as_regex: bool) {
+    fn switch_to_window_by_title(&self, title: &str, treat_as_regex: bool) {
         self.record(
             "switch_to_window_by_title",
             format!("({title:?}, regex={treat_as_regex})"),
@@ -330,7 +336,7 @@ impl PlatformHost for MockHost {
     }
 
     fn set_window_rect_by_title(
-        &mut self,
+        &self,
         title: &str,
         treat_as_regex: bool,
         state: i32,
@@ -357,22 +363,22 @@ impl PlatformHost for MockHost {
         self.wait_cursor
     }
 
-    fn open_url(&mut self, url: &str) {
+    fn open_url(&self, url: &str) {
         self.record("open_url", format!("({url:?})"));
     }
 
-    fn open_file(&mut self, path: &str, arguments: &str, run_as_admin: bool) {
+    fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
         self.record(
             "open_file",
             format!("({path:?}, args={arguments:?}, admin={run_as_admin})"),
         );
     }
 
-    fn shutdown_system(&mut self, code: i32) {
+    fn shutdown_system(&self, code: i32) {
         self.record("shutdown_system", format!("(code={code})"));
     }
 
-    fn lock_workstation(&mut self) {
+    fn lock_workstation(&self) {
         self.record("lock_workstation", "()".into());
     }
 
@@ -381,30 +387,30 @@ impl PlatformHost for MockHost {
         self.tick_ms
     }
 
-    fn time_begin_period(&mut self, ms: u32) {
+    fn time_begin_period(&self, ms: u32) {
         self.record("time_begin_period", format!("({ms})"));
     }
 
-    fn time_end_period(&mut self, ms: u32) {
+    fn time_end_period(&self, ms: u32) {
         self.record("time_end_period", format!("({ms})"));
     }
 
-    fn block_input(&mut self, block: bool) -> bool {
+    fn block_input(&self, block: bool) -> bool {
         self.record("block_input", format!("(block={block})"));
         self.block_input_result
     }
 
     fn last_injected_input_ms(&self) -> i64 {
         self.record("last_injected_input_ms", "()".into());
-        self.last_injected_ms
+        self.last_injected_ms.load(Ordering::Relaxed)
     }
 
-    fn set_last_injected_input_ms(&mut self, ms: i64) {
+    fn set_last_injected_input_ms(&self, ms: i64) {
         self.record("set_last_injected_input_ms", format!("({ms})"));
-        self.last_injected_ms = ms;
+        self.last_injected_ms.store(ms, Ordering::Relaxed);
     }
 
-    fn connect_vpn(&mut self, name: &str) {
+    fn connect_vpn(&self, name: &str) {
         self.record("connect_vpn", format!("({name:?})"));
     }
 }
@@ -420,7 +426,7 @@ fn snapshot_size_hint(snapshot: &Box<dyn Any + Send>) -> usize {
 
 impl PlaybackHost for MockHost {
     fn is_stopped(&self) -> bool {
-        self.is_stopped.get()
+        self.is_stopped.load(Ordering::SeqCst)
     }
 
     fn pause_playback(&mut self) {
@@ -433,7 +439,7 @@ impl PlaybackHost for MockHost {
 
     fn stop_playback(&mut self) {
         self.record("stop_playback", "()".into());
-        self.is_stopped.set(true);
+        self.is_stopped.store(true, Ordering::SeqCst);
     }
 
     fn pause_play_wait_for_user(&mut self) {
@@ -482,7 +488,7 @@ mod tests {
 
     #[test]
     fn records_calls_in_order() {
-        let mut host = MockHost::new();
+        let host = MockHost::new();
         host.set_cursor_pos(10, 20);
         host.send_key(0x41, KeyboardEventType::KeyDown);
         host.clipboard_set_text("hi");
@@ -502,7 +508,7 @@ mod tests {
         host.titles = vec!["a".into(), "b".into()];
         host.process_exists_result = true;
         host.pixel_rgb = Some(0x112233);
-        host.clipboard_text = Some("clip".into());
+        *host.clipboard_text.lock().unwrap() = Some("clip".into());
 
         assert_eq!(host.screen_width(), 1920);
         assert_eq!(host.screen_height(), 1080);
@@ -514,7 +520,7 @@ mod tests {
 
     #[test]
     fn clipboard_set_updates_get() {
-        let mut host = MockHost::new();
+        let host = MockHost::new();
         host.clipboard_set_text("hello");
         assert_eq!(host.clipboard_get_text().as_deref(), Some("hello"));
         host.clipboard_clear();

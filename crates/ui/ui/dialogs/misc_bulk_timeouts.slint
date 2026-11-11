@@ -1,0 +1,92 @@
+// BulkEditTimeoutsForm — port of EditForms/BulkEditTimeoutsForm.cs
+// (309x268 client). "Bulk Edit Timeouts".
+
+import { DlgButton } from "../edit_dialog_base.slint";
+import { WinRadioML, WinSpinInt } from "misc_widgets.slint";
+
+export component BulkEditTimeoutsForm inherits Window {
+    width: 309px;
+    height: 268px;
+    default-font-size: 11px;
+    background: #f0f0f0;
+    title: "Bulk Edit Timeouts";
+
+    // ResetDelaysMode: 0 = All (rbAll, default checked), 1 = NotLess,
+    // 2 = NotGreater. Value = milliseconds.
+    in-out property <int> mode: 0;
+    in-out property <int> milliseconds: 0;
+
+    callback ok();
+    callback cancel();
+
+    // label1 at (12,9) — 2-line caption.
+    Text {
+        x: 12px;
+        y: 9px;
+        width: 220px;
+        text: "Use this form to set the timeouts for the delay\nevents in the selection to the specified value.";
+        color: #000000;
+        wrap: word-wrap;
+    }
+
+    // label2 "Milliseconds:" at (12,57); ntbMilliseconds at (85,55,120x20).
+    Text {
+        x: 12px;
+        y: 57px;
+        text: "Milliseconds:";
+        color: #000000;
+    }
+    WinSpinInt {
+        x: 85px;
+        y: 55px;
+        width: 120px;
+        value <=> root.milliseconds;
+        max-value: 100000;
+    }
+
+    // rbAll (15,111); rbNotLess (15,134,~257x30); rbNotGreater (15,170,~282x30).
+    WinRadioML {
+        x: 15px;
+        y: 111px;
+        width: 290px;
+        text: "Reset all delays in the selection to the value specified";
+        checked: root.mode == 0;
+        clicked => { root.mode = 0; }
+    }
+    WinRadioML {
+        x: 15px;
+        y: 134px;
+        width: 290px;
+        height: 30px;
+        text: "Make delays NOT LESS than the specified value\n(i.e. only lesser timeouts will be affected)";
+        checked: root.mode == 1;
+        clicked => { root.mode = 1; }
+    }
+    WinRadioML {
+        x: 15px;
+        y: 170px;
+        width: 290px;
+        height: 30px;
+        text: "Make delays NOT GREATER than the specified value\n(i.e. only greater timeouts will be affected)";
+        checked: root.mode == 2;
+        clicked => { root.mode = 2; }
+    }
+
+    // btnOk (141,233,75x23); btnCancel (222,233,75x23).
+    DlgButton {
+        x: 141px;
+        y: 233px;
+        width: 75px;
+        height: 23px;
+        text: "OK";
+        clicked => { root.ok(); }
+    }
+    DlgButton {
+        x: 222px;
+        y: 233px;
+        width: 75px;
+        height: 23px;
+        text: "Cancel";
+        clicked => { root.cancel(); }
+    }
+}
