@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 slint::slint! {
+    import { Button } from "std-widgets.slint";
+
     export component MainWindow inherits Window {
         width: 560px;
         height: 420px;
@@ -117,13 +119,12 @@ fn run_xcap_tests(log: &Log) {
     for _ in 0..ITERS {
         let t = Instant::now();
         match monitor.capture_image() {
-            Ok(img) => times.push(t.elapsed().as_secs_f64() * 1000.0),
+            Ok(_) => times.push(t.elapsed().as_secs_f64() * 1000.0),
             Err(e) => {
                 push(log, format!("[xcap] capture iter {}: FAIL {e}", times.len()));
                 break;
             }
         }
-        let _ = img;
     }
     if !times.is_empty() {
         let min = times.iter().cloned().fold(f64::INFINITY, f64::min);
@@ -140,7 +141,8 @@ fn run_xcap_tests(log: &Log) {
 }
 
 fn run_cursor_poll_test(log: &Log) {
-    use core_graphics::event::{CGEvent, CGEventSource, CGEventSourceStateID};
+    use core_graphics::event::CGEvent;
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
     let source = match CGEventSource::new(CGEventSourceStateID::CombinedSessionState) {
         Ok(s) => s,
@@ -200,6 +202,15 @@ fn run_clipboard_test(log: &Log) {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Headless mode for clean latency measurement: `--capture-only` runs just
+    // the xcap benchmark without the Slint window, enigo or rfd.
+    if std::env::args().any(|a| a == "--capture-only") {
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        run_xcap_tests(&log);
+        run_cursor_poll_test(&log);
+        return Ok(());
+    }
+
     let app = MainWindow::new()?;
     let log: Log = Arc::new(Mutex::new(Vec::new()));
 
@@ -207,12 +218,10 @@ fn main() -> anyhow::Result<()> {
 
     // Blocking capability tests run off the UI thread; results stream to the UI
     // via the shared log buffer drained by a slint::Timer below.
+    // NOTE: enigo tests are NOT here — see the timer below.
     {
         let log = log.clone();
         std::thread::spawn(move || {
-            // Small delay so the window is up before we move/click/type.
-            std::thread::sleep(Duration::from_millis(800));
-            run_enigo_tests(&log);
             run_xcap_tests(&log);
             run_cursor_poll_test(&log);
             run_clipboard_test(&log);
@@ -220,14 +229,32 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
+    // NOTE: slint::Timer handles must stay alive — dropping one cancels it —
+    // so all timers are bound in main() scope until app.run() returns.
+
+    // enigo's key() path calls TextInputSource (TSM) APIs that hard-assert the
+    // main dispatch queue — calling them off the main thread SIGTRAPs the whole
+    // process (verified via crash report). Run all enigo tests on the UI thread
+    // via a single-shot timer shortly after startup.
+    let enigo_timer = {
+        let log = log.clone();
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(45_000),
+            move || run_enigo_tests(&log),
+        );
+        timer
+    };
+
     // Drain the shared log buffer into the Slint property ~4x/sec.
-    {
+    let drain_timer = {
         let weak = app.as_weak();
         let log = log.clone();
         let timer = slint::Timer::default();
         timer.start(
-            Duration::from_millis(250),
             slint::TimerMode::Repeated,
+            Duration::from_millis(250),
             move || {
                 let Some(app) = weak.upgrade() else { return };
                 let batch: Vec<String> = {
@@ -245,21 +272,20 @@ fn main() -> anyhow::Result<()> {
                 app.set_log(text.into());
             },
         );
-    }
+        timer
+    };
 
     // rfd async file dialog via slint::spawn_local, triggered by the button.
     {
         let log = log.clone();
         app.on_pick_file(move || {
             let log = log.clone();
-            slint::spawn_local(async move {
+            let _ = slint::spawn_local(async move {
                 let path = rfd::AsyncFileDialog::new().pick_file().await;
                 let msg = match path {
                     Some(p) => format!(
                         "[rfd] picked: {}",
-                        p.as_path()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| format!("{p:?}"))
+                        p.path().display()
                     ),
                     None => "[rfd] dialog cancelled".to_string(),
                 };
@@ -270,15 +296,18 @@ fn main() -> anyhow::Result<()> {
 
     // Auto-open the dialog once shortly after startup so a plain run proves the
     // pattern without needing a click (cancel it to continue).
-    {
+    let dialog_timer = {
         let weak = app.as_weak();
         let timer = slint::Timer::default();
         timer.start(
-            Duration::from_millis(1500),
             slint::TimerMode::SingleShot,
+            // Opened late on purpose: an NSOpenPanel on screen appears to stall
+            // xcap's first ScreenCaptureKit capture, so let the latency tests
+            // finish first.
+            Duration::from_millis(50_000),
             move || {
                 let weak = weak.clone();
-                slint::spawn_local(async move {
+                let _ = slint::spawn_local(async move {
                     let path = rfd::AsyncFileDialog::new()
                         .set_title("spike-screen: pick any file")
                         .pick_file()
@@ -292,8 +321,10 @@ fn main() -> anyhow::Result<()> {
                 });
             },
         );
-    }
+        timer
+    };
 
+    let _keep_alive = (enigo_timer, drain_timer, dialog_timer);
     app.run()?;
     Ok(())
 }

@@ -8,3 +8,6 @@ license.workspace = true
 openrecorder-engine = { path = "../engine" }
 slint.workspace = true
 anyhow.workspace = true
+
+[build-dependencies]
+slint-build = "1"

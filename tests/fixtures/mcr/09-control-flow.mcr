@@ -1,0 +1,33 @@
+REPEAT : 3 : 0 : 0 : Enter the number of iterations: : 0 : 0
+INCREMENT CLIPBOARD : 1
+ENDREPEAT
+REPEAT : 10 : 1 : 0 : How many times? : 0 : 0
+ENDREPEAT
+REPEAT : 0 : 0 : 1 :  : 0 : 0
+ENDREPEAT
+REPEAT : 0 : 0 : 0 :  : 1 : 50
+INCREMENT CLIPBOARD : 2
+ENDREPEAT
+REPEAT : 5 : 0 : 0 :  : 0 : 0
+REPEAT : 2 : 0 : 0 : inner : 0 : 0
+IF ITERATION EQUALS : 1 : 0
+MESSAGE BOX : first inner iteration
+ENDIF
+IF ITERATION EQUALS : 2 : 0
+MESSAGE BOX : second inner iteration
+ELSE
+MESSAGE BOX : not second
+ENDIF
+ENDREPEAT
+IF ITERATION EQUALS : 3 : 1
+MESSAGE BOX : every third outer iteration
+ENDIF
+EXIT LOOP
+ENDREPEAT
+REPEAT : 4 : 0 : 0 :  : 0 : 0
+IF ITERATION EQUALS : 2 : 0
+EXIT LOOP
+ENDIF
+ENDREPEAT
+BREAKPOINT
+PAUSE PLAYBACK

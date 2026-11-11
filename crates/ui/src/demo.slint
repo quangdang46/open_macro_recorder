@@ -1,0 +1,36 @@
+// Demo window exercising both HotkeyControl variants.
+import { HotkeyControl } from "hotkey_control.slint";
+
+export component MainWindow inherits Window {
+    width: 420px;
+    height: 220px;
+    title: "HotkeyControl demo";
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        Text {
+            text: "Recorder variant (Win allowed):";
+        }
+        recorder := HotkeyControl {
+            allow-win-modifier: true;
+        }
+
+        Text {
+            text: "Launcher variant (Ctrl/Alt/Shift only):";
+        }
+        launcher := HotkeyControl {
+            allow-win-modifier: false;
+        }
+
+        Text {
+            text: "recorder: vk=" + recorder.vk-code + " mods=" + recorder.modifier-flags
+                + "  [" + recorder.hotkey-string + "]";
+        }
+        Text {
+            text: "launcher: vk=" + launcher.vk-code + " mods=" + launcher.modifier-flags
+                + "  [" + launcher.hotkey-string + "]";
+        }
+    }
+}

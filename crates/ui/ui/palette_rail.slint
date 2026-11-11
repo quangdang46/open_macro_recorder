@@ -1,0 +1,186 @@
+// Left insert palette rail — 1:1 port of the WinForms `_toolPalette`
+// ToolStrip in MainForm.cs (Dock=Left, 60px wide, VerticalStackWithOverflow,
+// ImageScalingSize 24x24, buttons 57x28 image-only, dropdown carets,
+// ToolStripSeparators, ToolTipText tooltips, Visible = Settings.InsertToolbar).
+//
+// The entry tree is data-driven: `entries` is fed from
+// crates/ui/src/insert_spec.rs (GetViewInsertSpec port) via palette.rs glue.
+// `kind`: 0 = button, 1 = separator, 2 = submenu — matching EntryKind.
+// `menu-height` is the precomputed dropdown popup height in px
+// (palette.rs: 24px per item + 6px per separator child).
+
+export struct PaletteChild {
+    kind: int,      // 0 = item, 1 = separator
+    label: string,
+    tip: string,
+    action: string,
+}
+
+export struct PaletteEntry {
+    kind: int,          // 0 = button, 1 = separator, 2 = submenu
+    label: string,
+    icon: image,
+    tip: string,
+    action: string,
+    menu-height: int,   // popup height in px; only meaningful for kind == 2
+    children: [PaletteChild],
+}
+
+export component PaletteRail inherits Rectangle {
+    // Matches ToolStrip Size.Width = 60 (incl. 2px right padding).
+    width: 60px;
+    // height is set by the parent layout (rail fills the window height).
+    background: #f0f0f0;
+
+    // View > "Show insert toolbar" toggle (Settings.InsertToolbar).
+    in property <bool> insert-toolbar-visible: true;
+    visible: insert-toolbar-visible;
+
+    in property <[PaletteEntry]> entries;
+
+    // Total height of the entry column in px — needed because Flickable
+    // can't auto-measure `for` delegates (slint#407). palette.rs computes
+    // this via `rail_content_height()` (28px per button/submenu, 8px per
+    // separator). Required: palette.rs `rail_content_height()` feeds it.
+    in property <length> entries-height;
+
+    // index of the currently open dropdown, -1 = closed (WinForms dropdown state)
+    in-out property <int> open-index: -1;
+    // content-space y of the clicked dropdown button (for popup placement)
+    in-out property <length> open-y: 0px;
+
+    callback insert-command(string);
+
+    flick := Flickable {
+        width: 100%;
+        height: 100%;
+        content-height: root.entries-height;
+
+        vbox := VerticalLayout {
+            spacing: 0px;
+
+            for entry[i] in root.entries : palette-row := Rectangle {
+                height: entry.kind == 1 ? 8px : 28px;
+                width: 100%;
+
+                // ToolStripSeparator: 1px line centred in the row.
+                if entry.kind == 1 : Rectangle {
+                    x: 4px;
+                    y: 3px;
+                    width: parent.width - 8px;
+                    height: 1px;
+                    background: #a0a0a0;
+                }
+
+                if entry.kind != 1 : btn := Rectangle {
+                    x: 1px;
+                    width: 57px;
+                    height: 28px;
+                    background: touch.has-hover ? #316ac5 : transparent;
+
+                    // 24x24 icon, centered (ImageScalingSize).
+                    Image {
+                        source: entry.icon;
+                        x: (parent.width - 24px) / 2;
+                        y: (parent.height - 24px) / 2;
+                        width: 24px;
+                        height: 24px;
+                    }
+
+                    // Dropdown caret (ToolStripDropDownButton arrow).
+                    if entry.kind == 2 : Text {
+                        x: parent.width - 12px;
+                        y: (parent.height - 8px) / 2;
+                        text: "▼";
+                        color: #404040;
+                        font-size: 7px;
+                    }
+
+                    // Verbatim ToolTipText (only Pause/Break carries a tip at
+                    // rail level; BREAKPOINT/PAUSE tips live in the popup).
+                    if entry.tip != "" : Tooltip {
+                        text: @markdown("\{entry.tip}");
+                    }
+
+                    touch := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => {
+                            if (entry.kind == 2) {
+                                root.open-index = i;
+                                root.open-y = palette-row.y;
+                            } else {
+                                root.insert-command(entry.action);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Click-catcher to dismiss an open dropdown (clicking elsewhere in the
+    // strip closes the WinForms dropdown without activating the button).
+    if root.open-index >= 0 : TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.open-index = -1; }
+    }
+
+    // Dropdown popup — children of the open submenu, anchored to the rail's
+    // right edge at the clicked button's y, clamped inside the window.
+    if root.open-index >= 0 : Rectangle {
+        x: root.width;
+        y: max(0px, min(root.open-y + flick.content-y,
+                       root.height - root.entries[root.open-index].menu-height * 1px));
+        width: 200px;
+        height: root.entries[root.open-index].menu-height * 1px;
+        background: white;
+        border-width: 1px;
+        border-color: #a0a0a0;
+
+        vbox-menu := VerticalLayout {
+            spacing: 0px;
+
+            for child in root.entries[root.open-index].children : Rectangle {
+                height: child.kind == 1 ? 6px : 24px;
+                width: 100%;
+
+                if child.kind == 1 : Rectangle {
+                    x: 6px;
+                    y: 2px;
+                    width: parent.width - 12px;
+                    height: 1px;
+                    background: #a0a0a0;
+                }
+
+                if child.kind != 1 : menu-btn := Rectangle {
+                    background: menu-touch.has-hover ? #316ac5 : transparent;
+
+                    Text {
+                        x: 8px;
+                        y: (parent.height - 12px) / 2;
+                        text: child.label;
+                        color: #202020;
+                        font-size: 11px;
+                        overflow: elide;
+                        width: parent.width - 16px;
+                    }
+
+                    if child.tip != "" : Tooltip {
+                        text: @markdown("\{child.tip}");
+                    }
+
+                    menu-touch := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => {
+                            root.insert-command(child.action);
+                            root.open-index = -1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

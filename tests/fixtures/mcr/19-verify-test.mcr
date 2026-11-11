@@ -1,0 +1,3 @@
+DELAY : 20000
+COMMENT : compatibility
+DELAY : 20000
