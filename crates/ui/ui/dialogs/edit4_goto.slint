@@ -1,0 +1,32 @@
+// EditGotoForm — port of EditForms/EditGotoForm.cs.
+// GOTO label picker; `label-values` is filled by Rust with all LABEL commands.
+
+import { EditDialogBase, EditableCombo } from "../edit_dialog_base.slint";
+
+export component EditGotoForm inherits EditDialogBase {
+    title-text: "The GOTO statement transfers the macro execution control directly to the specified label.";
+
+    // LabelName (combo, sorted, editable in WinForms DropDown style).
+    in property <[string]> label-values: [];
+    in-out property <string> label-name: "";
+    in-out property <int> label-index: -1;
+
+    // label1 "&Where to jump (label name):" at (32,137) — '&' is the WinForms
+    // mnemonic marker, not displayed.
+    Text {
+        x: 32px;
+        y: 137px;
+        text: "Where to jump (label name):";
+        color: #000000;
+    }
+    // cmbLabelName at (177,134,261x21).
+    EditableCombo {
+        x: 177px;
+        y: 134px;
+        width: 261px;
+        height: 21px;
+        values <=> root.label-values;
+        text <=> root.label-name;
+        current-index <=> root.label-index;
+    }
+}

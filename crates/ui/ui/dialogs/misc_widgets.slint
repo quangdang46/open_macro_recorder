@@ -1,0 +1,121 @@
+// Misc-batch WinForms look-alike primitives that edit_dialog_base.slint
+// does not provide: NumericUpDown (WinSpinInt) and LinkLabel (WinLink).
+// Owned by the misc dialog batch.
+
+// ---------------------------------------------------------------------------
+// NumericUpDown approximation: sunken edit field + up/down spinner buttons.
+// `value` is clamped to [min-value, max-value] and mirrored into `text`;
+// typed input stays verbatim in `text` (Rust side parses on OK).
+// ---------------------------------------------------------------------------
+export component WinSpinInt inherits Rectangle {
+    in-out property <int> value: 0;
+    in-out property <string> text: "0";
+    in property <int> min-value: -1000000;
+    in property <int> max-value: 1000000;
+    in property <bool> enabled: true;
+    height: 20px;
+
+    background: root.enabled ? #ffffff : #f0f0f0;
+    border-width: 1px;
+    border-color: #a0a0a0;
+
+    changed root.value => {
+        root.value = min(max(root.value, root.min-value), root.max-value);
+        root.text = root.value.to-string-unlocalized;
+    }
+
+    field := TextInput {
+        x: 3px;
+        y: 0px;
+        width: parent.width - 22px;
+        height: parent.height;
+        text <=> root.text;
+        enabled: root.enabled;
+        single-line: true;
+        font-size: 11px;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        // Best-effort parse of typed input back into `value`.
+        edited => {
+            if (root.text.is-float) {
+                root.value = root.text.to-float;
+            }
+        }
+    }
+
+    spin := Rectangle {
+        x: parent.width - 19px;
+        y: 0px;
+        width: 18px;
+        height: parent.height;
+        background: root.enabled ? #f0f0f0 : #e1e1e1;
+        border-width: 1px;
+        border-color: #a0a0a0;
+
+        up := Rectangle {
+            width: 100%;
+            height: parent.height / 2;
+            background: up-touch.has-hover && root.enabled ? #d6d6d6 : transparent;
+            Text {
+                text: "▲";
+                font-size: 6px;
+                color: #404040;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: 100%;
+                height: 100%;
+            }
+            up-touch := TouchArea {
+                enabled: root.enabled;
+                clicked => { root.value += 1; }
+            }
+        }
+        down := Rectangle {
+            y: parent.height / 2;
+            width: 100%;
+            height: parent.height / 2;
+            background: down-touch.has-hover && root.enabled ? #d6d6d6 : transparent;
+            Text {
+                text: "▼";
+                font-size: 6px;
+                color: #404040;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: 100%;
+                height: 100%;
+            }
+            down-touch := TouchArea {
+                enabled: root.enabled;
+                clicked => { root.value -= 1; }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LinkLabel approximation: blue text + click callback. Width must be set by
+// the caller (or bind to preferred text width).
+// ---------------------------------------------------------------------------
+export component WinLink inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    height: 15px;
+    background: transparent;
+
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.enabled ? #0000ee : #a0a0a0;
+        font-size: 11px;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked-link(); }
+    }
+    callback clicked-link();
+}

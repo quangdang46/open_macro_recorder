@@ -1,0 +1,32 @@
+// EditDelFileForm — port of EditDelFileForm.cs.
+// Delete File: single path + browse.
+import { EditDialogBase, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
+
+export component EditDelFileForm inherits EditDialogBase {
+    title-text: "Delete File command simply deletes a file";
+
+    in-out property <string> path-text;
+
+    callback browse-file();
+
+    // label1 "File path:" @12,113 + txPath @12,129 399x20 + btnBrowse @417,127
+    Text {
+        x: 12px;
+        y: 113px;
+        text: "File path:";
+    }
+    path-edit := DlgEdit {
+        x: 12px;
+        y: 129px;
+        width: 399px;
+        text <=> root.path-text;
+    }
+    DlgButton {
+        x: 417px;
+        y: 127px;
+        width: 75px;
+        height: 23px;
+        text: "browse...";
+        clicked => { root.browse-file(); }
+    }
+}

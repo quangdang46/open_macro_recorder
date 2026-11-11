@@ -1,0 +1,448 @@
+//! Port of `ClipboardHelper.cs` plus the clipboard-touching command helpers
+//! (`TypeTextCommand`, `TypeDateCommand`, `TypeEnvirVar`, `PasteCommand`,
+//! `ClearClipboardCommand`, `SetClipboardCommand`, `IncrementClpbrdCommand`,
+//! `IfClipboardCommand`). All OS calls go through `PlatformHost`; the UI-thread
+//! marshalling the C# does via `IPlaybackHost.RunOnUiThread` is the host
+//! implementation's concern (the trait has no way to lend `&mut host` into a
+//! `Send` closure).
+
+use std::any::Any;
+use std::time::{Duration, Instant};
+
+use crate::command::pause_execution;
+use crate::host::{PlaybackHost, PlatformHost};
+use crate::primitives::{ClipboardCompareType, KeyboardEventType};
+
+/// How long `set_clipboard_value` polls for the clipboard to reflect the new
+/// text — the C# `Environment.TickCount64 + 1000` deadline.
+const SET_CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Poll slice inside that deadline (`Thread.Sleep(10)` in the C#).
+const SET_CLIPBOARD_POLL: Duration = Duration::from_millis(10);
+
+/// Opaque clipboard snapshot — port of the `object` returned by
+/// `ClipboardHelper.Snapshot()`. `Formats` wraps whatever
+/// `PlatformHost::clipboard_snapshot_formats` produced (the Windows backend
+/// already skips the GDI-handle formats CF_BITMAP/CF_METAFILEPICT/CF_PALETTE/
+/// CF_ENHMETAFILE, WindowsBackend.cs:388-390); `Text` is the text-only
+/// fallback used when all-formats snapshots are unsupported.
+pub enum ClipboardSnapshot {
+    Formats(Box<dyn Any + Send>),
+    /// `None` mirrors a null C# snapshot (`ClipboardGetText` returned null):
+    /// `restore` is then a no-op, exactly like `Restore(null)`.
+    Text(Option<String>),
+}
+
+/// Port of `ClipboardHelper.Snapshot()`: prefer the all-formats snapshot,
+/// fall back to the current clipboard text.
+pub fn snapshot_all(host: &dyn PlatformHost) -> ClipboardSnapshot {
+    if let Some(snap) = host.clipboard_snapshot_formats() {
+        return ClipboardSnapshot::Formats(snap);
+    }
+    ClipboardSnapshot::Text(host.clipboard_get_text())
+}
+
+/// Port of `ClipboardHelper.Restore()`: string snapshots go back through
+/// `clipboard_set_text`; format snapshots through `clipboard_restore_formats`.
+pub fn restore(snapshot: ClipboardSnapshot, host: &mut dyn PlatformHost) {
+    match snapshot {
+        ClipboardSnapshot::Formats(snap) => host.clipboard_restore_formats(snap),
+        ClipboardSnapshot::Text(Some(text)) => host.clipboard_set_text(&text),
+        ClipboardSnapshot::Text(None) => {}
+    }
+}
+
+/// Port of `ClipboardHelper.SetClipboardValue`: set the text, then poll for up
+/// to 1s until `clipboard_get_text` reflects it (the C# waits because the set
+/// may be marshalled asynchronously through the UI host). Sleeps 10ms between
+/// checks and gives up silently on timeout — same as the C# `while` loop.
+pub fn set_clipboard_value(text: &str, host: &mut dyn PlatformHost) {
+    host.clipboard_set_text(text);
+    let deadline = Instant::now() + SET_CLIPBOARD_TIMEOUT;
+    loop {
+        // `(GetText() ?? "") == (text ?? "")`
+        if host.clipboard_get_text().unwrap_or_default() == text {
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(SET_CLIPBOARD_POLL);
+    }
+}
+
+/// Port of `MacroCommand.SendControlV` for callers that don't have a
+/// `CommandContext` — same VK_LCONTROL/'V' sequence with 100ms gaps.
+fn send_control_v(host: &mut dyn PlatformHost, playback: &mut dyn PlaybackHost) {
+    host.send_key(0xA2, KeyboardEventType::KeyDown); // VK_LCONTROL
+    pause_execution(100, 0, Some(&*playback));
+    host.send_key(0x56, KeyboardEventType::KeyDown); // 'V'
+    pause_execution(100, 0, Some(&*playback));
+    host.send_key(0x56, KeyboardEventType::KeyUp);
+    pause_execution(100, 0, Some(&*playback));
+    host.send_key(0xA2, KeyboardEventType::KeyUp);
+}
+
+/// The exact clipboard dance shared by TYPE TEXT / TYPE DATE / TYPE
+/// ENVIRONMENT (SimpleCommands.cs:202-214, 225-236, 247-259):
+/// snapshot -> pause 300ms -> clear -> set text (with poll) -> pause 100ms ->
+/// Ctrl+V -> pause 1000ms -> restore snapshot.
+///
+/// Callers keep their own guards: TYPE TEXT returns early on empty text while
+/// TYPE ENVIRONMENT types an empty string when the variable is unset — the
+/// helper performs the full sequence unconditionally.
+pub fn type_text_via_clipboard(
+    text: &str,
+    host: &mut dyn PlatformHost,
+    playback: &mut dyn PlaybackHost,
+) {
+    let snapshot = snapshot_all(host);
+    pause_execution(300, 0, Some(&*playback));
+    host.clipboard_clear();
+    set_clipboard_value(text, host);
+    pause_execution(100, 0, Some(&*playback));
+    send_control_v(host, playback);
+    pause_execution(1000, 0, Some(&*playback));
+    restore(snapshot, host);
+}
+
+/// Port of `PasteCommand.ProcessCommand` — just the Ctrl+V sequence.
+pub fn paste(host: &mut dyn PlatformHost, playback: &mut dyn PlaybackHost) {
+    send_control_v(host, playback);
+}
+
+/// Port of `ClearClipboardCommand.ProcessCommand` /
+/// `ClipboardHelper.EmptyClipboard`.
+pub fn empty_clipboard(host: &mut dyn PlatformHost) {
+    host.clipboard_clear();
+}
+
+/// Port of `IncrementClpbrdCommand.ProcessCommand`: parse the clipboard text
+/// as an integer; on success write back `text + value` through
+/// `set_clipboard_value` (with the same poll), on failure do nothing.
+/// Returns whether the clipboard was updated.
+///
+/// The C# uses `int.TryParse`; this port accepts any `i64` (the command's
+/// `Value` field is `i32`, matching the original `int.Parse` on load).
+pub fn increment_clipboard(value: i64, host: &mut dyn PlatformHost) -> bool {
+    let Some(text) = host.clipboard_get_text() else {
+        return false;
+    };
+    let Ok(result) = text.parse::<i64>() else {
+        return false;
+    };
+    set_clipboard_value(&(result + value).to_string(), host);
+    true
+}
+
+/// Port of `ClipboardHelper.GetText` for the IF/INCREMENT commands.
+pub fn clipboard_text(host: &dyn PlatformHost) -> Option<String> {
+    host.clipboard_get_text()
+}
+
+/// Evaluate the `IfClipboardCommand.CompareType` flag (the part before the
+/// `NOTEquals` inversion in `EvaluateCondition`, SimpleCommands.cs:323-338).
+/// `text` is the raw clipboard text (`None` = C# null).
+pub fn clipboard_value_matches(
+    text: Option<&str>,
+    compared_text: &str,
+    compare_type: ClipboardCompareType,
+) -> bool {
+    // `string.IsNullOrEmpty(text)` — null or "".
+    if compare_type == ClipboardCompareType::Empty {
+        return text.map_or(true, str::is_empty);
+    }
+    // All other compare types require a non-empty clipboard text.
+    let Some(t) = text.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    match compare_type {
+        ClipboardCompareType::Equals => t == compared_text,
+        ClipboardCompareType::Contains => t.contains(compared_text),
+        ClipboardCompareType::GreaterThan => {
+            // `text.IsNumeric() && ComparedText.IsNumeric()` then `double.Parse` compare.
+            match (t.parse::<f64>(), compared_text.parse::<f64>()) {
+                (Ok(a), Ok(b)) => a > b,
+                _ => false,
+            }
+        }
+        ClipboardCompareType::Empty => unreachable!(),
+    }
+}
+
+/// Same as `clipboard_value_matches` but reads the text from the host —
+/// drop-in for `IfClipboardCommand.EvaluateCondition`'s flag computation.
+pub fn clipboard_matches(
+    host: &dyn PlatformHost,
+    compared_text: &str,
+    compare_type: ClipboardCompareType,
+) -> bool {
+    clipboard_value_matches(host.clipboard_get_text().as_deref(), compared_text, compare_type)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::is_numeric;
+    use crate::primitives::KeyboardEventType;
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Records every clipboard/keyboard call in order.
+    struct MockHost {
+        log: RefCell<Vec<String>>,
+        text: RefCell<String>,
+        formats_supported: bool,
+        /// When false, `clipboard_set_text` does NOT update `text`, so the
+        /// set-clipboard poll runs to its 1s deadline.
+        set_updates_text: bool,
+        reads: Cell<u64>,
+    }
+
+    impl MockHost {
+        fn new(formats_supported: bool) -> Self {
+            Self {
+                log: RefCell::new(Vec::new()),
+                text: RefCell::new(String::new()),
+                formats_supported,
+                set_updates_text: true,
+                reads: Cell::new(0),
+            }
+        }
+        fn with_text(self, text: &str) -> Self {
+            *self.text.borrow_mut() = text.to_string();
+            self
+        }
+        fn not_updating(mut self) -> Self {
+            self.set_updates_text = false;
+            self
+        }
+        fn entries(&self) -> Vec<String> {
+            self.log.borrow().clone()
+        }
+    }
+
+    impl PlatformHost for MockHost {
+        fn clipboard_get_text(&self) -> Option<String> {
+            self.reads.set(self.reads.get() + 1);
+            Some(self.text.borrow().clone())
+        }
+        fn clipboard_set_text(&mut self, text: &str) {
+            self.log.borrow_mut().push(format!("set_text({text})"));
+            if self.set_updates_text {
+                *self.text.borrow_mut() = text.to_string();
+            }
+        }
+        fn clipboard_clear(&mut self) {
+            self.log.borrow_mut().push("clear".to_string());
+            self.text.borrow_mut().clear();
+        }
+        fn clipboard_snapshot_formats(&self) -> Option<Box<dyn Any + Send>> {
+            if !self.formats_supported {
+                return None;
+            }
+            self.log.borrow_mut().push("snapshot_formats".to_string());
+            Some(Box::new("snap".to_string()) as Box<dyn Any + Send>)
+        }
+        fn clipboard_restore_formats(&mut self, snapshot: Box<dyn Any + Send>) {
+            self.log.borrow_mut().push("restore_formats".to_string());
+            if let Ok(saved) = snapshot.downcast::<String>() {
+                *self.text.borrow_mut() = *saved;
+            }
+        }
+        fn send_key(&mut self, vk: i32, event: KeyboardEventType) {
+            self.log.borrow_mut().push(format!("key({vk},{event:?})"));
+        }
+    }
+
+    struct MockPlayback {
+        stopped: AtomicBool,
+    }
+
+    impl MockPlayback {
+        fn running() -> Self {
+            Self { stopped: AtomicBool::new(false) }
+        }
+    }
+
+    impl PlaybackHost for MockPlayback {
+        fn is_stopped(&self) -> bool {
+            self.stopped.load(Ordering::Relaxed)
+        }
+        fn pause_playback(&mut self) {}
+        fn resume_playback(&mut self) {}
+        fn stop_playback(&mut self) {}
+        fn pause_play_wait_for_user(&mut self) {}
+        fn resume_play_wait_for_user(&mut self) {}
+    }
+
+    fn ctrl_v_keys() -> Vec<String> {
+        vec![
+            "key(162,KeyDown)".to_string(),
+            "key(86,KeyDown)".to_string(),
+            "key(86,KeyUp)".to_string(),
+            "key(162,KeyUp)".to_string(),
+        ]
+    }
+
+    #[test]
+    fn type_text_dance_exact_sequence_and_timings() {
+        let mut host = MockHost::new(true).with_text("old");
+        // Pretend the snapshot captured "old" for restore purposes.
+        // (snapshot_formats is opaque; restore just logs.)
+        let mut playback = MockPlayback::running();
+
+        let start = Instant::now();
+        type_text_via_clipboard("hi", &mut host, &mut playback);
+        let elapsed = start.elapsed();
+
+        // 300 + 100 + (3x100 ctrl-v) + 1000 = ~1700ms of pauses.
+        assert!(elapsed >= Duration::from_millis(1600), "elapsed {elapsed:?}");
+
+        let expected = vec![
+            "snapshot_formats".to_string(),
+            "clear".to_string(),
+            "set_text(hi)".to_string(),
+            "restore_formats".to_string(),
+        ];
+        // Filter out the interleaved Ctrl+V key events and compare the
+        // clipboard-side skeleton.
+        let entries = host.entries();
+        let clipboard_calls: Vec<&String> = entries
+            .iter()
+            .filter(|e| !e.starts_with("key("))
+            .collect();
+        assert_eq!(clipboard_calls, expected.iter().collect::<Vec<_>>());
+
+        // Ctrl+V sits between set_text and restore_formats.
+        let keys = &entries;
+        let set_pos = keys.iter().position(|e| e == "set_text(hi)").unwrap();
+        let restore_pos = keys.iter().position(|e| e == "restore_formats").unwrap();
+        assert_eq!(&keys[set_pos + 1..restore_pos], &ctrl_v_keys()[..]);
+    }
+
+    #[test]
+    fn type_text_dance_text_only_fallback_restores_text() {
+        let mut host = MockHost::new(false).with_text("keep me");
+        let mut playback = MockPlayback::running();
+
+        type_text_via_clipboard("typed", &mut host, &mut playback);
+
+        let entries = host.entries();
+        // No all-formats calls at all.
+        assert!(!entries.iter().any(|e| e.contains("formats")));
+        // The typed text was set mid-dance, then the snapshot text restored.
+        assert!(entries.contains(&"set_text(typed)".to_string()));
+        let last_set = entries.iter().rposition(|e| e.starts_with("set_text(")).unwrap();
+        assert_eq!(entries[last_set], "set_text(keep me)");
+        assert_eq!(*host.text.borrow(), "keep me");
+    }
+
+    #[test]
+    fn set_clipboard_value_returns_fast_when_reflected() {
+        let mut host = MockHost::new(false);
+        let start = Instant::now();
+        set_clipboard_value("abc", &mut host);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(*host.text.borrow(), "abc");
+        // One set + at least one confirming read.
+        assert!(host.reads.get() >= 1);
+    }
+
+    #[test]
+    fn set_clipboard_value_polls_full_second_on_mismatch() {
+        let mut host = MockHost::new(false).not_updating();
+        let start = Instant::now();
+        set_clipboard_value("never lands", &mut host);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(900), "elapsed {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1500), "elapsed {elapsed:?}");
+        // It kept polling (~100 reads at 10ms) rather than giving up early.
+        assert!(host.reads.get() > 10, "reads {}", host.reads.get());
+    }
+
+    #[test]
+    fn paste_sends_ctrl_v_sequence() {
+        let mut host = MockHost::new(false);
+        let mut playback = MockPlayback::running();
+        paste(&mut host, &mut playback);
+        assert_eq!(host.entries(), ctrl_v_keys());
+    }
+
+    #[test]
+    fn increment_clipboard_adds_and_writes_back() {
+        let mut host = MockHost::new(false).with_text("41");
+        assert!(increment_clipboard(1, &mut host));
+        assert_eq!(*host.text.borrow(), "42");
+        assert!(host.entries().contains(&"set_text(42)".to_string()));
+
+        // Negative values work too.
+        assert!(increment_clipboard(-50, &mut host));
+        assert_eq!(*host.text.borrow(), "-8");
+    }
+
+    #[test]
+    fn increment_clipboard_parse_failure_writes_nothing() {
+        for bad in ["abc", "", "12.5", "  "] {
+            let mut host = MockHost::new(false).with_text(bad);
+            assert!(!increment_clipboard(1, &mut host), "input {bad:?}");
+            assert!(
+                !host.entries().iter().any(|e| e.starts_with("set_text(")),
+                "input {bad:?} must not write"
+            );
+            assert_eq!(*host.text.borrow(), bad);
+        }
+        // None clipboard text also does nothing.
+        struct NoClipboard;
+        impl PlatformHost for NoClipboard {}
+        let mut host = NoClipboard;
+        assert!(!increment_clipboard(1, &mut host));
+    }
+
+    #[test]
+    fn snapshot_restore_roundtrip_text_fallback() {
+        let mut host = MockHost::new(false).with_text("original");
+        let snap = snapshot_all(&host);
+        host.clipboard_clear();
+        *host.text.borrow_mut() = "changed".to_string();
+        restore(snap, &mut host);
+        assert_eq!(*host.text.borrow(), "original");
+    }
+
+    #[test]
+    fn clipboard_value_matches_all_compare_types() {
+        use ClipboardCompareType::*;
+        // Empty: null or "" only.
+        assert!(clipboard_value_matches(None, "x", Empty));
+        assert!(clipboard_value_matches(Some(""), "x", Empty));
+        assert!(!clipboard_value_matches(Some("a"), "x", Empty));
+        // Non-empty text required for the rest.
+        assert!(!clipboard_value_matches(None, "x", Equals));
+        assert!(!clipboard_value_matches(Some(""), "x", Equals));
+        // Equals / Contains are ordinal, case-sensitive.
+        assert!(clipboard_value_matches(Some("abc"), "abc", Equals));
+        assert!(!clipboard_value_matches(Some("Abc"), "abc", Equals));
+        assert!(clipboard_value_matches(Some("xxabcxx"), "abc", Contains));
+        assert!(!clipboard_value_matches(Some("ABC"), "abc", Contains));
+        // GreaterThan is numeric double compare.
+        assert!(clipboard_value_matches(Some("2.5"), "2", GreaterThan));
+        assert!(!clipboard_value_matches(Some("2"), "2.5", GreaterThan));
+        assert!(!clipboard_value_matches(Some("abc"), "1", GreaterThan));
+        assert!(!clipboard_value_matches(Some("10"), "abc", GreaterThan));
+    }
+
+    #[test]
+    fn clipboard_matches_reads_host() {
+        let host = MockHost::new(false).with_text("hello world");
+        assert!(clipboard_matches(&host, "world", ClipboardCompareType::Contains));
+        assert!(!clipboard_matches(&host, "bye", ClipboardCompareType::Equals));
+    }
+
+    #[test]
+    fn is_numeric_helper_used_by_greater_than() {
+        // Sanity: the port's numeric check matches C# double.TryParse usage.
+        assert!(is_numeric("1e3"));
+        assert!(is_numeric("-4.5"));
+        assert!(!is_numeric("1,000"));
+        assert!(!is_numeric(""));
+    }
+}

@@ -1,0 +1,1228 @@
+//! Input / clipboard commands — ports of `MouseCommand`, `KeyboardCommand`
+//! and `DelayCommand` (InputCommands.cs) plus `TypeTextCommand`,
+//! `TypeDateCommand`, `TypeEnvirVar`, `SetClipboardCommand`,
+//! `IncrementClpbrdCommand`, `PasteCommand` and `ClearClipboardCommand`
+//! (SimpleCommands.cs), including the `ClipboardHelper` snapshot/set/restore
+//! dance they share.
+
+use rand::Rng;
+
+use crate::clipboard::{
+    empty_clipboard, increment_clipboard, paste, set_clipboard_value, type_text_via_clipboard,
+};
+use crate::command::{escape_text, CommandContext, CommandKind, ItemColor, MacroCommand};
+use crate::primitives::{key_name_by_vk, CoordinatesMode, KeyboardEventType, MouseEventCodes};
+
+// ---------- .NET date format -> chrono ----------
+
+/// Port of `DateTime.Now.ToString(format)` for the .NET custom date/time
+/// format subset: letter runs are specifiers (`yyyy`, `MM`, `dd`, `hh`,
+/// `mm`, `ss`, `tt`, `ddd`, `MMMM`, `fff`, `zzz`, `K`), `"..."` is a quoted
+/// literal and `'x'` escapes one char; everything else is literal.
+fn format_local_now(format: &str) -> String {
+    chrono::Local::now().format(&dotnet_to_chrono_format(format)).to_string()
+}
+
+fn dotnet_to_chrono_format(fmt: &str) -> String {
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '"' | '\'' => {
+                // Quoted literal until the matching quote; a doubled quote
+                // inside is a literal quote char ("o''clock" -> o'clock).
+                let quote = c;
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == quote {
+                        if i + 1 < chars.len() && chars[i + 1] == quote {
+                            push_literal(&mut out, quote);
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    push_literal(&mut out, chars[i]);
+                    i += 1;
+                }
+            }
+            'a'..='z' | 'A'..='Z' => {
+                let mut j = i;
+                while j < chars.len() && chars[j] == c {
+                    j += 1;
+                }
+                let run = j - i;
+                let spec = chrono_specifier(c, run);
+                if spec.is_empty() {
+                    // Not a .NET specifier — .NET would throw on these;
+                    // emit the letters literally rather than drop them.
+                    for _ in 0..run {
+                        push_literal(&mut out, c);
+                    }
+                } else {
+                    out.push_str(spec);
+                }
+                i = j;
+            }
+            _ => {
+                push_literal(&mut out, c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Escape a literal char for chrono's `format` (`%` is the only sigil).
+fn push_literal(out: &mut String, c: char) {
+    if c == '%' {
+        out.push_str("%%");
+    } else {
+        out.push(c);
+    }
+}
+
+/// Map one .NET format-specifier run (`c` repeated `n` times) to chrono.
+fn chrono_specifier(c: char, n: usize) -> &'static str {
+    match c {
+        'y' => {
+            if n == 2 { "%y" } else { "%Y" }
+        }
+        'M' => match n {
+            1 => "%-m",
+            2 => "%m",
+            3 => "%b",
+            _ => "%B",
+        },
+        'd' => match n {
+            1 => "%-d",
+            2 => "%d",
+            3 => "%a",
+            _ => "%A",
+        },
+        'H' => {
+            if n == 1 { "%-H" } else { "%H" }
+        }
+        'h' => {
+            if n == 1 { "%-I" } else { "%I" }
+        }
+        'm' => {
+            if n == 1 { "%-M" } else { "%M" }
+        }
+        's' => {
+            if n == 1 { "%-S" } else { "%S" }
+        }
+        'f' => match n {
+            1..=3 => "%3f",
+            4..=6 => "%.6f",
+            _ => "%.9f",
+        },
+        't' => "%p",
+        'K' | 'k' => "%:z",
+        'z' => {
+            if n >= 3 { "%:z" } else { "%z" }
+        }
+        'g' | 'G' => "",
+        // Unknown letter: .NET throws FormatException; caller emits it
+        // literally instead of dropping it.
+        _ => "",
+    }
+}
+
+// ---------- DELAY (DelayCommand) ----------
+
+/// Port of `DelayCommand` — `'DELAY : <ms> [: 1 : <randMs>]'`, gray row.
+pub struct DelayCommand {
+    pub pause_in_milliseconds: i32,
+    pub randomize: bool,
+    pub randomize_milliseconds: i32,
+}
+
+impl MacroCommand for DelayCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        let mut coefficient = ctx.settings.speed_coefficient();
+        // Original <30ms speedup quirk: at playback speeds below 1.0 a short
+        // delay between two keyboard commands (or two non-Move mouse
+        // commands) keeps its full duration so the keys/mouse events don't
+        // blur together.
+        if ctx.index > 0
+            && ctx.index + 1 < ctx.command_count()
+            && coefficient < 1.0
+            && self.pause_in_milliseconds < 30
+        {
+            let prev = ctx.index - 1;
+            let next = ctx.index + 1;
+            let both_keyboard = ctx.command_kind(prev) == Some(CommandKind::Keyboard)
+                && ctx.command_kind(next) == Some(CommandKind::Keyboard);
+            let both_mouse = ctx.command_kind(prev) == Some(CommandKind::Mouse)
+                && ctx.command_kind(next) == Some(CommandKind::Mouse)
+                && ctx.mouse_event_code(prev) != Some(MouseEventCodes::Move)
+                && ctx.mouse_event_code(next) != Some(MouseEventCodes::Move);
+            if both_keyboard || both_mouse {
+                coefficient = 1.0;
+            }
+        }
+        // C# `Math.Round` is banker's rounding — `round_ties_even` matches.
+        let ms = (self.pause_in_milliseconds as f64 * coefficient).round_ties_even() as i32;
+        ctx.pause(ms, if self.randomize { self.randomize_milliseconds } else { 0 });
+        None
+    }
+
+    fn command_name(&self) -> &'static str {
+        "DELAY"
+    }
+
+    fn describe(&self) -> Vec<String> {
+        vec!["DELAY".to_string(), self.pause_in_milliseconds.to_string()]
+    }
+
+    fn item_color(&self) -> ItemColor {
+        ItemColor::Gray
+    }
+
+    fn to_line(&self) -> String {
+        let mut s = format!("DELAY : {}", self.pause_in_milliseconds);
+        if self.randomize {
+            s += &format!(" : 1 : {}", self.randomize_milliseconds);
+        }
+        s
+    }
+}
+
+// ---------- MOUSE (MouseCommand) ----------
+
+/// Port of `MouseCommand` — `'Mouse : X : Y : Event : WheelDelta : useCurXY
+/// : randCoords'`, green row. X/Y carry `R`/`C` mode prefixes on disk.
+pub struct MouseCommand {
+    pub mouse_x: i32,
+    pub mouse_y: i32,
+    /// `MouseEventCodes::Click`/`RightClick` are the synthetic down+up pair.
+    pub mouse_event_code: MouseEventCodes,
+    /// Only meaningful for `Wheel`/`HorizontalWheel`; serialized raw and
+    /// multiplied by 120 (WHEEL_DELTA) at playback.
+    pub wheel_delta: i32,
+    /// `UseCurrentPositionIgnoreXY` — skip positioning entirely.
+    pub use_current_position_ignore_xy: bool,
+    pub coordinates_mode: CoordinatesMode,
+    pub randomize_coordinates_by: i32,
+}
+
+impl Default for MouseCommand {
+    fn default() -> Self {
+        Self {
+            mouse_x: 0,
+            mouse_y: 0,
+            mouse_event_code: MouseEventCodes::Click,
+            wheel_delta: 0,
+            use_current_position_ignore_xy: false,
+            coordinates_mode: CoordinatesMode::Absolute,
+            randomize_coordinates_by: 0,
+        }
+    }
+}
+
+impl MacroCommand for MouseCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        const WHEEL_DELTA: i32 = 120;
+        if !self.use_current_position_ignore_xy {
+            let (mut x, mut y) = (self.mouse_x, self.mouse_y);
+            if self.randomize_coordinates_by != 0 {
+                // C# `r.Next(n*2) - n` -> uniform in [-n, n-1].
+                let n = self.randomize_coordinates_by;
+                let mut rng = rand::rng();
+                x += rng.random_range(-n..n);
+                y += rng.random_range(-n..n);
+            }
+            match self.coordinates_mode {
+                CoordinatesMode::RelativeToForegroundWnd => {
+                    match ctx.host.get_foreground_window_rect() {
+                        Some(rect) => ctx.host.set_cursor_pos(rect.left + x, rect.top + y),
+                        None => ctx.host.set_cursor_pos(x, y),
+                    }
+                }
+                CoordinatesMode::RelativeToCurrentMousePosition => {
+                    let cur = ctx.host.get_cursor_pos().unwrap_or((0, 0));
+                    ctx.host.set_cursor_pos(cur.0 + x, cur.1 + y);
+                }
+                CoordinatesMode::Absolute => ctx.host.set_cursor_pos(x, y),
+            }
+        }
+
+        match self.mouse_event_code {
+            MouseEventCodes::LeftButtonDown
+            | MouseEventCodes::LeftButtonUp
+            | MouseEventCodes::RightButtonDown
+            | MouseEventCodes::RightButtonUp
+            | MouseEventCodes::MiddleButtonDown
+            | MouseEventCodes::MiddleButtonUp => {
+                ctx.host.send_mouse_button(self.mouse_event_code, 0);
+            }
+            MouseEventCodes::Wheel => {
+                ctx.host.send_mouse_button(MouseEventCodes::Wheel, self.wheel_delta * WHEEL_DELTA);
+            }
+            MouseEventCodes::Click | MouseEventCodes::RightClick => {
+                let swapped = ctx.host.mouse_buttons_swapped();
+                let (down, up) = match (self.mouse_event_code, swapped) {
+                    (MouseEventCodes::Click, false)
+                    | (MouseEventCodes::RightClick, true) => {
+                        (MouseEventCodes::LeftButtonDown, MouseEventCodes::LeftButtonUp)
+                    }
+                    _ => (MouseEventCodes::RightButtonDown, MouseEventCodes::RightButtonUp),
+                };
+                ctx.host.send_mouse_button(down, 0);
+                ctx.pause(80, 0);
+                ctx.host.send_mouse_button(up, 0);
+            }
+            // Move (and HorizontalWheel, unhandled in the original) only
+            // position the cursor.
+            _ => {}
+        }
+        None
+    }
+
+    fn command_name(&self) -> &'static str {
+        "MOUSE"
+    }
+
+    fn describe(&self) -> Vec<String> {
+        let event = self.mouse_event_code.name();
+        if self.mouse_event_code == MouseEventCodes::Wheel {
+            return vec![
+                "MOUSE".to_string(),
+                event.to_string(),
+                format!("{event}: {}", self.wheel_delta),
+                String::new(),
+            ];
+        }
+        let (c2, c3) = match self.coordinates_mode {
+            CoordinatesMode::RelativeToForegroundWnd => {
+                (format!("Rel X = {}", self.mouse_x), format!("Rel Y = {}", self.mouse_y))
+            }
+            CoordinatesMode::RelativeToCurrentMousePosition => (
+                format!("Offset X = {}", self.mouse_x),
+                format!("Offset Y = {}", self.mouse_y),
+            ),
+            CoordinatesMode::Absolute => {
+                (format!("X = {}", self.mouse_x), format!("Y = {}", self.mouse_y))
+            }
+        };
+        vec!["MOUSE".to_string(), event.to_string(), c2, c3]
+    }
+
+    fn item_color(&self) -> ItemColor {
+        ItemColor::Green
+    }
+
+    fn to_line(&self) -> String {
+        let (px, py) = match self.coordinates_mode {
+            CoordinatesMode::RelativeToForegroundWnd => ("R", "R"),
+            CoordinatesMode::RelativeToCurrentMousePosition => ("C", "C"),
+            CoordinatesMode::Absolute => ("", ""),
+        };
+        format!(
+            "Mouse : {px}{x} : {py}{y} : {event} : {wheel} : {use_cur} : {rand}",
+            x = self.mouse_x,
+            y = self.mouse_y,
+            event = self.mouse_event_code.name(),
+            wheel = self.wheel_delta,
+            use_cur = if self.use_current_position_ignore_xy { "1" } else { "0" },
+            rand = self.randomize_coordinates_by,
+        )
+    }
+
+    fn kind(&self) -> CommandKind {
+        CommandKind::Mouse
+    }
+
+    fn mouse_event_code(&self) -> Option<MouseEventCodes> {
+        Some(self.mouse_event_code)
+    }
+}
+
+// ---------- KEYBOARD (KeyboardCommand) ----------
+
+/// Port of `KeyboardCommand` — `'Keyboard : KeyName : KeyEvent'`, blue row.
+/// `key_code` is a Windows VK code; names round-trip through
+/// `key_name_by_vk`/`vk_by_key_name` (including the `KeyCode<n>` escape).
+pub struct KeyboardCommand {
+    pub key_code: i32,
+    pub key_event_type: KeyboardEventType,
+}
+
+impl Default for KeyboardCommand {
+    fn default() -> Self {
+        Self { key_code: 65, key_event_type: KeyboardEventType::KeyPress }
+    }
+}
+
+impl MacroCommand for KeyboardCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Port of `KeyboardCommand.SendKeys`: KeyPress = down + 100ms + up.
+        match self.key_event_type {
+            KeyboardEventType::KeyDown => {
+                ctx.host.send_key(self.key_code, KeyboardEventType::KeyDown);
+            }
+            KeyboardEventType::KeyUp => {
+                ctx.host.send_key(self.key_code, KeyboardEventType::KeyUp);
+            }
+            KeyboardEventType::KeyPress => {
+                ctx.host.send_key(self.key_code, KeyboardEventType::KeyDown);
+                ctx.pause(100, 0);
+                ctx.host.send_key(self.key_code, KeyboardEventType::KeyUp);
+            }
+        }
+        None
+    }
+
+    fn command_name(&self) -> &'static str {
+        "KEYBOARD"
+    }
+
+    fn describe(&self) -> Vec<String> {
+        vec![
+            "KEYBOARD".to_string(),
+            self.key_event_type.name().to_string(),
+            format!("\"{}\"", key_name_by_vk(self.key_code)),
+            String::new(),
+        ]
+    }
+
+    fn item_color(&self) -> ItemColor {
+        ItemColor::Blue
+    }
+
+    fn to_line(&self) -> String {
+        format!(
+            "Keyboard : {} : {}",
+            key_name_by_vk(self.key_code),
+            self.key_event_type.name()
+        )
+    }
+
+    fn kind(&self) -> CommandKind {
+        CommandKind::Keyboard
+    }
+}
+
+// ---------- clipboard / text commands ----------
+
+/// Port of `TypeTextCommand` — `'TYPE TEXT : <escaped>'`, red row.
+pub struct TypeTextCommand {
+    pub text: String,
+}
+
+impl MacroCommand for TypeTextCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // C# checks `string.IsNullOrEmpty(Text)` — the field, not the
+        // clipboard payload (TYPE ENVIRONMENT pastes even an empty value).
+        if self.text.is_empty() {
+            return None;
+        }
+        type_text_via_clipboard(&self.text, ctx.host, ctx.playback);
+        None
+    }
+
+    fn command_name(&self) -> &'static str {
+        "TYPE TEXT"
+    }
+
+    fn describe(&self) -> Vec<String> {
+        vec!["TYPE TEXT".to_string(), self.text.clone()]
+    }
+
+    fn to_line(&self) -> String {
+        format!("TYPE TEXT : {}", escape_text(&self.text))
+    }
+}
+
+/// Port of `TypeDateCommand` — `'TYPE DATE : <format>'`, red row.
+/// Default format is the C# `"MM/dd/yyyy hh:mm:ss"`.
+pub struct TypeDateCommand {
+    pub format_string: String,
+}
+
+impl Default for TypeDateCommand {
+    fn default() -> Self {
+        Self { format_string: "MM/dd/yyyy hh:mm:ss".to_string() }
+    }
+}
+
+impl MacroCommand for TypeDateCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        if self.format_string.is_empty() {
+            return None;
+        }
+        let text = format_local_now(&self.format_string);
+        type_text_via_clipboard(&text, ctx.host, ctx.playback);
+        None
+    }
+
+    fn command_name(&self) -> &'static str {
+        "TYPE DATE"
+    }
+
+    fn describe(&self) -> Vec<String> {
+        vec!["TYPE DATE".to_string(), self.format_string.clone()]
+    }
+
+    fn to_line(&self) -> String {
+        format!("TYPE DATE : {}", self.format_string)
+    }
+}
+
+/// Port of `TypeEnvirVar` — `'TYPE ENVIRONMENT : <name>'`, red row.
+pub struct TypeEnvironmentCommand {
+    pub var_name: String,
+}
+
+impl MacroCommand for TypeEnvironmentCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        if self.var_name.is_empty() {
+            return None;
+        }
+        // Missing env var yields "" — still pasted, like the C#.
+        let value = std::env::var(&self.var_name).unwrap_or_default();
+        type_text_via_clipboard(&value, ctx.host, ctx.playback);
+        None
+    }
+
+    fn command_name(&self) -> &'static str {
+        "TYPE ENVIRONMENT"
+    }
+
+    fn describe(&self) -> Vec<String> {
+        vec!["TYPE ENVIRONMENT".to_string(), self.var_name.clone()]
+    }
+
+    fn to_line(&self) -> String {
+        format!("TYPE ENVIRONMENT : {}", self.var_name)
+    }
+}
+
+/// Port of `SetClipboardCommand` —
+/// `'SET CLIPBOARD : <text> : <promptFlag> : <promptText>'`, red row.
+/// Quirk preserved: `ToString` escapes newlines but NOT `" : "` in the text,
+/// unlike TYPE TEXT.
+pub struct SetClipboardCommand {
+    text: String,
+    prompt_for_value: bool,
+    pub prompt_text: String,
+}
+
+impl SetClipboardCommand {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            prompt_for_value: false,
+            prompt_text: "Please enter the text to store in clipboard:".to_string(),
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        self.text = text.into();
+    }
+
+    pub fn prompt_for_value(&self) -> bool {
+        self.prompt_for_value
+    }
+
+    /// C# `PromptForValue` setter quirk: enabling it clears `Text`.
+    pub fn set_prompt_for_value(&mut self, value: bool) {
+        self.prompt_for_value = value;
+        if value {
+            self.text.clear();
+        }
+    }
+}
+
+impl MacroCommand for SetClipboardCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        if self.prompt_for_value {
+            self.text = ctx.playback.prompt_string(&self.prompt_text, true);
+        }
+        set_clipboard_value(&self.text, ctx.host);
+        None
+    }
+
+    fn command_name(&self) -> &'static str {
+        "SET CLIPBOARD"
+    }
+
+    fn describe(&self) -> Vec<String> {
+        vec!["SET CLIPBOARD".to_string(), self.text.clone()]
+    }
+
+    fn to_line(&self) -> String {
+        // C# chain: \n -> {#crlf#}, \r removed — no " : " -> " :: " escape.
+        let text = self.text.replace('\n', "{#crlf#}").replace('\r', "");
+        format!(
+            "SET CLIPBOARD : {text} : {} : {}",
+            if self.prompt_for_value { "1" } else { "0" },
+            self.prompt_text
+        )
+    }
+}
+
+/// Port of `IncrementClpbrdCommand` — `'INCREMENT CLIPBOARD : <value>'`,
+/// red row. Writes back only when the clipboard parses as an int.
+pub struct IncrementClipboardCommand {
+    pub value: i32,
+}
+
+impl MacroCommand for IncrementClipboardCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Shared port parses i64 (C# `int.TryParse`); `Value` stays i32 like
+        // the original `int.Parse` on load.
+        increment_clipboard(self.value as i64, ctx.host);
+        None
+    }
+
+    fn command_name(&self) -> &'static str {
+        "INCREMENT CLIPBOARD"
+    }
+
+    fn describe(&self) -> Vec<String> {
+        vec!["INCREMENT CLIPBOARD".to_string(), self.value.to_string()]
+    }
+
+    fn to_line(&self) -> String {
+        format!("INCREMENT CLIPBOARD : {}", self.value)
+    }
+}
+
+/// Port of `PasteCommand` — `'PASTE'`, red row.
+pub struct PasteCommand;
+
+impl MacroCommand for PasteCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        paste(ctx.host, ctx.playback);
+        None
+    }
+
+    fn command_name(&self) -> &'static str {
+        "PASTE"
+    }
+
+    fn to_line(&self) -> String {
+        "PASTE".to_string()
+    }
+}
+
+/// Port of `ClearClipboardCommand` — `'CLEAR CLIPBOARD'`, red row.
+pub struct ClearClipboardCommand;
+
+impl MacroCommand for ClearClipboardCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        empty_clipboard(ctx.host);
+        None
+    }
+
+    fn command_name(&self) -> &'static str {
+        "CLEAR CLIPBOARD"
+    }
+
+    fn to_line(&self) -> String {
+        "CLEAR CLIPBOARD".to_string()
+    }
+}
+
+// ---------- tests ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{PlaybackHost, PlatformHost};
+    use crate::primitives::{Rect, vk_by_key_name};
+    use crate::settings::Settings;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// Records every host call as `kind:detail` strings.
+    struct MockHost {
+        events: Vec<String>,
+        cursor: Option<(i32, i32)>,
+        fg_rect: Option<Rect>,
+        swapped: bool,
+        clipboard: Option<String>,
+    }
+
+    impl PlatformHost for MockHost {
+        fn set_cursor_pos(&mut self, x: i32, y: i32) {
+            self.events.push(format!("cursor:{x},{y}"));
+            self.cursor = Some((x, y));
+        }
+        fn get_cursor_pos(&self) -> Option<(i32, i32)> {
+            self.cursor
+        }
+        fn send_mouse_button(&mut self, code: MouseEventCodes, delta: i32) {
+            self.events.push(format!("mouse:{}:{delta}", code.name()));
+        }
+        fn mouse_buttons_swapped(&self) -> bool {
+            self.swapped
+        }
+        fn send_key(&mut self, vk: i32, event: KeyboardEventType) {
+            self.events.push(format!("key:{vk}:{:?}", event));
+        }
+        fn clipboard_get_text(&self) -> Option<String> {
+            // &self — reads aren't logged; writers are.
+            self.clipboard.clone()
+        }
+        fn clipboard_set_text(&mut self, text: &str) {
+            self.events.push(format!("clip:set:{text}"));
+            self.clipboard = Some(text.to_string());
+        }
+        fn clipboard_clear(&mut self) {
+            self.events.push("clip:clear".to_string());
+            self.clipboard = None;
+        }
+        fn get_foreground_window_rect(&self) -> Option<Rect> {
+            self.fg_rect
+        }
+    }
+
+    struct MockPlayback {
+        stopped: AtomicBool,
+        prompt: String,
+    }
+    impl PlaybackHost for MockPlayback {
+        fn is_stopped(&self) -> bool {
+            self.stopped.load(Ordering::Relaxed)
+        }
+        fn pause_playback(&mut self) {}
+        fn resume_playback(&mut self) {}
+        fn stop_playback(&mut self) {}
+        fn pause_play_wait_for_user(&mut self) {}
+        fn resume_play_wait_for_user(&mut self) {}
+        fn prompt_string(&self, _text: &str, _multiline: bool) -> String {
+            self.prompt.clone()
+        }
+    }
+
+    fn mock_host() -> MockHost {
+        MockHost {
+            events: Vec::new(),
+            cursor: None,
+            fg_rect: None,
+            swapped: false,
+            clipboard: None,
+        }
+    }
+
+    fn mock_playback() -> MockPlayback {
+        MockPlayback { stopped: AtomicBool::new(false), prompt: "entered".to_string() }
+    }
+
+    fn shared(cmd: impl MacroCommand + 'static) -> crate::command::SharedCommand {
+        Arc::new(Mutex::new(cmd))
+    }
+
+    fn run(
+        cmd: &mut dyn MacroCommand,
+        index: usize,
+        commands: &[crate::command::SharedCommand],
+        host: &mut MockHost,
+        playback: &mut MockPlayback,
+        settings: &Settings,
+    ) -> Option<usize> {
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let mut cx = CommandContext {
+            index,
+            commands,
+            label_commands: &labels,
+            repeaters: &mut repeaters,
+            host,
+            playback,
+            settings,
+        };
+        cmd.process(&mut cx)
+    }
+
+    // ---------- to_line golden strings (C# ToString) ----------
+
+    #[test]
+    fn delay_to_line() {
+        let d = DelayCommand { pause_in_milliseconds: 500, randomize: false, randomize_milliseconds: 0 };
+        assert_eq!(d.to_line(), "DELAY : 500");
+        let d = DelayCommand { pause_in_milliseconds: 500, randomize: true, randomize_milliseconds: 100 };
+        assert_eq!(d.to_line(), "DELAY : 500 : 1 : 100");
+        assert_eq!(d.command_name(), "DELAY");
+        assert_eq!(d.item_color(), ItemColor::Gray);
+        assert_eq!(d.describe(), vec!["DELAY".to_string(), "500".to_string()]);
+    }
+
+    #[test]
+    fn mouse_to_line_modes() {
+        let mut m = MouseCommand { mouse_x: 10, mouse_y: -20, ..Default::default() };
+        m.mouse_event_code = MouseEventCodes::Click;
+        assert_eq!(m.to_line(), "Mouse : 10 : -20 : Click : 0 : 0 : 0");
+        m.coordinates_mode = CoordinatesMode::RelativeToForegroundWnd;
+        assert_eq!(m.to_line(), "Mouse : R10 : R-20 : Click : 0 : 0 : 0");
+        m.coordinates_mode = CoordinatesMode::RelativeToCurrentMousePosition;
+        assert_eq!(m.to_line(), "Mouse : C10 : C-20 : Click : 0 : 0 : 0");
+        m.use_current_position_ignore_xy = true;
+        m.randomize_coordinates_by = 5;
+        m.mouse_event_code = MouseEventCodes::Wheel;
+        m.wheel_delta = 3;
+        assert_eq!(m.to_line(), "Mouse : C10 : C-20 : Wheel : 3 : 1 : 5");
+        assert_eq!(m.command_name(), "MOUSE");
+        assert_eq!(m.item_color(), ItemColor::Green);
+        assert_eq!(m.describe(), vec![
+            "MOUSE".to_string(),
+            "Wheel".to_string(),
+            "Wheel: 3".to_string(),
+            String::new(),
+        ]);
+        m.mouse_event_code = MouseEventCodes::Move;
+        assert_eq!(m.describe(), vec![
+            "MOUSE".to_string(),
+            "Move".to_string(),
+            "Offset X = 10".to_string(),
+            "Offset Y = -20".to_string(),
+        ]);
+    }
+
+    #[test]
+    fn keyboard_to_line() {
+        let k = KeyboardCommand { key_code: 65, key_event_type: KeyboardEventType::KeyPress };
+        assert_eq!(k.to_line(), "Keyboard : A : KeyPress");
+        let k = KeyboardCommand { key_code: 8, key_event_type: KeyboardEventType::KeyDown };
+        assert_eq!(k.to_line(), "Keyboard : Back : KeyDown");
+        let k = KeyboardCommand { key_code: 999, key_event_type: KeyboardEventType::KeyUp };
+        assert_eq!(k.to_line(), "Keyboard : KeyCode999 : KeyUp");
+        // vk -> name -> vk round-trip incl. the KeyCode escape.
+        assert_eq!(vk_by_key_name("KeyCode77"), 77);
+        assert_eq!(k.command_name(), "KEYBOARD");
+        assert_eq!(k.item_color(), ItemColor::Blue);
+        assert_eq!(k.describe(), vec![
+            "KEYBOARD".to_string(),
+            "KeyUp".to_string(),
+            "\"KeyCode999\"".to_string(),
+            String::new(),
+        ]);
+        assert_eq!(k.kind(), CommandKind::Keyboard);
+    }
+
+    #[test]
+    fn text_commands_to_line() {
+        let t = TypeTextCommand { text: "a : b\nc\rd".to_string() };
+        // \n -> {#crlf#}, \r removed, " : " -> " :: ".
+        assert_eq!(t.to_line(), "TYPE TEXT : a :: b{#crlf#}cd");
+        assert_eq!(t.describe(), vec!["TYPE TEXT".to_string(), "a : b\nc\rd".to_string()]);
+
+        let d = TypeDateCommand::default();
+        assert_eq!(d.format_string, "MM/dd/yyyy hh:mm:ss");
+        assert_eq!(d.to_line(), "TYPE DATE : MM/dd/yyyy hh:mm:ss");
+
+        let e = TypeEnvironmentCommand { var_name: "PATH".to_string() };
+        assert_eq!(e.to_line(), "TYPE ENVIRONMENT : PATH");
+
+        let i = IncrementClipboardCommand { value: 5 };
+        assert_eq!(i.to_line(), "INCREMENT CLIPBOARD : 5");
+
+        assert_eq!(PasteCommand.to_line(), "PASTE");
+        assert_eq!(ClearClipboardCommand.to_line(), "CLEAR CLIPBOARD");
+    }
+
+    #[test]
+    fn set_clipboard_to_line_quirk() {
+        let mut s = SetClipboardCommand::new("hi : there\nnext");
+        // C# ToString: \n -> {#crlf#}, \r removed, but " : " is NOT escaped.
+        assert_eq!(
+            s.to_line(),
+            "SET CLIPBOARD : hi : there{#crlf#}next : 0 : Please enter the text to store in clipboard:"
+        );
+        s.set_prompt_for_value(true);
+        assert!(s.text().is_empty()); // setter quirk clears Text
+        assert_eq!(
+            s.to_line(),
+            "SET CLIPBOARD :  : 1 : Please enter the text to store in clipboard:"
+        );
+    }
+
+    // ---------- playback ----------
+
+    #[test]
+    fn delay_quirk_forces_full_ms_between_keyboards() {
+        // playback_speed 0 -> coefficient 1.3^-5 < 1.
+        let mut settings = Settings::default();
+        settings.playback_speed = 0;
+        let commands: Vec<_> = vec![
+            shared(KeyboardCommand::default()),
+            shared(KeyboardCommand::default()),
+            shared(KeyboardCommand::default()),
+        ];
+        let mut host = mock_host();
+        let mut playback = mock_playback();
+        let mut d = DelayCommand { pause_in_milliseconds: 29, randomize: false, randomize_milliseconds: 0 };
+
+        let start = std::time::Instant::now();
+        run(&mut d, 1, &commands, &mut host, &mut playback, &settings);
+        // Quirk: coefficient forced to 1.0 -> ~29ms instead of ~8ms.
+        assert!(start.elapsed() >= Duration::from_millis(25));
+    }
+
+    #[test]
+    fn delay_no_quirk_between_mixed_kinds() {
+        let mut settings = Settings::default();
+        settings.playback_speed = 0;
+        // Neighbours are keyboard + mouse: neither both-keyboard nor
+        // both-mouse, so the coefficient stays < 1.
+        let commands: Vec<_> = vec![
+            shared(KeyboardCommand::default()),
+            shared(MouseCommand::default()),
+            shared(MouseCommand::default()),
+        ];
+        let mut host = mock_host();
+        let mut playback = mock_playback();
+        let mut d = DelayCommand { pause_in_milliseconds: 29, randomize: false, randomize_milliseconds: 0 };
+        let start = std::time::Instant::now();
+        run(&mut d, 1, &commands, &mut host, &mut playback, &settings);
+        // 29 * 0.2695 ~= 7.8ms — well under the 25ms quirk threshold.
+        assert!(start.elapsed() < Duration::from_millis(25));
+    }
+
+    #[test]
+    fn delay_no_quirk_when_neighbor_is_move() {
+        let mut settings = Settings::default();
+        settings.playback_speed = 0;
+        // Both neighbours are Mouse-kind but the next one is a Move — the
+        // original exempts only non-Move mouse pairs.
+        let commands: Vec<_> = vec![
+            shared(MouseCommand {
+                mouse_event_code: MouseEventCodes::LeftButtonDown,
+                ..Default::default()
+            }),
+            shared(MouseCommand::default()),
+            shared(MouseCommand {
+                mouse_event_code: MouseEventCodes::Move,
+                ..Default::default()
+            }),
+        ];
+        let mut host = mock_host();
+        let mut playback = mock_playback();
+        let mut d = DelayCommand { pause_in_milliseconds: 29, randomize: false, randomize_milliseconds: 0 };
+        let start = std::time::Instant::now();
+        run(&mut d, 1, &commands, &mut host, &mut playback, &settings);
+        assert!(start.elapsed() < Duration::from_millis(25));
+    }
+
+    #[test]
+    fn delay_quirk_between_non_move_mice() {
+        let mut settings = Settings::default();
+        settings.playback_speed = 0;
+        let mouse = || {
+            shared(MouseCommand {
+                mouse_event_code: MouseEventCodes::LeftButtonDown,
+                ..Default::default()
+            })
+        };
+        let commands: Vec<_> = vec![mouse(), mouse(), mouse()];
+        let mut host = mock_host();
+        let mut playback = mock_playback();
+        let mut d = DelayCommand { pause_in_milliseconds: 29, randomize: false, randomize_milliseconds: 0 };
+        let start = std::time::Instant::now();
+        run(&mut d, 1, &commands, &mut host, &mut playback, &settings);
+        assert!(start.elapsed() >= Duration::from_millis(25));
+    }
+
+    #[test]
+    fn mouse_move_event_only_positions() {
+        let commands = Vec::new();
+        let mut host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut m = MouseCommand {
+            mouse_x: 100,
+            mouse_y: 200,
+            mouse_event_code: MouseEventCodes::Move,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
+        assert_eq!(host.cursor, Some((100, 200)));
+        assert_eq!(host.events, vec!["cursor:100,200"]);
+    }
+
+    #[test]
+    fn mouse_click_is_down_pause_up() {
+        let commands = Vec::new();
+        let mut host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut m = MouseCommand { mouse_x: 5, mouse_y: 6, ..Default::default() };
+        let start = std::time::Instant::now();
+        run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
+        assert!(start.elapsed() >= Duration::from_millis(75));
+        assert_eq!(
+            host.events,
+            vec!["cursor:5,6", "mouse:LeftButtonDown:0", "mouse:LeftButtonUp:0"]
+        );
+    }
+
+    #[test]
+    fn mouse_click_honors_swapped_buttons() {
+        let commands = Vec::new();
+        let mut host = mock_host();
+        host.swapped = true;
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut m = MouseCommand { mouse_x: 0, mouse_y: 0, ..Default::default() };
+        run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
+        assert_eq!(
+            host.events,
+            vec!["cursor:0,0", "mouse:RightButtonDown:0", "mouse:RightButtonUp:0"]
+        );
+
+        // RightClick inverts the other way.
+        let mut host2 = mock_host();
+        host2.swapped = true;
+        let mut m2 = MouseCommand {
+            mouse_event_code: MouseEventCodes::RightClick,
+            use_current_position_ignore_xy: true,
+            ..Default::default()
+        };
+        run(&mut m2, 0, &commands, &mut host2, &mut playback, &settings);
+        assert_eq!(
+            host2.events,
+            vec!["mouse:LeftButtonDown:0", "mouse:LeftButtonUp:0"]
+        );
+    }
+
+    #[test]
+    fn mouse_wheel_sends_delta_times_120() {
+        let commands = Vec::new();
+        let mut host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut m = MouseCommand {
+            mouse_event_code: MouseEventCodes::Wheel,
+            wheel_delta: -2,
+            use_current_position_ignore_xy: true,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
+        assert_eq!(host.events, vec!["mouse:Wheel:-240"]);
+    }
+
+    #[test]
+    fn mouse_relative_coordinate_modes() {
+        let commands = Vec::new();
+        let settings = Settings::default();
+
+        // R = relative to foreground window rect.
+        let mut host = mock_host();
+        host.fg_rect = Some(Rect::new(1000, 500, 1900, 1300));
+        host.cursor = Some((50, 60));
+        let mut playback = mock_playback();
+        let mut m = MouseCommand {
+            mouse_x: 10,
+            mouse_y: 20,
+            coordinates_mode: CoordinatesMode::RelativeToForegroundWnd,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
+        assert_eq!(host.cursor, Some((1010, 520)));
+
+        // C = relative to current cursor position.
+        let mut host = mock_host();
+        host.cursor = Some((50, 60));
+        let mut playback = mock_playback();
+        let mut m = MouseCommand {
+            mouse_x: 10,
+            mouse_y: 20,
+            coordinates_mode: CoordinatesMode::RelativeToCurrentMousePosition,
+            ..Default::default()
+        };
+        run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
+        assert_eq!(host.cursor, Some((60, 80)));
+    }
+
+    #[test]
+    fn keyboard_events() {
+        let commands = Vec::new();
+        let mut host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+
+        let mut k = KeyboardCommand { key_code: 65, key_event_type: KeyboardEventType::KeyDown };
+        run(&mut k, 0, &commands, &mut host, &mut playback, &settings);
+        assert_eq!(host.events, vec!["key:65:KeyDown"]);
+
+        let mut k = KeyboardCommand { key_code: 66, key_event_type: KeyboardEventType::KeyUp };
+        run(&mut k, 0, &commands, &mut host, &mut playback, &settings);
+        assert_eq!(host.events[1], "key:66:KeyUp");
+
+        let start = std::time::Instant::now();
+        let mut k = KeyboardCommand { key_code: 67, key_event_type: KeyboardEventType::KeyPress };
+        run(&mut k, 0, &commands, &mut host, &mut playback, &settings);
+        assert!(start.elapsed() >= Duration::from_millis(95));
+        assert_eq!(
+            &host.events[2..],
+            &["key:67:KeyDown", "key:67:KeyUp"]
+        );
+    }
+
+    #[test]
+    fn paste_sends_control_v_sequence() {
+        let commands = Vec::new();
+        let mut host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut p = PasteCommand;
+        run(&mut p, 0, &commands, &mut host, &mut playback, &settings);
+        assert_eq!(
+            host.events,
+            vec![
+                "key:162:KeyDown",
+                "key:86:KeyDown",
+                "key:86:KeyUp",
+                "key:162:KeyUp",
+            ]
+        );
+    }
+
+    #[test]
+    fn type_text_clipboard_dance_order() {
+        let commands = Vec::new();
+        let mut host = mock_host();
+        host.clipboard = Some("old".to_string());
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut t = TypeTextCommand { text: "hi".to_string() };
+        run(&mut t, 0, &commands, &mut host, &mut playback, &settings);
+        // clear -> set -> Ctrl+V -> restore set (snapshot/verify reads are
+        // &self and unlogged).
+        assert_eq!(
+            host.events,
+            vec![
+                "clip:clear",
+                "clip:set:hi",
+                "key:162:KeyDown",
+                "key:86:KeyDown",
+                "key:86:KeyUp",
+                "key:162:KeyUp",
+                "clip:set:old",
+            ]
+        );
+        assert_eq!(host.clipboard.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn type_text_empty_is_noop() {
+        let commands = Vec::new();
+        let mut host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut t = TypeTextCommand { text: String::new() };
+        run(&mut t, 0, &commands, &mut host, &mut playback, &settings);
+        assert!(host.events.is_empty());
+    }
+
+    #[test]
+    fn type_environment_uses_env_var() {
+        std::env::set_var("OPENREC_TEST_VAR", "env-value");
+        let commands = Vec::new();
+        let mut host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut e = TypeEnvironmentCommand { var_name: "OPENREC_TEST_VAR".to_string() };
+        run(&mut e, 0, &commands, &mut host, &mut playback, &settings);
+        assert!(host.events.contains(&"clip:set:env-value".to_string()));
+
+        // Missing var -> empty string is still pasted (C# has no empty
+        // check on the env value).
+        let mut host2 = mock_host();
+        let mut e2 = TypeEnvironmentCommand { var_name: "OPENREC_DEFINITELY_MISSING".to_string() };
+        run(&mut e2, 0, &commands, &mut host2, &mut playback, &settings);
+        assert!(host2.events.contains(&"clip:set:".to_string()));
+        assert_eq!(host2.clipboard.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn set_clipboard_prompt_and_plain() {
+        let commands = Vec::new();
+        let settings = Settings::default();
+
+        // Prompt enabled -> playback.prompt_string supplies the text.
+        let mut host = mock_host();
+        let mut playback = mock_playback();
+        let mut s = SetClipboardCommand::new("ignored");
+        s.set_prompt_for_value(true);
+        run(&mut s, 0, &commands, &mut host, &mut playback, &settings);
+        assert_eq!(host.clipboard.as_deref(), Some("entered"));
+        assert_eq!(s.text(), "entered");
+
+        // Plain set.
+        let mut host2 = mock_host();
+        let mut s2 = SetClipboardCommand::new("plain");
+        run(&mut s2, 0, &commands, &mut host2, &mut playback, &settings);
+        assert_eq!(host2.clipboard.as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn increment_clipboard_only_on_parse() {
+        let commands = Vec::new();
+        let settings = Settings::default();
+
+        let mut host = mock_host();
+        host.clipboard = Some("41".to_string());
+        let mut playback = mock_playback();
+        let mut i = IncrementClipboardCommand { value: 1 };
+        run(&mut i, 0, &commands, &mut host, &mut playback, &settings);
+        assert_eq!(host.clipboard.as_deref(), Some("42"));
+
+        let mut host2 = mock_host();
+        host2.clipboard = Some("abc".to_string());
+        let mut i2 = IncrementClipboardCommand { value: 1 };
+        run(&mut i2, 0, &commands, &mut host2, &mut playback, &settings);
+        assert_eq!(host2.clipboard.as_deref(), Some("abc"));
+        assert!(!host2.events.iter().any(|e| e.starts_with("clip:set:")));
+    }
+
+    #[test]
+    fn clear_clipboard() {
+        let commands = Vec::new();
+        let mut host = mock_host();
+        host.clipboard = Some("x".to_string());
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut c = ClearClipboardCommand;
+        run(&mut c, 0, &commands, &mut host, &mut playback, &settings);
+        assert_eq!(host.clipboard, None);
+        assert_eq!(host.events, vec!["clip:clear"]);
+    }
+
+    // ---------- date formatting ----------
+
+    #[test]
+    fn dotnet_date_format_translation() {
+        // Fixed timestamp: 2026-11-11 15:04:05 UTC-ish; just check structure.
+        let out = format_local_now("yyyy-MM-dd HH:mm:ss");
+        assert_eq!(out.len(), 19);
+        assert_eq!(&out[4..5], "-");
+        assert_eq!(&out[7..8], "-");
+        assert_eq!(&out[10..11], " ");
+        assert_eq!(&out[13..14], ":");
+        assert_eq!(&out[16..17], ":");
+
+        let out = format_local_now("MM/dd/yyyy hh:mm:ss tt");
+        assert!(out.contains('/'));
+        assert!(out.ends_with("AM") || out.ends_with("PM"));
+
+        let out = format_local_now("'lit' HH 'o''clock'");
+        assert!(out.contains("lit"));
+        assert!(out.contains("o'clock"));
+
+        let out = format_local_now("dd MMM yyyy");
+        assert!(out.len() > 6);
+    }
+}

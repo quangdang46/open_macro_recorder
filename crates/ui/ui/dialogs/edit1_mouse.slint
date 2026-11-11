@@ -1,0 +1,196 @@
+// EditMouseForm — port of EditMouseForm.cs.
+// Mouse Command moves the mouse cursor to the specified coordinates.
+//
+// Live bits exposed for the Rust side:
+//   event-text/event-index  — cmbEventType editable dropdown (11 items;
+//                             POLISH: HorizontalWheel included).
+//   x-text/y-text           — NumericUpDowns (decimal input, may be negative).
+//   wheel-delta-text        — enabled only for Wheel/HorizontalWheel events.
+//   coords-mode             — 0 absolute, 1 relative-to-window,
+//                             2 offset-to-previous-position (radio group).
+//   use-current-coords      — "Ignore the above coordinates" checkbox;
+//                             disables X/Y + all three radios (C#
+//                             cbUseCurrentCoords_CheckedChanged).
+//   randomize-text          — numRandomize NumericUpDown.
+//   cursor-x/cursor-y       — lblX/lblY live cursor readouts (timer1_Tick).
+// F2 (VK113) captures cursor pos into X/Y, F3 (VK114) hides the recorder —
+// WinForms KeyPreview/KeyUp; left for the host to wire (no key plumbing yet).
+import { EditDialogBase, GroupBoxPanel, DlgEdit, DlgCheckBox, DlgRadioButton, EditableCombo, QuestionLink } from "../edit_dialog_base.slint";
+
+export component EditMouseForm inherits EditDialogBase {
+    title-text: "Mouse Command moves the mouse cursor to the specified coordinates";
+
+    in-out property <string> event-text;
+    in-out property <int> event-index: -1;
+    in-out property <string> x-text;
+    in-out property <string> y-text;
+    in-out property <string> wheel-delta-text;
+    in-out property <int> coords-mode: 0;
+    in-out property <bool> use-current-coords: false;
+    in-out property <string> randomize-text;
+    in property <string> cursor-x: "0";
+    in property <string> cursor-y: "0";
+
+    // ? links (LinkLabel.LinkClicked -> MessageBox in C#).
+    callback field-help(string);
+
+    private property <bool> is-wheel-event:
+        root.event-text == "Wheel" || root.event-text == "HorizontalWheel";
+
+    // label2 "Event type:" @12,38 (AutoSize 61x13)
+    Text {
+        x: 12px;
+        y: 38px;
+        text: "Event type:";
+    }
+
+    // groupBox1 "Coordinates" @79,82 407x215
+    grp := GroupBoxPanel {
+        x: 79px;
+        y: 82px;
+        width: 407px;
+        height: 215px;
+        title: "Coordinates";
+
+        // textX @9,19 80x20 / textY @95,19 80x20
+        x-edit := DlgEdit {
+            x: 9px;
+            y: 19px;
+            width: 80px;
+            text <=> root.x-text;
+            input-type: InputType.decimal;
+            enabled: !root.use-current-coords;
+        }
+        y-edit := DlgEdit {
+            x: 95px;
+            y: 19px;
+            width: 80px;
+            text <=> root.y-text;
+            input-type: InputType.decimal;
+            enabled: !root.use-current-coords;
+        }
+
+        // lblX/lblY live readouts @6,42 / @92,42 (ControlDarkDark)
+        Text {
+            x: 6px;
+            y: 42px;
+            text: root.cursor-x;
+            color: #404040;
+        }
+        Text {
+            x: 92px;
+            y: 42px;
+            text: root.cursor-y;
+            color: #404040;
+        }
+
+        // label4 F2/F3 hint @212,21 (ControlDarkDark)
+        Text {
+            x: 212px;
+            y: 21px;
+            width: 189px;
+            height: 26px;
+            text: "Press F2 to capture current position\nPress F3 to hide main recorder window";
+            color: #404040;
+        }
+
+        // rbAbsolute @9,76 / rbRelativeToWnd @9,99 / rbRelativeToCurr @9,122
+        rb-absolute := DlgRadioButton {
+            x: 9px;
+            y: 76px;
+            text: "The above coordinates are absolute (screen-based)";
+            checked: root.coords-mode == 0;
+            enabled: !root.use-current-coords;
+            clicked => { root.coords-mode = 0; }
+        }
+        rb-relative-wnd := DlgRadioButton {
+            x: 9px;
+            y: 99px;
+            text: "The above coordinates are relative to the active (foreground) window";
+            checked: root.coords-mode == 1;
+            enabled: !root.use-current-coords;
+            clicked => { root.coords-mode = 1; }
+        }
+        rb-relative-curr := DlgRadioButton {
+            x: 9px;
+            y: 122px;
+            text: "The above coordinates are offset to the previous mouse position";
+            checked: root.coords-mode == 2;
+            enabled: !root.use-current-coords;
+            clicked => { root.coords-mode = 2; }
+        }
+
+        // lnkRelativeCurrHelp "?" @350,124
+        QuestionLink {
+            x: 350px;
+            y: 124px;
+            clicked => { root.field-help("relative-curr"); }
+        }
+
+        // cbUseCurrentCoords @9,145
+        use-cur := DlgCheckBox {
+            x: 9px;
+            y: 145px;
+            text: "Ignore the above coordinates - execute at the current position.";
+            checked <=> root.use-current-coords;
+            enabled: root.event-text != "Move";
+        }
+
+        // Randomize row: label1 @6,179, numRandomize @147,177 (35x20),
+        // label3 "pixels" @188,179, lblRandomizeHelp "?" @227,179
+        Text {
+            x: 6px;
+            y: 179px;
+            text: "Randomize coordinates by ";
+        }
+        rand-edit := DlgEdit {
+            x: 147px;
+            y: 177px;
+            width: 35px;
+            text <=> root.randomize-text;
+            input-type: InputType.decimal;
+        }
+        Text {
+            x: 188px;
+            y: 179px;
+            text: "pixels";
+        }
+        QuestionLink {
+            x: 227px;
+            y: 179px;
+            clicked => { root.field-help("randomize"); }
+        }
+    }
+
+    // label2 "Event type:" already declared above; combo declared LAST so its
+    // dropdown overlays the group box like the WinForms popup.
+    // cmbEventType @79,35 206x21 (editable, 11 items incl HorizontalWheel)
+    event-combo := EditableCombo {
+        x: 79px;
+        y: 35px;
+        width: 206px;
+        values: [
+            "Click", "RightClick", "Move", "LeftButtonDown", "LeftButtonUp",
+            "RightButtonDown", "RightButtonUp", "MiddleButtonDown",
+            "MiddleButtonUp", "Wheel", "HorizontalWheel"
+        ];
+        text <=> root.event-text;
+        current-index <=> root.event-index;
+    }
+
+    // lblWheel "Wheel:" @12,305 + txWheelDelta @79,303 206x20
+    Text {
+        x: 12px;
+        y: 305px;
+        text: "Wheel:";
+        color: root.is-wheel-event ? #000000 : #808080;
+    }
+    wheel-edit := DlgEdit {
+        x: 79px;
+        y: 303px;
+        width: 206px;
+        text <=> root.wheel-delta-text;
+        input-type: InputType.decimal;
+        enabled: root.is-wheel-event;
+    }
+}

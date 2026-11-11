@@ -1,0 +1,84 @@
+// EditWaitForUserForm — port of EditWaitForUserForm.cs.
+// WAIT FOR USER: "wait for ANY activity" vs "wait for particular keyboard
+// shortcut" radios + HotkeyControl capture field + timeout.
+//
+// HotkeyControl exposes vk-code / modifier-flags (engine HotkeyModifiers
+// flags: Alt=1 Ctrl=2 Shift=4 Win=8) — mirrored here as hotkey-vk /
+// hotkey-mods. hkWait enabled only when the hotkey radio is selected.
+import { EditDialogBase, GroupBoxPanel, DlgEdit, DlgRadioButton } from "../edit_dialog_base.slint";
+import { HotkeyControl } from "../../src/hotkey_control.slint";
+
+export component EditWaitForUserForm inherits EditDialogBase {
+    title-text: "This command suspends macro execution and waits for\nuser to press a hotkey (keyboard shortcut) to resume\nmacro execution";
+
+    in-out property <int> wait-index: 0;   // 0 = any activity, 1 = hotkey
+    in-out property <int> hotkey-vk: 0;
+    in-out property <int> hotkey-mods: 0;
+    in-out property <string> timeout-text;
+
+    // groupBox1 "Wait type" @12,68 480x121
+    grp := GroupBoxPanel {
+        x: 12px;
+        y: 68px;
+        width: 480px;
+        height: 121px;
+        title: "Wait type";
+
+        // rbWaitForAny @6,29 "Wait for ANY activity (keypress or mouse move)"
+        rb-any := DlgRadioButton {
+            x: 6px;
+            y: 29px;
+            text: "Wait for ANY activity (keypress or mouse move)";
+            checked: root.wait-index == 0;
+            clicked => { root.wait-index = 0; }
+        }
+        // rbWaitForHotkey @6,60 "Wait for particular keyboard shortcut"
+        rb-hotkey := DlgRadioButton {
+            x: 6px;
+            y: 60px;
+            text: "Wait for particular keyboard shortcut";
+            checked: root.wait-index == 1;
+            clicked => { root.wait-index = 1; }
+        }
+
+        // lblHotkey @22,86 "Keyboard shortcut to wait for:"
+        Text {
+            x: 22px;
+            y: 86px;
+            text: "Keyboard shortcut to wait for:";
+            color: root.wait-index == 1 ? #000000 : #808080;
+        }
+
+        // hkWait HotkeyControl @173,83 160x20 (Text "None" default)
+        hk := HotkeyControl {
+            x: 173px;
+            y: 83px;
+            width: 160px;
+            height: 20px;
+            allow-win-modifier: true;
+            vk-code <=> root.hotkey-vk;
+            modifier-flags <=> root.hotkey-mods;
+            enabled: root.wait-index == 1;
+        }
+    }
+
+    // label3 "Wait timeout:" @12,211 + ntxPause @86,209 120x20
+    // + label4 "(milliseconds, 0 - infinite)" @212,211
+    Text {
+        x: 12px;
+        y: 211px;
+        text: "Wait timeout:";
+    }
+    timeout-edit := DlgEdit {
+        x: 86px;
+        y: 209px;
+        width: 120px;
+        text <=> root.timeout-text;
+        input-type: InputType.decimal;
+    }
+    Text {
+        x: 212px;
+        y: 211px;
+        text: "(milliseconds, 0 - infinite)";
+    }
+}

@@ -1,0 +1,26 @@
+// EditLabelForm — port of EditForms/EditLabelForm.cs.
+// LABEL command name editor.
+
+import { EditDialogBase, DlgEdit } from "../edit_dialog_base.slint";
+
+export component EditLabelForm inherits EditDialogBase {
+    title-text: "Add a label to a macro, and use it with GOTO statements.";
+
+    // LabelName.
+    in-out property <string> label-name: "";
+
+    // label1 "Label name:" at (85,150); txLabelName at (156,147,255x20).
+    Text {
+        x: 85px;
+        y: 150px;
+        text: "Label name:";
+        color: #000000;
+    }
+    DlgEdit {
+        x: 156px;
+        y: 147px;
+        width: 255px;
+        height: 20px;
+        text <=> root.label-name;
+    }
+}

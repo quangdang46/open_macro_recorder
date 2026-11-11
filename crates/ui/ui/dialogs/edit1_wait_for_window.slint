@@ -1,0 +1,109 @@
+// EditWaitForWindowForm — port of EditWaitForWindowForm.cs.
+// WAIT FOR WINDOW: appear/disappear radios, window-title editable dropdown
+// (sorted, live-filled), wildcard NOTE, regex checkbox, timeout (0 = infinite).
+//
+// window-titles is fed by the Rust side (WinApi.GetDesktopWindowsTitles);
+// `refresh-list` asks for a refill (btnRefresh "refresh").
+import { EditDialogBase, GroupBoxPanel, DlgEdit, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
+
+export component EditWaitForWindowForm inherits EditDialogBase {
+    title-text: "By adding a WAIT FOR WINDOW statement you instruct the macro engine to\nwait for a particular window to appear or disappear.";
+
+    in property <[string]> window-titles: [];
+    in-out property <string> window-title-text;
+    in-out property <int> wait-index: 0;   // 0 = appear (rbExists), 1 = disappear
+    in-out property <bool> treat-as-regex: false;
+    in-out property <string> timeout-text;
+
+    callback refresh-list();
+
+    // groupBox1 "Wait type" @16,57 476x92
+    grp := GroupBoxPanel {
+        x: 16px;
+        y: 57px;
+        width: 476px;
+        height: 92px;
+        title: "Wait type";
+
+        // rbExists @6,27 "Wait for window to appear"
+        rb-exists := DlgRadioButton {
+            x: 6px;
+            y: 27px;
+            text: "Wait for window to appear";
+            checked: root.wait-index == 0;
+            clicked => { root.wait-index = 0; }
+        }
+        // rbNotExists @6,56 "Wait for window to disappear"
+        rb-not-exists := DlgRadioButton {
+            x: 6px;
+            y: 56px;
+            text: "Wait for window to disappear";
+            checked: root.wait-index == 1;
+            clicked => { root.wait-index = 1; }
+        }
+    }
+
+    // label1 "Window title:" @13,167
+    Text {
+        x: 13px;
+        y: 167px;
+        text: "Window title:";
+    }
+
+    // label2 wildcard NOTE @84,188 (ControlDarkDark, 2 lines)
+    Text {
+        x: 84px;
+        y: 188px;
+        width: 326px;
+        height: 26px;
+        text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
+        color: #404040;
+    }
+
+    // cbTreatAsRegex @87,240
+    regex-cb := DlgCheckBox {
+        x: 87px;
+        y: 240px;
+        text: "Treat the above as a Regular Expression (for advanced users)";
+        checked <=> root.treat-as-regex;
+    }
+
+    // label3 "Wait timeout:" @12,288 + ntxPause @87,286 120x20
+    // + label4 "(milliseconds, 0 - infinite)" @213,288
+    Text {
+        x: 12px;
+        y: 288px;
+        text: "Wait timeout:";
+    }
+    timeout-edit := DlgEdit {
+        x: 87px;
+        y: 286px;
+        width: 120px;
+        text <=> root.timeout-text;
+        input-type: InputType.decimal;
+    }
+    Text {
+        x: 213px;
+        y: 288px;
+        text: "(milliseconds, 0 - infinite)";
+    }
+
+    // btnRefresh "refresh" @417,162 75x23
+    DlgButton {
+        x: 417px;
+        y: 162px;
+        width: 75px;
+        height: 23px;
+        text: "refresh";
+        clicked => { root.refresh-list(); }
+    }
+
+    // cmbWindows @87,164 324x21 — declared last so the dropdown overlays.
+    windows-combo := EditableCombo {
+        x: 87px;
+        y: 164px;
+        width: 324px;
+        values: root.window-titles;
+        text <=> root.window-title-text;
+    }
+}

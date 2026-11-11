@@ -1,0 +1,81 @@
+// EditKeyboardForm — port of EditKeyboardForm.cs.
+// "This command send keystrokes to the currently active window" (sic).
+//
+// cmbEventType editable dropdown: KeyUp / KeyDown / KeyPress.
+// cmbKeys editable dropdown: 112 items, index 0 = "key by keycode..." which
+// enables the textKeyCode NumericUpDown (C# cmbKeys_SelectedIndexChanged).
+import { EditDialogBase, DlgEdit, EditableCombo } from "../edit_dialog_base.slint";
+
+export component EditKeyboardForm inherits EditDialogBase {
+    title-text: "This command send keystrokes to the currently active window";
+
+    in-out property <string> event-text;
+    in-out property <int> event-index: -1;
+    in-out property <string> key-text;
+    in-out property <int> key-index: -1;
+    in-out property <string> keycode-text;
+
+    // label1 "Keyboard event type:" @80,131
+    Text {
+        x: 80px;
+        y: 131px;
+        text: "Keyboard event type:";
+    }
+
+    // cmbEventType @194,128 173x21
+    event-combo := EditableCombo {
+        x: 194px;
+        y: 128px;
+        width: 173px;
+        values: ["KeyUp", "KeyDown", "KeyPress"];
+        text <=> root.event-text;
+        current-index <=> root.event-index;
+    }
+
+    // label2 "Key:" @160,159
+    Text {
+        x: 160px;
+        y: 159px;
+        text: "Key:";
+    }
+
+    // cmbKeys @194,156 121x21 — 112 items verbatim (index 0 = keycode entry)
+    keys-combo := EditableCombo {
+        x: 194px;
+        y: 156px;
+        width: 121px;
+        values: [
+            "key by keycode...", "Back", "Tab", "Clear", "Enter",
+            "ShiftLeft", "ControlLeft", "ShiftRight", "ControlRight",
+            "AltLeft", "AltRight", "Menu", "Pause", "Capital", "Escape",
+            "Space", "PageUP", "PageDOWN", "End", "Home",
+            "Left", "Up", "Right", "Down", "Select", "Print", "Execute",
+            "Snapshot", "Insert", "Delete",
+            "Help", "D0", "D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8",
+            "D9", "A", "B", "C", "D", "E", "F", "G", "H", "I",
+            "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
+            "T", "U", "V", "W", "X", "Y", "Z", "LWindows", "RWindows",
+            "Apps",
+            "NumPad0", "NumPad1", "NumPad2", "NumPad3", "NumPad4",
+            "NumPad5", "NumPad6", "NumPad7", "NumPad8", "NumPad9",
+            "Multiply", "Add", "Separator", "Subtract", "Decimal",
+            "Divide", "F1", "F2", "F3", "F4",
+            "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13",
+            "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21",
+            "F22", "F23", "F24",
+            "NumLock", "Scroll"
+        ];
+        text <=> root.key-text;
+        current-index <=> root.key-index;
+    }
+
+    // textKeyCode @322,157 45x20 — enabled only for "key by keycode..." (idx 0)
+    keycode-edit := DlgEdit {
+        x: 322px;
+        y: 157px;
+        width: 45px;
+        text <=> root.keycode-text;
+        input-type: InputType.decimal;
+        enabled: root.key-index == 0;
+    }
+}

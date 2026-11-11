@@ -1,0 +1,26 @@
+// EditCommentForm — port of EditForms/EditCommentForm.cs.
+// COMMENT command text editor.
+
+import { EditDialogBase, DlgEdit } from "../edit_dialog_base.slint";
+
+export component EditCommentForm inherits EditDialogBase {
+    title-text: "Comment - is a just a text note for your convenience";
+
+    // CommentText.
+    in-out property <string> comment-text: "";
+
+    // label1 "Comment text:" at (77,151); txCommentText at (157,148,255x20).
+    Text {
+        x: 77px;
+        y: 151px;
+        text: "Comment text:";
+        color: #000000;
+    }
+    DlgEdit {
+        x: 157px;
+        y: 148px;
+        width: 255px;
+        height: 20px;
+        text <=> root.comment-text;
+    }
+}

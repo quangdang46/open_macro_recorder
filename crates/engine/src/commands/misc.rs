@@ -1,0 +1,1106 @@
+//! Misc / window / system / file / screen commands — ports of
+//! `MessageBoxCommand`, `URLCommand`, `FileOpenCommand`, `DeleteFileCommand`,
+//! `CopyFileCommand`, `ShutdownCommand`, `RASCommand`, `CloseWindowCommand`,
+//! `SwitchToWindowCommand`, `MoveWindowCommand` (SimpleCommands.cs) and
+//! `RunCSharpCommand`, `FindPixelCommand`, `FindImageCommand`
+//! (ScreenCommands.cs).
+//!
+//! Screen scanning delegates to `crate::screen_match` (the FindPixel /
+//! FindImage helper ports shared with the IF commands in `commands_if`).
+
+use std::path::Path;
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+
+use crate::command::{escape_text, CommandContext, CommandKind, MacroCommand, SharedCommand};
+use crate::mcr::{self, CommandParser, MatchedLine};
+use crate::primitives::{Rect, ShutdownType};
+use crate::screen_match::{
+    capture_with_cursor_park, decode_to_rgb24, find_pixel, get_bitmap_as_base64,
+    image_search_region, search_bitmap, set_cursor_to_match,
+};
+
+/// Window-title escape used by CLOSE/SWITCH/MOVE WINDOW — only `" : "` is
+/// escaped (to `" :: "`); `{#crlf#}` is NOT special there (unlike
+/// `escape_text`). The inverse is `mcr::unescape_title`.
+fn escape_caption(s: &str) -> String {
+    s.replace(" : ", " :: ")
+}
+
+fn flag(b: bool) -> &'static str {
+    if b { "1" } else { "0" }
+}
+
+// ---------- misc commands ----------
+
+/// `MessageBoxCommand`.
+pub struct MessageBoxCommand {
+    pub message_text: String,
+}
+
+impl MacroCommand for MessageBoxCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        ctx.playback.show_message(&self.message_text);
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "MESSAGE BOX"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["MESSAGE BOX".to_string(), self.message_text.clone()]
+    }
+    fn to_line(&self) -> String {
+        format!("MESSAGE BOX : {}", escape_text(&self.message_text))
+    }
+}
+
+/// `URLCommand` — file keyword is `OPEN WEBSITE`, display name `OPEN URL`.
+pub struct UrlCommand {
+    pub url: String,
+}
+
+impl MacroCommand for UrlCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        ctx.host.open_url(&self.url);
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "OPEN URL"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["OPEN URL".to_string(), self.url.clone()]
+    }
+    fn to_line(&self) -> String {
+        format!("OPEN WEBSITE : {}", self.url)
+    }
+}
+
+/// `FileOpenCommand`.
+pub struct FileOpenCommand {
+    pub filename: String,
+    pub arguments: String,
+    pub run_as_administrator: bool,
+}
+
+impl MacroCommand for FileOpenCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // C# wraps the host call in try/catch; the trait is non-throwing.
+        ctx.host.open_file(&self.filename, &self.arguments, self.run_as_administrator);
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "OPEN FILE"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec![
+            "OPEN FILE".to_string(),
+            self.filename.clone(),
+            self.arguments.clone(),
+        ]
+    }
+    fn to_line(&self) -> String {
+        format!(
+            "OPEN FILE : {} : {} : {}",
+            self.filename,
+            self.arguments,
+            flag(self.run_as_administrator)
+        )
+    }
+}
+
+/// `DeleteFileCommand` — swallows all errors, deletes only existing files.
+pub struct DeleteFileCommand {
+    pub filename: String,
+}
+
+impl MacroCommand for DeleteFileCommand {
+    fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+        let path = Path::new(&self.filename);
+        if path.is_file() {
+            let _ = std::fs::remove_file(path);
+        }
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "DELETE FILE"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["DELETE FILE".to_string(), self.filename.clone()]
+    }
+    fn to_line(&self) -> String {
+        format!("DELETE FILE : {}", self.filename)
+    }
+}
+
+/// `CopyFileCommand` — overwrites the destination when source != dest and
+/// the source exists; all errors swallowed.
+pub struct CopyFileCommand {
+    pub from_filename: String,
+    pub to_filename: String,
+}
+
+impl MacroCommand for CopyFileCommand {
+    fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+        if self.from_filename != self.to_filename
+            && Path::new(&self.from_filename).is_file()
+        {
+            let _ = std::fs::copy(&self.from_filename, &self.to_filename);
+        }
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "COPY FILE"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec![
+            "COPY FILE".to_string(),
+            self.from_filename.clone(),
+            self.to_filename.clone(),
+        ]
+    }
+    fn to_line(&self) -> String {
+        format!("COPY FILE : {} : {}", self.from_filename, self.to_filename)
+    }
+}
+
+/// `ShutdownCommand` — the file stores the `ShutdownType` discriminant
+/// (1=ShutDown 2=Reboot 3=LogOff 4=Lock); the host receives the original
+/// `ShutdownSystem` codes (1=shutdown 2=reboot 0=logout). `shut_type` is a
+/// raw `i32` like the C# `(ShutdownType)int.Parse(...)` cast: out-of-range
+/// values parse fine and are inert at playback (the C# `switch` has no
+/// default arm).
+pub struct ShutdownCommand {
+    pub shut_type: i32,
+}
+
+impl Default for ShutdownCommand {
+    fn default() -> Self {
+        Self { shut_type: ShutdownType::ShutDown as i32 }
+    }
+}
+
+impl MacroCommand for ShutdownCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // ShutdownType discriminants: 1=ShutDown 2=Reboot 3=LogOff 4=Lock.
+        match self.shut_type {
+            x if x == ShutdownType::LogOff as i32 => ctx.host.shutdown_system(0),
+            x if x == ShutdownType::Reboot as i32 => ctx.host.shutdown_system(2),
+            x if x == ShutdownType::ShutDown as i32 => ctx.host.shutdown_system(1),
+            x if x == ShutdownType::Lock as i32 => ctx.host.lock_workstation(),
+            _ => {}
+        }
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "SHUTDOWN"
+    }
+    fn describe(&self) -> Vec<String> {
+        // C# `ShutType.ToString()`: enum name for 1-4, the number otherwise.
+        let name = match self.shut_type {
+            x if x == ShutdownType::ShutDown as i32 => "ShutDown".to_string(),
+            x if x == ShutdownType::Reboot as i32 => "Reboot".to_string(),
+            x if x == ShutdownType::LogOff as i32 => "LogOff".to_string(),
+            x if x == ShutdownType::Lock as i32 => "Lock".to_string(),
+            x => x.to_string(),
+        };
+        vec!["SHUTDOWN".to_string(), name]
+    }
+    fn to_line(&self) -> String {
+        format!("SHUTDOWN : {}", self.shut_type)
+    }
+}
+
+/// `RASCommand` — file keyword `RASCONNECT`, display name `DIAL-UP/VPN`.
+pub struct RasCommand {
+    pub connection_name: String,
+}
+
+impl MacroCommand for RasCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        ctx.host.connect_vpn(&self.connection_name);
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "DIAL-UP/VPN"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["DIAL-UP/VPN".to_string(), self.connection_name.clone()]
+    }
+    fn to_line(&self) -> String {
+        format!("RASCONNECT : {}", self.connection_name)
+    }
+}
+
+// ---------- window commands ----------
+
+/// `CloseWindowCommand`.
+pub struct CloseWindowCommand {
+    pub window_caption: String,
+    pub treat_as_regex: bool,
+}
+
+impl MacroCommand for CloseWindowCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        ctx.host.close_window_by_title(&self.window_caption, self.treat_as_regex);
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "CLOSE WINDOW"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["CLOSE WINDOW".to_string(), self.window_caption.clone()]
+    }
+    fn to_line(&self) -> String {
+        format!(
+            "CLOSE WINDOW : {} : {}",
+            escape_caption(&self.window_caption),
+            flag(self.treat_as_regex)
+        )
+    }
+}
+
+/// `SwitchToWindowCommand`.
+pub struct SwitchToWindowCommand {
+    pub window_caption: String,
+    pub treat_as_regex: bool,
+}
+
+impl MacroCommand for SwitchToWindowCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        ctx.host.switch_to_window_by_title(&self.window_caption, self.treat_as_regex);
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "SWITCH TO WINDOW"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["SWITCH TO WINDOW".to_string(), self.window_caption.clone()]
+    }
+    fn to_line(&self) -> String {
+        format!(
+            "SWITCH TO WINDOW : {} : {}",
+            escape_caption(&self.window_caption),
+            flag(self.treat_as_regex)
+        )
+    }
+}
+
+/// `MoveWindowCommand`.
+///
+/// StateCode quirk preserved verbatim: the file stores 0=Normal 1=Min
+/// 2=Max, but the C# `State`/`StateCode` property pair swaps 1<->2, so the
+/// value passed to `set_window_rect_by_title` is the *swapped* one
+/// (file 1 -> state 2, file 2 -> state 1). `to_line` writes the file code
+/// back via `state_code()`, so the swap round-trips losslessly.
+pub struct MoveWindowCommand {
+    pub window_caption: String,
+    pub treat_as_regex: bool,
+    /// Stored state — the swapped value handed to the host
+    /// (C# `State` field).
+    pub state: i32,
+    /// File rect `L : T : W : H` decoded to edges.
+    pub rect: Rect,
+}
+
+impl MoveWindowCommand {
+    /// File-format state code (C# `StateCode` getter): maps the stored
+    /// swapped `state` back to 0/1/2.
+    pub fn state_code(&self) -> i32 {
+        match self.state {
+            1 => 2,
+            2 => 1,
+            _ => 0,
+        }
+    }
+
+    /// File-format state code setter (C# `StateCode` setter): stores the
+    /// swapped value.
+    pub fn set_state_code(&mut self, code: i32) {
+        self.state = match code {
+            2 => 1,
+            1 => 2,
+            _ => 0,
+        };
+    }
+}
+
+impl MacroCommand for MoveWindowCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Original: ShowWindow(state) always; the rect is applied
+        // (ResizeWindowByCaption) only when State == Normal (0).
+        let rect = if self.state == 0 { Some(self.rect) } else { None };
+        ctx.host.set_window_rect_by_title(&self.window_caption, self.treat_as_regex, self.state, rect);
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "MOVE WINDOW"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec![
+            "MOVE WINDOW".to_string(),
+            self.window_caption.clone(),
+            format!(
+                "{} : {} : {} : {}",
+                self.rect.top,
+                self.rect.left,
+                self.rect.width(),
+                self.rect.height()
+            ),
+        ]
+    }
+    fn to_line(&self) -> String {
+        format!(
+            "MOVE WINDOW : {} : {} : {} : {} : {} : {} : {}",
+            escape_caption(&self.window_caption),
+            flag(self.treat_as_regex),
+            self.state_code(),
+            self.rect.left,
+            self.rect.top,
+            self.rect.width(),
+            self.rect.height()
+        )
+    }
+}
+
+// ---------- screen commands ----------
+
+/// `FindPixelCommand`.
+pub struct FindPixelCommand {
+    /// `0xRRGGBB`.
+    pub color: u32,
+    pub foreground_window_only: bool,
+    pub search_in_rect: bool,
+    /// File field order on disk is `T : L : B : R`; stored as edges.
+    pub rectangle_to_search_in: Rect,
+}
+
+impl MacroCommand for FindPixelCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        if let Some((x, y)) = find_pixel(
+            self.color,
+            self.foreground_window_only,
+            self.search_in_rect,
+            self.rectangle_to_search_in,
+            ctx.host,
+        ) {
+            ctx.host.set_cursor_pos(x, y);
+        }
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "FIND PIXEL"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["FIND PIXEL".to_string(), format!("{:06X}", self.color)]
+    }
+    fn to_line(&self) -> String {
+        let r = self.rectangle_to_search_in;
+        format!(
+            "FIND PIXEL : {} : {} : {} : {} : {} : {} : {}",
+            self.color,
+            flag(self.foreground_window_only),
+            flag(self.search_in_rect),
+            r.top,
+            r.left,
+            r.bottom,
+            r.right
+        )
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::FindPixel
+    }
+}
+
+/// `FindImageCommand` — payload is base64-encoded image bytes (BMP on
+/// disk). `image_bytes: None` mirrors the C# `ImageBytes == null` path.
+pub struct FindImageCommand {
+    pub image_bytes: Option<Vec<u8>>,
+    pub foreground_window_only: bool,
+    pub similarity: i32,
+    /// `L;T;W;H` region decoded to edges; `None` = whole screen.
+    pub search_region: Option<Rect>,
+}
+
+impl Default for FindImageCommand {
+    fn default() -> Self {
+        Self {
+            image_bytes: None,
+            foreground_window_only: false,
+            similarity: 0,
+            search_region: None,
+        }
+    }
+}
+
+impl FindImageCommand {
+    /// Port of `FindImageCommand(string base64Image)` — invalid base64
+    /// yields `image_bytes: None` (C# catches and stores null).
+    pub fn from_base64(base64_image: &str) -> Self {
+        let image_bytes = if base64_image.is_empty() {
+            None
+        } else {
+            BASE64.decode(base64_image).ok()
+        };
+        Self { image_bytes, ..Self::default() }
+    }
+}
+
+impl MacroCommand for FindImageCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        let Some(bytes) = self.image_bytes.as_deref() else {
+            return None;
+        };
+        // Region: foreground-window rect (None -> early return), else the
+        // explicit region or full screen, clamped — `image_search_region`.
+        let Some(region) = image_search_region(self.foreground_window_only, self.search_region, ctx.host)
+        else {
+            return None;
+        };
+        let Some(small) = decode_to_rgb24(bytes) else {
+            return None;
+        };
+        let Some(cap) = capture_with_cursor_park(region, ctx.host) else {
+            return None;
+        };
+        if let Some(found) = search_bitmap(&small, &cap, self.similarity) {
+            set_cursor_to_match(found, region, ctx.host);
+        }
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "FIND IMAGE"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["FIND IMAGE".to_string()]
+    }
+    fn to_line(&self) -> String {
+        // C# `GetBitmapAsBase64` re-encodes ImageBytes to a canonical BMP;
+        // `get_bitmap_as_base64` does the same via the `image` crate.
+        let b64 = self
+            .image_bytes
+            .as_deref()
+            .map(get_bitmap_as_base64)
+            .unwrap_or_default();
+        let region = self
+            .search_region
+            .map(|r| format!("{};{};{};{}", r.left, r.top, r.width(), r.height()))
+            .unwrap_or_default();
+        format!(
+            "FIND IMAGE : {} : {} : {} : {}",
+            b64,
+            flag(self.foreground_window_only),
+            self.similarity,
+            region
+        )
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::FindImage
+    }
+}
+
+/// `RunCSharpCommand` — per docs/internal notes.md (A1) the command parses,
+/// serializes and edits 1:1, but playback surfaces an error through
+/// `ShowMessage` — the same channel the original uses for compile
+/// failures — instead of executing user C#.
+pub struct RunCSharpCommand {
+    pub csharp_code: String,
+}
+
+/// Verbatim default template from `RunCSharpCommand()`'s C# constructor.
+pub const DEFAULT_CSHARP_CODE: &str = "public class Program\r\n{\r\n\tpublic static void Main()\r\n\t{\r\n\t\tSystem.Windows.Forms.MessageBox.Show(\"test\");\r\n\t}\r\n}";
+
+/// Message shown at playback — styled like the original's
+/// `"Line N: msg"` compile-error report.
+pub const RUN_CSHARP_UNSUPPORTED_MESSAGE: &str =
+    "Line 1: RUN CSHARP execution is not supported in this build";
+
+impl Default for RunCSharpCommand {
+    fn default() -> Self {
+        Self { csharp_code: DEFAULT_CSHARP_CODE.to_string() }
+    }
+}
+
+impl MacroCommand for RunCSharpCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        ctx.playback.show_message(RUN_CSHARP_UNSUPPORTED_MESSAGE);
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "RUN CSHARP"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["RUN CSHARP".to_string()]
+    }
+    fn to_line(&self) -> String {
+        // Only {#crlf#} escaping — " :: " must survive literally.
+        format!(
+            "RUN CSHARP : {}",
+            self.csharp_code.replace('\n', "{#crlf#}").replace('\r', "")
+        )
+    }
+}
+
+// ---------- tests ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::RepeatState;
+    use crate::host::{PlaybackHost, PlatformHost, ScreenCaptureRgb24};
+    use crate::settings::Settings;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct MockHost {
+        screen_w: i32,
+        screen_h: i32,
+        pixels: Vec<u8>, // rgb24 buffer for capture_screen_rgb24
+        cursor: Option<(i32, i32)>,
+        pub set_cursor_calls: Vec<(i32, i32)>,
+        pub shutdown_codes: Vec<i32>,
+        pub locked: bool,
+        pub opened_urls: Vec<String>,
+        pub opened_files: Vec<(String, String, bool)>,
+        pub vpn: Vec<String>,
+        pub window_ops: Vec<String>,
+    }
+
+    impl PlatformHost for MockHost {
+        fn set_cursor_pos(&mut self, x: i32, y: i32) {
+            self.cursor = Some((x, y));
+            self.set_cursor_calls.push((x, y));
+        }
+        fn get_cursor_pos(&self) -> Option<(i32, i32)> {
+            self.cursor
+        }
+        fn screen_width(&self) -> i32 {
+            self.screen_w
+        }
+        fn screen_height(&self) -> i32 {
+            self.screen_h
+        }
+        fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
+            // Crop the requested rect out of the full-screen buffer.
+            let w = rect.width().max(0);
+            let h = rect.height().max(0);
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            let sw = self.screen_w.max(0) as usize;
+            let mut rgb24 = Vec::with_capacity((w * h * 3) as usize);
+            for y in rect.top.max(0)..rect.top.max(0) + h {
+                for x in rect.left.max(0)..rect.left.max(0) + w {
+                    let i = (y as usize * sw + x as usize) * 3;
+                    if i + 2 >= self.pixels.len() {
+                        return None;
+                    }
+                    rgb24.extend_from_slice(&self.pixels[i..i + 3]);
+                }
+            }
+            Some(ScreenCaptureRgb24 { width: w, height: h, rgb24 })
+        }
+        fn open_url(&mut self, url: &str) {
+            self.opened_urls.push(url.to_string());
+        }
+        fn open_file(&mut self, path: &str, args: &str, admin: bool) {
+            self.opened_files.push((path.to_string(), args.to_string(), admin));
+        }
+        fn shutdown_system(&mut self, code: i32) {
+            self.shutdown_codes.push(code);
+        }
+        fn lock_workstation(&mut self) {
+            self.locked = true;
+        }
+        fn connect_vpn(&mut self, name: &str) {
+            self.vpn.push(name.to_string());
+        }
+        fn close_window_by_title(&mut self, title: &str, _regex: bool) {
+            self.window_ops.push(format!("close:{title}"));
+        }
+        fn switch_to_window_by_title(&mut self, title: &str, _regex: bool) {
+            self.window_ops.push(format!("switch:{title}"));
+        }
+        fn set_window_rect_by_title(
+            &mut self,
+            title: &str,
+            _regex: bool,
+            state: i32,
+            rect: Option<Rect>,
+        ) {
+            self.window_ops.push(format!("move:{title}:state={state}:rect={rect:?}"));
+        }
+    }
+
+    impl MockHost {
+        fn new(w: i32, h: i32) -> Self {
+            Self {
+                screen_w: w,
+                screen_h: h,
+                pixels: vec![0; (w * h * 3).max(0) as usize],
+                cursor: None,
+                set_cursor_calls: Vec::new(),
+                shutdown_codes: Vec::new(),
+                locked: false,
+                opened_urls: Vec::new(),
+                opened_files: Vec::new(),
+                vpn: Vec::new(),
+                window_ops: Vec::new(),
+            }
+        }
+        /// Fill the capture buffer with a solid `0xRRGGBB` color.
+        fn solid(w: i32, h: i32, color: u32) -> Self {
+            let mut m = Self::new(w, h);
+            for px in m.pixels.chunks_exact_mut(3) {
+                px[0] = (color >> 16) as u8;
+                px[1] = (color >> 8) as u8;
+                px[2] = color as u8;
+            }
+            m
+        }
+        fn set_pixel(&mut self, x: i32, y: i32, color: u32) {
+            let i = ((y * self.screen_w + x) * 3) as usize;
+            self.pixels[i] = (color >> 16) as u8;
+            self.pixels[i + 1] = (color >> 8) as u8;
+            self.pixels[i + 2] = color as u8;
+        }
+    }
+
+    struct MockPlayback {
+        messages: Mutex<Vec<String>>,
+        stopped: AtomicBool,
+    }
+    impl PlaybackHost for MockPlayback {
+        fn is_stopped(&self) -> bool {
+            self.stopped.load(Ordering::Relaxed)
+        }
+        fn pause_playback(&mut self) {}
+        fn resume_playback(&mut self) {}
+        fn stop_playback(&mut self) {}
+        fn pause_play_wait_for_user(&mut self) {}
+        fn resume_play_wait_for_user(&mut self) {}
+        fn show_message(&self, text: &str) {
+            self.messages.lock().unwrap().push(text.to_string());
+        }
+    }
+
+    struct Shared;
+    impl MacroCommand for Shared {
+        fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+            None
+        }
+        fn command_name(&self) -> &'static str {
+            "SHARED"
+        }
+        fn to_line(&self) -> String {
+            "SHARED".to_string()
+        }
+    }
+
+    fn run(cmd: &mut dyn MacroCommand, host: &mut dyn PlatformHost, playback: &mut dyn PlaybackHost) {
+        let commands: Vec<crate::command::SharedCommand> = vec![Arc::new(Mutex::new(Shared))];
+        let labels = HashMap::new();
+        let mut repeaters: Vec<RepeatState> = Vec::new();
+        let settings = Settings::default();
+        let mut cx = CommandContext {
+            index: 0,
+            commands: &commands,
+            label_commands: &labels,
+            repeaters: &mut repeaters,
+            host,
+            playback,
+            settings: &settings,
+        };
+        let _ = cmd.process(&mut cx);
+    }
+
+    fn playback() -> MockPlayback {
+        MockPlayback { messages: Mutex::new(Vec::new()), stopped: AtomicBool::new(false) }
+    }
+
+    // ---------- to_line golden strings (fixture-verbatim) ----------
+
+    #[test]
+    fn to_line_golden_strings() {
+        assert_eq!(
+            MessageBoxCommand { message_text: "multi\nline".into() }.to_line(),
+            "MESSAGE BOX : multi{#crlf#}line"
+        );
+        assert_eq!(
+            MessageBoxCommand { message_text: "a : b".into() }.to_line(),
+            "MESSAGE BOX : a :: b"
+        );
+        assert_eq!(
+            UrlCommand { url: "https://example.com".into() }.to_line(),
+            "OPEN WEBSITE : https://example.com"
+        );
+        assert_eq!(
+            FileOpenCommand {
+                filename: "C:\\Tools\\app.exe".into(),
+                arguments: "--flag value".into(),
+                run_as_administrator: true,
+            }
+            .to_line(),
+            "OPEN FILE : C:\\Tools\\app.exe : --flag value : 1"
+        );
+        assert_eq!(
+            DeleteFileCommand { filename: "/tmp/junk.tmp".into() }.to_line(),
+            "DELETE FILE : /tmp/junk.tmp"
+        );
+        assert_eq!(
+            CopyFileCommand { from_filename: "/a.txt".into(), to_filename: "/b.txt".into() }
+                .to_line(),
+            "COPY FILE : /a.txt : /b.txt"
+        );
+        for (t, code) in [
+            (ShutdownType::ShutDown, 1),
+            (ShutdownType::Reboot, 2),
+            (ShutdownType::LogOff, 3),
+            (ShutdownType::Lock, 4),
+        ] {
+            assert_eq!(
+                ShutdownCommand { shut_type: t }.to_line(),
+                format!("SHUTDOWN : {code}")
+            );
+        }
+        assert_eq!(
+            RasCommand { connection_name: "Work Dial-up".into() }.to_line(),
+            "RASCONNECT : Work Dial-up"
+        );
+        assert_eq!(
+            CloseWindowCommand {
+                window_caption: "Untitled : Doc".into(),
+                treat_as_regex: true,
+            }
+            .to_line(),
+            "CLOSE WINDOW : Untitled :: Doc : 1"
+        );
+        assert_eq!(
+            SwitchToWindowCommand {
+                window_caption: "Notepad".into(),
+                treat_as_regex: false,
+            }
+            .to_line(),
+            "SWITCH TO WINDOW : Notepad : 0"
+        );
+        assert_eq!(
+            FindPixelCommand {
+                color: 65280,
+                foreground_window_only: false,
+                search_in_rect: true,
+                rectangle_to_search_in: Rect::from_edges(100, 200, 300, 400),
+            }
+            .to_line(),
+            "FIND PIXEL : 65280 : 0 : 1 : 100 : 200 : 300 : 400"
+        );
+    }
+
+    #[test]
+    fn move_window_to_line_and_state_swap_roundtrip() {
+        // File `... : 2 : ...` stores State=1 (swapped); to_line must write
+        // the file code back, not the stored state.
+        let mut c = MoveWindowCommand {
+            window_caption: "Calculator".into(),
+            treat_as_regex: false,
+            state: 0,
+            rect: Rect::new(200, 200, 600, 500),
+        };
+        c.set_state_code(2);
+        assert_eq!(c.state, 1);
+        assert_eq!(c.state_code(), 2);
+        assert_eq!(
+            c.to_line(),
+            "MOVE WINDOW : Calculator : 0 : 2 : 200 : 200 : 400 : 300"
+        );
+        c.set_state_code(1);
+        assert_eq!(c.state, 2);
+        assert_eq!(c.state_code(), 1);
+        assert_eq!(
+            c.to_line(),
+            "MOVE WINDOW : Calculator : 0 : 1 : 200 : 200 : 400 : 300"
+        );
+        c.set_state_code(0);
+        assert_eq!(c.state, 0);
+        // Escaped title round-trips through escape_caption only.
+        c.window_caption = "Untitled : - Notepad".into();
+        c.treat_as_regex = true;
+        assert_eq!(
+            c.to_line(),
+            "MOVE WINDOW : Untitled :: - Notepad : 1 : 0 : 200 : 200 : 400 : 300"
+        );
+    }
+
+    #[test]
+    fn move_window_process_passes_swapped_state_and_rect_only_when_normal() {
+        let mut host = MockHost::new(100, 100);
+        let mut pb = playback();
+        let mut c = MoveWindowCommand {
+            window_caption: "W".into(),
+            treat_as_regex: true,
+            state: 0,
+            rect: Rect::new(1, 2, 3, 4),
+        };
+        run(&mut c, &mut host, &mut pb);
+        assert_eq!(host.window_ops.len(), 1);
+        assert!(host.window_ops[0].contains("state=0"));
+        assert!(host.window_ops[0].contains("rect=Some"));
+
+        // state != 0 -> rect is None (ShowWindow only).
+        c.state = 2;
+        run(&mut c, &mut host, &mut pb);
+        assert!(host.window_ops[1].contains("state=2"));
+        assert!(host.window_ops[1].contains("rect=None"));
+    }
+
+    // ---------- process behaviour ----------
+
+    #[test]
+    fn message_box_shows_text() {
+        let mut host = MockHost::new(10, 10);
+        let mut pb = playback();
+        let mut c = MessageBoxCommand { message_text: "hi".into() };
+        run(&mut c, &mut host, &mut pb);
+        assert_eq!(pb.messages.lock().unwrap().as_slice(), ["hi"]);
+    }
+
+    #[test]
+    fn url_and_file_and_vpn_dispatch_to_host() {
+        let mut host = MockHost::new(10, 10);
+        let mut pb = playback();
+        let mut u = UrlCommand { url: "https://x".into() };
+        run(&mut u, &mut host, &mut pb);
+        let mut f = FileOpenCommand {
+            filename: "/a".into(),
+            arguments: "-v".into(),
+            run_as_administrator: true,
+        };
+        run(&mut f, &mut host, &mut pb);
+        let mut r = RasCommand { connection_name: "VPN".into() };
+        run(&mut r, &mut host, &mut pb);
+        assert_eq!(host.opened_urls, ["https://x"]);
+        assert_eq!(host.opened_files, [("/a".to_string(), "-v".to_string(), true)]);
+        assert_eq!(host.vpn, ["VPN"]);
+    }
+
+    #[test]
+    fn shutdown_maps_to_original_host_codes() {
+        let mut host = MockHost::new(10, 10);
+        let mut pb = playback();
+        for (t, expected) in [
+            (ShutdownType::ShutDown, 1),
+            (ShutdownType::Reboot, 2),
+            (ShutdownType::LogOff, 0),
+        ] {
+            let mut c = ShutdownCommand { shut_type: t };
+            run(&mut c, &mut host, &mut pb);
+            assert_eq!(host.shutdown_codes.last(), Some(&expected));
+        }
+        let mut c = ShutdownCommand { shut_type: ShutdownType::Lock };
+        run(&mut c, &mut host, &mut pb);
+        assert!(host.locked);
+        assert_eq!(host.shutdown_codes.len(), 3);
+    }
+
+    #[test]
+    fn close_and_switch_window_dispatch() {
+        let mut host = MockHost::new(10, 10);
+        let mut pb = playback();
+        let mut c =
+            CloseWindowCommand { window_caption: "A : B".into(), treat_as_regex: true };
+        run(&mut c, &mut host, &mut pb);
+        let mut s = SwitchToWindowCommand {
+            window_caption: "N".into(),
+            treat_as_regex: false,
+        };
+        run(&mut s, &mut host, &mut pb);
+        assert_eq!(host.window_ops, ["close:A : B".to_string(), "switch:N".to_string()]);
+    }
+
+    #[test]
+    fn delete_and_copy_file_swallow_errors() {
+        let dir = std::env::temp_dir().join(format!("misc-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.txt");
+        let dst = dir.join("dst.txt");
+        std::fs::write(&src, b"data").unwrap();
+        let mut host = MockHost::new(10, 10);
+        let mut pb = playback();
+
+        let mut d = DeleteFileCommand {
+            filename: dir.join("missing").to_string_lossy().into_owned(),
+        };
+        run(&mut d, &mut host, &mut pb); // missing file: no panic
+
+        let mut cp = CopyFileCommand {
+            from_filename: src.to_string_lossy().into_owned(),
+            to_filename: dst.to_string_lossy().into_owned(),
+        };
+        run(&mut cp, &mut host, &mut pb);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"data");
+
+        // same from/to -> no-op
+        let mut same = CopyFileCommand {
+            from_filename: src.to_string_lossy().into_owned(),
+            to_filename: src.to_string_lossy().into_owned(),
+        };
+        run(&mut same, &mut host, &mut pb);
+
+        let mut del = DeleteFileCommand {
+            filename: src.to_string_lossy().into_owned(),
+        };
+        run(&mut del, &mut host, &mut pb);
+        assert!(!src.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- screen commands ----------
+
+    #[test]
+    fn find_pixel_command_moves_cursor_to_first_match() {
+        let mut host = MockHost::solid(4, 2, 0x00FF00);
+        host.set_pixel(2, 1, 0xFF0000);
+        host.set_pixel(0, 0, 0xFF0000);
+        let mut pb = playback();
+        let mut c = FindPixelCommand {
+            color: 0xFF0000,
+            foreground_window_only: false,
+            search_in_rect: false,
+            rectangle_to_search_in: Rect::EMPTY,
+        };
+        run(&mut c, &mut host, &mut pb);
+        // Row-major first match is (0,0).
+        assert_eq!(host.set_cursor_calls.last(), Some(&(0, 0)));
+        assert_eq!(c.kind(), CommandKind::FindPixel);
+    }
+
+    /// Encode a solid-colour WxH BMP via the `image` crate (test-only use
+    /// of the engine's existing dep).
+    fn solid_bmp(w: u32, h: u32, color: image::Rgb<u8>) -> Vec<u8> {
+        use image::ImageFormat;
+        let img = image::RgbImage::from_pixel(w, h, color);
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, ImageFormat::Bmp)
+            .unwrap();
+        buf.into_inner()
+    }
+
+    #[test]
+    fn find_image_moves_cursor_to_match_center() {
+        // 1x1 red template; screen has a red pixel at (2,3) on black.
+        let bmp = solid_bmp(1, 1, image::Rgb([255, 0, 0]));
+        let mut host = MockHost::solid(4, 4, 0x000000);
+        host.set_pixel(2, 3, 0xFF0000);
+        let mut pb = playback();
+        let mut c = FindImageCommand {
+            image_bytes: Some(bmp.clone()),
+            foreground_window_only: false,
+            similarity: 0,
+            search_region: None,
+        };
+        run(&mut c, &mut host, &mut pb);
+        // Match at capture (2,3): cursor -> 2 + 1/2 + 0 = 2, 3 + 1/2 + 0 = 3.
+        assert_eq!(host.set_cursor_calls.last(), Some(&(2, 3)));
+        assert_eq!(c.kind(), CommandKind::FindImage);
+
+        // to_line round-trips the payload through canonical BMP re-encode.
+        let line = c.to_line();
+        assert!(line.starts_with("FIND IMAGE : "));
+        assert!(line.ends_with(" : 0 : 0 : "));
+        let payload = line
+            .trim_start_matches("FIND IMAGE : ")
+            .split(" : ")
+            .next()
+            .unwrap();
+        let decoded = BASE64.decode(payload).unwrap();
+        assert_eq!(decode_to_rgb24(&decoded).unwrap().rgb24, vec![255, 0, 0]);
+        let _ = bmp;
+    }
+
+    #[test]
+    fn find_image_to_line_region_and_empty() {
+        let b64 = "Qk1GAAAAAAAAADYAAAAoAAAAAgAAAAIAAAABABgAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/AAD/AAD/AAD/AAAAAA==";
+        let mut c = FindImageCommand::from_base64(b64);
+        c.foreground_window_only = true;
+        c.similarity = 80;
+        c.search_region = Some(Rect::new(10, 20, 110, 70));
+        let line = c.to_line();
+        assert!(line.contains(" : 1 : 80 : 10;20;100;50"));
+        c.search_region = None;
+        // Trailing " : " with empty region — verbatim C# output.
+        assert!(c.to_line().ends_with(" : "));
+        // Invalid base64 -> None payload -> empty base64 field.
+        let bad = FindImageCommand::from_base64("!!!");
+        assert!(bad.image_bytes.is_none());
+        assert!(bad.to_line().starts_with("FIND IMAGE :  : "));
+        let empty = FindImageCommand::from_base64("");
+        assert!(empty.image_bytes.is_none());
+    }
+
+    #[test]
+    fn run_csharp_default_template_and_to_line() {
+        let c = RunCSharpCommand::default();
+        assert_eq!(c.csharp_code, DEFAULT_CSHARP_CODE);
+        assert_eq!(
+            c.to_line(),
+            "RUN CSHARP : public class Program{#crlf#}{{#crlf#}\tpublic static void Main(){#crlf#}\t{{#crlf#}\t\tSystem.Windows.Forms.MessageBox.Show(\"test\");{#crlf#}\t}{#crlf#}}"
+        );
+        // " :: " survives literally; {#crlf#} round-trips.
+        let mut c2 = RunCSharpCommand { csharp_code: "a :: b\r\nc".into() };
+        assert_eq!(c2.to_line(), "RUN CSHARP : a :: b{#crlf#}c");
+        let mut host = MockHost::new(10, 10);
+        let mut pb = playback();
+        run(&mut c2, &mut host, &mut pb);
+        assert_eq!(
+            pb.messages.lock().unwrap().as_slice(),
+            [RUN_CSHARP_UNSUPPORTED_MESSAGE]
+        );
+    }
+
+    #[test]
+    fn run_csharp_line_parse_matches_csharp_grammar() {
+        // Port of the parser's handling: optional trailing " :" strip, split
+        // on " : ", take field [1], unescape ONLY {#crlf#}.
+        fn parse(line: &str) -> Option<RunCSharpCommand> {
+            let mut v = line;
+            if v.ends_with(" :") {
+                v = &v[..v.len() - 2];
+            }
+            let array: Vec<&str> = v.split(" : ").collect();
+            if array[0] != "RUN CSHARP" {
+                return None;
+            }
+            Some(RunCSharpCommand {
+                csharp_code: array.get(1)?.replace("{#crlf#}", "\r\n"),
+            })
+        }
+        let c = parse("RUN CSHARP : var x = 1 + 1;").unwrap();
+        assert_eq!(c.csharp_code, "var x = 1 + 1;");
+        let c = parse("RUN CSHARP : line1{#crlf#}line2 :: kept").unwrap();
+        assert_eq!(c.csharp_code, "line1\r\nline2 :: kept");
+        // Code containing an unescaped " : " is truncated at it (array[1]).
+        let c = parse("RUN CSHARP : a : b").unwrap();
+        assert_eq!(c.csharp_code, "a");
+        assert!(parse("DELAY : 5").is_none());
+    }
+
+    #[test]
+    fn command_names_match_csharp() {
+        assert_eq!(UrlCommand { url: String::new() }.command_name(), "OPEN URL");
+        assert_eq!(RasCommand { connection_name: String::new() }.command_name(), "DIAL-UP/VPN");
+        assert_eq!(
+            ShutdownCommand { shut_type: ShutdownType::LogOff }.describe(),
+            vec!["SHUTDOWN".to_string(), "LogOff".to_string()]
+        );
+        assert_eq!(
+            FindPixelCommand {
+                color: 255,
+                foreground_window_only: false,
+                search_in_rect: false,
+                rectangle_to_search_in: Rect::EMPTY,
+            }
+            .describe(),
+            vec!["FIND PIXEL".to_string(), "0000FF".to_string()]
+        );
+    }
+}

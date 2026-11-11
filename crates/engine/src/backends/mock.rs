@@ -1,0 +1,586 @@
+//! `PlatformHost` + `PlaybackHost` implementation that records every call
+//! (method name, debug-formatted args, elapsed-ms timestamp) into a `Vec`
+//! for test assertions, and serves configurable return values. Used by the
+//! differential test harness (`eng-tests`).
+
+use std::any::Any;
+use std::cell::RefCell;
+use std::time::Instant;
+
+use crate::host::{InputWatch, PlaybackHost, PlatformHost, ScreenCaptureRgb24};
+use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
+
+/// One recorded host call, in call order.
+#[derive(Debug, Clone)]
+pub struct RecordedCall {
+    /// Trait method name, e.g. `"set_cursor_pos"`.
+    pub name: &'static str,
+    /// Debug-formatted argument list (callbacks recorded as `"<callback>"`).
+    pub args: String,
+    /// Milliseconds elapsed since the `MockHost` was created.
+    pub at_ms: u64,
+}
+
+/// RAII token returned by `MockHost::watch_any_input`; dropping is a no-op.
+#[derive(Debug)]
+pub struct MockInputWatch;
+
+/// Recording `PlatformHost` + `PlaybackHost` for tests and dev tooling.
+///
+/// All return values are plain configurable fields; mutate them between
+/// calls to script host behaviour. Call history lives behind `RefCell` so
+/// `&self` trait methods can record too.
+pub struct MockHost {
+    calls: RefCell<Vec<RecordedCall>>,
+    started: Instant,
+
+    // ---- PlatformHost configuration ----
+    pub cursor_pos: Option<(i32, i32)>,
+    pub clipboard_text: Option<String>,
+    /// Return `Some` from `clipboard_snapshot_formats` (text-only fallback
+    /// still applies when `false`).
+    pub clipboard_formats_supported: bool,
+    pub screen_size: (i32, i32),
+    pub capture: Option<ScreenCaptureRgb24>,
+    pub pixel_rgb: Option<u32>,
+    pub foreground_rect: Option<Rect>,
+    pub foreground_title: Option<String>,
+    pub foreground_special: bool,
+    pub titles: Vec<String>,
+    pub window_exists_result: bool,
+    pub process_exists_result: bool,
+    pub wait_cursor: bool,
+    pub buttons_swapped: bool,
+    pub tick_ms: i64,
+    pub block_input_result: bool,
+    pub last_injected_ms: i64,
+    pub hotkey_registration_ok: bool,
+    pub watch_supported: bool,
+
+    // ---- PlaybackHost configuration ----
+    is_stopped: std::cell::Cell<bool>,
+    pub confirm_yes_no_result: bool,
+    pub prompt_string_result: String,
+    pub prompt_int_result: Option<i32>,
+
+    // Callbacks handed to us, kept so tests can fire them.
+    hotkeys: RefCell<Vec<(i32, HotkeyModifiers, Box<dyn FnMut() + Send>)>>,
+    input_watches: RefCell<Vec<Box<dyn FnMut() + Send>>>,
+}
+
+impl Default for MockHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockHost {
+    pub fn new() -> Self {
+        Self {
+            calls: RefCell::new(Vec::new()),
+            started: Instant::now(),
+            cursor_pos: None,
+            clipboard_text: None,
+            clipboard_formats_supported: false,
+            screen_size: (0, 0),
+            capture: None,
+            pixel_rgb: None,
+            foreground_rect: None,
+            foreground_title: None,
+            foreground_special: false,
+            titles: Vec::new(),
+            window_exists_result: false,
+            process_exists_result: false,
+            wait_cursor: false,
+            buttons_swapped: false,
+            tick_ms: 0,
+            block_input_result: false,
+            last_injected_ms: 0,
+            hotkey_registration_ok: false,
+            watch_supported: false,
+            is_stopped: std::cell::Cell::new(false),
+            confirm_yes_no_result: false,
+            prompt_string_result: String::new(),
+            prompt_int_result: None,
+            hotkeys: RefCell::new(Vec::new()),
+            input_watches: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn record(&self, name: &'static str, args: String) {
+        let at_ms = self.started.elapsed().as_millis() as u64;
+        self.calls.borrow_mut().push(RecordedCall { name, args, at_ms });
+    }
+
+    /// All recorded calls, in order.
+    pub fn calls(&self) -> Vec<RecordedCall> {
+        self.calls.borrow().clone()
+    }
+
+    /// Just the method names, in order — handy for `assert_eq!` on sequences.
+    pub fn call_names(&self) -> Vec<&'static str> {
+        self.calls.borrow().iter().map(|c| c.name).collect()
+    }
+
+    /// Recorded calls filtered to one method name.
+    pub fn calls_named(&self, name: &str) -> Vec<RecordedCall> {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|c| c.name == name)
+            .cloned()
+            .collect()
+    }
+
+    pub fn clear_calls(&self) {
+        self.calls.borrow_mut().clear();
+    }
+
+    pub fn set_is_stopped(&self, stopped: bool) {
+        self.is_stopped.set(stopped);
+    }
+
+    /// Fire the `on_press` callback of the most recent successful
+    /// `try_register_hotkey` for `vk`, if any. Returns whether one ran.
+    pub fn press_registered_hotkey(&mut self, vk: i32) -> bool {
+        let mut hotkeys = self.hotkeys.borrow_mut();
+        if let Some(pos) = hotkeys.iter().rposition(|(k, _, _)| *k == vk) {
+            let (_, _, cb) = hotkeys.remove(pos);
+            drop(hotkeys);
+            let mut cb = cb;
+            cb();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Fire the callback passed to `watch_any_input`, simulating user input.
+    /// Returns whether a watch callback was pending.
+    pub fn fire_input_watch(&mut self) -> bool {
+        let cb = self.input_watches.borrow_mut().pop();
+        if let Some(mut cb) = cb {
+            cb();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl PlatformHost for MockHost {
+    // ---- cursor / mouse ----
+    fn set_cursor_pos(&mut self, x: i32, y: i32) {
+        self.record("set_cursor_pos", format!("({x}, {y})"));
+        self.cursor_pos = Some((x, y));
+    }
+
+    fn get_cursor_pos(&self) -> Option<(i32, i32)> {
+        self.record("get_cursor_pos", "()".into());
+        self.cursor_pos
+    }
+
+    fn send_mouse_button(&mut self, code: MouseEventCodes, delta: i32) {
+        self.record(
+            "send_mouse_button",
+            format!("({code:?}, delta={delta})"),
+        );
+    }
+
+    fn mouse_buttons_swapped(&self) -> bool {
+        self.record("mouse_buttons_swapped", "()".into());
+        self.buttons_swapped
+    }
+
+    // ---- keyboard ----
+    fn send_key(&mut self, vk: i32, event: KeyboardEventType) {
+        self.record("send_key", format!("(vk={vk}, {event:?})"));
+    }
+
+    fn try_register_hotkey(
+        &mut self,
+        vk: i32,
+        mods: HotkeyModifiers,
+        on_press: Box<dyn FnMut() + Send>,
+    ) -> bool {
+        self.record("try_register_hotkey", format!("(vk={vk}, mods={mods:?})"));
+        if self.hotkey_registration_ok {
+            self.hotkeys.borrow_mut().push((vk, mods, on_press));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn unregister_hotkey(&mut self, vk: i32, mods: HotkeyModifiers) {
+        self.record("unregister_hotkey", format!("(vk={vk}, mods={mods:?})"));
+        self.hotkeys
+            .borrow_mut()
+            .retain(|(k, m, _)| !(*k == vk && *m == mods));
+    }
+
+    fn unregister_hotkeys(&mut self) {
+        self.record("unregister_hotkeys", "()".into());
+        self.hotkeys.borrow_mut().clear();
+    }
+
+    fn watch_any_input(
+        &mut self,
+        on_input: Box<dyn FnMut() + Send>,
+    ) -> Option<Box<dyn InputWatch>> {
+        self.record("watch_any_input", "<callback>".into());
+        if self.watch_supported {
+            self.input_watches.borrow_mut().push(on_input);
+            Some(Box::new(MockInputWatch))
+        } else {
+            None
+        }
+    }
+
+    // ---- clipboard ----
+    fn clipboard_get_text(&self) -> Option<String> {
+        self.record("clipboard_get_text", "()".into());
+        self.clipboard_text.clone()
+    }
+
+    fn clipboard_set_text(&mut self, text: &str) {
+        self.record("clipboard_set_text", format!("({text:?})"));
+        self.clipboard_text = Some(text.to_string());
+    }
+
+    fn clipboard_clear(&mut self) {
+        self.record("clipboard_clear", "()".into());
+        self.clipboard_text = None;
+    }
+
+    fn clipboard_snapshot_formats(&self) -> Option<Box<dyn Any + Send>> {
+        self.record("clipboard_snapshot_formats", "()".into());
+        self.clipboard_formats_supported.then(|| Box::new(Vec::<u8>::new()) as Box<dyn Any + Send>)
+    }
+
+    fn clipboard_restore_formats(&mut self, snapshot: Box<dyn Any + Send>) {
+        self.record(
+            "clipboard_restore_formats",
+            format!("<{} bytes>", snapshot_size_hint(&snapshot)),
+        );
+    }
+
+    // ---- screen ----
+    fn screen_width(&self) -> i32 {
+        self.record("screen_width", "()".into());
+        self.screen_size.0
+    }
+
+    fn screen_height(&self) -> i32 {
+        self.record("screen_height", "()".into());
+        self.screen_size.1
+    }
+
+    fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
+        self.record("capture_screen_rgb24", format!("({rect:?})"));
+        self.capture.clone()
+    }
+
+    fn get_pixel_rgb(&self, x: i32, y: i32) -> Option<u32> {
+        self.record("get_pixel_rgb", format!("({x}, {y})"));
+        self.pixel_rgb
+    }
+
+    fn get_foreground_window_rect(&self) -> Option<Rect> {
+        self.record("get_foreground_window_rect", "()".into());
+        self.foreground_rect
+    }
+
+    fn is_foreground_window_special(&self) -> bool {
+        self.record("is_foreground_window_special", "()".into());
+        self.foreground_special
+    }
+
+    // ---- windows ----
+    fn window_titles(&self) -> Vec<String> {
+        self.record("window_titles", "()".into());
+        self.titles.clone()
+    }
+
+    fn foreground_window_title(&self) -> Option<String> {
+        self.record("foreground_window_title", "()".into());
+        self.foreground_title.clone()
+    }
+
+    fn window_exists(&self, title: &str, treat_as_regex: bool) -> bool {
+        self.record(
+            "window_exists",
+            format!("({title:?}, regex={treat_as_regex})"),
+        );
+        self.window_exists_result
+    }
+
+    fn close_window_by_title(&mut self, title: &str, treat_as_regex: bool) {
+        self.record(
+            "close_window_by_title",
+            format!("({title:?}, regex={treat_as_regex})"),
+        );
+    }
+
+    fn switch_to_window_by_title(&mut self, title: &str, treat_as_regex: bool) {
+        self.record(
+            "switch_to_window_by_title",
+            format!("({title:?}, regex={treat_as_regex})"),
+        );
+    }
+
+    fn set_window_rect_by_title(
+        &mut self,
+        title: &str,
+        treat_as_regex: bool,
+        state: i32,
+        rect: Option<Rect>,
+    ) {
+        self.record(
+            "set_window_rect_by_title",
+            format!("({title:?}, regex={treat_as_regex}, state={state}, rect={rect:?})"),
+        );
+    }
+
+    // ---- processes ----
+    fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
+        self.record(
+            "process_exists",
+            format!("({name:?}, regex={treat_as_regex})"),
+        );
+        self.process_exists_result
+    }
+
+    // ---- misc ----
+    fn is_wait_cursor(&self) -> bool {
+        self.record("is_wait_cursor", "()".into());
+        self.wait_cursor
+    }
+
+    fn open_url(&mut self, url: &str) {
+        self.record("open_url", format!("({url:?})"));
+    }
+
+    fn open_file(&mut self, path: &str, arguments: &str, run_as_admin: bool) {
+        self.record(
+            "open_file",
+            format!("({path:?}, args={arguments:?}, admin={run_as_admin})"),
+        );
+    }
+
+    fn shutdown_system(&mut self, code: i32) {
+        self.record("shutdown_system", format!("(code={code})"));
+    }
+
+    fn lock_workstation(&mut self) {
+        self.record("lock_workstation", "()".into());
+    }
+
+    fn tick_count(&self) -> i64 {
+        self.record("tick_count", "()".into());
+        self.tick_ms
+    }
+
+    fn time_begin_period(&mut self, ms: u32) {
+        self.record("time_begin_period", format!("({ms})"));
+    }
+
+    fn time_end_period(&mut self, ms: u32) {
+        self.record("time_end_period", format!("({ms})"));
+    }
+
+    fn block_input(&mut self, block: bool) -> bool {
+        self.record("block_input", format!("(block={block})"));
+        self.block_input_result
+    }
+
+    fn last_injected_input_ms(&self) -> i64 {
+        self.record("last_injected_input_ms", "()".into());
+        self.last_injected_ms
+    }
+
+    fn set_last_injected_input_ms(&mut self, ms: i64) {
+        self.record("set_last_injected_input_ms", format!("({ms})"));
+        self.last_injected_ms = ms;
+    }
+
+    fn connect_vpn(&mut self, name: &str) {
+        self.record("connect_vpn", format!("({name:?})"));
+    }
+}
+
+/// Best-effort size hint for an opaque clipboard snapshot payload.
+fn snapshot_size_hint(snapshot: &Box<dyn Any + Send>) -> usize {
+    if let Some(v) = snapshot.downcast_ref::<Vec<u8>>() {
+        v.len()
+    } else {
+        0
+    }
+}
+
+impl PlaybackHost for MockHost {
+    fn is_stopped(&self) -> bool {
+        self.is_stopped.get()
+    }
+
+    fn pause_playback(&mut self) {
+        self.record("pause_playback", "()".into());
+    }
+
+    fn resume_playback(&mut self) {
+        self.record("resume_playback", "()".into());
+    }
+
+    fn stop_playback(&mut self) {
+        self.record("stop_playback", "()".into());
+        self.is_stopped.set(true);
+    }
+
+    fn pause_play_wait_for_user(&mut self) {
+        self.record("pause_play_wait_for_user", "()".into());
+    }
+
+    fn resume_play_wait_for_user(&mut self) {
+        self.record("resume_play_wait_for_user", "()".into());
+    }
+
+    fn show_message(&self, text: &str) {
+        self.record("show_message", format!("({text:?})"));
+    }
+
+    fn confirm_yes_no(&self, text: &str) -> bool {
+        self.record("confirm_yes_no", format!("({text:?})"));
+        self.confirm_yes_no_result
+    }
+
+    fn prompt_string(&self, text: &str, multiline: bool) -> String {
+        self.record("prompt_string", format!("({text:?}, multiline={multiline})"));
+        self.prompt_string_result.clone()
+    }
+
+    fn prompt_int(&self, text: &str, default_value: i32) -> i32 {
+        self.record("prompt_int", format!("({text:?}, default={default_value})"));
+        self.prompt_int_result.unwrap_or(default_value)
+    }
+
+    /// Recorded, then executed inline — the mock has no UI thread to marshal to.
+    fn run_on_ui_thread(&self, action: Box<dyn FnOnce() + Send>) {
+        self.record("run_on_ui_thread", "<callback>".into());
+        action();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::KeyboardEventType;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn records_calls_in_order() {
+        let mut host = MockHost::new();
+        host.set_cursor_pos(10, 20);
+        host.send_key(0x41, KeyboardEventType::KeyDown);
+        host.clipboard_set_text("hi");
+        assert_eq!(
+            host.call_names(),
+            vec!["set_cursor_pos", "send_key", "clipboard_set_text"]
+        );
+        let first = &host.calls()[0];
+        assert_eq!(first.name, "set_cursor_pos");
+        assert!(first.args.contains("10"));
+    }
+
+    #[test]
+    fn configurable_return_values() {
+        let mut host = MockHost::new();
+        host.screen_size = (1920, 1080);
+        host.titles = vec!["a".into(), "b".into()];
+        host.process_exists_result = true;
+        host.pixel_rgb = Some(0x112233);
+        host.clipboard_text = Some("clip".into());
+
+        assert_eq!(host.screen_width(), 1920);
+        assert_eq!(host.screen_height(), 1080);
+        assert_eq!(host.window_titles(), vec!["a".to_string(), "b".to_string()]);
+        assert!(host.process_exists("p", false));
+        assert_eq!(host.get_pixel_rgb(0, 0), Some(0x112233));
+        assert_eq!(host.clipboard_get_text().as_deref(), Some("clip"));
+    }
+
+    #[test]
+    fn clipboard_set_updates_get() {
+        let mut host = MockHost::new();
+        host.clipboard_set_text("hello");
+        assert_eq!(host.clipboard_get_text().as_deref(), Some("hello"));
+        host.clipboard_clear();
+        assert_eq!(host.clipboard_get_text(), None);
+    }
+
+    #[test]
+    fn playback_state_and_prompts() {
+        let mut host = MockHost::new();
+        assert!(!host.is_stopped());
+        host.set_is_stopped(true);
+        assert!(host.is_stopped());
+
+        host.confirm_yes_no_result = true;
+        host.prompt_string_result = "answer".into();
+        host.prompt_int_result = Some(42);
+        assert!(host.confirm_yes_no("ok?"));
+        assert_eq!(host.prompt_string("s?", false), "answer");
+        assert_eq!(host.prompt_int("i?", 1), 42);
+        assert_eq!(host.prompt_int("i?", 1), 42);
+        host.prompt_int_result = None;
+        assert_eq!(host.prompt_int("i?", 9), 9);
+
+        host.stop_playback();
+        assert!(host.is_stopped());
+    }
+
+    #[test]
+    fn hotkey_registration_and_press() {
+        let mut host = MockHost::new();
+        host.hotkey_registration_ok = true;
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired2 = fired.clone();
+        let ok = host.try_register_hotkey(
+            0x41,
+            HotkeyModifiers::default(),
+            Box::new(move || fired2.store(true, Ordering::SeqCst)),
+        );
+        assert!(ok);
+        assert!(!fired.load(Ordering::SeqCst));
+        assert!(host.press_registered_hotkey(0x41));
+        assert!(fired.load(Ordering::SeqCst));
+        // Callback is one-shot: pressing again finds nothing.
+        assert!(!host.press_registered_hotkey(0x41));
+    }
+
+    #[test]
+    fn watch_any_input_supported() {
+        let mut host = MockHost::new();
+        assert!(!host.watch_supported);
+        assert!(host.watch_any_input(Box::new(|| {})).is_none());
+        host.watch_supported = true;
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired2 = fired.clone();
+        let watch = host.watch_any_input(Box::new(move || fired2.store(true, Ordering::SeqCst)));
+        assert!(watch.is_some());
+        drop(watch);
+        assert!(host.fire_input_watch());
+        assert!(fired.load(Ordering::SeqCst));
+        assert!(!host.fire_input_watch());
+    }
+
+    #[test]
+    fn run_on_ui_thread_executes_inline() {
+        let host = MockHost::new();
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran2 = ran.clone();
+        host.run_on_ui_thread(Box::new(move || ran2.store(true, Ordering::SeqCst)));
+        assert!(ran.load(Ordering::SeqCst));
+        assert_eq!(host.call_names(), vec!["run_on_ui_thread"]);
+    }
+}

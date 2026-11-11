@@ -1,0 +1,80 @@
+// EditRepeatForm — port of EditForms/EditRepeatForm.cs.
+// REPEAT X TIMES editor: 4 modes (number / prompt / clipboard / random 0..N).
+
+import {
+    EditDialogBase,
+    DlgEdit,
+    DlgRadioButton,
+} from "../edit_dialog_base.slint";
+import { WinSpinInt } from "misc_widgets.slint";
+
+export component EditRepeatForm inherits EditDialogBase {
+    title-text: "Use \"REPEAT X TIMES\" statement if you want to run a block of commands\na number of times. Put a \"REPEAT\" command at the beginning of the block,\nand an \"END REPEAT\" at the end.";
+
+    // RepeatCount / PromptNumberRepeats / ClipboardNumberRepeats /
+    // PromptText / RandomNumberRepeats / RandomRepeatsUpperLimit.
+    // repeat-mode: 0 = number, 1 = prompt, 2 = clipboard, 3 = random.
+    in-out property <int> repeat-mode: 0;
+    in-out property <int> repeat-count: 1;
+    in-out property <string> prompt-text: "";
+    in-out property <int> random-upper-limit: 10;
+
+    // txtRepeatCount NumericUpDown (167,98,120x20), Maximum=100000.
+    WinSpinInt {
+        x: 167px;
+        y: 98px;
+        width: 120px;
+        value <=> root.repeat-count;
+        max-value: 100000;
+        enabled: root.repeat-mode == 0;
+    }
+
+    // rbNumber (12,98), rbPrompt (12,125), rbClipboard (12,152), rbRandom (12,179).
+    DlgRadioButton {
+        x: 12px;
+        y: 98px;
+        text: "Number of times to repeat:";
+        checked: root.repeat-mode == 0;
+        clicked => { root.repeat-mode = 0; }
+    }
+    DlgRadioButton {
+        x: 12px;
+        y: 125px;
+        text: "Prompt the user for how many times to repeat";
+        checked: root.repeat-mode == 1;
+        clicked => { root.repeat-mode = 1; }
+    }
+    // tbPromptText (255,124,187x20) — enabled only in prompt mode.
+    DlgEdit {
+        x: 255px;
+        y: 124px;
+        width: 187px;
+        height: 20px;
+        text <=> root.prompt-text;
+        enabled: root.repeat-mode == 1;
+    }
+    DlgRadioButton {
+        x: 12px;
+        y: 152px;
+        text: "Use the number from clipboard (should be numeric)";
+        checked: root.repeat-mode == 2;
+        clicked => { root.repeat-mode = 2; }
+    }
+    DlgRadioButton {
+        x: 12px;
+        y: 179px;
+        text: "Repeat random number of times between 0 and ";
+        checked: root.repeat-mode == 3;
+        clicked => { root.repeat-mode = 3; }
+    }
+    // txtRandomRepeatNumberUpperLimit (270,179,43x20), default 10;
+    // designer leaves Maximum at the NumericUpDown default (100).
+    WinSpinInt {
+        x: 270px;
+        y: 179px;
+        width: 43px;
+        value <=> root.random-upper-limit;
+        max-value: 100;
+        enabled: root.repeat-mode == 3;
+    }
+}

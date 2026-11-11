@@ -1,0 +1,134 @@
+//! `PlatformHost` + `PlaybackHost` implementation for `--play` / scheduled
+//! runs. Port of `HeadlessHost.cs`: no UI, every interactive prompt resolves
+//! to its "empty" answer and every OS service call falls through to the
+//! trait's no-op defaults.
+
+use std::fmt;
+
+use crate::host::{PlaybackHost, PlatformHost};
+
+/// IPlaybackHost for headless playback (HeadlessHost.cs). `PlatformHost` is
+/// intentionally left at its trait defaults: every OS operation is a safe
+/// no-op / `false` / `None`, exactly like the C# `Host.*` delegates being
+/// `null` in a console run.
+pub struct HeadlessHost {
+    /// Port of `HeadlessHost.IsStoppedFunc`. `None` means "always stopped",
+    /// matching `IsStoppedFunc?.Invoke() ?? true`.
+    is_stopped_func: Option<Box<dyn Fn() -> bool + Send>>,
+}
+
+impl HeadlessHost {
+    pub fn new() -> Self {
+        Self {
+            is_stopped_func: None,
+        }
+    }
+
+    /// Install the stop predicate (e.g. a shutdown flag polled by the runner).
+    pub fn set_is_stopped_func(&mut self, func: impl Fn() -> bool + Send + 'static) {
+        self.is_stopped_func = Some(Box::new(func));
+    }
+}
+
+impl Default for HeadlessHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for HeadlessHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeadlessHost")
+            .field("is_stopped_func", &self.is_stopped_func.is_some())
+            .finish()
+    }
+}
+
+impl PlatformHost for HeadlessHost {}
+
+impl PlaybackHost for HeadlessHost {
+    /// `IsStopped => IsStoppedFunc?.Invoke() ?? true` — TRUE when unset.
+    fn is_stopped(&self) -> bool {
+        self.is_stopped_func
+            .as_ref()
+            .map(|f| f())
+            .unwrap_or(true)
+    }
+
+    /// `StopPlayback() => IsStoppedFunc?.Invoke()` — invokes the predicate
+    /// and discards the result (faithful to the C# oddity).
+    fn stop_playback(&mut self) {
+        if let Some(f) = &self.is_stopped_func {
+            f();
+        }
+    }
+
+    /// `ShowMessage(text) => Console.WriteLine(text)`.
+    fn show_message(&self, text: &str) {
+        eprintln!("{text}");
+    }
+
+    /// `RunOnUiThread(action) => action()` — there is no UI thread.
+    fn run_on_ui_thread(&self, action: Box<dyn FnOnce() + Send>) {
+        action();
+    }
+
+    // `confirm_yes_no` -> false, `prompt_string` -> "" and `prompt_int` ->
+    // `default_value` also match the C# HeadlessHost via trait defaults.
+    fn pause_playback(&mut self) {}
+    fn resume_playback(&mut self) {}
+    fn pause_play_wait_for_user(&mut self) {}
+    fn resume_play_wait_for_user(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn is_stopped_defaults_to_true() {
+        let host = HeadlessHost::new();
+        assert!(host.is_stopped());
+    }
+
+    #[test]
+    fn is_stopped_uses_installed_func() {
+        let mut host = HeadlessHost::new();
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag2 = flag.clone();
+        host.set_is_stopped_func(move || flag2.load(Ordering::SeqCst));
+        assert!(!host.is_stopped());
+        flag.store(true, Ordering::SeqCst);
+        assert!(host.is_stopped());
+    }
+
+    #[test]
+    fn prompts_resolve_to_empty_answers() {
+        let host = HeadlessHost::new();
+        assert!(!host.confirm_yes_no("continue?"));
+        assert_eq!(host.prompt_string("name?", true), "");
+        assert_eq!(host.prompt_int("count?", 7), 7);
+    }
+
+    #[test]
+    fn platform_ops_are_safe_noops() {
+        let mut host = HeadlessHost::new();
+        assert_eq!(host.get_cursor_pos(), None);
+        assert_eq!(host.screen_width(), 0);
+        assert!(!host.window_exists("x", false));
+        assert!(!host.process_exists("x", false));
+        assert!(!host.block_input(true));
+        assert_eq!(host.mouse_buttons_swapped(), false);
+    }
+
+    #[test]
+    fn run_on_ui_thread_executes_inline() {
+        let host = HeadlessHost::new();
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran2 = ran.clone();
+        host.run_on_ui_thread(Box::new(move || ran2.store(true, Ordering::SeqCst)));
+        assert!(ran.load(Ordering::SeqCst));
+    }
+}

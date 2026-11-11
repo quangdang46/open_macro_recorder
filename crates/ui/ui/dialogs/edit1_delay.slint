@@ -1,0 +1,118 @@
+// EditDelayForm — port of EditDelayForm.cs.
+// Delay command suspends macro execution for N milliseconds.
+//
+// tbMilliseconds <-> tbHH/tbMM/tbSS/tbMSS are two-way synced in C#
+// (ValueChanged handlers). Slint can't parse ints from strings, so all five
+// fields are exposed as strings and the Rust glue performs the sync when a
+// field changes (see ms-text/hh-text/mm-text/ss-text/mss-text).
+// cbRandomize enables tbRandomizeMS + lblRandomizeMilliseconds.
+import { EditDialogBase, DlgEdit, DlgCheckBox } from "../edit_dialog_base.slint";
+
+export component EditDelayForm inherits EditDialogBase {
+    title-text: "Delay command suspends the execution of the current\nmacro for a specified interval, expressed in milliseconds.";
+
+    in-out property <string> ms-text;
+    in-out property <string> hh-text;
+    in-out property <string> mm-text;
+    in-out property <string> ss-text;
+    in-out property <string> mss-text;
+    in-out property <bool> randomize: false;
+    in-out property <string> randomize-ms-text;
+
+    private property <bool> rand-enabled: root.randomize;
+
+    // label1 "Milliseconds:" @112,63 + tbMilliseconds @185,61 120x20
+    Text {
+        x: 112px;
+        y: 63px;
+        text: "Milliseconds:";
+    }
+    ms-edit := DlgEdit {
+        x: 185px;
+        y: 61px;
+        width: 120px;
+        text <=> root.ms-text;
+        input-type: InputType.decimal;
+    }
+
+    // "Which is:" row — label2 @128,122, tbHH @185,120 + "hours" @311,122,
+    // tbMM @185,146 + "minutes" @311,148, tbSS @185,173 + "seconds" @311,175,
+    // tbMSS @185,199 + "milliseconds" @311,201
+    Text {
+        x: 128px;
+        y: 122px;
+        text: "Which is:";
+    }
+    hh-edit := DlgEdit {
+        x: 185px;
+        y: 120px;
+        width: 120px;
+        text <=> root.hh-text;
+        input-type: InputType.decimal;
+    }
+    Text {
+        x: 311px;
+        y: 122px;
+        text: "hours";
+    }
+    mm-edit := DlgEdit {
+        x: 185px;
+        y: 146px;
+        width: 120px;
+        text <=> root.mm-text;
+        input-type: InputType.decimal;
+    }
+    Text {
+        x: 311px;
+        y: 148px;
+        text: "minutes";
+    }
+    ss-edit := DlgEdit {
+        x: 185px;
+        y: 173px;
+        width: 120px;
+        text <=> root.ss-text;
+        input-type: InputType.decimal;
+    }
+    Text {
+        x: 311px;
+        y: 175px;
+        text: "seconds";
+    }
+    mss-edit := DlgEdit {
+        x: 185px;
+        y: 199px;
+        width: 120px;
+        text <=> root.mss-text;
+        input-type: InputType.decimal;
+    }
+    Text {
+        x: 311px;
+        y: 201px;
+        text: "milliseconds";
+    }
+
+    // cbRandomize @115,254 "Randomize the delay"
+    rand-cb := DlgCheckBox {
+        x: 115px;
+        y: 254px;
+        text: "Randomize the delay";
+        checked <=> root.randomize;
+    }
+
+    // lblRandomizeMilliseconds @128,279 + tbRandomizeMS @334,277 110x20
+    Text {
+        x: 128px;
+        y: 279px;
+        text: "Add random milliseconds between 0 and:";
+        color: root.rand-enabled ? #000000 : #808080;
+    }
+    rand-ms-edit := DlgEdit {
+        x: 334px;
+        y: 277px;
+        width: 110px;
+        text <=> root.randomize-ms-text;
+        input-type: InputType.decimal;
+        enabled: root.rand-enabled;
+    }
+}

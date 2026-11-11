@@ -176,6 +176,12 @@ pub trait MacroCommand: Send {
     fn play_macro_path(&self) -> Option<String> {
         None
     }
+
+    /// PLAY MACRO import hook (C# `MacroCommandsCollection.Add`): appends
+    /// `suffix` (e.g. `"#ext1"`) to the operand so LABEL/GOTO names coming
+    /// from an inlined .mcr file can't collide with the parent's. Only
+    /// LABEL and GOTO commands override; everything else is a no-op.
+    fn apply_import_suffix(&mut self, _suffix: &str) {}
 }
 
 /// Port of `MacroCommand.SendControlV` — Ctrl+V with the original 100ms

@@ -4,7 +4,7 @@
 //! `PlayMacroCommand` from `SimpleCommands.cs`, plus the `SkipToENDIF` /
 //! `SkipToELSEOrENDIF` depth-counted scans shared with the IF commands.
 
-use crate::command::{CommandContext, CommandKind, ItemColor, MacroCommand, SharedCommand};
+use crate::command::{CommandContext, CommandKind, MacroCommand};
 
 /// `ElseCommand.SkipToENDIF`: scan forward counting nested IFs; the ENDIF
 /// at depth 0 terminates the skip (its index is the jump target).
@@ -76,6 +76,9 @@ impl MacroCommand for LabelCommand {
     }
     fn label_name(&self) -> Option<&str> {
         Some(&self.label_name)
+    }
+    fn apply_import_suffix(&mut self, suffix: &str) {
+        self.label_name.push_str(suffix);
     }
 }
 
@@ -154,6 +157,9 @@ impl MacroCommand for GotoCommand {
     fn to_line(&self) -> String {
         format!("GOTO : {}", self.label_name)
     }
+    fn apply_import_suffix(&mut self, suffix: &str) {
+        self.label_name.push_str(suffix);
+    }
 }
 
 /// `ExitLoopCommand` — forward scan counting nested REPEAT/ENDREPEAT to
@@ -183,10 +189,9 @@ impl MacroCommand for ExitLoopCommand {
         };
         match end {
             Some(i) => {
-                // C# also pops + resets the repeater on success.
-                if let Some(mut state) = ctx.repeaters.pop() {
-                    state.iteration = 0;
-                }
+                // C# pops the repeater and resets its counter on success;
+                // dropping it here is observably identical.
+                ctx.repeaters.pop();
                 Some(i)
             }
             None => Some(ctx.commands.len() - 1),
@@ -313,7 +318,7 @@ impl MacroCommand for PlayMacroCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::RepeatState;
+    use crate::command::{ItemColor, RepeatState, SharedCommand};
     use crate::host::{PlaybackHost, PlatformHost};
     use crate::settings::Settings;
     use std::collections::HashMap;

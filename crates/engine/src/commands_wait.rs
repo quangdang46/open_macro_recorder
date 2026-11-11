@@ -1,0 +1,927 @@
+//! Ports of the REPEAT command and the WAIT family:
+//! `RepeatCommand` + `WaitForUserCommand` (ScreenCommands.cs) and
+//! `WaitForWindowCommand` + `WaitForProcessCommand` + `WaitForCursorCommand`
+//! (SimpleCommands.cs). `EndRepeatCommand` lives in `commands::flow`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use rand::Rng;
+
+use crate::command::{
+    hotkey_string, is_integer, pause_execution, CommandContext, CommandKind, ItemColor,
+    MacroCommand, RepeatState,
+};
+use crate::host::{PlaybackHost, PlatformHost};
+use crate::primitives::HotkeyModifiers;
+
+/// Port of `RepeatCommand`. Runtime loop state lives in `RepeatState` on
+/// `CommandContext::repeaters` (the C# keeps it on the command object).
+pub struct RepeatCommand {
+    /// `RepeatCount` — the fixed count, or 0 while a dynamic mode is active
+    /// (the mode setters zero it, like the C# property setters).
+    pub repeat_count: i64,
+    prompt_number_repeats: bool,
+    clipboard_number_repeats: bool,
+    /// `PromptText` — written RAW into `to_line` (the C# does not escape it,
+    /// so an embedded `" : "` corrupts the round-trip; preserved flaw).
+    pub prompt_text: String,
+    random_number_repeats: bool,
+    /// `RandomRepeatsUpperLimit` — random count is `rand(0, upper + 1)`
+    /// inclusive, i.e. `0..=upper`.
+    pub random_repeats_upper_limit: i64,
+}
+
+impl Default for RepeatCommand {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RepeatCommand {
+    pub fn new() -> Self {
+        Self {
+            repeat_count: 0,
+            prompt_number_repeats: false,
+            clipboard_number_repeats: false,
+            prompt_text: "Enter the number of iterations:".to_string(),
+            random_number_repeats: false,
+            random_repeats_upper_limit: 0,
+        }
+    }
+
+    pub fn prompt_number_repeats(&self) -> bool {
+        self.prompt_number_repeats
+    }
+    pub fn clipboard_number_repeats(&self) -> bool {
+        self.clipboard_number_repeats
+    }
+    pub fn random_number_repeats(&self) -> bool {
+        self.random_number_repeats
+    }
+
+    /// C# `PromptNumberRepeats` setter: setting true zeroes `RepeatCount`.
+    pub fn set_prompt_number_repeats(&mut self, value: bool) {
+        self.prompt_number_repeats = value;
+        if value {
+            self.repeat_count = 0;
+        }
+    }
+    /// C# `ClipboardNumberRepeats` setter.
+    pub fn set_clipboard_number_repeats(&mut self, value: bool) {
+        self.clipboard_number_repeats = value;
+        if value {
+            self.repeat_count = 0;
+        }
+    }
+    /// C# `RandomNumberRepeats` setter.
+    pub fn set_random_number_repeats(&mut self, value: bool) {
+        self.random_number_repeats = value;
+        if value {
+            self.repeat_count = 0;
+        }
+    }
+}
+
+impl MacroCommand for RepeatCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // Resolved once per REPEAT execution, before pushing the state —
+        // mirrors the C# assigning RepeatCount inside ProcessCommand.
+        if self.prompt_number_repeats {
+            self.repeat_count = ctx.playback.prompt_int(&self.prompt_text, 0) as i64;
+        } else if self.clipboard_number_repeats {
+            if let Some(text) = ctx.host.clipboard_get_text() {
+                if is_integer(&text) {
+                    // is_integer guarantees the parse succeeds.
+                    self.repeat_count = text.parse::<i64>().unwrap_or(self.repeat_count);
+                }
+            }
+        } else if self.random_number_repeats {
+            // Next(0, upper + 1) == inclusive 0..=upper. Clamp avoids a panic
+            // on a negative upper where the C# would throw.
+            let upper = self.random_repeats_upper_limit.max(0);
+            self.repeat_count = rand::rng().random_range(0..=upper);
+        }
+        ctx.repeaters
+            .push(RepeatState::new(ctx.index, self.repeat_count));
+        None
+    }
+
+    fn command_name(&self) -> &'static str {
+        "REPEAT"
+    }
+
+    fn describe(&self) -> Vec<String> {
+        // C# shows RepeatCount; while a dynamic mode is active the count is
+        // resolved at runtime, so report the source instead.
+        let count = if self.prompt_number_repeats {
+            "prompt".to_string()
+        } else if self.clipboard_number_repeats {
+            "clipboard".to_string()
+        } else if self.random_number_repeats {
+            "random".to_string()
+        } else {
+            self.repeat_count.to_string()
+        };
+        vec!["REPEAT".to_string(), count]
+    }
+
+    fn to_line(&self) -> String {
+        format!(
+            "REPEAT : {} : {} : {} : {} : {} : {}",
+            self.repeat_count,
+            self.prompt_number_repeats as i32,
+            self.clipboard_number_repeats as i32,
+            self.prompt_text,
+            self.random_number_repeats as i32,
+            self.random_repeats_upper_limit
+        )
+    }
+
+    fn kind(&self) -> CommandKind {
+        CommandKind::Repeat
+    }
+}
+
+/// Port of `WaitForUserCommand`. `pause_in_milliseconds` is stored verbatim
+/// but `abs()`ed when used, matching the C# parser's `Math.Abs`.
+pub struct WaitForUserCommand {
+    /// `WaitForAnything` — default true (any input resumes).
+    pub wait_for_anything: bool,
+    /// `Key` — VK code of the resume hotkey. Default 88 ('X').
+    pub key: i32,
+    /// `Modifiers` — default Alt|Control.
+    pub modifiers: HotkeyModifiers,
+    /// `PauseInMilliseconds` — 0 waits forever.
+    pub pause_in_milliseconds: i64,
+}
+
+impl Default for WaitForUserCommand {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WaitForUserCommand {
+    pub fn new() -> Self {
+        Self {
+            wait_for_anything: true,
+            key: 88, // 'X'
+            modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
+            pause_in_milliseconds: 0,
+        }
+    }
+}
+
+impl MacroCommand for WaitForUserCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        let return_flow = Arc::new(AtomicBool::new(false));
+        let abort_macro = Arc::new(AtomicBool::new(false));
+
+        ctx.playback.pause_play_wait_for_user();
+
+        let mut watch = None;
+        if self.wait_for_anything {
+            let flag = return_flow.clone();
+            watch = ctx.host.watch_any_input(Box::new(move || {
+                flag.store(true, Ordering::SeqCst);
+            }));
+        } else {
+            // Original skips the wait entirely when the hotkey can't register.
+            let flag = return_flow.clone();
+            let ok = ctx.host.try_register_hotkey(
+                self.key,
+                self.modifiers,
+                Box::new(move || {
+                    flag.store(true, Ordering::SeqCst);
+                }),
+            );
+            if !ok {
+                ctx.playback.resume_play_wait_for_user();
+                return None;
+            }
+            let abort_flag = abort_macro.clone();
+            let resume_flag = return_flow.clone();
+            ctx.host.try_register_hotkey(
+                ctx.settings.abort_play_key,
+                ctx.settings.abort_play_key_mod,
+                Box::new(move || {
+                    abort_flag.store(true, Ordering::SeqCst);
+                    resume_flag.store(true, Ordering::SeqCst);
+                }),
+            );
+        }
+
+        let timeout = self.pause_in_milliseconds.abs();
+        let start = ctx.host.tick_count();
+        while !return_flow.load(Ordering::SeqCst)
+            && (timeout == 0 || ctx.host.tick_count() - start < timeout)
+            && !ctx.playback.is_stopped()
+        {
+            ctx.pause(100, 0);
+        }
+
+        // `watch` drops here (RAII stop), like the C# Dispose.
+        drop(watch);
+        // Original unregisters only its own wait hotkeys; the playback
+        // abort/pause hotkeys are restored by ResumePlayWaitForUser.
+        if !self.wait_for_anything {
+            ctx.host.unregister_hotkey(self.key, self.modifiers);
+            ctx.host.unregister_hotkey(
+                ctx.settings.abort_play_key,
+                ctx.settings.abort_play_key_mod,
+            );
+        }
+        // C# calls PauseExecution(100) without a playback host: no stop check.
+        pause_execution(100, 0, None);
+        ctx.playback.resume_play_wait_for_user();
+        if abort_macro.load(Ordering::SeqCst) {
+            ctx.playback.stop_playback();
+        }
+        None
+    }
+
+    fn command_name(&self) -> &'static str {
+        "WAIT FOR USER"
+    }
+
+    fn describe(&self) -> Vec<String> {
+        let hotkey = if self.wait_for_anything {
+            "any".to_string()
+        } else {
+            hotkey_string(self.key, self.modifiers)
+        };
+        vec![
+            "WAIT FOR USER".to_string(),
+            hotkey,
+            self.pause_in_milliseconds.to_string(),
+        ]
+    }
+
+    fn to_line(&self) -> String {
+        format!(
+            "WAIT FOR USER : {} : {} : {} : {}",
+            self.key,
+            self.modifiers.0,
+            self.wait_for_anything as i32,
+            self.pause_in_milliseconds
+        )
+    }
+}
+
+/// Escape a window/process caption for `to_line` — the C# only replaces
+/// `" : "` with `" :: "` here (not the full `escape_text` chain).
+fn escape_caption(s: &str) -> String {
+    s.replace(" : ", " :: ")
+}
+
+/// Shared poll loop for WAIT FOR / WAIT FOR PROCESS: sleep in 500ms slices
+/// while the existence check disagrees with the target, the (abs'd) timeout
+/// hasn't elapsed and playback isn't stopped.
+fn wait_loop(
+    host: &mut dyn PlatformHost,
+    playback: &dyn PlaybackHost,
+    timeout_ms: i64,
+    target: bool,
+    mut check: impl FnMut(&dyn PlatformHost) -> bool,
+) {
+    let timeout = timeout_ms.abs();
+    let start = host.tick_count();
+    while (timeout == 0 || host.tick_count() - start < timeout)
+        && check(host) != target
+        && !playback.is_stopped()
+    {
+        pause_execution(500, 0, Some(playback));
+    }
+}
+
+/// Port of `WaitForWindowCommand` (`WAIT FOR : ...`). `command_name` stays
+/// "WAIT FOR WINDOW" like the C#, but `to_line` writes the `WAIT FOR` token.
+pub struct WaitForWindowCommand {
+    pub window_caption: String,
+    /// `Exists` — wait for appear (true) or disappear (false). Default true.
+    pub exists: bool,
+    /// `PauseInMilliseconds` — abs()ed at runtime (C# parser Math.Abs).
+    pub pause_in_milliseconds: i64,
+    pub treat_as_regex: bool,
+}
+
+impl Default for WaitForWindowCommand {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WaitForWindowCommand {
+    pub fn new() -> Self {
+        Self {
+            window_caption: String::new(),
+            exists: true,
+            pause_in_milliseconds: 0,
+            treat_as_regex: false,
+        }
+    }
+}
+
+impl MacroCommand for WaitForWindowCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        let caption = self.window_caption.clone();
+        let regex = self.treat_as_regex;
+        wait_loop(
+            &mut *ctx.host,
+            &*ctx.playback,
+            self.pause_in_milliseconds,
+            self.exists,
+            move |h| h.window_exists(&caption, regex),
+        );
+        None
+    }
+
+    fn command_name(&self) -> &'static str {
+        "WAIT FOR WINDOW"
+    }
+
+    fn describe(&self) -> Vec<String> {
+        vec![
+            "WAIT FOR WINDOW".to_string(),
+            self.window_caption.clone(),
+            if self.exists { "appear" } else { "disappear" }.to_string(),
+        ]
+    }
+
+    fn to_line(&self) -> String {
+        format!(
+            "WAIT FOR : {} : {} : {} : {}",
+            escape_caption(&self.window_caption),
+            if self.exists { "appear" } else { "disappear" },
+            self.pause_in_milliseconds,
+            self.treat_as_regex as i32
+        )
+    }
+}
+
+/// Port of `WaitForProcessCommand` (`WAIT FOR PROCESS : ...`).
+pub struct WaitForProcessCommand {
+    pub process_name: String,
+    /// `Exists` — wait for appear (true) or disappear (false). Default true.
+    pub exists: bool,
+    /// `PauseInMilliseconds` — abs()ed at runtime (C# parser Math.Abs).
+    pub pause_in_milliseconds: i64,
+    pub treat_as_regex: bool,
+}
+
+impl Default for WaitForProcessCommand {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WaitForProcessCommand {
+    pub fn new() -> Self {
+        Self {
+            process_name: String::new(),
+            exists: true,
+            pause_in_milliseconds: 0,
+            treat_as_regex: false,
+        }
+    }
+}
+
+/// Strip a trailing `.exe` (case-insensitive) for non-regex lookups, like
+/// the `FindProcessByName` fallback does before scanning.
+fn strip_exe_suffix(name: &str) -> String {
+    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+        name[..name.len() - 4].to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+impl MacroCommand for WaitForProcessCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        let name = if self.treat_as_regex {
+            self.process_name.clone()
+        } else {
+            strip_exe_suffix(&self.process_name)
+        };
+        let regex = self.treat_as_regex;
+        wait_loop(
+            &mut *ctx.host,
+            &*ctx.playback,
+            self.pause_in_milliseconds,
+            self.exists,
+            move |h| h.process_exists(&name, regex),
+        );
+        None
+    }
+
+    fn command_name(&self) -> &'static str {
+        "WAIT FOR PROCESS"
+    }
+
+    fn describe(&self) -> Vec<String> {
+        vec![
+            "WAIT FOR PROCESS".to_string(),
+            self.process_name.clone(),
+        ]
+    }
+
+    fn to_line(&self) -> String {
+        format!(
+            "WAIT FOR PROCESS : {} : {} : {} : {}",
+            escape_caption(&self.process_name),
+            if self.exists { "appear" } else { "disappear" },
+            self.pause_in_milliseconds,
+            self.treat_as_regex as i32
+        )
+    }
+}
+
+/// Port of `WaitForCursorCommand` — non-editable marker, Gray row.
+#[derive(Default)]
+pub struct WaitForCursorCommand;
+
+impl WaitForCursorCommand {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl MacroCommand for WaitForCursorCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        while ctx.host.is_wait_cursor() && !ctx.playback.is_stopped() {
+            ctx.pause(500, 0);
+        }
+        None
+    }
+
+    fn command_name(&self) -> &'static str {
+        "WAIT FOR CURSOR"
+    }
+
+    fn to_line(&self) -> String {
+        "WAIT FOR CURSOR".to_string()
+    }
+
+    fn item_color(&self) -> ItemColor {
+        ItemColor::Gray
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::SharedCommand;
+    use crate::host::InputWatch;
+    use crate::settings::Settings;
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    struct MockHost {
+        clipboard: Option<String>,
+        window_exists_result: bool,
+        window_exists_calls: Cell<usize>,
+        last_window_regex: Cell<bool>,
+        process_exists_result: bool,
+        last_process_name: std::cell::RefCell<String>,
+        last_process_regex: Cell<bool>,
+        wait_cursor_remaining: Cell<usize>,
+        watch_any_input_calls: Cell<usize>,
+        registered: std::cell::RefCell<Vec<(i32, HotkeyModifiers)>>,
+        unregistered: std::cell::RefCell<Vec<(i32, HotkeyModifiers)>>,
+        register_result: bool,
+        /// VK codes whose `on_press` fires synchronously on registration.
+        fire_on_register: Vec<i32>,
+    }
+
+    impl MockHost {
+        fn new() -> Self {
+            Self {
+                clipboard: None,
+                window_exists_result: false,
+                window_exists_calls: Cell::new(0),
+                last_window_regex: Cell::new(false),
+                process_exists_result: false,
+                last_process_name: std::cell::RefCell::new(String::new()),
+                last_process_regex: Cell::new(false),
+                wait_cursor_remaining: Cell::new(0),
+                watch_any_input_calls: Cell::new(0),
+                registered: std::cell::RefCell::new(Vec::new()),
+                unregistered: std::cell::RefCell::new(Vec::new()),
+                register_result: true,
+                fire_on_register: Vec::new(),
+            }
+        }
+    }
+
+    impl PlatformHost for MockHost {
+        fn clipboard_get_text(&self) -> Option<String> {
+            self.clipboard.clone()
+        }
+
+        fn try_register_hotkey(
+            &mut self,
+            vk: i32,
+            mods: HotkeyModifiers,
+            mut on_press: Box<dyn FnMut() + Send>,
+        ) -> bool {
+            self.registered.borrow_mut().push((vk, mods));
+            if self.register_result && self.fire_on_register.contains(&vk) {
+                on_press();
+            }
+            self.register_result
+        }
+
+        fn unregister_hotkey(&mut self, vk: i32, mods: HotkeyModifiers) {
+            self.unregistered.borrow_mut().push((vk, mods));
+        }
+
+        fn watch_any_input(
+            &mut self,
+            on_input: Box<dyn FnMut() + Send>,
+        ) -> Option<Box<dyn InputWatch>> {
+            self.watch_any_input_calls.set(self.watch_any_input_calls.get() + 1);
+            let mut on_input = on_input;
+            on_input();
+            Some(Box::new(()))
+        }
+
+        fn window_exists(&self, _title: &str, treat_as_regex: bool) -> bool {
+            self.window_exists_calls.set(self.window_exists_calls.get() + 1);
+            self.last_window_regex.set(treat_as_regex);
+            self.window_exists_result
+        }
+
+        fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
+            *self.last_process_name.borrow_mut() = name.to_string();
+            self.last_process_regex.set(treat_as_regex);
+            self.process_exists_result
+        }
+
+        fn is_wait_cursor(&self) -> bool {
+            if self.wait_cursor_remaining.get() > 0 {
+                self.wait_cursor_remaining.set(self.wait_cursor_remaining.get() - 1);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    struct MockPlayback {
+        stopped: Cell<bool>,
+        prompt_value: i32,
+        pause_wait_calls: Cell<usize>,
+        resume_wait_calls: Cell<usize>,
+        stop_calls: Cell<usize>,
+    }
+
+    impl MockPlayback {
+        fn new() -> Self {
+            Self {
+                stopped: Cell::new(false),
+                prompt_value: 0,
+                pause_wait_calls: Cell::new(0),
+                resume_wait_calls: Cell::new(0),
+                stop_calls: Cell::new(0),
+            }
+        }
+    }
+
+    impl PlaybackHost for MockPlayback {
+        fn is_stopped(&self) -> bool {
+            self.stopped.get()
+        }
+        fn pause_playback(&mut self) {}
+        fn resume_playback(&mut self) {}
+        fn stop_playback(&mut self) {
+            self.stop_calls.set(self.stop_calls.get() + 1);
+        }
+        fn pause_play_wait_for_user(&mut self) {
+            self.pause_wait_calls.set(self.pause_wait_calls.get() + 1);
+        }
+        fn resume_play_wait_for_user(&mut self) {
+            self.resume_wait_calls.set(self.resume_wait_calls.get() + 1);
+        }
+        fn prompt_int(&self, _text: &str, default_value: i32) -> i32 {
+            self.prompt_value.max(default_value)
+        }
+    }
+
+    struct Fixture {
+        host: MockHost,
+        playback: MockPlayback,
+        repeaters: Vec<RepeatState>,
+        settings: Settings,
+        commands: Vec<SharedCommand>,
+        labels: HashMap<String, usize>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                host: MockHost::new(),
+                playback: MockPlayback::new(),
+                repeaters: Vec::new(),
+                settings: Settings::default(),
+                commands: Vec::new(),
+                labels: HashMap::new(),
+            }
+        }
+
+        fn ctx(&mut self) -> CommandContext<'_> {
+            CommandContext {
+                index: 2,
+                commands: &self.commands,
+                label_commands: &self.labels,
+                repeaters: &mut self.repeaters,
+                host: &mut self.host,
+                playback: &mut self.playback,
+                settings: &self.settings,
+            }
+        }
+    }
+
+    #[test]
+    fn repeat_pushes_state_with_fixed_count() {
+        let mut f = Fixture::new();
+        let mut cmd = RepeatCommand::new();
+        cmd.repeat_count = 3;
+        assert!(cmd.process(&mut f.ctx()).is_none());
+        assert_eq!(f.repeaters.len(), 1);
+        let s = &f.repeaters[0];
+        assert_eq!(s.command_index, 2);
+        assert_eq!(s.repeat_count, 3);
+        assert_eq!(s.iteration, 0);
+    }
+
+    #[test]
+    fn repeat_mode_setters_zero_repeat_count() {
+        let mut cmd = RepeatCommand::new();
+        cmd.repeat_count = 5;
+        cmd.set_prompt_number_repeats(true);
+        assert_eq!(cmd.repeat_count, 0);
+        assert!(cmd.prompt_number_repeats());
+        cmd.repeat_count = 5;
+        cmd.set_clipboard_number_repeats(true);
+        assert_eq!(cmd.repeat_count, 0);
+        cmd.repeat_count = 5;
+        cmd.set_random_number_repeats(true);
+        assert_eq!(cmd.repeat_count, 0);
+        // Setting false does not zero.
+        cmd.set_random_number_repeats(false);
+        cmd.repeat_count = 5;
+        cmd.set_prompt_number_repeats(false);
+        assert_eq!(cmd.repeat_count, 5);
+    }
+
+    #[test]
+    fn repeat_prompt_count_uses_playback_prompt() {
+        let mut f = Fixture::new();
+        f.playback.prompt_value = 9;
+        let mut cmd = RepeatCommand::new();
+        cmd.prompt_text = "How many?".to_string();
+        cmd.set_prompt_number_repeats(true);
+        cmd.process(&mut f.ctx());
+        assert_eq!(f.repeaters[0].repeat_count, 9);
+        assert_eq!(cmd.repeat_count, 9);
+    }
+
+    #[test]
+    fn repeat_clipboard_count_parses_int_and_keeps_on_garbage() {
+        let mut f = Fixture::new();
+        f.host.clipboard = Some("7".to_string());
+        let mut cmd = RepeatCommand::new();
+        cmd.repeat_count = 4;
+        cmd.set_clipboard_number_repeats(true);
+        cmd.process(&mut f.ctx());
+        assert_eq!(f.repeaters[0].repeat_count, 7);
+
+        // Non-integer clipboard keeps the previous RepeatCount (C# skips
+        // assign). Set the count AFTER enabling the mode — the setter zeroes
+        // it, like the C# property setter.
+        let mut f2 = Fixture::new();
+        f2.host.clipboard = Some("abc".to_string());
+        let mut cmd2 = RepeatCommand::new();
+        cmd2.set_clipboard_number_repeats(true);
+        cmd2.repeat_count = 4;
+        cmd2.process(&mut f2.ctx());
+        assert_eq!(f2.repeaters[0].repeat_count, 4);
+    }
+
+    #[test]
+    fn repeat_random_count_is_inclusive_range() {
+        let mut f = Fixture::new();
+        let mut cmd = RepeatCommand::new();
+        cmd.set_random_number_repeats(true);
+        cmd.random_repeats_upper_limit = 5;
+        cmd.process(&mut f.ctx());
+        let n = f.repeaters[0].repeat_count;
+        assert!((0..=5).contains(&n), "count {n} out of range");
+    }
+
+    #[test]
+    fn repeat_to_line_writes_all_fields_raw() {
+        let mut cmd = RepeatCommand::new();
+        cmd.prompt_text = "a : b".to_string(); // raw — corrupts round-trip (flaw)
+        cmd.set_random_number_repeats(true);
+        cmd.repeat_count = 4; // set after the mode flag: the setter zeroes it
+        cmd.random_repeats_upper_limit = 9;
+        assert_eq!(
+            cmd.to_line(),
+            "REPEAT : 4 : 0 : 0 : a : b : 1 : 9"
+        );
+    }
+
+    #[test]
+    fn wait_for_user_any_input_uses_watch_and_resumes() {
+        let mut f = Fixture::new();
+        let mut cmd = WaitForUserCommand::new(); // wait_for_anything = true
+        let start = Instant::now();
+        assert!(cmd.process(&mut f.ctx()).is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(f.host.watch_any_input_calls.get(), 1);
+        assert!(f.host.registered.borrow().is_empty());
+        assert_eq!(f.playback.pause_wait_calls.get(), 1);
+        assert_eq!(f.playback.resume_wait_calls.get(), 1);
+        assert_eq!(f.playback.stop_calls.get(), 0);
+    }
+
+    #[test]
+    fn wait_for_user_hotkey_path_registers_and_unregisters_own() {
+        let mut f = Fixture::new();
+        f.host.fire_on_register = vec![88]; // own key fires; abort does not
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        cmd.process(&mut f.ctx());
+
+        let registered = f.host.registered.borrow();
+        assert_eq!(registered.len(), 2);
+        assert_eq!(registered[0], (88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL));
+        assert_eq!(
+            registered[1],
+            (f.settings.abort_play_key, f.settings.abort_play_key_mod)
+        );
+        drop(registered);
+
+        let unregistered = f.host.unregistered.borrow();
+        assert_eq!(unregistered.len(), 2);
+        assert_eq!(unregistered[0], (88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL));
+        assert_eq!(
+            unregistered[1],
+            (f.settings.abort_play_key, f.settings.abort_play_key_mod)
+        );
+        assert_eq!(f.host.watch_any_input_calls.get(), 0);
+        assert_eq!(f.playback.resume_wait_calls.get(), 1);
+    }
+
+    #[test]
+    fn wait_for_user_register_failure_skips_wait() {
+        let mut f = Fixture::new();
+        f.host.register_result = false;
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        assert!(start.elapsed() < Duration::from_millis(500));
+        // Only the failed own-hotkey attempt; abort hotkey never registered.
+        assert_eq!(f.host.registered.borrow().len(), 1);
+        assert!(f.host.unregistered.borrow().is_empty());
+        assert_eq!(f.playback.pause_wait_calls.get(), 1);
+        assert_eq!(f.playback.resume_wait_calls.get(), 1);
+    }
+
+    #[test]
+    fn wait_for_user_abort_hotkey_stops_playback() {
+        let mut f = Fixture::new();
+        // Fire only the abort hotkey (settings default Ctrl+Q = 0x51).
+        f.host.fire_on_register = vec![f.settings.abort_play_key];
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        cmd.process(&mut f.ctx());
+        assert_eq!(f.playback.stop_calls.get(), 1);
+        assert_eq!(f.playback.resume_wait_calls.get(), 1);
+    }
+
+    #[test]
+    fn wait_for_window_returns_fast_when_state_matches() {
+        let mut f = Fixture::new();
+        f.host.window_exists_result = true;
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Notepad".to_string();
+        cmd.exists = true;
+        cmd.treat_as_regex = true;
+        let start = Instant::now();
+        assert!(cmd.process(&mut f.ctx()).is_none());
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(f.host.window_exists_calls.get(), 1);
+        assert!(f.host.last_window_regex.get());
+    }
+
+    #[test]
+    fn wait_for_window_negative_timeout_is_abs_and_expires() {
+        let mut f = Fixture::new();
+        f.host.window_exists_result = false; // never appears
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Ghost".to_string();
+        cmd.exists = true;
+        cmd.pause_in_milliseconds = -1; // Math.Abs -> 1ms
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        // The abs'd 1ms timeout expires after one 500ms slice; the && chain
+        // short-circuits so window_exists is polled once per iteration.
+        assert!(elapsed >= Duration::from_millis(400));
+        assert!(elapsed < Duration::from_secs(3));
+        assert!(f.host.window_exists_calls.get() >= 1);
+    }
+
+    #[test]
+    fn wait_for_window_stopped_playback_exits() {
+        let mut f = Fixture::new();
+        f.host.window_exists_result = false;
+        f.playback.stopped.set(true);
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "X".to_string();
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        assert!(start.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn wait_for_process_strips_exe_and_passes_regex_flag() {
+        let mut f = Fixture::new();
+        f.host.process_exists_result = true;
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "Notepad.EXE".to_string();
+        cmd.exists = true;
+        cmd.process(&mut f.ctx());
+        assert_eq!(*f.host.last_process_name.borrow(), "Notepad");
+        assert!(!f.host.last_process_regex.get());
+
+        // Regex lookups keep the raw name.
+        let mut f2 = Fixture::new();
+        f2.host.process_exists_result = true;
+        let mut cmd2 = WaitForProcessCommand::new();
+        cmd2.process_name = "note.*".to_string();
+        cmd2.treat_as_regex = true;
+        cmd2.process(&mut f2.ctx());
+        assert_eq!(*f2.host.last_process_name.borrow(), "note.*");
+        assert!(f2.host.last_process_regex.get());
+    }
+
+    #[test]
+    fn wait_for_cursor_loops_while_cursor_is_wait() {
+        let mut f = Fixture::new();
+        f.host.wait_cursor_remaining.set(1); // one 500ms slice
+        let mut cmd = WaitForCursorCommand::new();
+        let start = Instant::now();
+        assert!(cmd.process(&mut f.ctx()).is_none());
+        assert!(start.elapsed() >= Duration::from_millis(400));
+
+        // Not a wait cursor -> returns immediately.
+        let mut f2 = Fixture::new();
+        let mut cmd2 = WaitForCursorCommand::new();
+        let start2 = Instant::now();
+        cmd2.process(&mut f2.ctx());
+        assert!(start2.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn item_colors_match_csharp() {
+        assert_eq!(WaitForCursorCommand::new().item_color(), ItemColor::Gray);
+        assert_eq!(RepeatCommand::new().item_color(), ItemColor::Red);
+        assert_eq!(WaitForUserCommand::new().item_color(), ItemColor::Red);
+        assert_eq!(WaitForWindowCommand::new().item_color(), ItemColor::Red);
+        assert_eq!(WaitForProcessCommand::new().item_color(), ItemColor::Red);
+    }
+
+    #[test]
+    fn to_line_formats() {
+        assert_eq!(WaitForCursorCommand::new().to_line(), "WAIT FOR CURSOR");
+
+        let w = WaitForUserCommand::new();
+        assert_eq!(w.to_line(), "WAIT FOR USER : 88 : 3 : 1 : 0");
+        assert_eq!(w.command_name(), "WAIT FOR USER");
+        assert_eq!(w.describe()[1], "any");
+
+        let mut win = WaitForWindowCommand::new();
+        win.window_caption = "a : b".to_string();
+        win.exists = false;
+        win.pause_in_milliseconds = 250;
+        win.treat_as_regex = true;
+        assert_eq!(
+            win.to_line(),
+            "WAIT FOR : a :: b : disappear : 250 : 1"
+        );
+
+        let mut proc = WaitForProcessCommand::new();
+        proc.process_name = "chrome.exe".to_string();
+        proc.pause_in_milliseconds = 0;
+        assert_eq!(
+            proc.to_line(),
+            "WAIT FOR PROCESS : chrome.exe : appear : 0 : 0"
+        );
+    }
+}

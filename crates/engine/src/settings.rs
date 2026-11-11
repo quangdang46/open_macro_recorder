@@ -32,8 +32,8 @@ pub struct Settings {
     pub record_mouse_offsets: bool,
     pub record_relative_mouse_coords: bool,
     pub invert_mouse_buttons: bool,
-    /// Registry/JSON keeps the original "HideRecordingConfimation" typo.
-    #[serde(rename = "HideRecordingConfimation")]
+    /// C# `SettingsData.HideRecordingConfirmation` — correctly spelled in
+    /// JSON; only the Windows registry value keeps the original typo.
     pub hide_recording_confirmation: bool,
 
     // ---- hotkeys (Windows VK codes, mapped by host) ----
@@ -62,9 +62,16 @@ pub struct Settings {
     pub check_for_updates: bool,
 
     // ---- window geometry (-1 = unset) ----
+    // C# `SettingsData` (the JSON store) has no Window* properties —
+    // geometry is registry-only on Windows — so these are skipped in
+    // serde on every platform. They stay in-memory for the UI shell.
+    #[serde(skip)]
     pub window_top: i32,
+    #[serde(skip)]
     pub window_left: i32,
+    #[serde(skip)]
     pub window_width: i32,
+    #[serde(skip)]
     pub window_height: i32,
 }
 

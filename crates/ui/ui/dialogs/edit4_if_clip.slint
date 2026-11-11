@@ -1,0 +1,85 @@
+// EditIfClipForm — port of EditForms/EditIfClipForm.cs (POLISH FIX: the
+// IF CLIPBOARD editor, IfClipboardCommand). BaseEditIfForm chrome.
+
+import {
+    EditDialogBase,
+    GroupBoxPanel,
+    DlgEdit,
+    DlgCheckBox,
+    DlgRadioButton,
+} from "../edit_dialog_base.slint";
+
+export component EditIfClipForm inherits EditDialogBase {
+    show-if-chrome: true;
+    title-text: "Checks if the clipboard content is equal (not equal)\nto the given value (or contains the value, or greater\nthan the value). If it does, the IF Statement evaluates\nto TRUE, otherwise FALSE.\n";
+
+    // ClipboardCompareType: Equals=0, Contains=1, GreaterThan=2, Empty=3.
+    in-out property <string> clipboard-text: "";
+    in-out property <bool> not-equal: false;
+    in-out property <int> compare-mode: 0;
+
+    // label1 at (12,86); txClipboardText at (15,102,477x53).
+    Text {
+        x: 12px;
+        y: 86px;
+        text: "Value to compare clipboard with:";
+        color: #000000;
+    }
+    tx-clip := DlgEdit {
+        x: 15px;
+        y: 102px;
+        width: 477px;
+        height: 53px;
+        single-line: false;
+        text <=> root.clipboard-text;
+        enabled: root.compare-mode != 3;
+    }
+
+    // groupBox1 "Comparision mode" at (15,161,477x116); radios in
+    // group-relative designer coords. compare-mode: 0=equals 1=contains
+    // 2=greater 3=empty.
+    GroupBoxPanel {
+        x: 15px;
+        y: 161px;
+        width: 477px;
+        height: 116px;
+        title: "Comparision mode";
+
+        DlgRadioButton {
+            x: 7px;
+            y: 20px;
+            text: "Clipboard equals the above";
+            checked: root.compare-mode == 0;
+            clicked => { root.compare-mode = 0; }
+        }
+        DlgRadioButton {
+            x: 7px;
+            y: 44px;
+            text: "Clipboard contains the above";
+            checked: root.compare-mode == 1;
+            clicked => { root.compare-mode = 1; }
+        }
+        DlgRadioButton {
+            x: 7px;
+            y: 67px;
+            text: "Clipboard is greater than the above (works with numeric values only)";
+            checked: root.compare-mode == 2;
+            clicked => { root.compare-mode = 2; }
+        }
+        DlgRadioButton {
+            x: 7px;
+            y: 90px;
+            text: "Clipboard is EMPTY";
+            checked: root.compare-mode == 3;
+            clicked => { root.compare-mode = 3; }
+        }
+    }
+
+    // cbNOTEqual at (15,283).
+    DlgCheckBox {
+        x: 15px;
+        y: 283px;
+        text: "NOT equals/contains/greater";
+        checked <=> root.not-equal;
+    }
+}

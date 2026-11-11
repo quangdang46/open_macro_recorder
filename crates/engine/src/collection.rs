@@ -1,0 +1,580 @@
+//! Port of `MacroCommandsCollection` (MacroCommandsCollection.cs): the
+//! ordered command list plus the LABEL name -> index map, PLAY MACRO
+//! inlining with `#ext<N>` suffixes and the `ImportedCommandsCounter`
+//! bookkeeping used for `LastCmdPlayed` reporting.
+//!
+//! Deviations from the C#, all in the direction of keeping the index-based
+//! label map consistent (the C# stores `LabelCommand` object references whose
+//! `CommandIndex` field is bumped on insert):
+//! - `insert_at` does NOT register a LABEL (faithful — C# `InsertAt` never
+//!   touches `LabelCommands`), but it does shift existing label indices.
+//! - `remove_at`/`remove_range`/`clear` keep `label_commands` in sync; the
+//!   C# leaves stale entries behind.
+//! - `clear` also resets the label map and `ImportedCommandsCounter`.
+//!
+//! `RepeatersStack` is NOT stored here: it lives on `CommandContext`
+//! (`ctx.repeaters`) for the duration of one playback, matching the Rust
+//! split where the collection only owns the command list.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::command::SharedCommand;
+
+/// Verbatim port of the C# duplicate-label warning
+/// (`MacroCommandsCollection.Add` -> `Host.ShowMessage`).
+pub const DUP_LABEL_WARNING: &str = "Warning!\nMultiple LABELS with the same name detected in your macro.\nThis may cause incorrect playback when using GOTO commands.";
+
+/// Parses an `.mcr` file into commands — the Rust counterpart of
+/// `MacroCommand.ReadCommandsFromFile` + `PlayMacroCommand.GetCommandsCollection`.
+///
+/// Implementations must mirror the C# leniency: a missing/unreadable file or
+/// unparseable lines yield fewer (or zero) commands, never an error — the
+/// C# returns an empty list for `!File.Exists` and `CreateFromCommandString`
+/// returning null skips the line.
+///
+/// TODO(eng-mcr-parser): the .mcr parser bead owns the real implementation.
+/// Wire it up with `FileMacroParser::new(mcr::parse_commands)` (the expected
+/// signature is `fn(&str) -> Vec<SharedCommand>`) once `mcr` lands.
+pub trait MacroFileParser: Send {
+    fn parse_file(&self, path: &str) -> Vec<SharedCommand>;
+}
+
+/// `MacroFileParser` that reads the file itself (path used verbatim, so
+/// relative paths resolve against the process CWD exactly like C#
+/// `File.Exists`/`File.ReadLines`) and delegates line parsing to an injected
+/// function — keeps `collection` independent of the not-yet-landed `mcr`
+/// module.
+pub struct FileMacroParser<F> {
+    parse_commands: F,
+}
+
+impl<F> FileMacroParser<F> {
+    pub fn new(parse_commands: F) -> Self {
+        Self { parse_commands }
+    }
+}
+
+impl<F> MacroFileParser for FileMacroParser<F>
+where
+    F: Fn(&str) -> Vec<SharedCommand> + Send,
+{
+    fn parse_file(&self, path: &str) -> Vec<SharedCommand> {
+        // C# File.Exists gate + ReadLines; any IO error -> empty list.
+        match std::fs::read_to_string(path) {
+            Ok(text) => (self.parse_commands)(&text),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+/// Ordered store of commands — port of `MacroCommandsCollection : CollectionBase`.
+///
+/// `Send + Sync`: commands are `Arc<Mutex<dyn MacroCommand>>` and the
+/// message handler is `Send + Sync`, so the collection can be shared between
+/// the UI thread (editing) and the playback worker like the C# `PlayList`.
+pub struct MacroCommandsCollection {
+    commands: Vec<SharedCommand>,
+    /// LABEL name -> command index (C# `LabelCommands`, which maps to the
+    /// `LabelCommand` object; indices are kept in sync by add/insert/remove).
+    label_commands: HashMap<String, usize>,
+    /// C# `ImportedCommandsCounter` — total commands inlined via PLAY MACRO.
+    imported_commands_counter: usize,
+    /// C# `_nestedPlayMacroCounter` — `#ext<N>` suffix serial number.
+    nested_play_macro_counter: usize,
+    parser: Option<Box<dyn MacroFileParser>>,
+    /// Replaces C# `Host?.ShowMessage` for the duplicate-LABEL warning.
+    /// Wire e.g. `move |msg| playback_host.show_message(msg)`.
+    message_handler: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+}
+
+impl Default for MacroCommandsCollection {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MacroCommandsCollection {
+    pub fn new() -> Self {
+        Self {
+            commands: Vec::new(),
+            label_commands: HashMap::new(),
+            imported_commands_counter: 0,
+            nested_play_macro_counter: 0,
+            parser: None,
+            message_handler: None,
+        }
+    }
+
+    /// Inject the `.mcr` file parser used by PLAY MACRO inlining. Without one
+    /// a PLAY MACRO behaves like a missing file (command kept, nothing
+    /// inlined) — matching the C# `File.Exists == false` path.
+    pub fn set_parser(&mut self, parser: impl MacroFileParser + 'static) {
+        self.parser = Some(Box::new(parser));
+    }
+
+    /// Handler for user-facing warnings (duplicate LABEL names). C# calls
+    /// `Host?.ShowMessage`; `None` drops the warning like a null host.
+    pub fn set_message_handler(&mut self, handler: impl Fn(&str) + Send + Sync + 'static) {
+        self.message_handler = Some(Arc::new(handler));
+    }
+
+    // ---------- mutation ----------
+
+    /// Port of `Add(MacroCommand)`: appends the command, registers LABELs and
+    /// recursively inlines PLAY MACRO files with `#ext<N>` suffixes.
+    pub fn add(&mut self, command: SharedCommand) {
+        let label_name = command
+            .lock()
+            .ok()
+            .and_then(|c| c.label_name().map(str::to_string));
+        let play_macro_path = command
+            .lock()
+            .ok()
+            .and_then(|c| c.play_macro_path());
+
+        if let Some(name) = label_name {
+            // C# `LabelCommands.Add` throws ArgumentException on a duplicate
+            // key, caught and reported via ShowMessage; the FIRST label wins
+            // (the dict entry is not overwritten).
+            if self.label_commands.contains_key(&name) {
+                if let Some(handler) = &self.message_handler {
+                    handler(DUP_LABEL_WARNING);
+                }
+            } else {
+                self.label_commands.insert(name, self.commands.len());
+            }
+        }
+
+        self.commands.push(command);
+
+        if let Some(path) = play_macro_path {
+            // C#: GetCommandsCollection() (empty list when the file is
+            // missing), then _nestedPlayMacroCounter++ unconditionally, then
+            // suffix + Add each item + ImportedCommandsCounter++.
+            let imported = self
+                .parser
+                .as_ref()
+                .map(|p| p.parse_file(&path))
+                .unwrap_or_default();
+            self.nested_play_macro_counter += 1;
+            let suffix = format!("#ext{}", self.nested_play_macro_counter);
+            for item in imported {
+                if let Ok(mut c) = item.lock() {
+                    c.apply_import_suffix(&suffix);
+                }
+                self.add(item);
+                self.imported_commands_counter += 1;
+            }
+        }
+    }
+
+    /// Port of `InsertAt` minus the C# `CommandIndex` bookkeeping (indices
+    /// live on `CommandContext`, not on commands). LABEL registration is
+    /// intentionally skipped — faithful to the C#.
+    pub fn insert_at(&mut self, index: usize, command: SharedCommand) {
+        self.commands.insert(index, command);
+        for i in self.label_commands.values_mut() {
+            if *i >= index {
+                *i += 1;
+            }
+        }
+    }
+
+    /// `CollectionBase.RemoveAt` equivalent, keeping the label map in sync
+    /// (the C# leaves stale `LabelCommands` entries — see module docs).
+    pub fn remove_at(&mut self, index: usize) {
+        self.commands.remove(index);
+        self.label_commands.retain(|_, i| {
+            if *i == index {
+                return false;
+            }
+            if *i > index {
+                *i -= 1;
+            }
+            true
+        });
+    }
+
+    /// Remove `start..end`, keeping the label map in sync.
+    pub fn remove_range(&mut self, start: usize, end: usize) {
+        let end = end.min(self.commands.len());
+        if start >= end {
+            return;
+        }
+        let removed = end - start;
+        self.commands.drain(start..end);
+        self.label_commands.retain(|_, i| {
+            if *i >= start && *i < end {
+                return false;
+            }
+            if *i >= end {
+                *i -= removed;
+            }
+            true
+        });
+    }
+
+    /// `Clear` equivalent. Also resets the label map and import counters —
+    /// the C# leaves them stale, which only "works" because callers build a
+    /// fresh collection per macro.
+    pub fn clear(&mut self) {
+        self.commands.clear();
+        self.label_commands.clear();
+        self.imported_commands_counter = 0;
+        self.nested_play_macro_counter = 0;
+    }
+
+    // ---------- read access ----------
+
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    /// The raw command list — pass to `CommandContext::commands` during
+    /// playback and for `ProgressChanged` totals (`len()`).
+    pub fn commands(&self) -> &[SharedCommand] {
+        &self.commands
+    }
+
+    pub fn get(&self, index: usize) -> Option<&SharedCommand> {
+        self.commands.get(index)
+    }
+
+    /// LABEL name -> command index (C# `LabelCommands[name].CommandIndex`).
+    pub fn label_commands(&self) -> &HashMap<String, usize> {
+        &self.label_commands
+    }
+
+    pub fn label_index(&self, name: &str) -> Option<usize> {
+        self.label_commands.get(name).copied()
+    }
+
+    /// C# `ImportedCommandsCounter`.
+    pub fn imported_commands_counter(&self) -> usize {
+        self.imported_commands_counter
+    }
+
+    /// C# `lastCmdPlayed = _currCmdNumber - ImportedCommandsCounter`
+    /// (PlaybackEngine.Finish / PlaybackForm). `curr_index` is the engine's
+    /// current command number; saturating because Rust has no negative usize.
+    pub fn last_cmd_played(&self, curr_index: usize) -> usize {
+        curr_index.saturating_sub(self.imported_commands_counter)
+    }
+
+    // ---------- play-special slices (MainForm ReplaySelection/FromCursor/ToCursor) ----------
+
+    /// `PlaySelection`: the selected rows as a command list. C# uses the
+    /// selected indices in list order; out-of-range indices are skipped.
+    pub fn select(&self, indices: &[usize]) -> Vec<SharedCommand> {
+        indices
+            .iter()
+            .filter_map(|&i| self.commands.get(i).cloned())
+            .collect()
+    }
+
+    /// `PlayFromCursor`: `commands.Skip(start)` — everything from `start`
+    /// (first selected index, or 1 when nothing is selected) to the end.
+    pub fn skip(&self, start: usize) -> Vec<SharedCommand> {
+        self.commands.iter().skip(start).cloned().collect()
+    }
+
+    /// `PlayToCursor`: the C# does `commands.Take(end + 1)` where `end` is
+    /// the first selected index (or `Count - 1` when nothing is selected) —
+    /// i.e. everything from the start through the cursor INCLUSIVE. Pass
+    /// that cursor index here.
+    pub fn take(&self, cursor_index: usize) -> Vec<SharedCommand> {
+        self.commands.iter().take(cursor_index + 1).cloned().collect()
+    }
+
+    /// Single command at the cursor for `PlayAtCursorStep`
+    /// (`ReplayCurrent`/`PlaybackModes.Current`).
+    pub fn at_cursor(&self, index: usize) -> Vec<SharedCommand> {
+        self.commands.get(index).cloned().into_iter().collect()
+    }
+
+    // ---------- serialization ----------
+
+    /// File-save serialization: every command's `to_line()` + `'\n'`
+    /// (C# writes `ToString()` per line). The compiled-exe trailer is a
+    /// separate app-compile-exe bead — not handled here.
+    pub fn to_lines(&self) -> String {
+        let mut out = String::new();
+        for cmd in &self.commands {
+            if let Ok(c) = cmd.lock() {
+                out.push_str(&c.to_line());
+                out.push('\n');
+            }
+        }
+        out
+    }
+}
+
+// ---------- tests ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::MacroCommand;
+    use crate::commands::flow::{CommentCommand, GotoCommand, LabelCommand, PlayMacroCommand};
+    use std::collections::HashMap as StdHashMap;
+    use std::sync::Mutex;
+
+    struct Stub;
+
+    impl MacroCommand for Stub {
+        fn process(&mut self, _ctx: &mut crate::command::CommandContext) -> Option<usize> {
+            None
+        }
+        fn command_name(&self) -> &'static str {
+            "STUB"
+        }
+        fn to_line(&self) -> String {
+            "STUB".to_string()
+        }
+    }
+
+    fn stub() -> SharedCommand {
+        Arc::new(Mutex::new(Stub))
+    }
+
+    fn label(name: &str) -> SharedCommand {
+        Arc::new(Mutex::new(LabelCommand { label_name: name.to_string() }))
+    }
+
+    fn goto(name: &str) -> SharedCommand {
+        Arc::new(Mutex::new(GotoCommand { label_name: name.to_string() }))
+    }
+
+    fn play(path: &str) -> SharedCommand {
+        Arc::new(Mutex::new(PlayMacroCommand { filename: path.to_string() }))
+    }
+
+    /// Parser returning canned command lists keyed by path (missing path ->
+    /// empty, like C# `File.Exists == false`).
+    struct MapParser {
+        files: StdHashMap<String, Vec<SharedCommand>>,
+    }
+
+    impl MacroFileParser for MapParser {
+        fn parse_file(&self, path: &str) -> Vec<SharedCommand> {
+            self.files.get(path).cloned().unwrap_or_default()
+        }
+    }
+
+    fn parser(files: &[(&str, Vec<SharedCommand>)]) -> MapParser {
+        MapParser {
+            files: files
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        }
+    }
+
+    fn to_line_of(c: &MacroCommandsCollection, i: usize) -> String {
+        c.get(i).unwrap().lock().unwrap().to_line()
+    }
+
+    #[test]
+    fn label_commands_index_built_on_add() {
+        let mut c = MacroCommandsCollection::new();
+        c.add(stub());
+        c.add(label("start"));
+        c.add(stub());
+        c.add(label("end"));
+        assert_eq!(c.len(), 4);
+        assert_eq!(c.label_index("start"), Some(1));
+        assert_eq!(c.label_index("end"), Some(3));
+        assert_eq!(c.label_index("nope"), None);
+        assert_eq!(c.label_commands().len(), 2);
+    }
+
+    #[test]
+    fn duplicate_label_warns_and_first_wins() {
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let w = warnings.clone();
+        let mut c = MacroCommandsCollection::new();
+        c.set_message_handler(move |msg| w.lock().unwrap().push(msg.to_string()));
+        c.add(label("dup"));
+        c.add(stub());
+        c.add(label("dup"));
+        assert_eq!(c.label_index("dup"), Some(0));
+        let w = warnings.lock().unwrap();
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0], DUP_LABEL_WARNING);
+    }
+
+    #[test]
+    fn play_macro_inlines_with_ext_suffix() {
+        let mut c = MacroCommandsCollection::new();
+        c.set_parser(parser(&[(
+            "child.mcr",
+            vec![label("inner"), goto("inner"), Arc::new(Mutex::new(CommentCommand {
+                text: "hi".to_string(),
+            }))],
+        )]));
+        c.add(label("top"));
+        c.add(play("child.mcr"));
+        c.add(stub());
+
+        // 0 LABEL top, 1 PLAY MACRO, 2 LABEL inner#ext1, 3 GOTO inner#ext1,
+        // 4 COMMENT, 5 STUB.
+        assert_eq!(c.len(), 6);
+        assert_eq!(c.label_index("inner#ext1"), Some(2));
+        assert_eq!(c.label_index("inner"), None);
+        assert_eq!(to_line_of(&c, 3), "GOTO : inner#ext1");
+        assert_eq!(to_line_of(&c, 2), "LABEL : inner#ext1");
+        assert_eq!(c.imported_commands_counter(), 3);
+        // Parent's own label is untouched.
+        assert_eq!(c.label_index("top"), Some(0));
+    }
+
+    #[test]
+    fn play_macro_missing_file_or_parser_inlines_nothing() {
+        // No parser at all: PLAY MACRO is kept, nothing inlined (C#
+        // File.Exists == false path).
+        let mut c = MacroCommandsCollection::new();
+        c.add(play("missing.mcr"));
+        assert_eq!(c.len(), 1);
+        assert_eq!(c.imported_commands_counter(), 0);
+
+        // Parser present but file absent -> same.
+        let mut c = MacroCommandsCollection::new();
+        c.set_parser(parser(&[]));
+        c.add(play("missing.mcr"));
+        assert_eq!(c.len(), 1);
+        assert_eq!(c.imported_commands_counter(), 0);
+    }
+
+    #[test]
+    fn nested_play_macro_gets_incrementing_ext_suffixes() {
+        let mut c = MacroCommandsCollection::new();
+        c.set_parser(parser(&[
+            ("parent.mcr", vec![play("child.mcr")]),
+            ("child.mcr", vec![label("x"), goto("x")]),
+        ]));
+        c.add(play("parent.mcr"));
+
+        // 0 PLAY parent, 1 PLAY child, 2 LABEL x#ext2, 3 GOTO x#ext2.
+        assert_eq!(c.len(), 4);
+        assert_eq!(to_line_of(&c, 2), "LABEL : x#ext2");
+        assert_eq!(to_line_of(&c, 3), "GOTO : x#ext2");
+        assert_eq!(c.label_index("x#ext2"), Some(2));
+        // Imported: 2 child commands + the child PLAY MACRO line itself = 3.
+        assert_eq!(c.imported_commands_counter(), 3);
+    }
+
+    #[test]
+    fn two_play_macros_use_ext1_then_ext2() {
+        let mut c = MacroCommandsCollection::new();
+        let child = || vec![label("same")];
+        c.set_parser(parser(&[("a.mcr", child()), ("b.mcr", child())]));
+        c.add(play("a.mcr"));
+        c.add(play("b.mcr"));
+        assert_eq!(c.label_index("same#ext1"), Some(1));
+        assert_eq!(c.label_index("same#ext2"), Some(3));
+        assert_eq!(c.imported_commands_counter(), 2);
+    }
+
+    #[test]
+    fn last_cmd_played_subtracts_imported_counter() {
+        let mut c = MacroCommandsCollection::new();
+        c.set_parser(parser(&[("child.mcr", vec![stub(), stub(), stub()])]));
+        c.add(stub());
+        c.add(play("child.mcr")); // inlines 3 -> list: STUB, PLAY, x3
+        assert_eq!(c.imported_commands_counter(), 3);
+        assert_eq!(c.len(), 5);
+        // curr index 6 -> 6 - 3 = 3 (C# int math; saturates at 0).
+        assert_eq!(c.last_cmd_played(6), 3);
+        assert_eq!(c.last_cmd_played(2), 0);
+    }
+
+    #[test]
+    fn insert_at_shifts_label_indices_without_registering() {
+        let mut c = MacroCommandsCollection::new();
+        c.add(stub()); // 0
+        c.add(label("a")); // 1
+        c.add(stub()); // 2
+        c.insert_at(1, label("new")); // inserted label NOT registered (C# quirk)
+        assert_eq!(c.len(), 4);
+        assert_eq!(c.label_index("a"), Some(2));
+        assert_eq!(c.label_index("new"), None);
+    }
+
+    #[test]
+    fn remove_range_and_remove_at_keep_labels_in_sync() {
+        let mut c = MacroCommandsCollection::new();
+        c.add(label("a")); // 0
+        c.add(stub()); // 1
+        c.add(label("b")); // 2
+        c.add(stub()); // 3
+        c.remove_at(1);
+        assert_eq!(c.label_index("a"), Some(0));
+        assert_eq!(c.label_index("b"), Some(1));
+        c.remove_range(0, 2); // removes a@0 and b@1
+        assert_eq!(c.len(), 1);
+        assert!(c.label_commands().is_empty());
+        assert_eq!(c.label_index("b"), None);
+    }
+
+    #[test]
+    fn play_special_slices_match_csharp_semantics() {
+        let mut c = MacroCommandsCollection::new();
+        for i in 0..5 {
+            c.add(Arc::new(Mutex::new(Stub)));
+            let _ = i;
+        }
+        // PlaySelection: selected indices in order.
+        assert_eq!(c.select(&[4, 1, 1]).len(), 3);
+        assert_eq!(c.select(&[9]).len(), 0);
+        // PlayFromCursor: Skip(start).
+        assert_eq!(c.skip(3).len(), 2);
+        // PlayToCursor: Take(cursor + 1) -> take() takes inclusive end.
+        assert_eq!(c.take(2).len(), 3);
+        assert_eq!(c.take(99).len(), 5);
+        // PlayAtCursorStep.
+        assert_eq!(c.at_cursor(2).len(), 1);
+        assert_eq!(c.at_cursor(9).len(), 0);
+    }
+
+    #[test]
+    fn to_lines_serializes_each_command() {
+        let mut c = MacroCommandsCollection::new();
+        c.add(label("start"));
+        c.add(goto("start"));
+        c.add(Arc::new(Mutex::new(CommentCommand { text: "t".to_string() })));
+        assert_eq!(
+            c.to_lines(),
+            "LABEL : start\nGOTO : start\nCOMMENT : t\n"
+        );
+    }
+
+    #[test]
+    fn clear_resets_everything() {
+        let mut c = MacroCommandsCollection::new();
+        c.add(label("a"));
+        c.clear();
+        assert!(c.is_empty());
+        assert!(c.label_commands().is_empty());
+        assert_eq!(c.imported_commands_counter(), 0);
+    }
+
+    #[test]
+    fn file_macro_parser_reads_file_and_missing_is_empty() {
+        // Fixture committed under tests/fixtures/mcr/ for the future mcr
+        // parser; here the injected parse fn just counts lines.
+        let p = FileMacroParser::new(|text: &str| {
+            text.lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|_| stub())
+                .collect::<Vec<SharedCommand>>()
+        });
+        let cmds = p.parse_file("tests/fixtures/mcr/playmacro_child.mcr");
+        assert_eq!(cmds.len(), 3);
+        assert!(p.parse_file("tests/fixtures/mcr/does_not_exist.mcr").is_empty());
+    }
+}

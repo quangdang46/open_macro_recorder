@@ -1,0 +1,999 @@
+//! IF-family commands — ports of the `IfMacroCommand` subclasses from
+//! `ControlFlow.cs` and `SimpleCommands.cs` (`IfClipboardCommand`) plus the
+//! screen IFs from `ScreenCommands.cs` (`IfPixelFoundCommand`,
+//! `IfImageCommand`). Every command shares the same process protocol:
+//! evaluate the condition; when false, jump to the matching ELSE or ENDIF
+//! via `commands::flow::skip_to_else_or_endif` (depth-counted, lands ON the
+//! boundary index so the engine's `+1` runs the else-branch or exits).
+//!
+//! Screen scanning delegates to `crate::screen_match` (the FindPixel /
+//! FindImage helper ports).
+
+use std::path::Path;
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use regex::Regex;
+
+use crate::command::{escape_text, is_numeric, like, CommandContext, CommandKind, MacroCommand};
+use crate::commands::flow::skip_to_else_or_endif;
+use crate::primitives::{ClipboardCompareType, Rect};
+use crate::screen_match::{
+    capture_with_cursor_park, decode_to_rgb24, find_pixel, get_bitmap_as_base64, get_pixel_color,
+    search_bitmap, set_cursor_to_match,
+};
+
+/// Shared `IfMacroCommand.ProcessCommand`: `None` (continue) when the
+/// condition holds, otherwise the absolute index of the matching
+/// ELSE/ENDIF — the engine adds 1, so an ELSE index resumes inside the
+/// else-branch and an ENDIF index resumes after the block.
+fn if_process(ok: bool, ctx: &CommandContext) -> Option<usize> {
+    if ok {
+        None
+    } else {
+        Some(skip_to_else_or_endif(ctx))
+    }
+}
+
+fn flag(b: bool) -> &'static str {
+    if b { "1" } else { "0" }
+}
+
+// ---------- IF MESSAGE ----------
+
+/// `IfMessageCommand`.
+pub struct IfMessageCommand {
+    pub message_text: String,
+}
+
+impl MacroCommand for IfMessageCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        let ok = ctx.playback.confirm_yes_no(&self.message_text);
+        if_process(ok, ctx)
+    }
+    fn command_name(&self) -> &'static str {
+        "IF MESSAGE"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["IF MESSAGE".to_string(), self.message_text.clone()]
+    }
+    fn to_line(&self) -> String {
+        format!("IF MESSAGE : {}", escape_text(&self.message_text))
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::If
+    }
+}
+
+// ---------- IF FILE EXISTS ----------
+
+/// `IfFileExistsCommand`.
+pub struct IfFileExistsCommand {
+    pub filename: String,
+}
+
+/// Anchored, case-insensitive `*`/`?` match — equivalent to the
+/// `Directory.GetFiles(dir, pattern)` name filter (top-level files only).
+fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    glob_match(&p, &n)
+}
+
+fn glob_match(p: &[char], n: &[char]) -> bool {
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let mut star_p = usize::MAX;
+    let mut star_n = 0usize;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = pi;
+            star_n = ni;
+            pi += 1;
+        } else if star_p != usize::MAX {
+            pi = star_p + 1;
+            star_n += 1;
+            ni = star_n;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+impl IfFileExistsCommand {
+    fn evaluate(&self) -> bool {
+        if self.filename.contains('*') || self.filename.contains('?') {
+            // Path.GetDirectoryName/GetFileName split on both separators so
+            // Windows-style paths behave like the C# on any host OS.
+            let (dir, name) = match self.filename.rfind(['/', '\\']) {
+                Some(i) => (&self.filename[..i], &self.filename[i + 1..]),
+                None => ("", self.filename.as_str()),
+            };
+            let dir = if dir.is_empty() { "." } else { dir };
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            return entries.flatten().any(|e| {
+                e.path().is_file() && wildcard_match(name, &e.file_name().to_string_lossy())
+            });
+        }
+        Path::new(&self.filename).is_file()
+    }
+}
+
+impl MacroCommand for IfFileExistsCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        if_process(self.evaluate(), ctx)
+    }
+    fn command_name(&self) -> &'static str {
+        "IF FILE EXISTS"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["IF FILE EXISTS".to_string(), self.filename.clone()]
+    }
+    fn to_line(&self) -> String {
+        format!("IF FILE EXISTS : {}", self.filename)
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::If
+    }
+}
+
+// ---------- IF CLIPBOARD EQUALS ----------
+
+/// `IfClipboardCommand`. `contains` is kept for parser fidelity — the C#
+/// `EvaluateCondition` reads only `CompareType` (the file format derives
+/// CompareType from field 3, making the Contains flag redundant).
+pub struct IfClipboardCommand {
+    pub compared_text: String,
+    pub contains: bool,
+    pub not_equals: bool,
+    pub compare_type: ClipboardCompareType,
+}
+
+impl MacroCommand for IfClipboardCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        let text = ctx.host.clipboard_get_text().unwrap_or_default();
+        let flag = match self.compare_type {
+            ClipboardCompareType::Empty => text.is_empty(),
+            _ if text.is_empty() => false,
+            ClipboardCompareType::Equals => text == self.compared_text,
+            ClipboardCompareType::Contains => text.contains(&self.compared_text),
+            ClipboardCompareType::GreaterThan => {
+                is_numeric(&text)
+                    && is_numeric(&self.compared_text)
+                    && text.parse::<f64>().unwrap_or(0.0) > self.compared_text.parse::<f64>().unwrap_or(0.0)
+            }
+        };
+        let ok = if self.not_equals { !flag } else { flag };
+        if_process(ok, ctx)
+    }
+    fn command_name(&self) -> &'static str {
+        "IF CLIPBOARD EQUALS"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["IF CLIPBOARD".to_string(), self.compared_text.clone()]
+    }
+    fn to_line(&self) -> String {
+        format!(
+            "IF CLIPBOARD EQUALS : {} : {} : {}",
+            escape_text(&self.compared_text),
+            flag(self.not_equals),
+            self.compare_type as i32
+        )
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::If
+    }
+}
+
+// ---------- IF WINDOW EXISTS ----------
+
+/// `IfWindowExistsCommand`.
+pub struct IfWindowExistsCommand {
+    pub window_name: String,
+    pub treat_as_regex: bool,
+}
+
+impl MacroCommand for IfWindowExistsCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        let ok = ctx.host.window_exists(&self.window_name, self.treat_as_regex);
+        if_process(ok, ctx)
+    }
+    fn command_name(&self) -> &'static str {
+        "IF WINDOW EXISTS"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["IF WINDOW EXISTS".to_string(), self.window_name.clone()]
+    }
+    fn to_line(&self) -> String {
+        format!(
+            "IF WINDOW EXISTS : {} : {}",
+            self.window_name,
+            flag(self.treat_as_regex)
+        )
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::If
+    }
+}
+
+// ---------- IF WINDOW IN FOCUS ----------
+
+/// `IfWindowInFocusCommand`.
+pub struct IfWindowInFocusCommand {
+    pub window_name: String,
+    pub treat_as_regex: bool,
+}
+
+impl IfWindowInFocusCommand {
+    fn evaluate(&self, ctx: &CommandContext) -> bool {
+        let Some(title) = ctx.host.foreground_window_title() else {
+            return false;
+        };
+        if title.is_empty() {
+            return false;
+        }
+        if self.treat_as_regex {
+            // C# `new Regex(name, IgnoreCase).IsMatch(title)` — unanchored,
+            // case-insensitive search; invalid patterns evaluate false.
+            return Regex::new(&format!("(?i){}", self.window_name))
+                .map(|re| re.is_match(&title))
+                .unwrap_or(false);
+        }
+        if title == self.window_name {
+            return true;
+        }
+        like(&title, &self.window_name)
+    }
+}
+
+impl MacroCommand for IfWindowInFocusCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        if_process(self.evaluate(ctx), ctx)
+    }
+    fn command_name(&self) -> &'static str {
+        "IF WINDOW IN FOCUS"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["IF WINDOW IN FOCUS".to_string(), self.window_name.clone()]
+    }
+    fn to_line(&self) -> String {
+        format!(
+            "IF WINDOW IN FOCUS : {} : {}",
+            self.window_name.replace(" : ", " :: "),
+            flag(self.treat_as_regex)
+        )
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::If
+    }
+}
+
+// ---------- IF PROCESS EXISTS ----------
+
+/// `IfProcessExistsCommand`.
+pub struct IfProcessExistsCommand {
+    pub process_name: String,
+    pub treat_as_regex: bool,
+}
+
+impl MacroCommand for IfProcessExistsCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // NOTE: C# falls back to a `ps` scan when Host.ProcessExists is null;
+        // the PlatformHost trait cannot express "unsupported", so hosts that
+        // don't implement process_exists report false (see bead report).
+        let ok = ctx.host.process_exists(&self.process_name, self.treat_as_regex);
+        if_process(ok, ctx)
+    }
+    fn command_name(&self) -> &'static str {
+        "IF PROCESS EXISTS"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["IF PROCESS EXISTS".to_string(), self.process_name.clone()]
+    }
+    fn to_line(&self) -> String {
+        // C# quirk kept verbatim: ToString drops the TreatAsRegex flag.
+        format!("IF PROCESS EXISTS : {}", self.process_name.replace(" : ", " :: "))
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::If
+    }
+}
+
+// ---------- IF ITERATION EQUALS ----------
+
+/// `IfCurIterCommand`.
+pub struct IfCurIterCommand {
+    pub iteration_number: i64,
+    /// C# property is literally named `MOD`.
+    pub mod_flag: bool,
+}
+
+impl MacroCommand for IfCurIterCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        let ok = match ctx.repeaters.last() {
+            // C# `CurrentIterationNumber + 1`; MOD uses `(iter + 1) % n == 0`.
+            Some(state) if self.mod_flag && self.iteration_number != 0 => {
+                (state.iteration + 1) % self.iteration_number == 0
+            }
+            Some(state) if !self.mod_flag => state.iteration + 1 == self.iteration_number,
+            _ => false,
+        };
+        if_process(ok, ctx)
+    }
+    fn command_name(&self) -> &'static str {
+        "IF ITERATION EQUALS"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["IF ITERATION".to_string(), self.iteration_number.to_string()]
+    }
+    fn to_line(&self) -> String {
+        format!(
+            "IF ITERATION EQUALS : {} : {}",
+            self.iteration_number,
+            flag(self.mod_flag)
+        )
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::If
+    }
+}
+
+// ---------- IF PIXEL COLOR EQUALS ----------
+
+/// `IfPixelColorCommand`. QUIRK preserved: `relative_coordinates` is parsed
+/// and serialized (`R`-prefixed coords) but never used by `EvaluateCondition`
+/// — the original always queries absolute coordinates.
+pub struct IfPixelColorCommand {
+    pub relative_coordinates: bool,
+    pub x: i32,
+    pub y: i32,
+    /// 0xRRGGBB.
+    pub color: u32,
+    pub not_equals: bool,
+}
+
+impl MacroCommand for IfPixelColorCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        let ok = match get_pixel_color(self.x, self.y, ctx.host) {
+            None => false,
+            Some(c) => {
+                let flag = self.color == c;
+                if self.not_equals { !flag } else { flag }
+            }
+        };
+        if_process(ok, ctx)
+    }
+    fn command_name(&self) -> &'static str {
+        "IF PIXEL COLOR EQUALS"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["IF PIXEL COLOR".to_string(), format!("{:06X}", self.color)]
+    }
+    fn to_line(&self) -> String {
+        let xs = if self.relative_coordinates {
+            format!("R{}", self.x)
+        } else {
+            self.x.to_string()
+        };
+        let ys = if self.relative_coordinates {
+            format!("R{}", self.y)
+        } else {
+            self.y.to_string()
+        };
+        format!(
+            "IF PIXEL COLOR EQUALS : {} : {} : {} : {}",
+            xs,
+            ys,
+            self.color,
+            flag(self.not_equals)
+        )
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::If
+    }
+}
+
+// ---------- IF PIXEL FOUND ----------
+
+/// `IfPixelFoundCommand`.
+pub struct IfPixelFoundCommand {
+    /// 0xRRGGBB.
+    pub color: u32,
+    pub foreground_window_only: bool,
+    pub search_in_rect: bool,
+    /// File order on disk is top : left : bottom : right.
+    pub rectangle_to_search_in: Rect,
+}
+
+impl MacroCommand for IfPixelFoundCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        let ok = find_pixel(
+            self.color,
+            self.foreground_window_only,
+            self.search_in_rect,
+            self.rectangle_to_search_in,
+            ctx.host,
+        )
+        .is_some();
+        if_process(ok, ctx)
+    }
+    fn command_name(&self) -> &'static str {
+        "IF PIXEL FOUND"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["IF PIXEL FOUND".to_string(), format!("{:06X}", self.color)]
+    }
+    fn to_line(&self) -> String {
+        let r = self.rectangle_to_search_in;
+        format!(
+            "IF PIXEL FOUND : {} : {} : {} : {} : {} : {} : {}",
+            self.color,
+            flag(self.foreground_window_only),
+            flag(self.search_in_rect),
+            r.top,
+            r.left,
+            r.bottom,
+            r.right
+        )
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::If
+    }
+}
+
+// ---------- IF IMAGE ----------
+
+/// `IfImageCommand`. `image_bytes` is the decoded BMP payload (the .mcr
+/// file stores it base64-encoded); `None` mirrors the C# `ImageBytes == null`
+/// path.
+pub struct IfImageCommand {
+    pub image_bytes: Option<Vec<u8>>,
+    pub position_mouse_to_img: bool,
+    pub similarity: i32,
+    pub not_found: bool,
+    /// Absolute screen rect; `None` = whole screen.
+    pub search_region: Option<Rect>,
+}
+
+impl IfImageCommand {
+    /// Port of `IfImageCommand(string base64Image)` — invalid base64 yields
+    /// `image_bytes: None` (C# catches and stores null).
+    pub fn from_base64(base64_image: &str) -> Self {
+        let image_bytes = if base64_image.is_empty() {
+            None
+        } else {
+            BASE64.decode(base64_image).ok()
+        };
+        Self {
+            image_bytes,
+            position_mouse_to_img: false,
+            similarity: 0,
+            not_found: false,
+            search_region: None,
+        }
+    }
+}
+
+impl MacroCommand for IfImageCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        let result = self.evaluate(ctx);
+        if_process(result, ctx)
+    }
+    fn command_name(&self) -> &'static str {
+        "IF IMAGE"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["IF IMAGE".to_string()]
+    }
+    fn to_line(&self) -> String {
+        // C# `GetBitmapAsBase64` re-encodes to canonical BMP; storing the
+        // decoded bytes and re-encoding base64 is equivalent for the BMP
+        // payloads the recorder writes.
+        let b64 = self
+            .image_bytes
+            .as_deref()
+            .map(get_bitmap_as_base64)
+            .unwrap_or_default();
+        let region = self
+            .search_region
+            .map(|r| format!("{};{};{};{}", r.left, r.top, r.width(), r.height()))
+            .unwrap_or_default();
+        format!(
+            "IF IMAGE : {} : {} : {} : {} : {}",
+            b64,
+            flag(self.position_mouse_to_img),
+            self.similarity,
+            flag(self.not_found),
+            region
+        )
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::If
+    }
+}
+
+impl IfImageCommand {
+    fn evaluate(&self, ctx: &mut CommandContext) -> bool {
+        let Some(bytes) = &self.image_bytes else {
+            return self.not_found;
+        };
+        // C# IfImageCommand uses SearchRegion ?? full screen with NO clamping
+        // and captures via ScreenCapture.CaptureWithCursorPark.
+        let region = self.search_region.unwrap_or(Rect::new(
+            0,
+            0,
+            ctx.host.screen_width(),
+            ctx.host.screen_height(),
+        ));
+        let Some(small) = decode_to_rgb24(bytes) else {
+            return self.not_found;
+        };
+        let Some(cap) = capture_with_cursor_park(region, ctx.host) else {
+            return self.not_found;
+        };
+        let found = search_bitmap(&small, &cap, self.similarity);
+        let flag = found.is_some();
+        if flag && self.position_mouse_to_img {
+            if let Some(f) = found {
+                set_cursor_to_match(f, region, ctx.host);
+            }
+        }
+        if self.not_found { !flag } else { flag }
+    }
+}
+
+// ---------- tests ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::{RepeatState, SharedCommand};
+    use crate::host::{PlaybackHost, PlatformHost, ScreenCaptureRgb24};
+    use crate::settings::Settings;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct Stub {
+        kind: CommandKind,
+    }
+
+    impl MacroCommand for Stub {
+        fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+            None
+        }
+        fn command_name(&self) -> &'static str {
+            "STUB"
+        }
+        fn to_line(&self) -> String {
+            "STUB".to_string()
+        }
+        fn kind(&self) -> CommandKind {
+            self.kind
+        }
+    }
+
+    #[derive(Default)]
+    struct MockHost {
+        clipboard: Option<String>,
+        fg_title: Option<String>,
+        window_exists: bool,
+        process_exists: bool,
+        pixel: Option<u32>,
+        capture: Option<ScreenCaptureRgb24>,
+        fg_rect: Option<Rect>,
+        width: i32,
+        height: i32,
+    }
+
+    impl PlatformHost for MockHost {
+        fn clipboard_get_text(&self) -> Option<String> {
+            self.clipboard.clone()
+        }
+        fn foreground_window_title(&self) -> Option<String> {
+            self.fg_title.clone()
+        }
+        fn window_exists(&self, _title: &str, _re: bool) -> bool {
+            self.window_exists
+        }
+        fn process_exists(&self, _name: &str, _re: bool) -> bool {
+            self.process_exists
+        }
+        fn get_pixel_rgb(&self, _x: i32, _y: i32) -> Option<u32> {
+            self.pixel
+        }
+        fn capture_screen_rgb24(&self, _rect: Rect) -> Option<ScreenCaptureRgb24> {
+            self.capture.clone()
+        }
+        fn get_foreground_window_rect(&self) -> Option<Rect> {
+            self.fg_rect
+        }
+        fn screen_width(&self) -> i32 {
+            self.width
+        }
+        fn screen_height(&self) -> i32 {
+            self.height
+        }
+    }
+
+    struct MockPlayback {
+        stopped: AtomicBool,
+        confirm: bool,
+    }
+
+    impl PlaybackHost for MockPlayback {
+        fn is_stopped(&self) -> bool {
+            self.stopped.load(Ordering::Relaxed)
+        }
+        fn pause_playback(&mut self) {}
+        fn resume_playback(&mut self) {}
+        fn stop_playback(&mut self) {
+            self.stopped.store(true, Ordering::Relaxed);
+        }
+        fn pause_play_wait_for_user(&mut self) {}
+        fn resume_play_wait_for_user(&mut self) {}
+        fn confirm_yes_no(&self, _text: &str) -> bool {
+            self.confirm
+        }
+    }
+
+    fn cmd(kind: CommandKind) -> SharedCommand {
+        Arc::new(Mutex::new(Stub { kind }))
+    }
+
+    type CtxParts<'a> = (
+        &'a [SharedCommand],
+        &'a HashMap<String, usize>,
+        &'a mut Vec<RepeatState>,
+        &'a mut dyn PlatformHost,
+        &'a mut dyn PlaybackHost,
+        &'a Settings,
+    );
+
+    fn run(
+        index: usize,
+        parts: CtxParts,
+        f: impl FnOnce(&mut CommandContext) -> Option<usize>,
+    ) -> Option<usize> {
+        let (cmds, labels, repeaters, host, playback, settings) = parts;
+        let mut cx = CommandContext {
+            index,
+            commands: cmds,
+            label_commands: labels,
+            repeaters,
+            host,
+            playback,
+            settings,
+        };
+        f(&mut cx)
+    }
+
+    fn base_parts<'a>(
+        commands: &'a [SharedCommand],
+        labels: &'a HashMap<String, usize>,
+        repeaters: &'a mut Vec<RepeatState>,
+        host: &'a mut MockHost,
+        playback: &'a mut MockPlayback,
+        settings: &'a Settings,
+    ) -> CtxParts<'a> {
+        (commands, labels, repeaters, host, playback, settings)
+    }
+
+    // IF + ELSE + ENDIF layout: [0]=IF, [1]=ELSE, [2]=ENDIF.
+    fn if_layout() -> Vec<SharedCommand> {
+        vec![cmd(CommandKind::If), cmd(CommandKind::Else), cmd(CommandKind::EndIf)]
+    }
+
+    #[test]
+    fn if_message_uses_confirm_yes_no() {
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let mut host = MockHost::default();
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: true };
+        let settings = Settings::default();
+        let mut c = IfMessageCommand { message_text: "hi".into() };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        playback.confirm = false;
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+    }
+
+    #[test]
+    fn if_clipboard_equals_variants() {
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let settings = Settings::default();
+
+        let cases: Vec<(Option<String>, ClipboardCompareType, bool, bool)> = vec![
+            // (clipboard, compare_type, not_equals, expect_true_branch)
+            (Some("hello".into()), ClipboardCompareType::Equals, false, true),
+            (Some("hello".into()), ClipboardCompareType::Equals, true, false),
+            (Some("say hello world".into()), ClipboardCompareType::Contains, false, true),
+            (Some("5".into()), ClipboardCompareType::GreaterThan, false, true), // 5 > 3
+            (Some("2".into()), ClipboardCompareType::GreaterThan, false, false),
+            (Some("".into()), ClipboardCompareType::Empty, false, true),
+            (None, ClipboardCompareType::Empty, false, true),
+            // Empty + NOTEquals inverts: "x" is not empty -> condition true.
+            (Some("x".into()), ClipboardCompareType::Empty, true, true),
+        ];
+        for (clip, ct, ne, expect_true_branch) in cases {
+            let mut repeaters = Vec::new();
+            let mut host = MockHost { clipboard: clip, ..Default::default() };
+            let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: false };
+            let mut c = IfClipboardCommand {
+                compared_text: "3".into(),
+                contains: false,
+                not_equals: ne,
+                compare_type: ct,
+            };
+            if ct == ClipboardCompareType::Contains {
+                c.compared_text = "hello".into();
+            } else if ct == ClipboardCompareType::Equals {
+                c.compared_text = "hello".into();
+            }
+            let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+            let got = run(0, parts, |cx| c.process(cx));
+            assert_eq!(got.is_none(), expect_true_branch, "case {:?} {:?}", ct, ne);
+            assert_eq!(got, if expect_true_branch { None } else { Some(1) });
+        }
+    }
+
+    #[test]
+    fn if_iteration_equals_plain_and_mod() {
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let mut host = MockHost::default();
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: false };
+        let settings = Settings::default();
+
+        // Empty repeater stack -> false -> jump to ELSE.
+        let mut repeaters = Vec::new();
+        let mut c = IfCurIterCommand { iteration_number: 2, mod_flag: false };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+
+        // iteration counts 0-based; +1 == n.
+        let mut repeaters = vec![RepeatState { command_index: 0, repeat_count: 3, iteration: 1 }];
+        let mut c = IfCurIterCommand { iteration_number: 2, mod_flag: false };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        // MOD: (iter+1) % n == 0 -> iter=2, n=3 -> 3%3==0 true.
+        let mut repeaters = vec![RepeatState { command_index: 0, repeat_count: 3, iteration: 2 }];
+        let mut c = IfCurIterCommand { iteration_number: 3, mod_flag: true };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        // MOD miss: iter=1, n=3 -> 2%3 != 0.
+        let mut repeaters = vec![RepeatState { command_index: 0, repeat_count: 3, iteration: 1 }];
+        let mut c = IfCurIterCommand { iteration_number: 3, mod_flag: true };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+    }
+
+    #[test]
+    fn if_window_in_focus_exact_like_regex() {
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let settings = Settings::default();
+
+        // Exact match.
+        let mut repeaters = Vec::new();
+        let mut host = MockHost { fg_title: Some("Notepad".into()), ..Default::default() };
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: false };
+        let mut c = IfWindowInFocusCommand { window_name: "Notepad".into(), treat_as_regex: false };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        // Like() wildcard fallback.
+        let mut repeaters = Vec::new();
+        let mut host = MockHost { fg_title: Some("Untitled - Notepad".into()), ..Default::default() };
+        let mut c = IfWindowInFocusCommand { window_name: "*notepad".into(), treat_as_regex: false };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        // Regex, case-insensitive.
+        let mut repeaters = Vec::new();
+        let mut host = MockHost { fg_title: Some("My Document - Editor".into()), ..Default::default() };
+        let mut c = IfWindowInFocusCommand { window_name: "document.*editor".into(), treat_as_regex: true };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        // No foreground title -> false.
+        let mut repeaters = Vec::new();
+        let mut host = MockHost { fg_title: None, ..Default::default() };
+        let mut c = IfWindowInFocusCommand { window_name: "x".into(), treat_as_regex: false };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+    }
+
+    #[test]
+    fn if_pixel_color_equals_and_not_equals() {
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let settings = Settings::default();
+
+        let mut repeaters = Vec::new();
+        let mut host = MockHost { pixel: Some(0x00FF00), ..Default::default() };
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: false };
+        let mut c = IfPixelColorCommand { relative_coordinates: false, x: 1, y: 2, color: 0x00FF00, not_equals: false };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        let mut repeaters = Vec::new();
+        let mut host = MockHost { pixel: Some(0x00FF00), ..Default::default() };
+        let mut c = IfPixelColorCommand { relative_coordinates: true, x: 1, y: 2, color: 0xFF0000, not_equals: true };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        // No pixel available -> false.
+        let mut repeaters = Vec::new();
+        let mut host = MockHost::default();
+        let mut c = IfPixelColorCommand { relative_coordinates: false, x: 0, y: 0, color: 0, not_equals: false };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+    }
+
+    #[test]
+    fn if_pixel_found_scans_capture() {
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let settings = Settings::default();
+        // 2x2 capture: pixels at (0,0)=red,(1,0)=green,(0,1)=blue,(1,1)=white.
+        let rgb = vec![
+            0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+
+        let mut repeaters = Vec::new();
+        let mut host = MockHost {
+            width: 2,
+            height: 2,
+            capture: Some(ScreenCaptureRgb24 { width: 2, height: 2, rgb24: rgb.clone() }),
+            ..Default::default()
+        };
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: false };
+        let mut c = IfPixelFoundCommand {
+            color: 0x0000FF,
+            foreground_window_only: false,
+            search_in_rect: false,
+            rectangle_to_search_in: Rect::EMPTY,
+        };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        // Absent color -> jump.
+        let mut repeaters = Vec::new();
+        let mut host = MockHost {
+            width: 2,
+            height: 2,
+            capture: Some(ScreenCaptureRgb24 { width: 2, height: 2, rgb24: rgb }),
+            ..Default::default()
+        };
+        let mut c = IfPixelFoundCommand {
+            color: 0x123456,
+            foreground_window_only: false,
+            search_in_rect: false,
+            rectangle_to_search_in: Rect::EMPTY,
+        };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+    }
+
+    #[test]
+    fn skip_scan_nesting_through_process() {
+        // 0 IF(false->skip), 1 IF, 2 ELSE, 3 ENDIF(inner), 4 ELSE, 5 ENDIF(outer)
+        // False outer IF must land on index 4 (its own ELSE), skipping the
+        // nested IF/ENDIF pair.
+        let commands = vec![
+            cmd(CommandKind::If),
+            cmd(CommandKind::If),
+            cmd(CommandKind::Else),
+            cmd(CommandKind::EndIf),
+            cmd(CommandKind::Else),
+            cmd(CommandKind::EndIf),
+        ];
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let mut host = MockHost { window_exists: false, ..Default::default() };
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: false };
+        let settings = Settings::default();
+        let mut c = IfWindowExistsCommand { window_name: "nope".into(), treat_as_regex: false };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(4));
+    }
+
+    #[test]
+    fn to_line_formats_match_csharp() {
+        assert_eq!(
+            IfMessageCommand { message_text: "a : b\nc".into() }.to_line(),
+            "IF MESSAGE : a :: b{#crlf#}c"
+        );
+        assert_eq!(
+            IfFileExistsCommand { filename: "C:\\x\\*.txt".into() }.to_line(),
+            "IF FILE EXISTS : C:\\x\\*.txt"
+        );
+        assert_eq!(
+            IfClipboardCommand {
+                compared_text: "hi : there".into(),
+                contains: true,
+                not_equals: true,
+                compare_type: ClipboardCompareType::Contains,
+            }
+            .to_line(),
+            "IF CLIPBOARD EQUALS : hi :: there : 1 : 1"
+        );
+        assert_eq!(
+            IfWindowExistsCommand { window_name: "w".into(), treat_as_regex: true }.to_line(),
+            "IF WINDOW EXISTS : w : 1"
+        );
+        assert_eq!(
+            IfWindowInFocusCommand { window_name: "a : b".into(), treat_as_regex: false }.to_line(),
+            "IF WINDOW IN FOCUS : a :: b : 0"
+        );
+        // C# quirk: no regex flag on the line.
+        assert_eq!(
+            IfProcessExistsCommand { process_name: "p : q".into(), treat_as_regex: true }.to_line(),
+            "IF PROCESS EXISTS : p :: q"
+        );
+        assert_eq!(
+            IfCurIterCommand { iteration_number: 3, mod_flag: true }.to_line(),
+            "IF ITERATION EQUALS : 3 : 1"
+        );
+        assert_eq!(
+            IfPixelColorCommand { relative_coordinates: true, x: 5, y: 6, color: 255, not_equals: false }.to_line(),
+            "IF PIXEL COLOR EQUALS : R5 : R6 : 255 : 0"
+        );
+        assert_eq!(
+            IfPixelFoundCommand {
+                color: 65535,
+                foreground_window_only: true,
+                search_in_rect: true,
+                rectangle_to_search_in: Rect::new(10, 20, 30, 40),
+            }
+            .to_line(),
+            "IF PIXEL FOUND : 65535 : 1 : 1 : 20 : 10 : 40 : 30"
+        );
+    }
+
+    #[test]
+    fn file_exists_wildcard_and_plain() {
+        let dir = std::env::temp_dir().join(format!("or-if-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("alpha.txt"), b"x").unwrap();
+        std::fs::write(dir.join("beta.log"), b"x").unwrap();
+
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let mut host = MockHost::default();
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), confirm: false };
+        let settings = Settings::default();
+
+        let pattern = format!("{}\\*.txt", dir.display());
+        let mut c = IfFileExistsCommand { filename: pattern };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        let pattern = format!("{}\\*.xyz", dir.display());
+        let mut c = IfFileExistsCommand { filename: pattern };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+
+        let plain = dir.join("alpha.txt").display().to_string();
+        let mut c = IfFileExistsCommand { filename: plain };
+        let parts = base_parts(&commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,897 @@
+//! Port of `MacroCommand.ReadCommandsFromFile` /
+//! `ReadCommandsFromMultilineString` / `CreateFromCommandString`
+//! (C# `reference-design/src/MacroEngine/MacroCommand.cs:81-404`).
+//!
+//! # Architecture
+//!
+//! This module owns EVERY line-level quirk of the `.mcr` text format; the
+//! concrete command types implement [`CommandParser`] to declare what they
+//! match and how to build themselves:
+//!
+//! * [`parse_commands`] / [`parse_commands_with`] — file port
+//!   (`ReadCommandsFromFile`): skips `Trim() == ""` lines **without trimming
+//!   the line itself**, handles the `<int> : ` delay prefix, then delegates
+//!   to [`parse_line`].
+//! * [`parse_multiline`] / [`parse_multiline_with`] — multiline-string port
+//!   (`ReadCommandsFromMultilineString`): `Split('\n')`, skip
+//!   `IsNullOrWhiteSpace`, `TrimEnd('\r')`, then [`parse_command_string`]
+//!   directly — **no delay-prefix handling** (verbatim C# behaviour).
+//! * [`parse_line`] — one raw line including the optional `<int> : ` delay
+//!   prefix; may produce 0, 1 or 2 commands (a synthesized `DELAY` plus the
+//!   real command).
+//! * [`parse_command_string`] — the `CreateFromCommandString` port for a
+//!   single already-delay-stripped line.
+//!
+//! # Line-level quirks preserved verbatim
+//!
+//! * Lines are **not trimmed** before parsing; only blank/whitespace-only
+//!   lines are skipped. Leading whitespace makes a line unparseable (its
+//!   `fields[0]` keeps the space and matches nothing).
+//! * Delay prefix: the FIRST `" : "` splits an integer prefix. `int.TryParse`
+//!   semantics (surrounding whitespace and sign allowed, overflow rejected —
+//!   `99999999999999999999 : DELAY` stays a whole unknown line). The prefix is
+//!   consumed whenever it parses, even for `0`/negative; a `DelayCommand` is
+//!   only prepended when the value is `> 0`. A remainder of exactly `DELAY`
+//!   consumes the whole line. The delay is emitted **before** the command is
+//!   parsed, so `100 : NOT A REAL COMMAND` still yields `DelayCommand(100)`.
+//! * Bare keywords are matched against the whole line BEFORE the trailing
+//!   `" :"` strip and field split (so `ENDIF :` parses to null, not ENDIF).
+//!   `LABEL`/`COMMENT` are `StartsWith` + `Substring(8)`/`Substring(10)`
+//!   prefix matches checked in the same pre-split phase — no separator is
+//!   required and a too-short line is a parse **error**, not null.
+//! * Trailing `" :"` (space-colon) is stripped **once**, then the line is
+//!   split on the literal `" : "` keeping empty fields.
+//! * Command names are **case-sensitive** (`Mouse`, `Keyboard`, `WAIT FOR`,
+//!   `OPEN WEBSITE`, `RASCONNECT`, `ENDIF`, `ENDREPEAT`, ...).
+//!
+//! # What factories must do themselves
+//!
+//! * Field-level unescaping — `mcr` hands factories the raw split fields:
+//!   - [`crate::unescape_text`] (`{#crlf#}` -> CRLF, then ` :: ` -> ` : `)
+//!     for text payloads: `MESSAGE BOX`, `TYPE TEXT`, `SET CLIPBOARD`,
+//!     `IF MESSAGE`, `IF CLIPBOARD EQUALS`.
+//!   - [`unescape_title`] (` :: ` -> ` : ` only) for window/process titles:
+//!     `WAIT FOR`, `CLOSE WINDOW`, `SWITCH TO WINDOW`, `IF WINDOW EXISTS`,
+//!     `IF PROCESS EXISTS`, `WAIT FOR PROCESS`, `IF WINDOW IN FOCUS`,
+//!     `MOVE WINDOW` caption.
+//!   - [`unescape_csharp`] (`{#crlf#}` only) for `RUN CSHARP` — ` :: ` must
+//!     survive literally.
+//!   - No unescape at all for `LABEL`, `COMMENT`, `GOTO`, etc.
+//! * All `int`/`uint` parsing and array indexing — return `Err(message)` for
+//!   malformed fields, mirroring C# `int.Parse`/`array[n]` throws.
+//! * Coordinate prefixes `R`/`C`, rect field orders, base64 image payloads,
+//!   etc. — see the fixture corpus manifest (`tests/fixtures/mcr/MANIFEST.md`).
+
+use std::error::Error;
+use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::command::{MacroCommand, SharedCommand};
+
+/// Parse error carrying the 1-based source line number and the raw
+/// (untrimmed) line text, mirroring where the C# `CreateFromCommandString`
+/// throw surfaces inside `ReadCommandsFromFile`.
+#[derive(Debug, Clone)]
+pub struct ParseError {
+    /// 1-based line number in the parsed text.
+    pub line: usize,
+    /// Raw source line, exactly as read (untrimmed).
+    pub line_text: String,
+    /// What failed, e.g. a factory's `int.Parse`-style message.
+    pub message: String,
+}
+
+impl ParseError {
+    fn new(ctx: &LineCtx<'_>, message: impl Into<String>) -> Self {
+        Self { line: ctx.number, line_text: ctx.raw.to_string(), message: message.into() }
+    }
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (line {}, `{}`)", self.message, self.line, self.line_text)
+    }
+}
+
+impl Error for ParseError {}
+
+/// Source position attached to every parse for error reporting.
+struct LineCtx<'a> {
+    number: usize,
+    raw: &'a str,
+}
+
+/// What `mcr` matched on a line, handed to the owning [`CommandParser`].
+#[derive(Debug)]
+pub enum MatchedLine<'a> {
+    /// The whole line equals `keyword` verbatim (C# bare `switch (vData)`
+    /// cases like `ENDIF`, `PAUSE PLAYBACK`, `WAIT FOR CURSOR`).
+    Bare { keyword: &'a str },
+    /// The line starts with `keyword` and `payload` is the result of the C#
+    /// `Substring(offset)` char-count slice (`LABEL` -> 8, `COMMENT` -> 10).
+    /// Not separator-split and not unescaped.
+    Prefixed { keyword: &'a str, payload: String },
+    /// The line was split on `" : "` after the trailing `" :"` strip;
+    /// `fields[0]` is `keyword` and `fields` keeps every field verbatim,
+    /// including empty ones (C# `StringSplitOptions.None`).
+    Fields { keyword: &'a str, fields: Vec<&'a str> },
+}
+
+/// A successfully parsed line's output. The `*_detailed` variants return these
+/// so the collection can spot `PLAY MACRO` for inlining; the plain
+/// `Vec<SharedCommand>` variants drop the marker.
+pub struct ParsedCommand {
+    pub command: SharedCommand,
+    /// `PLAY MACRO : file` target filename, for collection-level inlining
+    /// (C# `PlayList.Add`'s `item is PlayMacroCommand` check that rewrites the
+    /// sub-macro's labels with `#extN` suffixes). `None` for every other
+    /// command — only the `PLAY MACRO` factory overrides
+    /// [`CommandParser::play_macro_filename`].
+    pub play_macro_file: Option<String>,
+}
+
+/// One `.mcr` command type's parser. `mcr` owns every line-level quirk and
+/// only asks a factory to (a) declare what it matches and (b) build the
+/// command from a [`MatchedLine`]. One instance per command type or family is
+/// typical; instances are shared behind the registry, so keep them stateless.
+pub trait CommandParser: Send + Sync {
+    /// Whole-line keywords matched **verbatim** before the trailing `" :"`
+    /// strip and field split (C# `switch (vData)`: `BREAKPOINT`, `ENDIF`,
+    /// `ELSE`, `ENDREPEAT`, `EXIT LOOP`, `CLEAR CLIPBOARD`, `PAUSE PLAYBACK`,
+    /// `PASTE`, `WAIT FOR CURSOR`). Case-sensitive, exact match only.
+    fn bare_keywords(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Prefix-style commands as `(prefix, payload_offset)` pairs: a line
+    /// starting with `prefix` yields `MatchedLine::Prefixed` whose payload is
+    /// the C# `Substring(offset)` char slice (`LABEL` -> 8, `COMMENT` -> 10).
+    /// Checked after bare keywords and before the trailing-`" :"` strip; a
+    /// line shorter than `offset` chars is a parse error (the C#
+    /// `Substring` throw), never null.
+    fn line_prefixes(&self) -> &'static [(&'static str, usize)] {
+        &[]
+    }
+
+    /// Keywords matched against `fields[0]` after the trailing `" :"` strip
+    /// and `" : "` split — the big C# `switch (array[0])`. Case-sensitive.
+    fn field_keywords(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Build the command for a match. Return `Err(message)` for malformed
+    /// fields — this mirrors the C# `int.Parse`/`array[n]` throws that make
+    /// `CreateFromCommandString` throw (and abort the whole file parse).
+    /// `mcr` attaches the line number and raw line text.
+    fn build(&self, matched: MatchedLine<'_>) -> Result<SharedCommand, String>;
+
+    /// `PLAY MACRO` only: return the referenced filename (`fields[1]`) so the
+    /// collection can inline the sub-macro with `#extN` label suffixes
+    /// (C# `PlayList.Add`). Default `None` — every other command ignores this.
+    fn play_macro_filename(&self, fields: &[&str]) -> Option<String> {
+        let _ = fields;
+        None
+    }
+}
+
+/// Box a concrete command into a [`SharedCommand`] slot.
+pub fn shared_command(cmd: impl MacroCommand + Send + 'static) -> SharedCommand {
+    Arc::new(Mutex::new(cmd))
+}
+
+/// Window/process title unescape — the symmetric `Replace(" :: ", " : ")`
+/// only. `{#crlf#}` is NOT special here (unlike [`crate::unescape_text`]).
+/// Used by `WAIT FOR`, `CLOSE WINDOW`, `SWITCH TO WINDOW`, `IF WINDOW EXISTS`,
+/// `IF PROCESS EXISTS`, `WAIT FOR PROCESS`, `IF WINDOW IN FOCUS`, `MOVE WINDOW`.
+pub fn unescape_title(s: &str) -> String {
+    s.replace(" :: ", " : ")
+}
+
+/// `RUN CSHARP` unescape — `{#crlf#}` -> CRLF **only**; ` :: ` must survive
+/// literally inside code and comments.
+pub fn unescape_csharp(s: &str) -> String {
+    s.replace("{#crlf#}", "\r\n")
+}
+
+// ---------------------------------------------------------------------------
+// Parser registry — `parse_commands`/`parse_multiline` resolve factories here;
+// `commands` modules (or lib.rs assembly) call `register_command_parser`.
+// ---------------------------------------------------------------------------
+
+static PARSERS: OnceLock<Mutex<Vec<Box<dyn CommandParser>>>> = OnceLock::new();
+
+fn parsers() -> &'static Mutex<Vec<Box<dyn CommandParser>>> {
+    PARSERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Register a command parser. Called once per command type/family at startup
+/// (e.g. from `lib.rs` assembling the `commands` modules). Do NOT call while
+/// a parse is in flight — the registry lock is held for the whole parse.
+pub fn register_command_parser(parser: Box<dyn CommandParser>) {
+    parsers().lock().expect("mcr parser registry poisoned").push(parser);
+}
+
+// ---------------------------------------------------------------------------
+// Line-level parsing
+// ---------------------------------------------------------------------------
+
+/// The `<int> : ` delay prefix: returns `(byte_end_of_prefix, value)` where
+/// `byte_end_of_prefix` is the index just past `" : "`. Mirrors
+/// `IndexOf(" : ")` + `int.TryParse(Substring(0, num))` — surrounding
+/// whitespace and a sign are allowed, overflow and non-numeric fail.
+fn delay_prefix(text: &str) -> Option<(usize, i32)> {
+    let idx = text.find(" : ")?;
+    let ms = text[..idx].trim().parse::<i32>().ok()?;
+    Some((idx + " : ".len(), ms))
+}
+
+/// `Substring(start)` in chars, like the C# `Substring(8)`/`Substring(10)`
+/// used for `LABEL`/`COMMENT`. Returns `None` when the line has fewer than
+/// `start` chars — the C# out-of-range throw.
+fn substring_chars(s: &str, start: usize) -> Option<String> {
+    if s.chars().count() < start {
+        return None;
+    }
+    Some(s.chars().skip(start).collect())
+}
+
+/// Build a `DelayCommand` for the `<int> : ` prefix path by dispatching a
+/// synthesized `DELAY : <ms>` field line to the registered `DELAY` factory —
+/// the same route the `DELAY : 500` line itself takes.
+fn build_delay(ms: i32, factories: &[Box<dyn CommandParser>], ctx: &LineCtx<'_>) -> Result<SharedCommand, ParseError> {
+    let ms_text = ms.to_string();
+    let fields = vec!["DELAY", ms_text.as_str()];
+    for f in factories {
+        if f.field_keywords().contains(&"DELAY") {
+            return f
+                .build(MatchedLine::Fields { keyword: "DELAY", fields })
+                .map_err(|m| ParseError::new(ctx, m));
+        }
+    }
+    Err(ParseError::new(ctx, "delay prefix present but no parser is registered for `DELAY`"))
+}
+
+fn build_matched(
+    f: &dyn CommandParser,
+    matched: MatchedLine<'_>,
+    ctx: &LineCtx<'_>,
+) -> Result<ParsedCommand, ParseError> {
+    f.build(matched)
+        .map(|command| ParsedCommand { command, play_macro_file: None })
+        .map_err(|m| ParseError::new(ctx, m))
+}
+
+/// Port of `CreateFromCommandString`: bare keywords -> `LABEL`/`COMMENT`
+/// prefixes -> trailing-`" :"` strip -> `" : "` split -> `fields[0]` dispatch.
+/// Returns `Ok(None)` for unknown commands (the C# `default: return null`).
+fn command_from_string(
+    text: &str,
+    factories: &[Box<dyn CommandParser>],
+    ctx: &LineCtx<'_>,
+) -> Result<Option<ParsedCommand>, ParseError> {
+    // C# `switch (vData)` — exact, case-sensitive, before any stripping.
+    for f in factories {
+        if f.bare_keywords().contains(&text) {
+            return build_matched(&**f, MatchedLine::Bare { keyword: text }, ctx).map(Some);
+        }
+    }
+    // C# `StartsWith("LABEL")` / `StartsWith("COMMENT")` + `Substring`.
+    for f in factories {
+        for &(prefix, offset) in f.line_prefixes() {
+            if text.starts_with(prefix) {
+                let payload = substring_chars(text, offset).ok_or_else(|| {
+                    ParseError::new(ctx, format!("Substring({offset}) out of range for line starting with `{prefix}`"))
+                })?;
+                return build_matched(&**f, MatchedLine::Prefixed { keyword: prefix, payload }, ctx).map(Some);
+            }
+        }
+    }
+    // Trailing `" :"` stripped once (C# `EndsWith(" :")` + `Substring`), then
+    // split on the literal `" : "` keeping empty fields.
+    let stripped = text.strip_suffix(" :").unwrap_or(text);
+    let fields: Vec<&str> = stripped.split(" : ").collect();
+    let keyword = fields[0];
+    for f in factories {
+        if f.field_keywords().contains(&keyword) {
+            // PLAY MACRO marker must be read before `fields` moves into the match.
+            let play_macro_file = f.play_macro_filename(&fields);
+            let matched = MatchedLine::Fields { keyword, fields };
+            let parsed = build_matched(&**f, matched, ctx)?;
+            return Ok(Some(ParsedCommand { play_macro_file, ..parsed }));
+        }
+    }
+    Ok(None)
+}
+
+/// One raw line through the full `ReadCommandsFromFile` per-line pipeline:
+/// blank check -> `<int> : ` delay prefix -> `CreateFromCommandString`.
+/// Returns every command the line produces (delay first, then the command).
+fn parse_raw_line(
+    text: &str,
+    factories: &[Box<dyn CommandParser>],
+    ctx: &LineCtx<'_>,
+) -> Result<Vec<ParsedCommand>, ParseError> {
+    // `string.IsNullOrEmpty(text) || text.Trim() == ""` — the line itself is
+    // NOT trimmed before parsing.
+    if text.is_empty() || text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut rest = text;
+    if let Some((end, ms)) = delay_prefix(text) {
+        // Delay is emitted BEFORE the command parses — even when the command
+        // turns out unknown (`100 : NOT A REAL COMMAND` -> delay only).
+        if ms > 0 {
+            out.push(ParsedCommand { command: build_delay(ms, factories, ctx)?, play_macro_file: None });
+        }
+        rest = &text[end..];
+        // `if (text == "DELAY") continue;` — exact match, case-sensitive,
+        // checked before the trailing-`" :"` strip inside command_from_string.
+        if rest == "DELAY" {
+            return Ok(out);
+        }
+    }
+    if let Some(parsed) = command_from_string(rest, factories, ctx)? {
+        out.push(parsed);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Parse ONE raw `.mcr` line (the `ReadCommandsFromFile` per-line pipeline,
+/// `<int> : ` delay prefix included). Returns the commands the line produces:
+/// empty for blank/whitespace-only/unknown/consumed lines, one normally, two
+/// when a positive delay prefix precedes a command. Errors mirror the C#
+/// throws (`Err(ParseError)` with `line == 1`).
+pub fn parse_line(line: &str, factories: &[Box<dyn CommandParser>]) -> Result<Vec<ParsedCommand>, ParseError> {
+    parse_raw_line(line, factories, &LineCtx { number: 1, raw: line })
+}
+
+/// Port of `CreateFromCommandString` for a single already-delay-stripped
+/// line — bare keywords, `LABEL`/`COMMENT` prefixes, trailing-`" :"` strip,
+/// `" : "` split, `fields[0]` dispatch. `Ok(None)` = C# `return null`.
+/// Errors are reported with `line == 1`; use [`parse_line`] when the line
+/// came from a file so real line numbers are attached.
+pub fn parse_command_string(
+    text: &str,
+    factories: &[Box<dyn CommandParser>],
+) -> Result<Option<ParsedCommand>, ParseError> {
+    command_from_string(text, factories, &LineCtx { number: 1, raw: text })
+}
+
+/// `ReadCommandsFromFile` port over in-memory text: skips `Trim() == ""`
+/// lines, applies the `<int> : ` delay prefix per line, and collects every
+/// parsed command. The first malformed line aborts with [`ParseError`]
+/// (the C# throw). Uses the global [`register_command_parser`] registry —
+/// see [`parse_commands_with`] to pass factories explicitly.
+pub fn parse_commands(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
+    let factories = parsers().lock().expect("mcr parser registry poisoned");
+    parse_commands_with(text, &factories)
+}
+
+/// [`parse_commands`] returning [`ParsedCommand`]s so callers keep the
+/// `PLAY MACRO` inlining marker.
+pub fn parse_commands_detailed(text: &str) -> Result<Vec<ParsedCommand>, ParseError> {
+    let factories = parsers().lock().expect("mcr parser registry poisoned");
+    parse_commands_detailed_with(text, &factories)
+}
+
+/// [`parse_commands`] with an explicit factory table — the variant unit tests
+/// and lib.rs assembly use before/without touching the global registry.
+pub fn parse_commands_with(text: &str, factories: &[Box<dyn CommandParser>]) -> Result<Vec<SharedCommand>, ParseError> {
+    Ok(parse_commands_detailed_with(text, factories)?.into_iter().map(|p| p.command).collect())
+}
+
+/// [`parse_commands_with`] returning [`ParsedCommand`]s (keeps
+/// `play_macro_file`).
+pub fn parse_commands_detailed_with(
+    text: &str,
+    factories: &[Box<dyn CommandParser>],
+) -> Result<Vec<ParsedCommand>, ParseError> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let ctx = LineCtx { number: i + 1, raw: line };
+        // `ReadCommandsFromFile`: `Trim() == ""` skip, untrimmed parse.
+        if line.trim().is_empty() {
+            continue;
+        }
+        out.extend(parse_raw_line(line, factories, &ctx)?);
+    }
+    Ok(out)
+}
+
+/// Lenient variant for `MacroFileParser`/`FileMacroParser` wiring
+/// (`Fn(&str) -> Vec<SharedCommand>`): parses like [`parse_commands`] but
+/// returns the commands collected before the first error instead of
+/// propagating it — matching the collection's "never an error" contract.
+/// Prefer [`parse_commands`] where the `Result` can be surfaced.
+pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
+    parse_commands(text).unwrap_or_default()
+}
+
+/// `ReadCommandsFromMultilineString` port: `Split('\n')`, skip
+/// `IsNullOrWhiteSpace` segments, `TrimEnd('\r')`, then
+/// [`parse_command_string`] — **no `<int> : ` delay prefix** (verbatim C#).
+/// Uses the global [`register_command_parser`] registry.
+pub fn parse_multiline(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
+    let factories = parsers().lock().expect("mcr parser registry poisoned");
+    Ok(parse_multiline_with(text, &factories)?.into_iter().map(|p| p.command).collect())
+}
+
+/// [`parse_multiline`] with an explicit factory table, returning
+/// [`ParsedCommand`]s (keeps `play_macro_file`).
+pub fn parse_multiline_with(
+    text: &str,
+    factories: &[Box<dyn CommandParser>],
+) -> Result<Vec<ParsedCommand>, ParseError> {
+    let mut out = Vec::new();
+    for (i, segment) in text.split('\n').enumerate() {
+        // C# `IsNullOrWhiteSpace(text)` on the raw segment, then
+        // `TrimEnd('\r')` — the rest of the line stays untrimmed.
+        if segment.trim().is_empty() {
+            continue;
+        }
+        let line = segment.trim_end_matches('\r');
+        let ctx = LineCtx { number: i + 1, raw: line };
+        if let Some(parsed) = command_from_string(line, factories, &ctx)? {
+            out.push(parsed);
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Tests — line-level outcomes only, via recording mock factories. No concrete
+// command types are required.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    /// Dummy command satisfying `MacroCommand` for mock builds.
+    struct Dummy;
+    impl MacroCommand for Dummy {
+        fn process(&mut self, _ctx: &mut crate::CommandContext) -> Option<usize> {
+            None
+        }
+        fn command_name(&self) -> &'static str {
+            "DUMMY"
+        }
+        fn to_line(&self) -> String {
+            "DUMMY".to_string()
+        }
+    }
+
+    /// Records every match as a string and builds a `Dummy`, or fails when
+    /// `fail` is set. Stands in for the parallel command implementations.
+    struct Mock {
+        bare: &'static [&'static str],
+        prefixes: &'static [(&'static str, usize)],
+        fields: &'static [&'static str],
+        log: Arc<StdMutex<Vec<String>>>,
+        fail: bool,
+        play_file: bool,
+    }
+
+    impl Mock {
+        fn new(
+            bare: &'static [&'static str],
+            prefixes: &'static [(&'static str, usize)],
+            fields: &'static [&'static str],
+            log: &Arc<StdMutex<Vec<String>>>,
+        ) -> Self {
+            Self { bare, prefixes, fields, log: log.clone(), fail: false, play_file: false }
+        }
+    }
+
+    impl CommandParser for Mock {
+        fn bare_keywords(&self) -> &'static [&'static str] {
+            self.bare
+        }
+        fn line_prefixes(&self) -> &'static [(&'static str, usize)] {
+            self.prefixes
+        }
+        fn field_keywords(&self) -> &'static [&'static str] {
+            self.fields
+        }
+        fn build(&self, matched: MatchedLine<'_>) -> Result<SharedCommand, String> {
+            let desc = match &matched {
+                MatchedLine::Bare { keyword } => format!("bare:{keyword}"),
+                MatchedLine::Prefixed { keyword, payload } => format!("prefix:{keyword}:{payload}"),
+                MatchedLine::Fields { keyword, fields } => format!("fields:{keyword}:{}", fields.join("|")),
+            };
+            self.log.lock().unwrap().push(desc);
+            if self.fail {
+                return Err("mock int.Parse failure".to_string());
+            }
+            Ok(shared_command(Dummy))
+        }
+        fn play_macro_filename(&self, fields: &[&str]) -> Option<String> {
+            if self.play_file { fields.get(1).map(|s| s.to_string()) } else { None }
+        }
+    }
+
+    const BARE: &[&str] = &[
+        "BREAKPOINT", "ENDIF", "ELSE", "ENDREPEAT", "EXIT LOOP", "CLEAR CLIPBOARD",
+        "PAUSE PLAYBACK", "PASTE", "WAIT FOR CURSOR",
+    ];
+    const PREFIXES: &[(&str, usize)] = &[("LABEL", 8), ("COMMENT", 10)];
+
+    /// A typical factory set: DELAY + a few field commands + bare set +
+    /// LABEL/COMMENT prefixes. `PLAY MACRO` is added per-test.
+    fn std_factories(log: &Arc<StdMutex<Vec<String>>>) -> Vec<Box<dyn CommandParser>> {
+        vec![
+            Box::new(Mock::new(&[], &[], &["DELAY"], log)),
+            Box::new(Mock::new(&[], &[], &["Mouse", "Keyboard", "TYPE TEXT", "GOTO"], log)),
+            Box::new(Mock::new(BARE, &[], &[], log)),
+            Box::new(Mock::new(&[], PREFIXES, &[], log)),
+        ]
+    }
+
+    fn new_log() -> Arc<StdMutex<Vec<String>>> {
+        Arc::new(StdMutex::new(Vec::new()))
+    }
+
+    fn dump(log: &Arc<StdMutex<Vec<String>>>) -> Vec<String> {
+        log.lock().unwrap().clone()
+    }
+
+    /// `unwrap_err` without the `T: Debug` bound (`SharedCommand` has none).
+    fn expect_err<T>(r: Result<T, ParseError>) -> ParseError {
+        match r {
+            Err(e) => e,
+            Ok(_) => panic!("expected parse error"),
+        }
+    }
+
+    // -- blank lines & delay prefix -----------------------------------------
+
+    #[test]
+    fn blank_and_whitespace_lines_are_skipped_untrimmed_parse() {
+        let log = new_log();
+        let f = std_factories(&log);
+        let cmds = parse_commands_with("\n   \n\t\nENDIF\n", &f).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(dump(&log), vec!["bare:ENDIF"]);
+    }
+
+    #[test]
+    fn delay_prefix_emits_delay_before_command() {
+        let log = new_log();
+        let f = std_factories(&log);
+        let cmds = parse_commands_with("100 : Mouse : 1 : 2 : Click\n250 : Keyboard : A : KeyPress\n", &f).unwrap();
+        assert_eq!(cmds.len(), 4);
+        assert_eq!(
+            dump(&log),
+            vec![
+                "fields:DELAY:DELAY|100",
+                "fields:Mouse:Mouse|1|2|Click",
+                "fields:DELAY:DELAY|250",
+                "fields:Keyboard:Keyboard|A|KeyPress",
+            ]
+        );
+    }
+
+    #[test]
+    fn delay_prefix_consumed_but_no_delay_when_nonpositive() {
+        let log = new_log();
+        let f = std_factories(&log);
+        // `0 : TYPE TEXT : ...` and `-5 : DELAY`: prefix consumed, no delay.
+        let cmds = parse_commands_with("0 : TYPE TEXT : hi\n-5 : DELAY\n", &f).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(dump(&log), vec!["fields:TYPE TEXT:TYPE TEXT|hi"]);
+    }
+
+    #[test]
+    fn delay_prefix_delay_remainder_consumes_line() {
+        let log = new_log();
+        let f = std_factories(&log);
+        // `500 : DELAY` -> single DelayCommand(500); `0 : DELAY` -> nothing.
+        let cmds = parse_commands_with("500 : DELAY\n0 : DELAY\n", &f).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(dump(&log), vec!["fields:DELAY:DELAY|500"]);
+    }
+
+    #[test]
+    fn delay_prefix_emitted_even_when_command_unknown() {
+        let log = new_log();
+        let f = std_factories(&log);
+        let cmds = parse_commands_with("100 : NOT A REAL COMMAND\n", &f).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(dump(&log), vec!["fields:DELAY:DELAY|100"]);
+    }
+
+    #[test]
+    fn delay_prefix_overflow_is_not_a_prefix() {
+        let log = new_log();
+        let f = std_factories(&log);
+        // i32-overflowing int -> TryParse fails -> whole line is one unknown.
+        let cmds = parse_commands_with("99999999999999999999 : DELAY\n", &f).unwrap();
+        assert!(cmds.is_empty());
+        assert!(dump(&log).is_empty());
+    }
+
+    #[test]
+    fn delay_prefix_allows_sign() {
+        let log = new_log();
+        let f = std_factories(&log);
+        let cmds = parse_commands_with("+7 : GOTO : x\n", &f).unwrap();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(dump(&log)[0], "fields:DELAY:DELAY|7");
+    }
+
+    // -- bare keywords, trailing " :" strip, field split --------------------
+
+    #[test]
+    fn bare_keyword_check_runs_before_trailing_colon_strip() {
+        let log = new_log();
+        let f = std_factories(&log);
+        // `ENDIF :` -> not a bare match; after strip it is `ENDIF` which has
+        // no field keyword -> null. Only the real `ENDIF` parses.
+        let cmds = parse_commands_with("ENDIF\nENDIF :\nELSE :\n", &f).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(dump(&log), vec!["bare:ENDIF"]);
+    }
+
+    #[test]
+    fn trailing_space_colon_stripped_once_before_split() {
+        let log = new_log();
+        let f = std_factories(&log);
+        // `DELAY : 500 :` -> strip -> `DELAY : 500`.
+        let cmds = parse_commands_with("DELAY : 500 :\n", &f).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(dump(&log), vec!["fields:DELAY:DELAY|500"]);
+    }
+
+    #[test]
+    fn command_names_are_case_sensitive() {
+        let log = new_log();
+        let f = std_factories(&log);
+        let cmds = parse_commands_with("mouse : 1 : 2 : Click\nMOUSE : 1 : 2 : Click\n", &f).unwrap();
+        assert!(cmds.is_empty());
+        assert!(dump(&log).is_empty());
+    }
+
+    #[test]
+    fn leading_whitespace_makes_line_unparseable() {
+        let log = new_log();
+        let f = std_factories(&log);
+        let cmds = parse_commands_with(" Mouse : 1 : 2 : Click\n\tKeyboard : A : KeyPress\n", &f).unwrap();
+        assert!(cmds.is_empty());
+        assert!(dump(&log).is_empty());
+    }
+
+    #[test]
+    fn fields_are_passed_raw_with_escapes_untouched() {
+        let log = new_log();
+        let f = std_factories(&log);
+        parse_commands_with("TYPE TEXT : a{#crlf#}b :: c\n", &f).unwrap();
+        // mcr does NOT unescape — factories apply unescape_text themselves.
+        assert_eq!(dump(&log), vec!["fields:TYPE TEXT:TYPE TEXT|a{#crlf#}b :: c"]);
+    }
+
+    #[test]
+    fn empty_trailing_field_after_strip() {
+        let log = new_log();
+        let f = std_factories(&log);
+        // `GOTO :` -> strip trailing " :" -> `GOTO` -> single field.
+        parse_commands_with("GOTO :\n", &f).unwrap();
+        assert_eq!(dump(&log), vec!["fields:GOTO:GOTO"]);
+    }
+
+    // -- LABEL / COMMENT prefix quirks --------------------------------------
+
+    #[test]
+    fn label_comment_prefix_substring_offsets() {
+        let log = new_log();
+        let f = std_factories(&log);
+        let cmds = parse_commands_with("LABEL : start\nCOMMENT : hello world\n", &f).unwrap();
+        assert_eq!(cmds.len(), 2);
+        // `LABEL : ` is 8 chars, `COMMENT : ` is 10 — payload keeps the rest.
+        assert_eq!(dump(&log), vec!["prefix:LABEL:start", "prefix:COMMENT:hello world"]);
+    }
+
+    #[test]
+    fn label_comment_no_separator_still_prefix_match() {
+        let log = new_log();
+        let f = std_factories(&log);
+        parse_commands_with("LABEL:no_space\nCOMMENT:no_space\n", &f).unwrap();
+        // Substring(8)/Substring(10) eat into the payload — verbatim quirk.
+        assert_eq!(dump(&log), vec!["prefix:LABEL:_space", "prefix:COMMENT:_space"]);
+    }
+
+    #[test]
+    fn bare_label_and_comment_are_errors() {
+        let log = new_log();
+        let f = std_factories(&log);
+        // `LABEL` (5 chars) / `COMMENT` (7 chars) < Substring offsets -> throw.
+        for line in ["LABEL", "COMMENT"] {
+            let err = expect_err(parse_commands_with(line, &f));
+            assert_eq!(err.line, 1);
+            assert!(err.message.contains("Substring"), "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn goto_is_not_a_prefix_match() {
+        let log = new_log();
+        let f = std_factories(&log);
+        // `GOTO:no_space` has no `" : "` separator -> single unknown field.
+        let cmds = parse_commands_with("GOTO:no_space\nGOTO : ok\n", &f).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(dump(&log), vec!["fields:GOTO:GOTO|ok"]);
+    }
+
+    // -- errors -------------------------------------------------------------
+
+    #[test]
+    fn factory_error_aborts_with_line_number() {
+        let log = new_log();
+        let mut bad = Mock::new(&[], &[], &["Mouse"], &log);
+        bad.fail = true;
+        let f: Vec<Box<dyn CommandParser>> = vec![Box::new(bad)];
+        let err = expect_err(parse_commands_with("ENDIF-ish unknown\nMouse : 1 : 2 : Click\n", &f));
+        assert_eq!(err.line, 2);
+        assert_eq!(err.line_text, "Mouse : 1 : 2 : Click");
+        assert_eq!(err.message, "mock int.Parse failure");
+    }
+
+    #[test]
+    fn missing_delay_parser_is_an_error() {
+        let log = new_log();
+        // No factory claims `DELAY`.
+        let f: Vec<Box<dyn CommandParser>> = vec![Box::new(Mock::new(&[], &[], &["Mouse"], &log))];
+        let err = expect_err(parse_commands_with("100 : Mouse : 1 : 2 : Click\n", &f));
+        assert!(err.message.contains("DELAY"));
+    }
+
+    // -- PLAY MACRO marker ---------------------------------------------------
+
+    #[test]
+    fn play_macro_filename_marker_survives_detailed_parse() {
+        let log = new_log();
+        let mut pm = Mock::new(&[], &[], &["PLAY MACRO"], &log);
+        pm.play_file = true;
+        let f: Vec<Box<dyn CommandParser>> = vec![Box::new(pm)];
+        let detailed = parse_commands_detailed_with("PLAY MACRO : sub.mcr\n", &f).unwrap();
+        assert_eq!(detailed.len(), 1);
+        assert_eq!(detailed[0].play_macro_file.as_deref(), Some("sub.mcr"));
+        // The plain variant drops the marker but keeps the command.
+        let plain = parse_commands_with("PLAY MACRO : sub.mcr\n", &f).unwrap();
+        assert_eq!(plain.len(), 1);
+    }
+
+    // -- parse_line / parse_command_string -----------------------------------
+
+    #[test]
+    fn parse_line_returns_delay_and_command() {
+        let log = new_log();
+        let f = std_factories(&log);
+        let parsed = parse_line("250 : GOTO : loop", &f).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].play_macro_file, None);
+        assert_eq!(dump(&log), vec!["fields:DELAY:DELAY|250", "fields:GOTO:GOTO|loop"]);
+    }
+
+    #[test]
+    fn parse_line_blank_and_unknown_yield_empty() {
+        let log = new_log();
+        let f = std_factories(&log);
+        assert!(parse_line("   ", &f).unwrap().is_empty());
+        assert!(parse_line("WHO KNOWS", &f).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_command_string_has_no_delay_prefix() {
+        let log = new_log();
+        let f = std_factories(&log);
+        // CreateFromCommandString does NOT strip `<int> : ` prefixes —
+        // `100 : GOTO : x` is just fields [`100`, `GOTO`, `x`] -> unknown.
+        assert!(parse_command_string("100 : GOTO : x", &f).unwrap().is_none());
+        let p = parse_command_string("GOTO : x", &f).unwrap().unwrap();
+        assert_eq!(p.play_macro_file, None);
+        assert_eq!(dump(&log), vec!["fields:GOTO:GOTO|x"]);
+    }
+
+    // -- multiline variant ----------------------------------------------------
+
+    #[test]
+    fn multiline_has_no_delay_prefix_and_trims_cr() {
+        let log = new_log();
+        let f = std_factories(&log);
+        // `100 : GOTO : x` stays a single unknown line (no prefix strip);
+        // `\r` is trimmed; `DELAY : 5` still parses as a field command.
+        let cmds = parse_multiline_with("100 : GOTO : x\nGOTO : y\r\nDELAY : 5\n", &f).unwrap();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(dump(&log), vec!["fields:GOTO:GOTO|y", "fields:DELAY:DELAY|5"]);
+    }
+
+    #[test]
+    fn multiline_skips_whitespace_segments() {
+        let log = new_log();
+        let f = std_factories(&log);
+        let cmds = parse_multiline_with("\n   \nENDIF\r\n", &f).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(dump(&log), vec!["bare:ENDIF"]);
+    }
+
+    // -- fixture corpus smoke tests -------------------------------------------
+
+    #[test]
+    fn fixture_16_malformed_edge_line_level_outcomes() {
+        let log = new_log();
+        let f = std_factories(&log);
+        let text = include_str!("../../../tests/fixtures/mcr/16-malformed-edge.mcr");
+        // Field-level validation lives in the real factories; with mocks we
+        // assert only the LINE-LEVEL outcomes from the manifest. (Bare
+        // `DELAY`/`GOTO` reach their factories as single-field matches — the
+        // real factories throw on the missing `array[1]`; mocks accept.)
+        for (i, line) in text.lines().enumerate() {
+            let n = i + 1;
+            match n {
+                // blank/whitespace-only -> nothing
+                1..=3 => assert!(parse_line(line, &f).unwrap().is_empty(), "line {n}"),
+                // BOGUS/UNKNOWNKEYWORD/mouse/MOUSE/leading-space -> null
+                4..=9 => assert!(parse_line(line, &f).unwrap().is_empty(), "line {n}"),
+                // ENDIF : / ELSE : -> null (bare check before strip)
+                10..=11 => assert!(parse_line(line, &f).unwrap().is_empty(), "line {n}"),
+                // bare DELAY / GOTO -> routed to factories (real ones throw
+                // on missing array[1]); bare LABEL / COMMENT -> Substring error
+                12 => assert_eq!(parse_line(line, &f).unwrap().len(), 1, "line {n}"),
+                13..=14 => assert!(parse_line(line, &f).is_err(), "line {n}"),
+                15 => assert_eq!(parse_line(line, &f).unwrap().len(), 1, "line {n}"),
+                // `Mouse : 1 : 2 : Wheel` / `... BogusEvent ...` -> fields
+                // reach the Mouse factory (mock accepts; real one throws on
+                // missing delta / falls back on unknown event).
+                16..=17 => assert_eq!(parse_line(line, &f).unwrap().len(), 1, "line {n}"),
+                // DELAY : abc / DELAY : 500 : 0 -> routed to DELAY factory
+                18..=19 => assert_eq!(parse_line(line, &f).unwrap().len(), 1, "line {n}"),
+                // FIND PIXEL / C10 / notanumber / REPEAT : x -> unclaimed kw
+                20..=23 => assert!(parse_line(line, &f).unwrap().is_empty(), "line {n}"),
+                // WAIT FOR USER / SET CLIPBOARD -> unclaimed kw -> null
+                24..=25 => assert!(parse_line(line, &f).unwrap().is_empty(), "line {n}"),
+                // `100 : NOT A REAL COMMAND` -> delay only
+                26 => assert_eq!(parse_line(line, &f).unwrap().len(), 1, "line {n}"),
+                // overflow prefix -> whole line unknown -> null
+                27 => assert!(parse_line(line, &f).unwrap().is_empty(), "line {n}"),
+                // `DELAY : 50 : 1` -> DELAY fields -> 1 command
+                28 => assert_eq!(parse_line(line, &f).unwrap().len(), 1, "line {n}"),
+                _ => panic!("unexpected line {n}"),
+            }
+        }
+    }
+
+    #[test]
+    fn fixture_01_delays_prefix_behaviour() {
+        let log = new_log();
+        let f = std_factories(&log);
+        let text = include_str!("../../../tests/fixtures/mcr/01-delays.mcr");
+        let _ = parse_commands_with(text, &f).unwrap();
+        let entries = dump(&log);
+        // `100 : MOUSE ...` -> delay 100 emitted, `MOUSE` (uppercase) unknown.
+        // `250 : Keyboard ...` -> delay 250 + Keyboard fields.
+        assert!(entries.contains(&"fields:DELAY:DELAY|100".to_string()));
+        assert!(entries.contains(&"fields:DELAY:DELAY|250".to_string()));
+        assert!(entries.contains(&"fields:Keyboard:Keyboard|Enter|KeyPress".to_string()));
+        // `500 : DELAY` -> single delay 500 (plus the plain `DELAY : 500`
+        // lines); `0 : DELAY`/`-5 : DELAY` are consumed with no dispatch —
+        // covered by `delay_prefix_delay_remainder_consumes_line`.
+        assert!(entries.contains(&"fields:DELAY:DELAY|500".to_string()));
+    }
+
+    #[test]
+    fn fixture_15_compiled_exe_trailer_parses_to_null() {
+        let log = new_log();
+        let f = std_factories(&log);
+        let text = include_str!("../../../tests/fixtures/mcr/15-compiled-exe-trailer.mcr");
+        let cmds = parse_commands_with(text, &f).unwrap();
+        // DELAY:500, Mouse, Keyboard, TYPE TEXT -> 4 commands; trailer -> null.
+        assert_eq!(cmds.len(), 4);
+        assert!(!dump(&log).iter().any(|e| e.contains("abortkey")));
+    }
+}

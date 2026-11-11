@@ -1,0 +1,27 @@
+// EditIfMessageForm — port of EditForms/EditIfMessageForm.cs.
+// BaseEditIfForm chrome (show-if-chrome); IF MESSAGE editor.
+
+import { EditDialogBase, DlgEdit } from "../edit_dialog_base.slint";
+
+export component EditIfMessageForm inherits EditDialogBase {
+    show-if-chrome: true;
+    title-text: "Displays a YES/NO message box that contains text, YES\nbutton and NO button. The result of this messagebox\n(user's choice) will be treated as an IF statement condition.";
+
+    // label1 "Message:" at (13,98); txMessage multiline (16,114,476x104).
+    in-out property <string> message-text: "";
+
+    Text {
+        x: 13px;
+        y: 98px;
+        text: "Message:";
+        color: #000000;
+    }
+    DlgEdit {
+        x: 16px;
+        y: 114px;
+        width: 476px;
+        height: 104px;
+        single-line: false;
+        text <=> root.message-text;
+    }
+}

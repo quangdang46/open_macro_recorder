@@ -1,0 +1,50 @@
+// EditIfCurIterForm — port of EditForms/EditIfCurIterForm.cs.
+// IF CURRENT ITERATION equals (or MOD) a number, inside REPEAT.
+
+import {
+    EditDialogBase,
+    GroupBoxPanel,
+    DlgCheckBox,
+} from "../edit_dialog_base.slint";
+import { WinSpinInt } from "misc_widgets.slint";
+
+export component EditIfCurIterForm inherits EditDialogBase {
+    show-if-chrome: true;
+    title-text: "Checks if the number of current iteration equals to the given\nnumber. Works only inside a REPEAT statement.";
+
+    // IterationNumber (NumericUpDown 1..100000, default 1) + MOD checkbox.
+    in-out property <int> iteration: 1;
+    in-out property <bool> mod-check: false;
+
+    // label1 "Iteration number:" at (62,111); numericUpDown1 at (154,109,120x20).
+    Text {
+        x: 62px;
+        y: 111px;
+        text: "Iteration number:";
+        color: #000000;
+    }
+    WinSpinInt {
+        x: 154px;
+        y: 109px;
+        width: 120px;
+        value <=> root.iteration;
+        min-value: 1;
+        max-value: 100000;
+    }
+
+    // groupBox1 "Advanced" at (65,170,336x74); cbMOD at group (18,31).
+    GroupBoxPanel {
+        x: 65px;
+        y: 170px;
+        width: 336px;
+        height: 74px;
+        title: "Advanced";
+
+        DlgCheckBox {
+            x: 18px;
+            y: 31px;
+            text: "Do a \"Mod\" check (as opposed to \"equal\" check)";
+            checked <=> root.mod-check;
+        }
+    }
+}

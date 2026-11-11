@@ -1,0 +1,58 @@
+// EditCloseWindowForm — port of EditCloseWindowForm.cs.
+// Close Window: window-title editable dropdown (live-filled), wildcard
+// NOTE, regex checkbox.
+import { EditDialogBase, DlgCheckBox, EditableCombo } from "../edit_dialog_base.slint";
+
+export component EditCloseWindowForm inherits EditDialogBase {
+    title-text: "Macro recorder will attempt to close a window with the specified title\n";
+
+    in property <[string]> window-titles: [];
+    in-out property <string> window-title-text;
+    in-out property <bool> treat-as-regex: false;
+
+    callback refresh-list();
+
+    // label1 "Window title:" @12,118
+    Text {
+        x: 12px;
+        y: 118px;
+        text: "Window title:";
+    }
+
+    // label2 wildcard NOTE @83,139 (ControlDarkDark, 2 lines)
+    Text {
+        x: 83px;
+        y: 139px;
+        width: 326px;
+        height: 26px;
+        text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
+        color: #404040;
+    }
+
+    // cbTreatAsRegex @86,238
+    regex-cb := DlgCheckBox {
+        x: 86px;
+        y: 238px;
+        text: "Treat the above as a Regular Expression (for advanced users)";
+        checked <=> root.treat-as-regex;
+    }
+
+    // btnRefresh "refresh" @417,113 75x23
+    DlgButton {
+        x: 417px;
+        y: 113px;
+        width: 75px;
+        height: 23px;
+        text: "refresh";
+        clicked => { root.refresh-list(); }
+    }
+
+    // cmbWindows @86,115 324x21 — declared last so the dropdown overlays.
+    windows-combo := EditableCombo {
+        x: 86px;
+        y: 115px;
+        width: 324px;
+        values: root.window-titles;
+        text <=> root.window-title-text;
+    }
+}

@@ -1,0 +1,109 @@
+// EditWaitProcessForm — port of EditWaitProcessForm.cs.
+// WAIT FOR PROCESS: appear/disappear radios, process-name editable dropdown
+// (sorted, live-filled from Process.GetProcesses), wildcard NOTE, regex
+// checkbox, timeout (0 = infinite).
+//
+// process-names is fed by the Rust side; `refresh-list` refills it.
+import { EditDialogBase, GroupBoxPanel, DlgEdit, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
+
+export component EditWaitProcessForm inherits EditDialogBase {
+    title-text: "By adding a WAIT FOR PROCESS statement you instruct the macro engine\nto wait for a particular process to appear or disappear.";
+
+    in property <[string]> process-names: [];
+    in-out property <string> process-name-text;
+    in-out property <int> wait-index: 0;   // 0 = appear (rbExists), 1 = disappear
+    in-out property <bool> treat-as-regex: false;
+    in-out property <string> timeout-text;
+
+    callback refresh-list();
+
+    // groupBox1 "Wait type" @16,55 476x92
+    grp := GroupBoxPanel {
+        x: 16px;
+        y: 55px;
+        width: 476px;
+        height: 92px;
+        title: "Wait type";
+
+        // rbExists @6,27 "Wait for process to appear"
+        rb-exists := DlgRadioButton {
+            x: 6px;
+            y: 27px;
+            text: "Wait for process to appear";
+            checked: root.wait-index == 0;
+            clicked => { root.wait-index = 0; }
+        }
+        // rbNotExists @6,56 "Wait for process to disappear"
+        rb-not-exists := DlgRadioButton {
+            x: 6px;
+            y: 56px;
+            text: "Wait for process to disappear";
+            checked: root.wait-index == 1;
+            clicked => { root.wait-index = 1; }
+        }
+    }
+
+    // label1 "Process name:" @12,169
+    Text {
+        x: 12px;
+        y: 169px;
+        text: "Process name:";
+    }
+
+    // label2 wildcard NOTE @92,190 (ControlDarkDark, 2 lines)
+    Text {
+        x: 92px;
+        y: 190px;
+        width: 326px;
+        height: 26px;
+        text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
+        color: #404040;
+    }
+
+    // cbTreatAsRegex @95,235
+    regex-cb := DlgCheckBox {
+        x: 95px;
+        y: 235px;
+        text: "Treat the above as a Regular Expression (for advanced users)";
+        checked <=> root.treat-as-regex;
+    }
+
+    // label3 "Wait timeout:" @13,277 + ntxPause @95,275 120x20
+    // + label4 "(milliseconds, 0 - infinite)" @221,277
+    Text {
+        x: 13px;
+        y: 277px;
+        text: "Wait timeout:";
+    }
+    timeout-edit := DlgEdit {
+        x: 95px;
+        y: 275px;
+        width: 120px;
+        text <=> root.timeout-text;
+        input-type: InputType.decimal;
+    }
+    Text {
+        x: 221px;
+        y: 277px;
+        text: "(milliseconds, 0 - infinite)";
+    }
+
+    // btnRefresh "refresh" @417,164 75x23
+    DlgButton {
+        x: 417px;
+        y: 164px;
+        width: 75px;
+        height: 23px;
+        text: "refresh";
+        clicked => { root.refresh-list(); }
+    }
+
+    // cmbProcesses @95,166 316x21 — declared last so the dropdown overlays.
+    processes-combo := EditableCombo {
+        x: 95px;
+        y: 166px;
+        width: 316px;
+        values: root.process-names;
+        text <=> root.process-name-text;
+    }
+}
