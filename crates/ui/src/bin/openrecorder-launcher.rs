@@ -300,7 +300,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         window.on_new_hotkey(move || {
             let Some(win) = weak.upgrade() else { return };
             let index = {
-                let mut st = state.borrow_mut();
+                let st = state.borrow_mut();
                 // btnNew_Click -> MacroHotkeyCollection.Add + OpenForEditing.
                 st.runtime.add_entry(HotkeyEntry::default())
             };
@@ -354,7 +354,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     {
         let state = Rc::clone(&state);
         window.on_row_toggled(move |row, enabled| {
-            let mut st = state.borrow_mut();
+            let st = state.borrow_mut();
             if let Some(&idx) = st.view_order.get(row.max(0) as usize) {
                 st.runtime.set_enabled(idx, enabled);
             }

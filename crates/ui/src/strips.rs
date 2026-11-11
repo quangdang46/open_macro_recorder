@@ -385,7 +385,7 @@ fn apply_strip_chrome_handle(handle: &slint::WindowHandle) -> bool {
     };
     match rwh.as_raw() {
         #[cfg(windows)]
-        RawWindowHandle::Win32(win) => chrome_win32(win.hwnd.as_ptr()),
+        RawWindowHandle::Win32(win) => chrome_win32(win.hwnd.get() as *mut core::ffi::c_void),
         #[cfg(target_os = "macos")]
         RawWindowHandle::AppKit(appkit) => chrome_appkit(appkit.ns_view.as_ptr()),
         _ => false,
