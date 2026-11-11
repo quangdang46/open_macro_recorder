@@ -20,3 +20,8 @@ path = "src/bin/openrecorder-run.rs"
 openrecorder-engine = { path = "../engine" }
 anyhow.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# HKCU .mcr file association (internal notes.md E2) — same keys as the C#
+# `FileAssociate.CreateAssociation`.
+winreg = "0.52"

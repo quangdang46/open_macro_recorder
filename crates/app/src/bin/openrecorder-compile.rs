@@ -42,11 +42,11 @@ fn parse_key(value: &str) -> Result<i32> {
     bail!("unrecognised key `{value}` — pass a VK code or a key name")
 }
 
-fn parse_mod(value: &str) -> Result<u8> {
-    let v: u8 = value
+fn parse_mod(value: &str) -> Result<i32> {
+    let v: i32 = value
         .parse()
         .with_context(|| format!("--*mod expects a HotkeyModifiers bitmask 0-15, got `{value}`"))?;
-    if v > 15 {
+    if !(0..=15).contains(&v) {
         bail!("--*mod expects a HotkeyModifiers bitmask 0-15, got {v}");
     }
     Ok(v)

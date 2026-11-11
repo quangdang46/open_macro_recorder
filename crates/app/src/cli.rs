@@ -1,0 +1,438 @@
+//! Command-line entry semantics — port of `MacroRecorder/Program.cs`
+//! (`CmdArgsList` checks) plus the `MainForm.cs` ctor/`Shown` argument
+//! handling, and the headless `--play` mode added by the C# port for the
+//! scheduler (internal notes.md E4/F2).
+//!
+//! ## C# fidelity notes (verified against the reference sources)
+//!
+//! - C# sees `Environment.GetCommandLineArgs()` where index 0 is the exe;
+//!   [`parse_cli_args`] takes the arguments *after* argv[0], so C#'
+//!   `CmdArgsList[1]` is our `raw[0]`.
+//! - `CmdArgsList[1].EndsWith(".mcr")` is **ordinal and case-sensitive**
+//!   and inspects ONLY the first argument — `FILE.MCR`, `/A`, `/SCHED` do
+//!   NOT match in the original. (The xplat C# port relaxed `.mcr` to
+//!   `OrdinalIgnoreCase`; the Rust port keeps the original's stricter
+//!   semantics — documented divergence from reference-design, compatibility with
+//!   MacroRecorder 0.1.0.)
+//! - `/a`, `/c`, `/sched` are `List<string>.Contains` — exact,
+//!   case-sensitive whole-argument matches.
+//! - `IsAutoPlayFileOnStart` = file arg && (`AutoPlayShellOpen` || `/a`)
+//!   && !`/sched`; it is evaluated lazily and cached (`_isAutoPlayFileOnStart`).
+//! - `_bAutoClose` is only *assigned* inside the file-arg branch of the
+//!   `MainForm` ctor: `AutoCloseShellOpen || /c`. Without a `.mcr` arg it
+//!   stays `false` — hence [`is_autoclose_after_playback`] requires a file.
+//! - `/sched` with no `.mcr` still opens the scheduler on `Shown`
+//!   (`MainForm_Shown` checks `CmdArgsList.Contains("/sched")` directly).
+//! - `--play file.mcr` is NOT in the original; it is the accepted
+//!   divergence the C# port added so scheduled tasks can run headless.
+//!   `args[0] == "--play"` (ordinal) and `args[1]` is the file; anything
+//!   else falls through to the interactive path.
+//! - Second-instance forwarding: C# writes `LastOpenFile` (the `.mcr`
+//!   arg or `""`) to HKCU and broadcasts `WM_SHOWME`; the running
+//!   instance's `ShowMe()` only calls `OpenFile` — forwarded opens NEVER
+//!   autoplay or autoclose. The `_bAutoPlayAlreadyLaunched` guard also
+//!   means a file opened later through the UI never auto-plays either.
+
+use std::path::Path;
+use std::sync::mpsc;
+
+use openrecorder_engine as eng;
+
+/// Parsed view of the process command line with the C# semantics above.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliArgs {
+    /// `CmdArgsList[1]` when it ends with `".mcr"` (ordinal,
+    /// case-sensitive), with all `"` characters removed — mirrors
+    /// `LoadFile(CmdArgsList[1].Replace("\"", ""))`. `None` when the first
+    /// argument is absent or does not end in `.mcr`.
+    pub file: Option<String>,
+    /// `args[0] == "--play"` -> headless playback of `args[1]` (the
+    /// scheduler/headless divergence, E4/F2).
+    pub headless_play: Option<String>,
+    /// `/a` present (exact match).
+    pub autoplay_flag: bool,
+    /// `/c` present (exact match).
+    pub autoclose_flag: bool,
+    /// `/sched` present (exact match).
+    pub scheduler_flag: bool,
+    /// All raw arguments, unmodified (post-argv[0]).
+    pub raw: Vec<String>,
+}
+
+/// Parse `args` (typically `std::env::args().skip(1)`).
+pub fn parse_cli_args<I, S>(args: I) -> CliArgs
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let raw: Vec<String> = args.into_iter().map(|a| a.as_ref().to_string()).collect();
+
+    // C# `CmdArgsList[1].EndsWith(".mcr")` — first arg only, case-sensitive.
+    // `Replace("\"", "")` happens at the LoadFile call site, so the raw arg
+    // keeps its quotes for the EndsWith check.
+    let file = raw
+        .first()
+        .filter(|a| a.ends_with(".mcr"))
+        .map(|a| a.replace('"', ""));
+
+    // Headless: `args[0] == "--play"` and a second argument exists
+    // (reference-design `Program.Main`: `args.Length >= 2 && args[0] == "--play"`).
+    let headless_play = if raw.first().map(String::as_str) == Some("--play") {
+        raw.get(1).cloned()
+    } else {
+        None
+    };
+
+    CliArgs {
+        file,
+        headless_play,
+        autoplay_flag: raw.iter().any(|a| a == "/a"),
+        autoclose_flag: raw.iter().any(|a| a == "/c"),
+        scheduler_flag: raw.iter().any(|a| a == "/sched"),
+        raw,
+    }
+}
+
+/// `Program.IsAutoPlayFileOnStart`.
+pub fn is_autoplay_file_on_start(args: &CliArgs, auto_play_shell_open: bool) -> bool {
+    args.file.is_some() && (auto_play_shell_open || args.autoplay_flag) && !args.scheduler_flag
+}
+
+/// `MainForm._bAutoClose` — the C# assignment lives inside the `.mcr`
+/// branch, so without a file argument autoclose can never engage.
+pub fn is_autoclose_after_playback(args: &CliArgs, auto_close_shell_open: bool) -> bool {
+    args.file.is_some() && (auto_close_shell_open || args.autoclose_flag)
+}
+
+/// Everything the interactive shell needs from the command line — the
+/// parsed equivalent of the `CmdArgsList` checks scattered through
+/// `Program.Main` and `MainForm`'s ctor/`Shown`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UiLaunch {
+    /// `.mcr` to load into the command list on startup (`LoadFile`).
+    pub file: Option<String>,
+    /// `IsAutoPlayFileOnStart` — replay once after load, then apply the
+    /// `_bAutoPlayAlreadyLaunched` guard (never re-autoplay).
+    pub autoplay: bool,
+    /// `_bAutoClose` — exit the process after the autoplay finishes.
+    pub autoclose: bool,
+    /// `/sched` — open the scheduler entry on startup (with or without a
+    /// file, per `MainForm_Shown`).
+    pub scheduler: bool,
+}
+
+/// Resolve [`UiLaunch`] against persisted settings (`AutoPlayShellOpen` /
+/// `AutoCloseShellOpen`).
+pub fn ui_launch(args: &CliArgs, settings: &eng::Settings) -> UiLaunch {
+    UiLaunch {
+        file: args.file.clone(),
+        autoplay: is_autoplay_file_on_start(args, settings.auto_play_shell_open),
+        autoclose: is_autoclose_after_playback(args, settings.auto_close_shell_open),
+        scheduler: args.scheduler_flag,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless `--play` (scheduler path — HeadlessHost + PlaybackEngine)
+// ---------------------------------------------------------------------------
+
+/// Outcome of a completed headless run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadlessOutcome {
+    /// `PlaybackEvent::Finished` was observed.
+    pub finished: bool,
+    /// `PlaybackEngine::last_cmd_played` at finish.
+    pub last_cmd_played: usize,
+}
+
+/// Run `commands` to completion on the supplied hosts — the shared core of
+/// [`play_text_headless`] and [`play_file_headless`], split out so tests can
+/// inject [`eng::MockHost`] instead of the real headless backend.
+///
+/// Blocks the calling thread until `PlaybackEvent::Finished`, exactly like
+/// the C# `ManualResetEventSlim` wait in reference-design `RunHeadless`.
+pub fn run_headless_playback(
+    commands: Vec<eng::SharedCommand>,
+    settings: eng::Settings,
+    platform: Box<dyn eng::PlatformHost>,
+    playback: Box<dyn eng::PlaybackHost>,
+) -> HeadlessOutcome {
+    let engine = eng::PlaybackEngine::new(platform, playback, settings);
+    engine.load_commands(commands);
+
+    let (tx, rx) = mpsc::channel::<usize>();
+    engine.add_event_handler(move |event| {
+        if let eng::PlaybackEvent::Finished { last_cmd_played } = event {
+            let _ = tx.send(last_cmd_played);
+        }
+    });
+    engine.start();
+    // The engine always emits Finished (finish or abort); a disconnected
+    // channel means the engine was dropped mid-run — report unfinished.
+    match rx.recv() {
+        Ok(last_cmd_played) => HeadlessOutcome {
+            finished: true,
+            last_cmd_played,
+        },
+        Err(_) => HeadlessOutcome {
+            finished: false,
+            last_cmd_played: 0,
+        },
+    }
+}
+
+/// `--play` on already-parsed command text: tolerant per-line parse (the
+/// `MacroCommand.ReadCommandsFromFile` port used by reference-design
+/// `RunHeadless`), persisted settings, `HeadlessHost` for both host roles.
+///
+/// Exit-code contract (matches reference-design `RunHeadless`): `1` when the
+/// macro parses to zero commands (missing/unreadable/empty), `0` after
+/// `Finished`.
+pub fn play_text_headless(text: &str) -> i32 {
+    let commands = crate::parse_commands_tolerant(text);
+    if commands.is_empty() {
+        eprintln!("Empty macro.");
+        return 1;
+    }
+
+    // C# `host.IsStoppedFunc = () => engine.IsStopped`: the playback proxy
+    // already ORs the engine stop flag, so a constant-false predicate gives
+    // identical `is_stopped` semantics (same wiring as `play_payload`).
+    let mut playback_host = eng::HeadlessHost::new();
+    playback_host.set_is_stopped_func(|| false);
+
+    run_headless_playback(
+        commands,
+        eng::load_settings(),
+        Box::new(eng::HeadlessHost::new()),
+        Box::new(playback_host),
+    );
+    0
+}
+
+/// `--play file.mcr` — read the file then [`play_text_headless`].
+/// Unreadable files exit `1` like an empty macro (C# `ReadCommandsFromFile`
+/// returns an empty list for a missing file -> `cmds.Count == 0` -> 1).
+pub fn play_file_headless(path: &Path) -> i32 {
+    match std::fs::read_to_string(path) {
+        Ok(text) => play_text_headless(&text),
+        Err(e) => {
+            eprintln!("openrecorder: cannot read {}: {e}", path.display());
+            1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> eng::Settings {
+        eng::Settings::default()
+    }
+
+    // ---------- parse_cli_args ----------
+
+    #[test]
+    fn parse_no_args() {
+        let a = parse_cli_args(Vec::<String>::new());
+        assert_eq!(a, CliArgs::default());
+    }
+
+    #[test]
+    fn parse_positional_mcr() {
+        let a = parse_cli_args(["C:\\macros\\test.mcr"]);
+        assert_eq!(a.file.as_deref(), Some("C:\\macros\\test.mcr"));
+        assert!(!a.autoplay_flag && !a.autoclose_flag && !a.scheduler_flag);
+        assert_eq!(a.headless_play, None);
+    }
+
+    #[test]
+    fn parse_mcr_is_first_arg_only_and_case_sensitive() {
+        // C# checks CmdArgsList[1] only: a .mcr in a later position is ignored.
+        let a = parse_cli_args(["/a", "x.mcr"]);
+        assert_eq!(a.file, None);
+        assert!(a.autoplay_flag);
+        // Uppercase suffix does NOT match (ordinal EndsWith).
+        let a = parse_cli_args(["X.MCR"]);
+        assert_eq!(a.file, None);
+        // Non-.mcr first arg.
+        let a = parse_cli_args(["notes.txt"]);
+        assert_eq!(a.file, None);
+    }
+
+    #[test]
+    fn parse_switches_are_exact_and_case_sensitive() {
+        let a = parse_cli_args(["x.mcr", "/A", "/C", "/Sched"]);
+        assert!(!a.autoplay_flag && !a.autoclose_flag && !a.scheduler_flag);
+        let a = parse_cli_args(["x.mcr", "/a", "/c", "/sched"]);
+        assert!(a.autoplay_flag && a.autoclose_flag && a.scheduler_flag);
+        // Switches work without a file arg too (/sched alone opens scheduler).
+        let a = parse_cli_args(["/sched"]);
+        assert!(a.scheduler_flag && a.file.is_none());
+        // Embedded in another arg does not count (Contains is whole-string).
+        let a = parse_cli_args(["x.mcr", "/auto"]);
+        assert!(!a.autoplay_flag);
+    }
+
+    #[test]
+    fn parse_quote_quirk_matches_csharp() {
+        // C# checks `EndsWith(".mcr")` BEFORE `Replace("\"","")`, so an
+        // argument that still carries surrounding quotes fails the check
+        // (GetCommandLineArgs normally strips them already, making this
+        // unreachable in practice — kept verbatim for fidelity).
+        let a = parse_cli_args(["\"x.mcr\""]);
+        assert_eq!(a.file, None);
+        // An arg that ends in .mcr but contains embedded quotes gets them
+        // stripped by the C# Replace at the LoadFile call site.
+        let a = parse_cli_args(["my\"macro.mcr"]);
+        assert_eq!(a.file.as_deref(), Some("mymacro.mcr"));
+    }
+
+    #[test]
+    fn parse_headless_play() {
+        let a = parse_cli_args(["--play", "/tmp/x.mcr"]);
+        assert_eq!(a.headless_play.as_deref(), Some("/tmp/x.mcr"));
+        // --play must be the FIRST arg; and it needs a second argument.
+        let a = parse_cli_args(["x.mcr", "--play", "y.mcr"]);
+        assert_eq!(a.headless_play, None);
+        assert_eq!(a.file.as_deref(), Some("x.mcr"));
+        let a = parse_cli_args(["--play"]);
+        assert_eq!(a.headless_play, None);
+        // Case-sensitive.
+        let a = parse_cli_args(["--PLAY", "x.mcr"]);
+        assert_eq!(a.headless_play, None);
+    }
+
+    // ---------- gating matrix ----------
+
+    #[test]
+    fn autoplay_requires_file_flag_or_setting_and_not_sched() {
+        let s_off = settings();
+        let s_on = eng::Settings {
+            auto_play_shell_open: true,
+            ..eng::Settings::default()
+        };
+
+        // No file -> never autoplay.
+        let a = parse_cli_args(["/a"]);
+        assert!(!is_autoplay_file_on_start(&a, false));
+        assert!(!is_autoplay_file_on_start(&a, true));
+
+        // File + neither /a nor setting -> no autoplay.
+        let a = parse_cli_args(["x.mcr"]);
+        assert!(!is_autoplay_file_on_start(&a, s_off.auto_play_shell_open));
+        // File + /a -> autoplay.
+        let a = parse_cli_args(["x.mcr", "/a"]);
+        assert!(is_autoplay_file_on_start(&a, false));
+        // File + AutoPlayShellOpen -> autoplay.
+        let a = parse_cli_args(["x.mcr"]);
+        assert!(is_autoplay_file_on_start(&a, s_on.auto_play_shell_open));
+        // /sched vetoes autoplay even with /a and the setting.
+        let a = parse_cli_args(["x.mcr", "/a", "/sched"]);
+        assert!(!is_autoplay_file_on_start(&a, false));
+        assert!(!is_autoplay_file_on_start(&a, true));
+        // Switches before the file still count (Contains scans all args),
+        // but the file must still be args[0].
+        let a = parse_cli_args(["x.mcr", "/a", "/c"]);
+        assert!(is_autoplay_file_on_start(&a, false));
+    }
+
+    #[test]
+    fn autoclose_requires_file_and_flag_or_setting() {
+        // No file -> _bAutoClose stays false (C# assigns inside file branch).
+        let a = parse_cli_args(["/c"]);
+        assert!(!is_autoclose_after_playback(&a, false));
+        assert!(!is_autoclose_after_playback(&a, true));
+        // File alone -> false with default settings.
+        let a = parse_cli_args(["x.mcr"]);
+        assert!(!is_autoclose_after_playback(&a, false));
+        // File + /c.
+        let a = parse_cli_args(["x.mcr", "/c"]);
+        assert!(is_autoclose_after_playback(&a, false));
+        // File + AutoCloseShellOpen setting.
+        let a = parse_cli_args(["x.mcr"]);
+        assert!(is_autoclose_after_playback(
+            &a,
+            eng::Settings {
+                auto_close_shell_open: true,
+                ..eng::Settings::default()
+            }
+            .auto_close_shell_open
+        ));
+    }
+
+    #[test]
+    fn ui_launch_bundles_flags() {
+        let s = eng::Settings {
+            auto_play_shell_open: true,
+            auto_close_shell_open: true,
+            ..eng::Settings::default()
+        };
+        let a = parse_cli_args(["x.mcr", "/c"]);
+        let l = ui_launch(&a, &s);
+        assert_eq!(l.file.as_deref(), Some("x.mcr"));
+        assert!(l.autoplay); // setting supplies /a
+        assert!(l.autoclose);
+        assert!(!l.scheduler);
+
+        let a = parse_cli_args(["x.mcr", "/sched"]);
+        let l = ui_launch(&a, &s);
+        assert!(!l.autoplay); // /sched vetoes autoplay
+        assert!(l.autoclose);
+        assert!(l.scheduler);
+
+        let a = parse_cli_args(["/sched"]);
+        let l = ui_launch(&a, &s);
+        assert_eq!(l.file, None);
+        assert!(!l.autoplay && !l.autoclose);
+        assert!(l.scheduler);
+    }
+
+    // ---------- headless --play ----------
+
+    #[test]
+    fn headless_runs_commands_to_finished() {
+        // MockHost stands in for both platform and playback roles; the
+        // engine worker executes DELTAs and emits Finished.
+        let commands = crate::parse_commands_tolerant("DELAY : 1\nDELAY : 1\n");
+        assert_eq!(commands.len(), 2);
+
+        let platform = eng::MockHost::new();
+        let mut playback = eng::MockHost::new();
+        playback.set_is_stopped(false);
+
+        let outcome =
+            run_headless_playback(commands, settings(), Box::new(platform), Box::new(playback));
+        assert!(outcome.finished);
+        assert_eq!(outcome.last_cmd_played, 2);
+    }
+
+    #[test]
+    fn headless_empty_macro_exits_1() {
+        assert_eq!(play_text_headless(""), 1);
+        assert_eq!(play_text_headless("   \n  \n"), 1);
+        assert_eq!(play_text_headless("NOT A COMMAND\n"), 1);
+    }
+
+    #[test]
+    fn headless_file_missing_exits_1() {
+        let dir = std::env::temp_dir().join(format!("or_cli_test_{}", std::process::id()));
+        let missing = dir.join("does-not-exist.mcr");
+        assert_eq!(play_file_headless(&missing), 1);
+    }
+
+    #[test]
+    fn headless_file_plays_to_completion() {
+        let dir = std::env::temp_dir().join(format!("or_cli_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("tiny.mcr");
+        std::fs::write(&mcr, "DELAY : 1\nCOMMENT : hi\nDELAY : 1\n").unwrap();
+        assert_eq!(play_file_headless(&mcr), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
