@@ -45,7 +45,10 @@ fn run_enigo_tests(log: &Log) {
             e
         }
         Err(e) => {
-            push(log, format!("[enigo] Enigo::new: FAIL {e:?} (needs Accessibility permission)"));
+            push(
+                log,
+                format!("[enigo] Enigo::new: FAIL {e:?} (needs Accessibility permission)"),
+            );
             return;
         }
     };
@@ -63,7 +66,10 @@ fn run_enigo_tests(log: &Log) {
     let r1 = enigo.key(Key::Shift, Direction::Press);
     let r2 = enigo.key(Key::Unicode('x'), Direction::Click);
     let r3 = enigo.key(Key::Shift, Direction::Release);
-    push(log, format!("[enigo] Shift+'x': press={r1:?} click={r2:?} release={r3:?}"));
+    push(
+        log,
+        format!("[enigo] Shift+'x': press={r1:?} click={r2:?} release={r3:?}"),
+    );
 }
 
 fn run_xcap_tests(log: &Log) {
@@ -72,7 +78,10 @@ fn run_xcap_tests(log: &Log) {
     let monitors = match Monitor::all() {
         Ok(m) => m,
         Err(e) => {
-            push(log, format!("[xcap] Monitor::all: FAIL {e} (needs Screen Recording permission)"));
+            push(
+                log,
+                format!("[xcap] Monitor::all: FAIL {e} (needs Screen Recording permission)"),
+            );
             return;
         }
     };
@@ -109,7 +118,10 @@ fn run_xcap_tests(log: &Log) {
             ),
         ),
         Err(e) => {
-            push(log, format!("[xcap] warmup capture: FAIL {e} (Screen Recording permission?)"));
+            push(
+                log,
+                format!("[xcap] warmup capture: FAIL {e} (Screen Recording permission?)"),
+            );
             return;
         }
     }
@@ -121,7 +133,10 @@ fn run_xcap_tests(log: &Log) {
         match monitor.capture_image() {
             Ok(_) => times.push(t.elapsed().as_secs_f64() * 1000.0),
             Err(e) => {
-                push(log, format!("[xcap] capture iter {}: FAIL {e}", times.len()));
+                push(
+                    log,
+                    format!("[xcap] capture iter {}: FAIL {e}", times.len()),
+                );
                 break;
             }
         }
@@ -191,9 +206,7 @@ fn run_clipboard_test(log: &Log) {
     let payload = "spike-screen-clipboard-roundtrip";
     match cb.set_text(payload) {
         Ok(()) => match cb.get_text() {
-            Ok(text) if text == payload => {
-                push(log, "[arboard] text round-trip: OK")
-            }
+            Ok(text) if text == payload => push(log, "[arboard] text round-trip: OK"),
             Ok(text) => push(log, format!("[arboard] round-trip mismatch: got {text:?}")),
             Err(e) => push(log, format!("[arboard] get_text: FAIL {e}")),
         },
@@ -283,10 +296,7 @@ fn main() -> anyhow::Result<()> {
             let _ = slint::spawn_local(async move {
                 let path = rfd::AsyncFileDialog::new().pick_file().await;
                 let msg = match path {
-                    Some(p) => format!(
-                        "[rfd] picked: {}",
-                        p.path().display()
-                    ),
+                    Some(p) => format!("[rfd] picked: {}", p.path().display()),
                     None => "[rfd] dialog cancelled".to_string(),
                 };
                 push(&log, msg); // drained into the UI by the timer
