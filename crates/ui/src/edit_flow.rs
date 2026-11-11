@@ -516,6 +516,10 @@ pub enum MenuOutcome {
     OpenExternal(String),
     /// `tools.restart-admin` — relaunch elevated (app concern).
     RestartAsAdmin,
+    /// `tools.bind-hotkeys` — C# `ShowHotkeyBind`: launch the sibling
+    /// launcher binary with `nominimize` and exit; the shell falls back
+    /// to `MiscDialog::HotkeyBind` when the binary is absent.
+    LaunchHotkeyLauncher,
     /// `file.compile-exe` — compile-to-EXE bead.
     CompileExe,
     /// `file.exit` — the app runs the dirty-close prompt itself
@@ -1863,7 +1867,7 @@ impl AppState {
                 if self.dirty {
                     MenuOutcome::Notify("Please save your changes first".to_string())
                 } else {
-                    MenuOutcome::ShowMiscDialog(MiscDialog::HotkeyBind)
+                    MenuOutcome::LaunchHotkeyLauncher
                 }
             }
             "tools.restart-admin" => MenuOutcome::RestartAsAdmin,

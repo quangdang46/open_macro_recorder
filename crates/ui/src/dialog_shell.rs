@@ -877,6 +877,25 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
     }
 }
 
+/// `tools.bind-hotkeys` — C# `ShowHotkeyBind`: when the sibling
+/// `openrecorder-launcher` binary exists next to the current exe, spawn
+/// it with `nominimize` and exit (spawn errors are swallowed, exit still
+/// happens); otherwise fall back to the display-only `HotkeyBindDialog`.
+fn launch_hotkey_launcher(ctx: &ShellCtx) {
+    let exe_name = format!("openrecorder-launcher{}", std::env::consts::EXE_SUFFIX);
+    let launcher = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(&exe_name)));
+    if let Some(path) = launcher {
+        if path.is_file() {
+            let _ = std::process::Command::new(&path).arg("nominimize").spawn();
+            let _ = slint::quit_event_loop();
+            return;
+        }
+    }
+    open_hotkey_bind_dialog(ctx);
+}
+
 /// `tools.bind-hotkeys` — xplat `HotkeyBindDialog` (display-only grid)
 /// fed from the persisted launcher hotkey store.
 fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
@@ -1350,6 +1369,7 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, action: &str) {
             ctx.recorder.host().open_file(&path, "", false);
         }
         MenuOutcome::RestartAsAdmin => restart_as_admin(),
+        MenuOutcome::LaunchHotkeyLauncher => launch_hotkey_launcher(ctx),
         MenuOutcome::CompileExe => {
             // Compile-to-EXE bead owns this; keep it visible, not silent.
             eprintln!("openrecorder: file.compile-exe is not implemented yet");

@@ -15,7 +15,8 @@
 //! - detail columns are `describe()[1..=3]`, missing entries -> "".
 //! - `EndIf`/`EndRepeat` dedent BEFORE their own row is measured, `If`/
 //!   `Repeat` indent AFTER theirs (so END IF aligns with its IF).
-//! - colors: Delay/WaitForCursor -> GrayText, Mouse -> RGB(0,128,0),
+//! - colors: Delay -> GrayText (WaitForCursor stays Red — it is not a
+//!   DelayCommand), Mouse -> RGB(0,128,0),
 //!   Keyboard -> Blue, everything else -> Red. Detail columns take the same
 //!   color EXCEPT red rows keep black details (the C# only recolours
 //!   subitems inside Mouse/Keyboard/Delay FormatListItemInternal).
