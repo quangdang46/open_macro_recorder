@@ -4,6 +4,13 @@
 import { EditDialogBase, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
 
 export component EditURLForm inherits EditDialogBase {
+
+    // EditDialogBase's ok/cancel are not re-exported on the child handle —
+    // forward them to child-declared callbacks for the Rust glue.
+    callback ok-pressed();
+    callback cancel-pressed();
+    ok => { root.ok-pressed(); }
+    cancel => { root.cancel-pressed(); }
     title-text: "Launch a web site from your macro";
 
     // URL.

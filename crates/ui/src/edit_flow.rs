@@ -239,7 +239,9 @@ fn default_command(action_id: &str) -> Option<SharedCommand> {
             compare_type: ClipboardCompareType::Equals,
         }),
         "PasteCommand" => shared(PasteCommand),
-        "TypeTextCommand" => shared(TypeTextCommand { text: String::new() }),
+        "TypeTextCommand" => shared(TypeTextCommand {
+            text: String::new(),
+        }),
         "TypeDateCommand" => shared(TypeDateCommand::default()),
         "TypeEnvirVar" => shared(TypeEnvironmentCommand {
             var_name: String::new(),
@@ -302,7 +304,9 @@ fn default_command(action_id: &str) -> Option<SharedCommand> {
         "GotoCommand" => shared(GotoCommand {
             label_name: String::new(),
         }),
-        "CommentCommand" => shared(CommentCommand { text: String::new() }),
+        "CommentCommand" => shared(CommentCommand {
+            text: String::new(),
+        }),
         _ => return None,
     })
 }
@@ -316,15 +320,13 @@ fn verbatim_command(action_id: &str) -> Option<SharedCommand> {
     ) {
         return None;
     }
-    mcr::parse_multiline(action_id)
-        .ok()
-        .and_then(|mut v| {
-            if v.len() == 1 {
-                Some(v.remove(0))
-            } else {
-                None
-            }
-        })
+    mcr::parse_multiline(action_id).ok().and_then(|mut v| {
+        if v.len() == 1 {
+            Some(v.remove(0))
+        } else {
+            None
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -485,7 +487,10 @@ pub enum MenuOutcome {
     PickImportFile,
     /// Instantiate the given edit dialog for the command at `index`, then
     /// call `confirm_dialog`/`cancel_dialog` with its result.
-    ShowEditDialog { index: usize, kind: DialogKind },
+    ShowEditDialog {
+        index: usize,
+        kind: DialogKind,
+    },
     /// `edit.find` — show the find prompt, then call `find(text)`.
     PromptFind,
     /// `edit.bulk-delays` — show BulkEditTimeoutsForm, then
@@ -681,11 +686,7 @@ impl AppState {
     /// Replace the selection (sorted, deduped, clamped to the list).
     pub fn set_selection(&mut self, indices: &[usize]) {
         let len = self.collection.len();
-        self.selection = indices
-            .iter()
-            .copied()
-            .filter(|&i| i < len)
-            .collect();
+        self.selection = indices.iter().copied().filter(|&i| i < len).collect();
         self.selection.sort_unstable();
         self.selection.dedup();
     }
@@ -766,10 +767,7 @@ impl AppState {
     /// Commands serialized into `commands_str` — C# counts
     /// `Split('\n', RemoveEmptyEntries).Length`.
     fn serialized_count(commands_str: &str) -> usize {
-        commands_str
-            .split('\n')
-            .filter(|l| !l.is_empty())
-            .count()
+        commands_str.split('\n').filter(|l| !l.is_empty()).count()
     }
 
     /// Re-parse an undo payload — C# `ReadCommandsFromMultilineString`
@@ -783,15 +781,13 @@ impl AppState {
             .map(|l| l.trim_end_matches('\r'))
             .filter(|l| !l.trim().is_empty())
             .filter_map(|line| {
-                mcr::parse_multiline(line)
-                    .ok()
-                    .and_then(|mut v| {
-                        if v.len() == 1 {
-                            Some(v.remove(0))
-                        } else {
-                            None
-                        }
-                    })
+                mcr::parse_multiline(line).ok().and_then(|mut v| {
+                    if v.len() == 1 {
+                        Some(v.remove(0))
+                    } else {
+                        None
+                    }
+                })
             })
             .collect()
     }
@@ -983,11 +979,7 @@ impl AppState {
             return MenuOutcome::Unhandled;
         };
         match pending {
-            PendingDialog::Insert {
-                index,
-                command,
-                ..
-            } => {
+            PendingDialog::Insert { index, command, .. } => {
                 self.finish_insert(index, &command);
             }
             PendingDialog::Edit { index } => {
@@ -1053,8 +1045,14 @@ impl AppState {
     /// [`click_selection`].
     pub fn on_selection_changed(&mut self, index: usize, control: bool, shift: bool) {
         let anchor = self.selection_anchor.unwrap_or(index);
-        let (selection, new_anchor) =
-            click_selection(&self.selection, index, control, shift, anchor, self.collection.len());
+        let (selection, new_anchor) = click_selection(
+            &self.selection,
+            index,
+            control,
+            shift,
+            anchor,
+            self.collection.len(),
+        );
         self.selection = selection;
         self.selection_anchor = Some(new_anchor);
         self.current = if self.collection.is_empty() {
@@ -1638,7 +1636,10 @@ impl AppState {
     /// (even an empty recording truncates the redo tail, like the C#)
     /// and marks dirty.
     pub fn finish_recording(&mut self, recorded: Vec<SharedCommand>) -> MenuOutcome {
-        let mode = self.pending_record_mode.take().unwrap_or(RecordMergeMode::Replace);
+        let mode = self
+            .pending_record_mode
+            .take()
+            .unwrap_or(RecordMergeMode::Replace);
         let existing: Vec<SharedCommand> = self.collection.commands().to_vec();
         let sel = self.selection.clone();
         let outcome = merge_recorded(&existing, recorded.clone(), mode, &sel);
@@ -1907,9 +1908,7 @@ pub struct MenuState {
 /// Menu ids that pass through the `ConfirmDiscard` dirty gate — the C#
 /// `NewMacro`, `OpenFileDialog`, `LoadFile` callers and recent-file clicks.
 fn requires_discard_confirm(action: &str) -> bool {
-    action == "file.new"
-        || action == "file.open"
-        || action.starts_with("file.open-recent:")
+    action == "file.new" || action == "file.open" || action.starts_with("file.open-recent:")
 }
 
 /// C# `LoadFile` path handling: colon-less relative paths resolve against
@@ -1961,21 +1960,54 @@ mod tests {
         let mut state = AppState::new();
         // Every id literal emitted by ui/main_window.slint.
         let ids = [
-            "file.new", "file.open", "file.clear-recent", "file.save", "file.save-as",
-            "file.compile-exe", "file.exit",
-            "edit.undo", "edit.redo", "edit.edit-selected", "edit.cut", "edit.copy",
-            "edit.paste", "edit.move-up", "edit.move-down", "edit.find",
-            "edit.select-all", "edit.select-none", "edit.select-delays",
-            "edit.select-mouse-moves", "edit.invert-selection", "edit.delete-selected",
-            "edit.bulk-delays", "edit.bulk-x", "edit.bulk-y", "edit.calc-duration",
+            "file.new",
+            "file.open",
+            "file.clear-recent",
+            "file.save",
+            "file.save-as",
+            "file.compile-exe",
+            "file.exit",
+            "edit.undo",
+            "edit.redo",
+            "edit.edit-selected",
+            "edit.cut",
+            "edit.copy",
+            "edit.paste",
+            "edit.move-up",
+            "edit.move-down",
+            "edit.find",
+            "edit.select-all",
+            "edit.select-none",
+            "edit.select-delays",
+            "edit.select-mouse-moves",
+            "edit.invert-selection",
+            "edit.delete-selected",
+            "edit.bulk-delays",
+            "edit.bulk-x",
+            "edit.bulk-y",
+            "edit.calc-duration",
             "edit.in-notepad",
-            "view.toggle-standard-toolbar", "view.toggle-insert-toolbar",
-            "actions.record", "actions.play", "actions.record.at-cursor",
-            "actions.record.append", "actions.record.play-then-record",
-            "actions.play.x-times", "actions.play.selection", "actions.play.from-cursor",
-            "actions.play.to-cursor", "actions.play.step", "actions.play.play-then-record",
-            "tools.settings", "tools.schedule", "tools.bind-hotkeys", "tools.restart-admin",
-            "help.contents", "help.online-support", "help.register", "help.about",
+            "view.toggle-standard-toolbar",
+            "view.toggle-insert-toolbar",
+            "actions.record",
+            "actions.play",
+            "actions.record.at-cursor",
+            "actions.record.append",
+            "actions.record.play-then-record",
+            "actions.play.x-times",
+            "actions.play.selection",
+            "actions.play.from-cursor",
+            "actions.play.to-cursor",
+            "actions.play.step",
+            "actions.play.play-then-record",
+            "tools.settings",
+            "tools.schedule",
+            "tools.bind-hotkeys",
+            "tools.restart-admin",
+            "help.contents",
+            "help.online-support",
+            "help.register",
+            "help.about",
             "help.check-updates",
         ];
         for id in ids {
@@ -1990,8 +2022,14 @@ mod tests {
             assert!(!matches!(state.toolbar_action(id), MenuOutcome::Unhandled));
         }
         for id in [
-            "record.at-cursor", "record.append", "record.play-then-record", "play.x-times",
-            "play.selection", "play.from-cursor", "play.to-cursor", "play.step",
+            "record.at-cursor",
+            "record.append",
+            "record.play-then-record",
+            "play.x-times",
+            "play.selection",
+            "play.from-cursor",
+            "play.to-cursor",
+            "play.step",
             "play.play-then-record",
         ] {
             assert!(!matches!(
@@ -2163,22 +2201,58 @@ mod tests {
     fn dialog_kind_coverage_matches_edit_form_registry() {
         // All 41 editable command names map; the 9 NonEditable don't.
         for name in [
-            "MOUSE", "KEYBOARD", "DELAY", "WAIT FOR WINDOW", "WAIT FOR USER",
-            "WAIT FOR PROCESS", "OPEN FILE", "COPY FILE", "DELETE FILE",
-            "IF FILE EXISTS", "CLOSE WINDOW", "SWITCH TO WINDOW", "MOVE WINDOW",
-            "IF WINDOW EXISTS", "IF WINDOW IN FOCUS", "IF PROCESS EXISTS",
-            "SET CLIPBOARD", "INCREMENT CLIPBOARD", "TYPE TEXT", "TYPE DATE",
-            "TYPE ENVIRONMENT", "FIND PIXEL", "IF PIXEL COLOR EQUALS",
-            "IF PIXEL FOUND", "FIND IMAGE", "IF IMAGE", "IF MESSAGE",
-            "IF CLIPBOARD EQUALS", "IF ITERATION EQUALS", "REPEAT", "GOTO",
-            "LABEL", "COMMENT", "SHUTDOWN", "DIAL-UP/VPN", "MESSAGE BOX",
-            "OPEN URL", "PLAY MACRO", "RUN CSHARP",
+            "MOUSE",
+            "KEYBOARD",
+            "DELAY",
+            "WAIT FOR WINDOW",
+            "WAIT FOR USER",
+            "WAIT FOR PROCESS",
+            "OPEN FILE",
+            "COPY FILE",
+            "DELETE FILE",
+            "IF FILE EXISTS",
+            "CLOSE WINDOW",
+            "SWITCH TO WINDOW",
+            "MOVE WINDOW",
+            "IF WINDOW EXISTS",
+            "IF WINDOW IN FOCUS",
+            "IF PROCESS EXISTS",
+            "SET CLIPBOARD",
+            "INCREMENT CLIPBOARD",
+            "TYPE TEXT",
+            "TYPE DATE",
+            "TYPE ENVIRONMENT",
+            "FIND PIXEL",
+            "IF PIXEL COLOR EQUALS",
+            "IF PIXEL FOUND",
+            "FIND IMAGE",
+            "IF IMAGE",
+            "IF MESSAGE",
+            "IF CLIPBOARD EQUALS",
+            "IF ITERATION EQUALS",
+            "REPEAT",
+            "GOTO",
+            "LABEL",
+            "COMMENT",
+            "SHUTDOWN",
+            "DIAL-UP/VPN",
+            "MESSAGE BOX",
+            "OPEN URL",
+            "PLAY MACRO",
+            "RUN CSHARP",
         ] {
             assert!(dialog_kind_for_name(name).is_some(), "{name}");
         }
         for name in [
-            "BREAKPOINT", "CLEAR CLIPBOARD", "ELSE", "END IF", "END REPEAT",
-            "EXIT LOOP", "PASTE", "PAUSE PLAYBACK", "WAIT FOR CURSOR",
+            "BREAKPOINT",
+            "CLEAR CLIPBOARD",
+            "ELSE",
+            "END IF",
+            "END REPEAT",
+            "EXIT LOOP",
+            "PASTE",
+            "PAUSE PLAYBACK",
+            "WAIT FOR CURSOR",
         ] {
             assert!(dialog_kind_for_name(name).is_none(), "{name}");
         }
@@ -2242,10 +2316,7 @@ mod tests {
         assert_eq!(state.dirty(), dirty_before);
         // Non-continuous selection -> error message.
         state.set_selection(&[0, 2]);
-        assert!(matches!(
-            state.move_selected(1),
-            MenuOutcome::Notify(_)
-        ));
+        assert!(matches!(state.move_selected(1), MenuOutcome::Notify(_)));
     }
 
     #[test]
@@ -2323,10 +2394,7 @@ mod tests {
             "The total duration is 350 milliseconds"
         );
         state.set_selection(&[1]);
-        assert_eq!(
-            state.calc_duration(),
-            "No 'delays' found in the selection"
-        );
+        assert_eq!(state.calc_duration(), "No 'delays' found in the selection");
     }
 
     // ---------- undo edge cases ----------
@@ -2337,7 +2405,7 @@ mod tests {
         let _ = state.insert_command("ENDIF"); // non-editable: logged
         let _ = state.insert_command("ELSE");
         assert!(state.undo()); // undo ELSE
-        // New action truncates the redo tail.
+                               // New action truncates the redo tail.
         let _ = state.insert_command("CommentCommand");
         state.confirm_dialog();
         assert!(!state.undo_engine().redo_enabled());
@@ -2538,7 +2606,10 @@ mod tests {
         // Append.
         let _ = state.begin_record(RecordMergeMode::Append);
         let recorded = mcr::parse_multiline("COMMENT : rec").unwrap();
-        assert!(matches!(state.finish_recording(recorded), MenuOutcome::Handled));
+        assert!(matches!(
+            state.finish_recording(recorded),
+            MenuOutcome::Handled
+        ));
         assert_eq!(names(&state), vec!["DELAY", "DELAY", "COMMENT"]);
         assert!(state.undo_engine().undo_enabled());
 
@@ -2659,10 +2730,7 @@ mod tests {
     fn verbatim_insert_ids_cover_pause_menu() {
         for id in ["BREAKPOINT", "PAUSE PLAYBACK"] {
             let mut state = AppState::new();
-            assert!(matches!(
-                state.insert_command(id),
-                MenuOutcome::Handled
-            ));
+            assert!(matches!(state.insert_command(id), MenuOutcome::Handled));
             assert_eq!(state.collection().len(), 1);
         }
     }

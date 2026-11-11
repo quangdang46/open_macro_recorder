@@ -276,7 +276,7 @@ pub fn apply_settings_draft(
     store.start_minimized = draft.start_minimized;
     settings.abort_play_key = draft.abort_play_key;
     settings.abort_play_key_mod =
-        HotkeyModifiers((draft.abort_play_key_mod & LAUNCHER_MOD_MASK) as u8);
+        HotkeyModifiers(draft.abort_play_key_mod & LAUNCHER_MOD_MASK);
     settings.hide_play_wnd = draft.hide_play_wnd;
 }
 
@@ -291,10 +291,7 @@ pub fn apply_settings_draft(
 /// [`LauncherRuntime`]'s playback engine keeps its in-memory `Settings`
 /// until restart — `LauncherRuntime` exposes no settings setter (see
 /// module internal notes).
-pub fn commit_settings(
-    runtime: &LauncherRuntime,
-    draft: &LauncherSettingsDraft,
-) -> io::Result<()> {
+pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft) -> io::Result<()> {
     save_launcher_settings(&LauncherSettingsStore {
         auto_start: draft.auto_start,
     })?;
@@ -303,7 +300,7 @@ pub fn commit_settings(
     let mut settings = settings_store::load_settings();
     settings.abort_play_key = draft.abort_play_key;
     settings.abort_play_key_mod =
-        HotkeyModifiers((draft.abort_play_key_mod & LAUNCHER_MOD_MASK) as u8);
+        HotkeyModifiers(draft.abort_play_key_mod & LAUNCHER_MOD_MASK);
     settings.hide_play_wnd = draft.hide_play_wnd;
     settings_store::save_settings(&settings)
 }
@@ -347,8 +344,7 @@ pub fn load_launcher_settings() -> LauncherSettingsStore {
 
 pub fn load_launcher_settings_from(path: &Path) -> LauncherSettingsStore {
     match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str::<LauncherSettingsStore>(&text)
-            .unwrap_or_default(),
+        Ok(text) => serde_json::from_str::<LauncherSettingsStore>(&text).unwrap_or_default(),
         Err(_) => LauncherSettingsStore::default(),
     }
 }
@@ -409,7 +405,11 @@ mod tests {
         // commit writes the masked modifier back.
         let mut target = HotkeyEntry::default();
         target.enabled = false; // untouched by the dialog
-        let d = HotkeyDraft { path: String::new(), vk: 0x59, modifier: MOD_SHIFT | MOD_WIN };
+        let d = HotkeyDraft {
+            path: String::new(),
+            vk: 0x59,
+            modifier: MOD_SHIFT | MOD_WIN,
+        };
         // path invalid -> commit fails before writing anything
         assert!(d.commit(&mut target).is_err());
         assert_eq!(target.vk, 0);
@@ -426,21 +426,41 @@ mod tests {
         let mut e = entry();
         // blank / whitespace-only -> invalid (trim check)
         for bad in ["", "   ", "\t\n"] {
-            let d = HotkeyDraft { path: bad.into(), vk: 1, modifier: 0 };
+            let d = HotkeyDraft {
+                path: bad.into(),
+                vk: 1,
+                modifier: 0,
+            };
             assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
         }
         // nonexistent -> invalid
-        let d = HotkeyDraft { path: dir.join("nope.mcr").to_string_lossy().into(), vk: 1, modifier: 0 };
+        let d = HotkeyDraft {
+            path: dir.join("nope.mcr").to_string_lossy().into(),
+            vk: 1,
+            modifier: 0,
+        };
         assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
         // directory is not a file (File.Exists == false for dirs)
-        let d = HotkeyDraft { path: dir.to_string_lossy().into(), vk: 1, modifier: 0 };
+        let d = HotkeyDraft {
+            path: dir.to_string_lossy().into(),
+            vk: 1,
+            modifier: 0,
+        };
         assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
         // trailing whitespace: trim passes but File.Exists(untrimmed) fails
-        let d = HotkeyDraft { path: format!("{good} "), vk: 1, modifier: 0 };
+        let d = HotkeyDraft {
+            path: format!("{good} "),
+            vk: 1,
+            modifier: 0,
+        };
         assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
 
         // valid path commits path/vk/modifier, keeps enabled
-        let d = HotkeyDraft { path: good.clone(), vk: 0x59, modifier: MOD_SHIFT | MOD_WIN };
+        let d = HotkeyDraft {
+            path: good.clone(),
+            vk: 0x59,
+            modifier: MOD_SHIFT | MOD_WIN,
+        };
         e.enabled = false;
         assert_eq!(d.commit(&mut e), Ok(()));
         assert_eq!(e.path, good);
@@ -485,7 +505,10 @@ mod tests {
         platform.hotkey_registration_ok = true;
         let host = Arc::new(platform);
         let runtime = LauncherRuntime::with_hosts(
-            LauncherStore { entries: vec![entry()], start_minimized: true },
+            LauncherStore {
+                entries: vec![entry()],
+                start_minimized: true,
+            },
             host,
             Box::new(MockHost::new()),
             Settings::default(),
@@ -503,7 +526,11 @@ mod tests {
         assert!(entries[0].path.ends_with("ok.mcr"));
 
         // invalid draft leaves the store untouched
-        let bad = HotkeyDraft { path: "".into(), vk: 0x5A, modifier: 0 };
+        let bad = HotkeyDraft {
+            path: "".into(),
+            vk: 0x5A,
+            modifier: 0,
+        };
         assert_eq!(commit_edit(&runtime, 0, &bad), Err(INVALID_PATH_MESSAGE));
         assert_eq!(runtime.entries()[0].vk, 0x59);
         // out-of-range index is a no-op like a missing ListViewItem
@@ -513,7 +540,10 @@ mod tests {
 
     #[test]
     fn settings_draft_and_apply_roundtrip() {
-        let mut store = LauncherStore { entries: Vec::new(), start_minimized: false };
+        let mut store = LauncherStore {
+            entries: Vec::new(),
+            start_minimized: false,
+        };
         let mut settings = Settings::default();
         settings.hide_play_wnd = true;
         settings.abort_play_key = 0x51;
@@ -540,7 +570,10 @@ mod tests {
         assert!(store.start_minimized);
         assert!(!settings.hide_play_wnd);
         assert_eq!(settings.abort_play_key, 0x70);
-        assert_eq!(settings.abort_play_key_mod, HotkeyModifiers::ALT | HotkeyModifiers::SHIFT);
+        assert_eq!(
+            settings.abort_play_key_mod,
+            HotkeyModifiers::ALT | HotkeyModifiers::SHIFT
+        );
         assert_eq!(store.entries.len(), 0);
         assert!(store.entries.len() <= MAX_HOTKEYS);
     }
@@ -561,7 +594,10 @@ mod tests {
             LauncherSettingsStore::default()
         );
         fs::write(&path, "{bad").unwrap();
-        assert_eq!(load_launcher_settings_from(&path), LauncherSettingsStore::default());
+        assert_eq!(
+            load_launcher_settings_from(&path),
+            LauncherSettingsStore::default()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -19,6 +19,23 @@ export component EditDelayForm inherits EditDialogBase {
     in-out property <bool> randomize: false;
     in-out property <string> randomize-ms-text;
 
+    // EditDialogBase's ok/cancel are not re-exported on the child handle —
+    // forward them to child-declared callbacks for the Rust glue.
+    callback ok-pressed();
+    callback cancel-pressed();
+    ok => { root.ok-pressed(); }
+    cancel => { root.cancel-pressed(); }
+
+    // C# syncs tbMilliseconds <-> tbHH/tbMM/tbSS/tbMSS on ValueChanged/KeyUp.
+    // Slint text fields have no change events, so a 50ms poll asks Rust to
+    // detect which field the user edited and rewrite the derived ones.
+    callback poll();
+
+    poll-timer := Timer {
+        interval: 50ms;
+        triggered => { root.poll(); }
+    }
+
     private property <bool> rand-enabled: root.randomize;
 
     // label1 "Milliseconds:" @112,63 + tbMilliseconds @185,61 120x20

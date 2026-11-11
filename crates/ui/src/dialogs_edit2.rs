@@ -1,0 +1,2293 @@
+//! Glue for the batch-2 edit dialogs — file, window and clipboard
+//! commands — ports of `EditForms/{EditFileOpenForm,EditCopyFileForm,
+//! EditDelFileForm,EditIfFileExistsForm,EditCloseWindowForm,
+//! EditSwitchToWindowForm,EditMoveWndForm,EditIfWindowExistsForm,
+//! EditIfWndInFocusForm,EditIfProcessForm,EditSetClipForm,
+//! EditIncrClipForm,EditTypeTextForm,EditTypeDateForm,
+//! EditTypeEnvirForm}.cs`.
+//!
+//! Structure mirrors `dialogs_edit1.rs`/`dialogs_edit3.rs`: plain-Rust
+//! `*Draft` structs mapping 1:1 onto the `.slint` in-out properties,
+//! `load`/`apply` against `&dyn MacroCommand` via the
+//! `edit_dialog_fields`/`apply_edit_dialog_fields` accessors (no
+//! downcasting), `commit` write-back through the command mutex, and
+//! `from_form`/`apply_to_form` Slint wrappers. Window/process dropdown
+//! contents reuse [`window_titles_for_dialog`]/[`process_names_for_dialog`]
+//! from `dialogs_edit1`.
+//!
+//! C#-faithful quirks preserved:
+//! - Every `SaveCommand` stores the control text VERBATIM (no trim);
+//!   only the emptiness check trims. Exceptions: SET CLIPBOARD stores
+//!   `Text.Trim()`/`PromptText.Trim()` and TYPE DATE stores
+//!   `FormatString.Trim()`.
+//! - `EditFileOpenForm` writes `Arguments = null` when the parameters
+//!   box trims to empty — stored here as `""` (the .mcr field is empty
+//!   either way).
+//! - `EditSetClipForm` assigns `Text`, then `PromptForValue` (whose
+//!   setter CLEARS `Text` when enabling), then `PromptText` — the
+//!   engine accessor reproduces that order, so enabling the prompt
+//!   radio discards typed clipboard text exactly like the C#.
+//! - `EditMoveWndForm` radios map onto the stored (swapped)
+//!   `MoveWindowCommand.state`: Maximize->2, Minimize->1, Normal->0 —
+//!   NOT the file `StateCode`.
+//! - `EditTypeEnvirForm_Load` never writes `VarName` back into the
+//!   combo — the C# dialog always opens with an empty field; mirrored
+//!   by [`TypeEnvirDraft::load`].
+//! - The four window-title dialogs (CLOSE/SWITCH/IF WINDOW EXISTS/IF
+//!   WINDOW IN FOCUS) share one field payload; the process dialog has
+//!   its own because `to_line` drops the regex flag (C# quirk).
+//! - `btnTest` (`BaseEditIfForm`) runs `SaveCommand()` then
+//!   `EvaluateCondition()`; a failed save leaves the command unchanged
+//!   and the OLD values are still evaluated — mirrored by the `test_*`
+//!   helpers, which commit best-effort then evaluate the effective
+//!   fields. `EditFileOpenForm`'s "Test launch" likewise runs
+//!   `SaveCommand()` then `ProcessCommand()` regardless of validation.
+//!
+//! internal notes:
+//! - `MessageBox.Show` texts are returned via [`DialogReject::Message`]
+//!   / reported through [`EditDialogHooks::notify`]; the shell owns the
+//!   actual popup (same split as `dialogs_edit1`).
+//! - NumericUpDown fields can't hold invalid text in C#; free text that
+//!   doesn't parse is rejected with [`DialogReject::InvalidNumber`] and
+//!   valid input is truncated toward zero then clamped to the control's
+//!   designer Minimum/Maximum (per-field constants below).
+//! - `ComboBox.Sorted = true` is approximated by the case-insensitive
+//!   sort inside `dialogs_edit1::window_titles_for_dialog` /
+//!   `process_names_for_dialog`.
+//! - `EditMoveWndForm.btnGetWndPos` needs `WinApi.GetHWndByCaption` +
+//!   `GetWindowState` + `GetWndPosition`, which have no `PlatformHost`
+//!   equivalent yet — [`MoveWndDraft::apply_window_probe`] applies the
+//!   result data-side; the shell wires the host query when it lands.
+//!   The dynamic `Get current size from "<45 chars>"` button label is
+//!   [`move_wnd_get_size_text`].
+//! - `EditDialogBase`'s `ok`/`cancel`/`test`/`help` callbacks are NOT
+//!   re-exported on the child component handles (Slint `inherits`), same
+//!   as documented in `dialogs_edit3` — the `.slint` files need the
+//!   `ok-pressed`/`cancel-pressed`/`test-pressed`/`help-pressed`
+//!   forwarding `edit1_*.slint` already has; the shell wires them.
+
+use std::rc::Rc;
+use std::sync::{Arc, MutexGuard};
+
+use openrecorder_engine::command::{EditDialogFields, MacroCommand, SharedCommand};
+use openrecorder_engine::commands_if::{
+    IfFileExistsCommand, IfProcessExistsCommand, IfWindowExistsCommand, IfWindowInFocusCommand,
+};
+use openrecorder_engine::host::PlatformHost;
+use openrecorder_engine::primitives::Rect;
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+
+use crate::dialogs_edit1::{
+    process_names_for_dialog, window_titles_for_dialog, DialogReject, EditDialogHooks,
+};
+/// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
+/// (same C# base form).
+pub use crate::dialogs_edit3::{IF_TEST_ERROR_MESSAGE, IF_TEST_TITLE};
+use crate::{
+    EditCloseWindowForm, EditCopyFileForm, EditDelFileForm, EditFileOpenForm,
+    EditIfFileExistsForm, EditIfProcessForm, EditIfWindowExistsForm, EditIfWndInFocusForm,
+    EditIncrClipForm, EditMoveWndForm, EditSetClipForm, EditSwitchToWindowForm,
+    EditTypeDateForm, EditTypeEnvirForm, EditTypeTextForm,
+};
+
+// ===========================================================================
+// Shared helpers
+// ===========================================================================
+
+/// Lock a `SharedCommand` for dialog load/apply — `None` on a poisoned
+/// mutex (treated like `DialogReject::WrongCommand` by callers).
+pub fn lock_command(
+    cmd: &SharedCommand,
+) -> Option<MutexGuard<'_, dyn MacroCommand + 'static>> {
+    cmd.lock().ok()
+}
+
+/// Report a [`DialogReject`] through the shell-supplied notify hook —
+/// the `MessageBox.Show` of the C# `SaveCommand` validation paths.
+pub fn notify_reject(hooks: &EditDialogHooks, reject: &DialogReject) {
+    let Some(notify) = &hooks.notify else {
+        return;
+    };
+    let msg = match reject {
+        DialogReject::Message(m) => (*m).to_string(),
+        DialogReject::InvalidNumber(field) => {
+            format!("Invalid number in \"{field}\".")
+        }
+        DialogReject::WrongCommand => "This command can't be edited.".to_string(),
+    };
+    notify(msg);
+}
+
+/// `ComboBox`/`ListBox` item model for the `in`-only `window-titles` /
+/// `process-names` / `env-names` properties.
+pub fn string_model(items: Vec<String>) -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from(
+        items.into_iter().map(SharedString::from).collect::<Vec<_>>(),
+    ))
+}
+
+/// Environment variable names for `EditTypeEnvirForm`'s sorted combo —
+/// the C# `Environment.GetEnvironmentVariables().Keys` +
+/// `ComboBox.Sorted`. Non-UTF8 names are skipped (the C# `string` keys
+/// can't be non-Unicode anyway).
+pub fn env_var_names() -> Vec<String> {
+    let mut names: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .collect();
+    sort_case_insensitive(&mut names);
+    names
+}
+
+/// Same approximation `dialogs_edit1` uses for `ComboBox.Sorted` —
+/// case-insensitive primary, ordinal tie-break.
+fn sort_case_insensitive(items: &mut [String]) {
+    items.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+}
+
+/// Verbatim `MessageBox.Show` texts (the C# `SaveCommand` error arms).
+pub const INVALID_PATH_MESSAGE: &str = "Enter a valid path please";
+pub const INVALID_WINDOW_TITLE_MESSAGE: &str = "Enter a window title please";
+pub const INVALID_PROCESS_NAME_MESSAGE: &str = "Enter a process name please";
+pub const INVALID_TEXT_MESSAGE: &str = "Enter some text please";
+pub const INVALID_CLIP_TEXT_MESSAGE: &str = "Enter valid text please";
+pub const INVALID_VALUE_MESSAGE: &str = "Enter a valid value please";
+pub const INVALID_SIZE_MESSAGE: &str = "Enter a valid width/height please";
+
+/// `bool.ToString()` for the Test result box.
+pub fn if_test_result_text(ok: bool) -> &'static str {
+    if ok {
+        "True"
+    } else {
+        "False"
+    }
+}
+
+/// Report a `btnTest_Click` outcome through `hooks.notify` — the C#
+/// `MessageBox.Show(result.ToString(), "Testing the IF-command")`
+/// success arm (`Some`) and the `catch` arm's error text (`None`, e.g.
+/// a non-IF command reaching the helper).
+pub fn notify_if_test(hooks: &Edit2DialogHooks, result: Option<bool>) {
+    let Some(notify) = &hooks.notify else {
+        return;
+    };
+    match result {
+        Some(ok) => notify(if_test_result_text(ok).to_string()),
+        None => notify(IF_TEST_ERROR_MESSAGE.to_string()),
+    }
+}
+
+/// `btnGetWndPos.Text` rebuild on `cmbWindows_SelectedIndexChanged`:
+/// `Get current size from "<first 45 chars of the title>"`.
+pub fn move_wnd_get_size_text(title: &str) -> String {
+    let head: String = title.chars().take(45).collect();
+    format!("Get current size from \"{head}\"")
+}
+
+// ===========================================================================
+// NumericUpDown read-back (free-text port)
+// ===========================================================================
+
+/// Parse a NumericUpDown-equivalent field: decimals allowed (the C#
+/// `(int)` casts truncate toward zero), unparseable -> `InvalidNumber`.
+fn parse_num(text: &str, field: &'static str) -> Result<f64, DialogReject> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err(DialogReject::InvalidNumber(field));
+    }
+    t.parse::<f64>()
+        .map_err(|_| DialogReject::InvalidNumber(field))
+}
+
+/// `numX.Value` semantics: truncate to integer, clamp to the control's
+/// Minimum/Maximum.
+fn updown_i32(text: &str, min: i32, max: i32, field: &'static str) -> Result<i32, DialogReject> {
+    Ok(parse_num(text, field)?.trunc().clamp(min as f64, max as f64) as i32)
+}
+
+/// EditMoveWndForm numX/numY/numWidth/numHeight designer range 0..=10000.
+const MOVE_WND_COORD_MAX: i32 = 10_000;
+/// EditIncrClipForm nValue Minimum=-100000 / Maximum=100000.
+const INCR_CLIP_MIN: i32 = -100_000;
+const INCR_CLIP_MAX: i32 = 100_000;
+
+/// `.slint` `window-state` radio codes used by [`MoveWndDraft`]:
+/// 0 maximize, 1 minimize, 2 normal.
+const SLINT_STATE_MAXIMIZE: i32 = 0;
+const SLINT_STATE_MINIMIZE: i32 = 1;
+const SLINT_STATE_NORMAL: i32 = 2;
+
+/// Stored `MoveWindowCommand.state` -> dialog radio (C#
+/// `EditMoveWndForm_Load`: 2->Maximize, 1->Minimize, else Normal).
+fn stored_state_to_dialog(state: i32) -> i32 {
+    match state {
+        2 => SLINT_STATE_MAXIMIZE,
+        1 => SLINT_STATE_MINIMIZE,
+        _ => SLINT_STATE_NORMAL,
+    }
+}
+
+/// Dialog radio -> stored `MoveWindowCommand.state` (C#
+/// `SaveCommand`: Maximize->2, Minimize->1, Normal->0).
+fn dialog_state_to_stored(state: i32) -> i32 {
+    match state {
+        SLINT_STATE_MAXIMIZE => 2,
+        SLINT_STATE_MINIMIZE => 1,
+        _ => 0,
+    }
+}
+
+/// `btnGetWndPos_Click` result shape: the C# maps `FormWindowState`
+/// (0 normal, 1 minimized, 2 maximized — same codes as the stored
+/// `state`) onto the radios; `GetWndPosition` + `LoadTextboxesFromRect`
+/// run ONLY for Normal — maximized/minimized return early and leave
+/// X/Y/W/H untouched. Data-side only until `PlatformHost` grows a
+/// by-caption window query (see module internal notes).
+pub fn move_wnd_probe(state: i32, rect: Rect) -> MoveWndProbe {
+    MoveWndProbe {
+        window_state: stored_state_to_dialog(state),
+        rect,
+    }
+}
+
+/// Result of [`move_wnd_probe`] — ready to feed [`MoveWndDraft::apply_window_probe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveWndProbe {
+    /// `.slint` `window-state` radio code.
+    pub window_state: i32,
+    /// Window rect as edges (`Rect.X/Y` are left/top); applied only
+    /// when `window_state` is Normal, like the C# early returns.
+    pub rect: Rect,
+}
+
+// ===========================================================================
+// OPEN FILE — EditFileOpenForm / FileOpenCommand
+// ===========================================================================
+
+/// `EditFileOpenForm` field state — mirrors the `.slint` in-out props.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileOpenDraft {
+    pub path_text: String,
+    pub parameters_text: String,
+    pub run_as_admin: bool,
+}
+
+impl FileOpenDraft {
+    /// `EditFileOpenForm_Load`.
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::FileOpen(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            path_text: f.filename,
+            parameters_text: f.arguments,
+            run_as_admin: f.run_as_administrator,
+        })
+    }
+
+    /// `SaveCommand` — blank path is rejected; parameters trim-empty
+    /// becomes `""` (the C# `null`, identical on disk and to the host).
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::FileOpen(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.path_text.trim().is_empty() {
+            return Err(DialogReject::Message(INVALID_PATH_MESSAGE));
+        }
+        let arguments = if self.parameters_text.trim().is_empty() {
+            String::new()
+        } else {
+            self.parameters_text.clone()
+        };
+        cmd.apply_edit_dialog_fields(&EditDialogFields::FileOpen(
+            openrecorder_engine::command::FileOpenDialogFields {
+                filename: self.path_text.clone(),
+                arguments,
+                run_as_administrator: self.run_as_admin,
+            },
+        ));
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex (the OK handler path).
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    /// `btnTest_Click` "Test launch": `SaveCommand()` then
+    /// `ProcessCommand()` — which only calls `host.open_file`. A failed
+    /// save leaves the command untouched and the STORED values launch,
+    /// exactly like the C#.
+    pub fn test_launch(
+        &self,
+        cmd: &SharedCommand,
+        host: &dyn PlatformHost,
+        hooks: &Edit2DialogHooks,
+    ) -> Option<()> {
+        let mut guard = lock_command(cmd)?;
+        if let Err(reject) = self.apply(&mut *guard) {
+            notify_reject(&hooks.as_edit1_hooks(), &reject);
+        }
+        let EditDialogFields::FileOpen(f) = guard.edit_dialog_fields()? else {
+            return None;
+        };
+        host.open_file(&f.filename, &f.arguments, f.run_as_administrator);
+        Some(())
+    }
+
+    pub fn from_form(form: &EditFileOpenForm) -> Self {
+        Self {
+            path_text: form.get_path_text().to_string(),
+            parameters_text: form.get_parameters_text().to_string(),
+            run_as_admin: form.get_run_as_admin(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditFileOpenForm) {
+        form.set_path_text(self.path_text.as_str().into());
+        form.set_parameters_text(self.parameters_text.as_str().into());
+        form.set_run_as_admin(self.run_as_admin);
+    }
+}
+
+// ===========================================================================
+// COPY FILE — EditCopyFileForm / CopyFileCommand
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CopyFileDraft {
+    pub from_text: String,
+    pub to_text: String,
+}
+
+impl CopyFileDraft {
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::CopyFile(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            from_text: f.from_filename,
+            to_text: f.to_filename,
+        })
+    }
+
+    /// `SaveCommand` — From checked before To; both store verbatim.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::CopyFile(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.from_text.trim().is_empty() {
+            return Err(DialogReject::Message(INVALID_PATH_MESSAGE));
+        }
+        if self.to_text.trim().is_empty() {
+            return Err(DialogReject::Message(INVALID_PATH_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::CopyFile(
+            openrecorder_engine::command::CopyFileDialogFields {
+                from_filename: self.from_text.clone(),
+                to_filename: self.to_text.clone(),
+            },
+        ));
+        Ok(())
+    }
+
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditCopyFileForm) -> Self {
+        Self {
+            from_text: form.get_from_text().to_string(),
+            to_text: form.get_to_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditCopyFileForm) {
+        form.set_from_text(self.from_text.as_str().into());
+        form.set_to_text(self.to_text.as_str().into());
+    }
+}
+
+// ===========================================================================
+// DELETE FILE — EditDelFileForm / DeleteFileCommand
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DelFileDraft {
+    pub path_text: String,
+}
+
+impl DelFileDraft {
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::FilePath(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            path_text: f.filename,
+        })
+    }
+
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::FilePath(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.path_text.trim().is_empty() {
+            return Err(DialogReject::Message(INVALID_PATH_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::FilePath(
+            openrecorder_engine::command::FilePathDialogFields {
+                filename: self.path_text.clone(),
+            },
+        ));
+        Ok(())
+    }
+
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditDelFileForm) -> Self {
+        Self {
+            path_text: form.get_path_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditDelFileForm) {
+        form.set_path_text(self.path_text.as_str().into());
+    }
+}
+
+// ===========================================================================
+// IF FILE EXISTS — EditIfFileExistsForm / IfFileExistsCommand
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IfFileExistsDraft {
+    pub path_text: String,
+}
+
+impl IfFileExistsDraft {
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::FilePath(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            path_text: f.filename,
+        })
+    }
+
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::FilePath(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.path_text.trim().is_empty() {
+            return Err(DialogReject::Message(INVALID_PATH_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::FilePath(
+            openrecorder_engine::command::FilePathDialogFields {
+                filename: self.path_text.clone(),
+            },
+        ));
+        Ok(())
+    }
+
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    /// `btnTest_Click`: `SaveCommand()` (validation failures are
+    /// reported via `hooks.notify` and leave the command unchanged) then
+    /// `EvaluateCondition()` on the effective fields. `None` when the
+    /// command isn't an IF FILE EXISTS.
+    pub fn test(
+        &self,
+        cmd: &SharedCommand,
+        host: &dyn PlatformHost,
+        hooks: &Edit2DialogHooks,
+    ) -> Option<bool> {
+        let mut guard = lock_command(cmd)?;
+        if let Err(reject) = self.apply(&mut *guard) {
+            notify_reject(&hooks.as_edit1_hooks(), &reject);
+        }
+        let EditDialogFields::FilePath(f) = guard.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(
+            IfFileExistsCommand {
+                filename: f.filename,
+            }
+            .eval_condition(host),
+        )
+    }
+
+    pub fn from_form(form: &EditIfFileExistsForm) -> Self {
+        Self {
+            path_text: form.get_path_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditIfFileExistsForm) {
+        form.set_path_text(self.path_text.as_str().into());
+    }
+}
+
+// ===========================================================================
+// Window-title dialogs — EditCloseWindowForm, EditSwitchToWindowForm,
+// EditIfWindowExistsForm, EditIfWndInFocusForm
+// ===========================================================================
+//
+// All four C# forms are identical in shape (editable caption combo +
+// regex checkbox + refresh) and store `Text` verbatim after a trim
+// check; they share the `WindowCaption` field payload. The draft keeps
+// per-command `load`/`apply`/`test` entry points named after each form.
+
+/// Shared field state of the four window-title dialogs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WindowTitleDraft {
+    pub window_title_text: String,
+    pub treat_as_regex: bool,
+}
+
+impl WindowTitleDraft {
+    /// `*_Load` — any of the four caption commands.
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::WindowCaption(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            window_title_text: f.window_caption,
+            treat_as_regex: f.treat_as_regex,
+        })
+    }
+
+    /// `SaveCommand` — blank title rejected; caption stored verbatim.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::WindowCaption(_))
+        ) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.window_title_text.trim().is_empty() {
+            return Err(DialogReject::Message(INVALID_WINDOW_TITLE_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::WindowCaption(
+            openrecorder_engine::command::WindowCaptionDialogFields {
+                window_caption: self.window_title_text.clone(),
+                treat_as_regex: self.treat_as_regex,
+            },
+        ));
+        Ok(())
+    }
+
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    /// `btnTest_Click` for `EditIfWindowExistsForm` — `SaveCommand()`
+    /// then `EvaluateCondition()` on the effective fields (see
+    /// [`IfFileExistsDraft::test`]). `None` for non-caption commands.
+    pub fn test_if_window_exists(
+        &self,
+        cmd: &SharedCommand,
+        host: &dyn PlatformHost,
+        hooks: &Edit2DialogHooks,
+    ) -> Option<bool> {
+        let mut guard = lock_command(cmd)?;
+        if let Err(reject) = self.apply(&mut *guard) {
+            notify_reject(&hooks.as_edit1_hooks(), &reject);
+        }
+        let f = match guard.edit_dialog_fields()? {
+            EditDialogFields::WindowCaption(f) => f,
+            _ => return None,
+        };
+        Some(
+            IfWindowExistsCommand {
+                window_name: f.window_caption,
+                treat_as_regex: f.treat_as_regex,
+            }
+            .eval_condition(host),
+        )
+    }
+
+    /// `btnTest_Click` for `EditIfWndInFocusForm`.
+    pub fn test_if_wnd_in_focus(
+        &self,
+        cmd: &SharedCommand,
+        host: &dyn PlatformHost,
+        hooks: &Edit2DialogHooks,
+    ) -> Option<bool> {
+        let mut guard = lock_command(cmd)?;
+        if let Err(reject) = self.apply(&mut *guard) {
+            notify_reject(&hooks.as_edit1_hooks(), &reject);
+        }
+        let f = match guard.edit_dialog_fields()? {
+            EditDialogFields::WindowCaption(f) => f,
+            _ => return None,
+        };
+        Some(
+            IfWindowInFocusCommand {
+                window_name: f.window_caption,
+                treat_as_regex: f.treat_as_regex,
+            }
+            .eval_condition(host),
+        )
+    }
+
+    // -- per-form Slint mapping -------------------------------------------
+
+    pub fn from_close_window_form(form: &EditCloseWindowForm) -> Self {
+        Self {
+            window_title_text: form.get_window_title_text().to_string(),
+            treat_as_regex: form.get_treat_as_regex(),
+        }
+    }
+
+    pub fn apply_to_close_window_form(&self, form: &EditCloseWindowForm) {
+        form.set_window_title_text(self.window_title_text.as_str().into());
+        form.set_treat_as_regex(self.treat_as_regex);
+    }
+
+    pub fn from_switch_to_window_form(form: &EditSwitchToWindowForm) -> Self {
+        Self {
+            window_title_text: form.get_window_title_text().to_string(),
+            treat_as_regex: form.get_treat_as_regex(),
+        }
+    }
+
+    pub fn apply_to_switch_to_window_form(&self, form: &EditSwitchToWindowForm) {
+        form.set_window_title_text(self.window_title_text.as_str().into());
+        form.set_treat_as_regex(self.treat_as_regex);
+    }
+
+    pub fn from_if_window_exists_form(form: &EditIfWindowExistsForm) -> Self {
+        Self {
+            window_title_text: form.get_window_title_text().to_string(),
+            treat_as_regex: form.get_treat_as_regex(),
+        }
+    }
+
+    pub fn apply_to_if_window_exists_form(&self, form: &EditIfWindowExistsForm) {
+        form.set_window_title_text(self.window_title_text.as_str().into());
+        form.set_treat_as_regex(self.treat_as_regex);
+    }
+
+    pub fn from_if_wnd_in_focus_form(form: &EditIfWndInFocusForm) -> Self {
+        Self {
+            window_title_text: form.get_window_title_text().to_string(),
+            treat_as_regex: form.get_treat_as_regex(),
+        }
+    }
+
+    pub fn apply_to_if_wnd_in_focus_form(&self, form: &EditIfWndInFocusForm) {
+        form.set_window_title_text(self.window_title_text.as_str().into());
+        form.set_treat_as_regex(self.treat_as_regex);
+    }
+}
+
+// ===========================================================================
+// MOVE WINDOW — EditMoveWndForm / MoveWindowCommand
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MoveWndDraft {
+    pub window_title_text: String,
+    pub treat_as_regex: bool,
+    /// `.slint` `window-state`: 0 maximize, 1 minimize, 2 normal.
+    pub window_state: i32,
+    pub x_text: String,
+    pub y_text: String,
+    pub width_text: String,
+    pub height_text: String,
+}
+
+impl MoveWndDraft {
+    /// `EditMoveWndForm_Load` — rect edges become `numX/Y/Width/Height`
+    /// (`Rect.X`=left, `Rect.Y`=top); state maps stored->radio.
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::MoveWindow(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            window_title_text: f.window_caption,
+            treat_as_regex: f.treat_as_regex,
+            window_state: stored_state_to_dialog(f.state),
+            x_text: f.rect.left.to_string(),
+            y_text: f.rect.top.to_string(),
+            width_text: f.rect.width().to_string(),
+            height_text: f.rect.height().to_string(),
+        })
+    }
+
+    /// `SaveCommand` — title check, then (Normal only) non-zero
+    /// width/height; numbers are truncated/clamped like the
+    /// NumericUpDowns; `Rect.FromSize(x, y, w, h)` becomes edges.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::MoveWindow(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.window_title_text.trim().is_empty() {
+            return Err(DialogReject::Message(INVALID_WINDOW_TITLE_MESSAGE));
+        }
+        let x = updown_i32(&self.x_text, 0, MOVE_WND_COORD_MAX, "X")?;
+        let y = updown_i32(&self.y_text, 0, MOVE_WND_COORD_MAX, "Y")?;
+        let w = updown_i32(&self.width_text, 0, MOVE_WND_COORD_MAX, "Width")?;
+        let h = updown_i32(&self.height_text, 0, MOVE_WND_COORD_MAX, "Height")?;
+        if self.window_state == SLINT_STATE_NORMAL && (w == 0 || h == 0) {
+            return Err(DialogReject::Message(INVALID_SIZE_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::MoveWindow(
+            openrecorder_engine::command::MoveWindowDialogFields {
+                window_caption: self.window_title_text.clone(),
+                treat_as_regex: self.treat_as_regex,
+                state: dialog_state_to_stored(self.window_state),
+                rect: Rect::new(x, y, x + w, y + h),
+            },
+        ));
+        Ok(())
+    }
+
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    /// `btnGetWndPos_Click` result application — radio always, rect
+    /// fields only for Normal (the C# `return`s before
+    /// `LoadTextboxesFromRect` for Maximize/Minimize).
+    pub fn apply_window_probe(&mut self, probe: MoveWndProbe) {
+        self.window_state = probe.window_state;
+        if probe.window_state != SLINT_STATE_NORMAL {
+            return;
+        }
+        self.x_text = probe.rect.left.to_string();
+        self.y_text = probe.rect.top.to_string();
+        self.width_text = probe.rect.width().to_string();
+        self.height_text = probe.rect.height().to_string();
+    }
+
+    pub fn from_form(form: &EditMoveWndForm) -> Self {
+        Self {
+            window_title_text: form.get_window_title_text().to_string(),
+            treat_as_regex: form.get_treat_as_regex(),
+            window_state: form.get_window_state(),
+            x_text: form.get_x_text().to_string(),
+            y_text: form.get_y_text().to_string(),
+            width_text: form.get_width_text().to_string(),
+            height_text: form.get_height_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditMoveWndForm) {
+        form.set_window_title_text(self.window_title_text.as_str().into());
+        form.set_treat_as_regex(self.treat_as_regex);
+        form.set_window_state(self.window_state);
+        form.set_x_text(self.x_text.as_str().into());
+        form.set_y_text(self.y_text.as_str().into());
+        form.set_width_text(self.width_text.as_str().into());
+        form.set_height_text(self.height_text.as_str().into());
+        // `btnGetWndPos` caption follows the combo text (Left 45).
+        form.set_get_size_text(
+            move_wnd_get_size_text(&self.window_title_text)
+                .as_str()
+                .into(),
+        );
+    }
+}
+
+// ===========================================================================
+// IF PROCESS EXISTS — EditIfProcessForm / IfProcessExistsCommand
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IfProcessDraft {
+    pub process_name_text: String,
+    pub treat_as_regex: bool,
+}
+
+impl IfProcessDraft {
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::ProcessName(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            process_name_text: f.process_name,
+            treat_as_regex: f.treat_as_regex,
+        })
+    }
+
+    /// `SaveCommand` — blank name rejected; stored verbatim.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::ProcessName(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.process_name_text.trim().is_empty() {
+            return Err(DialogReject::Message(INVALID_PROCESS_NAME_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::ProcessName(
+            openrecorder_engine::command::ProcessNameDialogFields {
+                process_name: self.process_name_text.clone(),
+                treat_as_regex: self.treat_as_regex,
+            },
+        ));
+        Ok(())
+    }
+
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    /// `btnTest_Click` — see [`IfFileExistsDraft::test`].
+    pub fn test(
+        &self,
+        cmd: &SharedCommand,
+        host: &dyn PlatformHost,
+        hooks: &Edit2DialogHooks,
+    ) -> Option<bool> {
+        let mut guard = lock_command(cmd)?;
+        if let Err(reject) = self.apply(&mut *guard) {
+            notify_reject(&hooks.as_edit1_hooks(), &reject);
+        }
+        let EditDialogFields::ProcessName(f) = guard.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(
+            IfProcessExistsCommand {
+                process_name: f.process_name,
+                treat_as_regex: f.treat_as_regex,
+            }
+            .eval_condition(host),
+        )
+    }
+
+    pub fn from_form(form: &EditIfProcessForm) -> Self {
+        Self {
+            process_name_text: form.get_process_name_text().to_string(),
+            treat_as_regex: form.get_treat_as_regex(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditIfProcessForm) {
+        form.set_process_name_text(self.process_name_text.as_str().into());
+        form.set_treat_as_regex(self.treat_as_regex);
+    }
+}
+
+// ===========================================================================
+// SET CLIPBOARD — EditSetClipForm / SetClipboardCommand
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetClipDraft {
+    pub clip_text: String,
+    pub prompt_for_value: bool,
+    pub prompt_text: String,
+}
+
+impl SetClipDraft {
+    /// `EditSetClipForm_Load` — raw values (C# does not trim on load).
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::SetClipboard(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            clip_text: f.text,
+            prompt_for_value: f.prompt_for_value,
+            prompt_text: f.prompt_text,
+        })
+    }
+
+    /// `SaveCommand` — blank clip text is only an error when NOT
+    /// prompting; stored text/prompt are trimmed; the engine accessor
+    /// reproduces the `PromptForValue`-clears-`Text` ordering.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::SetClipboard(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.clip_text.trim().is_empty() && !self.prompt_for_value {
+            return Err(DialogReject::Message(INVALID_CLIP_TEXT_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::SetClipboard(
+            openrecorder_engine::command::SetClipboardDialogFields {
+                text: self.clip_text.trim().to_string(),
+                prompt_for_value: self.prompt_for_value,
+                prompt_text: self.prompt_text.trim().to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditSetClipForm) -> Self {
+        Self {
+            clip_text: form.get_clip_text().to_string(),
+            prompt_for_value: form.get_prompt_for_value(),
+            prompt_text: form.get_prompt_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditSetClipForm) {
+        form.set_clip_text(self.clip_text.as_str().into());
+        form.set_prompt_for_value(self.prompt_for_value);
+        form.set_prompt_text(self.prompt_text.as_str().into());
+    }
+}
+
+// ===========================================================================
+// INCREMENT CLIPBOARD — EditIncrClipForm / IncrementClipboardCommand
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IncrClipDraft {
+    pub value_text: String,
+}
+
+impl IncrClipDraft {
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::IncrementClipboard(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            value_text: f.value.to_string(),
+        })
+    }
+
+    /// `SaveCommand` — `nValue.Value == 0` rejected; the NumericUpDown
+    /// range -100000..=100000 is applied via clamp.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::IncrementClipboard(_))
+        ) {
+            return Err(DialogReject::WrongCommand);
+        }
+        let value = updown_i32(&self.value_text, INCR_CLIP_MIN, INCR_CLIP_MAX, "Value")?;
+        if value == 0 {
+            return Err(DialogReject::Message(INVALID_VALUE_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::IncrementClipboard(
+            openrecorder_engine::command::IncrementClipboardDialogFields { value },
+        ));
+        Ok(())
+    }
+
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditIncrClipForm) -> Self {
+        Self {
+            value_text: form.get_value_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditIncrClipForm) {
+        form.set_value_text(self.value_text.as_str().into());
+    }
+}
+
+// ===========================================================================
+// TYPE TEXT — EditTypeTextForm / TypeTextCommand
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TypeTextDraft {
+    pub text_value: String,
+}
+
+impl TypeTextDraft {
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::PlainText(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self { text_value: f.text })
+    }
+
+    /// `SaveCommand` — blank rejected; text stored VERBATIM (no trim).
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::PlainText(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.text_value.trim().is_empty() {
+            return Err(DialogReject::Message(INVALID_TEXT_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
+            openrecorder_engine::command::PlainTextDialogFields {
+                text: self.text_value.clone(),
+            },
+        ));
+        Ok(())
+    }
+
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditTypeTextForm) -> Self {
+        Self {
+            text_value: form.get_text_value().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditTypeTextForm) {
+        form.set_text_value(self.text_value.as_str().into());
+    }
+}
+
+// ===========================================================================
+// TYPE DATE — EditTypeDateForm / TypeDateCommand
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TypeDateDraft {
+    pub format_text: String,
+}
+
+impl TypeDateDraft {
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::PlainText(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            format_text: f.text,
+        })
+    }
+
+    /// `SaveCommand` — blank rejected; `FormatString` stored TRIMMED
+    /// (the one text command that trims on save).
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::PlainText(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.format_text.trim().is_empty() {
+            return Err(DialogReject::Message(INVALID_TEXT_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
+            openrecorder_engine::command::PlainTextDialogFields {
+                text: self.format_text.trim().to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditTypeDateForm) -> Self {
+        Self {
+            format_text: form.get_format_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditTypeDateForm) {
+        form.set_format_text(self.format_text.as_str().into());
+    }
+}
+
+// ===========================================================================
+// TYPE ENVIRONMENT — EditTypeEnvirForm / TypeEnvironmentCommand
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TypeEnvirDraft {
+    pub var_name_text: String,
+}
+
+impl TypeEnvirDraft {
+    /// `EditTypeEnvirForm_Load` — C# quirk: the Load handler fills the
+    /// combo but NEVER writes `VarName` back into it, so the dialog
+    /// always opens with an empty field (the stored name is only
+    /// re-saved if the user picks/types one again).
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::PlainText(_))) {
+            return None;
+        }
+        Some(Self::default())
+    }
+
+    /// `SaveCommand` — blank rejected; `VarName` stored VERBATIM.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::PlainText(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.var_name_text.trim().is_empty() {
+            return Err(DialogReject::Message(INVALID_TEXT_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
+            openrecorder_engine::command::PlainTextDialogFields {
+                text: self.var_name_text.clone(),
+            },
+        ));
+        Ok(())
+    }
+
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditTypeEnvirForm) -> Self {
+        Self {
+            var_name_text: form.get_var_name_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditTypeEnvirForm) {
+        form.set_var_name_text(self.var_name_text.as_str().into());
+    }
+}
+
+// ===========================================================================
+// open_edit2_* — instantiate + populate + wire + show lifecycle
+// ===========================================================================
+//
+// Each returns `Ok(Some(form))` with the shown component handle once the
+// window is up, `Ok(None)` when the command isn't the matching editable
+// type (the C# `ShowDialog` never opens — the shell treats it as
+// Cancelled). The handle is returned rather than closed over an
+// `on_closed` callback because the `.slint` files do not yet forward the
+// `EditDialogBase` `ok`/`cancel`/`test`/`help` callbacks (see the module
+// internal notes) — the shell attaches `on_ok_pressed`/`on_cancel_pressed`/
+// `on_test_pressed`/`on_help_pressed` itself once the forwarders land,
+// reusing the `*Draft::from_form`/`apply`/`commit`/`test_*` helpers here.
+//
+// What IS wired now: every dialog-specific callback the `.slint` files
+// actually declare — `browse-*` file pickers, `refresh-list` window/
+// process dropdowns, `get-size` (MOVE WINDOW) and `test-launch`
+// (OPEN FILE) — plus the `in`-only list models.
+
+/// Which browse button fired — the C# `OpenFileDialog`/`SaveFileDialog`
+/// selection per field. `CopyFileTo` is the only save-dialog target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowseTarget {
+    /// `EditFileOpenForm.btnBrowse`.
+    FileOpenPath,
+    /// `EditCopyFileForm.btnBrowseFrom`.
+    CopyFileFrom,
+    /// `EditCopyFileForm.btnBrowseTo`.
+    CopyFileTo,
+    /// `EditDelFileForm.btnBrowse`.
+    DelFilePath,
+    /// `EditIfFileExistsForm.btnBrowse`.
+    IfFileExistsPath,
+}
+
+/// Side-effects the shell supplies for the batch-2 dialogs that have no
+/// `PlatformHost`/`EditDialogHooks` equivalent. `None` fields are no-ops.
+#[derive(Clone, Default)]
+pub struct Edit2DialogHooks {
+    /// `MessageBox.Show(text)` — validation errors surfaced through the
+    /// `test_*`/`test_launch` helpers (same role as
+    /// [`EditDialogHooks::notify`]).
+    pub notify: Option<Rc<dyn Fn(String)>>,
+    /// The browse-button file picker (`OpenFileDialog`/`SaveFileDialog`
+    /// in C#). `Some(path)` fills the matching text field; `None` leaves
+    /// it untouched (picker cancelled).
+    pub pick_file: Option<Rc<dyn Fn(BrowseTarget) -> Option<String>>>,
+    /// `EditMoveWndForm.btnGetWndPos` — resolves the window caption to
+    /// its state + rect (the C# `WinApi.GetHWndByCaption` +
+    /// `GetWindowState` + `GetWndPosition` chain, which has no
+    /// `PlatformHost` equivalent yet). `None` leaves the fields alone.
+    pub window_probe: Option<Rc<dyn Fn(&str) -> Option<MoveWndProbe>>>,
+}
+
+impl Edit2DialogHooks {
+    /// Bridge to the batch-1 [`EditDialogHooks`] shape used by
+    /// [`FileOpenDraft::test_launch`].
+    fn as_edit1_hooks(&self) -> EditDialogHooks {
+        EditDialogHooks {
+            notify: self.notify.clone(),
+            hide_recorder: None,
+        }
+    }
+}
+
+/// Run the `pick_file` hook for `target` and, on `Some(path)`, write it
+/// into the matching form field. A `None` pick (dialog cancelled) or a
+/// missing hook leaves the field untouched.
+fn apply_browse<C, F>(
+    form_weak: &slint::Weak<C>,
+    hooks: &Edit2DialogHooks,
+    target: BrowseTarget,
+    set_text: F,
+) where
+    C: slint::ComponentHandle,
+    F: FnOnce(&C, &str),
+{
+    let Some(pick) = &hooks.pick_file else {
+        return;
+    };
+    let Some(path) = pick(target) else {
+        return;
+    };
+    if let Some(f) = form_weak.upgrade() {
+        set_text(&f, &path);
+    }
+}
+
+/// `OPEN FILE` — `EditFileOpenForm`. `host` backs the "Test launch"
+/// button (`btnTest` -> `SaveCommand` + `ProcessCommand`).
+pub fn open_edit_file_open(
+    cmd: &SharedCommand,
+    host: &Arc<dyn PlatformHost>,
+    hooks: Edit2DialogHooks,
+) -> Result<Option<EditFileOpenForm>, slint::PlatformError> {
+    let draft = match lock_command(cmd).and_then(|c| FileOpenDraft::load(&*c)) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let form = EditFileOpenForm::new()?;
+    draft.apply_to_form(&form);
+    {
+        let weak = form.as_weak();
+        let hooks = hooks.clone();
+        form.on_browse_file(move || {
+            apply_browse(&weak, &hooks, BrowseTarget::FileOpenPath, |f, p| {
+                f.set_path_text(p.into());
+            });
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let cmd = cmd.clone();
+        let host = host.clone();
+        let hooks2 = hooks.clone();
+        form.on_test_launch(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            FileOpenDraft::from_form(&f).test_launch(&cmd, &*host, &hooks2);
+        });
+    }
+    form.show()?;
+    Ok(Some(form))
+}
+
+/// `COPY FILE` — `EditCopyFileForm`.
+pub fn open_edit_copy_file(
+    cmd: &SharedCommand,
+    hooks: Edit2DialogHooks,
+) -> Result<Option<EditCopyFileForm>, slint::PlatformError> {
+    let draft = match lock_command(cmd).and_then(|c| CopyFileDraft::load(&*c)) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let form = EditCopyFileForm::new()?;
+    draft.apply_to_form(&form);
+    {
+        let weak = form.as_weak();
+        let hooks = hooks.clone();
+        form.on_browse_from(move || {
+            apply_browse(&weak, &hooks, BrowseTarget::CopyFileFrom, |f, p| {
+                f.set_from_text(p.into());
+            });
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let hooks = hooks.clone();
+        form.on_browse_to(move || {
+            apply_browse(&weak, &hooks, BrowseTarget::CopyFileTo, |f, p| {
+                f.set_to_text(p.into());
+            });
+        });
+    }
+    form.show()?;
+    Ok(Some(form))
+}
+
+/// `DELETE FILE` — `EditDelFileForm`.
+pub fn open_edit_del_file(
+    cmd: &SharedCommand,
+    hooks: Edit2DialogHooks,
+) -> Result<Option<EditDelFileForm>, slint::PlatformError> {
+    let draft = match lock_command(cmd).and_then(|c| DelFileDraft::load(&*c)) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let form = EditDelFileForm::new()?;
+    draft.apply_to_form(&form);
+    {
+        let weak = form.as_weak();
+        let hooks = hooks.clone();
+        form.on_browse_file(move || {
+            apply_browse(&weak, &hooks, BrowseTarget::DelFilePath, |f, p| {
+                f.set_path_text(p.into());
+            });
+        });
+    }
+    form.show()?;
+    Ok(Some(form))
+}
+
+/// `IF FILE EXISTS` — `EditIfFileExistsForm`.
+pub fn open_edit_if_file_exists(
+    cmd: &SharedCommand,
+    hooks: Edit2DialogHooks,
+) -> Result<Option<EditIfFileExistsForm>, slint::PlatformError> {
+    let draft = match lock_command(cmd).and_then(|c| IfFileExistsDraft::load(&*c)) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let form = EditIfFileExistsForm::new()?;
+    draft.apply_to_form(&form);
+    {
+        let weak = form.as_weak();
+        let hooks = hooks.clone();
+        form.on_browse_file(move || {
+            apply_browse(&weak, &hooks, BrowseTarget::IfFileExistsPath, |f, p| {
+                f.set_path_text(p.into());
+            });
+        });
+    }
+    form.show()?;
+    Ok(Some(form))
+}
+
+// -- window-title dialogs (CLOSE / SWITCH / IF WINDOW EXISTS / IN FOCUS) --
+//
+// All four share `WindowTitleDraft`, the `window-titles` model and the
+// `refresh-list` callback; only the component type and per-form
+// `from_*`/`apply_to_*` names differ.
+
+/// `CLOSE WINDOW` — `EditCloseWindowForm`.
+pub fn open_edit_close_window(
+    cmd: &SharedCommand,
+    host: &Arc<dyn PlatformHost>,
+    hooks: Edit2DialogHooks,
+) -> Result<Option<EditCloseWindowForm>, slint::PlatformError> {
+    let draft = match lock_command(cmd).and_then(|c| WindowTitleDraft::load(&*c)) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let form = EditCloseWindowForm::new()?;
+    draft.apply_to_close_window_form(&form);
+    form.set_window_titles(string_model(window_titles_for_dialog(&**host)));
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_refresh_list(move || {
+            if let Some(f) = weak.upgrade() {
+                f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+            }
+        });
+    }
+    let _ = hooks;
+    form.show()?;
+    Ok(Some(form))
+}
+
+/// `SWITCH TO WINDOW` — `EditSwitchToWindowForm`.
+pub fn open_edit_switch_to_window(
+    cmd: &SharedCommand,
+    host: &Arc<dyn PlatformHost>,
+    hooks: Edit2DialogHooks,
+) -> Result<Option<EditSwitchToWindowForm>, slint::PlatformError> {
+    let draft = match lock_command(cmd).and_then(|c| WindowTitleDraft::load(&*c)) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let form = EditSwitchToWindowForm::new()?;
+    draft.apply_to_switch_to_window_form(&form);
+    form.set_window_titles(string_model(window_titles_for_dialog(&**host)));
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_refresh_list(move || {
+            if let Some(f) = weak.upgrade() {
+                f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+            }
+        });
+    }
+    let _ = hooks;
+    form.show()?;
+    Ok(Some(form))
+}
+
+/// `IF WINDOW EXISTS` — `EditIfWindowExistsForm`.
+pub fn open_edit_if_window_exists(
+    cmd: &SharedCommand,
+    host: &Arc<dyn PlatformHost>,
+    hooks: Edit2DialogHooks,
+) -> Result<Option<EditIfWindowExistsForm>, slint::PlatformError> {
+    let draft = match lock_command(cmd).and_then(|c| WindowTitleDraft::load(&*c)) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let form = EditIfWindowExistsForm::new()?;
+    draft.apply_to_if_window_exists_form(&form);
+    form.set_window_titles(string_model(window_titles_for_dialog(&**host)));
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_refresh_list(move || {
+            if let Some(f) = weak.upgrade() {
+                f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+            }
+        });
+    }
+    let _ = hooks;
+    form.show()?;
+    Ok(Some(form))
+}
+
+/// `IF WINDOW IN FOCUS` — `EditIfWndInFocusForm`.
+pub fn open_edit_if_wnd_in_focus(
+    cmd: &SharedCommand,
+    host: &Arc<dyn PlatformHost>,
+    hooks: Edit2DialogHooks,
+) -> Result<Option<EditIfWndInFocusForm>, slint::PlatformError> {
+    let draft = match lock_command(cmd).and_then(|c| WindowTitleDraft::load(&*c)) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let form = EditIfWndInFocusForm::new()?;
+    draft.apply_to_if_wnd_in_focus_form(&form);
+    form.set_window_titles(string_model(window_titles_for_dialog(&**host)));
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_refresh_list(move || {
+            if let Some(f) = weak.upgrade() {
+                f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+            }
+        });
+    }
+    let _ = hooks;
+    form.show()?;
+    Ok(Some(form))
+}
+
+/// `MOVE WINDOW` — `EditMoveWndForm`. `host` supplies the title list;
+/// `hooks.window_probe` backs `btnGetWndPos`.
+pub fn open_edit_move_wnd(
+    cmd: &SharedCommand,
+    host: &Arc<dyn PlatformHost>,
+    hooks: Edit2DialogHooks,
+) -> Result<Option<EditMoveWndForm>, slint::PlatformError> {
+    let draft = match lock_command(cmd).and_then(|c| MoveWndDraft::load(&*c)) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let form = EditMoveWndForm::new()?;
+    draft.apply_to_form(&form);
+    form.set_window_titles(string_model(window_titles_for_dialog(&**host)));
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_refresh_list(move || {
+            if let Some(f) = weak.upgrade() {
+                f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let probe = hooks.window_probe.clone();
+        form.on_get_size(move || {
+            let (Some(f), Some(probe)) = (weak.upgrade(), probe.as_ref()) else {
+                return;
+            };
+            let title = f.get_window_title_text().to_string();
+            let Some(p) = probe(&title) else {
+                return;
+            };
+            let mut d = MoveWndDraft::from_form(&f);
+            d.apply_window_probe(p);
+            d.apply_to_form(&f);
+        });
+    }
+    form.show()?;
+    Ok(Some(form))
+}
+
+/// `IF PROCESS EXISTS` — `EditIfProcessForm`.
+pub fn open_edit_if_process(
+    cmd: &SharedCommand,
+    host: &Arc<dyn PlatformHost>,
+    hooks: Edit2DialogHooks,
+) -> Result<Option<EditIfProcessForm>, slint::PlatformError> {
+    let draft = match lock_command(cmd).and_then(|c| IfProcessDraft::load(&*c)) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let form = EditIfProcessForm::new()?;
+    draft.apply_to_form(&form);
+    form.set_process_names(string_model(process_names_for_dialog(&**host)));
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_refresh_list(move || {
+            if let Some(f) = weak.upgrade() {
+                f.set_process_names(string_model(process_names_for_dialog(&*host)));
+            }
+        });
+    }
+    let _ = hooks;
+    form.show()?;
+    Ok(Some(form))
+}
+
+/// `SET CLIPBOARD` — `EditSetClipForm`.
+pub fn open_edit_set_clip(
+    cmd: &SharedCommand,
+    hooks: Edit2DialogHooks,
+) -> Result<Option<EditSetClipForm>, slint::PlatformError> {
+    let draft = match lock_command(cmd).and_then(|c| SetClipDraft::load(&*c)) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let form = EditSetClipForm::new()?;
+    draft.apply_to_form(&form);
+    let _ = hooks;
+    form.show()?;
+    Ok(Some(form))
+}
+
+/// `INCREMENT CLIPBOARD` — `EditIncrClipForm`.
+pub fn open_edit_incr_clip(
+    cmd: &SharedCommand,
+    hooks: Edit2DialogHooks,
+) -> Result<Option<EditIncrClipForm>, slint::PlatformError> {
+    let draft = match lock_command(cmd).and_then(|c| IncrClipDraft::load(&*c)) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let form = EditIncrClipForm::new()?;
+    draft.apply_to_form(&form);
+    let _ = hooks;
+    form.show()?;
+    Ok(Some(form))
+}
+
+/// `TYPE TEXT` — `EditTypeTextForm`.
+pub fn open_edit_type_text(
+    cmd: &SharedCommand,
+    hooks: Edit2DialogHooks,
+) -> Result<Option<EditTypeTextForm>, slint::PlatformError> {
+    let draft = match lock_command(cmd).and_then(|c| TypeTextDraft::load(&*c)) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let form = EditTypeTextForm::new()?;
+    draft.apply_to_form(&form);
+    let _ = hooks;
+    form.show()?;
+    Ok(Some(form))
+}
+
+/// `TYPE DATE` — `EditTypeDateForm`.
+pub fn open_edit_type_date(
+    cmd: &SharedCommand,
+    hooks: Edit2DialogHooks,
+) -> Result<Option<EditTypeDateForm>, slint::PlatformError> {
+    let draft = match lock_command(cmd).and_then(|c| TypeDateDraft::load(&*c)) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let form = EditTypeDateForm::new()?;
+    draft.apply_to_form(&form);
+    let _ = hooks;
+    form.show()?;
+    Ok(Some(form))
+}
+
+/// `TYPE ENVIRONMENT` — `EditTypeEnvirForm`. The sorted env-var combo
+/// is populated once at open (the C# fills it in `Load`; there is no
+/// refresh button).
+pub fn open_edit_type_envir(
+    cmd: &SharedCommand,
+    hooks: Edit2DialogHooks,
+) -> Result<Option<EditTypeEnvirForm>, slint::PlatformError> {
+    let draft = match lock_command(cmd).and_then(|c| TypeEnvirDraft::load(&*c)) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let form = EditTypeEnvirForm::new()?;
+    draft.apply_to_form(&form);
+    form.set_env_names(string_model(env_var_names()));
+    let _ = hooks;
+    form.show()?;
+    Ok(Some(form))
+}
+
+// ===========================================================================
+// Tests — every draft's field mapping against the real command structs
+// ===========================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openrecorder_engine::backends::MockHost;
+    use openrecorder_engine::commands::input::{
+        IncrementClipboardCommand, SetClipboardCommand, TypeDateCommand,
+        TypeEnvironmentCommand, TypeTextCommand,
+    };
+    use openrecorder_engine::commands::misc::{
+        CloseWindowCommand, CopyFileCommand, DeleteFileCommand, FileOpenCommand,
+        MoveWindowCommand, SwitchToWindowCommand,
+    };
+    use openrecorder_engine::mcr;
+    use std::sync::{Arc, Mutex};
+
+    fn shared<C: MacroCommand + 'static>(cmd: C) -> SharedCommand {
+        Arc::new(Mutex::new(cmd))
+    }
+
+    fn fields(cmd: &SharedCommand) -> EditDialogFields {
+        lock_command(cmd).unwrap().edit_dialog_fields().unwrap()
+    }
+
+    // -- OPEN FILE ---------------------------------------------------------
+
+    #[test]
+    fn file_open_load_apply_roundtrip() {
+        let cmd = shared(FileOpenCommand {
+            filename: "C:\\app.exe".into(),
+            arguments: "--flag".into(),
+            run_as_administrator: true,
+        });
+        let draft = FileOpenDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(draft.path_text, "C:\\app.exe");
+        assert_eq!(draft.parameters_text, "--flag");
+        assert!(draft.run_as_admin);
+
+        let mut d = draft.clone();
+        d.path_text = "D:\\tool.exe".into();
+        d.parameters_text = "  ".into(); // trims empty -> stored ""
+        d.run_as_admin = false;
+        d.commit(&cmd).unwrap();
+        let c = lock_command(&cmd).unwrap();
+        assert_eq!(c.command_name(), "OPEN FILE");
+        assert_eq!(c.to_line(), "OPEN FILE : D:\\tool.exe :  : 0");
+    }
+
+    #[test]
+    fn file_open_rejects_blank_path() {
+        let cmd = shared(FileOpenCommand {
+            filename: "orig".into(),
+            arguments: String::new(),
+            run_as_administrator: false,
+        });
+        let draft = FileOpenDraft {
+            path_text: "   ".into(),
+            parameters_text: String::new(),
+            run_as_admin: true,
+        };
+        assert_eq!(
+            draft.commit(&cmd),
+            Err(DialogReject::Message(INVALID_PATH_MESSAGE))
+        );
+        // Command untouched.
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::FileOpen(ref f) if f.filename == "orig"
+        ));
+    }
+
+    #[test]
+    fn file_open_test_launch_uses_stored_on_invalid() {
+        let cmd = shared(FileOpenCommand {
+            filename: "stored.exe".into(),
+            arguments: String::new(),
+            run_as_administrator: false,
+        });
+        let host = MockHost::new();
+        let hooks = Edit2DialogHooks::default();
+        // Invalid draft -> save fails -> STORED values launch.
+        let bad = FileOpenDraft {
+            path_text: String::new(),
+            ..Default::default()
+        };
+        assert!(bad.test_launch(&cmd, &host, &hooks).is_some());
+        // open_file recorded with the stored filename.
+        assert!(host
+            .calls()
+            .iter()
+            .any(|c| c.name == "open_file" && c.args.contains("stored.exe")));
+    }
+
+    // -- COPY FILE -----------------------------------------------------------
+
+    #[test]
+    fn copy_file_validates_both_paths_in_order() {
+        let cmd = shared(CopyFileCommand {
+            from_filename: "a".into(),
+            to_filename: "b".into(),
+        });
+        let mut d = CopyFileDraft {
+            from_text: String::new(),
+            to_text: "b".into(),
+        };
+        assert_eq!(
+            d.commit(&cmd),
+            Err(DialogReject::Message(INVALID_PATH_MESSAGE))
+        );
+        d.from_text = "a".into();
+        d.to_text = "  ".into();
+        assert_eq!(
+            d.commit(&cmd),
+            Err(DialogReject::Message(INVALID_PATH_MESSAGE))
+        );
+        d.to_text = "b2".into();
+        d.commit(&cmd).unwrap();
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "COPY FILE : a : b2");
+    }
+
+    // -- DELETE FILE ---------------------------------------------------------
+
+    #[test]
+    fn del_file_load_apply() {
+        let cmd = shared(DeleteFileCommand {
+            filename: "x.txt".into(),
+        });
+        let d = DelFileDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.path_text, "x.txt");
+        (DelFileDraft {
+            path_text: " y.txt ".into(), // verbatim incl. spaces
+        })
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "DELETE FILE :  y.txt "
+        );
+    }
+
+    // -- IF FILE EXISTS ------------------------------------------------------
+
+    #[test]
+    fn if_file_exists_load_apply_and_test() {
+        let dir = std::env::temp_dir().join("or_edit2_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("probe.tmp");
+        std::fs::write(&file, b"x").unwrap();
+        let path = file.to_string_lossy().to_string();
+
+        let cmd = shared(IfFileExistsCommand {
+            filename: "missing.xyz".into(),
+        });
+        let mut d = IfFileExistsDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.path_text, "missing.xyz");
+        d.path_text = path.clone();
+        let host = MockHost::new();
+        let hooks = Edit2DialogHooks::default();
+        assert_eq!(d.test(&cmd, &host, &hooks), Some(true));
+        // SaveCommand ran: command now holds the new path.
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::FilePath(ref f) if f.filename == path
+        ));
+        std::fs::remove_file(&file).ok();
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    #[test]
+    fn if_file_exists_test_evaluates_old_on_invalid() {
+        let dir = std::env::temp_dir().join("or_edit2_old");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("old.tmp");
+        std::fs::write(&file, b"x").unwrap();
+        let path = file.to_string_lossy().to_string();
+
+        // Command already points at the existing file; draft is blank ->
+        // SaveCommand fails -> OLD value evaluated -> still true.
+        let cmd = shared(IfFileExistsCommand {
+            filename: path.clone(),
+        });
+        let draft = IfFileExistsDraft {
+            path_text: "   ".into(),
+        };
+        let host = MockHost::new();
+        let hooks = Edit2DialogHooks::default();
+        assert_eq!(draft.test(&cmd, &host, &hooks), Some(true));
+        std::fs::remove_file(&file).ok();
+        std::fs::remove_dir(&dir).ok();
+    }
+
+    // -- window title dialogs -------------------------------------------------
+
+    #[test]
+    fn window_title_shared_fields_across_commands() {
+        for cmd in [
+            shared(CloseWindowCommand {
+                window_caption: "Notepad".into(),
+                treat_as_regex: true,
+            }),
+            shared(SwitchToWindowCommand {
+                window_caption: "Calc".into(),
+                treat_as_regex: false,
+            }),
+        ] {
+            let d = WindowTitleDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            assert!(!d.window_title_text.is_empty());
+        }
+        // IF variants carry `window_name` internally but the same payload.
+        let ifcmd = shared(IfWindowExistsCommand {
+            window_name: "Firefox".into(),
+            treat_as_regex: true,
+        });
+        let d = WindowTitleDraft::load(&*lock_command(&ifcmd).unwrap()).unwrap();
+        assert_eq!(d.window_title_text, "Firefox");
+        assert!(d.treat_as_regex);
+    }
+
+    #[test]
+    fn window_title_apply_writes_caption_and_regex() {
+        let cmd = shared(SwitchToWindowCommand {
+            window_caption: "old".into(),
+            treat_as_regex: false,
+        });
+        (WindowTitleDraft {
+            window_title_text: " new ".into(),
+            treat_as_regex: true,
+        })
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "SWITCH TO WINDOW :  new  : 1"
+        );
+        // Blank rejected.
+        assert_eq!(
+            WindowTitleDraft {
+                window_title_text: " ".into(),
+                treat_as_regex: false,
+            }
+            .commit(&cmd),
+            Err(DialogReject::Message(INVALID_WINDOW_TITLE_MESSAGE))
+        );
+    }
+
+    #[test]
+    fn if_window_exists_test_uses_host() {
+        let cmd = shared(IfWindowExistsCommand {
+            window_name: "TestWnd".into(),
+            treat_as_regex: false,
+        });
+        let mut host = MockHost::new();
+        host.window_exists_result = true;
+        let hooks = Edit2DialogHooks::default();
+        let d = WindowTitleDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.test_if_window_exists(&cmd, &host, &hooks), Some(true));
+        host.window_exists_result = false;
+        assert_eq!(d.test_if_window_exists(&cmd, &host, &hooks), Some(false));
+    }
+
+    #[test]
+    fn if_wnd_in_focus_test_uses_foreground_title() {
+        let cmd = shared(IfWindowInFocusCommand {
+            window_name: "Focused".into(),
+            treat_as_regex: false,
+        });
+        let mut host = MockHost::new();
+        host.foreground_title = Some("Focused - Editor".into());
+        let hooks = Edit2DialogHooks::default();
+        let d = WindowTitleDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        // `Ext.Like` is UNANCHORED: "Focused" substring-matches
+        // "Focused - Editor" -> true even without wildcards.
+        assert_eq!(d.test_if_wnd_in_focus(&cmd, &host, &hooks), Some(true));
+        // A non-matching caption -> false; "*" still works as wildcard.
+        let mut d2 = d.clone();
+        d2.window_title_text = "NoSuchWindow".into();
+        assert_eq!(d2.test_if_wnd_in_focus(&cmd, &host, &hooks), Some(false));
+        d2.window_title_text = "Focused*".into();
+        assert_eq!(d2.test_if_wnd_in_focus(&cmd, &host, &hooks), Some(true));
+    }
+
+    // -- MOVE WINDOW ------------------------------------------------------------
+
+    #[test]
+    fn move_wnd_state_mapping_roundtrip() {
+        // stored 2 (max) -> dialog 0; stored 0 (normal) -> dialog 2.
+        assert_eq!(stored_state_to_dialog(2), 0);
+        assert_eq!(stored_state_to_dialog(1), 1);
+        assert_eq!(stored_state_to_dialog(0), 2);
+        assert_eq!(stored_state_to_dialog(9), 2);
+        assert_eq!(dialog_state_to_stored(0), 2);
+        assert_eq!(dialog_state_to_stored(1), 1);
+        assert_eq!(dialog_state_to_stored(2), 0);
+    }
+
+    #[test]
+    fn move_wnd_load_apply_rect_and_state() {
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "Notepad".into(),
+            treat_as_regex: false,
+            state: 2, // stored maximized
+            rect: Rect::new(10, 20, 110, 120), // l,t,r,b -> 100x100
+        });
+        let d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.window_state, 0); // maximize radio
+        assert_eq!(d.x_text, "10");
+        assert_eq!(d.y_text, "20");
+        assert_eq!(d.width_text, "100");
+        assert_eq!(d.height_text, "100");
+
+        let mut d2 = d.clone();
+        d2.window_state = 2; // normal
+        d2.x_text = "5".into();
+        d2.width_text = "50".into();
+        d2.commit(&cmd).unwrap();
+        let c = lock_command(&cmd).unwrap();
+        // state_code(): stored 0 -> file 0 (Normal).
+        assert_eq!(
+            c.to_line(),
+            "MOVE WINDOW : Notepad : 0 : 0 : 5 : 20 : 50 : 100"
+        );
+    }
+
+    #[test]
+    fn move_wnd_rejects_zero_size_only_when_normal() {
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "w".into(),
+            treat_as_regex: false,
+            state: 0,
+            rect: Rect::new(0, 0, 10, 10),
+        });
+        let mut d = MoveWndDraft {
+            window_title_text: "w".into(),
+            window_state: 2, // normal
+            x_text: "0".into(),
+            y_text: "0".into(),
+            width_text: "0".into(),
+            height_text: "10".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            d.commit(&cmd),
+            Err(DialogReject::Message(INVALID_SIZE_MESSAGE))
+        );
+        // Maximized: zero size is fine (C# only checks rbNormal).
+        d.window_state = 0;
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::MoveWindow(ref f) if f.state == 2
+        ));
+    }
+
+    #[test]
+    fn move_wnd_clamps_and_truncates_numbers() {
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "w".into(),
+            treat_as_regex: false,
+            state: 0,
+            rect: Rect::EMPTY,
+        });
+        (MoveWndDraft {
+            window_title_text: "w".into(),
+            window_state: 2,
+            x_text: "-5".into(),    // clamps to 0
+            y_text: "99999".into(), // clamps to 10000
+            width_text: "10.9".into(), // truncates to 10
+            height_text: "20".into(),
+            ..Default::default()
+        })
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::MoveWindow(ref f)
+                if f.rect == Rect::new(0, 10000, 10, 10020)
+        ));
+    }
+
+    #[test]
+    fn move_wnd_get_size_text_truncates_at_45() {
+        let long = "a".repeat(60);
+        let t = move_wnd_get_size_text(&long);
+        assert_eq!(t, format!("Get current size from \"{}\"", "a".repeat(45)));
+    }
+
+    #[test]
+    fn move_wnd_probe_maps_state_and_rect() {
+        // Stored max (2) -> maximize radio; rect NOT applied (C# early
+        // return before LoadTextboxesFromRect).
+        let p = move_wnd_probe(2, Rect::new(1, 2, 11, 22));
+        assert_eq!(p.window_state, 0);
+        let mut d = MoveWndDraft {
+            x_text: "keep".into(),
+            ..Default::default()
+        };
+        d.apply_window_probe(p);
+        assert_eq!(d.window_state, 0);
+        assert_eq!(d.x_text, "keep");
+        // Stored normal (0) -> normal radio; rect applied as X/Y/W/H.
+        let p = move_wnd_probe(0, Rect::new(1, 2, 11, 22));
+        assert_eq!(p.window_state, 2);
+        d.apply_window_probe(p);
+        assert_eq!(d.x_text, "1");
+        assert_eq!(d.y_text, "2");
+        assert_eq!(d.width_text, "10");
+        assert_eq!(d.height_text, "20");
+    }
+
+    // -- IF PROCESS EXISTS -------------------------------------------------------
+
+    #[test]
+    fn if_process_load_apply_and_test() {
+        let cmd = shared(IfProcessExistsCommand {
+            process_name: "old".into(),
+            treat_as_regex: false,
+        });
+        let d = IfProcessDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.process_name_text, "old");
+
+        // to_line drops the regex flag (C# quirk) but the field keeps it.
+        let mut d2 = d.clone();
+        d2.process_name_text = "note*".into();
+        d2.treat_as_regex = true;
+        d2.commit(&cmd).unwrap();
+        let c = lock_command(&cmd).unwrap();
+        assert_eq!(c.to_line(), "IF PROCESS EXISTS : note*");
+        assert!(matches!(
+            c.edit_dialog_fields(),
+            Some(EditDialogFields::ProcessName(ref f)) if f.treat_as_regex
+        ));
+        drop(c);
+
+        let mut host = MockHost::new();
+        host.process_exists_result = true;
+        let hooks = Edit2DialogHooks::default();
+        assert_eq!(d2.test(&cmd, &host, &hooks), Some(true));
+    }
+
+    // -- SET CLIPBOARD -----------------------------------------------------------
+
+    #[test]
+    fn set_clip_trims_and_prompt_clears_text() {
+        let cmd = shared(SetClipboardCommand::new("old"));
+        // Explicit text, trimmed on save.
+        (SetClipDraft {
+            clip_text: "  hello  ".into(),
+            prompt_for_value: false,
+            prompt_text: String::new(),
+        })
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::SetClipboard(ref f)
+                if f.text == "hello" && !f.prompt_for_value
+        ));
+        // Prompt mode: empty clip text allowed; enabling clears Text.
+        (SetClipDraft {
+            clip_text: String::new(),
+            prompt_for_value: true,
+            prompt_text: "  Enter:  ".into(),
+        })
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::SetClipboard(ref f)
+                if f.text.is_empty() && f.prompt_for_value && f.prompt_text == "Enter:"
+        ));
+    }
+
+    #[test]
+    fn set_clip_rejects_blank_without_prompt() {
+        let cmd = shared(SetClipboardCommand::new("x"));
+        assert_eq!(
+            SetClipDraft {
+                clip_text: "  ".into(),
+                prompt_for_value: false,
+                prompt_text: String::new(),
+            }
+            .commit(&cmd),
+            Err(DialogReject::Message(INVALID_CLIP_TEXT_MESSAGE))
+        );
+    }
+
+    // -- INCREMENT CLIPBOARD -----------------------------------------------------
+
+    #[test]
+    fn incr_clip_range_and_zero_check() {
+        let cmd = shared(IncrementClipboardCommand { value: 1 });
+        assert_eq!(
+            IncrClipDraft {
+                value_text: "0".into(),
+            }
+            .commit(&cmd),
+            Err(DialogReject::Message(INVALID_VALUE_MESSAGE))
+        );
+        (IncrClipDraft {
+            value_text: "-250000".into(), // clamps to -100000
+        })
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::IncrementClipboard(ref f) if f.value == -100_000
+        ));
+        assert_eq!(
+            IncrClipDraft {
+                value_text: "abc".into(),
+            }
+            .commit(&cmd),
+            Err(DialogReject::InvalidNumber("Value"))
+        );
+    }
+
+    // -- TYPE TEXT / DATE / ENVIRONMENT --------------------------------------------
+
+    #[test]
+    fn type_text_verbatim_and_blank_rejected() {
+        let cmd = shared(TypeTextCommand {
+            text: String::new(),
+        });
+        (TypeTextDraft {
+            text_value: "  spaced  ".into(),
+        })
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::PlainText(ref f) if f.text == "  spaced  "
+        ));
+        assert_eq!(
+            TypeTextDraft {
+                text_value: " ".into(),
+            }
+            .commit(&cmd),
+            Err(DialogReject::Message(INVALID_TEXT_MESSAGE))
+        );
+    }
+
+    #[test]
+    fn type_date_trims_format() {
+        let cmd = shared(TypeDateCommand::default());
+        // Command default is MM/dd/yyyy hh:mm:ss; a loaded draft carries it.
+        let d = TypeDateDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.format_text, "MM/dd/yyyy hh:mm:ss");
+        (TypeDateDraft {
+            format_text: "  yyyy-MM-dd  ".into(),
+        })
+        .commit(&cmd)
+        .unwrap();
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "TYPE DATE : yyyy-MM-dd");
+    }
+
+    #[test]
+    fn type_envir_load_always_empty_like_csharp() {
+        // C# EditTypeEnvirForm_Load fills the combo but never restores
+        // VarName — the dialog opens blank even for a stored name.
+        let cmd = shared(TypeEnvironmentCommand {
+            var_name: "PATH".into(),
+        });
+        let d = TypeEnvirDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.var_name_text, "");
+    }
+
+    #[test]
+    fn type_envir_verbatim_name() {
+        let cmd = shared(TypeEnvironmentCommand {
+            var_name: String::new(),
+        });
+        (TypeEnvirDraft {
+            var_name_text: "PATH".into(),
+        })
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::PlainText(ref f) if f.text == "PATH"
+        ));
+        assert_eq!(
+            TypeEnvirDraft {
+                var_name_text: " ".into(),
+            }
+            .commit(&cmd),
+            Err(DialogReject::Message(INVALID_TEXT_MESSAGE))
+        );
+    }
+
+    // -- wrong-command guards ----------------------------------------------------
+
+    #[test]
+    fn drafts_reject_wrong_command_variant() {
+        let real = shared(DeleteFileCommand {
+            filename: "f".into(),
+        });
+        // A FileOpen draft must not write into a DELETE FILE command.
+        assert_eq!(
+            FileOpenDraft {
+                path_text: "p".into(),
+                ..Default::default()
+            }
+            .commit(&real),
+            Err(DialogReject::WrongCommand)
+        );
+        // And a window-title draft must not write into TYPE TEXT.
+        let text_cmd = shared(TypeTextCommand {
+            text: "t".into(),
+        });
+        assert_eq!(
+            WindowTitleDraft {
+                window_title_text: "t".into(),
+                treat_as_regex: false,
+            }
+            .commit(&text_cmd),
+            Err(DialogReject::WrongCommand)
+        );
+        // PlainText drafts DO accept each other's commands (shared
+        // payload): TYPE DATE fields write into TYPE TEXT — the shell
+        // pairs dialogs by command_name so this can't happen in practice.
+        let date_cmd = shared(TypeDateCommand::default());
+        (TypeTextDraft {
+            text_value: "yyyy".into(),
+        })
+        .commit(&date_cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&date_cmd),
+            EditDialogFields::PlainText(ref f) if f.text == "yyyy"
+        ));
+    }
+
+    #[test]
+    fn mcr_roundtrip_keeps_dialog_fields() {
+        // Parsed commands expose the same dialog fields as literals.
+        let cmd = mcr::shared_command(FileOpenCommand {
+            filename: "a".into(),
+            arguments: "b".into(),
+            run_as_administrator: true,
+        });
+        let d = FileOpenDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.path_text, "a");
+        assert_eq!(d.parameters_text, "b");
+        assert!(d.run_as_admin);
+    }
+
+    #[test]
+    fn env_var_names_sorted() {
+        let names = env_var_names();
+        let mut sorted = names.clone();
+        sort_case_insensitive(&mut sorted);
+        assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn if_test_result_text_verbatim() {
+        assert_eq!(if_test_result_text(true), "True");
+        assert_eq!(if_test_result_text(false), "False");
+    }
+}

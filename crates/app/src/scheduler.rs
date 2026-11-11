@@ -1,0 +1,1017 @@
+//! Scheduled macros — port of reference-design `MacroRecorder.App/ScheduledMacros.cs`
+//! (the cross-platform successor of the original WinForms `ScheduleForm`,
+//! which used TaskService COM and has no direct Rust equivalent).
+//!
+//! A [`ScheduledMacro`] entry records the `.mcr` file, a frequency
+//! (`Daily`/`Weekly`/`Monthly`/`OneTime`/`Hourly`), the picked first-run
+//! date/time and the Every-interval nudges. Entries persist as a JSON list
+//! at `<config>/OpenMacroRecorder/scheduled.json` — the same layout the
+//! C# `ApplicationData/OpenMacroRecorder` store uses (see
+//! [`eng::settings_store::config_dir`]).
+//!
+//! [`ScheduledMacros::apply`] registers the OS-level task:
+//!
+//! - **macOS**: a launchd agent plist under `~/Library/LaunchAgents/`
+//!   (`StartCalendarInterval` for Daily/Weekly/Monthly/OneTime,
+//!   `StartInterval` seconds for Hourly), then `launchctl unload; load`.
+//! - **Windows**: `schtasks /create /tn "<file> - Macro" /tr ... /f` with
+//!   the xplat argument strings (lowercase `/sc`, `/sd yyyy/MM/dd`, no
+//!   `/rl HIGHEST` — the original's `RunLevel.Highest`/elevation is a
+//!   documented divergence, same as xplat).
+//! - **other platforms**: [`ApplyOutcome::UnsupportedPlatform`]; the C#
+//!   `OperatingSystem.IsMacOS()/IsWindows()` chain silently no-ops there,
+//!   we surface the outcome so callers can report it.
+//!
+//! Scheduled invocations run the app as `<exe> "<file>" /a /c` — the
+//! shell-open autoplay+autoclose path (`Program.cs` compatibility; `/a`/`/c` are
+//! `cli::parse_cli_args` switches). The headless `--play` mode exists but
+//! the xplat reference deliberately uses `/a /c`, so we match it.
+//!
+//! Faithful quirks kept from the C#:
+//!
+//! - `Load` never clears `all` and swallows every error (missing, corrupt
+//!   JSON, unknown frequency all leave the list untouched — the WinForms
+//!   variant *did* `Clear()`; the Avalonia one is our reference).
+//! - `Save` swallows I/O errors; `save()` here returns `io::Result` so
+//!   callers can log, matching `settings_store::save_settings`.
+//! - The plist `<string>` values are interpolated unescaped, exactly like
+//!   the C# interpolated raw string (a file path containing `&` or `<`
+//!   would produce invalid XML — same bug, documented).
+//! - `launchctl` is invoked as `unload "<plist>" 2>/dev/null; load "<plist>"`
+//!   — the C# passes that whole string to `ProcessStartInfo.Arguments`
+//!   where no shell interprets it; our [`CommandRunner`] runs it through
+//!   `sh -c`/`cmd /c`, which is what the C# author clearly intended (the
+//!   redirect and `;` only make sense under a shell).
+//! - No `RunAtLoad`/`KeepAlive` keys in the plist (absent = false), and no
+//!   unschedule UI exists in the original — [`ScheduledMacros::remove`]
+//!   ports the C# `Remove` for completeness.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime};
+use serde::{Deserialize, Serialize};
+
+use openrecorder_engine as eng;
+
+/// `scheduled.json` file name inside the app config dir.
+pub const SCHEDULED_FILE: &str = "scheduled.json";
+
+/// One scheduled-macro entry — field-for-field port of the C#
+/// `ScheduledMacro` class (System.Text.Json writes the CLR property names,
+/// hence the PascalCase serde names).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduledMacro {
+    /// Absolute path of the `.mcr` file to play.
+    #[serde(rename = "File", default)]
+    pub file: String,
+    /// `"HH:mm"` start time (parsed leniently by [`parse_time`]).
+    #[serde(rename = "Time", default = "default_time")]
+    pub time: String,
+    /// `Daily` | `Weekly` | `Monthly` | `OneTime` | `Hourly`.
+    #[serde(rename = "Frequency", default)]
+    pub frequency: Frequency,
+    /// 0=Sunday .. 6=Saturday (Weekly; also the launchd `Weekday` value).
+    #[serde(rename = "DayOfWeek", default)]
+    pub day_of_week: i32,
+    /// 1..31 (Monthly; launchd `Day` / schtasks `/d`).
+    #[serde(rename = "DayOfMonth", default = "default_day_of_month")]
+    pub day_of_month: i32,
+    /// Every-interval hours (Hourly).
+    #[serde(rename = "IntervalHours", default = "default_interval_hours")]
+    pub interval_hours: i32,
+    /// Every-interval minutes (Hourly).
+    #[serde(rename = "IntervalMinutes", default)]
+    pub interval_minutes: i32,
+    /// ISO datetime used for the OneTime calendar keys / schtasks `/sd`
+    /// (empty -> "now + 5 minutes", the C# `FirstRunDate` fallback).
+    #[serde(rename = "FirstRun", default)]
+    pub first_run: String,
+}
+
+fn default_time() -> String {
+    "09:00".to_string()
+}
+fn default_day_of_month() -> i32 {
+    1
+}
+fn default_interval_hours() -> i32 {
+    1
+}
+
+impl ScheduledMacro {
+    /// `SchedulerDialog` OK-click construction from the picked
+    /// `dateTimePicker1` value: derives `Time` (`HH:mm`), `DayOfWeek`
+    /// (0=Sunday — the original's Weekly/Monthly triggers take the day
+    /// from the same picker value) and `FirstRun` (ISO `yyyy-MM-ddTHH:mm:ss`)
+    /// from the first-run datetime, plus the Every-interval nudges.
+    #[allow(clippy::too_many_arguments)]
+    pub fn at_first_run(
+        file: &str,
+        frequency: Frequency,
+        year: i32,
+        month: u32,
+        day: u32,
+        hour: u32,
+        minute: u32,
+        interval_hours: i32,
+        interval_minutes: i32,
+    ) -> Self {
+        let date = NaiveDate::from_ymd_opt(year, month, day);
+        let day_of_week = date
+            .map(|d| d.weekday().num_days_from_sunday() as i32)
+            .unwrap_or(0);
+        Self {
+            file: file.to_string(),
+            time: format!("{hour:02}:{minute:02}"),
+            frequency,
+            day_of_week,
+            day_of_month: day as i32,
+            interval_hours,
+            interval_minutes,
+            first_run: format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:00"),
+        }
+    }
+}
+
+impl Default for ScheduledMacro {
+    /// C# field initializers: `Time="09:00"`, `Frequency="Daily"`,
+    /// `DayOfMonth=1`, `IntervalHours=1`, the rest zero/empty.
+    fn default() -> Self {
+        Self {
+            file: String::new(),
+            time: default_time(),
+            frequency: Frequency::Daily,
+            day_of_week: 0,
+            day_of_month: default_day_of_month(),
+            interval_hours: default_interval_hours(),
+            interval_minutes: 0,
+            first_run: String::new(),
+        }
+    }
+}
+
+/// `ScheduledMacro.Frequency` — the five C# string values verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Frequency {
+    #[serde(rename = "Daily")]
+    Daily,
+    #[serde(rename = "Weekly")]
+    Weekly,
+    #[serde(rename = "Monthly")]
+    Monthly,
+    #[serde(rename = "OneTime")]
+    OneTime,
+    #[serde(rename = "Hourly")]
+    Hourly,
+}
+
+impl Frequency {
+    /// The C# string stored in JSON / produced by `SchedulerDialog`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Daily => "Daily",
+            Self::Weekly => "Weekly",
+            Self::Monthly => "Monthly",
+            Self::OneTime => "OneTime",
+            Self::Hourly => "Hourly",
+        }
+    }
+}
+
+impl Default for Frequency {
+    fn default() -> Self {
+        Self::Daily
+    }
+}
+
+/// What [`ScheduledMacros::apply`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    /// OS task registered (plist written + launchctl, or schtasks /create).
+    Applied,
+    /// `.mcr` file does not exist — C# `Apply` returns early.
+    SkippedMissingFile,
+    /// Neither macOS nor Windows — C# silently does nothing; we report it.
+    UnsupportedPlatform,
+}
+
+/// Spawns OS commands. The C# `Run(file, args)` is
+/// `ProcessStartInfo(file, args)` + `WaitForExit(10000)` with every error
+/// swallowed; [`ProcessRunner`] implements that through the platform shell
+/// so quoting/redirects behave the way the C# author intended.
+pub trait CommandRunner {
+    /// Run `program` with the verbatim `args` string (shell syntax allowed,
+    /// e.g. the launchctl `unload ...; load ...` compound command).
+    fn run(&self, program: &str, args: &str);
+}
+
+/// Real runner: `cmd /c` on Windows, `sh -c` elsewhere, then wait for exit.
+/// Errors are swallowed exactly like the C# `catch { }`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProcessRunner;
+
+impl CommandRunner for ProcessRunner {
+    fn run(&self, program: &str, args: &str) {
+        let line = format!("{program} {args}");
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/c", &line]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", &line]);
+            c
+        };
+        if let Ok(mut child) = cmd.spawn() {
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Everything a backend call needs that is not stored in the JSON:
+/// the running executable (scheduled task target), the launchd agents
+/// directory and the command runner (injected for tests).
+pub struct SchedulerEnv {
+    /// `Application.ExecutablePath` / `Environment.ProcessPath` equivalent.
+    pub exe: String,
+    /// `~/Library/LaunchAgents` (macOS only).
+    pub launchd_dir: PathBuf,
+    pub runner: Box<dyn CommandRunner>,
+}
+
+impl SchedulerEnv {
+    /// Production environment: current exe, the real LaunchAgents dir,
+    /// [`ProcessRunner`].
+    pub fn platform_default() -> Self {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "openrecorder".to_string());
+        let launchd_dir = directories::BaseDirs::new()
+            .map(|b| b.home_dir().join("Library").join("LaunchAgents"))
+            .unwrap_or_else(|| PathBuf::from("Library/LaunchAgents"));
+        Self {
+            exe,
+            launchd_dir,
+            runner: Box::new(ProcessRunner),
+        }
+    }
+}
+
+/// The `ScheduledMacros` store: an in-memory list mirroring the C# static
+/// `All`, persisted to `store_path` as a JSON array.
+pub struct ScheduledMacros {
+    /// C# `public static readonly List<ScheduledMacro> All`.
+    pub all: Vec<ScheduledMacro>,
+    store_path: PathBuf,
+}
+
+impl ScheduledMacros {
+    /// Platform store: `<config>/OpenMacroRecorder/scheduled.json`.
+    /// `None` when the platform has no config dir (C# `StorePath` would
+    /// still produce a path; we treat it like an unwritable store).
+    pub fn platform_default() -> Option<Self> {
+        eng::config_dir().map(|d| Self::at_path(d.join(SCHEDULED_FILE)))
+    }
+
+    /// Store rooted at an explicit path (tests, portable installs).
+    pub fn at_path(store_path: PathBuf) -> Self {
+        Self {
+            all: Vec::new(),
+            store_path,
+        }
+    }
+
+    pub fn store_path(&self) -> &Path {
+        &self.store_path
+    }
+
+    /// C# `Load()`: deserialize the JSON array and append to `all`.
+    /// Missing file, unreadable file and parse errors are all swallowed —
+    /// `all` is left untouched (the C# `AddRange` never runs on throw).
+    /// Note the Avalonia `Load` does NOT `Clear()` first (the WinForms
+    /// variant did); calling `load` twice duplicates entries, verbatim.
+    pub fn load(&mut self) {
+        let Ok(text) = fs::read_to_string(&self.store_path) else {
+            return;
+        };
+        if let Ok(entries) = serde_json::from_str::<Vec<ScheduledMacro>>(&text) {
+            self.all.extend(entries);
+        }
+    }
+
+    /// C# `Save()`: create the directory and write compact JSON
+    /// (`JsonSerializer.Serialize(All)` — the Avalonia variant is not
+    /// indented). Errors are returned for the caller to log.
+    pub fn save(&self) -> io::Result<()> {
+        if let Some(dir) = self.store_path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let json = serde_json::to_string(&self.all)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        fs::write(&self.store_path, json)
+    }
+
+    /// `SchedulerDialog` OK click: apply the OS task, then upsert the
+    /// entry (same `.mcr` file replaces the previous one — the OS task
+    /// name is identical so the original overwrites too) and save.
+    /// Returns what [`apply`] reported.
+    pub fn register(&mut self, entry: &ScheduledMacro, env: &SchedulerEnv) -> ApplyOutcome {
+        let outcome = self.apply(entry, env);
+        match self.all.iter().position(|m| m.file == entry.file) {
+            Some(i) => self.all[i] = entry.clone(),
+            None => self.all.push(entry.clone()),
+        }
+        if let Err(e) = self.save() {
+            eprintln!("openrecorder: cannot save scheduled macros: {e}");
+        }
+        outcome
+    }
+
+    /// Startup path — `MainWindow` ctor: `Load()` then `ApplyAll()`.
+    /// Loads the platform store (when present) and re-registers every
+    /// entry. Returns the store for callers that need it; `None` when the
+    /// platform store path is unavailable.
+    pub fn load_and_apply_all() -> Option<Self> {
+        let mut store = Self::platform_default()?;
+        store.load();
+        let env = SchedulerEnv::platform_default();
+        store.apply_all(&env);
+        Some(store)
+    }
+
+    /// C# `ApplyAll()`.
+    pub fn apply_all(&self, env: &SchedulerEnv) {
+        for m in &self.all {
+            self.apply(m, env);
+        }
+    }
+
+    /// C# `Apply(m)`: skip missing files, then dispatch per-OS.
+    pub fn apply(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> ApplyOutcome {
+        if !Path::new(&m.file).exists() {
+            return ApplyOutcome::SkippedMissingFile;
+        }
+        let (hh, mm) = parse_time(&m.time);
+        if cfg!(target_os = "macos") {
+            self.write_launchd(m, hh, mm, env);
+            ApplyOutcome::Applied
+        } else if cfg!(windows) {
+            self.write_schtasks(m, hh, mm, env);
+            ApplyOutcome::Applied
+        } else {
+            ApplyOutcome::UnsupportedPlatform
+        }
+    }
+
+    /// C# `Remove(m)` — used by nothing in the original UI (there is no
+    /// unschedule dialog) but kept for compatibility/tests.
+    pub fn remove(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
+        if cfg!(target_os = "macos") {
+            self.remove_launchd(m, env);
+        } else if cfg!(windows) {
+            env.runner.run(
+                "schtasks",
+                &format!("/delete /tn \"{}\" /f", task_name(m)),
+            );
+        }
+    }
+
+    // ---------------- macOS: launchd ----------------
+
+    fn plist_path(m: &ScheduledMacro, launchd_dir: &Path) -> PathBuf {
+        launchd_dir.join(format!("{}.plist", task_name(m)))
+    }
+
+    /// C# `WriteLaunchd` — write the plist then
+    /// `launchctl unload "<p>" 2>/dev/null; load "<p>"`.
+    fn write_launchd(&self, m: &ScheduledMacro, hh: i32, mm: i32, env: &SchedulerEnv) {
+        let dir = &env.launchd_dir;
+        if let Err(e) = fs::create_dir_all(dir) {
+            eprintln!("openrecorder: cannot create {}: {e}", dir.display());
+            return;
+        }
+        let plist = launchd_plist(m, &env.exe, hh, mm);
+        let path = Self::plist_path(m, dir);
+        if let Err(e) = fs::write(&path, plist) {
+            eprintln!("openrecorder: cannot write {}: {e}", path.display());
+            return;
+        }
+        let p = path.to_string_lossy().into_owned();
+        env.runner.run(
+            "launchctl",
+            &format!("unload \"{p}\" 2>/dev/null; load \"{p}\""),
+        );
+    }
+
+    /// C# `RemoveLaunchd`.
+    fn remove_launchd(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
+        let p = Self::plist_path(m, &env.launchd_dir);
+        let p = p.to_string_lossy().into_owned();
+        env.runner.run("launchctl", &format!("unload \"{p}\" 2>/dev/null"));
+        let _ = fs::remove_file(&p);
+    }
+
+    // ---------------- Windows: schtasks ----------------
+
+    /// C# `WriteSchtasks`: `/create /tn "<name>" /tr "<exe>" "<file>" /a /c <freq args> /f`.
+    /// The original `ScheduleForm` used TaskService COM with
+    /// `RunLevel.Highest`; the xplat port drops elevation (no `/rl`),
+    /// matching our reference.
+    fn write_schtasks(&self, m: &ScheduledMacro, hh: i32, mm: i32, env: &SchedulerEnv) {
+        let args = schtasks_create_args(m, &env.exe, hh, mm);
+        env.runner.run("schtasks", &args);
+    }
+}
+
+// ---------------- shared helpers (C# private statics) ----------------
+
+/// C# `TaskName(m)` — `Path.GetFileName(m.File) + " - Macro"`.
+pub fn task_name(m: &ScheduledMacro) -> String {
+    let file_name = m
+        .file
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(m.file.as_str());
+    format!("{file_name} - Macro")
+}
+
+/// C# `ParseTime` — split `"HH:mm"`, default 9:00 on garbage, clamp
+/// hours to 0..=23 and minutes to 0..=59.
+pub fn parse_time(t: &str) -> (i32, i32) {
+    let parts: Vec<&str> = (if t.is_empty() { "09:00" } else { t }).split(':').collect();
+    let h = parts
+        .first()
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(9);
+    let m = parts
+        .get(1)
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0);
+    (h.clamp(0, 23), m.clamp(0, 59))
+}
+
+/// C# `FirstRunDate(m)` — parse `FirstRun` (ISO), falling back to
+/// `DateTime.Now.AddMinutes(5)`.
+fn first_run_date(m: &ScheduledMacro) -> NaiveDateTime {
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(&m.first_run, fmt) {
+            return dt;
+        }
+    }
+    // `DateTime.Now.AddMinutes(5)` truncated to seconds (chrono has no
+    // sub-second need here — the C# `ToString("o")` round-trips anyway).
+    let now = Local::now().naive_local();
+    now + Duration::minutes(5)
+}
+
+/// C# `DayName(d)` — 0 (and anything unexpected) -> Sunday.
+pub fn day_name(d: i32) -> &'static str {
+    match d {
+        1 => "Monday",
+        2 => "Tuesday",
+        3 => "Wednesday",
+        4 => "Thursday",
+        5 => "Friday",
+        6 => "Saturday",
+        _ => "Sunday",
+    }
+}
+
+/// C# `Describe(m)` — one-line summary for UI/logging.
+pub fn describe(m: &ScheduledMacro) -> String {
+    let when = match m.frequency {
+        Frequency::Weekly => format!("Weekly on {} at {}", day_name(m.day_of_week), m.time),
+        Frequency::Monthly => format!("Monthly on day {} at {}", m.day_of_month, m.time),
+        Frequency::OneTime => format!("Once at {}", m.time),
+        Frequency::Hourly => format!("Every {}h {}m", m.interval_hours, m.interval_minutes),
+        Frequency::Daily => format!("Daily at {}", m.time),
+    };
+    let file_name = m
+        .file
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(m.file.as_str());
+    format!("{when}  →  {file_name}")
+}
+
+// ---------------- launchd plist ----------------
+
+/// C# `ScheduleKeys(m, hh, mm)` — the `<key>StartCalendarInterval</key>`
+/// dict or `<key>StartInterval</key>` integer, verbatim whitespace.
+fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
+    let first = first_run_date(m);
+    // C# `Cal(params string[] kv)` — alternating key/value pairs.
+    let cal = |pairs: &[(&str, String)]| {
+        let mut s = String::from("          <key>StartCalendarInterval</key><dict>\n");
+        for (k, v) in pairs {
+            s.push_str(&format!("            <key>{k}</key><integer>{v}</integer>\n"));
+        }
+        s.push_str("          </dict>");
+        s
+    };
+    match m.frequency {
+        Frequency::Weekly => cal(&[
+            ("Weekday", m.day_of_week.to_string()),
+            ("Hour", hh.to_string()),
+            ("Minute", mm.to_string()),
+        ]),
+        Frequency::Monthly => cal(&[
+            ("Day", m.day_of_month.to_string()),
+            ("Hour", hh.to_string()),
+            ("Minute", mm.to_string()),
+        ]),
+        Frequency::OneTime => cal(&[
+            ("Year", first.year().to_string()),
+            ("Month", first.month().to_string()),
+            ("Day", first.day().to_string()),
+            ("Hour", hh.to_string()),
+            ("Minute", mm.to_string()),
+        ]),
+        Frequency::Hourly => format!(
+            "          <key>StartInterval</key><integer>{}</integer>",
+            (m.interval_hours * 3600 + m.interval_minutes * 60).max(60)
+        ),
+        Frequency::Daily => cal(&[
+            ("Hour", hh.to_string()),
+            ("Minute", mm.to_string()),
+        ]),
+    }
+}
+
+/// C# `WriteLaunchd` plist body. `ProgramArguments` =
+/// `[exe, file, "/a", "/c"]` — the xplat `DotnetHost`+`AppDll` pair
+/// collapses to our single binary. No `RunAtLoad`/`KeepAlive` keys (the
+/// C# omits them; absent means false).
+pub fn launchd_plist(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\"><dict>\n\
+         \x20 <key>Label</key><string>{label}</string>\n\
+         \x20 <key>ProgramArguments</key><array>\n\
+         \x20   <string>{exe}</string>\n\
+         \x20   <string>{file}</string>\n\
+         \x20   <string>/a</string>\n\
+         \x20   <string>/c</string>\n\
+         \x20 </array>\n\
+         {keys}\n\
+         </dict></plist>\n",
+        label = task_name(m),
+        exe = exe,
+        file = m.file,
+        keys = schedule_keys(m, hh, mm),
+    )
+}
+
+// ---------------- schtasks args ----------------
+
+/// C# `WriteSchtasks` argument string (everything after `schtasks`).
+/// Ported verbatim: lowercase `/sc`, `/d SUN|MON|...`, `/sd yyyy/MM/dd`,
+/// `/f`, no `/rl`. `hh`/`mm` come from [`parse_time`].
+pub fn schtasks_create_args(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String {
+    let tr = format!("\"{exe}\" \"{}\" /a /c", m.file);
+    let first = first_run_date(m);
+    let sd = format!(
+        "{:04}/{:02}/{:02}",
+        first.year(),
+        first.month(),
+        first.day()
+    );
+    let st = format!("{hh:02}:{mm:02}");
+    let schedule = match m.frequency {
+        Frequency::Weekly => format!(
+            "/sc weekly /d {} /st {st} /sd {sd}",
+            day_name(m.day_of_week)[..3].to_uppercase()
+        ),
+        Frequency::Monthly => format!("/sc monthly /d {} /st {st} /sd {sd}", m.day_of_month),
+        Frequency::OneTime => format!("/sc once /st {st} /sd {sd}"),
+        Frequency::Hourly if m.interval_hours > 0 && m.interval_minutes == 0 => {
+            format!("/sc hourly /mo {}", m.interval_hours)
+        }
+        Frequency::Hourly => format!(
+            "/sc minute /mo {}",
+            (m.interval_hours * 60 + m.interval_minutes).max(1)
+        ),
+        Frequency::Daily => format!("/sc daily /st {st} /sd {sd}"),
+    };
+    format!(
+        "/create /tn \"{}\" /tr \"{tr}\" {schedule} /f",
+        task_name(m)
+    )
+}
+
+/// Delete args — C# `Remove` Windows branch.
+pub fn schtasks_delete_args(m: &ScheduledMacro) -> String {
+    format!("/delete /tn \"{}\" /f", task_name(m))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Injected command runner — records `(program, args)` instead of
+    /// spawning, so schtasks/launchctl never run in tests.
+    #[derive(Clone, Default)]
+    struct Rec(Rc<RefCell<Vec<(String, String)>>>);
+
+    impl Rec {
+        fn calls(&self) -> Vec<(String, String)> {
+            self.0.borrow().clone()
+        }
+    }
+
+    impl CommandRunner for Rec {
+        fn run(&self, program: &str, args: &str) {
+            self.0
+                .borrow_mut()
+                .push((program.to_string(), args.to_string()));
+        }
+    }
+
+    struct NoopRunner;
+    impl CommandRunner for NoopRunner {
+        fn run(&self, _p: &str, _a: &str) {}
+    }
+
+    fn test_env(rec: Rec, launchd_dir: PathBuf) -> SchedulerEnv {
+        SchedulerEnv {
+            exe: "/usr/local/bin/openrecorder".into(),
+            launchd_dir,
+            runner: Box::new(rec),
+        }
+    }
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("or_sched_{tag}_{}", std::process::id()))
+    }
+
+    fn entry(frequency: Frequency) -> ScheduledMacro {
+        ScheduledMacro {
+            file: "/tmp/macros/test.mcr".into(),
+            time: "14:30".into(),
+            frequency,
+            day_of_week: 3, // Wednesday (0=Sunday)
+            day_of_month: 15,
+            interval_hours: 2,
+            interval_minutes: 30,
+            first_run: "2025-06-10T09:15:00".into(),
+        }
+    }
+
+    // ---------- store round-trip ----------
+
+    #[test]
+    fn store_round_trip_preserves_csharp_field_names() {
+        let dir = tmpdir("rt");
+        let path = dir.join("scheduled.json");
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.all.push(entry(Frequency::Weekly));
+        store.save().unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        // PascalCase CLR property names, compact JSON (Avalonia variant).
+        for key in [
+            "\"File\"",
+            "\"Time\"",
+            "\"Frequency\"",
+            "\"DayOfWeek\"",
+            "\"DayOfMonth\"",
+            "\"IntervalHours\"",
+            "\"IntervalMinutes\"",
+            "\"FirstRun\"",
+        ] {
+            assert!(text.contains(key), "missing {key} in {text}");
+        }
+        assert!(text.contains("\"Weekly\""));
+
+        let mut loaded = ScheduledMacros::at_path(path);
+        loaded.load();
+        assert_eq!(loaded.all, vec![entry(Frequency::Weekly)]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_missing_and_corrupt_are_swallowed() {
+        let dir = tmpdir("bad");
+        let path = dir.join("scheduled.json");
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.load(); // missing file -> no-op
+        assert!(store.all.is_empty());
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, "{not json").unwrap();
+        store.load();
+        assert!(store.all.is_empty());
+
+        // One bad frequency string fails the whole array like STJ.
+        fs::write(&path, r#"[{"File":"x","Frequency":"Fortnightly"}]"#).unwrap();
+        store.load();
+        assert!(store.all.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_does_not_clear_existing_entries() {
+        // Avalonia `Load` quirk: `All.AddRange` without `Clear`.
+        let dir = tmpdir("dup");
+        let path = dir.join("scheduled.json");
+        let mut store = ScheduledMacros::at_path(path.clone());
+        store.all.push(entry(Frequency::Daily));
+        store.save().unwrap();
+
+        store.load();
+        store.load();
+        assert_eq!(store.all.len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_upserts_by_file_and_saves() {
+        let dir = tmpdir("reg");
+        let path = dir.join("scheduled.json");
+        let mut store = ScheduledMacros::at_path(path.clone());
+        let mut other = entry(Frequency::Daily);
+        other.file = "/tmp/other.mcr".into();
+        store.all.push(other);
+
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        // Missing .mcr -> SkippedMissingFile but still stored (C# Apply
+        // returns early yet SchedulerDialog still adds the entry).
+        let outcome = store.register(&entry(Frequency::Hourly), &env);
+        assert_eq!(outcome, ApplyOutcome::SkippedMissingFile);
+        assert_eq!(store.all.len(), 2);
+
+        // Re-register same file replaces, doesn't duplicate.
+        let mut again = entry(Frequency::Monthly);
+        again.time = "08:00".into();
+        store.register(&again, &env);
+        assert_eq!(store.all.len(), 2);
+        assert_eq!(store.all[1].frequency, Frequency::Monthly);
+
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(disk.contains("Monthly"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------- helpers ----------
+
+    #[test]
+    fn task_name_matches_csharp() {
+        let mut m = entry(Frequency::Daily);
+        m.file = "/a/b/my macro.mcr".into();
+        assert_eq!(task_name(&m), "my macro.mcr - Macro");
+        m.file = "C:\\x\\y.mcr".into();
+        assert_eq!(task_name(&m), "y.mcr - Macro");
+    }
+
+    #[test]
+    fn parse_time_clamps_and_defaults() {
+        assert_eq!(parse_time("14:30"), (14, 30));
+        assert_eq!(parse_time(""), (9, 0));
+        assert_eq!(parse_time("garbage"), (9, 0));
+        assert_eq!(parse_time("99:99"), (23, 59));
+        assert_eq!(parse_time("7"), (7, 0));
+    }
+
+    #[test]
+    fn day_name_zero_is_sunday() {
+        assert_eq!(day_name(0), "Sunday");
+        assert_eq!(day_name(1), "Monday");
+        assert_eq!(day_name(6), "Saturday");
+        assert_eq!(day_name(9), "Sunday");
+    }
+
+    #[test]
+    fn describe_matches_csharp_format() {
+        assert_eq!(
+            describe(&entry(Frequency::Weekly)),
+            "Weekly on Wednesday at 14:30  →  test.mcr"
+        );
+        assert_eq!(describe(&entry(Frequency::Hourly)), "Every 2h 30m  →  test.mcr");
+        assert_eq!(describe(&entry(Frequency::OneTime)), "Once at 14:30  →  test.mcr");
+        assert_eq!(describe(&entry(Frequency::Monthly)), "Monthly on day 15 at 14:30  →  test.mcr");
+        assert_eq!(describe(&entry(Frequency::Daily)), "Daily at 14:30  →  test.mcr");
+    }
+
+    // ---------- launchd plist ----------
+
+    #[test]
+    fn plist_daily_has_calendar_interval() {
+        let plist = launchd_plist(&entry(Frequency::Daily), "/usr/local/bin/openrecorder", 14, 30);
+        assert!(plist.contains("<key>Label</key><string>test.mcr - Macro</string>"));
+        assert!(plist.contains("<key>ProgramArguments</key><array>"));
+        assert!(plist.contains("<string>/usr/local/bin/openrecorder</string>"));
+        assert!(plist.contains("<string>/tmp/macros/test.mcr</string>"));
+        assert!(plist.contains("<string>/a</string>"));
+        assert!(plist.contains("<string>/c</string>"));
+        assert!(plist.contains("<key>StartCalendarInterval</key><dict>"));
+        assert!(plist.contains("<key>Hour</key><integer>14</integer>"));
+        assert!(plist.contains("<key>Minute</key><integer>30</integer>"));
+        assert!(!plist.contains("StartInterval"));
+        // No RunAtLoad/KeepAlive keys — absent means false in launchd.
+        assert!(!plist.contains("RunAtLoad"));
+        assert!(!plist.contains("KeepAlive"));
+        assert!(plist.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assert!(plist.contains("<!DOCTYPE plist PUBLIC"));
+        assert!(plist.trim_end().ends_with("</dict></plist>"));
+    }
+
+    #[test]
+    fn plist_weekly_maps_day_of_week() {
+        let plist = launchd_plist(&entry(Frequency::Weekly), "exe", 9, 5);
+        assert!(plist.contains("<key>Weekday</key><integer>3</integer>"));
+        assert!(plist.contains("<key>Hour</key><integer>9</integer>"));
+        assert!(plist.contains("<key>Minute</key><integer>5</integer>"));
+    }
+
+    #[test]
+    fn plist_monthly_maps_day_of_month() {
+        let plist = launchd_plist(&entry(Frequency::Monthly), "exe", 9, 5);
+        assert!(plist.contains("<key>Day</key><integer>15</integer>"));
+        assert!(!plist.contains("Weekday"));
+    }
+
+    #[test]
+    fn plist_onetime_includes_full_date() {
+        let plist = launchd_plist(&entry(Frequency::OneTime), "exe", 9, 5);
+        // FirstRun "2025-06-10T09:15:00" -> Year/Month/Day keys.
+        assert!(plist.contains("<key>Year</key><integer>2025</integer>"));
+        assert!(plist.contains("<key>Month</key><integer>6</integer>"));
+        assert!(plist.contains("<key>Day</key><integer>10</integer>"));
+        assert!(plist.contains("<key>Hour</key><integer>9</integer>"));
+        assert!(plist.contains("<key>Minute</key><integer>5</integer>"));
+    }
+
+    #[test]
+    fn plist_hourly_uses_start_interval_seconds() {
+        // 2h30m -> 9000s.
+        let plist = launchd_plist(&entry(Frequency::Hourly), "exe", 9, 5);
+        assert!(plist.contains("<key>StartInterval</key><integer>9000</integer>"));
+        assert!(!plist.contains("StartCalendarInterval"));
+
+        // Below the 60s floor clamps to 60 (C# Math.Max(60, ...)).
+        let mut m = entry(Frequency::Hourly);
+        m.interval_hours = 0;
+        m.interval_minutes = 0;
+        let plist = launchd_plist(&m, "exe", 9, 5);
+        assert!(plist.contains("<key>StartInterval</key><integer>60</integer>"));
+    }
+
+    #[test]
+    fn onetime_first_run_fallback_is_future() {
+        let mut m = entry(Frequency::OneTime);
+        m.first_run = "not-a-date".into();
+        // Fallback: now + 5min — just assert it doesn't panic and Year is sane.
+        let plist = launchd_plist(&m, "exe", 0, 0);
+        let year: i32 = plist
+            .split("<key>Year</key><integer>")
+            .nth(1)
+            .and_then(|s| s.split("</integer>").next())
+            .and_then(|s| s.parse().ok())
+            .unwrap();
+        assert!((2024..=2100).contains(&year));
+    }
+
+    // ---------- schtasks args (xplat dialect) ----------
+
+    #[test]
+    fn schtasks_args_per_frequency() {
+        let m = entry(Frequency::Daily);
+        assert_eq!(
+            schtasks_create_args(&m, "/opt/openrecorder", 14, 30),
+            "/create /tn \"test.mcr - Macro\" /tr \"\"/opt/openrecorder\" \"/tmp/macros/test.mcr\" /a /c\" \
+             /sc daily /st 14:30 /sd 2025/06/10 /f"
+        );
+
+        let m = entry(Frequency::Weekly); // Wednesday -> WED
+        assert!(schtasks_create_args(&m, "exe", 14, 30)
+            .contains("/sc weekly /d WED /st 14:30 /sd 2025/06/10 /f"));
+
+        let m = entry(Frequency::Monthly);
+        assert!(schtasks_create_args(&m, "exe", 14, 30)
+            .contains("/sc monthly /d 15 /st 14:30 /sd 2025/06/10 /f"));
+
+        let m = entry(Frequency::OneTime);
+        assert!(schtasks_create_args(&m, "exe", 14, 30)
+            .contains("/sc once /st 14:30 /sd 2025/06/10 /f"));
+
+        // Hourly with only hours -> /sc hourly /mo <h>.
+        let mut m = entry(Frequency::Hourly);
+        m.interval_hours = 3;
+        m.interval_minutes = 0;
+        assert!(schtasks_create_args(&m, "exe", 14, 30).contains("/sc hourly /mo 3 /f"));
+
+        // Hourly with minutes (or mixed) -> /sc minute /mo <total>.
+        let m = entry(Frequency::Hourly); // 2h30m -> 150
+        assert!(schtasks_create_args(&m, "exe", 14, 30).contains("/sc minute /mo 150 /f"));
+
+        // 0h0m -> /mo 1 floor.
+        let mut m = entry(Frequency::Hourly);
+        m.interval_hours = 0;
+        m.interval_minutes = 0;
+        assert!(schtasks_create_args(&m, "exe", 14, 30).contains("/sc minute /mo 1 /f"));
+    }
+
+    #[test]
+    fn schtasks_delete_args_match_csharp() {
+        assert_eq!(
+            schtasks_delete_args(&entry(Frequency::Daily)),
+            "/delete /tn \"test.mcr - Macro\" /f"
+        );
+    }
+
+    // ---------- backend dispatch (mocked runner, platform-gated) ----------
+
+    #[test]
+    fn apply_skips_missing_file() {
+        let m = entry(Frequency::Daily); // /tmp/macros/test.mcr doesn't exist
+        let env = test_env(Rec::default(), PathBuf::from("/tmp/nope"));
+        let store = ScheduledMacros::at_path(PathBuf::from("/tmp/nope.json"));
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::SkippedMissingFile);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_macos_writes_plist_and_loads_agent() {
+        let dir = tmpdir("apply_mac");
+        let launchd = dir.join("LaunchAgents");
+        let mcr = dir.join("test.mcr");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let mut m = entry(Frequency::Daily);
+        m.file = mcr.to_string_lossy().into_owned();
+
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+
+        // launchctl unload;load compound command, one call.
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "launchctl");
+        let plist_path = launchd.join("test.mcr - Macro.plist");
+        assert!(calls[0].1.contains(&format!("unload \"{}\" 2>/dev/null; load \"{}\"", plist_path.display(), plist_path.display())));
+
+        // Plist written with real ProgramArguments pointing at the exe.
+        let plist = fs::read_to_string(&plist_path).unwrap();
+        assert!(plist.contains("<string>/usr/local/bin/openrecorder</string>"));
+        assert!(plist.contains(&mcr.to_string_lossy().into_owned()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_windows_runs_schtasks_create() {
+        let dir = tmpdir("apply_win");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut m = entry(Frequency::Daily);
+        m.file = mcr.to_string_lossy().into_owned();
+
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "schtasks");
+        assert!(calls[0].1.starts_with("/create /tn \"test.mcr - Macro\""));
+        assert!(calls[0].1.contains("/sc daily"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
+    fn apply_other_platform_is_unsupported() {
+        let dir = tmpdir("apply_other");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut m = entry(Frequency::Daily);
+        m.file = mcr.to_string_lossy().into_owned();
+
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::UnsupportedPlatform);
+        assert!(rec.calls().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

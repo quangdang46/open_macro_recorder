@@ -95,7 +95,12 @@ impl Inner {
     }
 
     fn emit_message(&self, text: &str) {
-        if let Some(f) = self.on_message.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(f) = self
+            .on_message
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             f(text);
         }
     }
@@ -128,11 +133,7 @@ impl LauncherRuntime {
         playback: Box<dyn PlaybackHost>,
         settings: Settings,
     ) -> Self {
-        let engine = PlaybackEngine::new_shared(
-            Arc::clone(&host),
-            playback,
-            settings,
-        );
+        let engine = PlaybackEngine::new_shared(Arc::clone(&host), playback, settings);
         let inner = Arc::new(Inner {
             store: Mutex::new(store),
             host,
@@ -200,10 +201,9 @@ impl LauncherRuntime {
                 return None;
             }
             let entry = store.entries.remove(index);
-            self.inner.host.unregister_hotkey(
-                entry.vk,
-                HotkeyModifiers((entry.modifier & 0x0F) as u8),
-            );
+            self.inner
+                .host
+                .unregister_hotkey(entry.vk, HotkeyModifiers(entry.modifier & 0x0F));
             entry
         };
         Some(entry)
@@ -219,10 +219,9 @@ impl LauncherRuntime {
                 return;
             };
             let old = std::mem::replace(slot, entry);
-            self.inner.host.unregister_hotkey(
-                old.vk,
-                HotkeyModifiers((old.modifier & 0x0F) as u8),
-            );
+            self.inner
+                .host
+                .unregister_hotkey(old.vk, HotkeyModifiers(old.modifier & 0x0F));
             old
         };
         let _ = old;
@@ -243,10 +242,9 @@ impl LauncherRuntime {
         if enabled {
             self.inner.register_entry(&entry);
         } else {
-            self.inner.host.unregister_hotkey(
-                entry.vk,
-                HotkeyModifiers((entry.modifier & 0x0F) as u8),
-            );
+            self.inner
+                .host
+                .unregister_hotkey(entry.vk, HotkeyModifiers(entry.modifier & 0x0F));
         }
     }
 
@@ -323,8 +321,11 @@ impl LauncherRuntime {
     /// unreadable `.mcr`). Defaults to `eprintln!`-free no-op; wire to a
     /// UI dialog when the PlaybackForm bead lands.
     pub fn set_on_message(&self, f: impl Fn(&str) + Send + Sync + 'static) {
-        *self.inner.on_message.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Arc::new(f));
+        *self
+            .inner
+            .on_message
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
     }
 
     /// Tray "Show Hotkey Macro Launcher tool" / tray-icon double-click /
@@ -343,14 +344,26 @@ impl LauncherRuntime {
 
     /// `MainForm.ShowMe` / tray show — invokes the show handler.
     pub fn request_show(&self) {
-        if let Some(f) = self.inner.on_show.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(f) = self
+            .inner
+            .on_show
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             f();
         }
     }
 
     /// Tray "Exit" — invokes the exit handler.
     pub fn request_exit(&self) {
-        if let Some(f) = self.inner.on_exit.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(f) = self
+            .inner
+            .on_exit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             f();
         }
     }
@@ -404,11 +417,8 @@ impl Inner {
                 inner.hotkey_pressed(vk, mods);
             }
         };
-        self.host.try_register_hotkey(
-            vk,
-            HotkeyModifiers((mods & 0x0F) as u8),
-            Box::new(on_press),
-        );
+        self.host
+            .try_register_hotkey(vk, HotkeyModifiers(mods & 0x0F), Box::new(on_press));
     }
 
     fn register_entry_at(&self, index: usize) {
@@ -486,8 +496,8 @@ impl Inner {
     fn load_collection(&self, path: &str) -> Result<MacroCommandsCollection, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read macro '{path}': {e}"))?;
-        let commands = mcr::parse_commands(&text)
-            .map_err(|e| format!("cannot parse macro '{path}': {e}"))?;
+        let commands =
+            mcr::parse_commands(&text).map_err(|e| format!("cannot parse macro '{path}': {e}"))?;
         let mut collection = MacroCommandsCollection::new();
         // PLAY MACRO children parse leniently — FileMacroParser's
         // `Fn(&str) -> Vec` contract can't surface errors (same choice as
@@ -573,8 +583,8 @@ mod tests {
     #[test]
     fn register_all_skips_empty_and_disabled() {
         let (rt, host) = runtime_with(vec![
-            entry(0x58, 2, "", true),   // registers
-            entry(0, 0, "x.mcr", true), // Hotkey.Empty -> skipped
+            entry(0x58, 2, "", true),       // registers
+            entry(0, 0, "x.mcr", true),     // Hotkey.Empty -> skipped
             entry(0x59, 0, "y.mcr", false), // disabled -> skipped
         ]);
         rt.register_all();
@@ -613,12 +623,7 @@ mod tests {
         let mcr = dir.join("ok.mcr");
         std::fs::write(&mcr, "Keyboard : A : KeyDown\n").unwrap();
 
-        let (rt, host) = runtime_with(vec![entry(
-            0x58,
-            0,
-            &mcr.to_string_lossy(),
-            true,
-        )]);
+        let (rt, host) = runtime_with(vec![entry(0x58, 0, &mcr.to_string_lossy(), true)]);
         rt.register_all();
         assert!(host.press_registered_hotkey(0x58));
         assert!(rt.is_playing());

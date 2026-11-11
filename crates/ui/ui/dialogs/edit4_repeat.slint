@@ -9,6 +9,13 @@ import {
 import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditRepeatForm inherits EditDialogBase {
+
+    // EditDialogBase's ok/cancel are not re-exported on the child handle —
+    // forward them to child-declared callbacks for the Rust glue.
+    callback ok-pressed();
+    callback cancel-pressed();
+    ok => { root.ok-pressed(); }
+    cancel => { root.cancel-pressed(); }
     title-text: "Use \"REPEAT X TIMES\" statement if you want to run a block of commands\na number of times. Put a \"REPEAT\" command at the beginning of the block,\nand an \"END REPEAT\" at the end.";
 
     // RepeatCount / PromptNumberRepeats / ClipboardNumberRepeats /
@@ -25,6 +32,7 @@ export component EditRepeatForm inherits EditDialogBase {
         y: 98px;
         width: 120px;
         value <=> root.repeat-count;
+        min-value: 0;
         max-value: 100000;
         enabled: root.repeat-mode == 0;
     }
@@ -74,6 +82,7 @@ export component EditRepeatForm inherits EditDialogBase {
         y: 179px;
         width: 43px;
         value <=> root.random-upper-limit;
+        min-value: 0;
         max-value: 100;
         enabled: root.repeat-mode == 3;
     }

@@ -1,0 +1,2427 @@
+//! Glue for the batch-4 edit dialogs — COMMENT, RUN CSHARP, GOTO,
+//! IF CLIPBOARD EQUALS, IF ITERATION EQUALS, IF MESSAGE, LABEL,
+//! MESSAGE BOX, PLAY MACRO, RAS/DIAL-UP, REPEAT, SHUTDOWN and
+//! OPEN URL/WEBSITE — ports of `EditForms/{EditCommentForm,
+//! EditCSharpForm,EditGotoForm,EditIfClipForm,EditIfCurIterForm,
+//! EditIfMessageForm,EditLabelForm,EditMessageBoxForm,EditPlayMacroForm,
+//! EditRasForm,EditRepeatForm,EditShutdownForm,EditURLForm}.cs`.
+//!
+//! Structure mirrors `dialogs_edit1.rs`/`dialogs_edit2.rs`:
+//! plain-Rust `*Draft` structs mapping 1:1 onto the `.slint` in-out
+//! properties, `load`/`apply` against `&dyn MacroCommand` via the
+//! `edit_dialog_fields`/`apply_edit_dialog_fields` accessors (no
+//! downcasting), `commit` write-back through the command mutex, and
+//! `from_form`/`apply_to_form` Slint wrappers. `open_edit_*` is the
+//! optional one-call lifecycle the shell can use instead of wiring the
+//! callbacks itself.
+//!
+//! C#-faithful quirks preserved:
+//! - `SaveCommand` trim/store split per form: COMMENT/LABEL/MESSAGE BOX/
+//!   IF MESSAGE store `Text.Trim()`; GOTO/PLAY MACRO/RAS/OPEN URL store
+//!   the control text VERBATIM (only the emptiness check trims); RUN
+//!   CSHARP stores `Text.Trim()`; IF CLIPBOARD stores the raw text.
+//! - OPEN URL rejects `Trim()==""` OR a missing `"http"` substring
+//!   (`IndexOf`, case-sensitive) but stores the untrimmed text.
+//! - PLAY MACRO rejects blank paths and `Trim().Length > 256` with two
+//!   different MessageBox texts; the stored filename is verbatim.
+//! - REPEAT writes all six serialized fields; the mode setters zero
+//!   `RepeatCount` when a dynamic mode is enabled (engine accessor
+//!   reproduces the C# property order). Load maps the three flags onto
+//!   the four radios with the C# radio-group priority
+//!   random > clipboard > prompt > number.
+//! - SHUTDOWN stores `SelectedIndex + 1` — combo text edits are ignored
+//!   (the C# `DropDownList` is non-editable; our combo stays editable).
+//! - IF CLIPBOARD's `Contains` flag is derived from the compare-mode
+//!   radio exactly like `rbContains.Checked`; a stored `contains` flag
+//!   that disagrees with `compare_type` is not shown (the C#
+//!   `*_Load` only reads `CompareType`).
+//! - `btnTest` (`BaseEditIfForm`) runs `SaveCommand()` then
+//!   `EvaluateCondition()`; a failed save leaves the command unchanged
+//!   and the OLD values are still evaluated — mirrored by the `test_*`
+//!   helpers which commit best-effort then evaluate the effective
+//!   fields. OPEN URL's "Test launch" likewise runs `SaveCommand()`
+//!   then `ProcessCommand()` regardless of validation.
+//! - RUN CSHARP edits/serializes `csharp_code` 1:1; playback stays
+//!   unsupported — `RunCSharpCommand::process` still reports
+//!   `RUN_CSHARP_UNSUPPORTED_MESSAGE`.
+//!
+//! internal notes:
+//! - `MessageBox.Show` texts are returned via [`DialogReject::Message`]
+//!   / reported through [`EditDialogHooks::notify`]; the shell owns the
+//!   actual popup (same split as `dialogs_edit1`/`dialogs_edit2`).
+//! - `ComboBox.Sorted = true` is approximated by the case-insensitive
+//!   sort used across the dialog modules.
+//! - `EditRasForm_Load` reads `rasphone.pbk` INI sections via
+//!   `RASHelper.GetRASConnectionsFromFile` — Windows-only. The shell
+//!   supplies the entry list to [`open_edit_ras`]; on other platforms
+//!   it is expected to pass an empty list (the combo stays editable).
+//! - `EditPlayMacroForm.btnBrowse` opens an `OpenFileDialog` with the
+//!   `Macro files (*.mcr)|*.mcr|All files (*.*)|*.*` filter; `rfd` is
+//!   not a `ui` dependency, so [`open_edit_play_macro`] takes a
+//!   `browse` callback returning the picked path (or `None`).
+//! - IF ITERATION's `btnTest` evaluates with an empty repeater stack
+//!   (`RepeatersStack` is empty while editing) — always `False`, or the
+//!   C# `% 0` throw -> "Error. Could not test the IF command." when the
+//!   stored `IterationNumber` is 0 with MOD set.
+//! - `DialogSession`/`finish_dialog` are private to `dialogs_edit1`;
+//!   small local copies live here (same as `dialogs_edit2`'s local
+//!   `lock_command`/`notify_reject`/`string_model`, which are reused).
+//! - The `btnTest` result MessageBox has a separate title in C#; the
+//!   single-string notify shows `"Testing the IF-command: True|False"`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use openrecorder_engine::command::{
+    CommentDialogFields, EditDialogFields, GotoDialogFields, IfClipDialogFields,
+    IfCurIterDialogFields, IfMessageDialogFields, LabelDialogFields, MacroCommand,
+    MessageBoxDialogFields, PlayMacroDialogFields, RasDialogFields, RepeatDialogFields,
+    RunCSharpDialogFields, SharedCommand, ShutdownDialogFields, UrlDialogFields,
+};
+use openrecorder_engine::commands_if::{IfClipboardCommand, IfCurIterCommand, IfMessageCommand};
+use openrecorder_engine::primitives::ClipboardCompareType;
+use openrecorder_engine::{MacroCommandsCollection, PlatformHost, PlaybackHost};
+use slint::ComponentHandle;
+
+use crate::dialogs_edit1::{DialogOutcome, DialogReject, EditDialogHooks};
+use crate::dialogs_edit2::{
+    lock_command, notify_reject, string_model, INVALID_PATH_MESSAGE, INVALID_TEXT_MESSAGE,
+};
+use crate::dialogs_edit3::{if_test_result_text, IF_HELP_MESSAGE, IF_TEST_ERROR_MESSAGE, IF_TEST_TITLE};
+use crate::{
+    EditCommentForm, EditCSharpForm, EditGotoForm, EditIfClipForm, EditIfCurIterForm,
+    EditIfMessageForm, EditLabelForm, EditMessageBoxForm, EditPlayMacroForm, EditRasForm,
+    EditRepeatForm, EditShutdownForm, EditURLForm,
+};
+
+// ===========================================================================
+// Shared constants (verbatim C# MessageBox texts) + dialog session
+// ===========================================================================
+
+/// `EditCommentForm.SaveCommand` rejection.
+pub const INVALID_COMMENT_MESSAGE: &str = "Enter a comment please";
+/// `EditLabelForm`/`EditGotoForm.SaveCommand` rejection.
+pub const INVALID_LABEL_MESSAGE: &str = "Enter a label name please";
+/// `EditURLForm.SaveCommand` rejection (blank OR missing `"http"`).
+pub const INVALID_URL_MESSAGE: &str = "Enter a valid URL please";
+/// `EditCSharpForm.SaveCommand` rejection (blank / no `Program` / no `Main()`).
+pub const INVALID_CSHARP_MESSAGE: &str = "Enter valid code please";
+/// `EditRepeatForm.SaveCommand` rejection (zero count in the active mode).
+pub const INVALID_REPEAT_NUMBER_MESSAGE: &str = "Enter a valid number please";
+/// `EditIfClipForm.SaveCommand` rejection — distinct from the batch-2
+/// `INVALID_CLIP_TEXT_MESSAGE` ("Enter valid text please", which is
+/// `EditSetClipForm`'s wording; the IF form says "Enter a valid text").
+pub const INVALID_IF_CLIP_TEXT_MESSAGE: &str = "Enter a valid text please";
+/// `EditPlayMacroForm.SaveCommand` second rejection (`Trim().Length > 256`).
+pub const PLAY_MACRO_PATH_TOO_LONG_MESSAGE: &str =
+    "The file path appears to be too long, make sure the path does not exceed 256 characters.";
+
+/// `EditPlayMacroForm` path length gate (`Trim().Length > 256`).
+const PLAY_MACRO_PATH_MAX: usize = 256;
+/// `EditRepeatForm` `txtRepeatCount` designer range 0..=100000.
+const REPEAT_COUNT_MAX: i64 = 100_000;
+/// `EditRepeatForm` `txtRandomRepeatNumberUpperLimit` range 0..=100
+/// (designer leaves `Maximum` at the NumericUpDown default).
+const REPEAT_UPPER_MAX: i64 = 100;
+/// `EditIfCurIterForm` `numericUpDown1` designer range 1..=100000.
+const IF_ITER_MIN: i64 = 1;
+const IF_ITER_MAX: i64 = 100_000;
+/// `EditShutdownForm` combo has 4 items; `SelectedIndex` is 0..=3
+/// (or -1 for an empty selection, which stores `ShutType` 0 like the C#).
+const SHUTDOWN_INDEX_MAX: i32 = 3;
+
+/// `ComboBox.Sorted = true` approximation shared with the other dialog
+/// modules — case-insensitive primary, ordinal tie-break.
+pub fn sorted_combo_values(mut items: Vec<String>) -> Vec<String> {
+    items.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    items
+}
+
+/// `EditGotoForm_Load`: every `LabelCommand`'s `LabelName` becomes a
+/// combo item (`ComboBox.Sorted`). The C# iterates `listCommands` so
+/// duplicate labels appear twice; `label_commands()` is a name->index
+/// map, so duplicates collapse here (documented divergence).
+pub fn label_values_for_dialog(collection: &MacroCommandsCollection) -> Vec<String> {
+    sorted_combo_values(collection.label_commands().keys().cloned().collect())
+}
+
+struct DialogSession {
+    finished: bool,
+    on_closed: Option<Box<dyn FnOnce(DialogOutcome)>>,
+}
+
+/// Hide the window and report the outcome exactly once (OK after a
+/// successful `SaveCommand`, or Cancel). Local copy of the
+/// `dialogs_edit1` helper, which is private to that module.
+fn finish_dialog<C: ComponentHandle>(
+    weak: &slint::Weak<C>,
+    session: &Rc<RefCell<DialogSession>>,
+    outcome: DialogOutcome,
+) {
+    if let Some(f) = weak.upgrade() {
+        let _ = f.hide();
+    }
+    let mut s = session.borrow_mut();
+    if s.finished {
+        return;
+    }
+    s.finished = true;
+    if let Some(cb) = s.on_closed.take() {
+        cb(outcome);
+    }
+}
+
+fn new_session(on_closed: impl FnOnce(DialogOutcome) + 'static) -> Rc<RefCell<DialogSession>> {
+    Rc::new(RefCell::new(DialogSession {
+        finished: false,
+        on_closed: Some(Box::new(on_closed)),
+    }))
+}
+
+/// `btnTest_Click` result box — the C# `MessageBox.Show(ok.ToString(),
+/// "Testing the IF-command")` collapsed into the single-string notify.
+fn notify_if_result(hooks: &EditDialogHooks, result: Option<bool>) {
+    let Some(ok) = result else {
+        return;
+    };
+    if let Some(notify) = &hooks.notify {
+        notify(format!(
+            "{IF_TEST_TITLE}: {}",
+            if_test_result_text(ok)
+        ));
+    }
+}
+
+// ===========================================================================
+// COMMENT — EditCommentForm / CommentCommand
+// ===========================================================================
+
+/// `EditCommentForm` field state — mirrors the `.slint` in-out props.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommentDraft {
+    pub text: String,
+}
+
+impl CommentDraft {
+    /// `EditCommentForm_Load`.
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::Comment(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self { text: f.text })
+    }
+
+    /// `SaveCommand` — `Trim()==""` rejected; the TRIMMED text stored.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Comment(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        let text = self.text.trim();
+        if text.is_empty() {
+            return Err(DialogReject::Message(INVALID_COMMENT_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Comment(CommentDialogFields {
+            text: text.to_string(),
+        }));
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex (the OK handler path).
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditCommentForm) -> Self {
+        Self {
+            text: form.get_comment_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditCommentForm) {
+        form.set_comment_text(self.text.as_str().into());
+    }
+}
+
+// ===========================================================================
+// RUN CSHARP — EditCSharpForm / RunCSharpCommand
+// ===========================================================================
+
+/// `EditCSharpForm` field state. `code` keeps the source verbatim
+/// (CRLF included) so `to_line`'s `{#crlf#}` escaping round-trips 1:1.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CSharpDraft {
+    pub code: String,
+}
+
+impl CSharpDraft {
+    /// `EditCSharpForm_Load`.
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::RunCSharp(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            code: f.csharp_code,
+        })
+    }
+
+    /// `SaveCommand` — blank, missing `"Program"` or missing `"Main()"`
+    /// rejected; the TRIMMED code stored.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::RunCSharp(_))
+        ) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.code.trim().is_empty()
+            || !self.code.contains("Program")
+            || !self.code.contains("Main()")
+        {
+            return Err(DialogReject::Message(INVALID_CSHARP_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::RunCSharp(RunCSharpDialogFields {
+            csharp_code: self.code.trim().to_string(),
+        }));
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex (the OK handler path).
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditCSharpForm) -> Self {
+        Self {
+            code: form.get_code().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditCSharpForm) {
+        form.set_code(self.code.as_str().into());
+    }
+}
+
+// ===========================================================================
+// GOTO — EditGotoForm / GotoCommand
+// ===========================================================================
+
+/// `EditGotoForm` field state. `label_index` mirrors the combo selection;
+/// `SaveCommand` stores the combo TEXT, not the index.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GotoDraft {
+    pub label_name: String,
+    pub label_index: i32,
+}
+
+impl GotoDraft {
+    /// `EditGotoForm_Load` — the combo items are filled separately via
+    /// [`label_values_for_dialog`].
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::Goto(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            label_name: f.label_name,
+            label_index: -1,
+        })
+    }
+
+    /// `SaveCommand` — blank (after `Trim`) rejected; the combo text is
+    /// stored VERBATIM.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Goto(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.label_name.trim().is_empty() {
+            return Err(DialogReject::Message(INVALID_LABEL_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Goto(GotoDialogFields {
+            label_name: self.label_name.clone(),
+        }));
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex (the OK handler path).
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditGotoForm) -> Self {
+        Self {
+            label_name: form.get_label_name().to_string(),
+            label_index: form.get_label_index(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditGotoForm) {
+        form.set_label_name(self.label_name.as_str().into());
+        form.set_label_index(self.label_index);
+    }
+}
+
+// ===========================================================================
+// IF CLIPBOARD EQUALS — EditIfClipForm / IfClipboardCommand
+// ===========================================================================
+
+/// `EditIfClipForm` field state. `compare_mode` is the Slint radio
+/// code: 0 Equals, 1 Contains, 2 GreaterThan, 3 Empty — the
+/// `ClipboardCompareType` discriminants.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IfClipDraft {
+    pub clipboard_text: String,
+    pub not_equal: bool,
+    pub compare_mode: i32,
+}
+
+/// `compare_mode` radio -> `ClipboardCompareType` (`rbEmpty`/`rbContains`/
+/// `rbGreaterThan` checked in order, else Equals — the C# ternary).
+fn clip_compare_type(mode: i32) -> ClipboardCompareType {
+    match mode {
+        1 => ClipboardCompareType::Contains,
+        2 => ClipboardCompareType::GreaterThan,
+        3 => ClipboardCompareType::Empty,
+        _ => ClipboardCompareType::Equals,
+    }
+}
+
+impl IfClipDraft {
+    /// `EditIfClipForm_Load` — radios derive from `CompareType` only.
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::IfClip(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            clipboard_text: f.compared_text,
+            not_equal: f.not_equals,
+            compare_mode: f.compare_type as i32,
+        })
+    }
+
+    /// `SaveCommand` — `Text == ""` (NO trim in the C#) rejected unless
+    /// the EMPTY radio is checked; all four values stored.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::IfClip(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.clipboard_text.is_empty() && self.compare_mode != 3 {
+            return Err(DialogReject::Message(INVALID_IF_CLIP_TEXT_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::IfClip(IfClipDialogFields {
+            compared_text: self.clipboard_text.clone(),
+            not_equals: self.not_equal,
+            contains: self.compare_mode == 1,
+            compare_type: clip_compare_type(self.compare_mode),
+        }));
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex (the OK handler path).
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    /// `btnTest_Click`: `SaveCommand()` (failures reported via
+    /// `hooks.notify`, command keeps old values) then
+    /// `EvaluateCondition()` on the effective fields.
+    /// `None` when the command isn't an IF CLIPBOARD.
+    pub fn test(
+        &self,
+        cmd: &SharedCommand,
+        host: &dyn PlatformHost,
+        hooks: &EditDialogHooks,
+    ) -> Option<bool> {
+        let mut guard = lock_command(cmd)?;
+        if let Err(reject) = self.apply(&mut *guard) {
+            notify_reject(hooks, &reject);
+        }
+        let EditDialogFields::IfClip(f) = guard.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(
+            IfClipboardCommand {
+                compared_text: f.compared_text,
+                contains: f.contains,
+                not_equals: f.not_equals,
+                compare_type: f.compare_type,
+            }
+            .eval_condition(host),
+        )
+    }
+
+    pub fn from_form(form: &EditIfClipForm) -> Self {
+        Self {
+            clipboard_text: form.get_clipboard_text().to_string(),
+            not_equal: form.get_not_equal(),
+            compare_mode: form.get_compare_mode(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditIfClipForm) {
+        form.set_clipboard_text(self.clipboard_text.as_str().into());
+        form.set_not_equal(self.not_equal);
+        form.set_compare_mode(self.compare_mode);
+    }
+}
+
+// ===========================================================================
+// IF ITERATION EQUALS — EditIfCurIterForm / IfCurIterCommand
+// ===========================================================================
+
+/// `EditIfCurIterForm` field state. `iteration` is the NumericUpDown
+/// value (designer range 1..=100000).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IfCurIterDraft {
+    pub iteration: i64,
+    pub mod_check: bool,
+}
+
+impl IfCurIterDraft {
+    /// `EditIfCurIterForm_Load` — `numericUpDown1.Value = IterationNumber`
+    /// clamps to the control range like the C# assignment.
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::IfCurIter(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            iteration: f.iteration_number.clamp(IF_ITER_MIN, IF_ITER_MAX),
+            mod_check: f.mod_flag,
+        })
+    }
+
+    /// `SaveCommand` — no validation; both fields stored.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::IfCurIter(_))
+        ) {
+            return Err(DialogReject::WrongCommand);
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::IfCurIter(IfCurIterDialogFields {
+            iteration_number: self.iteration,
+            mod_flag: self.mod_check,
+        }));
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex (the OK handler path).
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    /// `btnTest_Click` — `RepeatersStack` is empty while editing, so the
+    /// evaluation uses `current_iteration = None` (the C# `Peek()` catch
+    /// yields `false`). A MOD check with `IterationNumber == 0` throws in
+    /// C#; [`IfCurIterCommand::eval_condition`] returns `None` there and
+    /// the verbatim error text is reported through `hooks.notify`.
+    /// `None` when the command isn't an IF ITERATION.
+    pub fn test(&self, cmd: &SharedCommand, hooks: &EditDialogHooks) -> Option<bool> {
+        let mut guard = lock_command(cmd)?;
+        if let Err(reject) = self.apply(&mut *guard) {
+            notify_reject(hooks, &reject);
+        }
+        let EditDialogFields::IfCurIter(f) = guard.edit_dialog_fields()? else {
+            return None;
+        };
+        let effective = IfCurIterCommand {
+            iteration_number: f.iteration_number,
+            mod_flag: f.mod_flag,
+        };
+        match effective.eval_condition(None) {
+            Some(ok) => Some(ok),
+            None => {
+                if let Some(notify) = &hooks.notify {
+                    notify(IF_TEST_ERROR_MESSAGE.to_string());
+                }
+                None
+            }
+        }
+    }
+
+    pub fn from_form(form: &EditIfCurIterForm) -> Self {
+        Self {
+            iteration: form.get_iteration() as i64,
+            mod_check: form.get_mod_check(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditIfCurIterForm) {
+        form.set_iteration(self.iteration.clamp(IF_ITER_MIN, IF_ITER_MAX) as i32);
+        form.set_mod_check(self.mod_check);
+    }
+}
+
+// ===========================================================================
+// IF MESSAGE — EditIfMessageForm / IfMessageCommand
+// ===========================================================================
+
+/// `EditIfMessageForm` field state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IfMessageDraft {
+    pub message_text: String,
+}
+
+impl IfMessageDraft {
+    /// `EditIfMessageForm_Load`.
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::IfMessage(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            message_text: f.message_text,
+        })
+    }
+
+    /// `SaveCommand` — `Trim()==""` rejected; the TRIMMED text stored.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::IfMessage(_))
+        ) {
+            return Err(DialogReject::WrongCommand);
+        }
+        let text = self.message_text.trim();
+        if text.is_empty() {
+            return Err(DialogReject::Message(INVALID_TEXT_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::IfMessage(IfMessageDialogFields {
+            message_text: text.to_string(),
+        }));
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex (the OK handler path).
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    /// `btnTest_Click` — `EvaluateCondition` is the YES/NO prompt via the
+    /// playback host (`PlayList.Host.ConfirmYesNo` in the C#).
+    /// `None` when the command isn't an IF MESSAGE.
+    pub fn test(
+        &self,
+        cmd: &SharedCommand,
+        playback: &dyn PlaybackHost,
+        hooks: &EditDialogHooks,
+    ) -> Option<bool> {
+        let mut guard = lock_command(cmd)?;
+        if let Err(reject) = self.apply(&mut *guard) {
+            notify_reject(hooks, &reject);
+        }
+        let EditDialogFields::IfMessage(f) = guard.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(
+            IfMessageCommand {
+                message_text: f.message_text,
+            }
+            .eval_condition(playback),
+        )
+    }
+
+    pub fn from_form(form: &EditIfMessageForm) -> Self {
+        Self {
+            message_text: form.get_message_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditIfMessageForm) {
+        form.set_message_text(self.message_text.as_str().into());
+    }
+}
+
+// ===========================================================================
+// LABEL — EditLabelForm / LabelCommand
+// ===========================================================================
+
+/// `EditLabelForm` field state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LabelDraft {
+    pub label_name: String,
+}
+
+impl LabelDraft {
+    /// `EditLabelForm_Load`.
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::Label(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            label_name: f.label_name,
+        })
+    }
+
+    /// `SaveCommand` — `Trim()==""` rejected; the TRIMMED name stored.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Label(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        let name = self.label_name.trim();
+        if name.is_empty() {
+            return Err(DialogReject::Message(INVALID_LABEL_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Label(LabelDialogFields {
+            label_name: name.to_string(),
+        }));
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex (the OK handler path).
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditLabelForm) -> Self {
+        Self {
+            label_name: form.get_label_name().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditLabelForm) {
+        form.set_label_name(self.label_name.as_str().into());
+    }
+}
+
+// ===========================================================================
+// MESSAGE BOX — EditMessageBoxForm / MessageBoxCommand
+// ===========================================================================
+
+/// `EditMessageBoxForm` field state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MessageBoxDraft {
+    pub message_text: String,
+}
+
+impl MessageBoxDraft {
+    /// `EditMessageBoxForm_Load`.
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::MessageBox(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            message_text: f.message_text,
+        })
+    }
+
+    /// `SaveCommand` — `Trim()==""` rejected; the TRIMMED text stored.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::MessageBox(_))
+        ) {
+            return Err(DialogReject::WrongCommand);
+        }
+        let text = self.message_text.trim();
+        if text.is_empty() {
+            return Err(DialogReject::Message(INVALID_TEXT_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::MessageBox(
+            MessageBoxDialogFields {
+                message_text: text.to_string(),
+            },
+        ));
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex (the OK handler path).
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditMessageBoxForm) -> Self {
+        Self {
+            message_text: form.get_message_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditMessageBoxForm) {
+        form.set_message_text(self.message_text.as_str().into());
+    }
+}
+
+// ===========================================================================
+// PLAY MACRO — EditPlayMacroForm / PlayMacroCommand
+// ===========================================================================
+
+/// `EditPlayMacroForm` field state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlayMacroDraft {
+    pub path: String,
+}
+
+impl PlayMacroDraft {
+    /// `EditPlayMacroForm_Load`.
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::PlayMacro(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self { path: f.filename })
+    }
+
+    /// `SaveCommand` — blank path rejected, then `Trim().Length > 256`
+    /// rejected with the long-path text; the path stored VERBATIM.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::PlayMacro(_))
+        ) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.path.trim().is_empty() {
+            return Err(DialogReject::Message(INVALID_PATH_MESSAGE));
+        }
+        // C# `Trim().Length` counts UTF-16 units; `chars().count()` is the
+        // closest portable equivalent (equal for BMP text).
+        if self.path.trim().chars().count() > PLAY_MACRO_PATH_MAX {
+            return Err(DialogReject::Message(PLAY_MACRO_PATH_TOO_LONG_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
+            filename: self.path.clone(),
+        }));
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex (the OK handler path).
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditPlayMacroForm) -> Self {
+        Self {
+            path: form.get_path().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditPlayMacroForm) {
+        form.set_path(self.path.as_str().into());
+    }
+}
+
+// ===========================================================================
+// RAS / DIAL-UP — EditRasForm / RasCommand
+// ===========================================================================
+
+/// `EditRasForm` field state. `connection_index` mirrors the combo
+/// selection; `SaveCommand` stores the combo TEXT only.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RasDraft {
+    pub connection_name: String,
+    pub connection_index: i32,
+}
+
+impl RasDraft {
+    /// `EditRasForm_Load` — `ras_values` are the entries the shell
+    /// collected (the C# `RASHelper.GetRASConnectionsFromFile` pbk
+    /// sections; empty off Windows).
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::Ras(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            connection_name: f.connection_name,
+            connection_index: -1,
+        })
+    }
+
+    /// `SaveCommand` — NO validation; the combo text stored verbatim.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Ras(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Ras(RasDialogFields {
+            connection_name: self.connection_name.clone(),
+        }));
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex (the OK handler path).
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditRasForm) -> Self {
+        Self {
+            connection_name: form.get_connection_name().to_string(),
+            connection_index: form.get_connection_index(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditRasForm) {
+        form.set_connection_name(self.connection_name.as_str().into());
+        form.set_connection_index(self.connection_index);
+    }
+}
+
+// ===========================================================================
+// REPEAT — EditRepeatForm / RepeatCommand
+// ===========================================================================
+
+/// `EditRepeatForm` field state. `repeat_mode` is the Slint radio code:
+/// 0 number-of-times, 1 prompt, 2 clipboard, 3 random.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RepeatDraft {
+    pub repeat_mode: i32,
+    pub repeat_count: i64,
+    pub prompt_text: String,
+    pub random_upper_limit: i64,
+}
+
+impl RepeatDraft {
+    /// `EditRepeatForm_Load` — the C# sets `rbPrompt`, `rbClipboard`,
+    /// `rbNumber = !prompt && !clipboard`, then `rbRandom`; radio-group
+    /// mutual exclusion makes the LAST checked radio win, giving the
+    /// priority random > clipboard > prompt > number.
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::Repeat(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        let repeat_mode = if f.random_number_repeats {
+            3
+        } else if f.clipboard_number_repeats {
+            2
+        } else if f.prompt_number_repeats {
+            1
+        } else {
+            0
+        };
+        Some(Self {
+            repeat_mode,
+            repeat_count: f.repeat_count.clamp(0, REPEAT_COUNT_MAX),
+            prompt_text: f.prompt_text,
+            random_upper_limit: f.random_repeats_upper_limit.clamp(0, REPEAT_UPPER_MAX),
+        })
+    }
+
+    /// `SaveCommand` — `(rbNumber && count=="0") || (rbRandom &&
+    /// upper=="0")` rejected; all six serialized fields stored (the
+    /// engine accessor reproduces the C# property-write order, so a
+    /// dynamic mode zeroes `RepeatCount` exactly like the setters).
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Repeat(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if (self.repeat_mode == 0 && self.repeat_count == 0)
+            || (self.repeat_mode == 3 && self.random_upper_limit == 0)
+        {
+            return Err(DialogReject::Message(INVALID_REPEAT_NUMBER_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Repeat(RepeatDialogFields {
+            repeat_count: self.repeat_count,
+            prompt_number_repeats: self.repeat_mode == 1,
+            clipboard_number_repeats: self.repeat_mode == 2,
+            prompt_text: self.prompt_text.clone(),
+            random_number_repeats: self.repeat_mode == 3,
+            random_repeats_upper_limit: self.random_upper_limit,
+        }));
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex (the OK handler path).
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditRepeatForm) -> Self {
+        Self {
+            repeat_mode: form.get_repeat_mode(),
+            repeat_count: form.get_repeat_count() as i64,
+            prompt_text: form.get_prompt_text().to_string(),
+            random_upper_limit: form.get_random_upper_limit() as i64,
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditRepeatForm) {
+        form.set_repeat_mode(self.repeat_mode);
+        form.set_repeat_count(self.repeat_count.clamp(0, REPEAT_COUNT_MAX) as i32);
+        form.set_prompt_text(self.prompt_text.as_str().into());
+        form.set_random_upper_limit(self.random_upper_limit.clamp(0, REPEAT_UPPER_MAX) as i32);
+    }
+}
+
+// ===========================================================================
+// SHUTDOWN — EditShutdownForm / ShutdownCommand
+// ===========================================================================
+
+/// `EditShutdownForm` field state. `shut_index` is the combo
+/// `SelectedIndex` (0..=3); the stored `ShutType` is `index + 1`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShutdownDraft {
+    pub shut_index: i32,
+}
+
+impl ShutdownDraft {
+    /// `EditShutdownForm_Load` — `SelectedIndex = ShutType - 1`.
+    /// Out-of-range stored values clamp to -1..=3 (the C# would throw on
+    /// `SelectedIndex = 4`; documented divergence).
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::Shutdown(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            shut_index: (f.shut_type - 1).clamp(-1, SHUTDOWN_INDEX_MAX),
+        })
+    }
+
+    /// `SaveCommand` — `ShutType = SelectedIndex + 1`; an empty selection
+    /// (-1) stores 0 exactly like the C# arithmetic. Combo text edits
+    /// are ignored (the C# `DropDownList` is non-editable).
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::Shutdown(_))
+        ) {
+            return Err(DialogReject::WrongCommand);
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Shutdown(ShutdownDialogFields {
+            shut_type: self.shut_index + 1,
+        }));
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex (the OK handler path).
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    pub fn from_form(form: &EditShutdownForm) -> Self {
+        Self {
+            shut_index: form.get_shut_index(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditShutdownForm) {
+        form.set_shut_index(self.shut_index);
+    }
+}
+
+// ===========================================================================
+// OPEN URL — EditURLForm / UrlCommand
+// ===========================================================================
+
+/// `EditURLForm` field state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UrlDraft {
+    pub url: String,
+}
+
+impl UrlDraft {
+    /// `EditURLForm_Load`.
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::Url(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self { url: f.url })
+    }
+
+    /// `SaveCommand` — `Trim()==""` OR `IndexOf("http") < 0` rejected;
+    /// the URL stored VERBATIM.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Url(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.url.trim().is_empty() || !self.url.contains("http") {
+            return Err(DialogReject::Message(INVALID_URL_MESSAGE));
+        }
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Url(UrlDialogFields {
+            url: self.url.clone(),
+        }));
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex (the OK handler path).
+    pub fn commit(&self, cmd: &SharedCommand) -> Result<(), DialogReject> {
+        let mut guard = lock_command(cmd).ok_or(DialogReject::WrongCommand)?;
+        self.apply(&mut *guard)
+    }
+
+    /// `btnTest_Click` "Test launch": `SaveCommand()` then
+    /// `ProcessCommand()` — which only calls `host.open_url`. A failed
+    /// save leaves the command untouched and the STORED url launches,
+    /// exactly like the C#.
+    pub fn test_launch(
+        &self,
+        cmd: &SharedCommand,
+        host: &dyn PlatformHost,
+        hooks: &EditDialogHooks,
+    ) -> Option<()> {
+        let mut guard = lock_command(cmd)?;
+        if let Err(reject) = self.apply(&mut *guard) {
+            notify_reject(hooks, &reject);
+        }
+        let EditDialogFields::Url(f) = guard.edit_dialog_fields()? else {
+            return None;
+        };
+        host.open_url(&f.url);
+        Some(())
+    }
+
+    pub fn from_form(form: &EditURLForm) -> Self {
+        Self {
+            url: form.get_url().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditURLForm) {
+        form.set_url(self.url.as_str().into());
+    }
+}
+
+// ===========================================================================
+// open_edit_* — instantiate + wire + show lifecycle
+// ===========================================================================
+//
+// Each returns `Ok(())` once the window is shown; completion is reported
+// through `on_closed` exactly once. A command that isn't the matching
+// editable type reports `Cancelled` immediately without showing.
+
+/// Instantiate, populate and show `EditCommentForm`.
+pub fn open_edit_comment(
+    cmd: SharedCommand,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match lock_command(&cmd).and_then(|c| CommentDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditCommentForm::new()?;
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = CommentDraft::from_form(&f);
+            match draft.commit(&cmd) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditCSharpForm` — the large
+/// sizable `Window` variant with its own `ok`/`cancel` callbacks.
+pub fn open_edit_csharp(
+    cmd: SharedCommand,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match lock_command(&cmd).and_then(|c| CSharpDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditCSharpForm::new()?;
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = CSharpDraft::from_form(&f);
+            match draft.commit(&cmd) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditGotoForm`. `label_values` are
+/// the sorted LABEL names — see [`label_values_for_dialog`].
+pub fn open_edit_goto(
+    cmd: SharedCommand,
+    label_values: Vec<String>,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match lock_command(&cmd).and_then(|c| GotoDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditGotoForm::new()?;
+    form.set_label_values(string_model(label_values.clone()));
+    // ComboBox semantics: preselect the item matching the stored text.
+    let mut draft = draft;
+    draft.label_index = label_values
+        .iter()
+        .position(|v| *v == draft.label_name)
+        .map(|i| i as i32)
+        .unwrap_or(-1);
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = GotoDraft::from_form(&f);
+            match draft.commit(&cmd) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditIfClipForm`. `host` supplies the
+/// clipboard read for `btnTest`.
+pub fn open_edit_if_clip(
+    cmd: SharedCommand,
+    host: Arc<dyn PlatformHost>,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match lock_command(&cmd).and_then(|c| IfClipDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditIfClipForm::new()?;
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = IfClipDraft::from_form(&f);
+            match draft.commit(&cmd) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let cmd = cmd.clone();
+        let host = host.clone();
+        let hooks = hooks.clone();
+        form.on_test_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = IfClipDraft::from_form(&f);
+            let result = draft.test(&cmd, &*host, &hooks);
+            notify_if_result(&hooks, result);
+        });
+    }
+    {
+        let notify = hooks.notify.clone();
+        form.on_help_pressed(move || {
+            if let Some(n) = &notify {
+                n(IF_HELP_MESSAGE.to_string());
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditIfCurIterForm`.
+pub fn open_edit_if_cur_iter(
+    cmd: SharedCommand,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match lock_command(&cmd).and_then(|c| IfCurIterDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditIfCurIterForm::new()?;
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = IfCurIterDraft::from_form(&f);
+            match draft.commit(&cmd) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_test_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = IfCurIterDraft::from_form(&f);
+            let result = draft.test(&cmd, &hooks);
+            notify_if_result(&hooks, result);
+        });
+    }
+    {
+        let notify = hooks.notify.clone();
+        form.on_help_pressed(move || {
+            if let Some(n) = &notify {
+                n(IF_HELP_MESSAGE.to_string());
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditIfMessageForm`. `playback`
+/// supplies the YES/NO prompt for `btnTest` (`ConfirmYesNo`).
+pub fn open_edit_if_message(
+    cmd: SharedCommand,
+    playback: Arc<dyn PlaybackHost>,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match lock_command(&cmd).and_then(|c| IfMessageDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditIfMessageForm::new()?;
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = IfMessageDraft::from_form(&f);
+            match draft.commit(&cmd) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let cmd = cmd.clone();
+        let playback = playback.clone();
+        let hooks = hooks.clone();
+        form.on_test_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = IfMessageDraft::from_form(&f);
+            let result = draft.test(&cmd, &*playback, &hooks);
+            notify_if_result(&hooks, result);
+        });
+    }
+    {
+        let notify = hooks.notify.clone();
+        form.on_help_pressed(move || {
+            if let Some(n) = &notify {
+                n(IF_HELP_MESSAGE.to_string());
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditLabelForm`.
+pub fn open_edit_label(
+    cmd: SharedCommand,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match lock_command(&cmd).and_then(|c| LabelDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditLabelForm::new()?;
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = LabelDraft::from_form(&f);
+            match draft.commit(&cmd) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditMessageBoxForm`.
+pub fn open_edit_message_box(
+    cmd: SharedCommand,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match lock_command(&cmd).and_then(|c| MessageBoxDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditMessageBoxForm::new()?;
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = MessageBoxDraft::from_form(&f);
+            match draft.commit(&cmd) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditPlayMacroForm`. `browse` is the
+/// shell's `.mcr` file picker — return the picked path (the C#
+/// `OpenFileDialog` filter is `Macro files (*.mcr)|*.mcr|All files
+/// (*.*)|*.*`) or `None` on cancel; the path is written into the form
+/// like `txPath.Text = dialog.FileName`.
+pub fn open_edit_play_macro(
+    cmd: SharedCommand,
+    browse: Option<Rc<dyn Fn() -> Option<String>>>,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match lock_command(&cmd).and_then(|c| PlayMacroDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditPlayMacroForm::new()?;
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = PlayMacroDraft::from_form(&f);
+            match draft.commit(&cmd) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let browse = browse.clone();
+        form.on_browse(move || {
+            let (Some(f), Some(b)) = (weak.upgrade(), &browse) else {
+                return;
+            };
+            if let Some(path) = b() {
+                f.set_path(path.as_str().into());
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditRasForm`. `ras_values` are the
+/// connection entries — see [`RasDraft::load`] for the C# source.
+pub fn open_edit_ras(
+    cmd: SharedCommand,
+    ras_values: Vec<String>,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match lock_command(&cmd).and_then(|c| RasDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditRasForm::new()?;
+    let values = sorted_combo_values(ras_values);
+    form.set_ras_values(string_model(values.clone()));
+    // ComboBox semantics: preselect the item matching the stored text.
+    let mut draft = draft;
+    draft.connection_index = values
+        .iter()
+        .position(|v| *v == draft.connection_name)
+        .map(|i| i as i32)
+        .unwrap_or(-1);
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = RasDraft::from_form(&f);
+            match draft.commit(&cmd) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditRepeatForm`.
+pub fn open_edit_repeat(
+    cmd: SharedCommand,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match lock_command(&cmd).and_then(|c| RepeatDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditRepeatForm::new()?;
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = RepeatDraft::from_form(&f);
+            match draft.commit(&cmd) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditShutdownForm`.
+pub fn open_edit_shutdown(
+    cmd: SharedCommand,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match lock_command(&cmd).and_then(|c| ShutdownDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditShutdownForm::new()?;
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = ShutdownDraft::from_form(&f);
+            match draft.commit(&cmd) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditURLForm`. `host` performs the
+/// `open_url` call for `btnTest` "Test launch".
+pub fn open_edit_url(
+    cmd: SharedCommand,
+    host: Arc<dyn PlatformHost>,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match lock_command(&cmd).and_then(|c| UrlDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditURLForm::new()?;
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = UrlDraft::from_form(&f);
+            match draft.commit(&cmd) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let cmd = cmd.clone();
+        let host = host.clone();
+        let hooks = hooks.clone();
+        form.on_test_launch(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = UrlDraft::from_form(&f);
+            draft.test_launch(&cmd, &*host, &hooks);
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+// ===========================================================================
+// Tests — every draft's field mapping against the real command structs
+// ===========================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openrecorder_engine::backends::MockHost;
+    use openrecorder_engine::commands::flow::{
+        CommentCommand, GotoCommand, LabelCommand, PlayMacroCommand,
+    };
+    use openrecorder_engine::commands::misc::{
+        MessageBoxCommand, RasCommand, RunCSharpCommand, ShutdownCommand, UrlCommand,
+    };
+    use openrecorder_engine::commands_wait::RepeatCommand;
+    use openrecorder_engine::mcr;
+    use std::sync::{Arc, Mutex};
+
+    fn shared<C: MacroCommand + 'static>(cmd: C) -> SharedCommand {
+        Arc::new(Mutex::new(cmd))
+    }
+
+    fn fields(cmd: &SharedCommand) -> EditDialogFields {
+        lock_command(cmd).unwrap().edit_dialog_fields().unwrap()
+    }
+
+    // -- COMMENT ---------------------------------------------------------
+
+    #[test]
+    fn comment_load_apply_trims_and_rejects_blank() {
+        let cmd = shared(CommentCommand {
+            text: "hello".into(),
+        });
+        let d = CommentDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.text, "hello");
+
+        let mut d = d;
+        d.text = "  note  ".into();
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Comment(ref f) if f.text == "note"
+        ));
+        assert_eq!(lock_command(&cmd).unwrap().to_line(), "COMMENT : note");
+
+        d.text = "   ".into();
+        assert_eq!(
+            d.commit(&cmd),
+            Err(DialogReject::Message(INVALID_COMMENT_MESSAGE))
+        );
+    }
+
+    // -- RUN CSHARP --------------------------------------------------------
+
+    #[test]
+    fn csharp_load_apply_validates_program_and_main() {
+        let code = "public class Program\r\n{\r\n\tpublic static void Main()\r\n\t{\r\n\t}\r\n}";
+        let cmd = shared(RunCSharpCommand {
+            csharp_code: code.into(),
+        });
+        let d = CSharpDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.code, code);
+
+        let mut d = d;
+        d.code = format!("  {code}  ");
+        d.commit(&cmd).unwrap();
+        // Trimmed on store; to_line keeps the {#crlf#} escaping 1:1.
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::RunCSharp(ref f) if f.csharp_code == code
+        ));
+
+        for bad in ["", "   ", "class Foo {}", "class Program {}"] {
+            let d = CSharpDraft {
+                code: bad.into(),
+                ..Default::default()
+            };
+            let mut guard = lock_command(&cmd).unwrap();
+            assert_eq!(
+                d.apply(&mut *guard),
+                Err(DialogReject::Message(INVALID_CSHARP_MESSAGE)),
+                "code {bad:?} should be rejected"
+            );
+        }
+    }
+
+    // -- GOTO --------------------------------------------------------------
+
+    #[test]
+    fn goto_stores_verbatim_and_rejects_blank() {
+        let cmd = shared(GotoCommand {
+            label_name: "start".into(),
+        });
+        let d = GotoDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.label_name, "start");
+
+        let mut d = d;
+        d.label_name = "  padded  ".into(); // verbatim, no trim on store
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Goto(ref f) if f.label_name == "  padded  "
+        ));
+
+        d.label_name = "  ".into();
+        assert_eq!(
+            d.commit(&cmd),
+            Err(DialogReject::Message(INVALID_LABEL_MESSAGE))
+        );
+    }
+
+    #[test]
+    fn goto_label_values_sorted_and_deduped() {
+        let mut collection = MacroCommandsCollection::new();
+        for name in ["zebra", "Apple", "mango", "Apple"] {
+            collection.add(mcr::shared_command(LabelCommand {
+                label_name: name.into(),
+            }));
+        }
+        let values = label_values_for_dialog(&collection);
+        // Sorted case-insensitively; the exact-duplicate "Apple"
+        // collapses in the name->index map (the C# adds one combo item
+        // per LabelCommand row — documented divergence).
+        assert_eq!(values, vec!["Apple", "mango", "zebra"]);
+    }
+
+    // -- IF CLIPBOARD ------------------------------------------------------
+
+    #[test]
+    fn if_clip_modes_map_flags_and_compare_type() {
+        let cmd = shared(IfClipboardCommand {
+            compared_text: "x".into(),
+            contains: false,
+            not_equals: false,
+            compare_type: ClipboardCompareType::Equals,
+        });
+        let d = IfClipDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.compare_mode, 0);
+        assert_eq!(d.clipboard_text, "x");
+
+        for (mode, ct, contains) in [
+            (0, ClipboardCompareType::Equals, false),
+            (1, ClipboardCompareType::Contains, true),
+            (2, ClipboardCompareType::GreaterThan, false),
+            (3, ClipboardCompareType::Empty, false),
+        ] {
+            let d = IfClipDraft {
+                clipboard_text: "v".into(),
+                not_equal: true,
+                compare_mode: mode,
+                ..Default::default()
+            };
+            d.commit(&cmd).unwrap();
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::IfClip(ref f)
+                    if f.compare_type == ct && f.contains == contains && f.not_equals
+            ));
+        }
+        // EMPTY mode allows blank text; other modes reject it.
+        let mut d = IfClipDraft {
+            clipboard_text: String::new(),
+            compare_mode: 3,
+            ..Default::default()
+        };
+        d.commit(&cmd).unwrap();
+        d.compare_mode = 0;
+        assert_eq!(
+            d.commit(&cmd),
+            Err(DialogReject::Message(INVALID_IF_CLIP_TEXT_MESSAGE))
+        );
+    }
+
+    #[test]
+    fn if_clip_test_evaluates_effective_fields() {
+        let host = MockHost::new();
+        host.clipboard_set_text("hello world");
+        let cmd = shared(IfClipboardCommand {
+            compared_text: "hello".into(),
+            contains: false,
+            not_equals: false,
+            compare_type: ClipboardCompareType::Contains,
+        });
+        let d = IfClipDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        let hooks = EditDialogHooks::default();
+        assert_eq!(d.test(&cmd, &host, &hooks), Some(true));
+        // not_equals flips it.
+        let d = IfClipDraft {
+            not_equal: true,
+            ..d
+        };
+        assert_eq!(d.test(&cmd, &host, &hooks), Some(false));
+
+        // A rejected save still evaluates the STORED values — use a
+        // fresh command so the earlier successful Test didn't persist
+        // `not_equals` (the C# Test button saves like OK does).
+        let cmd = shared(IfClipboardCommand {
+            compared_text: "hello".into(),
+            contains: false,
+            not_equals: false,
+            compare_type: ClipboardCompareType::Contains,
+        });
+        let bad = IfClipDraft {
+            clipboard_text: String::new(),
+            compare_mode: 0,
+            ..Default::default()
+        };
+        assert_eq!(bad.test(&cmd, &host, &hooks), Some(true));
+    }
+
+    // -- IF ITERATION -------------------------------------------------------
+
+    #[test]
+    fn if_cur_iter_load_clamps_and_apply_writes_both() {
+        let cmd = shared(IfCurIterCommand {
+            iteration_number: 500_000, // outside NumericUpDown range -> clamps
+            mod_flag: true,
+        });
+        let d = IfCurIterDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.iteration, 100_000);
+        assert!(d.mod_check);
+
+        let d = IfCurIterDraft {
+            iteration: 7,
+            mod_check: false,
+        };
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::IfCurIter(ref f)
+                if f.iteration_number == 7 && !f.mod_flag
+        ));
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "IF ITERATION EQUALS : 7 : 0"
+        );
+    }
+
+    #[test]
+    fn if_cur_iter_eval_condition_semantics() {
+        let eq = IfCurIterCommand {
+            iteration_number: 3,
+            mod_flag: false,
+        };
+        // iteration is 0-based; +1 == IterationNumber.
+        assert_eq!(eq.eval_condition(None), Some(false)); // empty stack
+        assert_eq!(eq.eval_condition(Some(2)), Some(true));
+        assert_eq!(eq.eval_condition(Some(1)), Some(false));
+
+        let md = IfCurIterCommand {
+            iteration_number: 3,
+            mod_flag: true,
+        };
+        assert_eq!(md.eval_condition(Some(2)), Some(true)); // (2+1)%3==0
+        assert_eq!(md.eval_condition(Some(0)), Some(false));
+        // MOD with IterationNumber 0 -> C# DivideByZero -> None (error).
+        let zero = IfCurIterCommand {
+            iteration_number: 0,
+            mod_flag: true,
+        };
+        assert_eq!(zero.eval_condition(Some(0)), None);
+        assert_eq!(zero.eval_condition(None), Some(false));
+    }
+
+    // -- IF MESSAGE ---------------------------------------------------------
+
+    #[test]
+    fn if_message_trims_and_tests_via_playback_host() {
+        let mut host = MockHost::new();
+        host.confirm_yes_no_result = true;
+        let cmd = shared(IfMessageCommand {
+            message_text: "old".into(),
+        });
+        let mut d = IfMessageDraft {
+            message_text: "  continue?  ".into(),
+            ..Default::default()
+        };
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::IfMessage(ref f) if f.message_text == "continue?"
+        ));
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "IF MESSAGE : continue?"
+        );
+
+        let hooks = EditDialogHooks::default();
+        d.message_text = "   ".into();
+        // Rejected save -> OLD stored value is what gets prompted.
+        assert_eq!(d.test(&cmd, &host, &hooks), Some(true));
+        let calls = host.calls_named("confirm_yes_no");
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].args.contains("continue?"));
+    }
+
+    // -- LABEL / MESSAGE BOX -----------------------------------------------
+
+    #[test]
+    fn label_and_message_box_trim_and_reject_blank() {
+        let label = shared(LabelCommand {
+            label_name: "top".into(),
+        });
+        LabelDraft {
+            label_name: "  loop_start  ".into(),
+        }
+        .commit(&label)
+        .unwrap();
+        assert!(matches!(
+            fields(&label),
+            EditDialogFields::Label(ref f) if f.label_name == "loop_start"
+        ));
+        assert_eq!(
+            LabelDraft {
+                label_name: " ".into()
+            }
+            .commit(&label),
+            Err(DialogReject::Message(INVALID_LABEL_MESSAGE))
+        );
+
+        let mb = shared(MessageBoxCommand {
+            message_text: "hi".into(),
+        });
+        MessageBoxDraft {
+            message_text: "  hello  ".into(),
+        }
+        .commit(&mb)
+        .unwrap();
+        assert!(matches!(
+            fields(&mb),
+            EditDialogFields::MessageBox(ref f) if f.message_text == "hello"
+        ));
+        assert_eq!(
+            MessageBoxDraft {
+                message_text: String::new()
+            }
+            .commit(&mb),
+            Err(DialogReject::Message(INVALID_TEXT_MESSAGE))
+        );
+    }
+
+    // -- PLAY MACRO ----------------------------------------------------------
+
+    #[test]
+    fn play_macro_validates_blank_and_length() {
+        let cmd = shared(PlayMacroCommand {
+            filename: "a.mcr".into(),
+        });
+        let d = PlayMacroDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.path, "a.mcr");
+
+        // Verbatim store (no trim).
+        PlayMacroDraft {
+            path: "  dir\\b.mcr  ".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::PlayMacro(ref f) if f.filename == "  dir\\b.mcr  "
+        ));
+
+        assert_eq!(
+            PlayMacroDraft {
+                path: "   ".into()
+            }
+            .commit(&cmd),
+            Err(DialogReject::Message(INVALID_PATH_MESSAGE))
+        );
+        let long = format!("{}{}", "a".repeat(250), "b".repeat(10));
+        assert_eq!(
+            PlayMacroDraft { path: long }.commit(&cmd),
+            Err(DialogReject::Message(PLAY_MACRO_PATH_TOO_LONG_MESSAGE))
+        );
+    }
+
+    // -- RAS -----------------------------------------------------------------
+
+    #[test]
+    fn ras_stores_verbatim_no_validation() {
+        let cmd = shared(RasCommand {
+            connection_name: "VPN".into(),
+        });
+        let d = RasDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.connection_name, "VPN");
+        assert_eq!(d.connection_index, -1);
+
+        // Even a blank name commits — the C# SaveCommand has no gate.
+        RasDraft {
+            connection_name: "  ".into(),
+            connection_index: 2,
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Ras(ref f) if f.connection_name == "  "
+        ));
+    }
+
+    // -- REPEAT ---------------------------------------------------------------
+
+    #[test]
+    fn repeat_maps_all_six_fields_per_mode() {
+        // Fixed-count round trip.
+        let mut cmd = RepeatCommand::new();
+        cmd.repeat_count = 5;
+        let shared_cmd = shared(cmd);
+        let d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+        assert_eq!(d.repeat_mode, 0);
+        assert_eq!(d.repeat_count, 5);
+
+        // Random mode wins the load priority and zeroes RepeatCount on save.
+        let mut cmd = RepeatCommand::new();
+        cmd.repeat_count = 9;
+        cmd.set_prompt_number_repeats(true);
+        cmd.set_clipboard_number_repeats(true);
+        cmd.set_random_number_repeats(true);
+        cmd.random_repeats_upper_limit = 42;
+        let shared_cmd = shared(cmd);
+        let d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+        assert_eq!(d.repeat_mode, 3);
+        assert_eq!(d.random_upper_limit, 42);
+
+        d.commit(&shared_cmd).unwrap();
+        let guard = lock_command(&shared_cmd).unwrap();
+        assert!(matches!(
+            guard.edit_dialog_fields(),
+            Some(EditDialogFields::Repeat(ref f))
+                if f.random_number_repeats
+                    && !f.prompt_number_repeats
+                    && !f.clipboard_number_repeats
+                    && f.repeat_count == 0 // setter zeroed it like the C#
+                    && f.random_repeats_upper_limit == 42
+        ));
+        assert_eq!(
+            guard.to_line(),
+            "REPEAT : 0 : 0 : 0 : Enter the number of iterations: : 1 : 42"
+        );
+    }
+
+    #[test]
+    fn repeat_prompt_mode_keeps_prompt_text() {
+        let mut cmd = RepeatCommand::new();
+        cmd.set_prompt_number_repeats(true);
+        cmd.prompt_text = "How many?".into();
+        let shared_cmd = shared(cmd);
+        let mut d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+        assert_eq!(d.repeat_mode, 1);
+        d.prompt_text = "Iterations:".into();
+        d.repeat_count = 3; // ignored once prompt mode applies
+        d.commit(&shared_cmd).unwrap();
+        let guard = lock_command(&shared_cmd).unwrap();
+        assert!(matches!(
+            guard.edit_dialog_fields(),
+            Some(EditDialogFields::Repeat(ref f))
+                if f.prompt_number_repeats
+                    && f.prompt_text == "Iterations:"
+                    && f.repeat_count == 0
+        ));
+    }
+
+    #[test]
+    fn repeat_rejects_zero_in_active_mode() {
+        let shared_cmd = shared(RepeatCommand::new());
+        // mode 0 with count 0.
+        assert_eq!(
+            RepeatDraft {
+                repeat_mode: 0,
+                repeat_count: 0,
+                ..Default::default()
+            }
+            .commit(&shared_cmd),
+            Err(DialogReject::Message(INVALID_REPEAT_NUMBER_MESSAGE))
+        );
+        // mode 3 with upper 0.
+        assert_eq!(
+            RepeatDraft {
+                repeat_mode: 3,
+                repeat_count: 0,
+                random_upper_limit: 0,
+                ..Default::default()
+            }
+            .commit(&shared_cmd),
+            Err(DialogReject::Message(INVALID_REPEAT_NUMBER_MESSAGE))
+        );
+        // Prompt/clipboard modes have no zero gate.
+        for mode in [1, 2] {
+            RepeatDraft {
+                repeat_mode: mode,
+                repeat_count: 0,
+                random_upper_limit: 0,
+                ..Default::default()
+            }
+            .commit(&shared_cmd)
+            .unwrap();
+        }
+    }
+
+    // -- SHUTDOWN ---------------------------------------------------------------
+
+    #[test]
+    fn shutdown_maps_index_to_discriminant() {
+        for (shut_type, index) in [(1, 0), (2, 1), (3, 2), (4, 3)] {
+            let cmd = shared(ShutdownCommand { shut_type });
+            let d = ShutdownDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            assert_eq!(d.shut_index, index);
+            d.commit(&cmd).unwrap();
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::Shutdown(ref f) if f.shut_type == shut_type
+            ));
+        }
+        // Out-of-range stored value clamps to -1 (empty selection).
+        let cmd = shared(ShutdownCommand { shut_type: 9 });
+        let d = ShutdownDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.shut_index, SHUTDOWN_INDEX_MAX);
+        // Index -1 stores ShutType 0 like the C# SelectedIndex arithmetic.
+        ShutdownDraft { shut_index: -1 }.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Shutdown(ref f) if f.shut_type == 0
+        ));
+    }
+
+    // -- OPEN URL ---------------------------------------------------------------
+
+    #[test]
+    fn url_requires_http_and_stores_verbatim() {
+        let cmd = shared(UrlCommand {
+            url: "https://a.b".into(),
+        });
+        let d = UrlDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.url, "https://a.b");
+
+        // Verbatim store.
+        UrlDraft {
+            url: "  http://x  ".into(),
+        }
+        .commit(&cmd)
+        .unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Url(ref f) if f.url == "  http://x  "
+        ));
+
+        for bad in ["", "   ", "ftp://x", "example.com"] {
+            assert_eq!(
+                UrlDraft {
+                    url: bad.into()
+                }
+                .commit(&cmd),
+                Err(DialogReject::Message(INVALID_URL_MESSAGE)),
+                "url {bad:?} should be rejected"
+            );
+        }
+        // Case-sensitive IndexOf like the C#.
+        assert_eq!(
+            UrlDraft {
+                url: "HTTP://x".into()
+            }
+            .commit(&cmd),
+            Err(DialogReject::Message(INVALID_URL_MESSAGE))
+        );
+    }
+
+    #[test]
+    fn url_test_launch_uses_stored_on_invalid() {
+        let cmd = shared(UrlCommand {
+            url: "https://stored.example".into(),
+        });
+        let host = MockHost::new();
+        let hooks = EditDialogHooks::default();
+        // Invalid draft -> save fails -> STORED url launches.
+        UrlDraft {
+            url: "not a url".into(),
+        }
+        .test_launch(&cmd, &host, &hooks);
+        let calls = host.calls_named("open_url");
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].args.contains("stored.example"));
+
+        // Valid draft commits then launches the NEW url.
+        UrlDraft {
+            url: "http://new.example".into(),
+        }
+        .test_launch(&cmd, &host, &hooks);
+        let calls = host.calls_named("open_url");
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].args.contains("new.example"));
+    }
+
+    // -- wrong-command guards -------------------------------------------------
+
+    #[test]
+    fn drafts_reject_wrong_command_variant() {
+        let cmd = shared(CommentCommand { text: "t".into() });
+        assert_eq!(
+            LabelDraft {
+                label_name: "x".into()
+            }
+            .commit(&cmd),
+            Err(DialogReject::WrongCommand)
+        );
+        assert_eq!(
+            RepeatDraft {
+                repeat_mode: 0,
+                repeat_count: 1,
+                ..Default::default()
+            }
+            .commit(&cmd),
+            Err(DialogReject::WrongCommand)
+        );
+        assert!(GotoDraft::load(&*lock_command(&cmd).unwrap()).is_none());
+        assert!(CSharpDraft::load(&*lock_command(&cmd).unwrap()).is_none());
+    }
+
+    // -- sorted_combo_values ----------------------------------------------------
+
+    #[test]
+    fn sorted_combo_values_case_insensitive() {
+        assert_eq!(
+            sorted_combo_values(vec!["b".into(), "A".into(), "a".into(), "C".into()]),
+            vec!["A", "a", "b", "C"]
+        );
+    }
+}

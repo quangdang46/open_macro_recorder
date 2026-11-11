@@ -460,7 +460,10 @@ mod tests {
             ..Default::default()
         };
         st.notify_started("Playing... Ctrl+Q to abort, Ctrl+P to pause", true);
-        assert_eq!(st.status_text, "Playing... Ctrl+Q to abort, Ctrl+P to pause");
+        assert_eq!(
+            st.status_text,
+            "Playing... Ctrl+Q to abort, Ctrl+P to pause"
+        );
         assert!(st.pause_enabled && st.abort_enabled);
         assert!(!st.exit_enabled);
         assert!(!st.paused && !st.finished);

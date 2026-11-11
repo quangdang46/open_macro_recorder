@@ -178,8 +178,10 @@ mod tests {
         assert_eq!(hotkey_string(0, 0), "None");
         assert_eq!(hotkey_string(0x58, 0), "X");
         assert_eq!(hotkey_string(0x58, MOD_CTRL | MOD_ALT), "Ctrl+Alt+X");
-        assert_eq!(hotkey_string(0x5A, MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_WIN),
-                   "Shift+Ctrl+Alt+Windows+Z");
+        assert_eq!(
+            hotkey_string(0x5A, MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_WIN),
+            "Shift+Ctrl+Alt+Windows+Z"
+        );
         assert_eq!(hotkey_string(0x70, MOD_CTRL), "Ctrl+F1");
         assert_eq!(hotkey_string(0x35, 0), "5");
     }

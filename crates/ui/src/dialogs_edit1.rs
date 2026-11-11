@@ -1,0 +1,1774 @@
+//! Glue for the batch-1 edit dialogs — `EditMouseForm`,
+//! `EditKeyboardForm`, `EditDelayForm`, `EditWaitForWindowForm`,
+//! `EditWaitForUserForm`, `EditWaitProcessForm` — ports of
+//! `EditForms/{EditMouseForm,EditKeyboardForm,EditDelayForm,
+//! EditWaitForWindowForm,EditWaitForUserForm,EditWaitProcessForm}.cs`.
+//!
+//! Structure mirrors `dialogs_edit3.rs`: plain-Rust `*Draft` structs that
+//! map 1:1 onto the `.slint` in-out properties, `load`/`apply` against
+//! `&dyn MacroCommand` via the `edit_dialog_fields`/
+//! `apply_edit_dialog_fields` accessors added to the engine (no
+//! downcasting), and `from_form`/`apply_to_form` Slint wrappers. The
+//! `open_edit_*` functions are the optional one-call lifecycle the shell
+//! can use instead of wiring callbacks itself; `WaitForCursorCommand`
+//! intentionally has no entry point (non-editable, like the C#).
+//!
+//! C#-faithful quirks preserved:
+//! - `SaveCommand` persists `WheelDelta` only when the event text is
+//!   exactly `"Wheel"` — `"HorizontalWheel"` enables the box but leaves
+//!   the stored delta untouched.
+//! - `EditKeyboardForm` index 0 (`"key by keycode..."`) wins over typed
+//!   text exactly like `SelectedIndex == 0` in C#.
+//! - `EditDelayForm` only assigns `tbRandomizeMS` when `Randomize` is
+//!   checked, so an unchecked dialog round-trips `RandomizeMilliseconds`
+//!   to 0.
+//! - `EditWaitForUserForm.SaveCommand` writes `Key`/`Modifiers` only in
+//!   hotkey mode (enforced again in the engine accessor).
+//! - Wait dialogs save the caption/process text verbatim (no trim);
+//!   only the emptiness check trims, and a blank value shows a
+//!   `MessageBox` and keeps the dialog open (`PreventFormClose`).
+//! - NumericUpDown fields can't hold invalid text in C#; the free-text
+//!   port rejects unparseable input on OK and clamps to the control's
+//!   designer Minimum/Maximum (documented per field below).
+//!
+//! internal notes:
+//! - `MessageBox.Show` / `WinApi.HideMacroRecorder` have no
+//!   `PlatformHost` API — [`EditDialogHooks`] lets the shell supply them.
+//! - Combo `Sorted = true` is approximated by a case-insensitive sort
+//!   (WinForms uses the current culture's linguistic compare).
+//! - The mouse F2/F3 keys and the delay HH/MM/SS/MSS sync run on Slint
+//!   timers (100ms/50ms) rather than WinForms `KeyUp`/`ValueChanged`
+//!   events — same visible behaviour, coarser granularity.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use openrecorder_engine::command::{
+    DelayDialogFields, EditDialogFields, KeyboardDialogFields, MacroCommand,
+    MouseDialogFields, SharedCommand, WaitForProcessDialogFields,
+    WaitForUserDialogFields, WaitForWindowDialogFields,
+};
+use openrecorder_engine::primitives::{
+    key_name_by_vk, vk_by_key_name, CoordinatesMode, HotkeyModifiers, KeyboardEventType,
+    MouseEventCodes,
+};
+use openrecorder_engine::PlatformHost;
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+
+use crate::{
+    EditDelayForm, EditKeyboardForm, EditMouseForm, EditWaitProcessForm, EditWaitForUserForm,
+    EditWaitForWindowForm,
+};
+
+// ===========================================================================
+// Shared types
+// ===========================================================================
+
+/// What the shell should do once an edit dialog closes — the C#
+/// `DialogResult` of `ShowDialog`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogOutcome {
+    /// OK pressed and `SaveCommand` validation passed — fields applied.
+    Confirmed,
+    /// Cancel pressed, or the command wasn't editable at all.
+    Cancelled,
+}
+
+/// Why a `*Draft::apply` refused to close the dialog — the C#
+/// `PreventFormClose = true` + `MessageBox.Show` paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialogReject {
+    /// Blank required text; payload is the verbatim C# MessageBox body.
+    Message(&'static str),
+    /// A NumericUpDown-equivalent field held unparseable text; payload
+    /// names the field for the notify message.
+    InvalidNumber(&'static str),
+    /// `edit_dialog_fields` returned `None`/a different variant — the
+    /// command is not one of the six editable batch-1 types.
+    WrongCommand,
+}
+
+/// Side-effects the shell supplies for the C# `MessageBox.Show` and
+/// `WinApi.HideMacroRecorder` calls, which have no `PlatformHost`
+/// equivalent. `None` fields are no-ops.
+#[derive(Clone, Default)]
+pub struct EditDialogHooks {
+    /// `MessageBox.Show(text)` — validation errors and the mouse `?`
+    /// help link texts.
+    pub notify: Option<Rc<dyn Fn(String)>>,
+    /// `WinApi.HideMacroRecorder(owner.Handle)` — the mouse dialog's F3.
+    pub hide_recorder: Option<Rc<dyn Fn()>>,
+}
+
+/// WinForms NumericUpDown can never hold invalid text; the free-text
+/// port parses on commit. `Ok` is clamped to the control's
+/// Minimum/Maximum, `Err` keeps the dialog open.
+fn parse_num(text: &str) -> Option<i64> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    t.parse::<i64>().ok()
+}
+
+fn parse_clamped(text: &str, min: i64, max: i64, field: &'static str) -> Result<i64, DialogReject> {
+    parse_num(text)
+        .map(|v| v.clamp(min, max))
+        .ok_or(DialogReject::InvalidNumber(field))
+}
+
+fn notify_reject(hooks: &EditDialogHooks, reject: &DialogReject) {
+    let Some(notify) = &hooks.notify else {
+        return;
+    };
+    let msg = match reject {
+        DialogReject::Message(m) => (*m).to_string(),
+        DialogReject::InvalidNumber(field) => {
+            format!("Invalid number in \"{field}\".")
+        }
+        DialogReject::WrongCommand => "This command can't be edited.".to_string(),
+    };
+    notify(msg);
+}
+
+struct DialogSession {
+    finished: bool,
+    on_closed: Option<Box<dyn FnOnce(DialogOutcome)>>,
+}
+
+/// Hide the window and report the outcome exactly once (OK after a
+/// successful `SaveCommand`, or Cancel).
+fn finish_dialog<C: ComponentHandle>(
+    weak: &slint::Weak<C>,
+    session: &Rc<RefCell<DialogSession>>,
+    outcome: DialogOutcome,
+) {
+    if let Some(f) = weak.upgrade() {
+        let _ = f.hide();
+    }
+    let mut s = session.borrow_mut();
+    if s.finished {
+        return;
+    }
+    s.finished = true;
+    if let Some(cb) = s.on_closed.take() {
+        cb(outcome);
+    }
+}
+
+fn string_model(items: Vec<String>) -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from(
+        items
+            .into_iter()
+            .map(SharedString::from)
+            .collect::<Vec<_>>(),
+    ))
+}
+
+// ===========================================================================
+// EditMouseForm
+// ===========================================================================
+
+/// `cmbEventType.Items` verbatim (C# `Items.AddRange`, 11 entries).
+/// Must stay in sync with `values:` in `edit1_mouse.slint`.
+pub const MOUSE_EVENT_NAMES: [&str; 11] = [
+    "Click",
+    "RightClick",
+    "Move",
+    "LeftButtonDown",
+    "LeftButtonUp",
+    "RightButtonDown",
+    "RightButtonUp",
+    "MiddleButtonDown",
+    "MiddleButtonUp",
+    "Wheel",
+    "HorizontalWheel",
+];
+
+// NumericUpDown designer bounds: textX/textY ±10000, txWheelDelta ±1000,
+// numRandomize default 0..=100.
+const MOUSE_XY_MAX: i64 = 10_000;
+const WHEEL_DELTA_MAX: i64 = 1_000;
+const RANDOMIZE_MAX: i64 = 100;
+
+/// `EditMouseForm` field state — mirrors the `.slint` in-out properties.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MouseDraft {
+    pub event_text: String,
+    pub event_index: i32,
+    pub x_text: String,
+    pub y_text: String,
+    pub wheel_delta_text: String,
+    /// 0 absolute / 1 relative-to-window / 2 offset-to-previous-position.
+    pub coords_mode: i32,
+    pub use_current_coords: bool,
+    pub randomize_text: String,
+}
+
+impl MouseDraft {
+    /// `EditMouseForm_Load` — snapshot the command's editable fields.
+    /// NumericUpDown `.Value` assignments clamp to the control bounds,
+    /// mirrored here.
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::Mouse(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        let event_name = f.mouse_event_code.name();
+        Some(Self {
+            event_index: MOUSE_EVENT_NAMES
+                .iter()
+                .position(|n| event_name == *n)
+                .map(|i| i as i32)
+                .unwrap_or(-1),
+            event_text: event_name,
+            x_text: (f.mouse_x as i64)
+                .clamp(-MOUSE_XY_MAX, MOUSE_XY_MAX)
+                .to_string(),
+            y_text: (f.mouse_y as i64)
+                .clamp(-MOUSE_XY_MAX, MOUSE_XY_MAX)
+                .to_string(),
+            wheel_delta_text: (f.wheel_delta as i64)
+                .clamp(-WHEEL_DELTA_MAX, WHEEL_DELTA_MAX)
+                .to_string(),
+            coords_mode: match f.coordinates_mode {
+                CoordinatesMode::Absolute => 0,
+                CoordinatesMode::RelativeToForegroundWnd => 1,
+                CoordinatesMode::RelativeToCurrentMousePosition => 2,
+            },
+            use_current_coords: f.use_current_position_ignore_xy,
+            randomize_text: (f.randomize_coordinates_by as i64)
+                .clamp(0, RANDOMIZE_MAX)
+                .to_string(),
+        })
+    }
+
+    /// `SaveCommand` — validate and write back through the engine
+    /// accessor. `WheelDelta` is only overwritten for `"Wheel"` (the C#
+    /// quirk: `HorizontalWheel` enables the box but doesn't save).
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        let prev = match cmd.edit_dialog_fields() {
+            Some(EditDialogFields::Mouse(f)) => f,
+            _ => return Err(DialogReject::WrongCommand),
+        };
+        let wheel_delta = if self.event_text == "Wheel" {
+            parse_clamped(
+                &self.wheel_delta_text,
+                -WHEEL_DELTA_MAX,
+                WHEEL_DELTA_MAX,
+                "Wheel",
+            )? as i32
+        } else {
+            prev.wheel_delta
+        };
+        // C# checks `rbAbsolute.Checked`/`rbRelativeToWnd`/`rbRelativeToCurr`
+        // in order and leaves CoordinatesMode alone when none is checked.
+        let coordinates_mode = match self.coords_mode {
+            0 => CoordinatesMode::Absolute,
+            1 => CoordinatesMode::RelativeToForegroundWnd,
+            2 => CoordinatesMode::RelativeToCurrentMousePosition,
+            _ => prev.coordinates_mode,
+        };
+        let fields = MouseDialogFields {
+            mouse_x: parse_clamped(&self.x_text, -MOUSE_XY_MAX, MOUSE_XY_MAX, "X")? as i32,
+            mouse_y: parse_clamped(&self.y_text, -MOUSE_XY_MAX, MOUSE_XY_MAX, "Y")? as i32,
+            // `Enum.Parse` overflow is an uncaught C# exception; the
+            // dialog rejects it like any other invalid number.
+            mouse_event_code: MouseEventCodes::from_event_name(&self.event_text)
+                .map_err(|_| DialogReject::InvalidNumber("Event"))?,
+            wheel_delta,
+            use_current_position_ignore_xy: self.use_current_coords,
+            coordinates_mode,
+            randomize_coordinates_by: parse_clamped(
+                &self.randomize_text,
+                0,
+                RANDOMIZE_MAX,
+                "Randomize",
+            )? as i32,
+        };
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Mouse(fields));
+        Ok(())
+    }
+
+    pub fn from_form(form: &EditMouseForm) -> Self {
+        Self {
+            event_text: form.get_event_text().to_string(),
+            event_index: form.get_event_index(),
+            x_text: form.get_x_text().to_string(),
+            y_text: form.get_y_text().to_string(),
+            wheel_delta_text: form.get_wheel_delta_text().to_string(),
+            coords_mode: form.get_coords_mode(),
+            use_current_coords: form.get_use_current_coords(),
+            randomize_text: form.get_randomize_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditMouseForm) {
+        form.set_event_text(self.event_text.as_str().into());
+        form.set_event_index(self.event_index);
+        form.set_x_text(self.x_text.as_str().into());
+        form.set_y_text(self.y_text.as_str().into());
+        form.set_wheel_delta_text(self.wheel_delta_text.as_str().into());
+        form.set_coords_mode(self.coords_mode);
+        form.set_use_current_coords(self.use_current_coords);
+        form.set_randomize_text(self.randomize_text.as_str().into());
+    }
+}
+
+/// `timer1_Tick` — refresh the lblX/lblY live cursor readout.
+pub fn mouse_poll_cursor(form: &EditMouseForm, host: &dyn PlatformHost) {
+    if let Some((x, y)) = host.get_cursor_pos() {
+        form.set_cursor_x(x.to_string().as_str().into());
+        form.set_cursor_y(y.to_string().as_str().into());
+    }
+}
+
+/// `EditMouseForm_KeyUp` F2 — write the cursor position into X/Y,
+/// clamped like the NumericUpDowns.
+pub fn mouse_capture_position(draft: &mut MouseDraft, host: &dyn PlatformHost) {
+    if let Some((x, y)) = host.get_cursor_pos() {
+        draft.x_text = (x as i64).clamp(-MOUSE_XY_MAX, MOUSE_XY_MAX).to_string();
+        draft.y_text = (y as i64).clamp(-MOUSE_XY_MAX, MOUSE_XY_MAX).to_string();
+    }
+}
+
+/// `lnkRelativeCurrHelp`/`lblRandomizeHelp` `LinkClicked` — the verbatim
+/// `MessageBox.Show` bodies keyed by the `field-help` argument.
+pub fn mouse_help_text(key: &str) -> &'static str {
+    match key {
+        "relative-curr" => "When checked - the coordinates describe a cursor SHIFT against its previous position.\r\n\r\nIt means: 'Move the mouse by X and Y pixels from ITS PREVIOUS LOCATION'",
+        "randomize" => "Macro Recorder will add a random shift to the above coordinates (in pixels).\r\n\r\nFor example, if you set this to '5' - the position will be moved\r\nleft/right/up or down by a random number of pixels from 0 to 5",
+        _ => "",
+    }
+}
+
+// ===========================================================================
+// EditKeyboardForm
+// ===========================================================================
+
+/// `cmbKeys.Items` verbatim — 112 entries, index 0 is the keycode-entry
+/// sentinel. Must stay in sync with `values:` in `edit1_keyboard.slint`.
+pub const KEY_NAMES: [&str; 112] = [
+    "key by keycode...",
+    "Back",
+    "Tab",
+    "Clear",
+    "Enter",
+    "ShiftLeft",
+    "ControlLeft",
+    "ShiftRight",
+    "ControlRight",
+    "AltLeft",
+    "AltRight",
+    "Menu",
+    "Pause",
+    "Capital",
+    "Escape",
+    "Space",
+    "PageUP",
+    "PageDOWN",
+    "End",
+    "Home",
+    "Left",
+    "Up",
+    "Right",
+    "Down",
+    "Select",
+    "Print",
+    "Execute",
+    "Snapshot",
+    "Insert",
+    "Delete",
+    "Help",
+    "D0",
+    "D1",
+    "D2",
+    "D3",
+    "D4",
+    "D5",
+    "D6",
+    "D7",
+    "D8",
+    "D9",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "LWindows",
+    "RWindows",
+    "Apps",
+    "NumPad0",
+    "NumPad1",
+    "NumPad2",
+    "NumPad3",
+    "NumPad4",
+    "NumPad5",
+    "NumPad6",
+    "NumPad7",
+    "NumPad8",
+    "NumPad9",
+    "Multiply",
+    "Add",
+    "Separator",
+    "Subtract",
+    "Decimal",
+    "Divide",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5",
+    "F6",
+    "F7",
+    "F8",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
+    "F13",
+    "F14",
+    "F15",
+    "F16",
+    "F17",
+    "F18",
+    "F19",
+    "F20",
+    "F21",
+    "F22",
+    "F23",
+    "F24",
+    "NumLock",
+    "Scroll",
+];
+
+const KEYCODE_ENTRY_INDEX: i32 = 0;
+const KEY_EVENT_NAMES: [&str; 3] = ["KeyUp", "KeyDown", "KeyPress"];
+
+/// `EditKeyboardForm` field state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyboardDraft {
+    pub event_text: String,
+    pub event_index: i32,
+    pub key_text: String,
+    pub key_index: i32,
+    pub keycode_text: String,
+}
+
+/// `KeyboardCommand.GetCodeByKey`: names containing `"KeyCode"` parse the
+/// digits after index 7; anything else goes through the name table.
+/// Unparseable `KeyCode` text yields 0 where the C# `int.Parse` would
+/// throw — the dialog can't produce it through normal use.
+fn key_code_by_name(key: &str) -> i32 {
+    if key.contains("KeyCode") {
+        return key
+            .get(7..)
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+    }
+    vk_by_key_name(key)
+}
+
+impl KeyboardDraft {
+    /// `EditKeyboardForm_Load`: `GetKeyByCode` names containing
+    /// `"KeyCode"` select index 0 and show the raw VK in textKeyCode;
+    /// named keys fill the combo text (SelectedIndex = list position or
+    /// -1 for `"none"`).
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::Keyboard(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        let name = key_name_by_vk(f.key_code);
+        let (key_text, key_index, keycode_text) = if name.contains("KeyCode") {
+            (
+                KEY_NAMES[KEYCODE_ENTRY_INDEX as usize].to_string(),
+                KEYCODE_ENTRY_INDEX,
+                (f.key_code as i64).clamp(0, 1000).to_string(),
+            )
+        } else {
+            let index = KEY_NAMES
+                .iter()
+                .position(|n| name == *n)
+                .map(|i| i as i32)
+                .unwrap_or(-1);
+            // C# leaves textKeyCode at its NumericUpDown default (0).
+            (name, index, "0".to_string())
+        };
+        let event_name = f.key_event_type.name();
+        Some(Self {
+            event_text: event_name.to_string(),
+            event_index: KEY_EVENT_NAMES
+                .iter()
+                .position(|n| *n == event_name)
+                .map(|i| i as i32)
+                .unwrap_or(-1),
+            key_text,
+            key_index,
+            keycode_text,
+        })
+    }
+
+    /// `SaveCommand`: `SelectedIndex == 0` builds `"KeyCode" + value`,
+    /// anything else uses the combo text verbatim.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::Keyboard(_))
+        ) {
+            return Err(DialogReject::WrongCommand);
+        }
+        let key = if self.key_index == KEYCODE_ENTRY_INDEX {
+            format!(
+                "KeyCode{}",
+                parse_clamped(&self.keycode_text, 0, 1000, "Key code")?
+            )
+        } else {
+            self.key_text.clone()
+        };
+        let fields = KeyboardDialogFields {
+            key_code: key_code_by_name(&key),
+            key_event_type: KeyboardEventType::from_event_name(&self.event_text),
+        };
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Keyboard(fields));
+        Ok(())
+    }
+
+    pub fn from_form(form: &EditKeyboardForm) -> Self {
+        Self {
+            event_text: form.get_event_text().to_string(),
+            event_index: form.get_event_index(),
+            key_text: form.get_key_text().to_string(),
+            key_index: form.get_key_index(),
+            keycode_text: form.get_keycode_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditKeyboardForm) {
+        form.set_event_text(self.event_text.as_str().into());
+        form.set_event_index(self.event_index);
+        form.set_key_text(self.key_text.as_str().into());
+        form.set_key_index(self.key_index);
+        form.set_keycode_text(self.keycode_text.as_str().into());
+    }
+}
+
+// ===========================================================================
+// EditDelayForm
+// ===========================================================================
+
+/// The five synced delay fields — which one the user last edited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelayField {
+    Milliseconds,
+    Hours,
+    Minutes,
+    Seconds,
+    MillisecondsPart,
+}
+
+// tbHH has no designer Maximum (NumericUpDown default 100); tbMM/tbSS are
+// 60, tbMSS 1000, tbMilliseconds 1e9, tbRandomizeMS 1e8.
+const DELAY_MS_MAX: i64 = 1_000_000_000;
+const DELAY_HH_MAX: i64 = 100;
+const DELAY_MM_MAX: i64 = 60;
+const DELAY_SS_MAX: i64 = 60;
+const DELAY_MSS_MAX: i64 = 1_000;
+const DELAY_RAND_MAX: i64 = 100_000_000;
+
+/// `EditDelayForm` field state — all five delay fields are strings; the
+/// Rust side performs the C# `ValueChanged`/`KeyUp` two-way sync.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DelayDraft {
+    pub ms_text: String,
+    pub hh_text: String,
+    pub mm_text: String,
+    pub ss_text: String,
+    pub mss_text: String,
+    pub randomize: bool,
+    pub randomize_ms_text: String,
+}
+
+/// `GetHHMMSSStringFromMilliseconds` — `(hh, mm, ss, mss)` from a
+/// millisecond total. `hh` clamps to the NumericUpDown max (100) exactly
+/// like `tbHH.Value = num3` does for delays over ~100 hours.
+pub fn delay_hms_from_ms(ms: i64) -> (i64, i64, i64, i64) {
+    let ms = ms.clamp(0, DELAY_MS_MAX);
+    let total_s = ms / 1000;
+    let rem = total_s % 3600;
+    (
+        (total_s / 3600).min(DELAY_HH_MAX),
+        rem / 60,
+        rem % 60,
+        ms % 1000,
+    )
+}
+
+/// `GetMSFromHHMMSSInputs`.
+pub fn delay_ms_from_hms(hh: i64, mm: i64, ss: i64, mss: i64) -> i64 {
+    hh * 3_600_000 + mm * 60_000 + ss * 1_000 + mss
+}
+
+/// Which synced field differs between the last-synced `prev` and the
+/// current form state. Exactly one field can differ in practice (a
+/// single TextInput has focus); ties resolve to `Milliseconds` first,
+/// then Hours/Minutes/Seconds/MillisecondsPart.
+fn delay_changed_field(prev: &DelayDraft, cur: &DelayDraft) -> Option<DelayField> {
+    let mut hms_diff = None;
+    for (field, a, b) in [
+        (DelayField::Hours, &prev.hh_text, &cur.hh_text),
+        (DelayField::Minutes, &prev.mm_text, &cur.mm_text),
+        (DelayField::Seconds, &prev.ss_text, &cur.ss_text),
+        (DelayField::MillisecondsPart, &prev.mss_text, &cur.mss_text),
+    ] {
+        if a != b {
+            hms_diff.get_or_insert(field);
+        }
+    }
+    if cur.ms_text != prev.ms_text {
+        Some(DelayField::Milliseconds)
+    } else {
+        hms_diff
+    }
+}
+
+/// The C# `ValueChanged`/`KeyUp` pair: when the user edited one synced
+/// field, rewrite the derived side. Unparseable input is left alone
+/// (retried on the next poll; rejected on OK). Returns true when `cur`
+/// was rewritten — the caller should write it back to the form.
+pub fn delay_resync(cur: &mut DelayDraft, prev: &DelayDraft) -> bool {
+    let Some(field) = delay_changed_field(prev, cur) else {
+        return false;
+    };
+    match field {
+        DelayField::Milliseconds => {
+            let Some(ms) = parse_num(&cur.ms_text) else {
+                return false;
+            };
+            let (hh, mm, ss, mss) = delay_hms_from_ms(ms);
+            cur.ms_text = ms.clamp(0, DELAY_MS_MAX).to_string();
+            cur.hh_text = hh.to_string();
+            cur.mm_text = mm.to_string();
+            cur.ss_text = ss.to_string();
+            cur.mss_text = mss.to_string();
+        }
+        _ => {
+            let (Some(hh), Some(mm), Some(ss), Some(mss)) = (
+                parse_num(&cur.hh_text),
+                parse_num(&cur.mm_text),
+                parse_num(&cur.ss_text),
+                parse_num(&cur.mss_text),
+            ) else {
+                return false;
+            };
+            let hh = hh.clamp(0, DELAY_HH_MAX);
+            let mm = mm.clamp(0, DELAY_MM_MAX);
+            let ss = ss.clamp(0, DELAY_SS_MAX);
+            let mss = mss.clamp(0, DELAY_MSS_MAX);
+            let ms = delay_ms_from_hms(hh, mm, ss, mss).clamp(0, DELAY_MS_MAX);
+            cur.ms_text = ms.to_string();
+            // Normalise the edited field's text to the clamped value
+            // (the C# NumericUpDown would display the clamped number).
+            match field {
+                DelayField::Hours => cur.hh_text = hh.to_string(),
+                DelayField::Minutes => cur.mm_text = mm.to_string(),
+                DelayField::Seconds => cur.ss_text = ss.to_string(),
+                DelayField::MillisecondsPart => cur.mss_text = mss.to_string(),
+                DelayField::Milliseconds => unreachable!(),
+            }
+        }
+    }
+    true
+}
+
+impl DelayDraft {
+    /// `EditDelayForm_Load`: `tbMilliseconds.Value = PauseInMilliseconds`
+    /// then `GetHHMMSSStringFromMilliseconds`. `tbRandomizeMS` is only
+    /// assigned when `Randomize` is checked — an unchecked dialog shows
+    /// (and saves) 0, the C# quirk.
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::Delay(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        let (hh, mm, ss, mss) = delay_hms_from_ms(f.pause_in_milliseconds as i64);
+        Some(Self {
+            ms_text: (f.pause_in_milliseconds as i64)
+                .clamp(0, DELAY_MS_MAX)
+                .to_string(),
+            hh_text: hh.to_string(),
+            mm_text: mm.to_string(),
+            ss_text: ss.to_string(),
+            mss_text: mss.to_string(),
+            randomize: f.randomize,
+            randomize_ms_text: if f.randomize {
+                (f.randomize_milliseconds as i64)
+                    .clamp(0, DELAY_RAND_MAX)
+                    .to_string()
+            } else {
+                "0".to_string()
+            },
+        })
+    }
+
+    /// `SaveCommand` — only `tbMilliseconds.Value` is persisted; the
+    /// HH/MM/SS/MSS fields are display-only (they were synced live). All
+    /// five must still parse because the C# NumericUpDowns always hold
+    /// valid numbers.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Delay(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        let ms = parse_clamped(&self.ms_text, 0, DELAY_MS_MAX, "Milliseconds")?;
+        // Hygiene: reject leftover unparseable text the poll couldn't
+        // sync (impossible through the C# NumericUpDowns).
+        for (text, max, field) in [
+            (&self.hh_text, DELAY_HH_MAX, "Hours"),
+            (&self.mm_text, DELAY_MM_MAX, "Minutes"),
+            (&self.ss_text, DELAY_SS_MAX, "Seconds"),
+            (&self.mss_text, DELAY_MSS_MAX, "Milliseconds part"),
+        ] {
+            parse_clamped(text, 0, max, field)?;
+        }
+        let randomize_ms = parse_clamped(
+            &self.randomize_ms_text,
+            0,
+            DELAY_RAND_MAX,
+            "Random milliseconds",
+        )?;
+        let fields = DelayDialogFields {
+            pause_in_milliseconds: ms as i32,
+            randomize: self.randomize,
+            randomize_milliseconds: randomize_ms as i32,
+        };
+        cmd.apply_edit_dialog_fields(&EditDialogFields::Delay(fields));
+        Ok(())
+    }
+
+    pub fn from_form(form: &EditDelayForm) -> Self {
+        Self {
+            ms_text: form.get_ms_text().to_string(),
+            hh_text: form.get_hh_text().to_string(),
+            mm_text: form.get_mm_text().to_string(),
+            ss_text: form.get_ss_text().to_string(),
+            mss_text: form.get_mss_text().to_string(),
+            randomize: form.get_randomize(),
+            randomize_ms_text: form.get_randomize_ms_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditDelayForm) {
+        form.set_ms_text(self.ms_text.as_str().into());
+        form.set_hh_text(self.hh_text.as_str().into());
+        form.set_mm_text(self.mm_text.as_str().into());
+        form.set_ss_text(self.ss_text.as_str().into());
+        form.set_mss_text(self.mss_text.as_str().into());
+        form.set_randomize(self.randomize);
+        form.set_randomize_ms_text(self.randomize_ms_text.as_str().into());
+    }
+}
+
+/// 50ms `poll` handler shared by the timer and the OK path: detect the
+/// edited field, run the C# sync and write derived values back.
+fn delay_poll_sync(form: &EditDelayForm, baseline: &Rc<RefCell<DelayDraft>>) {
+    let mut cur = DelayDraft::from_form(form);
+    let mut base = baseline.borrow_mut();
+    if cur == *base {
+        return;
+    }
+    if delay_resync(&mut cur, &base) {
+        cur.apply_to_form(form);
+    }
+    *base = cur;
+}
+
+// ===========================================================================
+// EditWaitForWindowForm / EditWaitProcessForm
+// ===========================================================================
+
+// ntxPause Maximum = 1000000, Minimum = 0 (0 = infinite).
+const WAIT_TIMEOUT_MAX: i64 = 1_000_000;
+
+/// `ComboBox.Sorted = true` approximation — WinForms sorts with the
+/// current culture's linguistic compare (case-insensitive primary);
+/// we sort case-insensitively then ordinally for determinism.
+fn sort_titles(mut items: Vec<String>) -> Vec<String> {
+    items.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    items
+}
+
+/// `FillWindowsList` — sorted visible window titles for the combo.
+pub fn window_titles_for_dialog(host: &dyn PlatformHost) -> Vec<String> {
+    sort_titles(host.window_titles())
+}
+
+/// `FillProcList` — sorted process names for the combo.
+pub fn process_names_for_dialog(host: &dyn PlatformHost) -> Vec<String> {
+    sort_titles(host.process_names())
+}
+
+/// `EditWaitForWindowForm` field state (the title list itself is an
+/// `in`-only prop refreshed via [`window_titles_for_dialog`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaitForWindowDraft {
+    pub window_title_text: String,
+    /// 0 = wait for appear (rbExists), 1 = disappear (rbNotExists).
+    pub wait_index: i32,
+    pub treat_as_regex: bool,
+    pub timeout_text: String,
+}
+
+impl WaitForWindowDraft {
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::WaitForWindow(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            window_title_text: f.window_caption.clone(),
+            wait_index: if f.exists { 0 } else { 1 },
+            treat_as_regex: f.treat_as_regex,
+            timeout_text: f
+                .pause_in_milliseconds
+                .clamp(0, WAIT_TIMEOUT_MAX)
+                .to_string(),
+        })
+    }
+
+    /// `SaveCommand`: blank (after `Trim`) title -> MessageBox +
+    /// `PreventFormClose`; otherwise the text is saved verbatim.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::WaitForWindow(_))
+        ) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.window_title_text.trim().is_empty() {
+            return Err(DialogReject::Message("Enter a window title please"));
+        }
+        let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
+        let fields = WaitForWindowDialogFields {
+            window_caption: self.window_title_text.clone(),
+            exists: self.wait_index == 0,
+            pause_in_milliseconds: timeout,
+            treat_as_regex: self.treat_as_regex,
+        };
+        cmd.apply_edit_dialog_fields(&EditDialogFields::WaitForWindow(fields));
+        Ok(())
+    }
+
+    pub fn from_form(form: &EditWaitForWindowForm) -> Self {
+        Self {
+            window_title_text: form.get_window_title_text().to_string(),
+            wait_index: form.get_wait_index(),
+            treat_as_regex: form.get_treat_as_regex(),
+            timeout_text: form.get_timeout_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditWaitForWindowForm) {
+        form.set_window_title_text(self.window_title_text.as_str().into());
+        form.set_wait_index(self.wait_index);
+        form.set_treat_as_regex(self.treat_as_regex);
+        form.set_timeout_text(self.timeout_text.as_str().into());
+    }
+}
+
+/// `EditWaitProcessForm` field state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaitForProcessDraft {
+    pub process_name_text: String,
+    /// 0 = wait for appear (rbExists), 1 = disappear (rbNotExists).
+    pub wait_index: i32,
+    pub treat_as_regex: bool,
+    pub timeout_text: String,
+}
+
+impl WaitForProcessDraft {
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::WaitForProcess(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            process_name_text: f.process_name.clone(),
+            wait_index: if f.exists { 0 } else { 1 },
+            treat_as_regex: f.treat_as_regex,
+            timeout_text: f
+                .pause_in_milliseconds
+                .clamp(0, WAIT_TIMEOUT_MAX)
+                .to_string(),
+        })
+    }
+
+    /// `SaveCommand`: blank (after `Trim`) name -> MessageBox +
+    /// `PreventFormClose`; otherwise the text is saved verbatim.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::WaitForProcess(_))
+        ) {
+            return Err(DialogReject::WrongCommand);
+        }
+        if self.process_name_text.trim().is_empty() {
+            return Err(DialogReject::Message("Enter a process name please"));
+        }
+        let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
+        let fields = WaitForProcessDialogFields {
+            process_name: self.process_name_text.clone(),
+            exists: self.wait_index == 0,
+            pause_in_milliseconds: timeout,
+            treat_as_regex: self.treat_as_regex,
+        };
+        cmd.apply_edit_dialog_fields(&EditDialogFields::WaitForProcess(fields));
+        Ok(())
+    }
+
+    pub fn from_form(form: &EditWaitProcessForm) -> Self {
+        Self {
+            process_name_text: form.get_process_name_text().to_string(),
+            wait_index: form.get_wait_index(),
+            treat_as_regex: form.get_treat_as_regex(),
+            timeout_text: form.get_timeout_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditWaitProcessForm) {
+        form.set_process_name_text(self.process_name_text.as_str().into());
+        form.set_wait_index(self.wait_index);
+        form.set_treat_as_regex(self.treat_as_regex);
+        form.set_timeout_text(self.timeout_text.as_str().into());
+    }
+}
+
+// ===========================================================================
+// EditWaitForUserForm
+// ===========================================================================
+
+/// `EditWaitForUserForm` field state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaitForUserDraft {
+    /// 0 = wait for ANY activity (rbWaitForAny), 1 = hotkey (rbWaitForHotkey).
+    pub wait_index: i32,
+    pub hotkey_vk: i32,
+    /// `HotkeyModifiers` flags (Alt=1 Ctrl=2 Shift=4 Win=8).
+    pub hotkey_mods: i32,
+    pub timeout_text: String,
+}
+
+impl WaitForUserDraft {
+    pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
+        let EditDialogFields::WaitForUser(f) = cmd.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(Self {
+            wait_index: if f.wait_for_anything { 0 } else { 1 },
+            hotkey_vk: f.key,
+            hotkey_mods: f.modifiers.0,
+            timeout_text: f
+                .pause_in_milliseconds
+                .clamp(0, WAIT_TIMEOUT_MAX)
+                .to_string(),
+        })
+    }
+
+    /// `SaveCommand`: timeout and `WaitForAnything` always write;
+    /// `Key`/`Modifiers` only in hotkey mode (the engine accessor repeats
+    /// the guard).
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::WaitForUser(_))
+        ) {
+            return Err(DialogReject::WrongCommand);
+        }
+        let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
+        let fields = WaitForUserDialogFields {
+            wait_for_anything: self.wait_index == 0,
+            key: self.hotkey_vk,
+            modifiers: HotkeyModifiers(self.hotkey_mods),
+            pause_in_milliseconds: timeout,
+        };
+        cmd.apply_edit_dialog_fields(&EditDialogFields::WaitForUser(fields));
+        Ok(())
+    }
+
+    pub fn from_form(form: &EditWaitForUserForm) -> Self {
+        Self {
+            wait_index: form.get_wait_index(),
+            hotkey_vk: form.get_hotkey_vk(),
+            hotkey_mods: form.get_hotkey_mods(),
+            timeout_text: form.get_timeout_text().to_string(),
+        }
+    }
+
+    pub fn apply_to_form(&self, form: &EditWaitForUserForm) {
+        form.set_wait_index(self.wait_index);
+        form.set_hotkey_vk(self.hotkey_vk);
+        form.set_hotkey_mods(self.hotkey_mods);
+        form.set_timeout_text(self.timeout_text.as_str().into());
+    }
+}
+
+// ===========================================================================
+// open_edit_* — instantiate + wire + show lifecycle
+// ===========================================================================
+//
+// Each returns `Ok(())` once the window is shown; completion is reported
+// through `on_closed` exactly once. A command that isn't the matching
+// editable type reports `Cancelled` immediately without showing.
+
+/// Instantiate, populate and show `EditMouseForm`. Requires the platform
+/// host for the cursor readout, F2 capture and F3 hide-recorder.
+pub fn open_edit_mouse(
+    cmd: SharedCommand,
+    host: Arc<dyn PlatformHost>,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match cmd.lock().ok().and_then(|c| MouseDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditMouseForm::new()?;
+    draft.apply_to_form(&form);
+    let session = Rc::new(RefCell::new(DialogSession {
+        finished: false,
+        on_closed: Some(Box::new(on_closed)),
+    }));
+
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_poll(move || {
+            if let Some(f) = weak.upgrade() {
+                mouse_poll_cursor(&f, &*host);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_capture_position(move || {
+            if let Some(f) = weak.upgrade() {
+                let mut d = MouseDraft::from_form(&f);
+                mouse_capture_position(&mut d, &*host);
+                d.apply_to_form(&f);
+            }
+        });
+    }
+    {
+        let hide = hooks.hide_recorder.clone();
+        form.on_hide_recorder(move || {
+            if let Some(h) = &hide {
+                h();
+            }
+        });
+    }
+    {
+        let notify = hooks.notify.clone();
+        form.on_field_help(move |key: SharedString| {
+            if let Some(n) = &notify {
+                n(mouse_help_text(key.as_str()).to_string());
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = MouseDraft::from_form(&f);
+            let Ok(mut guard) = cmd.lock() else {
+                return;
+            };
+            match draft.apply(&mut *guard) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if let Some(_f) = weak.upgrade() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditKeyboardForm`.
+pub fn open_edit_keyboard(
+    cmd: SharedCommand,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match cmd.lock().ok().and_then(|c| KeyboardDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditKeyboardForm::new()?;
+    draft.apply_to_form(&form);
+    let session = Rc::new(RefCell::new(DialogSession {
+        finished: false,
+        on_closed: Some(Box::new(on_closed)),
+    }));
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = KeyboardDraft::from_form(&f);
+            let Ok(mut guard) = cmd.lock() else {
+                return;
+            };
+            match draft.apply(&mut *guard) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditDelayForm`. A 50ms `poll` keeps
+/// the HH/MM/SS/MSS fields in sync like the C# `ValueChanged`/`KeyUp`
+/// handlers.
+pub fn open_edit_delay(
+    cmd: SharedCommand,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match cmd.lock().ok().and_then(|c| DelayDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditDelayForm::new()?;
+    draft.apply_to_form(&form);
+    let session = Rc::new(RefCell::new(DialogSession {
+        finished: false,
+        on_closed: Some(Box::new(on_closed)),
+    }));
+    let baseline = Rc::new(RefCell::new(draft));
+    {
+        let weak = form.as_weak();
+        let baseline = baseline.clone();
+        form.on_poll(move || {
+            if let Some(f) = weak.upgrade() {
+                delay_poll_sync(&f, &baseline);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let baseline = baseline.clone();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            // Final sync so an edit inside the last poll interval isn't lost.
+            delay_poll_sync(&f, &baseline);
+            let draft = DelayDraft::from_form(&f);
+            let Ok(mut guard) = cmd.lock() else {
+                return;
+            };
+            match draft.apply(&mut *guard) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditWaitForWindowForm`. `host`
+/// supplies the (sorted) window-title list and the refresh button.
+pub fn open_edit_wait_for_window(
+    cmd: SharedCommand,
+    host: Arc<dyn PlatformHost>,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match cmd.lock().ok().and_then(|c| WaitForWindowDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditWaitForWindowForm::new()?;
+    draft.apply_to_form(&form);
+    form.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+    let session = Rc::new(RefCell::new(DialogSession {
+        finished: false,
+        on_closed: Some(Box::new(on_closed)),
+    }));
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_refresh_list(move || {
+            if let Some(f) = weak.upgrade() {
+                // C# FillWindowsList clears items but keeps cmbWindows.Text.
+                f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = WaitForWindowDraft::from_form(&f);
+            let Ok(mut guard) = cmd.lock() else {
+                return;
+            };
+            match draft.apply(&mut *guard) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditWaitForUserForm`.
+pub fn open_edit_wait_for_user(
+    cmd: SharedCommand,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match cmd.lock().ok().and_then(|c| WaitForUserDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditWaitForUserForm::new()?;
+    draft.apply_to_form(&form);
+    let session = Rc::new(RefCell::new(DialogSession {
+        finished: false,
+        on_closed: Some(Box::new(on_closed)),
+    }));
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = WaitForUserDraft::from_form(&f);
+            let Ok(mut guard) = cmd.lock() else {
+                return;
+            };
+            match draft.apply(&mut *guard) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// Instantiate, populate and show `EditWaitProcessForm`. `host`
+/// supplies the (sorted) process-name list and the refresh button.
+pub fn open_edit_wait_process(
+    cmd: SharedCommand,
+    host: Arc<dyn PlatformHost>,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match cmd.lock().ok().and_then(|c| WaitForProcessDraft::load(&*c)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled);
+            return Ok(());
+        }
+    };
+    let form = EditWaitProcessForm::new()?;
+    draft.apply_to_form(&form);
+    form.set_process_names(string_model(process_names_for_dialog(&*host)));
+    let session = Rc::new(RefCell::new(DialogSession {
+        finished: false,
+        on_closed: Some(Box::new(on_closed)),
+    }));
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_refresh_list(move || {
+            if let Some(f) = weak.upgrade() {
+                f.set_process_names(string_model(process_names_for_dialog(&*host)));
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let cmd = cmd.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = WaitForProcessDraft::from_form(&f);
+            let Ok(mut guard) = cmd.lock() else {
+                return;
+            };
+            match draft.apply(&mut *guard) {
+                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Err(reject) => notify_reject(&hooks, &reject),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+// ===========================================================================
+// Tests — pure draft/load/apply/validation coverage (no Slint loop needed)
+// ===========================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openrecorder_engine::commands::input::{DelayCommand, KeyboardCommand, MouseCommand};
+    use openrecorder_engine::commands_wait::{
+        WaitForProcessCommand, WaitForUserCommand, WaitForWindowCommand,
+    };
+    use openrecorder_engine::HeadlessHost;
+
+    // ----- Mouse -----
+
+    #[test]
+    fn mouse_load_roundtrip_absolute() {
+        let cmd = MouseCommand {
+            mouse_x: 100,
+            mouse_y: -50,
+            mouse_event_code: MouseEventCodes::Wheel,
+            wheel_delta: 3,
+            use_current_position_ignore_xy: false,
+            coordinates_mode: CoordinatesMode::Absolute,
+            randomize_coordinates_by: 5,
+        };
+        let draft = MouseDraft::load(&cmd).unwrap();
+        assert_eq!(draft.event_text, "Wheel");
+        assert_eq!(draft.event_index, 9);
+        assert_eq!(draft.x_text, "100");
+        assert_eq!(draft.y_text, "-50");
+        assert_eq!(draft.coords_mode, 0);
+        assert!(!draft.use_current_coords);
+        assert_eq!(draft.randomize_text, "5");
+    }
+
+    #[test]
+    fn mouse_apply_wheel_delta_only_for_wheel() {
+        // "Wheel" persists the delta.
+        let mut cmd = MouseCommand::default();
+        cmd.wheel_delta = 7;
+        let mut draft = MouseDraft::load(&cmd).unwrap();
+        draft.event_text = "Wheel".to_string();
+        draft.wheel_delta_text = "4".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.wheel_delta, 4);
+
+        // "HorizontalWheel" enables the box but keeps the old delta (C#).
+        let mut cmd = MouseCommand::default();
+        cmd.wheel_delta = 7;
+        let mut draft = MouseDraft::load(&cmd).unwrap();
+        draft.event_text = "HorizontalWheel".to_string();
+        draft.wheel_delta_text = "4".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.wheel_delta, 7);
+        assert_eq!(cmd.mouse_event_code, MouseEventCodes::HorizontalWheel);
+    }
+
+    #[test]
+    fn mouse_apply_clamps_and_rejects() {
+        let mut cmd = MouseCommand::default();
+        let mut draft = MouseDraft::load(&cmd).unwrap();
+        draft.x_text = "99999".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.mouse_x, 10_000);
+
+        draft.x_text = "abc".to_string();
+        assert_eq!(draft.apply(&mut cmd), Err(DialogReject::InvalidNumber("X")));
+    }
+
+    #[test]
+    fn mouse_capture_position_clamps() {
+        struct PosHost;
+        impl PlatformHost for PosHost {
+            fn get_cursor_pos(&self) -> Option<(i32, i32)> {
+                Some((20_000, -20_000))
+            }
+        }
+        let mut draft = MouseDraft::load(&MouseCommand::default()).unwrap();
+        mouse_capture_position(&mut draft, &PosHost);
+        assert_eq!(draft.x_text, "10000");
+        assert_eq!(draft.y_text, "-10000");
+    }
+
+    // ----- Keyboard -----
+
+    #[test]
+    fn keyboard_load_named_and_keycode() {
+        let mut cmd = KeyboardCommand::default();
+        cmd.key_code = 65; // 'A'
+        cmd.key_event_type = KeyboardEventType::KeyDown;
+        let draft = KeyboardDraft::load(&cmd).unwrap();
+        assert_eq!(draft.key_text, "A");
+        assert!(draft.key_index > 0);
+        assert_eq!(draft.event_text, "KeyDown");
+
+        // VK 200 has no name -> "KeyCode200" -> index 0 + raw code.
+        cmd.key_code = 200;
+        let draft = KeyboardDraft::load(&cmd).unwrap();
+        assert_eq!(draft.key_index, 0);
+        assert_eq!(draft.key_text, "key by keycode...");
+        assert_eq!(draft.keycode_text, "200");
+    }
+
+    #[test]
+    fn keyboard_apply_keycode_entry_wins() {
+        let mut cmd = KeyboardCommand::default();
+        let mut draft = KeyboardDraft::load(&cmd).unwrap();
+        // Index 0 wins even though key_text still shows a name.
+        draft.key_index = 0;
+        draft.keycode_text = "200".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.key_code, 200);
+
+        // Named key path.
+        draft.key_index = 30; // arbitrary non-zero
+        draft.key_text = "B".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.key_code, 66);
+    }
+
+    #[test]
+    fn keyboard_apply_unknown_name_is_zero() {
+        let mut cmd = KeyboardCommand::default();
+        let mut draft = KeyboardDraft::load(&cmd).unwrap();
+        draft.key_index = -1;
+        draft.key_text = "not-a-key".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.key_code, 0);
+    }
+
+    // ----- Delay -----
+
+    #[test]
+    fn delay_hms_roundtrip() {
+        assert_eq!(delay_hms_from_ms(3_723_004), (1, 2, 3, 4));
+        assert_eq!(delay_ms_from_hms(1, 2, 3, 4), 3_723_004);
+        // >100h clamps the hours field like tbHH.Value does
+        // (400000s = 111h6m40s -> hh shows the clamped 100).
+        assert_eq!(delay_hms_from_ms(400_000_000), (100, 6, 40, 0));
+    }
+
+    #[test]
+    fn delay_resync_ms_to_hms() {
+        let prev = DelayDraft {
+            ms_text: "0".to_string(),
+            hh_text: "0".to_string(),
+            mm_text: "0".to_string(),
+            ss_text: "0".to_string(),
+            mss_text: "0".to_string(),
+            randomize: false,
+            randomize_ms_text: "0".to_string(),
+        };
+        let mut cur = prev.clone();
+        cur.ms_text = "3723004".to_string();
+        assert!(delay_resync(&mut cur, &prev));
+        assert_eq!(cur.hh_text, "1");
+        assert_eq!(cur.mm_text, "2");
+        assert_eq!(cur.ss_text, "3");
+        assert_eq!(cur.mss_text, "4");
+    }
+
+    #[test]
+    fn delay_resync_hms_to_ms() {
+        let mut cur = DelayDraft {
+            ms_text: "0".to_string(),
+            hh_text: "1".to_string(),
+            mm_text: "2".to_string(),
+            ss_text: "3".to_string(),
+            mss_text: "4".to_string(),
+            randomize: false,
+            randomize_ms_text: "0".to_string(),
+        };
+        let prev = cur.clone();
+        cur.hh_text = "5".to_string();
+        assert!(delay_resync(&mut cur, &prev));
+        // 5*3600000 + 2*60000 + 3*1000 + 4
+        assert_eq!(cur.ms_text, "18123004");
+    }
+
+    #[test]
+    fn delay_load_unchecked_randomize_shows_zero() {
+        let cmd = DelayCommand {
+            pause_in_milliseconds: 1500,
+            randomize: false,
+            randomize_milliseconds: 500,
+        };
+        let draft = DelayDraft::load(&cmd).unwrap();
+        assert_eq!(draft.ms_text, "1500");
+        assert_eq!(draft.hh_text, "0");
+        assert_eq!(draft.mm_text, "0");
+        assert_eq!(draft.ss_text, "1");
+        assert_eq!(draft.mss_text, "500");
+        assert_eq!(draft.randomize_ms_text, "0"); // C# quirk
+
+        // Applying writes RandomizeMilliseconds = 0 back.
+        let mut cmd2 = cmd;
+        draft.apply(&mut cmd2).unwrap();
+        assert_eq!(cmd2.randomize_milliseconds, 0);
+    }
+
+    #[test]
+    fn delay_apply_rejects_garbage() {
+        let mut cmd = DelayCommand {
+            pause_in_milliseconds: 0,
+            randomize: false,
+            randomize_milliseconds: 0,
+        };
+        let mut draft = DelayDraft::load(&cmd).unwrap();
+        draft.hh_text = "abc".to_string();
+        assert!(matches!(
+            draft.apply(&mut cmd),
+            Err(DialogReject::InvalidNumber(_))
+        ));
+    }
+
+    // ----- WaitForWindow -----
+
+    #[test]
+    fn wait_window_load_apply_and_blank_reject() {
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "Notepad".to_string();
+        cmd.exists = false;
+        cmd.pause_in_milliseconds = 5000;
+        cmd.treat_as_regex = true;
+
+        let draft = WaitForWindowDraft::load(&cmd).unwrap();
+        assert_eq!(draft.wait_index, 1);
+        assert_eq!(draft.timeout_text, "5000");
+
+        let mut draft2 = draft.clone();
+        draft2.window_title_text = "   ".to_string();
+        assert_eq!(
+            draft2.apply(&mut cmd),
+            Err(DialogReject::Message("Enter a window title please"))
+        );
+
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.window_caption, "Notepad");
+        assert!(!cmd.exists);
+        assert_eq!(cmd.pause_in_milliseconds, 5000);
+        assert!(cmd.treat_as_regex);
+    }
+
+    #[test]
+    fn wait_window_timeout_clamps() {
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "x".to_string();
+        let mut draft = WaitForWindowDraft::load(&cmd).unwrap();
+        draft.timeout_text = "99999999".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.pause_in_milliseconds, 1_000_000);
+    }
+
+    #[test]
+    fn sort_titles_is_case_insensitive() {
+        let sorted = sort_titles(vec![
+            "zebra".to_string(),
+            "Apple".to_string(),
+            "banana".to_string(),
+        ]);
+        assert_eq!(sorted, vec!["Apple", "banana", "zebra"]);
+    }
+
+    // ----- WaitForProcess -----
+
+    #[test]
+    fn wait_process_blank_reject_and_apply() {
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "notepad".to_string();
+        let draft = WaitForProcessDraft::load(&cmd).unwrap();
+        assert_eq!(draft.wait_index, 0);
+
+        let mut blank = draft.clone();
+        blank.process_name_text = String::new();
+        assert_eq!(
+            blank.apply(&mut cmd),
+            Err(DialogReject::Message("Enter a process name please"))
+        );
+
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.process_name, "notepad");
+    }
+
+    // ----- WaitForUser -----
+
+    #[test]
+    fn wait_user_hotkey_mode_only_updates_key() {
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        cmd.key = 65;
+        cmd.modifiers = HotkeyModifiers::CONTROL;
+        cmd.pause_in_milliseconds = 1000;
+
+        // Switch to "any activity": key/modifiers must be preserved (C#).
+        let mut draft = WaitForUserDraft::load(&cmd).unwrap();
+        draft.wait_index = 0;
+        draft.timeout_text = "2000".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert!(cmd.wait_for_anything);
+        assert_eq!(cmd.pause_in_milliseconds, 2000);
+        assert_eq!(cmd.key, 65);
+        assert_eq!(cmd.modifiers, HotkeyModifiers::CONTROL);
+
+        // Back to hotkey mode with new values.
+        let mut draft = WaitForUserDraft::load(&cmd).unwrap();
+        draft.wait_index = 1;
+        draft.hotkey_vk = 66;
+        draft.hotkey_mods = 2 | 4; // Ctrl+Shift
+        draft.apply(&mut cmd).unwrap();
+        assert!(!cmd.wait_for_anything);
+        assert_eq!(cmd.key, 66);
+        assert_eq!(cmd.modifiers.0, 6);
+    }
+
+    // ----- non-editable -----
+
+    #[test]
+    fn wait_for_cursor_has_no_dialog_fields() {
+        let cmd = openrecorder_engine::commands_wait::WaitForCursorCommand::new();
+        assert!(cmd.edit_dialog_fields().is_none());
+        assert!(MouseDraft::load(&cmd).is_none());
+        assert!(KeyboardDraft::load(&cmd).is_none());
+        assert!(DelayDraft::load(&cmd).is_none());
+        assert!(WaitForWindowDraft::load(&cmd).is_none());
+        assert!(WaitForUserDraft::load(&cmd).is_none());
+        assert!(WaitForProcessDraft::load(&cmd).is_none());
+    }
+
+    #[test]
+    fn key_names_table_matches_slint() {
+        assert_eq!(KEY_NAMES.len(), 112);
+        assert_eq!(KEY_NAMES[0], "key by keycode...");
+        assert_eq!(KEY_NAMES[111], "Scroll");
+        assert_eq!(MOUSE_EVENT_NAMES.len(), 11);
+        assert_eq!(MOUSE_EVENT_NAMES[10], "HorizontalWheel");
+    }
+
+    #[test]
+    fn headless_host_process_names_is_empty() {
+        // Unsupported backends return an empty list (the C# would list
+        // real processes; the Windows backend fills this in).
+        let host = HeadlessHost::new();
+        assert!(host.process_names().is_empty());
+        assert!(host.window_titles().is_empty());
+    }
+}

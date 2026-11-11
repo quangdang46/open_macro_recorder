@@ -34,8 +34,48 @@ export component EditMouseForm inherits EditDialogBase {
     // ? links (LinkLabel.LinkClicked -> MessageBox in C#).
     callback field-help(string);
 
+    // EditDialogBase's ok/cancel callbacks are not re-exported on the
+    // child component handle, so forward them to child-declared callbacks
+    // the Rust glue can actually subscribe to.
+    callback ok-pressed();
+    callback cancel-pressed();
+    ok => { root.ok-pressed(); }
+    cancel => { root.cancel-pressed(); }
+
+    // timer1_Tick (100ms) refreshes lblX/lblY; Rust answers `poll` with
+    // host.get_cursor_pos() and writes cursor-x/cursor-y.
+    callback poll();
+
+    // EditMouseForm_KeyUp (KeyPreview): F2 captures the cursor position
+    // into X/Y, F3 hides the main recorder window.
+    callback capture-position();
+    callback hide-recorder();
+
+    poll-timer := Timer {
+        interval: 100ms;
+        triggered => { root.poll(); }
+    }
+
     private property <bool> is-wheel-event:
         root.event-text == "Wheel" || root.event-text == "HorizontalWheel";
+
+    // FocusScope wraps every control so unhandled keys (F2/F3 are not
+    // consumed by the text fields) bubble up from whichever field has
+    // focus — the WinForms KeyPreview equivalent.
+    key-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.F2) {
+                root.capture-position();
+                return accept;
+            }
+            if (event.text == Key.F3) {
+                root.hide-recorder();
+                return accept;
+            }
+            reject
+        }
 
     // label2 "Event type:" @12,38 (AutoSize 61x13)
     Text {
@@ -193,4 +233,5 @@ export component EditMouseForm inherits EditDialogBase {
         input-type: InputType.decimal;
         enabled: root.is-wheel-event;
     }
+    } // key-scope
 }

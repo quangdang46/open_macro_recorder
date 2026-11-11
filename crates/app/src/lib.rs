@@ -26,6 +26,7 @@ use openrecorder_engine as eng;
 
 pub mod cli;
 pub mod file_assoc;
+pub mod scheduler;
 
 /// Separator between the runner template bytes and the appended payload.
 /// Chosen to be vanishingly unlikely inside a binary or `.mcr` text; the

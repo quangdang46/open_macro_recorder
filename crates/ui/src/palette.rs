@@ -73,7 +73,11 @@ fn menu_height(children: &[PaletteEntry]) -> i32 {
 
 fn child_row(c: &PaletteEntry) -> PaletteChildRow {
     PaletteChildRow {
-        kind: if c.kind == EntryKind::Separator { KIND_SEPARATOR } else { KIND_BUTTON },
+        kind: if c.kind == EntryKind::Separator {
+            KIND_SEPARATOR
+        } else {
+            KIND_BUTTON
+        },
         label: c.label.unwrap_or_default().to_string(),
         tip: c.tip.unwrap_or_default().to_string(),
         action: c.action_id.unwrap_or_default().to_string(),
@@ -135,10 +139,7 @@ mod tests {
     fn rail_rows_match_spec_shape() {
         let rows = palette_rows();
         assert_eq!(rows.len(), 27);
-        assert_eq!(
-            rows.iter().filter(|r| r.kind != KIND_SEPARATOR).count(),
-            22
-        );
+        assert_eq!(rows.iter().filter(|r| r.kind != KIND_SEPARATOR).count(), 22);
         // Every dropdown carries a positive popup height.
         assert!(rows
             .iter()
@@ -153,14 +154,12 @@ mod tests {
     #[test]
     fn icon_assets_exist() {
         // Every icon name used by the spec must resolve to a real asset.
-        for e in view_insert_spec().iter().flat_map(|e| {
-            std::iter::once(e).chain(e.children.iter())
-        }) {
+        for e in view_insert_spec()
+            .iter()
+            .flat_map(|e| std::iter::once(e).chain(e.children.iter()))
+        {
             if let Some(icon) = e.icon {
-                assert!(
-                    icon_path(icon).is_file(),
-                    "missing icon asset for {icon}"
-                );
+                assert!(icon_path(icon).is_file(), "missing icon asset for {icon}");
             }
         }
     }

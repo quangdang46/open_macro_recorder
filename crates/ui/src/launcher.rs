@@ -242,7 +242,11 @@ pub fn sort_rows(rows: &mut [LauncherRow], column: i32, ascending: bool) {
             (a.hotkey.as_str(), b.hotkey.as_str())
         };
         let ord = compare_text(ta, tb);
-        if ascending { ord } else { ord.reverse() }
+        if ascending {
+            ord
+        } else {
+            ord.reverse()
+        }
     });
 }
 
@@ -252,11 +256,7 @@ pub fn sort_rows(rows: &mut [LauncherRow], column: i32, ascending: bool) {
 /// parallel `row_to_entry: Vec<usize>` permutation instead; this helper
 /// builds it for a given sort state (stable sort of entry indices by the
 /// same keys `rows_from_entries`+`sort_rows` produce).
-pub fn entry_order_for_sort(
-    entries: &[HotkeyEntry],
-    column: i32,
-    ascending: bool,
-) -> Vec<usize> {
+pub fn entry_order_for_sort(entries: &[HotkeyEntry], column: i32, ascending: bool) -> Vec<usize> {
     let mut order: Vec<usize> = (0..entries.len()).collect();
     let col = if column == 1 { 1 } else { 0 };
     order.sort_by(|&a, &b| {
@@ -269,7 +269,11 @@ pub fn entry_order_for_sort(
             // compares SubItems text.
             compare_text(&ea.hotkey_display(), &eb.hotkey_display())
         };
-        if ascending { ord } else { ord.reverse() }
+        if ascending {
+            ord
+        } else {
+            ord.reverse()
+        }
     });
     order
 }
@@ -290,7 +294,10 @@ mod tests {
 
     #[test]
     fn entry_display_matches_hotkey_string() {
-        assert_eq!(entry().hotkey_display(), hotkey_string(0x58, MOD_CTRL | MOD_ALT));
+        assert_eq!(
+            entry().hotkey_display(),
+            hotkey_string(0x58, MOD_CTRL | MOD_ALT)
+        );
         assert_eq!(entry().hotkey_display(), "Ctrl+Alt+X");
         assert!(entry().is_empty() == false);
         assert!(HotkeyEntry::default().is_empty());
@@ -357,9 +364,24 @@ mod tests {
     #[test]
     fn sort_rows_and_entry_order_agree() {
         let mut entries = vec![
-            HotkeyEntry { vk: 0x58, modifier: 0, path: "b.mcr".into(), enabled: true },
-            HotkeyEntry { vk: 0x59, modifier: 0, path: "A.mcr".into(), enabled: true },
-            HotkeyEntry { vk: 0x5A, modifier: MOD_CTRL, path: "c.mcr".into(), enabled: true },
+            HotkeyEntry {
+                vk: 0x58,
+                modifier: 0,
+                path: "b.mcr".into(),
+                enabled: true,
+            },
+            HotkeyEntry {
+                vk: 0x59,
+                modifier: 0,
+                path: "A.mcr".into(),
+                enabled: true,
+            },
+            HotkeyEntry {
+                vk: 0x5A,
+                modifier: MOD_CTRL,
+                path: "c.mcr".into(),
+                enabled: true,
+            },
         ];
         // display: "X", "Y", "Ctrl+Z" -> ascending hotkey sort: Ctrl+Z, X, Y
         let order = entry_order_for_sort(&entries, 0, true);

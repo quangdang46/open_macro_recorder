@@ -4,6 +4,19 @@
 import { EditDialogBase, DlgEdit } from "../edit_dialog_base.slint";
 
 export component EditIfMessageForm inherits EditDialogBase {
+
+    // EditDialogBase's ok/cancel are not re-exported on the child handle —
+    // forward them to child-declared callbacks for the Rust glue.
+    callback ok-pressed();
+    callback cancel-pressed();
+    ok => { root.ok-pressed(); }
+    cancel => { root.cancel-pressed(); }
+
+    // Same for the BaseEditIfForm test/help chrome.
+    callback test-pressed();
+    callback help-pressed();
+    test => { root.test-pressed(); }
+    help => { root.help-pressed(); }
     show-if-chrome: true;
     title-text: "Displays a YES/NO message box that contains text, YES\nbutton and NO button. The result of this messagebox\n(user's choice) will be treated as an IF statement condition.";
 

@@ -66,9 +66,16 @@ fn icon_index_for(command_name: &str) -> i32 {
         "CLOSE WINDOW" => 19,
         "MOVE WINDOW" | "SWITCH TO WINDOW" => 21,
         "WAIT FOR USER" => 24,
-        "ELSE" | "END IF" | "IF CLIPBOARD EQUALS" | "IF ITERATION EQUALS"
-        | "IF FILE EXISTS" | "IF MESSAGE" | "IF PIXEL COLOR EQUALS"
-        | "IF PROCESS EXISTS" | "IF WINDOW EXISTS" | "IF WINDOW IN FOCUS" => 25,
+        "ELSE"
+        | "END IF"
+        | "IF CLIPBOARD EQUALS"
+        | "IF ITERATION EQUALS"
+        | "IF FILE EXISTS"
+        | "IF MESSAGE"
+        | "IF PIXEL COLOR EQUALS"
+        | "IF PROCESS EXISTS"
+        | "IF WINDOW EXISTS"
+        | "IF WINDOW IN FOCUS" => 25,
         "DELETE FILE" => 27,
         "DELAY" | "WAIT FOR CURSOR" => 28,
         "END REPEAT" | "EXIT LOOP" | "REPEAT" => 29,
@@ -90,8 +97,7 @@ fn icon_for(command_name: &str) -> slint::Image {
     if index < 0 {
         return slint::Image::default();
     }
-    slint::Image::load_from_path(&icon_path(&format!("icon{index:02}")))
-        .unwrap_or_default()
+    slint::Image::load_from_path(&icon_path(&format!("icon{index:02}"))).unwrap_or_default()
 }
 
 /// Port of `MainForm.RefreshGrid`: one [`CommandRow`] per command with the
@@ -200,7 +206,11 @@ pub fn click_selection(
         return (current.to_vec(), anchor);
     }
     if shift && anchor < count {
-        let (lo, hi) = if anchor <= index { (anchor, index) } else { (index, anchor) };
+        let (lo, hi) = if anchor <= index {
+            (anchor, index)
+        } else {
+            (index, anchor)
+        };
         return ((lo..=hi).collect(), anchor);
     }
     let mut selection: Vec<usize> = if control {
@@ -228,7 +238,9 @@ pub fn click_selection(
 mod tests {
     use super::*;
     use openrecorder_engine::collection::MacroCommandsCollection;
-    use openrecorder_engine::commands::flow::{CommentCommand, ElseCommand, EndIfCommand, EndRepeatCommand};
+    use openrecorder_engine::commands::flow::{
+        CommentCommand, ElseCommand, EndIfCommand, EndRepeatCommand,
+    };
     use openrecorder_engine::commands::input::{DelayCommand, KeyboardCommand, MouseCommand};
     use openrecorder_engine::commands::misc::MessageBoxCommand;
     use openrecorder_engine::commands_if::IfMessageCommand;
@@ -275,15 +287,20 @@ mod tests {
         add(&mut coll, MouseCommand::default()); // Mouse -> Green
         add(&mut coll, KeyboardCommand::default()); // Keyboard -> Blue
         add(&mut coll, CommentCommand { text: "x".into() }); // other -> Red
-        add(&mut coll, WaitForCursorCommand::new()); // engine: Gray
-        add(&mut coll, MessageBoxCommand { message_text: "t".into() }); // Red
+        add(&mut coll, WaitForCursorCommand::new()); // engine: Red (no C# override)
+        add(
+            &mut coll,
+            MessageBoxCommand {
+                message_text: "t".into(),
+            },
+        ); // Red
 
         let rows = rows_from_collection(&coll);
         assert_eq!(rows[0].color, GRAY_TEXT);
         assert_eq!(rows[1].color, Color::from_rgb_u8(0, 128, 0));
         assert_eq!(rows[2].color, Color::from_rgb_u8(0, 0, 255));
         assert_eq!(rows[3].color, Color::from_rgb_u8(255, 0, 0));
-        assert_eq!(rows[4].color, GRAY_TEXT);
+        assert_eq!(rows[4].color, Color::from_rgb_u8(255, 0, 0));
         assert_eq!(rows[5].color, Color::from_rgb_u8(255, 0, 0));
     }
 
@@ -325,9 +342,12 @@ mod tests {
     fn indent_endif_dedents_and_clamps_at_zero() {
         let mut coll = MacroCommandsCollection::new();
         add(&mut coll, EndIfCommand); // unbalanced: clamps at 0
-        add(&mut coll, IfMessageCommand {
-            message_text: "q".into(),
-        });
+        add(
+            &mut coll,
+            IfMessageCommand {
+                message_text: "q".into(),
+            },
+        );
         add(&mut coll, ElseCommand);
         add(&mut coll, EndIfCommand);
         add(&mut coll, CommentCommand { text: "z".into() });
@@ -349,7 +369,12 @@ mod tests {
             },
         );
         add(&mut coll, delay(250));
-        add(&mut coll, CommentCommand { text: "note".into() });
+        add(
+            &mut coll,
+            CommentCommand {
+                text: "note".into(),
+            },
+        );
 
         let rows = rows_from_collection(&coll);
         // describe() = ["KEYBOARD", type, "\"A\"", ""] -> cols 2..4.
@@ -459,8 +484,8 @@ mod tests {
         assert!(rows[2].icon.path().is_none());
         // Every mapped index must have a real 16x16 asset on disk.
         for idx in [
-            1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 18, 19, 21, 24, 25, 27, 28, 29,
-            30, 31, 32, 33, 34, 35,
+            1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 18, 19, 21, 24, 25, 27, 28, 29, 30, 31, 32,
+            33, 34, 35,
         ] {
             assert!(
                 icon_path(&format!("icon{idx:02}")).is_file(),

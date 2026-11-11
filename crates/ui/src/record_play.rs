@@ -56,9 +56,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use openrecorder_engine::{
-    create_host, hotkey_string, merge_recorded, HotkeyModifiers, InputRecorder,
-    KeyboardEventType, MacroCommandsCollection, MouseEventCodes, PlaybackEngine, PlaybackEvent,
-    PlaybackHost, PlatformHost, RecordMergeMode, Recorder, Settings, SharedCommand, WheelScroll,
+    create_host, hotkey_string, merge_recorded, HotkeyModifiers, InputRecorder, KeyboardEventType,
+    MacroCommandsCollection, MouseEventCodes, PlatformHost, PlaybackEngine, PlaybackEvent,
+    PlaybackHost, RecordMergeMode, Recorder, Settings, SharedCommand, WheelScroll,
 };
 
 use crate::strips::{PlaybackStripState, RecordStripState, StripEnv};
@@ -73,7 +73,10 @@ pub enum UiRequest {
     /// `IPlaybackHost.ShowMessage` / `Host.ShowMessage`.
     ShowMessage(String),
     /// `IPlaybackHost.ConfirmYesNo` — reply `true` = Yes.
-    ConfirmYesNo { text: String, reply: mpsc::Sender<bool> },
+    ConfirmYesNo {
+        text: String,
+        reply: mpsc::Sender<bool>,
+    },
     /// `IPlaybackHost.PromptString`.
     PromptString {
         text: String,
@@ -358,10 +361,7 @@ impl Inner {
         f(&lock(&self.collection))
     }
 
-    fn with_collection_mut<R>(
-        &self,
-        f: impl FnOnce(&mut MacroCommandsCollection) -> R,
-    ) -> R {
+    fn with_collection_mut<R>(&self, f: impl FnOnce(&mut MacroCommandsCollection) -> R) -> R {
         f(&mut lock(&self.collection))
     }
 
@@ -406,8 +406,18 @@ impl Inner {
     /// `RegisterMainHotkeys` — PLAY / RECORD / STEP PLAYBACK.
     fn register_main_hotkeys(&self) {
         let s = self.settings();
-        self.register_hotkey(s.pause_play_key, s.pause_play_key_mod, "PLAY", HotkeyAction::PlayAll);
-        self.register_hotkey(s.record_key, s.record_key_mod, "RECORD", HotkeyAction::RecordToggle);
+        self.register_hotkey(
+            s.pause_play_key,
+            s.pause_play_key_mod,
+            "PLAY",
+            HotkeyAction::PlayAll,
+        );
+        self.register_hotkey(
+            s.record_key,
+            s.record_key_mod,
+            "RECORD",
+            HotkeyAction::RecordToggle,
+        );
         self.register_hotkey(
             s.step_by_step_play_key,
             s.step_by_step_play_key_mod,
@@ -536,7 +546,11 @@ impl Inner {
         self.begin_recording(mode, at_index)
     }
 
-    fn begin_recording(&self, mode: RecordMergeMode, at_index: Option<usize>) -> RecordStartOutcome {
+    fn begin_recording(
+        &self,
+        mode: RecordMergeMode,
+        at_index: Option<usize>,
+    ) -> RecordStartOutcome {
         let mut recorder = Recorder::new();
         // `CommandsChanged` — the C# `RefreshRecording` live-count hook;
         // here it just wakes the UI (the grid refreshes on stop anyway).
@@ -789,9 +803,7 @@ impl Inner {
         let settings = self.settings();
         let engine = Arc::new(PlaybackEngine::new_shared(
             self.host.clone(),
-            Box::new(AppPlaybackHost {
-                inner: self.weak(),
-            }),
+            Box::new(AppPlaybackHost { inner: self.weak() }),
             settings.clone(),
         ));
         // Original Replay(): DontRestoreMousePosition when mode == Current
@@ -834,7 +846,11 @@ impl Inner {
         } else {
             self.set_status(format!(
                 "Playing {slice_len} commands × {}",
-                if plays == 0 { "∞".to_string() } else { plays.to_string() }
+                if plays == 0 {
+                    "∞".to_string()
+                } else {
+                    plays.to_string()
+                }
             ));
         }
     }
@@ -937,7 +953,10 @@ impl RecorderApp {
     /// Production constructor — real platform backend + persisted settings.
     /// Panics on OSes without a backend yet (same as `create_host`).
     pub fn new() -> Self {
-        Self::with_host(Arc::from(create_host()), openrecorder_engine::load_settings())
+        Self::with_host(
+            Arc::from(create_host()),
+            openrecorder_engine::load_settings(),
+        )
     }
 
     /// Test/custom-backend constructor. Registers the main hotkeys
@@ -1005,10 +1024,7 @@ impl RecorderApp {
         self.inner.with_collection(f)
     }
 
-    pub fn with_collection_mut<R>(
-        &self,
-        f: impl FnOnce(&mut MacroCommandsCollection) -> R,
-    ) -> R {
+    pub fn with_collection_mut<R>(&self, f: impl FnOnce(&mut MacroCommandsCollection) -> R) -> R {
         self.inner.with_collection_mut(f)
     }
 
@@ -1032,7 +1048,9 @@ impl RecorderApp {
     /// (`AutoCloseAfterPlayback` for `PlayMode::Current` /
     /// `PlayAllThenRecord`).
     pub fn take_close_playback_strip(&self) -> bool {
-        self.inner.close_playback_strip.swap(false, Ordering::SeqCst)
+        self.inner
+            .close_playback_strip
+            .swap(false, Ordering::SeqCst)
     }
 
     pub fn record_state(&self) -> RecordStripState {
@@ -1061,7 +1079,10 @@ impl RecorderApp {
     /// `_engine != null && !_engine.IsStopped` — playback in progress
     /// (paused counts as in progress, like the C#).
     pub fn is_playing(&self) -> bool {
-        self.inner.engine().map(|e| !e.is_stopped()).unwrap_or(false)
+        self.inner
+            .engine()
+            .map(|e| !e.is_stopped())
+            .unwrap_or(false)
     }
 
     pub fn last_record_merge(&self) -> Option<RecordMergeInfo> {
@@ -1419,10 +1440,7 @@ mod tests {
         // No selection -> Replace fallback (clears the list) — and Replace
         // over a non-empty list asks for confirmation first.
         app.record_at_cursor(&[]);
-        assert_eq!(
-            app.confirm_record_start(),
-            RecordStartOutcome::Started
-        );
+        assert_eq!(app.confirm_record_start(), RecordStartOutcome::Started);
         assert!(app.is_recording());
         app.record_stop_from_strip();
         assert_eq!(app.command_count(), 0);
@@ -1540,8 +1558,8 @@ mod tests {
         assert!(st.finished && st.exit_enabled);
         assert!(!st.abort_enabled);
         assert_eq!(st.play_count, "2"); // PlaybackCount counts COMPLETED iterations; label adds 1 (C# quirk, see strips::play_count_text)
-        // Progress: last in-range value was cur=1,total=3 -> 1*50/3+1 = 17;
-        // cur=2 -> 34; cur=3 -> 51 > 50 -> unchanged.
+                                        // Progress: last in-range value was cur=1,total=3 -> 1*50/3+1 = 17;
+                                        // cur=2 -> 34; cur=3 -> 51 > 50 -> unchanged.
         assert_eq!(st.progress_value, 34);
         assert!(app.last_playback_result().is_some());
         assert!(app.main_window_visible());
@@ -1629,7 +1647,10 @@ mod tests {
         });
         app.play_from_cursor(&[]);
         assert!(wait_for(|| app.playback_state().finished));
-        assert_eq!(app.last_playback_result().unwrap().mode, PlayMode::FromPosition);
+        assert_eq!(
+            app.last_playback_result().unwrap().mode,
+            PlayMode::FromPosition
+        );
     }
 
     #[test]

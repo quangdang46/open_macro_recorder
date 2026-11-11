@@ -70,6 +70,16 @@ verified C# port parser at
 - Truncated forms: `Mouse : 640 : 480 : Click` (3 fields after event name
   omitted) parses; `Mouse : 1 : 2 : Wheel : 4 : 0 : 0 : 7` has a spurious
   8th field which is ignored.
+- `WheelDelta` (`array[4]`) is read ONLY when the event resolves to `Wheel`
+  (`MacroCommand.cs:210-213` reference) — `HorizontalWheel : 2` parses but
+  stores/serializes `0`, and a non-numeric delta on any other event is
+  ignored. The `R`/`C` prefix is read from X only; when present, Y loses
+  its first char blindly (`ys.Substring(1)`), so `Mouse : R10 : 20 : ...`
+  parses Y as `0` while `Mouse : 10 : R20 : ...` is an `int.Parse` error.
+- Event names go through `Enum.Parse`: numeric strings resolve to
+  discriminants (`512` -> `Move`, `-1` -> `Click`, undefined values like
+  `999` serialize back as the number); only unknown NAMES fall back to
+  `LeftButtonDown`.
 
 ### `03-keyboard.mcr` — `Keyboard` command
 - Key names across the `GetCodeByKey` table: letters, digits `D0`-`D9`,
@@ -87,6 +97,10 @@ verified C# port parser at
   `2` GreaterThan, `3` Empty.
 - `INCREMENT CLIPBOARD` positive/negative, `CLEAR CLIPBOARD`, `PASTE`,
   `WAIT FOR CURSOR`.
+- `SET CLIPBOARD` parse runs the FULL unescape (`{#crlf#}` -> CRLF, then
+  ` :: ` -> ` : `) but `ToString` writes the text raw — a payload whose
+  unescaped text contains `" : "` (line 12) is NOT serialize-idempotent,
+  exactly like the C# original.
 
 ### `05-messages.mcr` — `MESSAGE BOX` / `IF MESSAGE`
 - Plain, `{#crlf#}` multiline and ` :: ` escaped-colon payloads.
@@ -150,6 +164,9 @@ verified C# port parser at
 - `{#crlf#}`, ` :: `, both combined, repeated escapes, escape-only
   payloads (`TYPE TEXT : {#crlf#}`), whitespace/colon edge payloads.
 - Trailing `" :"` strip interaction.
+- `SET CLIPBOARD` lines 6 and 12 unescape to text containing `" : "`;
+  `to_line` emits it raw, so those two lines do not round-trip
+  (C#-faithful — see `04-text-clipboard.mcr`).
 
 ### `15-compiled-exe-trailer.mcr` — compiled EXE trailer
 - Normal commands followed by the

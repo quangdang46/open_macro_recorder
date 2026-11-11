@@ -29,7 +29,9 @@
 
 use crate::insert_spec::{clone_insert_spec, EntryKind, PaletteEntry};
 use crate::palette::icon_path;
-use crate::{ContextMenuItem as SlintItem, ContextMenuLeaf as SlintLeaf, ContextMenuSubItem as SlintSubItem};
+use crate::{
+    ContextMenuItem as SlintItem, ContextMenuLeaf as SlintLeaf, ContextMenuSubItem as SlintSubItem,
+};
 use slint::{Image, SharedString};
 
 /// Item row height in px — keep in sync with `item-h` in
@@ -127,16 +129,44 @@ pub fn build_context_menu() -> Vec<ContextMenuItem> {
     vec![
         leaf("Edit selected command...", "edit.edit-selected", "", None),
         sep(),
-        leaf("Cut", "edit.cut", "Ctrl+X", Some("main_cutToolStripMenuItem1")),
-        leaf("Copy", "edit.copy", "Ctrl+C", Some("main_copyToolStripMenuItem1")),
-        leaf("Paste", "edit.paste", "Ctrl+V", Some("main_pasteToolStripMenuItem1")),
+        leaf(
+            "Cut",
+            "edit.cut",
+            "Ctrl+X",
+            Some("main_cutToolStripMenuItem1"),
+        ),
+        leaf(
+            "Copy",
+            "edit.copy",
+            "Ctrl+C",
+            Some("main_copyToolStripMenuItem1"),
+        ),
+        leaf(
+            "Paste",
+            "edit.paste",
+            "Ctrl+V",
+            Some("main_pasteToolStripMenuItem1"),
+        ),
         sep(),
-        leaf("Move up", "edit.move-up", "Ctrl+Up", Some("main_moveUpToolStripMenuItem1")),
-        leaf("Move down", "edit.move-down", "Ctrl+Down", Some("main_moveDownToolStripMenuItem1")),
+        leaf(
+            "Move up",
+            "edit.move-up",
+            "Ctrl+Up",
+            Some("main_moveUpToolStripMenuItem1"),
+        ),
+        leaf(
+            "Move down",
+            "edit.move-down",
+            "Ctrl+Down",
+            Some("main_moveDownToolStripMenuItem1"),
+        ),
         sep(),
         submenu(
             "Insert",
-            clone_insert_spec().iter().map(palette_entry_to_item).collect(),
+            clone_insert_spec()
+                .iter()
+                .map(palette_entry_to_item)
+                .collect(),
         ),
         sep(),
         leaf("Select all", "edit.select-all", "Ctrl+A", None),
@@ -145,10 +175,30 @@ pub fn build_context_menu() -> Vec<ContextMenuItem> {
         sep(),
         leaf("Delete selected", "edit.delete-selected", "Del", None),
         sep(),
-        leaf("Bulk edit delays in the selection...", "edit.bulk-delays", "", None),
-        leaf("Bulk edit X-coordinate in the selection...", "edit.bulk-x", "", None),
-        leaf("Bulk edit Y-coordinate in the selection...", "edit.bulk-y", "", None),
-        leaf("Calculate total duration of the selection...", "edit.calc-duration", "", None),
+        leaf(
+            "Bulk edit delays in the selection...",
+            "edit.bulk-delays",
+            "",
+            None,
+        ),
+        leaf(
+            "Bulk edit X-coordinate in the selection...",
+            "edit.bulk-x",
+            "",
+            None,
+        ),
+        leaf(
+            "Bulk edit Y-coordinate in the selection...",
+            "edit.bulk-y",
+            "",
+            None,
+        ),
+        leaf(
+            "Calculate total duration of the selection...",
+            "edit.calc-duration",
+            "",
+            None,
+        ),
     ]
 }
 
@@ -321,16 +371,30 @@ mod tests {
         assert_eq!(get("Paste").shortcut, "Ctrl+V");
         assert_eq!(get("Paste").icon_name, Some("main_pasteToolStripMenuItem1"));
         assert_eq!(get("Move up").shortcut, "Ctrl+Up");
-        assert_eq!(get("Move up").icon_name, Some("main_moveUpToolStripMenuItem1"));
+        assert_eq!(
+            get("Move up").icon_name,
+            Some("main_moveUpToolStripMenuItem1")
+        );
         assert_eq!(get("Move down").shortcut, "Ctrl+Down");
-        assert_eq!(get("Move down").icon_name, Some("main_moveDownToolStripMenuItem1"));
+        assert_eq!(
+            get("Move down").icon_name,
+            Some("main_moveDownToolStripMenuItem1")
+        );
         assert_eq!(get("Select all").shortcut, "Ctrl+A");
         assert_eq!(get("Delete selected").shortcut, "Del");
 
         // Everything else: no icon, no shortcut.
         for i in items.iter().filter(|i| !i.separator && i.label != "Insert") {
-            if !["Cut", "Copy", "Paste", "Move up", "Move down", "Select all", "Delete selected"]
-                .contains(&i.label)
+            if ![
+                "Cut",
+                "Copy",
+                "Paste",
+                "Move up",
+                "Move down",
+                "Select all",
+                "Delete selected",
+            ]
+            .contains(&i.label)
             {
                 assert_eq!(i.icon_name, None, "{}", i.label);
                 assert_eq!(i.shortcut, "", "{}", i.label);
@@ -401,7 +465,9 @@ mod tests {
                     assert_eq!(i.label, "");
                     assert!(i.children.is_empty());
                 } else {
-                    assert!(!i.children.is_empty() || !i.action_id.is_empty() || i.label == "Insert");
+                    assert!(
+                        !i.children.is_empty() || !i.action_id.is_empty() || i.label == "Insert"
+                    );
                 }
                 walk(&i.children);
             }
@@ -458,7 +524,10 @@ mod tests {
         // Icons loaded for the five icon-bearing leaves.
         let cut = slint_items.iter().find(|i| i.label == "Cut").unwrap();
         assert!(cut.icon.path().is_some());
-        let select_all = slint_items.iter().find(|i| i.label == "Select all").unwrap();
+        let select_all = slint_items
+            .iter()
+            .find(|i| i.label == "Select all")
+            .unwrap();
         assert!(select_all.icon.path().is_none());
     }
 

@@ -84,7 +84,11 @@ const fn cmd_tip(
     }
 }
 
-const fn menu(label: &'static str, icon: &'static str, children: &'static [PaletteEntry]) -> PaletteEntry {
+const fn menu(
+    label: &'static str,
+    icon: &'static str,
+    children: &'static [PaletteEntry],
+) -> PaletteEntry {
     PaletteEntry {
         kind: EntryKind::Submenu,
         label: Some(label),
@@ -113,85 +117,257 @@ const fn menu_tip(
 
 // "Delay commands" group (IconForLabel => main_delayToolStripDropDownButton2)
 static DELAY_COMMANDS: &[PaletteEntry] = &[
-    cmd("\"Delay\" command...", "DelayCommand", "main_delayToolStripDropDownButton2"),
-    cmd("\"Wait for window\" command...", "WaitForWindowCommand", "main_delayToolStripDropDownButton2"),
-    cmd("\"Wait for user input\" command...", "WaitForUserCommand", "main_delayToolStripDropDownButton2"),
-    cmd("\"Wait for process\" command...", "WaitForProcessCommand", "main_delayToolStripDropDownButton2"),
-    cmd("\"Wait while cursor is hourglass\" command...", "WaitForCursorCommand", "main_delayToolStripDropDownButton2"),
+    cmd(
+        "\"Delay\" command...",
+        "DelayCommand",
+        "main_delayToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"Wait for window\" command...",
+        "WaitForWindowCommand",
+        "main_delayToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"Wait for user input\" command...",
+        "WaitForUserCommand",
+        "main_delayToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"Wait for process\" command...",
+        "WaitForProcessCommand",
+        "main_delayToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"Wait while cursor is hourglass\" command...",
+        "WaitForCursorCommand",
+        "main_delayToolStripDropDownButton2",
+    ),
 ];
 
 // "File commands" group
 static FILE_COMMANDS: &[PaletteEntry] = &[
-    cmd("\"Open file/program\" command...", "FileOpenCommand", "main_fileToolStripDropDownButton2"),
-    cmd("\"Copy file\" command...", "CopyFileCommand", "main_fileToolStripDropDownButton2"),
-    cmd("\"Delete file\" command...", "DeleteFileCommand", "main_fileToolStripDropDownButton2"),
-    cmd("\"IF file exists\" command...", "IfFileExistsCommand", "main_fileToolStripDropDownButton2"),
+    cmd(
+        "\"Open file/program\" command...",
+        "FileOpenCommand",
+        "main_fileToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"Copy file\" command...",
+        "CopyFileCommand",
+        "main_fileToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"Delete file\" command...",
+        "DeleteFileCommand",
+        "main_fileToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"IF file exists\" command...",
+        "IfFileExistsCommand",
+        "main_fileToolStripDropDownButton2",
+    ),
 ];
 
 // "Window commands" group — note the verbatim 4-dot label on "IF Window exists".
 static WINDOW_COMMANDS: &[PaletteEntry] = &[
-    cmd("\"Close window\" command...", "CloseWindowCommand", "main_windowTtoolStripDropDownButton2"),
-    cmd("\"Switch to window\" command...", "SwitchToWindowCommand", "main_windowTtoolStripDropDownButton2"),
-    cmd("\"Wait for window\" command...", "WaitForWindowCommand", "main_windowTtoolStripDropDownButton2"),
-    cmd("\"Move/Resize window\" command...", "MoveWindowCommand", "main_windowTtoolStripDropDownButton2"),
-    cmd("\"IF Window exists\" command....", "IfWindowExistsCommand", "main_windowTtoolStripDropDownButton2"),
-    cmd("\"IF Window in focus\" command...", "IfWindowInFocusCommand", "main_windowTtoolStripDropDownButton2"),
+    cmd(
+        "\"Close window\" command...",
+        "CloseWindowCommand",
+        "main_windowTtoolStripDropDownButton2",
+    ),
+    cmd(
+        "\"Switch to window\" command...",
+        "SwitchToWindowCommand",
+        "main_windowTtoolStripDropDownButton2",
+    ),
+    cmd(
+        "\"Wait for window\" command...",
+        "WaitForWindowCommand",
+        "main_windowTtoolStripDropDownButton2",
+    ),
+    cmd(
+        "\"Move/Resize window\" command...",
+        "MoveWindowCommand",
+        "main_windowTtoolStripDropDownButton2",
+    ),
+    cmd(
+        "\"IF Window exists\" command....",
+        "IfWindowExistsCommand",
+        "main_windowTtoolStripDropDownButton2",
+    ),
+    cmd(
+        "\"IF Window in focus\" command...",
+        "IfWindowInFocusCommand",
+        "main_windowTtoolStripDropDownButton2",
+    ),
 ];
 
 // "Clipboard commands" group
 static CLIPBOARD_COMMANDS: &[PaletteEntry] = &[
-    cmd("\"Clear clipboard\" command...", "ClearClipboardCommand", "main_clipboardToolStripDropDownButton2"),
-    cmd("\"Set clipboard value\" command...", "SetClipboardCommand", "main_clipboardToolStripDropDownButton2"),
-    cmd("\"Increment clipboard value\" command...", "IncrementClpbrdCommand", "main_clipboardToolStripDropDownButton2"),
-    cmd("\"IF clipboard value equals\" command...", "IfClipboardCommand", "main_clipboardToolStripDropDownButton2"),
-    cmd("\"Paste from clipboard\" command", "PasteCommand", "main_clipboardToolStripDropDownButton2"),
+    cmd(
+        "\"Clear clipboard\" command...",
+        "ClearClipboardCommand",
+        "main_clipboardToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"Set clipboard value\" command...",
+        "SetClipboardCommand",
+        "main_clipboardToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"Increment clipboard value\" command...",
+        "IncrementClpbrdCommand",
+        "main_clipboardToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"IF clipboard value equals\" command...",
+        "IfClipboardCommand",
+        "main_clipboardToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"Paste from clipboard\" command",
+        "PasteCommand",
+        "main_clipboardToolStripDropDownButton2",
+    ),
 ];
 
 // "\"Type text\" commands" group
 static TYPETEXT_COMMANDS: &[PaletteEntry] = &[
-    cmd("\"Type text\" command...", "TypeTextCommand", "main_typeTextToolStripDropDownButton2"),
-    cmd("\"Type system date\" command...", "TypeDateCommand", "main_typeTextToolStripDropDownButton2"),
-    cmd("\"Type environment variable\" command...", "TypeEnvirVar", "main_typeTextToolStripDropDownButton2"),
+    cmd(
+        "\"Type text\" command...",
+        "TypeTextCommand",
+        "main_typeTextToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"Type system date\" command...",
+        "TypeDateCommand",
+        "main_typeTextToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"Type environment variable\" command...",
+        "TypeEnvirVar",
+        "main_typeTextToolStripDropDownButton2",
+    ),
 ];
 
 // "Pixel commands" group — note the verbatim 4-dot label on "IF Pixel Found".
 static PIXEL_COMMANDS: &[PaletteEntry] = &[
-    cmd("\"Find pixel by color\" command...", "FindPixelCommand", "main_pixelCommandsToolStripButton1"),
-    cmd("\"IF Pixel Color Equals\" command...", "IfPixelColorCommand", "main_pixelCommandsToolStripButton1"),
-    cmd("\"IF Pixel Found\" command....", "IfPixelFoundCommand", "main_pixelCommandsToolStripButton1"),
+    cmd(
+        "\"Find pixel by color\" command...",
+        "FindPixelCommand",
+        "main_pixelCommandsToolStripButton1",
+    ),
+    cmd(
+        "\"IF Pixel Color Equals\" command...",
+        "IfPixelColorCommand",
+        "main_pixelCommandsToolStripButton1",
+    ),
+    cmd(
+        "\"IF Pixel Found\" command....",
+        "IfPixelFoundCommand",
+        "main_pixelCommandsToolStripButton1",
+    ),
 ];
 
 // "Image commands" group
 static IMAGE_COMMANDS: &[PaletteEntry] = &[
-    cmd("\"Find image on the screen\" command...", "FindImageCommand", "main_findImageToolStripButton"),
-    cmd("\"IF Image found\" command...", "IfImageCommand", "main_findImageToolStripButton"),
+    cmd(
+        "\"Find image on the screen\" command...",
+        "FindImageCommand",
+        "main_findImageToolStripButton",
+    ),
+    cmd(
+        "\"IF Image found\" command...",
+        "IfImageCommand",
+        "main_findImageToolStripButton",
+    ),
 ];
 
 // "\"IF\" conditional statements" group (10 commands, 2 separators,
 // END IF and ELSE — 14 entries total).
 static IF_STATEMENTS: &[PaletteEntry] = &[
-    cmd("\"IF file exists\" statement...", "IfFileExistsCommand", "main_ifToolStripDropDownButton2"),
-    cmd("\"IF text in Clipboard equals\" statement...", "IfClipboardCommand", "main_ifToolStripDropDownButton2"),
-    cmd("\"IF Message\" statement...", "IfMessageCommand", "main_ifToolStripDropDownButton2"),
-    cmd("\"IF Windows exists\" statement...", "IfWindowExistsCommand", "main_ifToolStripDropDownButton2"),
-    cmd("\"IF Window in focus\" statement...", "IfWindowInFocusCommand", "main_ifToolStripDropDownButton2"),
-    cmd("\"IF Process exists\" statement...", "IfProcessExistsCommand", "main_ifToolStripDropDownButton2"),
-    cmd("\"IF Number of the current iteration equals\" statement...", "IfCurIterCommand", "main_ifToolStripDropDownButton2"),
-    cmd("\"IF Pixel Color equals\" statement...", "IfPixelColorCommand", "main_ifToolStripDropDownButton2"),
-    cmd("\"IF Pixel Found\" statement...", "IfPixelFoundCommand", "main_ifToolStripDropDownButton2"),
-    cmd("\"IF Image found\" statement...", "IfImageCommand", "main_ifToolStripDropDownButton2"),
+    cmd(
+        "\"IF file exists\" statement...",
+        "IfFileExistsCommand",
+        "main_ifToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"IF text in Clipboard equals\" statement...",
+        "IfClipboardCommand",
+        "main_ifToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"IF Message\" statement...",
+        "IfMessageCommand",
+        "main_ifToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"IF Windows exists\" statement...",
+        "IfWindowExistsCommand",
+        "main_ifToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"IF Window in focus\" statement...",
+        "IfWindowInFocusCommand",
+        "main_ifToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"IF Process exists\" statement...",
+        "IfProcessExistsCommand",
+        "main_ifToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"IF Number of the current iteration equals\" statement...",
+        "IfCurIterCommand",
+        "main_ifToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"IF Pixel Color equals\" statement...",
+        "IfPixelColorCommand",
+        "main_ifToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"IF Pixel Found\" statement...",
+        "IfPixelFoundCommand",
+        "main_ifToolStripDropDownButton2",
+    ),
+    cmd(
+        "\"IF Image found\" statement...",
+        "IfImageCommand",
+        "main_ifToolStripDropDownButton2",
+    ),
     sep(),
-    cmd("\"END IF\" statement...", "ENDIF", "main_ifToolStripDropDownButton2"),
+    cmd(
+        "\"END IF\" statement...",
+        "ENDIF",
+        "main_ifToolStripDropDownButton2",
+    ),
     sep(),
-    cmd("\"ELSE\" statement...", "ELSE", "main_ifToolStripDropDownButton2"),
+    cmd(
+        "\"ELSE\" statement...",
+        "ELSE",
+        "main_ifToolStripDropDownButton2",
+    ),
 ];
 
 // "\"REPEAT X TIMES\" statements" group
 static REPEAT_STATEMENTS: &[PaletteEntry] = &[
-    cmd("\"REPEAT X TIMES\" statement", "RepeatCommand", "main_repeatToolStripDropDownButton3"),
-    cmd("\"END REPEAT\" statement", "ENDREPEAT", "main_repeatToolStripDropDownButton3"),
+    cmd(
+        "\"REPEAT X TIMES\" statement",
+        "RepeatCommand",
+        "main_repeatToolStripDropDownButton3",
+    ),
+    cmd(
+        "\"END REPEAT\" statement",
+        "ENDREPEAT",
+        "main_repeatToolStripDropDownButton3",
+    ),
     sep(),
-    cmd("\"EXIT LOOP\" statement", "EXIT LOOP", "main_repeatToolStripDropDownButton3"),
+    cmd(
+        "\"EXIT LOOP\" statement",
+        "EXIT LOOP",
+        "main_repeatToolStripDropDownButton3",
+    ),
 ];
 
 // PauseBreakMenu() — parent carries Tip "PAUSE/BREAK commands"; both children
@@ -216,32 +392,113 @@ static PAUSE_BREAK: &[PaletteEntry] = &[
 pub fn view_insert_spec() -> &'static [PaletteEntry] {
     static SPEC: &[PaletteEntry] = &[
         cmd("Mouse command...", "MouseCommand", "main_toolStripButton9"),
-        cmd("Keyboard command...", "KeyboardCommand", "main_toolStripButton6"),
+        cmd(
+            "Keyboard command...",
+            "KeyboardCommand",
+            "main_toolStripButton6",
+        ),
         sep(),
-        menu("Delay commands", "main_delayToolStripDropDownButton2", DELAY_COMMANDS),
-        menu("File commands", "main_fileToolStripDropDownButton2", FILE_COMMANDS),
-        menu("Window commands", "main_windowTtoolStripDropDownButton2", WINDOW_COMMANDS),
-        menu("Clipboard commands", "main_clipboardToolStripDropDownButton2", CLIPBOARD_COMMANDS),
-        menu("\"Type text\" commands", "main_typeTextToolStripDropDownButton2", TYPETEXT_COMMANDS),
-        menu("Pixel commands", "main_pixelCommandsToolStripButton1", PIXEL_COMMANDS),
-        menu("Image commands", "main_findImageToolStripButton", IMAGE_COMMANDS),
+        menu(
+            "Delay commands",
+            "main_delayToolStripDropDownButton2",
+            DELAY_COMMANDS,
+        ),
+        menu(
+            "File commands",
+            "main_fileToolStripDropDownButton2",
+            FILE_COMMANDS,
+        ),
+        menu(
+            "Window commands",
+            "main_windowTtoolStripDropDownButton2",
+            WINDOW_COMMANDS,
+        ),
+        menu(
+            "Clipboard commands",
+            "main_clipboardToolStripDropDownButton2",
+            CLIPBOARD_COMMANDS,
+        ),
+        menu(
+            "\"Type text\" commands",
+            "main_typeTextToolStripDropDownButton2",
+            TYPETEXT_COMMANDS,
+        ),
+        menu(
+            "Pixel commands",
+            "main_pixelCommandsToolStripButton1",
+            PIXEL_COMMANDS,
+        ),
+        menu(
+            "Image commands",
+            "main_findImageToolStripButton",
+            IMAGE_COMMANDS,
+        ),
         sep(),
-        cmd("\"Shutdown/Reboot/Logoff\" command", "ShutdownCommand", "main_shutdownToolStripButton2"),
-        cmd("\"Connect to Dial-up/VPN\" command...", "RASCommand", "main_rasToolStripButton3"),
-        cmd("\"Message box\" command...", "MessageBoxCommand", "main_messageBoxToolStripButton4"),
-        cmd("\"Launch website\" command...", "URLCommand", "main_openWebsiteToolStripButton5"),
-        cmd("\"Play another macro\" command...", "PlayMacroCommand", "main_toolStripButton7"),
-        cmd("\"Run C# code\" command...", "RunCSharpCommand", "main_runCSharpToolStripButton"),
+        cmd(
+            "\"Shutdown/Reboot/Logoff\" command",
+            "ShutdownCommand",
+            "main_shutdownToolStripButton2",
+        ),
+        cmd(
+            "\"Connect to Dial-up/VPN\" command...",
+            "RASCommand",
+            "main_rasToolStripButton3",
+        ),
+        cmd(
+            "\"Message box\" command...",
+            "MessageBoxCommand",
+            "main_messageBoxToolStripButton4",
+        ),
+        cmd(
+            "\"Launch website\" command...",
+            "URLCommand",
+            "main_openWebsiteToolStripButton5",
+        ),
+        cmd(
+            "\"Play another macro\" command...",
+            "PlayMacroCommand",
+            "main_toolStripButton7",
+        ),
+        cmd(
+            "\"Run C# code\" command...",
+            "RunCSharpCommand",
+            "main_runCSharpToolStripButton",
+        ),
         sep(),
-        menu("\"IF\" conditional statements", "main_ifToolStripDropDownButton2", IF_STATEMENTS),
-        menu("\"REPEAT X TIMES\" statements", "main_repeatToolStripDropDownButton3", REPEAT_STATEMENTS),
+        menu(
+            "\"IF\" conditional statements",
+            "main_ifToolStripDropDownButton2",
+            IF_STATEMENTS,
+        ),
+        menu(
+            "\"REPEAT X TIMES\" statements",
+            "main_repeatToolStripDropDownButton3",
+            REPEAT_STATEMENTS,
+        ),
         sep(),
         cmd("LABEL...", "LabelCommand", "main_labelToolStripButton1"),
-        cmd("GOTO statement...", "GotoCommand", "main_gotoToolStripButton3"),
-        menu_tip("Pause/Break", "main_pauseBreakToolStripDropDownButton2", "PAUSE/BREAK commands", PAUSE_BREAK),
-        cmd("COMMENT...", "CommentCommand", "main_commantToolStripButton4"),
+        cmd(
+            "GOTO statement...",
+            "GotoCommand",
+            "main_gotoToolStripButton3",
+        ),
+        menu_tip(
+            "Pause/Break",
+            "main_pauseBreakToolStripDropDownButton2",
+            "PAUSE/BREAK commands",
+            PAUSE_BREAK,
+        ),
+        cmd(
+            "COMMENT...",
+            "CommentCommand",
+            "main_commantToolStripButton4",
+        ),
         sep(),
-        cmd("Import a saved macro...", "ImportMacro", "main_importMacroToolStripButton5"),
+        cmd(
+            "Import a saved macro...",
+            "ImportMacro",
+            "main_importMacroToolStripButton5",
+        ),
     ];
     SPEC
 }
@@ -284,7 +541,12 @@ mod tests {
         // 27 top-level entries, of which 22 are non-separator
         // (the "22 palette entries" of the bead spec).
         assert_eq!(spec.len(), 27);
-        assert_eq!(spec.iter().filter(|e| e.kind != EntryKind::Separator).count(), 22);
+        assert_eq!(
+            spec.iter()
+                .filter(|e| e.kind != EntryKind::Separator)
+                .count(),
+            22
+        );
         let group_sizes: Vec<usize> = spec
             .iter()
             .filter(|e| e.kind == EntryKind::Submenu)
@@ -311,19 +573,31 @@ mod tests {
     #[test]
     fn verbatim_labels_and_tips() {
         let spec = view_insert_spec();
-        let window = spec.iter().find(|e| e.label == Some("Window commands")).unwrap();
+        let window = spec
+            .iter()
+            .find(|e| e.label == Some("Window commands"))
+            .unwrap();
         assert!(window
             .children
             .iter()
             .any(|c| c.label == Some("\"IF Window exists\" command....")));
-        let pixel = spec.iter().find(|e| e.label == Some("Pixel commands")).unwrap();
+        let pixel = spec
+            .iter()
+            .find(|e| e.label == Some("Pixel commands"))
+            .unwrap();
         assert!(pixel
             .children
             .iter()
             .any(|c| c.label == Some("\"IF Pixel Found\" command....")));
-        let pause_break = spec.iter().find(|e| e.label == Some("Pause/Break")).unwrap();
+        let pause_break = spec
+            .iter()
+            .find(|e| e.label == Some("Pause/Break"))
+            .unwrap();
         assert_eq!(pause_break.tip, Some("PAUSE/BREAK commands"));
-        assert_eq!(pause_break.children[0].tip, Some("\"BREAK\" command aborts playback"));
+        assert_eq!(
+            pause_break.children[0].tip,
+            Some("\"BREAK\" command aborts playback")
+        );
         assert_eq!(
             pause_break.children[1].tip,
             Some("\"PAUSE\" command pauses playback until resumed")

@@ -1,0 +1,1601 @@
+//! Glue for the batch-3 edit dialogs — FIND PIXEL, FIND IMAGE,
+//! IF PIXEL COLOR EQUALS, IF PIXEL FOUND, IF IMAGE — ports of
+//! `EditFindPixelForm.cs`, `EditFindImageForm.cs`, `EditIfPixelForm.cs`,
+//! `EditIfPixelFoundForm.cs`, `EditIfImageForm.cs` plus the shared
+//! `SelectorUtils` capture flows (`ColorPickerForm`, `ImageOverlayForm`).
+//!
+//! Structure mirrors `launcher_dialogs.rs`: plain-Rust draft structs that
+//! map 1:1 onto the `.slint` in-out properties, `load_*`/`apply_*` against
+//! the concrete engine commands, `*_from_line` loaders that read a
+//! command's `to_line()` output (trait objects can't be downcast, so the
+//! shell feeds `command.lock().to_line()`), and `build_*` constructors
+//! returning a fresh [`SharedCommand`] for `AppState::replace_command`.
+//!
+//! C#-faithful quirks preserved:
+//! - On-disk colour is DECIMAL `0xRRGGBB` (`to_line` writes `{}`); the
+//!   dialog text/swatch are HEX `"X6"` (`tbRGBColor`, `Color.ToString`).
+//! - FIND PIXEL / IF PIXEL FOUND rect file order is `T : L : B : R`
+//!   (edges); the NumericUpDowns clamp to 0..=10000.
+//! - FIND IMAGE / IF IMAGE region file order is `L;T;W;H` (x,y,w,h) and
+//!   the OK path writes `Rect(left, top, left+w, top+h)` edges.
+//! - `btnTest` (`BaseEditIfForm`) runs `SaveCommand()` then
+//!   `EvaluateCondition()` — see [`eval_condition`] methods appended to
+//!   `commands_if.rs`; `relative_coordinates` is ignored there exactly
+//!   like the C#.
+//! - ImageOverlayForm "cancel" (Escape) still reports a 0x0 rect — the
+//!   C# `SelectedRectangle` stays `(0,0,0,0)`; pixel-rect captures write
+//!   the zeros into the fields and image captures yield `None` (the C#
+//!   null bitmap -> "No image specified" on OK).
+//!
+//! internal notes:
+//! - `SaveCommand` colour gate: C# only checks `Trim()==""` and lets
+//!   `Convert.ToUInt32` throw on garbage hex; we reject unparseable text
+//!   with the same message up front.
+//! - NumericUpDown fields can't hold non-numeric text in C#; free text
+//!   that doesn't parse falls back to 0 before range clamping.
+//! - The picImage preview is an RGB8 [`slint::Image`] built from the
+//!   stored bytes (C# keeps a `Bitmap`); byte content is unchanged.
+//! - FIND IMAGE re-encodes `_selectedBitmap` on every OK in C#; we keep
+//!   the stored/captured bytes verbatim (canonical re-encode happens in
+//!   `to_line` via `get_bitmap_as_base64` anyway).
+//! - `EditDialogBase`'s `ok`/`cancel`/`test`/`help` callbacks and
+//!   `title-text`/`show-if-chrome` properties are NOT re-exported by Slint
+//!   `inherits` — see the module-level note in the bead report; the
+//!   chrome wiring is the shell's problem, this module covers fields,
+//!   capture flows and validation only.
+//! - F2 / ColorPickerForm sampling uses `get_pixel_rgb` only (the C#
+//!   `WinApi.GetPixelUintColor` path — no 1x1-capture fallback that
+//!   `screen_match::get_pixel_color` adds for playback).
+
+use std::io::Cursor;
+
+use openrecorder_engine::commands::misc::{FindImageCommand, FindPixelCommand};
+use openrecorder_engine::commands_if::{IfImageCommand, IfPixelColorCommand, IfPixelFoundCommand};
+use openrecorder_engine::host::{PlatformHost, ScreenCaptureRgb24};
+use openrecorder_engine::mcr;
+use openrecorder_engine::primitives::Rect;
+use openrecorder_engine::screen_match::{self, Rgb24Image};
+use openrecorder_engine::SharedCommand;
+
+use crate::{
+    ColorPickerForm, EditFindImageForm, EditFindPixelForm, EditIfImageForm, EditIfPixelForm,
+    EditIfPixelFoundForm, ImageOverlayForm,
+};
+
+// ---------------------------------------------------------------------------
+// Shared constants (verbatim C# MessageBox texts)
+// ---------------------------------------------------------------------------
+
+/// `MessageBox.Show("Enter valid color please", "Error", ...)`.
+pub const INVALID_COLOR_MESSAGE: &str = "Enter valid color please";
+/// `MessageBox.Show("No image specified", "Error", ...)`.
+pub const NO_IMAGE_MESSAGE: &str = "No image specified";
+/// `lblHelp_Click` MessageBox text (`BaseEditIfForm`), verbatim.
+pub const IF_HELP_MESSAGE: &str = "The IF statement controls the execution of a block of commands (or a single command) depending on whether the condition is TRUE.\n\nIf the condition is TRUE, Macro Player executes the subsequent commands that follow the IF statement.\nIf the condition is FALSE, flow control skips to the corresponding 'ENDIF' statement.\nAn optional ELSE statement executes subsequent commands if the condition is FALSE.\n\nHere's how it works: 'IF [condition] [do-this] ELSE [do-that] END IF'\n\nMacro Recorder offers various IF statements:\n-'IF Message' which displays a message with YES and NO buttons (evaluates to TRUE if user presses YES)\n-\"IF File Exists\" which searches for a file (evaluates to TRUE if a file exists)\n-\"IF Clipboard Text Equals\" checks if the text in the clipboard is equal to the given text\netc.\n\nThe IF-statements can also be used to \"wait for\" something, see the manual for more info.\n\nNOTE: always remeber to insert ENDIF statements!!! Otherwise your logic may be corrupted.";
+/// `btnTest_Click` catch-arm MessageBox text.
+pub const IF_TEST_ERROR_MESSAGE: &str = "Error. Could not test the IF command.";
+/// `btnTest_Click` result MessageBox title.
+pub const IF_TEST_TITLE: &str = "Testing the IF-command";
+
+/// `bool.ToString()` for the Test result box.
+pub fn if_test_result_text(ok: bool) -> &'static str {
+    if ok {
+        "True"
+    } else {
+        "False"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Colour helpers (tbRGBColor / picColor)
+// ---------------------------------------------------------------------------
+
+/// `Convert.ToUInt32(text, 16)`: trims surrounding whitespace, accepts
+/// mixed-case hex, rejects empty, signs, `0x` prefixes and >u32 values.
+pub fn parse_color_hex(text: &str) -> Option<u32> {
+    let t = text.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(t, 16).ok()
+}
+
+/// `color.ToString("X6")` — the dialog's hex text format.
+pub fn format_color_hex(color: u32) -> String {
+    format!("{color:06X}")
+}
+
+/// `Color.FromArgb(color + -16777216)` — opaque RGB swatch colour.
+pub fn swatch_color(color: u32) -> slint::Color {
+    slint::Color::from_rgb_u8(
+        ((color >> 16) & 0xFF) as u8,
+        ((color >> 8) & 0xFF) as u8,
+        (color & 0xFF) as u8,
+    )
+}
+
+/// `tbRGBColor_TextChanged`: the swatch only updates when the text is
+/// exactly 6 chars AND parses as hex; failures keep the old colour.
+/// Returns `None` when the C# handler would leave the swatch untouched.
+pub fn rgb_swatch(text: &str) -> Option<slint::Color> {
+    if text.len() != 6 {
+        return None;
+    }
+    parse_color_hex(text).map(swatch_color)
+}
+
+// ---------------------------------------------------------------------------
+// NumericUpDown read-back
+// ---------------------------------------------------------------------------
+
+/// NumericUpDown.Value semantics: the control only holds decimals inside
+/// `[min, max]`. Free text that doesn't parse falls back to 0 before the
+/// clamp (DIVERGENCE — see module docs).
+fn updown_value(text: &str, min: i32, max: i32) -> i32 {
+    text.trim().parse::<i32>().unwrap_or(0).clamp(min, max)
+}
+
+/// The rect NumericUpDowns (`tbTop`/`tbLeft`/`tbBottom`/`tbRight`) all use
+/// the designer range 0..=10000.
+const COORD_MAX: i32 = 10_000;
+/// `numSimilarity` default NumericUpDown range 0..=100.
+const SIMILARITY_MAX: i32 = 100;
+/// `tbX`/`tbY` on EditIfPixelForm: `Minimum = int.MinValue`, `Maximum = 10000`.
+const PIXEL_XY_MAX: i32 = 10_000;
+
+// ---------------------------------------------------------------------------
+// Cursor pixel sampling (F2 pick + ColorPickerForm)
+// ---------------------------------------------------------------------------
+
+/// One cursor-pixel sample: absolute screen position + `0xRRGGBB` colour —
+/// the `ColorPickerForm.X/Y/RgbColor` triple (and the F2 KeyUp payload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorPixel {
+    pub x: i32,
+    pub y: i32,
+    /// `0xRRGGBB` — already BGR->RGB swapped like `Ext.SwitchColorFormatBGRRGB`.
+    pub color: u32,
+}
+
+/// `WinApi.GetCursorPos` + `WinApi.GetPixelUintColor` +
+/// `Ext.SwitchColorFormatBGRRGB`: `Host.GetPixelRgb` returns `0xRRGGBB`
+/// and the double swap is the identity, so the raw `get_pixel_rgb` value
+/// is used verbatim (unsupported -> 0, like the C# null delegate).
+/// Returns `None` only when the cursor position itself is unavailable.
+pub fn sample_cursor_pixel(host: &dyn PlatformHost) -> Option<CursorPixel> {
+    let (x, y) = host.get_cursor_pos()?;
+    Some(CursorPixel {
+        x,
+        y,
+        color: host.get_pixel_rgb(x, y).unwrap_or(0),
+    })
+}
+
+/// `ColorPickerForm.timer1_Tick`: push the live cursor readout into the
+/// form's `cursor-x`/`cursor-y`/`sampled-color` properties.
+pub fn color_picker_poll(form: &ColorPickerForm, host: &dyn PlatformHost) {
+    if let Some(p) = sample_cursor_pixel(host) {
+        form.set_cursor_x(p.x.to_string().into());
+        form.set_cursor_y(p.y.to_string().into());
+        form.set_sampled_color(swatch_color(p.color));
+    }
+}
+
+/// `ColorPickerForm_KeyUp` (VK113 = F2): re-sample, refresh the labels,
+/// latch `X`/`Y`/`RgbColor` (`last-x`/`last-y`/`last-rgb`) and return the
+/// pick. The shell closes the picker window on `Some`, like C# `Close()`.
+pub fn color_picker_confirm(
+    form: &ColorPickerForm,
+    host: &dyn PlatformHost,
+) -> Option<CursorPixel> {
+    let p = sample_cursor_pixel(host)?;
+    form.set_cursor_x(p.x.to_string().into());
+    form.set_cursor_y(p.y.to_string().into());
+    form.set_sampled_color(swatch_color(p.color));
+    form.set_last_x(p.x);
+    form.set_last_y(p.y);
+    form.set_last_rgb(p.color as i32);
+    Some(p)
+}
+
+// ---------------------------------------------------------------------------
+// ImageOverlayForm region select + SelectorUtils captures
+// ---------------------------------------------------------------------------
+
+/// Size the overlay window to the host screen — the C# form is
+/// `WindowState=Maximized` on the primary display.
+pub fn overlay_set_screen(form: &ImageOverlayForm, host: &dyn PlatformHost) {
+    form.set_screen_width(host.screen_width() as f32);
+    form.set_screen_height(host.screen_height() as f32);
+}
+
+/// `region-selected(x, y, w, h)` floats (window px == screen px, overlay
+/// anchored at the origin) -> engine `Rect` edges. The .slint already
+/// normalizes drag direction with min/abs like the C# MouseMove logic.
+pub fn overlay_rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::new(x as i32, y as i32, (x + w) as i32, (y + h) as i32)
+}
+
+/// `SelectorUtils.CaptureImage`: overlay rect -> cursor-parked capture ->
+/// BMP bytes for `ImageBytes`. `None` mirrors the C# null bitmap — empty
+/// selection (width/height <= 0) or a failed capture.
+pub fn capture_image_bytes(host: &dyn PlatformHost, region: Rect) -> Option<Vec<u8>> {
+    if region.width() <= 0 || region.height() <= 0 {
+        return None;
+    }
+    let cap = screen_match::capture_with_cursor_park(region, host)?;
+    capture_to_bmp_bytes(&cap)
+}
+
+/// RGB24 capture -> canonical BMP file bytes (the `ImageBytes` payload;
+/// `to_line` re-encodes via `get_bitmap_as_base64` regardless).
+pub fn capture_to_bmp_bytes(cap: &ScreenCaptureRgb24) -> Option<Vec<u8>> {
+    if cap.width <= 0 || cap.height <= 0 {
+        return None;
+    }
+    let rgb = image::RgbImage::from_raw(cap.width as u32, cap.height as u32, cap.rgb24.clone())?;
+    let mut buf = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(rgb)
+        .write_to(&mut buf, image::ImageFormat::Bmp)
+        .ok()?;
+    Some(buf.into_inner())
+}
+
+/// `SelectorUtils.BytesToBitmap` for the picImage preview: decode the
+/// stored bytes to RGB24 and wrap them in a Slint RGB8 image.
+pub fn preview_from_bytes(bytes: &[u8]) -> Option<slint::Image> {
+    preview_from_rgb24(&screen_match::decode_to_rgb24(bytes)?)
+}
+
+/// Wrap packed RGB24 pixels in a Slint image for the `preview-image`
+/// property. Returns `None` on degenerate/short buffers (the C#
+/// `BytesToBitmap` catch -> null path).
+pub fn preview_from_rgb24(img: &Rgb24Image) -> Option<slint::Image> {
+    let (w, h) = (img.width, img.height);
+    let needed = w.checked_mul(h)?.checked_mul(3)? as usize;
+    if w <= 0 || h <= 0 || img.rgb24.len() < needed {
+        return None;
+    }
+    let buf = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(
+        &img.rgb24[..needed],
+        w as u32,
+        h as u32,
+    );
+    Some(slint::Image::from_rgb8(buf))
+}
+
+// ---------------------------------------------------------------------------
+// FIND PIXEL / IF PIXEL FOUND — identical layout, shared draft
+// ---------------------------------------------------------------------------
+
+/// The field set shared by `EditFindPixelForm` and `EditIfPixelFoundForm`
+/// (same controls, only the command type differs).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct PixelSearchDraft {
+    /// `tbRGBColor.Text` — hex `"X6"`.
+    pub rgb_text: String,
+    /// `cbSearchIn` — search within foreground window only.
+    pub search_in: bool,
+    /// `cbRectangle` — search within a specified rectangle.
+    pub search_rect: bool,
+    /// `grpRect` NumericUpDown texts (Top/Left/Bottom/Right order).
+    pub top_text: String,
+    pub left_text: String,
+    pub bottom_text: String,
+    pub right_text: String,
+}
+
+impl PixelSearchDraft {
+    fn load(color: u32, fg: bool, rect_flag: bool, rect: Rect) -> Self {
+        Self {
+            rgb_text: format_color_hex(color),
+            search_in: fg,
+            search_rect: rect_flag,
+            top_text: rect.top.to_string(),
+            left_text: rect.left.to_string(),
+            bottom_text: rect.bottom.to_string(),
+            right_text: rect.right.to_string(),
+        }
+    }
+
+    /// `EditFindPixelForm_Load`.
+    pub fn load_find_pixel(cmd: &FindPixelCommand) -> Self {
+        Self::load(
+            cmd.color,
+            cmd.foreground_window_only,
+            cmd.search_in_rect,
+            cmd.rectangle_to_search_in,
+        )
+    }
+
+    /// `EditIfPixelFoundForm_Load`.
+    pub fn load_if_pixel_found(cmd: &IfPixelFoundCommand) -> Self {
+        Self::load(
+            cmd.color,
+            cmd.foreground_window_only,
+            cmd.search_in_rect,
+            cmd.rectangle_to_search_in,
+        )
+    }
+
+    /// `SaveCommand` rect write — unconditional like the C# (the
+    /// `RectangleToSearchIn` is written even when `cbRectangle` is off).
+    /// File order is `T:L:B:R`; `Rect` stores edges.
+    pub fn rect(&self) -> Rect {
+        Rect::new(
+            updown_value(&self.left_text, 0, COORD_MAX),
+            updown_value(&self.top_text, 0, COORD_MAX),
+            updown_value(&self.right_text, 0, COORD_MAX),
+            updown_value(&self.bottom_text, 0, COORD_MAX),
+        )
+    }
+
+    /// `btnCaptureRect_Click` — `SelectorUtils.CaptureRectangle` returns a
+    /// `Rectangle` whose Bottom/Right are exclusive edges.
+    pub fn apply_rect_capture(&mut self, rect: Rect) {
+        self.top_text = rect.top.to_string();
+        self.bottom_text = rect.bottom.to_string();
+        self.left_text = rect.left.to_string();
+        self.right_text = rect.right.to_string();
+    }
+
+    /// `SaveCommand` colour gate — empty OR unparseable hex is rejected
+    /// with the verbatim MessageBox text (see module internal notes).
+    pub fn color(&self) -> Result<u32, &'static str> {
+        parse_color_hex(&self.rgb_text).ok_or(INVALID_COLOR_MESSAGE)
+    }
+
+    /// `SaveCommand` for `FindPixelCommand`.
+    pub fn apply_to_find_pixel(&self, cmd: &mut FindPixelCommand) -> Result<(), &'static str> {
+        cmd.color = self.color()?;
+        cmd.foreground_window_only = self.search_in;
+        cmd.search_in_rect = self.search_rect;
+        cmd.rectangle_to_search_in = self.rect();
+        Ok(())
+    }
+
+    /// `SaveCommand` for `IfPixelFoundCommand`.
+    pub fn apply_to_if_pixel_found(
+        &self,
+        cmd: &mut IfPixelFoundCommand,
+    ) -> Result<(), &'static str> {
+        cmd.color = self.color()?;
+        cmd.foreground_window_only = self.search_in;
+        cmd.search_in_rect = self.search_rect;
+        cmd.rectangle_to_search_in = self.rect();
+        Ok(())
+    }
+
+    /// Fresh command for `replace_command` (edit dialogs can't mutate the
+    /// trait-object slot, so OK builds a replacement like the C#
+    /// `edited != cmd` path).
+    pub fn build_find_pixel(&self) -> Result<FindPixelCommand, &'static str> {
+        let mut cmd = FindPixelCommand {
+            color: 0,
+            foreground_window_only: false,
+            search_in_rect: false,
+            rectangle_to_search_in: Rect::EMPTY,
+        };
+        self.apply_to_find_pixel(&mut cmd)?;
+        Ok(cmd)
+    }
+
+    /// Fresh `IfPixelFoundCommand` — see [`Self::build_find_pixel`].
+    pub fn build_if_pixel_found(&self) -> Result<IfPixelFoundCommand, &'static str> {
+        let mut cmd = IfPixelFoundCommand {
+            color: 0,
+            foreground_window_only: false,
+            search_in_rect: false,
+            rectangle_to_search_in: Rect::EMPTY,
+        };
+        self.apply_to_if_pixel_found(&mut cmd)?;
+        Ok(cmd)
+    }
+
+    /// Wrap a built command for `AppState::replace_command`.
+    pub fn build_find_pixel_shared(&self) -> Result<SharedCommand, &'static str> {
+        Ok(mcr::shared_command(self.build_find_pixel()?))
+    }
+
+    /// Wrap a built `IfPixelFoundCommand` — see
+    /// [`Self::build_find_pixel_shared`].
+    pub fn build_if_pixel_found_shared(&self) -> Result<SharedCommand, &'static str> {
+        Ok(mcr::shared_command(self.build_if_pixel_found()?))
+    }
+
+    // -- .slint form mapping -------------------------------------------------
+
+    /// Read the live `EditFindPixelForm` fields.
+    pub fn from_find_pixel_form(form: &EditFindPixelForm) -> Self {
+        Self {
+            rgb_text: form.get_rgb_text().to_string(),
+            search_in: form.get_search_in(),
+            search_rect: form.get_search_rect(),
+            top_text: form.get_top_text().to_string(),
+            left_text: form.get_left_text().to_string(),
+            bottom_text: form.get_bottom_text().to_string(),
+            right_text: form.get_right_text().to_string(),
+        }
+    }
+
+    /// Push the draft into `EditFindPixelForm` (`EditFindPixelForm_Load`).
+    pub fn apply_to_find_pixel_form(&self, form: &EditFindPixelForm) {
+        form.set_rgb_text(self.rgb_text.as_str().into());
+        form.set_search_in(self.search_in);
+        form.set_search_rect(self.search_rect);
+        form.set_top_text(self.top_text.as_str().into());
+        form.set_left_text(self.left_text.as_str().into());
+        form.set_bottom_text(self.bottom_text.as_str().into());
+        form.set_right_text(self.right_text.as_str().into());
+        self.sync_find_pixel_swatch(form);
+    }
+
+    /// `picColor.BackColor` — set unconditionally on load like the C#.
+    pub fn sync_find_pixel_swatch(&self, form: &EditFindPixelForm) {
+        if let Ok(color) = self.color() {
+            form.set_swatch_color(swatch_color(color));
+        }
+    }
+
+    /// Live-edit swatch sync (`tbRGBColor_TextChanged` equivalent) — call
+    /// after programmatic `set_rgb_text`; there is no Slint-side changed
+    /// callback for in-out properties.
+    pub fn sync_find_pixel_swatch_text(form: &EditFindPixelForm) {
+        let text = form.get_rgb_text().to_string();
+        if let Some(color) = rgb_swatch(&text) {
+            form.set_swatch_color(color);
+        }
+    }
+
+    /// Read the live `EditIfPixelFoundForm` fields.
+    pub fn from_if_pixel_found_form(form: &EditIfPixelFoundForm) -> Self {
+        Self {
+            rgb_text: form.get_rgb_text().to_string(),
+            search_in: form.get_search_in(),
+            search_rect: form.get_search_rect(),
+            top_text: form.get_top_text().to_string(),
+            left_text: form.get_left_text().to_string(),
+            bottom_text: form.get_bottom_text().to_string(),
+            right_text: form.get_right_text().to_string(),
+        }
+    }
+
+    /// Push the draft into `EditIfPixelFoundForm`
+    /// (`EditIfPixelFoundForm_Load`).
+    pub fn apply_to_if_pixel_found_form(&self, form: &EditIfPixelFoundForm) {
+        form.set_rgb_text(self.rgb_text.as_str().into());
+        form.set_search_in(self.search_in);
+        form.set_search_rect(self.search_rect);
+        form.set_top_text(self.top_text.as_str().into());
+        form.set_left_text(self.left_text.as_str().into());
+        form.set_bottom_text(self.bottom_text.as_str().into());
+        form.set_right_text(self.right_text.as_str().into());
+        if let Ok(color) = self.color() {
+            form.set_swatch_color(swatch_color(color));
+        }
+    }
+
+    /// `tbRGBColor_TextChanged` equivalent for the IF form.
+    pub fn sync_if_pixel_found_swatch_text(form: &EditIfPixelFoundForm) {
+        let text = form.get_rgb_text().to_string();
+        if let Some(color) = rgb_swatch(&text) {
+            form.set_swatch_color(color);
+        }
+    }
+
+    /// `F2` KeyUp for both forms: writes ONLY the colour (unlike
+    /// `EditIfPixelForm` which also writes X/Y).
+    pub fn apply_f2_pick(&mut self, pick: CursorPixel) {
+        self.rgb_text = format_color_hex(pick.color);
+    }
+}
+
+/// `FIND PIXEL : <color> : <fg> : <rect> : <T> : <L> : <B> : <R>` and
+/// `IF PIXEL FOUND : ...` share the field layout — colour is DECIMAL on
+/// disk (the dialog shows hex). `None` on a malformed line.
+pub fn pixel_search_draft_from_line(line: &str) -> Option<PixelSearchDraft> {
+    let f: Vec<&str> = line.split(" : ").collect();
+    if f.len() < 4 || (f[0] != "FIND PIXEL" && f[0] != "IF PIXEL FOUND") {
+        return None;
+    }
+    let color = f[1].parse::<u32>().ok()?;
+    let rect = if f.len() > 4 {
+        // File order T:L:B:R at fields 4..=7 -> Rect edges.
+        Rect::new(
+            f.get(5).and_then(|s| s.parse().ok()).unwrap_or(0),
+            f.get(4).and_then(|s| s.parse().ok()).unwrap_or(0),
+            f.get(7).and_then(|s| s.parse().ok()).unwrap_or(0),
+            f.get(6).and_then(|s| s.parse().ok()).unwrap_or(0),
+        )
+    } else {
+        Rect::EMPTY
+    };
+    Some(PixelSearchDraft::load(
+        color,
+        f.get(2) == Some(&"1"),
+        f.get(3) == Some(&"1"),
+        rect,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// IF PIXEL COLOR EQUALS
+// ---------------------------------------------------------------------------
+
+/// `EditIfPixelForm` fields.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct IfPixelColorDraft {
+    /// `tbX.Text` / `tbY.Text` — may be negative for relative coords.
+    pub x_text: String,
+    pub y_text: String,
+    /// `tbRGBColor.Text` — hex `"X6"`.
+    pub rgb_text: String,
+    /// `cbRelativeCoords` — serializes as `R`-prefixed coords.
+    pub relative_coords: bool,
+    /// `cbNOTEquals`.
+    pub not_equals: bool,
+}
+
+impl IfPixelColorDraft {
+    /// `EditIfPixelForm_Load`.
+    pub fn load(cmd: &IfPixelColorCommand) -> Self {
+        Self {
+            x_text: cmd.x.to_string(),
+            y_text: cmd.y.to_string(),
+            rgb_text: format_color_hex(cmd.color),
+            relative_coords: cmd.relative_coordinates,
+            not_equals: cmd.not_equals,
+        }
+    }
+
+    /// `SaveCommand` — colour gate first like the C# (X/Y/flags are only
+    /// written when the colour parses).
+    pub fn apply_to(&self, cmd: &mut IfPixelColorCommand) -> Result<(), &'static str> {
+        cmd.color = parse_color_hex(&self.rgb_text).ok_or(INVALID_COLOR_MESSAGE)?;
+        cmd.x = updown_value(&self.x_text, i32::MIN, PIXEL_XY_MAX);
+        cmd.y = updown_value(&self.y_text, i32::MIN, PIXEL_XY_MAX);
+        cmd.relative_coordinates = self.relative_coords;
+        cmd.not_equals = self.not_equals;
+        Ok(())
+    }
+
+    /// Fresh command for `replace_command`.
+    pub fn build(&self) -> Result<IfPixelColorCommand, &'static str> {
+        let mut cmd = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 0,
+            y: 0,
+            color: 0,
+            not_equals: false,
+        };
+        self.apply_to(&mut cmd)?;
+        Ok(cmd)
+    }
+
+    /// `btnTest` end-to-end: `SaveCommand` semantics then
+    /// `EvaluateCondition`. `Err` = the SaveCommand rejection (the C#
+    /// still evaluates the unmodified command in that case — the shell
+    /// can fall back to testing the previous command state).
+    pub fn test(&self, host: &dyn PlatformHost) -> Result<bool, &'static str> {
+        Ok(self.build()?.eval_condition(host))
+    }
+
+    /// `btnCaptureColor_Click` for this form: the picker returns X, Y AND
+    /// the colour — all three are written back.
+    pub fn apply_color_pick(&mut self, pick: CursorPixel) {
+        self.x_text = pick.x.to_string();
+        self.y_text = pick.y.to_string();
+        self.rgb_text = format_color_hex(pick.color);
+    }
+
+    // -- .slint form mapping -------------------------------------------------
+
+    /// Read the live `EditIfPixelForm` fields.
+    pub fn from_form(form: &EditIfPixelForm) -> Self {
+        Self {
+            x_text: form.get_x_text().to_string(),
+            y_text: form.get_y_text().to_string(),
+            rgb_text: form.get_rgb_text().to_string(),
+            relative_coords: form.get_relative_coords(),
+            not_equals: form.get_not_equals(),
+        }
+    }
+
+    /// Push the draft into `EditIfPixelForm` (`EditIfPixelForm_Load`).
+    pub fn apply_to_form(&self, form: &EditIfPixelForm) {
+        form.set_x_text(self.x_text.as_str().into());
+        form.set_y_text(self.y_text.as_str().into());
+        form.set_rgb_text(self.rgb_text.as_str().into());
+        form.set_relative_coords(self.relative_coords);
+        form.set_not_equals(self.not_equals);
+        if let Some(color) = parse_color_hex(&self.rgb_text) {
+            form.set_swatch_color(swatch_color(color));
+        }
+    }
+
+    /// `tbRGBColor_TextChanged` equivalent.
+    pub fn sync_swatch_text(form: &EditIfPixelForm) {
+        let text = form.get_rgb_text().to_string();
+        if let Some(color) = rgb_swatch(&text) {
+            form.set_swatch_color(color);
+        }
+    }
+
+    /// `F2` KeyUp: writes X, Y AND the colour (`EditIfPixelForm_KeyUp`).
+    pub fn apply_f2_pick(&mut self, pick: CursorPixel) {
+        self.apply_color_pick(pick);
+    }
+}
+
+/// `IF PIXEL COLOR EQUALS : <xs> : <ys> : <color> : <notEquals>` —
+/// coordinates carry an `R` prefix when relative; colour is DECIMAL.
+pub fn if_pixel_color_draft_from_line(line: &str) -> Option<IfPixelColorDraft> {
+    let f: Vec<&str> = line.split(" : ").collect();
+    if f.len() < 4 || f[0] != "IF PIXEL COLOR EQUALS" {
+        return None;
+    }
+    let parse_coord = |s: &str| -> Option<(i32, bool)> {
+        if let Some(rest) = s.strip_prefix('R') {
+            Some((rest.parse().ok()?, true))
+        } else {
+            Some((s.parse().ok()?, false))
+        }
+    };
+    let (x, xr) = parse_coord(f[1])?;
+    let (y, yr) = parse_coord(f[2])?;
+    Some(IfPixelColorDraft {
+        x_text: x.to_string(),
+        y_text: y.to_string(),
+        rgb_text: format_color_hex(f[3].parse::<u32>().ok()?),
+        // The engine stores one flag; the parser sets it when EITHER
+        // coordinate had the `R` prefix.
+        relative_coords: xr || yr,
+        not_equals: f.get(4) == Some(&"1"),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// FIND IMAGE / IF IMAGE — shared image fields
+// ---------------------------------------------------------------------------
+
+/// The `L;T;W;H` region NumericUpDowns shared by both image forms.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ImageRegionFields {
+    pub left_text: String,
+    pub top_text: String,
+    pub width_text: String,
+    pub height_text: String,
+}
+
+impl ImageRegionFields {
+    /// Load from `search_region` edges (`L;T;W;H` on disk).
+    pub fn load(rect: Option<Rect>) -> Self {
+        let r = rect.unwrap_or(Rect::EMPTY);
+        Self {
+            left_text: r.left.to_string(),
+            top_text: r.top.to_string(),
+            width_text: r.width().to_string(),
+            height_text: r.height().to_string(),
+        }
+    }
+
+    /// `SaveCommand`: `new Rect(left, top, left + width, top + height)`.
+    pub fn rect(&self) -> Rect {
+        let left = updown_value(&self.left_text, 0, COORD_MAX);
+        let top = updown_value(&self.top_text, 0, COORD_MAX);
+        let w = updown_value(&self.width_text, 0, COORD_MAX);
+        let h = updown_value(&self.height_text, 0, COORD_MAX);
+        Rect::new(left, top, left + w, top + h)
+    }
+
+    /// `btnCaptureRect_Click` — writes Top/Left/Width/Height.
+    pub fn apply_capture(&mut self, rect: Rect) {
+        self.top_text = rect.top.to_string();
+        self.left_text = rect.left.to_string();
+        self.width_text = rect.width().to_string();
+        self.height_text = rect.height().to_string();
+    }
+
+    /// Parse a `L;T;W;H` region field (empty -> `None`).
+    pub fn from_region_field(text: &str) -> Option<Rect> {
+        if text.is_empty() {
+            return None;
+        }
+        let p: Vec<&str> = text.split(';').collect();
+        if p.len() != 4 {
+            return None;
+        }
+        let (l, t, w, h): (i32, i32, i32, i32) = (
+            p[0].parse().ok()?,
+            p[1].parse().ok()?,
+            p[2].parse().ok()?,
+            p[3].parse().ok()?,
+        );
+        Some(Rect::new(l, t, l + w, t + h))
+    }
+
+    /// `L;T;W;H` serialization for `to_line`-style fields.
+    pub fn to_region_field(rect: Option<Rect>) -> String {
+        rect.map(|r| format!("{};{};{};{}", r.left, r.top, r.width(), r.height()))
+            .unwrap_or_default()
+    }
+}
+
+/// `SelectorUtils.BytesToBitmap` gate shared by both image `SaveCommand`s:
+/// the C# checks `picImage.Image == null`, which is null when `ImageBytes`
+/// is missing OR undecodable.
+pub fn image_bytes_usable(bytes: &Option<Vec<u8>>) -> bool {
+    bytes
+        .as_deref()
+        .is_some_and(|b| screen_match::decode_to_rgb24(b).is_some())
+}
+
+/// `EditFindImageForm` fields. `region_index`: 0 whole screen,
+/// 1 foreground window, 2 specific region.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FindImageDraft {
+    /// `_selectedBitmap` encoded as BMP bytes (`ImageBytes`).
+    pub image_bytes: Option<Vec<u8>>,
+    /// `numSimilarity.Text`.
+    pub similarity_text: String,
+    pub region_index: i32,
+    pub region: ImageRegionFields,
+}
+
+impl FindImageDraft {
+    /// `EditFindImageForm_Load`. Undecodable stored bytes map to
+    /// `_selectedBitmap = null` like `BytesToBitmap`'s catch.
+    pub fn load(cmd: &FindImageCommand) -> Self {
+        let image_bytes = cmd
+            .image_bytes
+            .clone()
+            .filter(|b| screen_match::decode_to_rgb24(b).is_some());
+        let region_index = if cmd.foreground_window_only {
+            1
+        } else if cmd.search_region.is_some() {
+            2
+        } else {
+            0
+        };
+        Self {
+            image_bytes,
+            similarity_text: cmd.similarity.to_string(),
+            region_index,
+            region: ImageRegionFields::load(cmd.search_region),
+        }
+    }
+
+    /// `SaveCommand` — "No image specified" gate first like the C#.
+    pub fn apply_to(&self, cmd: &mut FindImageCommand) -> Result<(), &'static str> {
+        if !image_bytes_usable(&self.image_bytes) {
+            return Err(NO_IMAGE_MESSAGE);
+        }
+        cmd.image_bytes = self.image_bytes.clone();
+        cmd.similarity = updown_value(&self.similarity_text, 0, SIMILARITY_MAX);
+        match self.region_index {
+            1 => {
+                cmd.foreground_window_only = true;
+                cmd.search_region = None;
+            }
+            2 => {
+                cmd.foreground_window_only = false;
+                cmd.search_region = Some(self.region.rect());
+            }
+            _ => {
+                cmd.foreground_window_only = false;
+                cmd.search_region = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fresh command for `replace_command`.
+    pub fn build(&self) -> Result<FindImageCommand, &'static str> {
+        let mut cmd = FindImageCommand::default();
+        self.apply_to(&mut cmd)?;
+        Ok(cmd)
+    }
+
+    /// `btnCapture_Click` / `btnCaptureRect_Click` write-back helpers.
+    pub fn apply_image_capture(&mut self, bytes: Option<Vec<u8>>) {
+        self.image_bytes = bytes;
+    }
+
+    // -- .slint form mapping -------------------------------------------------
+
+    /// Read the live `EditFindImageForm` fields.
+    pub fn from_form(form: &EditFindImageForm) -> Self {
+        Self {
+            image_bytes: None, // bytes live outside the form; see apply_to_form
+            similarity_text: form.get_similarity_text().to_string(),
+            region_index: form.get_region_index(),
+            region: ImageRegionFields {
+                left_text: form.get_left_text().to_string(),
+                top_text: form.get_top_text().to_string(),
+                width_text: form.get_width_text().to_string(),
+                height_text: form.get_height_text().to_string(),
+            },
+        }
+    }
+
+    /// Push the draft into `EditFindImageForm` (`EditFindImageForm_Load`)
+    /// including the picImage preview.
+    pub fn apply_to_form(&self, form: &EditFindImageForm) {
+        form.set_similarity_text(self.similarity_text.as_str().into());
+        form.set_region_index(self.region_index);
+        form.set_left_text(self.region.left_text.as_str().into());
+        form.set_top_text(self.region.top_text.as_str().into());
+        form.set_width_text(self.region.width_text.as_str().into());
+        form.set_height_text(self.region.height_text.as_str().into());
+        self.sync_preview(form);
+    }
+
+    /// picImage preview — `BytesToBitmap` equivalent.
+    pub fn sync_preview(&self, form: &EditFindImageForm) {
+        match self.image_bytes.as_deref().and_then(preview_from_bytes) {
+            Some(img) => {
+                form.set_preview_image(img);
+                form.set_has_preview(true);
+            }
+            None => form.set_has_preview(false),
+        }
+    }
+
+    /// After a capture the shell updates `image_bytes` on the draft and
+    /// calls this to refresh the preview (like `picImage.Image = ...`).
+    pub fn apply_capture_to_form(&self, form: &EditFindImageForm, bytes: Option<Vec<u8>>) {
+        let mut draft = self.clone();
+        draft.image_bytes = bytes;
+        draft.sync_preview(form);
+    }
+}
+
+/// `FIND IMAGE : <b64> : <fg> : <similarity> : <L;T;W;H region>`.
+pub fn find_image_draft_from_line(line: &str) -> Option<FindImageDraft> {
+    let f: Vec<&str> = line.split(" : ").collect();
+    if f.len() < 4 || f[0] != "FIND IMAGE" {
+        return None;
+    }
+    let cmd = FindImageCommand::from_base64(f[1]);
+    let foreground = f.get(2) == Some(&"1");
+    let search_region = f
+        .get(4)
+        .and_then(|s| ImageRegionFields::from_region_field(s));
+    let region_index = if foreground {
+        1
+    } else if search_region.is_some() {
+        2
+    } else {
+        0
+    };
+    Some(FindImageDraft {
+        image_bytes: cmd.image_bytes,
+        similarity_text: f
+            .get(3)
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0)
+            .to_string(),
+        region_index,
+        region: ImageRegionFields::load(search_region),
+    })
+}
+
+/// `EditIfImageForm` fields. `region_index`: 0 whole screen,
+/// 1 specific region (this form has NO foreground-window radio).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct IfImageDraft {
+    pub image_bytes: Option<Vec<u8>>,
+    pub similarity_text: String,
+    /// `cbPositionMouseOnImg`.
+    pub position_mouse: bool,
+    /// `cbNOTFound`.
+    pub not_found: bool,
+    pub region_index: i32,
+    pub region: ImageRegionFields,
+}
+
+impl IfImageDraft {
+    /// `EditIfImageForm_Load`.
+    pub fn load(cmd: &IfImageCommand) -> Self {
+        let image_bytes = cmd
+            .image_bytes
+            .clone()
+            .filter(|b| screen_match::decode_to_rgb24(b).is_some());
+        Self {
+            image_bytes,
+            similarity_text: cmd.similarity.to_string(),
+            position_mouse: cmd.position_mouse_to_img,
+            not_found: cmd.not_found,
+            region_index: if cmd.search_region.is_some() { 1 } else { 0 },
+            region: ImageRegionFields::load(cmd.search_region),
+        }
+    }
+
+    /// `SaveCommand` — "No image specified" gate first like the C#.
+    pub fn apply_to(&self, cmd: &mut IfImageCommand) -> Result<(), &'static str> {
+        if !image_bytes_usable(&self.image_bytes) {
+            return Err(NO_IMAGE_MESSAGE);
+        }
+        cmd.image_bytes = self.image_bytes.clone();
+        cmd.position_mouse_to_img = self.position_mouse;
+        cmd.similarity = updown_value(&self.similarity_text, 0, SIMILARITY_MAX);
+        cmd.not_found = self.not_found;
+        cmd.search_region = if self.region_index == 1 {
+            Some(self.region.rect())
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    /// Fresh command for `replace_command`.
+    pub fn build(&self) -> Result<IfImageCommand, &'static str> {
+        let mut cmd = IfImageCommand {
+            image_bytes: None,
+            position_mouse_to_img: false,
+            similarity: 0,
+            not_found: false,
+            search_region: None,
+        };
+        self.apply_to(&mut cmd)?;
+        Ok(cmd)
+    }
+
+    /// `btnTest` end-to-end — see [`IfPixelColorDraft::test`].
+    pub fn test(&self, host: &dyn PlatformHost) -> Result<bool, &'static str> {
+        Ok(self.build()?.eval_condition(host))
+    }
+
+    /// `btnCapture_Click` / `btnCaptureRect_Click` write-back helpers.
+    pub fn apply_image_capture(&mut self, bytes: Option<Vec<u8>>) {
+        self.image_bytes = bytes;
+    }
+
+    // -- .slint form mapping -------------------------------------------------
+
+    /// Read the live `EditIfImageForm` fields.
+    pub fn from_form(form: &EditIfImageForm) -> Self {
+        Self {
+            image_bytes: None,
+            similarity_text: form.get_similarity_text().to_string(),
+            position_mouse: form.get_position_mouse(),
+            not_found: form.get_not_found(),
+            region_index: form.get_region_index(),
+            region: ImageRegionFields {
+                left_text: form.get_left_text().to_string(),
+                top_text: form.get_top_text().to_string(),
+                width_text: form.get_width_text().to_string(),
+                height_text: form.get_height_text().to_string(),
+            },
+        }
+    }
+
+    /// Push the draft into `EditIfImageForm` (`EditIfImageForm_Load`)
+    /// including the picImage preview.
+    pub fn apply_to_form(&self, form: &EditIfImageForm) {
+        form.set_similarity_text(self.similarity_text.as_str().into());
+        form.set_position_mouse(self.position_mouse);
+        form.set_not_found(self.not_found);
+        form.set_region_index(self.region_index);
+        form.set_left_text(self.region.left_text.as_str().into());
+        form.set_top_text(self.region.top_text.as_str().into());
+        form.set_width_text(self.region.width_text.as_str().into());
+        form.set_height_text(self.region.height_text.as_str().into());
+        self.sync_preview(form);
+    }
+
+    /// picImage preview — `BytesToBitmap` equivalent.
+    pub fn sync_preview(&self, form: &EditIfImageForm) {
+        match self.image_bytes.as_deref().and_then(preview_from_bytes) {
+            Some(img) => {
+                form.set_preview_image(img);
+                form.set_has_preview(true);
+            }
+            None => form.set_has_preview(false),
+        }
+    }
+
+    /// After a capture the shell updates `image_bytes` on the draft and
+    /// calls this to refresh the preview (like `picImage.Image = ...`).
+    pub fn apply_capture_to_form(&self, form: &EditIfImageForm, bytes: Option<Vec<u8>>) {
+        let mut draft = self.clone();
+        draft.image_bytes = bytes;
+        draft.sync_preview(form);
+    }
+}
+
+/// `IF IMAGE : <b64> : <posMouse> : <similarity> : <notFound> :
+/// <L;T;W;H region>`.
+pub fn if_image_draft_from_line(line: &str) -> Option<IfImageDraft> {
+    let f: Vec<&str> = line.split(" : ").collect();
+    if f.len() < 5 || f[0] != "IF IMAGE" {
+        return None;
+    }
+    let cmd = IfImageCommand::from_base64(f[1]);
+    let search_region = f
+        .get(5)
+        .and_then(|s| ImageRegionFields::from_region_field(s));
+    Some(IfImageDraft {
+        image_bytes: cmd.image_bytes,
+        similarity_text: f
+            .get(3)
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0)
+            .to_string(),
+        position_mouse: f.get(2) == Some(&"1"),
+        not_found: f.get(4) == Some(&"1"),
+        region_index: if search_region.is_some() { 1 } else { 0 },
+        region: ImageRegionFields::load(search_region),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openrecorder_engine::backends::MockHost;
+    use openrecorder_engine::MacroCommand;
+
+    fn bmp_bytes(rgb: &[(u8, u8, u8)], w: u32, h: u32) -> Vec<u8> {
+        let raw: Vec<u8> = rgb.iter().flat_map(|&(r, g, b)| [r, g, b]).collect();
+        let img = image::RgbImage::from_raw(w, h, raw).unwrap();
+        let mut buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, image::ImageFormat::Bmp)
+            .unwrap();
+        buf.into_inner()
+    }
+
+    // -- colour helpers ------------------------------------------------------
+
+    #[test]
+    fn color_hex_roundtrip() {
+        assert_eq!(parse_color_hex("FF8000"), Some(0xFF8000));
+        assert_eq!(parse_color_hex("ff8000"), Some(0xFF8000));
+        assert_eq!(parse_color_hex("  FF8000 "), Some(0xFF8000));
+        assert_eq!(parse_color_hex(""), None);
+        assert_eq!(parse_color_hex("   "), None);
+        assert_eq!(parse_color_hex("GGGGGG"), None);
+        assert_eq!(parse_color_hex("0xFF8000"), None);
+        assert_eq!(parse_color_hex("-FF8000"), None);
+        assert_eq!(parse_color_hex("100000000"), None); // > u32
+        assert_eq!(format_color_hex(0xFF8000), "FF8000");
+        assert_eq!(format_color_hex(0), "000000");
+        assert_eq!(format_color_hex(0xABC), "000ABC");
+    }
+
+    #[test]
+    fn swatch_textchange_quirk() {
+        // len != 6 -> untouched (None); len == 6 but bad -> untouched.
+        assert!(rgb_swatch("FF800").is_none());
+        assert!(rgb_swatch("FF80000").is_none());
+        assert!(rgb_swatch("GGGGGG").is_none());
+        let c = rgb_swatch("FF8000").unwrap();
+        assert_eq!(c.red(), 255);
+        assert_eq!(c.green(), 128);
+        assert_eq!(c.blue(), 0);
+    }
+
+    // -- PixelSearchDraft ----------------------------------------------------
+
+    #[test]
+    fn pixel_search_load_apply_roundtrip() {
+        let cmd = FindPixelCommand {
+            color: 0xFF8000,
+            foreground_window_only: true,
+            search_in_rect: true,
+            rectangle_to_search_in: Rect::new(10, 20, 300, 400),
+        };
+        let d = PixelSearchDraft::load_find_pixel(&cmd);
+        assert_eq!(d.rgb_text, "FF8000");
+        assert!(d.search_in && d.search_rect);
+        assert_eq!(d.top_text, "20");
+        assert_eq!(d.left_text, "10");
+        assert_eq!(d.bottom_text, "400");
+        assert_eq!(d.right_text, "300");
+
+        let mut out = FindPixelCommand {
+            color: 0,
+            foreground_window_only: false,
+            search_in_rect: false,
+            rectangle_to_search_in: Rect::EMPTY,
+        };
+        d.apply_to_find_pixel(&mut out).unwrap();
+        assert_eq!(out.color, 0xFF8000);
+        assert!(out.foreground_window_only && out.search_in_rect);
+        assert_eq!(out.rectangle_to_search_in, Rect::new(10, 20, 300, 400));
+    }
+
+    #[test]
+    fn pixel_search_apply_writes_rect_even_when_unchecked() {
+        let d = PixelSearchDraft {
+            rgb_text: "00FF00".into(),
+            search_in: false,
+            search_rect: false,
+            top_text: "1".into(),
+            left_text: "2".into(),
+            bottom_text: "30".into(),
+            right_text: "40".into(),
+        };
+        let mut cmd = IfPixelFoundCommand {
+            color: 0,
+            foreground_window_only: false,
+            search_in_rect: false,
+            rectangle_to_search_in: Rect::EMPTY,
+        };
+        d.apply_to_if_pixel_found(&mut cmd).unwrap();
+        assert!(!cmd.search_in_rect);
+        assert_eq!(cmd.rectangle_to_search_in, Rect::new(2, 1, 40, 30));
+        assert_eq!(cmd.color, 0x00FF00);
+    }
+
+    #[test]
+    fn pixel_search_invalid_color_rejected() {
+        let mut d = PixelSearchDraft {
+            rgb_text: "".into(),
+            ..Default::default()
+        };
+        let mut cmd = FindPixelCommand {
+            color: 0x123,
+            foreground_window_only: false,
+            search_in_rect: false,
+            rectangle_to_search_in: Rect::EMPTY,
+        };
+        assert_eq!(d.apply_to_find_pixel(&mut cmd), Err(INVALID_COLOR_MESSAGE));
+        assert_eq!(cmd.color, 0x123); // untouched like PreventFormClose
+        d.rgb_text = "nothex".into();
+        assert_eq!(d.apply_to_find_pixel(&mut cmd), Err(INVALID_COLOR_MESSAGE));
+    }
+
+    #[test]
+    fn pixel_search_updown_clamps() {
+        let d = PixelSearchDraft {
+            rgb_text: "FFFFFF".into(),
+            top_text: "99999".into(),  // > 10000 -> clamp
+            left_text: "-5".into(),    // < 0 -> clamp
+            bottom_text: "abc".into(), // unparseable -> 0
+            right_text: "42".into(),
+            ..Default::default()
+        };
+        assert_eq!(d.rect(), Rect::new(0, 10_000, 42, 0));
+    }
+
+    #[test]
+    fn pixel_search_rect_capture_writeback() {
+        let mut d = PixelSearchDraft::default();
+        // C# writes Top/Bottom/Left/Right — Bottom/Right are exclusive.
+        d.apply_rect_capture(Rect::new(5, 6, 105, 66));
+        assert_eq!(d.top_text, "6");
+        assert_eq!(d.bottom_text, "66");
+        assert_eq!(d.left_text, "5");
+        assert_eq!(d.right_text, "105");
+    }
+
+    #[test]
+    fn pixel_search_from_line_decimal_color() {
+        // to_line writes DECIMAL colour + T:L:B:R order.
+        let line = "FIND PIXEL : 16711680 : 1 : 1 : 100 : 200 : 300 : 400";
+        let d = pixel_search_draft_from_line(line).unwrap();
+        assert_eq!(d.rgb_text, "FF0000"); // 16711680 = 0xFF0000
+        assert!(d.search_in && d.search_rect);
+        assert_eq!(d.top_text, "100");
+        assert_eq!(d.left_text, "200");
+        assert_eq!(d.bottom_text, "300");
+        assert_eq!(d.right_text, "400");
+
+        let line2 = "IF PIXEL FOUND : 255 : 0 : 0 : 0 : 0 : 0 : 0";
+        let d2 = pixel_search_draft_from_line(line2).unwrap();
+        assert_eq!(d2.rgb_text, "0000FF");
+        assert!(!d2.search_in && !d2.search_rect);
+        assert!(pixel_search_draft_from_line("MOUSE : x").is_none());
+    }
+
+    #[test]
+    fn pixel_search_to_line_roundtrip() {
+        let cmd = FindPixelCommand {
+            color: 0x123456,
+            foreground_window_only: true,
+            search_in_rect: true,
+            rectangle_to_search_in: Rect::new(1, 2, 3, 4),
+        };
+        let d = PixelSearchDraft::load_find_pixel(&cmd);
+        assert_eq!(pixel_search_draft_from_line(&cmd.to_line()).unwrap(), d);
+    }
+
+    // -- IfPixelColorDraft ---------------------------------------------------
+
+    #[test]
+    fn if_pixel_color_roundtrip_and_r_prefix() {
+        let cmd = IfPixelColorCommand {
+            relative_coordinates: true,
+            x: -50,
+            y: 700,
+            color: 0xABCDEF,
+            not_equals: true,
+        };
+        let d = IfPixelColorDraft::load(&cmd);
+        assert_eq!(d.rgb_text, "ABCDEF");
+        assert!(d.relative_coords && d.not_equals);
+        assert_eq!(d.x_text, "-50");
+
+        let line = cmd.to_line();
+        assert!(line.contains("R-50"), "line was {line}");
+        let d2 = if_pixel_color_draft_from_line(&line).unwrap();
+        assert!(d2.relative_coords);
+        assert_eq!(d2.x_text, "-50");
+        assert_eq!(d2.y_text, "700");
+        assert_eq!(d2.rgb_text, "ABCDEF");
+        assert!(d2.not_equals);
+    }
+
+    #[test]
+    fn if_pixel_color_apply_order() {
+        let d = IfPixelColorDraft {
+            x_text: "10".into(),
+            y_text: "20".into(),
+            rgb_text: "0000FF".into(),
+            relative_coords: false,
+            not_equals: false,
+        };
+        let mut cmd = IfPixelColorCommand {
+            relative_coordinates: true,
+            x: 9,
+            y: 9,
+            color: 1,
+            not_equals: true,
+        };
+        d.apply_to(&mut cmd).unwrap();
+        assert_eq!(cmd.x, 10);
+        assert_eq!(cmd.y, 20);
+        assert_eq!(cmd.color, 0x0000FF);
+        assert!(!cmd.relative_coordinates);
+        assert!(!cmd.not_equals);
+
+        // colour gate: bad colour leaves everything untouched.
+        let mut bad = d.clone();
+        bad.rgb_text = "".into();
+        let before = (cmd.x, cmd.y, cmd.color);
+        assert_eq!(bad.apply_to(&mut cmd), Err(INVALID_COLOR_MESSAGE));
+        assert_eq!((cmd.x, cmd.y, cmd.color), before);
+    }
+
+    #[test]
+    fn if_pixel_color_pick_writes_xyz() {
+        let mut d = IfPixelColorDraft::default();
+        d.apply_color_pick(CursorPixel {
+            x: 321,
+            y: 123,
+            color: 0x102030,
+        });
+        assert_eq!(d.x_text, "321");
+        assert_eq!(d.y_text, "123");
+        assert_eq!(d.rgb_text, "102030");
+    }
+
+    // -- image drafts ---------------------------------------------------------
+
+    fn test_bmp() -> Vec<u8> {
+        // 2x2: two red, two blue pixels.
+        bmp_bytes(&[(255, 0, 0), (255, 0, 0), (0, 0, 255), (0, 0, 255)], 2, 2)
+    }
+
+    #[test]
+    fn image_region_fields_rect_order() {
+        let f = ImageRegionFields {
+            left_text: "10".into(),
+            top_text: "20".into(),
+            width_text: "30".into(),
+            height_text: "40".into(),
+        };
+        // SaveCommand: Rect(left, top, left+w, top+h) edges.
+        assert_eq!(f.rect(), Rect::new(10, 20, 40, 60));
+        assert_eq!(
+            ImageRegionFields::from_region_field("10;20;30;40"),
+            Some(Rect::new(10, 20, 40, 60))
+        );
+        assert_eq!(ImageRegionFields::from_region_field(""), None);
+        assert_eq!(ImageRegionFields::from_region_field("1;2;3"), None);
+        assert_eq!(
+            ImageRegionFields::to_region_field(Some(Rect::new(10, 20, 40, 60))),
+            "10;20;30;40"
+        );
+        assert_eq!(ImageRegionFields::to_region_field(None), "");
+    }
+
+    #[test]
+    fn find_image_load_apply_roundtrip() {
+        let bytes = test_bmp();
+        let cmd = FindImageCommand {
+            image_bytes: Some(bytes.clone()),
+            foreground_window_only: false,
+            similarity: 55,
+            search_region: Some(Rect::new(5, 6, 35, 46)), // L;T;W;H = 5;6;30;40
+        };
+        let d = FindImageDraft::load(&cmd);
+        assert_eq!(d.image_bytes, Some(bytes));
+        assert_eq!(d.similarity_text, "55");
+        assert_eq!(d.region_index, 2);
+        assert_eq!(d.region.left_text, "5");
+        assert_eq!(d.region.top_text, "6");
+        assert_eq!(d.region.width_text, "30");
+        assert_eq!(d.region.height_text, "40");
+
+        let mut out = FindImageCommand::default();
+        d.apply_to(&mut out).unwrap();
+        assert_eq!(out.image_bytes, cmd.image_bytes);
+        assert_eq!(out.similarity, 55);
+        assert!(!out.foreground_window_only);
+        assert_eq!(out.search_region, Some(Rect::new(5, 6, 35, 46)));
+    }
+
+    #[test]
+    fn find_image_foreground_and_allscreen() {
+        let bytes = test_bmp();
+        let fg = FindImageCommand {
+            image_bytes: Some(bytes.clone()),
+            foreground_window_only: true,
+            similarity: 0,
+            search_region: None,
+        };
+        let d = FindImageDraft::load(&fg);
+        assert_eq!(d.region_index, 1);
+        let mut out = FindImageCommand::default();
+        d.apply_to(&mut out).unwrap();
+        assert!(out.foreground_window_only);
+        assert_eq!(out.search_region, None);
+
+        let all = FindImageCommand {
+            image_bytes: Some(bytes),
+            foreground_window_only: false,
+            similarity: 0,
+            search_region: None,
+        };
+        let d2 = FindImageDraft::load(&all);
+        assert_eq!(d2.region_index, 0);
+    }
+
+    #[test]
+    fn find_image_no_image_gate() {
+        let mut d = FindImageDraft::default();
+        let mut cmd = FindImageCommand::default();
+        assert_eq!(d.apply_to(&mut cmd), Err(NO_IMAGE_MESSAGE));
+        d.image_bytes = Some(b"not an image".to_vec());
+        assert_eq!(d.apply_to(&mut cmd), Err(NO_IMAGE_MESSAGE));
+        // undecodable stored bytes load as "no image" like BytesToBitmap.
+        let bad = FindImageCommand {
+            image_bytes: Some(b"junk".to_vec()),
+            ..Default::default()
+        };
+        assert!(FindImageDraft::load(&bad).image_bytes.is_none());
+    }
+
+    #[test]
+    fn find_image_from_line_and_back() {
+        let bytes = test_bmp();
+        let b64 = openrecorder_engine::screen_match::get_bitmap_as_base64(&bytes);
+        let cmd = FindImageCommand {
+            image_bytes: Some(bytes.clone()),
+            foreground_window_only: true,
+            similarity: 12,
+            search_region: None,
+        };
+        // to_line re-encodes canonical BMP -> decode back via from_base64.
+        let d = find_image_draft_from_line(&cmd.to_line()).unwrap();
+        assert_eq!(d.region_index, 1);
+        assert_eq!(d.similarity_text, "12");
+        assert!(d.image_bytes.is_some());
+        assert!(screen_match::decode_to_rgb24(d.image_bytes.as_ref().unwrap()).is_some());
+        let _ = b64;
+    }
+
+    #[test]
+    fn if_image_draft_roundtrip() {
+        let bytes = test_bmp();
+        let cmd = IfImageCommand {
+            image_bytes: Some(bytes.clone()),
+            position_mouse_to_img: true,
+            similarity: 7,
+            not_found: true,
+            search_region: Some(Rect::new(1, 2, 11, 22)),
+        };
+        let d = IfImageDraft::load(&cmd);
+        assert!(d.position_mouse && d.not_found);
+        assert_eq!(d.region_index, 1);
+        assert_eq!(d.region.width_text, "10");
+        assert_eq!(d.region.height_text, "20");
+
+        let mut out = IfImageCommand {
+            image_bytes: None,
+            position_mouse_to_img: false,
+            similarity: 0,
+            not_found: false,
+            search_region: None,
+        };
+        d.apply_to(&mut out).unwrap();
+        assert_eq!(out.image_bytes, cmd.image_bytes);
+        assert!(out.position_mouse_to_img && out.not_found);
+        assert_eq!(out.similarity, 7);
+        assert_eq!(out.search_region, Some(Rect::new(1, 2, 11, 22)));
+
+        // to_line -> draft roundtrip.
+        let d2 = if_image_draft_from_line(&out.to_line()).unwrap();
+        assert!(d2.position_mouse && d2.not_found);
+        assert_eq!(d2.region_index, 1);
+        assert!(d2.image_bytes.is_some());
+    }
+
+    // -- capture flows --------------------------------------------------------
+
+    #[test]
+    fn capture_to_bmp_produces_decodable_bmp() {
+        // 2x1 capture: red, green.
+        let cap = ScreenCaptureRgb24 {
+            width: 2,
+            height: 1,
+            rgb24: vec![255, 0, 0, 0, 255, 0],
+        };
+        let bytes = capture_to_bmp_bytes(&cap).unwrap();
+        assert!(bytes.starts_with(b"BM"));
+        let img = screen_match::decode_to_rgb24(&bytes).unwrap();
+        assert_eq!((img.width, img.height), (2, 1));
+        assert_eq!(&img.rgb24[..3], &[255, 0, 0]);
+        assert_eq!(&img.rgb24[3..6], &[0, 255, 0]);
+        // And the canonical base64 path accepts it.
+        assert!(!openrecorder_engine::screen_match::get_bitmap_as_base64(&bytes).is_empty());
+    }
+
+    #[test]
+    fn capture_image_bytes_empty_region_is_none() {
+        let host = MockHost::new();
+        assert!(capture_image_bytes(&host, Rect::new(0, 0, 0, 0)).is_none());
+        assert!(capture_image_bytes(&host, Rect::new(5, 5, 4, 9)).is_none());
+    }
+
+    #[test]
+    fn capture_image_bytes_uses_cursor_park_and_returns_bmp() {
+        let mut host = MockHost::new();
+        host.screen_size = (100, 100);
+        host.capture = Some(ScreenCaptureRgb24 {
+            width: 4,
+            height: 4,
+            rgb24: vec![9u8; 4 * 4 * 3],
+        });
+        host.set_cursor_pos(50, 50); // inside region -> parked + restored
+        let bytes = capture_image_bytes(&host, Rect::new(10, 10, 14, 14)).unwrap();
+        assert!(bytes.starts_with(b"BM"));
+        let names = host.call_names();
+        assert!(names.contains(&"capture_screen_rgb24"));
+        // cursor parked then restored (set_cursor_pos called twice).
+        assert_eq!(names.iter().filter(|&&n| n == "set_cursor_pos").count(), 2);
+    }
+
+    #[test]
+    fn overlay_rect_normalizes_edges() {
+        let r = overlay_rect(10.0, 20.0, 30.0, 40.0);
+        assert_eq!(r, Rect::new(10, 20, 40, 60));
+    }
+
+    // -- cursor pixel / colour picker ----------------------------------------
+
+    #[test]
+    fn sample_cursor_pixel_reads_host() {
+        let mut host = MockHost::new();
+        host.set_cursor_pos(7, 8);
+        host.pixel_rgb = Some(0x804020);
+        let p = sample_cursor_pixel(&host).unwrap();
+        assert_eq!((p.x, p.y, p.color), (7, 8, 0x804020));
+
+        let empty = MockHost::new();
+        assert!(sample_cursor_pixel(&empty).is_none());
+    }
+
+    // -- eval_condition (btnTest) --------------------------------------------
+
+    #[test]
+    fn eval_if_pixel_color_matches_and_not_equals() {
+        let mut host = MockHost::new();
+        host.pixel_rgb = Some(0x102030);
+        let cmd = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 1,
+            y: 2,
+            color: 0x102030,
+            not_equals: false,
+        };
+        assert!(cmd.eval_condition(&host));
+        // not-equals variant
+        let cmd2 = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 1,
+            y: 2,
+            color: 0x102030,
+            not_equals: true,
+        };
+        assert!(!cmd2.eval_condition(&host));
+        // no pixel -> false
+        let empty = MockHost::new();
+        assert!(!IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 0,
+            y: 0,
+            color: 0,
+            not_equals: false,
+        }
+        .eval_condition(&empty));
+    }
+
+    #[test]
+    fn eval_if_pixel_found_uses_find_pixel() {
+        let mut host = MockHost::new();
+        host.screen_size = (4, 4);
+        // all pixels 0x112233 except (1,1) = 0xFF0000.
+        let mut rgb = vec![0x11u8, 0x22, 0x33].repeat(16);
+        let i = ((1 * 4 + 1) * 3) as usize;
+        rgb[i] = 0xFF;
+        rgb[i + 1] = 0;
+        rgb[i + 2] = 0;
+        host.capture = Some(ScreenCaptureRgb24 {
+            width: 4,
+            height: 4,
+            rgb24: rgb,
+        });
+        let cmd = IfPixelFoundCommand {
+            color: 0xFF0000,
+            foreground_window_only: false,
+            search_in_rect: false,
+            rectangle_to_search_in: Rect::EMPTY,
+        };
+        assert!(cmd.eval_condition(&host));
+        let miss = IfPixelFoundCommand {
+            color: 0x00FF00,
+            ..cmd
+        };
+        assert!(!miss.eval_condition(&host));
+    }
+
+    #[test]
+    fn eval_if_image_found_and_not_found() {
+        let mut host = MockHost::new();
+        host.screen_size = (2, 2);
+        // 2x2 all red — the needle is a 1x1 red bmp.
+        let needle = bmp_bytes(&[(255, 0, 0)], 1, 1);
+        host.capture = Some(ScreenCaptureRgb24 {
+            width: 2,
+            height: 2,
+            rgb24: vec![255, 0, 0].repeat(4),
+        });
+        let cmd = IfImageCommand {
+            image_bytes: Some(needle),
+            position_mouse_to_img: false,
+            similarity: 0,
+            not_found: false,
+            search_region: None,
+        };
+        assert!(cmd.eval_condition(&host));
+        let nf = IfImageCommand {
+            image_bytes: Some(bmp_bytes(&[(0, 255, 0)], 1, 1)),
+            position_mouse_to_img: false,
+            similarity: 0,
+            not_found: true,
+            search_region: None,
+        };
+        assert!(nf.eval_condition(&host));
+        // no image -> not_found passthrough.
+        let none_img = IfImageCommand {
+            image_bytes: None,
+            position_mouse_to_img: false,
+            similarity: 0,
+            not_found: true,
+            search_region: None,
+        };
+        assert!(none_img.eval_condition(&host));
+        let none_img2 = IfImageCommand {
+            not_found: false,
+            ..none_img
+        };
+        assert!(!none_img2.eval_condition(&host));
+    }
+}

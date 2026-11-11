@@ -5,11 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+openrecorder-app = { path = "../app" }
 openrecorder-engine = { path = "../engine" }
 slint.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+image.workspace = true
+
+[[bin]]
+name = "openrecorder"
+path = "src/main.rs"
 
 [build-dependencies]
 slint-build = "1"
