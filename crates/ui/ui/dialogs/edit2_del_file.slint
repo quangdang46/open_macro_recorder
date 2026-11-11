@@ -3,6 +3,14 @@
 import { EditDialogBase, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
 
 export component EditDelFileForm inherits EditDialogBase {
+
+    // EditDialogBase's ok/cancel are not re-exported on the child handle —
+    // forward them to child-declared callbacks for the Rust glue.
+    callback ok-pressed();
+    callback cancel-pressed();
+    ok => { root.ok-pressed(); }
+    cancel => { root.cancel-pressed(); }
+
     title-text: "Delete File command simply deletes a file";
 
     in-out property <string> path-text;

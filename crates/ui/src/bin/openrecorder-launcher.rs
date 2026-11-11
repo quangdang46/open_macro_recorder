@@ -1,0 +1,622 @@
+//! `openrecorder-launcher` — the Hotkey Macro Launcher executable, port of
+//! reference-design `MacroLauncher.WinForms/Program.cs` + `MainForm.cs`.
+//!
+//! Startup flow (mirrors the C# order):
+//!
+//! 1. `LauncherRuntime::new()` — `LauncherStore::load()`
+//!    (`launcher.json`) + platform backend + playback host, exactly like
+//!    `Program.Main`'s `Settings.Load()` + `PlatformHost.Register()`.
+//! 2. Single-instance mutex (`{41758B52-...}` -> `InstanceKind::Launcher`
+//!    lock file). A second instance forwards `ShowMe` and exits 0 — the
+//!    `WM_SHOWME2` broadcast equivalent.
+//! 3. `register_all()` — `MainForm_Load`'s `RegisterAllHotkeys`.
+//! 4. Tray icon (`NotifyIcon` port, `tray.rs`) + `LauncherWindow` Slint
+//!    shell. `StartLauncherMinimized && arg[0] != "nominimize"` starts
+//!    hidden with only the tray icon visible (`MainForm_Load`/`Shown`).
+//! 5. Event loop. Window close -> `SaveHotkeysToRegistry` + exit
+//!    (`MainForm_FormClosing` does NOT cancel the close — verified: the
+//!    C# X button quits the app, only "Minimize to tray" hides).
+//!
+//! Threading: tray-icon events are polled on the UI thread via a
+//! `slint::Timer` tick; `LauncherRuntime` show/exit handlers (fired by
+//! the instance-server thread or tray thread) marshal through an
+//! `mpsc` channel drained by the same tick.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::mpsc::channel;
+use std::time::Duration;
+
+#[cfg(any(windows, target_os = "macos"))]
+use openrecorder_ui::tray::TrayEvent;
+use openrecorder_engine::single_instance::AcquireError;
+use openrecorder_ui::launcher::{entry_order_for_sort, next_sort, HotkeyEntry, MAX_HOTKEYS};
+use openrecorder_ui::launcher_dialogs::{
+    self, commit_edit, commit_settings, settings_draft_from_form,
+};
+use openrecorder_ui::launcher_runtime::LauncherRuntime;
+use openrecorder_ui::{LauncherEditHotkeyForm, LauncherRow, LauncherSettingsForm, LauncherWindow};
+use slint::{ComponentHandle, ModelRc, VecModel};
+
+/// Shell tick — drains tray events, runtime show/exit requests and
+/// playing-state changes (same cadence as `main.rs`'s `SHELL_TICK`).
+const TICK: Duration = Duration::from_millis(50);
+
+/// Commands marshalled onto the UI thread from `LauncherRuntime`'s
+/// show/exit handlers (which may fire on the instance-server thread).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LauncherCmd {
+    ShowWindow,
+    Exit,
+}
+
+/// The platform tray slot contents. `LauncherTray` is `!Send` and only
+/// exists on Windows/macOS (see `tray.rs`); elsewhere the slot is a
+/// unit type so the same code compiles everywhere.
+#[cfg(any(windows, target_os = "macos"))]
+type PlatformTray = Option<openrecorder_ui::tray::LauncherTray>;
+#[cfg(not(any(windows, target_os = "macos")))]
+type PlatformTray = Option<()>;
+
+/// Shared tray handle (`Rc` because `TrayIcon` is `!Send` and every
+/// consumer runs on the UI thread).
+type TraySlot = Rc<RefCell<PlatformTray>>;
+
+/// UI-side state that isn't the Slint component itself: the runtime,
+/// the view permutation (sort), multi-selection and change detection.
+/// All UI-thread only (`Rc<RefCell>`), like `main.rs`'s `AppState`.
+struct LauncherState {
+    runtime: LauncherRuntime,
+    /// `view_order[row]` = entry index shown at that row. Identity until
+    /// the first `sort-requested` (C# `ListViewSorter.Order` starts
+    /// `None`).
+    view_order: Vec<usize>,
+    /// Sorted state for `entry_order_for_sort`.
+    sort_col: i32,
+    sort_asc: bool,
+    /// Selected ENTRY indices (not row indices — survives re-sort).
+    selection: BTreeSet<usize>,
+    /// Shift-range anchor (entry index), C# `ListView` anchor item.
+    anchor: Option<usize>,
+    /// Last seen `(entries.len(), playing_index)` for tick diffing.
+    last_signature: (usize, Option<usize>),
+}
+
+impl LauncherState {
+    fn new(runtime: LauncherRuntime) -> Self {
+        let len = runtime.entries().len();
+        let playing = runtime.playing_index();
+        Self {
+            runtime,
+            view_order: (0..len).collect(),
+            sort_col: -1,
+            sort_asc: true,
+            selection: BTreeSet::new(),
+            anchor: None,
+            last_signature: (len, playing),
+        }
+    }
+
+    /// Recompute `view_order` from the current sort state and rebuild
+    /// the `rows` model (`AddHotkeyToListView` + `ListView.Sort`).
+    fn refresh_rows(&mut self, window: &LauncherWindow) {
+        let entries = self.runtime.entries();
+        if self.sort_col >= 0 {
+            self.view_order = entry_order_for_sort(&entries, self.sort_col, self.sort_asc);
+        } else {
+            self.view_order = (0..entries.len()).collect();
+        }
+        let playing = self.runtime.playing_index();
+        let rows: Vec<LauncherRow> = self
+            .view_order
+            .iter()
+            .map(|&idx| {
+                let e = &entries[idx];
+                LauncherRow {
+                    hotkey: e.hotkey_display().into(),
+                    macro_path: e.path.as_str().into(),
+                    enabled: e.enabled,
+                    selected: self.selection.contains(&idx),
+                    playing: playing == Some(idx),
+                }
+            })
+            .collect();
+        window.set_rows(ModelRc::new(VecModel::from(rows)));
+        self.last_signature = (entries.len(), playing);
+    }
+
+    /// Whether the tick should rebuild rows (entry count or playing row
+    /// changed since the last refresh).
+    fn needs_refresh(&self) -> bool {
+        (self.runtime.entries().len(), self.runtime.playing_index()) != self.last_signature
+    }
+}
+
+fn main() -> ExitCode {
+    // `Program.Main`: only `nominimize` is meaningful (checked as
+    // `GetCommandLineArgs()[1]` in C# — first real arg here).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    let runtime = LauncherRuntime::new();
+
+    // Named mutex -> SingleInstanceGuard; second instance broadcasts
+    // ShowMe (WM_SHOWME2) and exits 0.
+    match LauncherRuntime::try_acquire_instance() {
+        Ok(guard) => {
+            // Held for the process lifetime — dropping releases the lock.
+            let _guard = guard;
+            run_launcher(runtime, args)
+        }
+        Err(AcquireError::AlreadyRunning) => {
+            if let Err(e) = LauncherRuntime::forward_show_me() {
+                eprintln!("openrecorder-launcher: cannot reach the running instance: {e}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(AcquireError::Io(e)) => {
+            // Same degraded-mode choice as the recorder's main.rs.
+            eprintln!(
+                "openrecorder-launcher: instance lock unavailable ({e}); continuing anyway"
+            );
+            run_launcher(runtime, args)
+        }
+    }
+}
+
+fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
+    // `InstanceServer` — the WM_SHOWME2 receiver; routes to
+    // `request_show`, which our handler marshals onto the UI thread.
+    let _server = match LauncherRuntime::bind_instance_server(&runtime) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("openrecorder-launcher: instance server unavailable: {e}");
+            None
+        }
+    };
+
+    // `MainForm_Load`: RegisterAllHotkeys.
+    runtime.register_all();
+
+    // Parse warnings/errors (`MacroHotkey.Replay` exceptions degrade to
+    // messages — same policy as the recorder's UiRequest handling).
+    runtime.set_on_message(|text| eprintln!("openrecorder-launcher: {text}"));
+
+    let window = match LauncherWindow::new() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("openrecorder-launcher: cannot create launcher window: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // ---- tray icon (NotifyIcon port) ---------------------------------------
+    // `TrayIcon` is `!Send`: created and polled on this UI thread only.
+    #[cfg(any(windows, target_os = "macos"))]
+    let tray_inner: PlatformTray = match openrecorder_ui::tray::LauncherTray::new() {
+        Ok(t) => Some(t),
+        Err(e) => {
+            eprintln!("openrecorder-launcher: tray icon unavailable: {e}");
+            None
+        }
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let tray_inner: PlatformTray = None;
+    let tray: TraySlot = Rc::new(RefCell::new(tray_inner));
+
+    // ---- runtime show/exit handlers -> UI thread ---------------------------
+    let (cmd_tx, cmd_rx) = channel::<LauncherCmd>();
+    runtime.set_show_handler({
+        let tx = cmd_tx.clone();
+        move || {
+            let _ = tx.send(LauncherCmd::ShowWindow);
+        }
+    });
+    runtime.set_exit_handler({
+        let tx = cmd_tx.clone();
+        move || {
+            let _ = tx.send(LauncherCmd::Exit);
+        }
+    });
+
+    let state = Rc::new(RefCell::new(LauncherState::new(runtime)));
+
+    // ---- shared actions ------------------------------------------------------
+    fn show_window(window: &LauncherWindow, tray: &TraySlot) {
+        // `ShowMe`/`showHotkey..._Click`/`notifyIcon1_DoubleClick`:
+        // Show() + WindowState.Normal + NotifyIcon.Visible=false.
+        let _ = tray; // unused where no tray backend exists
+        window.set_hidden(false);
+        let _ = window.show();
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            if let Some(t) = tray.borrow().as_ref() {
+                t.set_visible(false);
+            }
+        }
+    }
+
+    fn exit_app(state: &Rc<RefCell<LauncherState>>) {
+        // `exitToolStripMenuItem_Click` -> Application.Exit ->
+        // MainForm_FormClosing -> SaveHotkeysToRegistry.
+        let runtime = state.borrow().runtime.clone();
+        if let Err(e) = runtime.save() {
+            eprintln!("openrecorder-launcher: cannot save hotkeys: {e}");
+        }
+        let _ = slint::quit_event_loop();
+    }
+
+    // `MainForm_FormClosing`: the C# close does NOT cancel — the app
+    // exits (only "Minimize to tray" hides). Save + quit on close.
+    {
+        let runtime = state.borrow().runtime.clone();
+        window.window().on_close_requested(move || {
+            if let Err(e) = runtime.save() {
+                eprintln!("openrecorder-launcher: cannot save hotkeys: {e}");
+            }
+            let _ = slint::quit_event_loop();
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+
+    // ---- toolbar callbacks ---------------------------------------------------
+    {
+        let weak = window.as_weak();
+        #[cfg(any(windows, target_os = "macos"))]
+        let tray = Rc::clone(&tray);
+        window.on_minimize_to_tray(move || {
+            // btnMin_Click -> WindowState.Minimized -> MainForm_Resize:
+            // Hide() + _notifyIcon1.Visible = true. (The .slint side
+            // already set `hidden = true`.)
+            let Some(win) = weak.upgrade() else { return };
+            let _ = win.hide();
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                if let Some(t) = tray.borrow().as_ref() {
+                    t.set_visible(true);
+                }
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let tray = Rc::clone(&tray);
+        window.on_show_requested(move || {
+            if let Some(win) = weak.upgrade() {
+                show_window(&win, &tray);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        window.on_exit_requested(move || exit_app(&state));
+    }
+
+    // ---- list callbacks -------------------------------------------------------
+    {
+        let weak = window.as_weak();
+        let state = Rc::clone(&state);
+        window.on_new_hotkey(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let index = {
+                let mut st = state.borrow_mut();
+                // btnNew_Click -> MacroHotkeyCollection.Add + OpenForEditing.
+                st.runtime.add_entry(HotkeyEntry::default())
+            };
+            match index {
+                Some(index) => {
+                    state.borrow_mut().refresh_rows(&win);
+                    open_edit_dialog(&state, index);
+                }
+                None => eprintln!(
+                    "openrecorder-launcher: hotkey limit ({MAX_HOTKEYS}) reached"
+                ),
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let state = Rc::clone(&state);
+        window.on_delete_request(move || {
+            let Some(win) = weak.upgrade() else { return };
+            delete_selected(&state, &win);
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        window.on_play_request(move || {
+            // btnPlay_Click -> SelectedItems[0].Replay — first selected
+            // row in VIEW order.
+            let st = state.borrow();
+            let Some(&entry_idx) = st
+                .view_order
+                .iter()
+                .find(|idx| st.selection.contains(idx))
+            else {
+                return;
+            };
+            st.runtime.replay_index(entry_idx);
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        window.on_settings_request(move || open_settings_dialog(&state));
+    }
+    {
+        let weak = window.as_weak();
+        let state = Rc::clone(&state);
+        window.on_selection_changed(move |row, ctrl, shift| {
+            let Some(win) = weak.upgrade() else { return };
+            selection_changed(&state, &win, row, ctrl, shift);
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        window.on_row_toggled(move |row, enabled| {
+            let mut st = state.borrow_mut();
+            if let Some(&idx) = st.view_order.get(row.max(0) as usize) {
+                st.runtime.set_enabled(idx, enabled);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        window.on_edit_requested(move |row| {
+            let st = state.borrow();
+            if let Some(&idx) = st.view_order.get(row.max(0) as usize) {
+                open_edit_dialog(&state, idx);
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        let state = Rc::clone(&state);
+        window.on_sort_requested(move |col| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            // lstHotKeys_ColumnClick -> ListViewSorter + Sort().
+            (st.sort_col, st.sort_asc) = next_sort(st.sort_col, st.sort_asc, col);
+            st.refresh_rows(&win);
+        });
+    }
+
+    // ---- initial rows + start visibility -------------------------------------
+    state.borrow_mut().refresh_rows(&window);
+    let minimized = state.borrow().runtime.starts_minimized(&args);
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        // MainForm_Resize compatibility: icon visible iff the form is hidden.
+        if let Some(t) = tray.borrow().as_ref() {
+            t.set_visible(minimized);
+        }
+    }
+    if !minimized {
+        show_window(&window, &tray);
+    } else {
+        window.set_hidden(true);
+        let _ = window.hide();
+    }
+
+    // ---- tick: tray events + runtime commands + playing diff ------------------
+    {
+        let weak = window.as_weak();
+        let state = Rc::clone(&state);
+        let tray = Rc::clone(&tray);
+        let tick = slint::Timer::default();
+        tick.start(slint::TimerMode::Repeated, TICK, move || {
+            let Some(win) = weak.upgrade() else { return };
+
+            // Tray-icon double-click / "Show" / "Exit" menu.
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                if let Some(t) = tray.borrow().as_ref() {
+                    for event in t.poll_events() {
+                        match event {
+                            TrayEvent::ShowWindow => show_window(&win, &tray),
+                            TrayEvent::Exit => exit_app(&state),
+                        }
+                    }
+                }
+            }
+
+            // Runtime handlers (instance-server ShowMe, request_exit).
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    LauncherCmd::ShowWindow => show_window(&win, &tray),
+                    LauncherCmd::Exit => exit_app(&state),
+                }
+            }
+
+            // Playing-state / entry-count diff -> row tint refresh.
+            if state.borrow().needs_refresh() {
+                state.borrow_mut().refresh_rows(&win);
+            }
+        });
+        // `run_event_loop` (not `ComponentHandle::run`) so the window can
+        // start hidden for `StartLauncherMinimized` — `run()` always
+        // calls `show()` first. `tick` must outlive the loop.
+        let _tick = tick;
+        match slint::run_event_loop() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("openrecorder-launcher: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+/// `lstHotKeys_ItemChecked`-adjacent selection logic — plain click
+/// selects only, Ctrl toggles, Shift extends from the anchor (WinForms
+/// `ListView` semantics, approximated: shift replaces with the range).
+fn selection_changed(
+    state: &Rc<RefCell<LauncherState>>,
+    window: &LauncherWindow,
+    row: i32,
+    ctrl: bool,
+    shift: bool,
+) {
+    let mut st = state.borrow_mut();
+    let Some(&idx) = st.view_order.get(row.max(0) as usize) else {
+        return;
+    };
+    if shift {
+        if let Some(anchor) = st.anchor {
+            let (lo, hi) = if anchor <= idx { (anchor, idx) } else { (idx, anchor) };
+            st.selection = (lo..=hi).collect();
+        } else {
+            st.selection = BTreeSet::from([idx]);
+        }
+    } else if ctrl {
+        if !st.selection.remove(&idx) {
+            st.selection.insert(idx);
+        }
+        st.anchor = Some(idx);
+    } else {
+        st.selection = BTreeSet::from([idx]);
+        st.anchor = Some(idx);
+    }
+    st.refresh_rows(window);
+}
+
+/// `btnDelete_Click`: one "Are you sure?" confirm for the whole
+/// selection, then remove entries in descending index order (C#
+/// iterates `SelectedItems` backwards so indices stay valid).
+fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
+    let indices: Vec<usize> = {
+        let st = state.borrow();
+        st.selection.iter().copied().collect()
+    };
+    if indices.is_empty() {
+        return;
+    }
+    // `MessageBox.Show("Are you sure?", "Confirm", YesNo, Question)`.
+    let confirmed = rfd::MessageDialog::new()
+        .set_title("Confirm")
+        .set_description("Are you sure?")
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show();
+    if confirmed != rfd::MessageDialogResult::Yes {
+        return;
+    }
+    let mut st = state.borrow_mut();
+    for idx in indices.iter().rev() {
+        st.runtime.remove_entry(*idx);
+    }
+    st.selection.clear();
+    st.anchor = None;
+    st.refresh_rows(window);
+}
+
+/// `btnNew_Click`'s `OpenForEditing` -> `EditHotkeyForm.ShowDialog`.
+fn open_edit_dialog(state: &Rc<RefCell<LauncherState>>, index: usize) {
+    let form = match LauncherEditHotkeyForm::new() {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("openrecorder-launcher: cannot create edit dialog: {e}");
+            return;
+        }
+    };
+    let entry = state
+        .borrow()
+        .runtime
+        .entries()
+        .get(index)
+        .cloned()
+        .unwrap_or_default();
+    launcher_dialogs::HotkeyDraft::load_entry(&entry, &form);
+
+    {
+        let weak = form.as_weak();
+        let state = Rc::clone(state);
+        form.on_ok(move || {
+            let Some(form) = weak.upgrade() else { return };
+            let draft = launcher_dialogs::HotkeyDraft::from_form(&form);
+            let runtime = state.borrow().runtime.clone();
+            match commit_edit(&runtime, index, &draft) {
+                Ok(()) => {
+                    let _ = form.hide();
+                }
+                Err(message) => {
+                    // `MessageBox.Show("Please enter a valid path.")` +
+                    // `_tbPath.Focus()` — dialog stays open.
+                    rfd::MessageDialog::new()
+                        .set_title("Hotkey Macro Launcher utility")
+                        .set_description(message)
+                        .set_level(rfd::MessageLevel::Warning)
+                        .show();
+                    form.invoke_focus_path();
+                }
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        form.on_cancel(move || {
+            if let Some(form) = weak.upgrade() {
+                let _ = form.hide();
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        form.on_browse(move || {
+            // `btnBrowse_Click`: InitialDirectory =
+            // GetDirectoryName(tbPath.Text), filter "Macro files|*.mcr".
+            let Some(form) = weak.upgrade() else { return };
+            let dir = launcher_dialogs::browse_initial_dir(&form.get_path_text().to_string());
+            let mut dialog = rfd::FileDialog::new()
+                .add_filter(launcher_dialogs::MACRO_FILE_FILTER, &["mcr"])
+                .set_file_name(launcher_dialogs::MACRO_FILE_DEFAULT_EXT);
+            if let Some(dir) = dir {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(path) = dialog.pick_file() {
+                form.set_path_text(path.to_string_lossy().as_ref().into());
+            }
+        });
+    }
+    if let Err(e) = form.show() {
+        eprintln!("openrecorder-launcher: cannot show edit dialog: {e}");
+    }
+}
+
+/// `toolStripButton1_Click` -> `SettingsForm.ShowDialog`.
+fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
+    let form = match LauncherSettingsForm::new() {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("openrecorder-launcher: cannot create settings dialog: {e}");
+            return;
+        }
+    };
+    let draft = launcher_dialogs::settings_draft_for_runtime(&state.borrow().runtime);
+    launcher_dialogs::apply_settings_draft_to_form(&draft, &form);
+
+    {
+        let weak = form.as_weak();
+        let state = Rc::clone(state);
+        form.on_ok(move || {
+            let Some(form) = weak.upgrade() else { return };
+            let draft = settings_draft_from_form(&form);
+            let runtime = state.borrow().runtime.clone();
+            if let Err(e) = commit_settings(&runtime, &draft) {
+                eprintln!("openrecorder-launcher: cannot save settings: {e}");
+            }
+            let _ = form.hide();
+        });
+    }
+    {
+        let weak = form.as_weak();
+        form.on_cancel(move || {
+            if let Some(form) = weak.upgrade() {
+                let _ = form.hide();
+            }
+        });
+    }
+    if let Err(e) = form.show() {
+        eprintln!("openrecorder-launcher: cannot show settings dialog: {e}");
+    }
+}

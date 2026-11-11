@@ -3,6 +3,14 @@
 import { EditDialogBase, DlgEdit } from "../edit_dialog_base.slint";
 
 export component EditIncrClipForm inherits EditDialogBase {
+
+    // EditDialogBase's ok/cancel are not re-exported on the child handle —
+    // forward them to child-declared callbacks for the Rust glue.
+    callback ok-pressed();
+    callback cancel-pressed();
+    ok => { root.ok-pressed(); }
+    cancel => { root.cancel-pressed(); }
+
     title-text: "This command increments clipboard by a specified value\n(works only if clipboard contains a numeric integer value)";
 
     in-out property <string> value-text;

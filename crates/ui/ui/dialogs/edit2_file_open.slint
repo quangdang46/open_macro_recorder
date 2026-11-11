@@ -4,6 +4,14 @@
 import { EditDialogBase, DlgEdit, DlgCheckBox, DlgButton } from "../edit_dialog_base.slint";
 
 export component EditFileOpenForm inherits EditDialogBase {
+
+    // EditDialogBase's ok/cancel are not re-exported on the child handle —
+    // forward them to child-declared callbacks for the Rust glue.
+    callback ok-pressed();
+    callback cancel-pressed();
+    ok => { root.ok-pressed(); }
+    cancel => { root.cancel-pressed(); }
+
     title-text: "This command executes a program or opens a file.";
 
     in-out property <string> path-text;

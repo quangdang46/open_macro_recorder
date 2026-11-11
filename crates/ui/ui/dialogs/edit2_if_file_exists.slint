@@ -3,6 +3,18 @@
 import { EditDialogBase, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
 
 export component EditIfFileExistsForm inherits EditDialogBase {
+
+    // EditDialogBase's ok/cancel/test/help are not re-exported on the
+    // child handle — forward them for the Rust glue.
+    callback ok-pressed();
+    callback cancel-pressed();
+    callback test-pressed();
+    callback help-pressed();
+    ok => { root.ok-pressed(); }
+    cancel => { root.cancel-pressed(); }
+    test => { root.test-pressed(); }
+    help => { root.help-pressed(); }
+
     title-text: "Checks if a file exists. If it does, the IF Statement evaluates\nto TRUE, otherwise FALSE.";
     show-if-chrome: true;
 

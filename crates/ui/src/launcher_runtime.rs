@@ -689,4 +689,28 @@ mod tests {
         assert!(!rows[0].playing);
         assert_eq!(rt.playing_index(), None);
     }
+
+    #[test]
+    fn show_and_exit_requests_invoke_handlers() {
+        // Tray-icon / menu / second-instance ShowMe converge on
+        // `request_show`; tray "Exit" on `request_exit`.
+        let (rt, _host) = runtime_with(Vec::new());
+        let shown = Arc::new(AtomicUsize::new(0));
+        let exited = Arc::new(AtomicUsize::new(0));
+        {
+            let s = Arc::clone(&shown);
+            rt.set_show_handler(move || {
+                s.fetch_add(1, Ordering::SeqCst);
+            });
+            let e = Arc::clone(&exited);
+            rt.set_exit_handler(move || {
+                e.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        rt.request_show();
+        rt.request_show();
+        rt.request_exit();
+        assert_eq!(shown.load(Ordering::SeqCst), 2);
+        assert_eq!(exited.load(Ordering::SeqCst), 1);
+    }
 }

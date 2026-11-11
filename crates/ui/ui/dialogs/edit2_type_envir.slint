@@ -5,6 +5,14 @@
 import { EditDialogBase, EditableCombo } from "../edit_dialog_base.slint";
 
 export component EditTypeEnvirForm inherits EditDialogBase {
+
+    // EditDialogBase's ok/cancel are not re-exported on the child handle —
+    // forward them to child-declared callbacks for the Rust glue.
+    callback ok-pressed();
+    callback cancel-pressed();
+    ok => { root.ok-pressed(); }
+    cancel => { root.cancel-pressed(); }
+
     title-text: "Macro Recorder will type an evironment variable by its name, into the active window";
 
     in property <[string]> env-names: [];

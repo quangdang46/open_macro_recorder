@@ -16,14 +16,11 @@
 //!    `IsAutoPlayFileOnStart` / `_bAutoClose`, open the scheduler for
 //!    `/sched`, then run the Slint event loop.
 //!
-//! ## Interim seams (owned by in-flight beads)
-//!
-//! - `MenuOutcome::Play`/`PickOpenFile`/edit dialogs/etc. are reported on
-//!   stderr — the ui-shell/dialogs beads own those bindings. PLAY/RECORD
+//! - `MenuOutcome` handling lives in [`ui::dialog_shell`]: every edit
+//!   dialog (batches 1-4), misc dialog (settings/schedule/hotkey-bind/
+//!   about/register/check-updates), prompt, file picker, playback
+//!   request and confirm outcome is dispatched there. PLAY/RECORD
 //!   *hotkeys* already work through [`RecorderApp`].
-//! - Blocking `UiRequest`s (playback Yes/No + text/int prompts) are
-//!   auto-answered with their C#-empty defaults until the dialog shell
-//!   lands; `ShowMessage`/`RunOnUiThread` are serviced for real.
 //! - The scheduler dialog's OK builds a [`app::scheduler::ScheduledMacro`]
 //!   and registers the OS task through the `openrecorder-app` scheduler
 //!   backend (`scheduled.json` store + launchd on macOS / `schtasks` on
@@ -39,8 +36,9 @@ use std::time::Duration;
 use openrecorder_app as app;
 use openrecorder_engine as eng;
 use openrecorder_ui as ui;
-use openrecorder_ui::edit_flow::{AppState, FileOutcome, MenuOutcome, MiscDialog};
-use openrecorder_ui::record_play::{RecordStartOutcome, RecorderApp, UiRequest};
+use openrecorder_ui::dialog_shell::{self, ShellCtx};
+use openrecorder_ui::edit_flow::{AppState, FileOutcome};
+use openrecorder_ui::record_play::RecorderApp;
 use slint::ComponentHandle;
 
 /// How often the shell timer drains forwarded-instance requests, playback
@@ -143,7 +141,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // the platform host, the `PlaybackEngine` and the input `Recorder`.
     // Its collection mirrors the document so PLAY/RECORD hotkeys work.
     let recorder = RecorderApp::new();
-    sync_recorder_collection(&state, &recorder);
+    dialog_shell::sync_recorder_collection(&state, &recorder);
 
     let window = match ui::MainWindow::new() {
         Ok(w) => w,
@@ -171,21 +169,32 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
 
     let refresh = Rc::new(Cell::new(true));
 
-    // `menu-action` — the shell's single dispatch point. Full
-    // `MenuOutcome` handling is the ui-shell bead's job; this wires the
-    // outcomes that are already implementable headlessly plus the
-    // scheduler entry `/sched` needs (`tools.schedule`).
+    // Dialog context shared by every shell closure — see
+    // `dialog_shell.rs` for the full `MenuOutcome` dispatch.
+    let ctx = ShellCtx::new(
+        Rc::clone(&state),
+        recorder.clone(),
+        Rc::clone(&refresh),
+        &window,
+    );
+
+    // Welcome screen — the C# `MainForm_Shown` branch that shows
+    // WelcomeForm while `DisableStartupScreen` is false.
+    dialog_shell::maybe_show_welcome(&ctx);
+
+    // `menu-action` — the shell's single dispatch point; every
+    // `MenuOutcome` is handled by `dialog_shell`.
     {
         let state = Rc::clone(&state);
         let recorder = recorder.clone();
-        let refresh = Rc::clone(&refresh);
         let weak = window.as_weak();
+        let ctx = ctx.clone();
         window.on_menu_action(move |id| {
-            let Some(win) = weak.upgrade() else { return };
+            let Some(_win) = weak.upgrade() else { return };
             let id = id.to_string();
             let outcome = state.borrow_mut().menu_action(&id);
-            sync_recorder_collection(&state, &recorder);
-            handle_menu_outcome(outcome, &id, &state, &recorder, &win, &refresh);
+            dialog_shell::sync_recorder_collection(&state, &recorder);
+            dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
         });
     }
 
@@ -196,14 +205,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // `window.run()` — dropping a `Timer` cancels it.
     let sched_timer = launch.scheduler.then(|| {
         let state = Rc::clone(&state);
-        let recorder = recorder.clone();
-        let refresh = Rc::clone(&refresh);
         let weak = window.as_weak();
+        let ctx = ctx.clone();
         let timer = slint::Timer::default();
         timer.start(slint::TimerMode::SingleShot, SHELL_TICK * 4, move || {
-            let Some(win) = weak.upgrade() else { return };
+            let Some(_win) = weak.upgrade() else { return };
             let outcome = state.borrow_mut().menu_action("tools.schedule");
-            handle_menu_outcome(outcome, "tools.schedule", &state, &recorder, &win, &refresh);
+            dialog_shell::handle_menu_outcome(&ctx, outcome, "tools.schedule");
         });
         timer
     });
@@ -216,6 +224,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let recorder = recorder.clone();
         let refresh = Rc::clone(&refresh);
         let weak = window.as_weak();
+        let ctx = ctx.clone();
         let autoclose = launch.autoclose;
         let autoplay = autoplay_launched;
         let mut last_handled_result: Option<(usize, usize, ui::record_play::PlayMode)> = None;
@@ -231,12 +240,12 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 .drain(..)
                 .collect();
             for req in reqs {
-                handle_show_me(req, &state, &recorder, &win, &refresh);
+                handle_show_me(req, &ctx, &win);
             }
 
-            // Playback-host UI requests.
+            // Playback-host UI requests — real dialogs via dialog_shell.
             for req in recorder.take_ui_requests() {
-                service_ui_request(req);
+                dialog_shell::service_ui_request(&ctx, req);
             }
 
             // Playback-finished edge: `last_playback_result` latches until
@@ -252,7 +261,17 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 !playing && result_key.is_some() && result_key != last_handled_result;
             if finished_unhandled {
                 last_handled_result = result_key;
-                on_playback_finished(autoplay, autoclose, &win);
+                if let Some(r) = result {
+                    dialog_shell::on_playback_finished(
+                        &ctx,
+                        autoplay,
+                        autoclose,
+                        r.last_cmd_played,
+                        r.start_index,
+                        r.mode,
+                        &win,
+                    );
+                }
                 refresh.set(true);
             }
 
@@ -286,26 +305,6 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
 }
 
 // ---------------------------------------------------------------------------
-// Document <-> record/play mirror
-// ---------------------------------------------------------------------------
-
-/// Copy the document collection into the [`RecorderApp`] collection so
-/// PLAY/RECORD hotkeys and menu playback act on the loaded `.mcr`.
-///
-/// The recorder collection has no file parser, so PLAY MACRO commands are
-/// kept verbatim — the document collection already inlined them at load,
-/// producing the same flattened command list the C# `_commands` holds.
-fn sync_recorder_collection(state: &Rc<RefCell<AppState>>, recorder: &RecorderApp) {
-    let commands: Vec<eng::SharedCommand> = state.borrow().collection().commands().to_vec();
-    recorder.with_collection_mut(|c| {
-        c.clear();
-        for cmd in commands {
-            c.add(cmd);
-        }
-    });
-}
-
-// ---------------------------------------------------------------------------
 // Window refresh (the `main_window.slint` in-property bundle)
 // ---------------------------------------------------------------------------
 
@@ -336,251 +335,24 @@ fn refresh_window(window: &ui::MainWindow, state: &AppState) {
 // Menu / ShowMe / playback-finished dispatch
 // ---------------------------------------------------------------------------
 
-/// Handle a [`MenuOutcome`]. Outcomes owned by the ui-shell/dialogs beads
-/// are reported on stderr (they are unreachable dead-ends today, not silent
-/// no-ops); the rest are wired.
-fn handle_menu_outcome(
-    outcome: MenuOutcome,
-    action: &str,
-    state: &Rc<RefCell<AppState>>,
-    recorder: &RecorderApp,
-    _window: &ui::MainWindow,
-    refresh: &Rc<Cell<bool>>,
-) {
-    match outcome {
-        MenuOutcome::Handled => refresh.set(true),
-        MenuOutcome::Notify(text) => {
-            eprintln!("openrecorder: {text}");
-            refresh.set(true);
-        }
-        MenuOutcome::ShowMiscDialog(MiscDialog::Schedule) => {
-            open_schedule_dialog(state);
-        }
-        MenuOutcome::Exit => {
-            // C# `file.exit` runs the dirty-close prompt itself; the
-            // confirm dialog is shell-bead work, so don't lose data.
-            if state.borrow().dirty() {
-                eprintln!(
-                    "openrecorder: unsaved changes; close-confirm dialog pending (shell bead)"
-                );
-            } else {
-                let _ = slint::quit_event_loop();
-            }
-        }
-        MenuOutcome::Record(mode) => {
-            // `begin_record_confirmed` already ran inside `menu_action`;
-            // a pending overwrite confirm has no dialog yet — decline it
-            // rather than leaving the recorder armed.
-            if recorder.record_start(mode, None) == RecordStartOutcome::AwaitingConfirmation {
-                recorder.cancel_record_start();
-                eprintln!("openrecorder: record-overwrite confirm pending (shell bead)");
-            }
-            refresh.set(true);
-        }
-        MenuOutcome::ConfirmRecordOverwrite(_) => {
-            // The AppState-level overwrite confirm has no dialog yet —
-            // decline (C# default-safe answer is No/Cancel anyway).
-            eprintln!("openrecorder: record-overwrite confirm pending (shell bead)");
-        }
-        MenuOutcome::ConfirmDiscard(_) => {
-            eprintln!("openrecorder: discard-changes confirm pending (shell bead); cancelling");
-        }
-        _ => {
-            eprintln!("openrecorder: menu action `{action}` needs the ui-shell/dialogs bead");
-        }
-    }
-}
-
 /// Second-instance `ShowMe` (C# `MainForm.ShowMe`): un-minimise/foreground
 /// approximation via `show()`, then `OpenFile(LastOpenFile)` when a path
 /// was forwarded. `autoplay`/`autoclose` are deliberately ignored —
 /// `ShowMe` never replays — while `scheduler` is honoured as a documented
 /// superset of the C# `LastOpenFile`-only payload.
-fn handle_show_me(
-    req: eng::ShowMeRequest,
-    state: &Rc<RefCell<AppState>>,
-    recorder: &RecorderApp,
-    window: &ui::MainWindow,
-    refresh: &Rc<Cell<bool>>,
-) {
+fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWindow) {
     let _ = window.show();
     if let Some(path) = req.path {
         if matches!(
-            state.borrow_mut().open_file(&path),
+            ctx.state.borrow_mut().open_file(&path),
             FileOutcome::Loaded { .. }
         ) {
-            sync_recorder_collection(state, recorder);
-            refresh.set(true);
+            dialog_shell::sync_recorder_collection(&ctx.state, &ctx.recorder);
+            ctx.refresh.set(true);
         }
     }
     if req.scheduler {
-        let outcome = state.borrow_mut().menu_action("tools.schedule");
-        handle_menu_outcome(outcome, "tools.schedule", state, recorder, window, refresh);
-    }
-}
-
-/// `frmPlay_PlaybackFinished` tail for the autoplay path: `_bAutoClose`
-/// posts `WM_CLOSE` (-> `quit_event_loop`); otherwise the main window is
-/// re-shown (`if (!_bAutoClose) this.Show()`).
-fn on_playback_finished(autoplay: bool, autoclose: bool, window: &ui::MainWindow) {
-    if autoplay && autoclose {
-        let _ = slint::quit_event_loop();
-    } else {
-        let _ = window.show();
-    }
-}
-
-/// Drain `PlaybackHost` requests. Blocking prompts get their C#-empty
-/// defaults until the dialog shell lands (HeadlessHost answers identically:
-/// `confirm -> false`, `prompt -> ""`/`default`).
-fn service_ui_request(req: UiRequest) {
-    match req {
-        UiRequest::ShowMessage(text) => println!("{text}"),
-        // Already on the UI thread (timer callback) — running inline is
-        // exactly what `RunOnUiThread` means here.
-        UiRequest::RunOnUiThread(action) => action(),
-        UiRequest::ConfirmYesNo { text, reply } => {
-            eprintln!(
-                "openrecorder: playback confirm auto-declined (dialog shell pending): {text}"
-            );
-            let _ = reply.send(false);
-        }
-        UiRequest::PromptString { text, reply, .. } => {
-            eprintln!("openrecorder: playback prompt auto-empty (dialog shell pending): {text}");
-            let _ = reply.send(String::new());
-        }
-        UiRequest::PromptInt {
-            text,
-            default_value,
-            reply,
-        } => {
-            eprintln!("openrecorder: playback prompt auto-default (dialog shell pending): {text}");
-            let _ = reply.send(default_value);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Scheduler entry (`/sched` and `tools.schedule`)
-// ---------------------------------------------------------------------------
-
-/// Port of `shedulerToolStripMenuItem_Click` -> `ScheduleForm.ShowDialog`
-/// -> `SchedulerDialog` OK. The dialog's OK builds a
-/// [`app::scheduler::ScheduledMacro`] from the [`ui::dialogs_misc::ScheduleSpec`]
-/// and registers it: persisted to `scheduled.json` and applied through the
-/// platform backend (launchd plist on macOS, `schtasks /create` on Windows —
-/// the reference-design `ScheduledMacros` port; the original uses TaskService
-/// COM, which has no Rust equivalent).
-fn open_schedule_dialog(state: &Rc<RefCell<AppState>>) {
-    let file_path = state.borrow().file_path().map(str::to_string);
-    let form = match ui::ScheduleForm::new() {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("openrecorder: cannot create schedule dialog: {e}");
-            return;
-        }
-    };
-    form.set_macro_file_path(file_path.unwrap_or_default().as_str().into());
-
-    {
-        let weak = form.as_weak();
-        form.on_ok(move || {
-            let Some(form) = weak.upgrade() else { return };
-            let draft = ui::dialogs_misc::schedule_draft_from_form(&form);
-            match draft.to_spec() {
-                Ok(spec) => create_scheduled_task(&spec, &form.get_macro_file_path().to_string()),
-                Err(e) => eprintln!("openrecorder: cannot schedule macro: {e:?}"),
-            }
-            let _ = form.hide();
-        });
-    }
-    {
-        let weak = form.as_weak();
-        form.on_cancel(move || {
-            if let Some(form) = weak.upgrade() {
-                let _ = form.hide();
-            }
-        });
-    }
-    {
-        let weak = form.as_weak();
-        form.on_open_task_scheduler(move || {
-            // C# `Process.Start("control.exe", "schedtasks")` /
-            // xplat `open -a 'System Settings'` on macOS.
-            #[cfg(windows)]
-            {
-                let _ = std::process::Command::new("control.exe")
-                    .arg("schedtasks")
-                    .spawn();
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let _ = std::process::Command::new("open")
-                    .arg("x-apple.systempreferences:com.apple.loginitems")
-                    .spawn();
-            }
-            #[cfg(not(any(windows, target_os = "macos")))]
-            {
-                eprintln!("openrecorder: no task scheduler on this platform");
-            }
-            if let Some(form) = weak.upgrade() {
-                let _ = form.hide();
-            }
-        });
-    }
-
-    if let Err(e) = form.show() {
-        eprintln!("openrecorder: cannot show schedule dialog: {e}");
-    }
-}
-
-/// `tools.schedule` frequency -> the store's `Frequency` strings
-/// (`Every` is the Hourly interval choice, like xplat `SchedulerDialog`).
-fn scheduler_frequency(f: ui::dialogs_misc::ScheduleFrequency) -> app::scheduler::Frequency {
-    use app::scheduler::Frequency as F;
-    match f {
-        ui::dialogs_misc::ScheduleFrequency::Daily => F::Daily,
-        ui::dialogs_misc::ScheduleFrequency::Weekly => F::Weekly,
-        ui::dialogs_misc::ScheduleFrequency::Monthly => F::Monthly,
-        ui::dialogs_misc::ScheduleFrequency::OneTime => F::OneTime,
-        ui::dialogs_misc::ScheduleFrequency::Every => F::Hourly,
-    }
-}
-
-/// Create the scheduled task for `spec`: build the [`app::scheduler::ScheduledMacro`]
-/// entry (the `SchedulerDialog` OK-click mapping), then `register` it —
-/// upsert into `scheduled.json` by file path and apply the OS backend.
-fn create_scheduled_task(spec: &ui::dialogs_misc::ScheduleSpec, macro_file_path: &str) {
-    use app::scheduler::{ApplyOutcome, ScheduledMacro, ScheduledMacros, SchedulerEnv};
-
-    if let Err(e) = spec.validate(macro_file_path) {
-        eprintln!("openrecorder: cannot schedule macro: {e:?}");
-        return;
-    }
-    let fr = spec.first_run;
-    let entry = ScheduledMacro::at_first_run(
-        macro_file_path,
-        scheduler_frequency(spec.frequency),
-        fr.year,
-        fr.month,
-        fr.day,
-        fr.hour,
-        fr.minute,
-        spec.hours,
-        spec.minutes,
-    );
-    let Some(mut store) = ScheduledMacros::platform_default() else {
-        eprintln!("openrecorder: no config directory for scheduled macros");
-        return;
-    };
-    store.load();
-    match store.register(&entry, &SchedulerEnv::platform_default()) {
-        ApplyOutcome::Applied => {}
-        ApplyOutcome::SkippedMissingFile => {
-            eprintln!("openrecorder: cannot schedule {}: file not found", entry.file)
-        }
-        ApplyOutcome::UnsupportedPlatform => {
-            eprintln!("openrecorder: scheduled tasks unsupported on this platform")
-        }
+        let outcome = ctx.state.borrow_mut().menu_action("tools.schedule");
+        dialog_shell::handle_menu_outcome(ctx, outcome, "tools.schedule");
     }
 }

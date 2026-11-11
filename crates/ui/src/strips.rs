@@ -306,6 +306,153 @@ impl PlaybackStripState {
     }
 }
 
+// ---------- Native window chrome (PlaybackForm/RecordForm compatibility) ----------
+//
+// Both C# forms share the same chrome: `FormBorderStyle.None`,
+// `TopMost = true`, `ShowInTaskbar = false`. Slint windows have no
+// borderless/topmost/taskbar flags, so this goes through the platform
+// window handle exposed by `slint::Window::window_handle()`
+// (`raw-window-handle-06` feature, enabled in the workspace `slint`
+// dependency).
+//
+// IMPORTANT: the raw handle only exists after the window manager has
+// created the window — i.e. after at least one event-loop iteration
+// following `show()`. Call [`apply_strip_chrome`] from a one-shot
+// `slint::Timer` (see [`install_strip_chrome`]) rather than right after
+// `ComponentHandle::new()`, or it will return `false`.
+
+/// How long [`install_strip_chrome`] waits before the first attempt and
+/// between retries — comfortably past the first event-loop iteration.
+const CHROME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+/// Max deferred attempts — the handle should exist well before this.
+const CHROME_MAX_ATTEMPTS: u8 = 10;
+
+/// Apply the C# strip chrome (`FormBorderStyle.None` + `TopMost` +
+/// `ShowInTaskbar=false`) to `window`'s native window. Returns `true`
+/// when the platform chrome was applied, `false` when the raw handle is
+/// unavailable (window not yet realised, unsupported platform/backend).
+///
+/// - Windows: clears `WS_CAPTION|WS_THICKFRAME|WS_MINIMIZEBOX|
+///   WS_MAXIMIZEBOX|WS_SYSMENU` from `GWL_STYLE`, adds
+///   `WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TOPMOST` to
+///   `GWL_EXSTYLE`, then `SetWindowPos(..., SWP_FRAMECHANGED)`.
+///   `WS_EX_TOOLWINDOW` is the `ShowInTaskbar=false` equivalent and
+///   `WS_EX_NOACTIVATE` keeps the strip from stealing focus
+///   (PlaybackForm/RecordForm never take activation).
+/// - macOS: `NSWindow.styleMask = NSWindowStyleMaskBorderless` and
+///   `NSWindow.level = NSFloatingWindowLevel` (the `TopMost`
+///   equivalent; there is no taskbar concept). `ShowInTaskbar` is a
+///   no-op.
+/// - Other platforms: no-op returning `false`.
+pub fn apply_strip_chrome(window: &slint::Window) -> bool {
+    apply_strip_chrome_handle(&window.window_handle())
+}
+
+/// Deferred variant of [`apply_strip_chrome`]: retries on chained
+/// `slint::Timer::single_shot`s until the raw window handle exists (or
+/// [`CHROME_MAX_ATTEMPTS`] is exhausted). This is the form callers
+/// should use — it must run on the UI thread, which `slint::Timer`
+/// guarantees. Single-shots delete themselves after firing, so nothing
+/// leaks or needs keeping alive.
+pub fn install_strip_chrome(window: &slint::Window) {
+    schedule_chrome_attempt(window.window_handle(), std::rc::Rc::new(std::cell::Cell::new(0)));
+}
+
+fn schedule_chrome_attempt(
+    handle: slint::WindowHandle,
+    attempts: std::rc::Rc<std::cell::Cell<u8>>,
+) {
+    slint::Timer::single_shot(CHROME_RETRY_DELAY, move || {
+        if apply_strip_chrome_handle(&handle) {
+            return;
+        }
+        let n = attempts.get() + 1;
+        attempts.set(n);
+        if n < CHROME_MAX_ATTEMPTS {
+            schedule_chrome_attempt(handle, attempts);
+        }
+    });
+}
+
+/// Core of [`apply_strip_chrome`], split out so [`install_strip_chrome`]
+/// can retry against a captured [`slint::WindowHandle`] (which is
+/// `Clone` and does not borrow the window).
+#[cfg(any(windows, target_os = "macos"))]
+fn apply_strip_chrome_handle(handle: &slint::WindowHandle) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(rwh) = handle.window_handle() else {
+        return false;
+    };
+    match rwh.as_raw() {
+        #[cfg(windows)]
+        RawWindowHandle::Win32(win) => chrome_win32(win.hwnd.as_ptr()),
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(appkit) => chrome_appkit(appkit.ns_view.as_ptr()),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn chrome_win32(hwnd: *mut core::ffi::c_void) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+        SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    };
+    let hwnd = hwnd as HWND;
+    unsafe {
+        // Borderless: FormBorderStyle.None drops caption + sizing frame
+        // + the min/max/sysmenu buttons (a borderless WinForms form has
+        // no non-client area at all).
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let new_style = style
+            & !(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
+        // TopMost + no-taskbar + no-activate.
+        let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let new_exstyle = exstyle | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_exstyle as isize);
+        // SWP_FRAMECHANGED applies the new style/exstyle; NOZORDER keeps
+        // the current z-order (WS_EX_TOPMOST alone raises it).
+        SetWindowPos(
+            hwnd,
+            core::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn chrome_appkit(ns_view: *mut core::ffi::c_void) -> bool {
+    use objc2_app_kit::{NSFloatingWindowLevel, NSView, NSWindowStyleMask};
+    // raw-window-handle exposes the NSView*, not the NSWindow* — walk up
+    // via `-[NSView window]` (borrowed references only; both objects
+    // outlive this call).
+    unsafe {
+        let view = &*(ns_view as *const NSView);
+        let Some(window) = view.window() else {
+            return false;
+        };
+        window.setStyleMask(NSWindowStyleMask::Borderless);
+        window.setLevel(NSFloatingWindowLevel);
+    }
+    true
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn apply_strip_chrome_handle(_handle: &slint::WindowHandle) -> bool {
+    // No portable chrome API on Linux (no taskbar concept; CSD
+    // decorations are the window manager's). Documented in F4.
+    false
+}
+
 // ---------- RecordStripState ----------
 
 /// Dynamic `RecordStrip` state — the original has no status text, only the

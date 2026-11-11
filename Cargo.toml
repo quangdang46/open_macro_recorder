@@ -17,7 +17,24 @@ chrono = "0.4"
 regex = "1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = [
-    "bmp", "png", "jpeg", "gif", "webp", "tiff",
+    "bmp", "png", "jpeg", "gif", "webp", "tiff", "ico",
 ] }
 directories = "6"
-slint = "1"
+# `raw-window-handle-06` exposes `slint::Window::window_handle()` so the
+# playback/record strips can apply their WinForms chrome
+# (FormBorderStyle.None/TopMost/ShowInTaskbar=false — internal notes.md F4).
+slint = { version = "1", features = ["raw-window-handle-06"] }
+raw-window-handle = "0.6"
+# Launcher NotifyIcon port (internal notes.md E6). 0.26.1 published
+# 2026-10-07 (>7 days before this pin). Only built on Windows/macOS —
+# on Linux tray-icon needs libappindicator/ksni which we don't pull.
+tray-icon = "0.26"
+# rfd: EditHotkeyForm browse picker + the delete "Are you sure?" Yes/No
+# MessageBox equivalent (no Slint message-box widget exists).
+rfd = "0.17"
+# Windows strip chrome (WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TOPMOST,
+# borderless WS_STYLE) — used by crates/ui/src/strips.rs.
+windows-sys = "0.61"
+# macOS strip chrome: NSWindow styleMask/level via the AppKit bindings
+# (same objc2 generation tray-icon already pulls in).
+objc2-app-kit = "0.3"

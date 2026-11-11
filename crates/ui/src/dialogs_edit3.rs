@@ -38,16 +38,19 @@
 //! - FIND IMAGE re-encodes `_selectedBitmap` on every OK in C#; we keep
 //!   the stored/captured bytes verbatim (canonical re-encode happens in
 //!   `to_line` via `get_bitmap_as_base64` anyway).
-//! - `EditDialogBase`'s `ok`/`cancel`/`test`/`help` callbacks and
-//!   `title-text`/`show-if-chrome` properties are NOT re-exported by Slint
-//!   `inherits` — see the module-level note in the bead report; the
-//!   chrome wiring is the shell's problem, this module covers fields,
-//!   capture flows and validation only.
+//! - `EditDialogBase`'s `ok`/`cancel`/`test`/`help` callbacks are NOT
+//!   re-exported by Slint `inherits`; the `edit3_*.slint` files forward
+//!   them to `ok-pressed`/`cancel-pressed`/`test-pressed`/`help-pressed`
+//!   and the `open_edit_*` wrappers below wire them (same pattern as
+//!   `dialogs_edit1`/`dialogs_edit4`).
 //! - F2 / ColorPickerForm sampling uses `get_pixel_rgb` only (the C#
 //!   `WinApi.GetPixelUintColor` path — no 1x1-capture fallback that
 //!   `screen_match::get_pixel_color` adds for playback).
 
+use std::cell::RefCell;
 use std::io::Cursor;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use openrecorder_engine::commands::misc::{FindImageCommand, FindPixelCommand};
 use openrecorder_engine::commands_if::{IfImageCommand, IfPixelColorCommand, IfPixelFoundCommand};
@@ -56,7 +59,9 @@ use openrecorder_engine::mcr;
 use openrecorder_engine::primitives::Rect;
 use openrecorder_engine::screen_match::{self, Rgb24Image};
 use openrecorder_engine::SharedCommand;
+use slint::ComponentHandle;
 
+use crate::dialogs_edit1::{DialogOutcome, EditDialogHooks};
 use crate::{
     ColorPickerForm, EditFindImageForm, EditFindPixelForm, EditIfImageForm, EditIfPixelForm,
     EditIfPixelFoundForm, ImageOverlayForm,
@@ -1027,6 +1032,689 @@ pub fn if_image_draft_from_line(line: &str) -> Option<IfImageDraft> {
         region_index: if search_region.is_some() { 1 } else { 0 },
         region: ImageRegionFields::load(search_region),
     })
+}
+
+// ---------------------------------------------------------------------------
+// open_edit_* — instantiate + wire + show lifecycle
+// ---------------------------------------------------------------------------
+//
+// Each returns `Ok(())` once the window is shown; completion is reported
+// through `on_closed(DialogOutcome, Option<SharedCommand>)` exactly once.
+// `Confirmed` carries the freshly built command — these five commands
+// have no `EditDialogFields` variant, so the trait-object slot can't be
+// mutated in place; the shell applies the replacement via
+// `AppState::replace_command` before `confirm_dialog`. A command whose
+// `to_line()` doesn't parse as the expected type reports `Cancelled`
+// without showing (same contract as the other `open_edit_*`).
+//
+// Capture flows reuse the C# `SelectorUtils` shapes: `pick-color` opens
+// `ColorPickerForm` (F2 latches the pick), `capture-rect`/`capture-image`
+// open `ImageOverlayForm` (Escape reports `Rect::EMPTY`, the C#
+// `SelectedRectangle` staying `(0,0,0,0)`).
+
+struct DialogSession {
+    finished: bool,
+    on_closed: Option<Box<dyn FnOnce(DialogOutcome, Option<SharedCommand>)>>,
+}
+
+/// Hide the window and report the outcome exactly once. Local copy of
+/// the `dialogs_edit1`/`dialogs_edit4` helper, private to those modules.
+fn finish_dialog<C: ComponentHandle>(
+    weak: &slint::Weak<C>,
+    session: &Rc<RefCell<DialogSession>>,
+    outcome: DialogOutcome,
+    replacement: Option<SharedCommand>,
+) {
+    if let Some(f) = weak.upgrade() {
+        let _ = f.hide();
+    }
+    let mut s = session.borrow_mut();
+    if s.finished {
+        return;
+    }
+    s.finished = true;
+    if let Some(cb) = s.on_closed.take() {
+        cb(outcome, replacement);
+    }
+}
+
+fn new_session(
+    on_closed: impl FnOnce(DialogOutcome, Option<SharedCommand>) + 'static,
+) -> Rc<RefCell<DialogSession>> {
+    Rc::new(RefCell::new(DialogSession {
+        finished: false,
+        on_closed: Some(Box::new(on_closed)),
+    }))
+}
+
+/// `MessageBox.Show(text)` for the `SaveCommand` rejection paths — the
+/// C# keeps the dialog open, so callers only notify.
+fn notify_message(hooks: &EditDialogHooks, message: &str) {
+    if let Some(notify) = &hooks.notify {
+        notify(message.to_string());
+    }
+}
+
+/// `btnTest_Click` result box — the C# `MessageBox.Show(ok.ToString(),
+/// "Testing the IF-command")` collapsed into the single-string notify.
+fn notify_test_result(hooks: &EditDialogHooks, ok: bool) {
+    notify_message(
+        hooks,
+        &format!("{IF_TEST_TITLE}: {}", if_test_result_text(ok)),
+    );
+}
+
+/// `command.lock().to_line()` — the batch-3 loaders read the serialized
+/// line because the trait object can't be downcast (see module docs).
+fn command_line(cmd: &SharedCommand) -> Option<String> {
+    cmd.lock().ok().map(|c| c.to_line())
+}
+
+/// `PixelSearchDraft` loader gated on the expected command name —
+/// `pixel_search_draft_from_line` accepts both FIND PIXEL and
+/// IF PIXEL FOUND lines, so the opener pins its own prefix.
+fn load_pixel_search(cmd: &SharedCommand, prefix: &str) -> Option<PixelSearchDraft> {
+    let line = command_line(cmd)?;
+    if !line.starts_with(prefix) {
+        return None;
+    }
+    pixel_search_draft_from_line(&line)
+}
+
+/// `SelectorUtils.PickColor` — ColorPickerForm poll/confirm loop.
+/// `on_pick` fires once with the F2-confirmed cursor pixel; the window
+/// is hidden afterwards (the C# `Close()` on F2).
+fn open_color_picker(
+    host: &Arc<dyn PlatformHost>,
+    on_pick: impl Fn(CursorPixel) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let picker = ColorPickerForm::new()?;
+    {
+        let weak = picker.as_weak();
+        let host = host.clone();
+        picker.on_poll(move || {
+            if let Some(f) = weak.upgrade() {
+                color_picker_poll(&f, &*host);
+            }
+        });
+    }
+    {
+        let weak = picker.as_weak();
+        let host = host.clone();
+        picker.on_confirm(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            if let Some(pick) = color_picker_confirm(&f, &*host) {
+                on_pick(pick);
+                let _ = f.hide();
+            }
+        });
+    }
+    picker.show()
+}
+
+/// `SelectorUtils.CaptureRectangle`/`CaptureImage` — ImageOverlayForm
+/// fullscreen region select. `on_region` fires once with the drag rect;
+/// Escape reports `Rect::EMPTY` exactly like the C# `SelectedRectangle`
+/// staying `(0,0,0,0)`.
+fn open_region_overlay(
+    host: &Arc<dyn PlatformHost>,
+    on_region: impl Fn(Rect) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let overlay = ImageOverlayForm::new()?;
+    overlay_set_screen(&overlay, &**host);
+    let on_region = Rc::new(on_region);
+    {
+        let weak = overlay.as_weak();
+        let on_region = on_region.clone();
+        overlay.on_region_selected(move |x, y, w, h| {
+            if let Some(f) = weak.upgrade() {
+                on_region(overlay_rect(x, y, w, h));
+                let _ = f.hide();
+            }
+        });
+    }
+    {
+        let weak = overlay.as_weak();
+        overlay.on_cancelled(move || {
+            if let Some(f) = weak.upgrade() {
+                on_region(Rect::EMPTY);
+                let _ = f.hide();
+            }
+        });
+    }
+    overlay.show()
+}
+
+/// `FIND PIXEL` — `EditFindPixelForm`.
+pub fn open_edit_find_pixel(
+    cmd: SharedCommand,
+    host: Arc<dyn PlatformHost>,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome, Option<SharedCommand>) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match load_pixel_search(&cmd, "FIND PIXEL") {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled, None);
+            return Ok(());
+        }
+    };
+    let form = EditFindPixelForm::new()?;
+    draft.apply_to_find_pixel_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            match PixelSearchDraft::from_find_pixel_form(&f).build_find_pixel_shared() {
+                Ok(new_cmd) => {
+                    finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd))
+                }
+                Err(message) => notify_message(&hooks, message),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_pick_color(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let weak2 = f.as_weak();
+            let host2 = host.clone();
+            if let Err(e) = open_color_picker(&host2, move |pick| {
+                if let Some(f) = weak2.upgrade() {
+                    let mut d = PixelSearchDraft::from_find_pixel_form(&f);
+                    d.apply_f2_pick(pick);
+                    f.set_rgb_text(d.rgb_text.as_str().into());
+                    PixelSearchDraft::sync_find_pixel_swatch_text(&f);
+                }
+            }) {
+                eprintln!("openrecorder: cannot open color picker: {e}");
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_capture_rect(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let weak2 = f.as_weak();
+            let host2 = host.clone();
+            if let Err(e) = open_region_overlay(&host2, move |rect| {
+                if let Some(f) = weak2.upgrade() {
+                    let mut d = PixelSearchDraft::default();
+                    d.apply_rect_capture(rect);
+                    f.set_top_text(d.top_text.as_str().into());
+                    f.set_bottom_text(d.bottom_text.as_str().into());
+                    f.set_left_text(d.left_text.as_str().into());
+                    f.set_right_text(d.right_text.as_str().into());
+                }
+            }) {
+                eprintln!("openrecorder: cannot open region capture: {e}");
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// `IF PIXEL FOUND` — `EditIfPixelFoundForm` (same fields as FIND PIXEL
+/// plus the BaseEditIfForm test/help chrome).
+pub fn open_edit_if_pixel_found(
+    cmd: SharedCommand,
+    host: Arc<dyn PlatformHost>,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome, Option<SharedCommand>) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match load_pixel_search(&cmd, "IF PIXEL FOUND") {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled, None);
+            return Ok(());
+        }
+    };
+    let form = EditIfPixelFoundForm::new()?;
+    draft.apply_to_if_pixel_found_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            match PixelSearchDraft::from_if_pixel_found_form(&f).build_if_pixel_found_shared() {
+                Ok(new_cmd) => {
+                    finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd))
+                }
+                Err(message) => notify_message(&hooks, message),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        let hooks = hooks.clone();
+        form.on_test_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            // `btnTest_Click`: SaveCommand then EvaluateCondition; a
+            // failed save notifies and skips the evaluation here (the
+            // C# still evaluates the OLD command — documented divergence).
+            match PixelSearchDraft::from_if_pixel_found_form(&f).build_if_pixel_found() {
+                Ok(cmd) => notify_test_result(&hooks, cmd.eval_condition(&*host)),
+                Err(message) => notify_message(&hooks, message),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let hooks = hooks.clone();
+        form.on_help_pressed(move || {
+            if weak.upgrade().is_some() {
+                notify_message(&hooks, IF_HELP_MESSAGE);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_pick_color(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let weak2 = f.as_weak();
+            let host2 = host.clone();
+            if let Err(e) = open_color_picker(&host2, move |pick| {
+                if let Some(f) = weak2.upgrade() {
+                    let mut d = PixelSearchDraft::from_if_pixel_found_form(&f);
+                    d.apply_f2_pick(pick);
+                    f.set_rgb_text(d.rgb_text.as_str().into());
+                    PixelSearchDraft::sync_if_pixel_found_swatch_text(&f);
+                }
+            }) {
+                eprintln!("openrecorder: cannot open color picker: {e}");
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_capture_rect(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let weak2 = f.as_weak();
+            let host2 = host.clone();
+            if let Err(e) = open_region_overlay(&host2, move |rect| {
+                if let Some(f) = weak2.upgrade() {
+                    let mut d = PixelSearchDraft::default();
+                    d.apply_rect_capture(rect);
+                    f.set_top_text(d.top_text.as_str().into());
+                    f.set_bottom_text(d.bottom_text.as_str().into());
+                    f.set_left_text(d.left_text.as_str().into());
+                    f.set_right_text(d.right_text.as_str().into());
+                }
+            }) {
+                eprintln!("openrecorder: cannot open region capture: {e}");
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// `IF PIXEL COLOR EQUALS` — `EditIfPixelForm`. The pick writes X, Y AND
+/// the colour (`EditIfPixelForm_KeyUp`/`btnCaptureColor_Click`).
+pub fn open_edit_if_pixel(
+    cmd: SharedCommand,
+    host: Arc<dyn PlatformHost>,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome, Option<SharedCommand>) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match command_line(&cmd).and_then(|l| if_pixel_color_draft_from_line(&l)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled, None);
+            return Ok(());
+        }
+    };
+    let form = EditIfPixelForm::new()?;
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let hooks = hooks.clone();
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            match IfPixelColorDraft::from_form(&f).build() {
+                Ok(cmd) => finish_dialog(
+                    &weak,
+                    &session,
+                    DialogOutcome::Confirmed,
+                    Some(mcr::shared_command(cmd)),
+                ),
+                Err(message) => notify_message(&hooks, message),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        let hooks = hooks.clone();
+        form.on_test_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            match IfPixelColorDraft::from_form(&f).test(&*host) {
+                Ok(ok) => notify_test_result(&hooks, ok),
+                Err(message) => notify_message(&hooks, message),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let hooks = hooks.clone();
+        form.on_help_pressed(move || {
+            if weak.upgrade().is_some() {
+                notify_message(&hooks, IF_HELP_MESSAGE);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_pick_color(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let weak2 = f.as_weak();
+            let host2 = host.clone();
+            if let Err(e) = open_color_picker(&host2, move |pick| {
+                if let Some(f) = weak2.upgrade() {
+                    let mut d = IfPixelColorDraft::from_form(&f);
+                    d.apply_color_pick(pick);
+                    d.apply_to_form(&f);
+                }
+            }) {
+                eprintln!("openrecorder: cannot open color picker: {e}");
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// `FIND IMAGE` — `EditFindImageForm`. The image bytes live outside the
+/// Slint properties (the preview is derived), so the loaded/captured
+/// `image_bytes` ride in a shared draft the capture callbacks update.
+pub fn open_edit_find_image(
+    cmd: SharedCommand,
+    host: Arc<dyn PlatformHost>,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome, Option<SharedCommand>) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match command_line(&cmd).and_then(|l| find_image_draft_from_line(&l)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled, None);
+            return Ok(());
+        }
+    };
+    let image_bytes = Rc::new(RefCell::new(draft.image_bytes.clone()));
+    let form = EditFindImageForm::new()?;
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let hooks = hooks.clone();
+        let image_bytes = Rc::clone(&image_bytes);
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let mut d = FindImageDraft::from_form(&f);
+            d.image_bytes = image_bytes.borrow().clone();
+            match d.build() {
+                Ok(cmd) => finish_dialog(
+                    &weak,
+                    &session,
+                    DialogOutcome::Confirmed,
+                    Some(mcr::shared_command(cmd)),
+                ),
+                Err(message) => notify_message(&hooks, message),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        let image_bytes = Rc::clone(&image_bytes);
+        form.on_capture_image(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let weak2 = f.as_weak();
+            let image_bytes2 = Rc::clone(&image_bytes);
+            let host2 = host.clone();
+            let host3 = host.clone();
+            if let Err(e) = open_region_overlay(&host2, move |rect| {
+                // `SelectorUtils.CaptureImage`: overlay rect -> capture ->
+                // BMP bytes; an empty/cancelled rect yields `None` (the
+                // C# null bitmap -> "No image specified" on OK).
+                let bytes = capture_image_bytes(&*host3, rect);
+                *image_bytes2.borrow_mut() = bytes.clone();
+                if let Some(f) = weak2.upgrade() {
+                    FindImageDraft::from_form(&f).apply_capture_to_form(&f, bytes);
+                }
+            }) {
+                eprintln!("openrecorder: cannot open region capture: {e}");
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_capture_rect(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let weak2 = f.as_weak();
+            let host2 = host.clone();
+            if let Err(e) = open_region_overlay(&host2, move |rect| {
+                if let Some(f) = weak2.upgrade() {
+                    let mut region = ImageRegionFields::default();
+                    region.apply_capture(rect);
+                    f.set_left_text(region.left_text.as_str().into());
+                    f.set_top_text(region.top_text.as_str().into());
+                    f.set_width_text(region.width_text.as_str().into());
+                    f.set_height_text(region.height_text.as_str().into());
+                }
+            }) {
+                eprintln!("openrecorder: cannot open region capture: {e}");
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
+}
+
+/// `IF IMAGE` — `EditIfImageForm` (BaseEditIfForm chrome; same capture
+/// flows as FIND IMAGE).
+pub fn open_edit_if_image(
+    cmd: SharedCommand,
+    host: Arc<dyn PlatformHost>,
+    hooks: EditDialogHooks,
+    on_closed: impl FnOnce(DialogOutcome, Option<SharedCommand>) + 'static,
+) -> Result<(), slint::PlatformError> {
+    let draft = match command_line(&cmd).and_then(|l| if_image_draft_from_line(&l)) {
+        Some(d) => d,
+        None => {
+            on_closed(DialogOutcome::Cancelled, None);
+            return Ok(());
+        }
+    };
+    let image_bytes = Rc::new(RefCell::new(draft.image_bytes.clone()));
+    let form = EditIfImageForm::new()?;
+    draft.apply_to_form(&form);
+    let session = new_session(on_closed);
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        let hooks = hooks.clone();
+        let image_bytes = Rc::clone(&image_bytes);
+        form.on_ok_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let mut d = IfImageDraft::from_form(&f);
+            d.image_bytes = image_bytes.borrow().clone();
+            match d.build() {
+                Ok(cmd) => finish_dialog(
+                    &weak,
+                    &session,
+                    DialogOutcome::Confirmed,
+                    Some(mcr::shared_command(cmd)),
+                ),
+                Err(message) => notify_message(&hooks, message),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.on_cancel_pressed(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        let hooks = hooks.clone();
+        let image_bytes = Rc::clone(&image_bytes);
+        form.on_test_pressed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let mut d = IfImageDraft::from_form(&f);
+            d.image_bytes = image_bytes.borrow().clone();
+            match d.test(&*host) {
+                Ok(ok) => notify_test_result(&hooks, ok),
+                Err(message) => notify_message(&hooks, message),
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let hooks = hooks.clone();
+        form.on_help_pressed(move || {
+            if weak.upgrade().is_some() {
+                notify_message(&hooks, IF_HELP_MESSAGE);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        let image_bytes = Rc::clone(&image_bytes);
+        form.on_capture_image(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let weak2 = f.as_weak();
+            let image_bytes2 = Rc::clone(&image_bytes);
+            let host2 = host.clone();
+            let host3 = host.clone();
+            if let Err(e) = open_region_overlay(&host2, move |rect| {
+                let bytes = capture_image_bytes(&*host3, rect);
+                *image_bytes2.borrow_mut() = bytes.clone();
+                if let Some(f) = weak2.upgrade() {
+                    IfImageDraft::from_form(&f).apply_capture_to_form(&f, bytes);
+                }
+            }) {
+                eprintln!("openrecorder: cannot open region capture: {e}");
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_capture_rect(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let weak2 = f.as_weak();
+            let host2 = host.clone();
+            if let Err(e) = open_region_overlay(&host2, move |rect| {
+                if let Some(f) = weak2.upgrade() {
+                    let mut region = ImageRegionFields::default();
+                    region.apply_capture(rect);
+                    f.set_left_text(region.left_text.as_str().into());
+                    f.set_top_text(region.top_text.as_str().into());
+                    f.set_width_text(region.width_text.as_str().into());
+                    f.set_height_text(region.height_text.as_str().into());
+                }
+            }) {
+                eprintln!("openrecorder: cannot open region capture: {e}");
+            }
+        });
+    }
+    form.show()?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

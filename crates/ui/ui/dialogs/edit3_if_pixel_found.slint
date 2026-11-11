@@ -4,6 +4,18 @@
 import { EditDialogBase, GroupBoxPanel, DlgEdit, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
 
 export component EditIfPixelFoundForm inherits EditDialogBase {
+
+    // EditDialogBase's ok/cancel/test/help are not re-exported on the
+    // child handle — forward them for the Rust glue.
+    callback ok-pressed();
+    callback cancel-pressed();
+    callback test-pressed();
+    callback help-pressed();
+    ok => { root.ok-pressed(); }
+    cancel => { root.cancel-pressed(); }
+    test => { root.test-pressed(); }
+    help => { root.help-pressed(); }
+
     title-text: "TRUE if a pixel of a specific color if found within a rectangle.";
     show-if-chrome: true;
 

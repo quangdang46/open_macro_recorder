@@ -7,6 +7,18 @@
 import { EditDialogBase, DlgEdit, DlgButton, DlgCheckBox, DlgRadioButton } from "../edit_dialog_base.slint";
 
 export component EditIfImageForm inherits EditDialogBase {
+
+    // EditDialogBase's ok/cancel/test/help are not re-exported on the
+    // child handle — forward them for the Rust glue.
+    callback ok-pressed();
+    callback cancel-pressed();
+    callback test-pressed();
+    callback help-pressed();
+    ok => { root.ok-pressed(); }
+    cancel => { root.cancel-pressed(); }
+    test => { root.test-pressed(); }
+    help => { root.help-pressed(); }
+
     title-text: "Checks if a given image can be found on the screen (pixel by pixel)";
     show-if-chrome: true;
 
