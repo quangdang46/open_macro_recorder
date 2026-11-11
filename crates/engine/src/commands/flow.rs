@@ -447,11 +447,13 @@ mod tests {
 
     #[test]
     fn exit_loop_finds_matching_endrepeat_with_nesting() {
-        // 0 EXIT LOOP, 1 REPEAT, 2 REPEAT, 3 ENDOREPEAT(inner), 4 ENDOREPEAT(outer)
+        // 0 EXIT LOOP, 1 REPEAT, 2 REPEAT, 3 ENDOREPEAT, 4 ENDOREPEAT,
+        // 5 ENDOREPEAT — the two nested pairs are skipped, match is @5.
         let commands = vec![
             cmd(CommandKind::Other),
             cmd(CommandKind::Repeat),
             cmd(CommandKind::Repeat),
+            cmd(CommandKind::EndRepeat),
             cmd(CommandKind::EndRepeat),
             cmd(CommandKind::EndRepeat),
         ];
@@ -462,7 +464,7 @@ mod tests {
         let settings = Settings::default();
         let mut c = ExitLoopCommand;
         let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
-        assert_eq!(c.process(&mut cx), Some(4));
+        assert_eq!(c.process(&mut cx), Some(5));
         assert!(repeaters.is_empty());
     }
 
@@ -514,7 +516,7 @@ mod tests {
         let mut host = MockHost;
         let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
         let settings = Settings::default();
-        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        let cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
         assert_eq!(skip_to_else_or_endif(&cx), 1);
     }
 
