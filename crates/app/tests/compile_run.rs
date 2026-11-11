@@ -1,0 +1,124 @@
+//! End-to-end: `openrecorder-compile` produces an exe that
+//! `openrecorder-run` (self-extract mode, no args) plays to completion.
+//! Uses only headless-safe commands (DELAY/COMMENT) so the run finishes
+//! in milliseconds on any platform.
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn target_dir() -> PathBuf {
+    // cargo sets CARGO_BIN_EXE_<name> for integration tests of the same
+    // package; the sibling binaries live in the same directory.
+    PathBuf::from(env!("CARGO_BIN_EXE_openrecorder-run"))
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn run_with_timeout(cmd: &mut Command, secs: u64) -> std::process::Output {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        match child.try_wait().unwrap() {
+            Some(_) => return child.wait_with_output().unwrap(),
+            None if Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("process did not finish within {secs}s");
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+#[test]
+fn compile_then_run_compiled_exe() {
+    let dir = target_dir();
+    let compile = dir.join(if cfg!(windows) {
+        "openrecorder-compile.exe"
+    } else {
+        "openrecorder-compile"
+    });
+    let runner = dir.join(if cfg!(windows) {
+        "openrecorder-run.exe"
+    } else {
+        "openrecorder-run"
+    });
+    assert!(compile.is_file(), "missing {}", compile.display());
+    assert!(runner.is_file(), "missing {}", runner.display());
+
+    let tmp = std::env::temp_dir().join(format!("or_compile_e2e_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mcr = tmp.join("macro.mcr");
+    let exe = tmp.join("macro.exe");
+    std::fs::write(&mcr, "DELAY : 20\nCOMMENT : compiled e2e\nDELAY : 20\n").unwrap();
+
+    // Compile with explicit trailer settings.
+    let out = run_with_timeout(
+        Command::new(&compile)
+            .arg(&mcr)
+            .arg("-o")
+            .arg(&exe)
+            .arg("--runner")
+            .arg(&runner)
+            .arg("--abortkey")
+            .arg("81")
+            .arg("--abortkeymod")
+            .arg("2")
+            .arg("--pausekey")
+            .arg("80")
+            .arg("--pausekeymod")
+            .arg("2")
+            .arg("--blockinput"),
+        30,
+    );
+    assert!(
+        out.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(exe.is_file());
+
+    // The exe must be runner template + appended payload: it is bigger
+    // than the runner and contains the magic + trailer.
+    let exe_bytes = std::fs::read(&exe).unwrap();
+    let runner_bytes = std::fs::read(&runner).unwrap();
+    assert!(exe_bytes.len() > runner_bytes.len());
+    assert!(exe_bytes.starts_with(&runner_bytes));
+    let tail = String::from_utf8_lossy(&exe_bytes[runner_bytes.len()..]);
+    assert!(tail.contains("abortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2"));
+    assert!(tail.contains("hideplaybox=0;blockinput=1"));
+    assert!(tail.contains("DELAY : 20"));
+
+    // Run the compiled exe with NO arguments — self-extract mode.
+    let out = run_with_timeout(&mut Command::new(&exe), 30);
+    assert!(
+        out.status.success(),
+        "compiled exe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // `openrecorder-run <file>` also accepts the compiled exe directly.
+    let out = run_with_timeout(Command::new(&runner).arg(&exe), 30);
+    assert!(out.status.success());
+
+    // And a bare .mcrpack payload (trailer text only).
+    let pack = tmp.join("macro.mcrpack");
+    let payload = "DELAY : 10\nabortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
+    std::fs::write(&pack, payload).unwrap();
+    let out = run_with_timeout(Command::new(&runner).arg(&pack), 30);
+    assert!(out.status.success());
+
+    // Runner with no embedded macro exits 1 like MacroRunner.
+    let out = run_with_timeout(&mut Command::new(&runner), 30);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("No embedded macro"));
+
+    std::fs::remove_dir_all(&tmp).ok();
+}

@@ -379,6 +379,7 @@ mod tests {
         playback: &'a mut dyn PlaybackHost,
         settings: &'a Settings,
     ) -> CommandContext<'a> {
+        let (own_kind, own_mouse_event_code) = crate::command::probe(commands, index);
         CommandContext {
             index,
             commands,
@@ -387,6 +388,8 @@ mod tests {
             host,
             playback,
             settings,
+            own_kind,
+            own_mouse_event_code,
         }
     }
 

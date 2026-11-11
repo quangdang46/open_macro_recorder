@@ -41,6 +41,21 @@ pub enum CommandKind {
     IfImage,
 }
 
+/// `(kind(), mouse_event_code())` of `commands[index]` — used to populate
+/// `CommandContext::own_kind`/`own_mouse_event_code` at construction sites
+/// outside the playback worker. Do NOT call while holding that command's
+/// mutex.
+#[cfg(test)]
+pub(crate) fn probe(
+    commands: &[SharedCommand],
+    index: usize,
+) -> (CommandKind, Option<MouseEventCodes>) {
+    match commands.get(index).and_then(|c| c.lock().ok()) {
+        Some(c) => (c.kind(), c.mouse_event_code()),
+        None => (CommandKind::Other, None),
+    }
+}
+
 /// Shared command slot. Commands live behind `Arc<Mutex<..>>` so the
 /// collection can be shared between the UI thread (editing, Describe) and
 /// the playback worker thread, and so `CommandContext` can hold read access
@@ -103,6 +118,14 @@ pub struct CommandContext<'a> {
     pub playback: &'a mut dyn PlaybackHost,
     /// Application settings (C# static `Settings`).
     pub settings: &'a Settings,
+    /// `kind()` of the command at `index`, cached by the caller before
+    /// `process()` — `command_kind(index)`/`mouse_event_code(index)` return
+    /// these for the current index instead of re-locking the mutex the
+    /// playback worker already holds across `process()` (a command that
+    /// scans a range containing its own index would otherwise
+    /// self-deadlock, e.g. GOTO inside REPEAT).
+    pub own_kind: CommandKind,
+    pub own_mouse_event_code: Option<MouseEventCodes>,
 }
 
 impl CommandContext<'_> {
@@ -112,13 +135,21 @@ impl CommandContext<'_> {
 
     /// Kind tag of the command at `index` — replaces C# `is XCommand`.
     /// Briefly locks the command's mutex; never call while holding a lock.
+    /// The current index is served from `own_kind` (see field docs).
     pub fn command_kind(&self, index: usize) -> Option<CommandKind> {
+        if index == self.index {
+            return Some(self.own_kind);
+        }
         self.commands.get(index)?.lock().ok().map(|c| c.kind())
     }
 
     /// `MouseCommand.MouseEventCode` of the command at `index`, if it is a
     /// mouse command — used by DelayCommand's <30ms speedup check.
+    /// The current index is served from `own_mouse_event_code`.
     pub fn mouse_event_code(&self, index: usize) -> Option<MouseEventCodes> {
+        if index == self.index {
+            return self.own_mouse_event_code;
+        }
         self.commands
             .get(index)?
             .lock()
@@ -170,6 +201,16 @@ pub trait MacroCommand: Send {
         CommandKind::Other
     }
 
+    /// True for the five screen-scanning commands the C# playback engine
+    /// detects by concrete type for the 300ms first-screen-command delay
+    /// (`FindPixelCommand`, `FindImageCommand`, `IfPixelColorCommand`,
+    /// `IfPixelFoundCommand`, `IfImageCommand`). Kept separate from `kind()`
+    /// because the IF commands all report `CommandKind::If` for flow
+    /// bookkeeping.
+    fn screen_search(&self) -> bool {
+        false
+    }
+
     /// Label name for LABEL commands (used by the collection's label map).
     fn label_name(&self) -> Option<&str> {
         None
@@ -191,6 +232,21 @@ pub trait MacroCommand: Send {
     fn is_delay_command(&self) -> bool {
         false
     }
+
+    /// Delay payload in milliseconds — `Some` only on DELAY commands
+    /// (MainForm `is DelayCommand` checks in BulkEditDelays/CalcDuration).
+    fn delay_milliseconds(&self) -> Option<i32> {
+        None
+    }
+
+    /// Bulk-edit write side for [`Self::delay_milliseconds`]
+    /// (MainForm.BulkEditDelays assigns `PauseInMilliseconds`); no-op
+    /// unless the command is a delay.
+    fn set_delay_milliseconds(&mut self, _milliseconds: i32) {}
+
+    /// Shift mouse X/Y by deltas (MainForm.BulkEditCoordsViaPrompt).
+    /// `MouseCommand` skips `RelativeToCurrentMousePosition`; default no-op.
+    fn shift_coordinates(&mut self, _dx: i32, _dy: i32) {}
 
     /// File path for PLAY MACRO commands (`Some` only there) — lets the
     /// collection inline the referenced macro at load time; the command

@@ -1,0 +1,74 @@
+//! `openrecorder-run` — the compiled-macro runner (MacroRunner/Program.cs
+//! port) AND the template binary `openrecorder-compile` embeds into exes.
+//!
+//! ```text
+//! openrecorder-run [file.mcrpack|file.exe|file.mcr]
+//! ```
+//!
+//! With no argument the runner extracts the payload appended after
+//! `PAYLOAD_MAGIC` in its own executable image (the compiled-exe layout).
+//! With an argument it plays that file directly: a compiled exe (embedded
+//! payload extracted), a `.mcrpack` payload, or a plain `.mcr`.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{Context, Result};
+use openrecorder_app as app;
+
+const USAGE: &str = "usage: openrecorder-run [file.mcrpack|file.exe|file.mcr]";
+
+fn payload_arg() -> Result<Option<String>> {
+    let mut positional = std::env::args().skip(1).filter(|a| !a.starts_with('-'));
+    let Some(path) = positional.next() else {
+        return Ok(None);
+    };
+    if positional.next().is_some() {
+        anyhow::bail!("{USAGE}");
+    }
+    app::read_payload_file(&PathBuf::from(path)).map(Some)
+}
+
+fn payload_self() -> Result<String> {
+    let exe = std::env::current_exe().context("cannot locate own executable")?;
+    let bytes = std::fs::read(&exe)
+        .with_context(|| format!("cannot read own executable {}", exe.display()))?;
+    match app::extract_embedded_payload(&bytes) {
+        Some(payload) => {
+            String::from_utf8(payload.to_vec()).context("embedded payload is not valid UTF-8")
+        }
+        None => anyhow::bail!("No embedded macro found."),
+    }
+}
+
+fn run() -> Result<i32> {
+    match payload_arg()? {
+        Some(payload) => Ok(app::play_payload(&payload)),
+        None => match payload_self() {
+            Ok(payload) => Ok(app::play_payload(&payload)),
+            Err(e) => {
+                // Mirror MacroRunner's "No embedded macro found." -> exit 1.
+                if e.to_string() == "No embedded macro found." {
+                    eprintln!("{e}");
+                    Ok(1)
+                } else {
+                    Err(e)
+                }
+            }
+        },
+    }
+}
+
+fn main() -> ExitCode {
+    if std::env::args().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    match run() {
+        Ok(code) => ExitCode::from(code as u8),
+        Err(e) => {
+            eprintln!("openrecorder-run: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

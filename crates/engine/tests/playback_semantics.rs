@@ -1,0 +1,894 @@
+//! Integration tests: `PlaybackEngine` driven end-to-end through scripted
+//! `.mcr` text and a recording `Rig` host implementing both `PlatformHost`
+//! and `PlaybackHost` (the `MockHost` pattern, but clone-shared so the test
+//! keeps a handle after the engine takes ownership of the trait objects).
+//!
+//! Covers the flow/jump semantics the unit tests don't reach through the
+//! engine: GOTO out-of/inside REPEAT repeater pop-or-keep, unterminated
+//! EXIT LOOP, nested repeats, ENDOREPEAT counter persistence, PLAY MACRO
+//! inlining via `MacroCommandsCollection` + `FileMacroParser`, repeat-count
+//! sources (clipboard/prompt), delay speed coefficient + the <30ms
+//! keyboard speedup, hotkey-driven pause/resume/abort, WAIT FOR USER
+//! input/timeout paths and WAIT FOR timeout. Unit-level coverage in
+//! `playback.rs`/`commands/*` is not duplicated.
+
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use openrecorder_engine::RecordedCall;
+use openrecorder_engine::collection::{FileMacroParser, MacroCommandsCollection};
+use openrecorder_engine::commands::input::{DelayCommand, KeyboardCommand};
+use openrecorder_engine::commands::flow::{EndRepeatCommand, PlayMacroCommand};
+use openrecorder_engine::commands_wait::RepeatCommand;
+use openrecorder_engine::host::{InputWatch, PlatformHost, PlaybackHost};
+use openrecorder_engine::mcr;
+use openrecorder_engine::playback::{PlaybackEngine, PlaybackEvent};
+use openrecorder_engine::primitives::{HotkeyModifiers, KeyboardEventType, Rect};
+use openrecorder_engine::settings::Settings;
+use openrecorder_engine::{MacroCommand, SharedCommand};
+
+// ---------- Rig: clone-shared recording host ----------
+
+#[derive(Clone)]
+struct Rig {
+    log: Arc<Mutex<Vec<RecordedCall>>>,
+    started: Arc<Instant>,
+    cursor: Arc<Mutex<Option<(i32, i32)>>>,
+    clipboard: Arc<Mutex<Option<String>>>,
+    stopped: Arc<AtomicBool>,
+    tick: Arc<AtomicI64>,
+    fg_rect: Arc<Mutex<Option<Rect>>>,
+    fg_special: Arc<AtomicBool>,
+    window_exists_result: Arc<AtomicBool>,
+    process_exists_result: Arc<AtomicBool>,
+    wait_cursor: Arc<AtomicBool>,
+    buttons_swapped: Arc<AtomicBool>,
+    confirm: Arc<AtomicBool>,
+    prompt_int: Arc<Mutex<Option<i32>>>,
+    hotkeys: Arc<Mutex<Vec<(i32, HotkeyModifiers, Box<dyn FnMut() + Send>)>>>,
+    hotkey_epoch: Arc<AtomicI64>,
+    watches: Arc<Mutex<Vec<Box<dyn FnMut() + Send>>>>,
+    messages: Arc<Mutex<Vec<String>>>,
+    /// Optional engine-stop hook: the real UI `PlaybackHost::stop_playback`
+    /// calls `PlaybackEngine::stop()`; the Rig can't reach the engine, so
+    /// tests that need that wiring install a callback here.
+    on_stop_playback: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self {
+            log: Arc::new(Mutex::new(Vec::new())),
+            started: Arc::new(Instant::now()),
+            cursor: Arc::new(Mutex::new(None)),
+            clipboard: Arc::new(Mutex::new(None)),
+            stopped: Arc::new(AtomicBool::new(false)),
+            tick: Arc::new(AtomicI64::new(0)),
+            fg_rect: Arc::new(Mutex::new(None)),
+            fg_special: Arc::new(AtomicBool::new(false)),
+            window_exists_result: Arc::new(AtomicBool::new(false)),
+            process_exists_result: Arc::new(AtomicBool::new(false)),
+            wait_cursor: Arc::new(AtomicBool::new(false)),
+            buttons_swapped: Arc::new(AtomicBool::new(false)),
+            confirm: Arc::new(AtomicBool::new(false)),
+            prompt_int: Arc::new(Mutex::new(None)),
+            hotkeys: Arc::new(Mutex::new(Vec::new())),
+            hotkey_epoch: Arc::new(AtomicI64::new(0)),
+            watches: Arc::new(Mutex::new(Vec::new())),
+            messages: Arc::new(Mutex::new(Vec::new())),
+            on_stop_playback: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Install the callback `stop_playback` invokes (see field docs).
+    fn set_on_stop_playback(&self, cb: impl Fn() + Send + Sync + 'static) {
+        *self.on_stop_playback.lock().unwrap() = Some(Arc::new(cb));
+    }
+
+    fn rec(&self, name: &'static str, args: String) {
+        let at_ms = self.started.elapsed().as_millis() as u64;
+        self.log
+            .lock()
+            .unwrap()
+            .push(RecordedCall { name, args, at_ms });
+    }
+
+    fn has_call(&self, name: &str) -> bool {
+        self.log.lock().unwrap().iter().any(|c| c.name == name)
+    }
+
+    /// Some recorded call has `name` and its args contain `needle`.
+    fn log_contains(&self, name: &str, needle: &str) -> bool {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.name == name && c.args.contains(needle))
+    }
+
+    /// `send_key` calls as `"vk=.. event=.."` args in order.
+    fn send_keys(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.name == "send_key")
+            .map(|c| c.args.clone())
+            .collect()
+    }
+
+    fn set_clipboard(&self, text: &str) {
+        *self.clipboard.lock().unwrap() = Some(text.to_string());
+    }
+
+    fn advance_tick(&self, ms: i64) {
+        self.tick.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    /// Fire the most recent hotkey registered for `vk`; the registration
+    /// survives the press (level-triggered) unless the callback itself
+    /// unregistered hotkeys — tracked via `hotkey_epoch`.
+    fn press_hotkey(&self, vk: i32) -> bool {
+        let epoch = self.hotkey_epoch.load(Ordering::SeqCst);
+        let (pos, mods, mut cb) = {
+            let mut hotkeys = self.hotkeys.lock().unwrap();
+            match hotkeys.iter().rposition(|(k, _, _)| *k == vk) {
+                Some(pos) => {
+                    let (_, m, c) = hotkeys.remove(pos);
+                    (pos, m, c)
+                }
+                None => return false,
+            }
+        };
+        let _ = mods;
+        cb();
+        if self.hotkey_epoch.load(Ordering::SeqCst) == epoch {
+            let mut hotkeys = self.hotkeys.lock().unwrap();
+            let ins = pos.min(hotkeys.len());
+            hotkeys.insert(ins, (vk, mods, cb));
+        }
+        true
+    }
+
+    /// Fire the most recent `watch_any_input` callback (user input).
+    fn fire_watch(&self) -> bool {
+        let cb = self.watches.lock().unwrap().pop();
+        if let Some(mut cb) = cb {
+            cb();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl PlatformHost for Rig {
+    fn set_cursor_pos(&self, x: i32, y: i32) {
+        self.rec("set_cursor_pos", format!("({x}, {y})"));
+        *self.cursor.lock().unwrap() = Some((x, y));
+    }
+    fn get_cursor_pos(&self) -> Option<(i32, i32)> {
+        self.rec("get_cursor_pos", "()".into());
+        *self.cursor.lock().unwrap()
+    }
+    fn send_mouse_button(&self, code: openrecorder_engine::primitives::MouseEventCodes, delta: i32) {
+        self.rec("send_mouse_button", format!("({code:?}, delta={delta})"));
+    }
+    fn mouse_buttons_swapped(&self) -> bool {
+        self.buttons_swapped.load(Ordering::SeqCst)
+    }
+    fn send_key(&self, vk: i32, event: KeyboardEventType) {
+        self.rec("send_key", format!("(vk={vk}, {event:?})"));
+    }
+    fn try_register_hotkey(
+        &self,
+        vk: i32,
+        mods: HotkeyModifiers,
+        on_press: Box<dyn FnMut() + Send>,
+    ) -> bool {
+        self.rec("try_register_hotkey", format!("(vk={vk}, mods={mods:?})"));
+        self.hotkeys.lock().unwrap().push((vk, mods, on_press));
+        true
+    }
+    fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
+        self.hotkey_epoch.fetch_add(1, Ordering::SeqCst);
+        self.rec("unregister_hotkey", format!("(vk={vk}, mods={mods:?})"));
+        self.hotkeys
+            .lock()
+            .unwrap()
+            .retain(|(k, m, _)| !(*k == vk && *m == mods));
+    }
+    fn unregister_hotkeys(&self) {
+        self.hotkey_epoch.fetch_add(1, Ordering::SeqCst);
+        self.rec("unregister_hotkeys", "()".into());
+        self.hotkeys.lock().unwrap().clear();
+    }
+    fn watch_any_input(&self, on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
+        self.rec("watch_any_input", "<callback>".into());
+        self.watches.lock().unwrap().push(on_input);
+        Some(Box::new(()))
+    }
+    fn clipboard_get_text(&self) -> Option<String> {
+        self.rec("clipboard_get_text", "()".into());
+        self.clipboard.lock().unwrap().clone()
+    }
+    fn clipboard_set_text(&self, text: &str) {
+        self.rec("clipboard_set_text", format!("({text:?})"));
+        *self.clipboard.lock().unwrap() = Some(text.to_string());
+    }
+    fn clipboard_clear(&self) {
+        self.rec("clipboard_clear", "()".into());
+        *self.clipboard.lock().unwrap() = None;
+    }
+    fn get_foreground_window_rect(&self) -> Option<Rect> {
+        self.rec("get_foreground_window_rect", "()".into());
+        *self.fg_rect.lock().unwrap()
+    }
+    fn is_foreground_window_special(&self) -> bool {
+        self.fg_special.load(Ordering::SeqCst)
+    }
+    fn window_exists(&self, title: &str, treat_as_regex: bool) -> bool {
+        self.rec(
+            "window_exists",
+            format!("({title:?}, regex={treat_as_regex})"),
+        );
+        self.window_exists_result.load(Ordering::SeqCst)
+    }
+    fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
+        self.rec(
+            "process_exists",
+            format!("({name:?}, regex={treat_as_regex})"),
+        );
+        self.process_exists_result.load(Ordering::SeqCst)
+    }
+    fn is_wait_cursor(&self) -> bool {
+        self.wait_cursor.load(Ordering::SeqCst)
+    }
+    fn tick_count(&self) -> i64 {
+        self.tick.load(Ordering::SeqCst)
+    }
+    fn time_begin_period(&self, ms: u32) {
+        self.rec("time_begin_period", format!("({ms})"));
+    }
+    fn time_end_period(&self, ms: u32) {
+        self.rec("time_end_period", format!("({ms})"));
+    }
+    fn block_input(&self, block: bool) -> bool {
+        self.rec("block_input", format!("(block={block})"));
+        true
+    }
+    fn last_injected_input_ms(&self) -> i64 {
+        0
+    }
+    fn set_last_injected_input_ms(&self, _ms: i64) {}
+    fn open_url(&self, url: &str) {
+        self.rec("open_url", format!("({url:?})"));
+    }
+    fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
+        self.rec(
+            "open_file",
+            format!("({path:?}, args={arguments:?}, admin={run_as_admin})"),
+        );
+    }
+    fn shutdown_system(&self, code: i32) {
+        self.rec("shutdown_system", format!("(code={code})"));
+    }
+    fn connect_vpn(&self, name: &str) {
+        self.rec("connect_vpn", format!("({name:?})"));
+    }
+}
+
+impl PlaybackHost for Rig {
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+    fn pause_playback(&mut self) {
+        self.rec("pb:pause_playback", "()".into());
+    }
+    fn resume_playback(&mut self) {
+        self.rec("pb:resume_playback", "()".into());
+    }
+    fn stop_playback(&mut self) {
+        self.rec("pb:stop_playback", "()".into());
+        self.stopped.store(true, Ordering::SeqCst);
+        let cb = self.on_stop_playback.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+    fn pause_play_wait_for_user(&mut self) {
+        self.rec("pb:pause_play_wait_for_user", "()".into());
+    }
+    fn resume_play_wait_for_user(&mut self) {
+        self.rec("pb:resume_play_wait_for_user", "()".into());
+    }
+    fn show_message(&self, text: &str) {
+        self.rec("show_message", format!("({text:?})"));
+        self.messages.lock().unwrap().push(text.to_string());
+    }
+    fn confirm_yes_no(&self, text: &str) -> bool {
+        self.rec("confirm_yes_no", format!("({text:?})"));
+        self.confirm.load(Ordering::SeqCst)
+    }
+    fn prompt_string(&self, text: &str, multiline: bool) -> String {
+        self.rec(
+            "prompt_string",
+            format!("({text:?}, multiline={multiline})"),
+        );
+        String::new()
+    }
+    fn prompt_int(&self, text: &str, default_value: i32) -> i32 {
+        self.rec("prompt_int", format!("({text:?}, default={default_value})"));
+        self.prompt_int.lock().unwrap().unwrap_or(default_value)
+    }
+    fn run_on_ui_thread(&self, action: Box<dyn FnOnce() + Send>) {
+        self.rec("run_on_ui_thread", "<callback>".into());
+        action();
+    }
+}
+
+// ---------- helpers ----------
+
+fn parse(text: &str) -> Vec<SharedCommand> {
+    openrecorder_engine::register_command_parsers();
+    mcr::parse_commands(text).unwrap()
+}
+
+struct Fixture {
+    engine: PlaybackEngine,
+    rig: Rig,
+    events: Arc<Mutex<Vec<PlaybackEvent>>>,
+}
+
+fn fixture(settings: Settings, mcr_text: &str) -> Fixture {
+    let rig = Rig::new();
+    let engine = PlaybackEngine::new(Box::new(rig.clone()), Box::new(rig.clone()), settings);
+    engine.load_commands(parse(mcr_text));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events2 = events.clone();
+    engine.add_event_handler(move |e| events2.lock().unwrap().push(e));
+    Fixture { engine, rig, events }
+}
+
+fn wait_for(mut cond: impl FnMut() -> bool, timeout_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cond()
+}
+
+fn finished_count(events: &Arc<Mutex<Vec<PlaybackEvent>>>) -> usize {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, PlaybackEvent::Finished { .. }))
+        .count()
+}
+
+fn key(vk: i32) -> SharedCommand {
+    Arc::new(Mutex::new(KeyboardCommand {
+        key_code: vk,
+        key_event_type: KeyboardEventType::KeyDown,
+    }))
+}
+
+fn sc(cmd: impl MacroCommand + 'static) -> SharedCommand {
+    Arc::new(Mutex::new(cmd))
+}
+
+// VK codes used below: A=65 B=66 C=67 D=68.
+
+// ---------- GOTO / REPEAT jump semantics ----------
+
+/// GOTO executed while a REPEAT is on the repeater stack: the target
+/// LABEL sits inside the loop body, so the repeater is kept and the loop
+/// completes its fixed count. Regression test for the self-deadlock where
+/// `command_kind(i)` re-locked the GOTO's own mutex (the worker holds it
+/// for the whole `process()` call) — `CommandContext` now serves the
+/// current index from cached `own_kind`/`own_mouse_event_code`.
+#[test]
+fn goto_inside_repeat_keeps_repeater() {
+    let f = fixture(Settings::default(), "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+GOTO : mid
+LABEL : mid
+ENDREPEAT
+");
+    f.engine.start();
+    assert!(wait_for(|| finished_count(&f.events) == 1, 5000));
+    // Two iterations of the loop body: A down, GOTO->LABEL mid, ENDREPEAT.
+    assert_eq!(
+        f.rig.send_keys(),
+        vec![
+            "(vk=65, KeyDown)".to_string(),
+            "(vk=65, KeyDown)".to_string()
+        ]
+    );
+}
+
+/// GOTO to a missing label is a no-op — execution continues at the next
+/// command (the C# `LabelCommands.Count != 0` + try/catch path).
+#[test]
+fn goto_missing_label_is_noop() {
+    let f = fixture(Settings::default(), "\
+GOTO : nowhere
+Keyboard : A : KeyDown
+");
+    f.engine.start();
+    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+}
+
+/// Unterminated EXIT LOOP (no ENDOREPEAT anywhere) jumps to
+/// `commands.len() - 1` — and the engine's `+1` then ends playback, so the
+/// LAST command is skipped entirely. Faithful C# quirk.
+#[test]
+fn exit_loop_unterminated_skips_last_command() {
+    let f = fixture(Settings::default(), "\
+Keyboard : A : KeyDown
+EXIT LOOP
+Keyboard : B : KeyDown
+");
+    f.engine.start();
+    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+    assert_eq!(finished_count(&f.events), 1);
+}
+
+/// EXIT LOOP inside a REPEAT finds the matching ENDOREPEAT (depth-counted),
+/// pops the repeater and resumes AFTER it — the loop body and the
+/// ENDOREPEAT itself are skipped.
+#[test]
+fn exit_loop_inside_repeat_exits_once() {
+    let f = fixture(Settings::default(), "\
+REPEAT : 5 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+EXIT LOOP
+Keyboard : B : KeyDown
+ENDREPEAT
+Keyboard : C : KeyDown
+");
+    f.engine.start();
+    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert_eq!(
+        f.rig.send_keys(),
+        vec!["(vk=65, KeyDown)".to_string(), "(vk=67, KeyDown)".to_string()]
+    );
+}
+
+/// Nested REPEATs: the inner counter resets on every outer iteration —
+/// 2 outer × 3 inner = 6 body executions.
+#[test]
+fn nested_repeats_inner_counter_resets_per_outer() {
+    let f = fixture(Settings::default(), "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+ENDREPEAT
+ENDREPEAT
+");
+    f.engine.start();
+    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert_eq!(f.rig.send_keys().len(), 6);
+    assert!(f.rig.send_keys().iter().all(|k| k == "(vk=65, KeyDown)"));
+}
+
+/// ENDOREPEAT with an empty repeater stack is a no-op.
+#[test]
+fn endrepeat_without_repeat_is_noop() {
+    let f = fixture(Settings::default(), "\
+Keyboard : A : KeyDown
+ENDREPEAT
+Keyboard : B : KeyDown
+");
+    f.engine.start();
+    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert_eq!(
+        f.rig.send_keys(),
+        vec!["(vk=65, KeyDown)".to_string(), "(vk=66, KeyDown)".to_string()]
+    );
+}
+
+/// `number_of_playbacks = 2` runs the whole macro twice; the engine
+/// reports IterationChanged per pass and PlaybackCount ends at 2.
+#[test]
+fn number_of_playbacks_repeats_whole_macro() {
+    let mut s = Settings::default();
+    s.number_of_playbacks = 2;
+    let f = fixture(s, "Keyboard : A : KeyDown\n");
+    f.engine.start();
+    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert_eq!(f.rig.send_keys().len(), 2);
+    assert_eq!(f.engine.playback_count(), 2);
+    let iterations = f
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, PlaybackEvent::IterationChanged { .. }))
+        .count();
+    assert_eq!(iterations, 2);
+    assert_eq!(finished_count(&f.events), 1);
+}
+
+// ---------- PLAY MACRO inlining ----------
+
+/// `PLAY MACRO` is a runtime no-op; `MacroCommandsCollection::add` inlines
+/// the referenced file's commands (with `#ext<N>` suffixes) at load time.
+/// Playback then runs parent + inlined child commands in order.
+#[test]
+fn play_macro_inlines_child_commands() {
+    let dir = std::env::temp_dir().join(format!(
+        "openrecorder-playback-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let child = dir.join("child.mcr");
+    std::fs::write(&child, "Keyboard : A : KeyDown\n").unwrap();
+
+    let mut collection = MacroCommandsCollection::new();
+    collection.set_parser(FileMacroParser::new(|text: &str| {
+        openrecorder_engine::mcr::parse_commands_lossy(text)
+    }));
+    collection.add(sc(PlayMacroCommand {
+        filename: child.to_string_lossy().to_string(),
+    }));
+    collection.add(key(66));
+    assert_eq!(collection.len(), 3); // PLAY MACRO + inlined child + B
+    assert_eq!(collection.imported_commands_counter(), 1);
+
+    let rig = Rig::new();
+    let engine = PlaybackEngine::new(Box::new(rig.clone()), Box::new(rig.clone()), Settings::default());
+    engine.load_collection(&collection);
+    engine.start();
+    assert!(wait_for(|| engine.is_stopped(), 3000));
+    // PLAY MACRO itself is a no-op; the inlined child A runs, then B.
+    assert_eq!(
+        rig.send_keys(),
+        vec!["(vk=65, KeyDown)".to_string(), "(vk=66, KeyDown)".to_string()]
+    );
+    // last_cmd_played subtracts ImportedCommandsCounter: curr 3 - 1 = 2.
+    assert_eq!(engine.last_cmd_played(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- REPEAT count sources ----------
+
+/// Clipboard-sourced repeat count: `clipboard_number_repeats` reads the
+/// clipboard text as the iteration count at REPEAT execution time.
+#[test]
+fn repeat_count_from_clipboard() {
+    let mut repeat = RepeatCommand::new();
+    repeat.set_clipboard_number_repeats(true);
+    let rig = Rig::new();
+    rig.set_clipboard("3");
+    let engine = PlaybackEngine::new(
+        Box::new(rig.clone()),
+        Box::new(rig.clone()),
+        Settings::default(),
+    );
+    engine.load_commands(vec![sc(repeat), key(65), sc(EndRepeatCommand)]);
+    engine.start();
+    assert!(wait_for(|| engine.is_stopped(), 3000));
+    assert_eq!(rig.send_keys().len(), 3);
+}
+
+/// Prompt-sourced repeat count goes through `PlaybackHost::prompt_int`.
+#[test]
+fn repeat_count_from_prompt() {
+    let mut repeat = RepeatCommand::new();
+    repeat.set_prompt_number_repeats(true);
+    let rig = Rig::new();
+    *rig.prompt_int.lock().unwrap() = Some(2);
+    let engine = PlaybackEngine::new(
+        Box::new(rig.clone()),
+        Box::new(rig.clone()),
+        Settings::default(),
+    );
+    engine.load_commands(vec![sc(repeat), key(65), sc(EndRepeatCommand)]);
+    engine.start();
+    assert!(wait_for(|| engine.is_stopped(), 3000));
+    assert_eq!(rig.send_keys().len(), 2);
+    assert!(rig.has_call("prompt_int"));
+}
+
+// ---------- delays ----------
+
+/// `playback_ignore_timeouts` zeroes the speed coefficient — a DELAY
+/// becomes a no-op even at max playback speed.
+#[test]
+fn delay_ignored_when_playback_ignore_timeouts() {
+    let mut s = Settings::default();
+    s.playback_speed = 9; // coefficient would be ~2.86
+    s.playback_ignore_timeouts = true;
+    let f = fixture(s, "DELAY : 50\nKeyboard : A : KeyDown\n");
+    let start = Instant::now();
+    f.engine.start();
+    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(start.elapsed() < Duration::from_millis(100));
+    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+}
+
+/// At `playback_speed = 9` the coefficient is 1.3^4 ~= 2.86, so
+/// `DELAY : 30` sleeps ~86ms — observable end-to-end through the engine.
+#[test]
+fn delay_scales_with_speed_coefficient() {
+    let mut s = Settings::default();
+    s.playback_speed = 9;
+    let f = fixture(s, "DELAY : 30\nKeyboard : A : KeyDown\n");
+    let start = Instant::now();
+    f.engine.start();
+    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(60), "elapsed {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(2000), "elapsed {elapsed:?}");
+}
+
+/// The <30ms speedup quirk: at `playback_speed = 0` (coefficient ~0.27) a
+/// short DELAY bracketed by two KEYBOARD commands keeps coefficient 1.0 —
+/// the full ~29ms instead of the scaled ~8ms.
+#[test]
+fn short_delay_between_keys_keeps_full_duration() {
+    let mut s = Settings::default();
+    s.playback_speed = 0;
+
+    // Bracketed by keyboard commands -> speedup -> full ~29ms.
+    let f = fixture(s.clone(), "Keyboard : A : KeyDown\nDELAY : 29\nKeyboard : B : KeyDown\n");
+    let start = Instant::now();
+    f.engine.start();
+    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    let bracketed = start.elapsed();
+    assert!(bracketed >= Duration::from_millis(20), "elapsed {bracketed:?}");
+
+    // Same delay at index 0 (no prev keyboard) -> scaled to ~8ms —
+    // measurably faster than the bracketed run even with thread-spawn
+    // overhead included in both.
+    let f2 = fixture(s, "DELAY : 29\nKeyboard : A : KeyDown\n");
+    let start = Instant::now();
+    f2.engine.start();
+    assert!(wait_for(|| f2.engine.is_stopped(), 3000));
+    let unbracketed = start.elapsed();
+    assert!(
+        unbracketed + Duration::from_millis(10) < bracketed,
+        "unbracketed {unbracketed:?} should be ~10ms faster than bracketed {bracketed:?}"
+    );
+}
+
+/// The first screen-kind command (FIND PIXEL / FIND IMAGE / IF PIXEL
+/// FOUND / IF IMAGE) is preceded by a fixed 300ms pause so the screen
+/// settles. NOTE: `IF PIXEL COLOR EQUALS` reports `kind() == If` and does
+/// NOT trigger the pause — see the semantic-gaps note in the test report.
+#[test]
+fn first_screen_command_pauses_300ms() {
+    let f = fixture(
+        Settings::default(),
+        "FIND PIXEL : 255 : 0 : 0 : 0 : 0 : 0 : 0\nKeyboard : A : KeyDown\n",
+    );
+    let start = Instant::now();
+    f.engine.start();
+    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(start.elapsed() >= Duration::from_millis(280));
+}
+
+// ---------- transport: pause / resume / abort / stop ----------
+
+/// The pause hotkey pauses at the next command boundary; pressing it again
+/// resumes where `curr_cmd_number` left off.
+#[test]
+fn pause_resume_via_hotkey_continues_at_cursor() {
+    let f = fixture(
+        Settings::default(),
+        "DELAY : 300\nKeyboard : A : KeyDown\nKeyboard : B : KeyDown\n",
+    );
+    f.engine.start();
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(f.rig.press_hotkey(0x50)); // pause_play_key = P
+    assert!(wait_for(|| f.engine.is_paused(), 2000));
+    // Worker exits at the next boundary (after the in-flight DELAY).
+    assert!(wait_for(|| !f.engine.worker_alive(), 3000));
+
+    assert!(f.rig.press_hotkey(0x50)); // pause_resume -> resume
+    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert_eq!(
+        f.rig.send_keys(),
+        vec!["(vk=65, KeyDown)".to_string(), "(vk=66, KeyDown)".to_string()]
+    );
+    let statuses: Vec<String> = f
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            PlaybackEvent::StatusChanged(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(statuses.iter().any(|t| t.starts_with("Paused.")));
+    assert!(statuses.iter().any(|t| t.starts_with("Playing...")));
+}
+
+/// The abort hotkey (Q+Ctrl by default) stops even an infinite GOTO loop.
+#[test]
+fn abort_hotkey_stops_infinite_loop() {
+    let mut s = Settings::default();
+    s.number_of_playbacks = 0; // infinite
+    let f = fixture(s, "LABEL : x\nGOTO : x\n");
+    f.engine.start();
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(f.engine.worker_alive());
+    assert!(f.rig.press_hotkey(0x51)); // abort_play_key = Q
+    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(wait_for(|| !f.engine.worker_alive(), 3000));
+    assert_eq!(finished_count(&f.events), 1);
+}
+
+/// BREAKPOINT stops playback mid-list — subsequent commands never run.
+/// The UI `PlaybackHost::stop_playback` contract is to stop the engine
+/// (the C# `StopPlayback` reaches `PlaybackEngine.Stop`); the Rig wires
+/// that via `set_on_stop_playback`.
+#[test]
+fn breakpoint_stops_playback() {
+    let rig = Rig::new();
+    let engine = Arc::new(PlaybackEngine::new(
+        Box::new(rig.clone()),
+        Box::new(rig.clone()),
+        Settings::default(),
+    ));
+    engine.load_commands(parse(
+        "Keyboard : A : KeyDown\nBREAKPOINT\nKeyboard : B : KeyDown\n",
+    ));
+    let engine2 = engine.clone();
+    rig.set_on_stop_playback(move || engine2.stop());
+    engine.start();
+    assert!(wait_for(|| engine.is_stopped(), 3000));
+    // KeyDowns only — engine.stop() also releases stuck modifiers (KeyUp).
+    let downs: Vec<String> = rig
+        .send_keys()
+        .into_iter()
+        .filter(|k| k.contains("KeyDown"))
+        .collect();
+    assert_eq!(downs, vec!["(vk=65, KeyDown)".to_string()]);
+    assert!(rig.has_call("pb:stop_playback"));
+}
+
+// ---------- WAIT commands ----------
+
+/// WAIT FOR USER (wait-for-anything) releases on the first watched input
+/// event and brackets the wait with the playback wait hooks.
+#[test]
+fn wait_for_user_any_input_releases_on_watch() {
+    let f = fixture(
+        Settings::default(),
+        "WAIT FOR USER : 88 : 3 : 1 : 0\nKeyboard : A : KeyDown\n",
+    );
+    f.engine.start();
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(f.rig.fire_watch());
+    assert!(wait_for(|| f.engine.is_stopped(), 5000));
+    assert!(f.rig.has_call("pb:pause_play_wait_for_user"));
+    assert!(f.rig.has_call("pb:resume_play_wait_for_user"));
+    assert!(f.rig.has_call("watch_any_input"));
+    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+}
+
+/// WAIT FOR USER (specific hotkey) times out via `tick_count` — the Rig's
+/// controllable tick advances from a helper thread; the wait hotkey is
+/// unregistered afterwards.
+#[test]
+fn wait_for_user_hotkey_times_out() {
+    let f = fixture(
+        Settings::default(),
+        "WAIT FOR USER : 88 : 3 : 0 : 300\nKeyboard : A : KeyDown\n",
+    );
+    // Advance the mock clock ~100ms every 30ms of real time.
+    let rig2 = f.rig.clone();
+    let ticker = std::thread::spawn(move || {
+        for _ in 0..30 {
+            rig2.advance_tick(100);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    });
+    f.engine.start();
+    assert!(wait_for(|| f.engine.is_stopped(), 8000));
+    ticker.join().unwrap();
+    assert!(f.rig.has_call("try_register_hotkey"));
+    assert!(f.rig.log_contains("unregister_hotkey", "vk=88"));
+    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+}
+
+/// WAIT FOR WINDOW: when the window never appears the (abs'd) timeout
+/// elapses and playback continues; `window_exists` is polled meanwhile.
+#[test]
+fn wait_for_window_times_out_and_continues() {
+    let f = fixture(
+        Settings::default(),
+        "WAIT FOR : neverappears : appear : 300 : 0\nKeyboard : A : KeyDown\n",
+    );
+    // Advance tick so the timeout can elapse (the wait sleeps in 500ms
+    // slices, so ~600ms real is expected).
+    let rig2 = f.rig.clone();
+    let ticker = std::thread::spawn(move || {
+        for _ in 0..30 {
+            rig2.advance_tick(100);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    });
+    f.engine.start();
+    assert!(wait_for(|| f.engine.is_stopped(), 8000));
+    ticker.join().unwrap();
+    assert!(f.rig.has_call("window_exists"));
+    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+}
+
+/// WAIT FOR WINDOW with the condition already true returns immediately —
+/// no polling, no delay.
+#[test]
+fn wait_for_window_condition_already_true() {
+    let f = fixture(
+        Settings::default(),
+        "WAIT FOR : here : appear : 0 : 0\nKeyboard : A : KeyDown\n",
+    );
+    f.rig.window_exists_result.store(true, Ordering::SeqCst);
+    let start = Instant::now();
+    f.engine.start();
+    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(start.elapsed() < Duration::from_millis(250));
+    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+}
+
+// ---------- misc playback paths ----------
+
+/// `load_commands` rebuilds the label map from `label_name()` — GOTO works
+/// on a raw command slice, not just a full collection.
+#[test]
+fn load_commands_slice_supports_goto() {
+    let rig = Rig::new();
+    let engine = PlaybackEngine::new(
+        Box::new(rig.clone()),
+        Box::new(rig.clone()),
+        Settings::default(),
+    );
+    engine.load_commands(parse("GOTO : end\nKeyboard : A : KeyDown\nLABEL : end\nKeyboard : B : KeyDown\n"));
+    engine.start();
+    assert!(wait_for(|| engine.is_stopped(), 3000));
+    assert_eq!(
+        rig.send_keys(),
+        vec!["(vk=66, KeyDown)".to_string()]
+    );
+}
+
+/// Commands constructed directly (not parsed) drive the same engine —
+/// `DelayCommand` + `EndRepeatCommand` used as structural building blocks.
+#[test]
+fn constructed_commands_run() {
+    let rig = Rig::new();
+    let engine = PlaybackEngine::new(
+        Box::new(rig.clone()),
+        Box::new(rig.clone()),
+        Settings::default(),
+    );
+    engine.load_commands(vec![
+        sc(DelayCommand {
+            pause_in_milliseconds: 5,
+            randomize: false,
+            randomize_milliseconds: 0,
+        }),
+        key(65),
+        sc(EndRepeatCommand), // no-op without a repeater
+        key(66),
+    ]);
+    engine.start();
+    assert!(wait_for(|| engine.is_stopped(), 3000));
+    assert_eq!(
+        rig.send_keys(),
+        vec!["(vk=65, KeyDown)".to_string(), "(vk=66, KeyDown)".to_string()]
+    );
+}

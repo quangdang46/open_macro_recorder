@@ -1,0 +1,229 @@
+//! Integration tests: `settings_store` file-level persistence — real JSON
+//! files in a temp dir exercised through the public `load_*_from` /
+//! `save_*_to` / `add_recent_file` API. Complements the unit tests in
+//! `settings_store.rs` (which use the same helpers) by asserting the full
+//! settings surface round-trips and the documented merge/migration quirks.
+
+use std::fs;
+use std::path::PathBuf;
+
+use openrecorder_engine::settings_store::{
+    add_recent_file, load_recent_files_from, load_settings_from, save_recent_files_to,
+    save_settings_to, MAX_RECENT_FILES,
+};
+use openrecorder_engine::settings::Settings;
+use openrecorder_engine::HotkeyModifiers;
+
+fn temp_file(name: &str) -> PathBuf {
+    // Unique dir per test so parallel tests never share files.
+    let dir = std::env::temp_dir().join(format!(
+        "openrecorder-settings-test-{}-{}",
+        std::process::id(),
+        name
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir.join("data.json")
+}
+
+fn as_json(s: &Settings) -> serde_json::Value {
+    serde_json::to_value(s).unwrap()
+}
+
+/// A fully-populated Settings survives save->load with every persisted
+/// field identical (window geometry is `#[serde(skip)]` — see below).
+#[test]
+fn full_settings_round_trip() {
+    let path = temp_file("roundtrip");
+    let mut s = Settings::default();
+    s.number_of_playbacks = 7;
+    s.playback_speed = 3;
+    s.pause_on_mouse = true;
+    s.block_input_on_playback = true;
+    s.playback_ignore_timeouts = true;
+    s.record_mouse_offsets = true;
+    s.record_relative_mouse_coords = true;
+    s.invert_mouse_buttons = true;
+    s.hide_recording_confirmation = true;
+    s.spy_mode = true;
+    s.standart_toolbar = false;
+    s.abort_play_key = 0x58;
+    s.pause_play_key_mod = HotkeyModifiers::ALT | HotkeyModifiers::SHIFT;
+    s.record_key = 0x46;
+    s.step_by_step_play_key = 0x77;
+
+    save_settings_to(&path, &s).unwrap();
+    let loaded = load_settings_from(&path);
+    // serde_json::Value equality covers every persisted field at once.
+    assert_eq!(as_json(&s), as_json(&loaded));
+}
+
+/// Missing and corrupt files both yield defaults — the C# `Load` swallows
+/// all I/O and parse errors.
+#[test]
+fn missing_and_corrupt_files_yield_defaults() {
+    let missing = temp_file("missing");
+    // temp_file creates the dir but not the file.
+    assert_eq!(as_json(&load_settings_from(&missing)), as_json(&Settings::default()));
+
+    let corrupt = temp_file("corrupt");
+    fs::write(&corrupt, b"{ this is not json").unwrap();
+    assert_eq!(as_json(&load_settings_from(&corrupt)), as_json(&Settings::default()));
+
+    let garbage = temp_file("garbage");
+    fs::write(&garbage, b"\x00\x01\x02binary").unwrap();
+    assert_eq!(as_json(&load_settings_from(&garbage)), as_json(&Settings::default()));
+}
+
+/// Partial JSON merges onto defaults field-by-field (`#[serde(default)]`
+/// on the struct); unknown keys are ignored like the C# reader.
+#[test]
+fn partial_json_merges_with_defaults() {
+    let path = temp_file("partial");
+    fs::write(
+        &path,
+        r#"{
+            "PlaybackSpeed": 9,
+            "PauseOnMouse": true,
+            "AbortPlayKey": 88,
+            "AbortPlayKeyMod": 6,
+            "SomeUnknownFutureKey": "ignored",
+            "WindowTop": 999
+        }"#,
+    )
+    .unwrap();
+    let s = load_settings_from(&path);
+    assert_eq!(s.playback_speed, 9);
+    assert!(s.pause_on_mouse);
+    assert_eq!(s.abort_play_key, 88);
+    assert_eq!(
+        s.abort_play_key_mod,
+        HotkeyModifiers::SHIFT | HotkeyModifiers::CONTROL // raw value 6
+    );
+    // Everything else stays at defaults.
+    assert_eq!(s.number_of_playbacks, Settings::default().number_of_playbacks);
+    assert_eq!(s.pause_play_key, Settings::default().pause_play_key);
+    // Window* keys are not part of the JSON schema — ignored entirely.
+    assert_eq!(s.window_top, -1);
+}
+
+/// `{}` deserializes to pure defaults.
+#[test]
+fn empty_object_yields_defaults() {
+    let path = temp_file("empty");
+    fs::write(&path, b"{}").unwrap();
+    assert_eq!(as_json(&load_settings_from(&path)), as_json(&Settings::default()));
+}
+
+/// The `PausePlayKey == 19 -> P + Ctrl` migration runs on every JSON load
+/// (it was a registry-path quirk in C#; JSON is the only store here).
+#[test]
+fn pause_play_key_19_migration_on_load() {
+    let path = temp_file("migration");
+    fs::write(&path, br#"{"PausePlayKey":19,"PausePlayKeyMod":0}"#).unwrap();
+    let s = load_settings_from(&path);
+    assert_eq!(s.pause_play_key, 0x50); // P
+    assert_eq!(s.pause_play_key_mod, HotkeyModifiers::CONTROL);
+    // Non-19 values pass through untouched.
+    fs::write(&path, br#"{"PausePlayKey":80,"PausePlayKeyMod":0}"#).unwrap();
+    let s = load_settings_from(&path);
+    assert_eq!(s.pause_play_key, 80);
+    assert_eq!(s.pause_play_key_mod, HotkeyModifiers::NONE);
+}
+
+/// Window geometry is never written to or read from JSON (matches C#
+/// `SettingsData`, which has no Window* properties).
+#[test]
+fn window_geometry_not_persisted() {
+    let path = temp_file("geometry");
+    let mut s = Settings::default();
+    s.window_top = 111;
+    s.window_left = 222;
+    s.window_width = 333;
+    s.window_height = 444;
+    save_settings_to(&path, &s).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    for key in ["WindowTop", "WindowLeft", "WindowWidth", "WindowHeight"] {
+        assert!(!text.contains(key), "{key} leaked into JSON: {text}");
+    }
+    let loaded = load_settings_from(&path);
+    assert_eq!(loaded.window_top, -1);
+    assert_eq!(loaded.window_left, -1);
+    assert_eq!(loaded.window_width, -1);
+    assert_eq!(loaded.window_height, -1);
+}
+
+/// Recent files: JSON round-trip, over-cap truncation to
+/// `MAX_RECENT_FILES`, and the `add_recent_file` swap-to-front quirk
+/// (NOT a true MRU — present entries swap slots 0 and idx).
+#[test]
+fn recent_files_round_trip_and_quirks() {
+    let path = temp_file("recent");
+    assert!(load_recent_files_from(&path).is_empty());
+
+    let files: Vec<String> = (0..MAX_RECENT_FILES + 2)
+        .map(|i| format!("/tmp/m{i}.mcr"))
+        .collect();
+    save_recent_files_to(&path, &files).unwrap();
+    let loaded = load_recent_files_from(&path);
+    assert_eq!(loaded.len(), MAX_RECENT_FILES);
+    assert_eq!(loaded[0], "/tmp/m0.mcr");
+
+    // Swap quirk at the file level: load, record an existing mid-list
+    // entry, save, reload.
+    let mut files = load_recent_files_from(&path);
+    add_recent_file(&mut files, "/tmp/m2.mcr"); // was at index 2 -> swaps with index 0
+    save_recent_files_to(&path, &files).unwrap();
+    let reloaded = load_recent_files_from(&path);
+    assert_eq!(reloaded[0], "/tmp/m2.mcr");
+    assert_eq!(reloaded[2], "/tmp/m0.mcr"); // swapped, not moved
+
+    // New path on a full list drops the last entry and inserts at 0.
+    let mut files = load_recent_files_from(&path);
+    add_recent_file(&mut files, "/tmp/new.mcr");
+    save_recent_files_to(&path, &files).unwrap();
+    let reloaded = load_recent_files_from(&path);
+    assert_eq!(reloaded[0], "/tmp/new.mcr");
+    assert_eq!(reloaded.len(), MAX_RECENT_FILES);
+    assert!(!reloaded.contains(&"/tmp/m4.mcr".to_string()));
+
+    // Corrupt recent file -> empty list.
+    fs::write(&path, b"not json").unwrap();
+    assert!(load_recent_files_from(&path).is_empty());
+}
+
+/// `serde` field names are PascalCase matching the C# `SettingsData`
+/// JSON store, including the preserved `StandartToolbar` typo.
+#[test]
+fn json_field_names_match_csharp_settingsdata() {
+    let path = temp_file("names");
+    save_settings_to(&path, &Settings::default()).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    for key in [
+        "\"NumberOfPlaybacks\"",
+        "\"PlaybackSpeed\"",
+        "\"PauseOnMouse\"",
+        "\"BlockInputOnPlayback\"",
+        "\"PlaybackIgnoreTimeouts\"",
+        "\"EnableKeyboardRecording\"",
+        "\"RecordMouseOffsets\"",
+        "\"RecordRelativeMouseCoords\"",
+        "\"InvertMouseButtons\"",
+        "\"HideRecordingConfirmation\"",
+        "\"AbortPlayKey\"",
+        "\"AbortPlayKeyMod\"",
+        "\"PausePlayKeyMod\"",
+        "\"RecordKeyMod\"",
+        "\"StepByStepPlayKeyMod\"",
+        "\"StepByStepPlayKey\"",
+        "\"AbortRecKey\"",
+        "\"AbortRecKeyMod\"",
+        "\"StandartToolbar\"",
+        "\"InsertToolbar\"",
+        "\"CheckForUpdates\"",
+        "\"SpyMode\"",
+        "\"AutoPlayShellOpen\"",
+    ] {
+        assert!(text.contains(key), "missing {key} in {text}");
+    }
+}

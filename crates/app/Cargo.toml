@@ -1,0 +1,22 @@
+[package]
+name = "openrecorder-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "openrecorder_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "openrecorder-compile"
+path = "src/bin/openrecorder-compile.rs"
+
+[[bin]]
+name = "openrecorder-run"
+path = "src/bin/openrecorder-run.rs"
+
+[dependencies]
+openrecorder-engine = { path = "../engine" }
+anyhow.workspace = true
+thiserror.workspace = true

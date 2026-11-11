@@ -425,6 +425,9 @@ impl MacroCommand for FindPixelCommand {
     fn kind(&self) -> CommandKind {
         CommandKind::FindPixel
     }
+    fn screen_search(&self) -> bool {
+        true
+    }
 }
 
 /// `FindImageCommand` — payload is base64-encoded image bytes (BMP on
@@ -496,6 +499,9 @@ impl MacroCommand for FindImageCommand {
     }
     fn kind(&self) -> CommandKind {
         CommandKind::FindImage
+    }
+    fn screen_search(&self) -> bool {
+        true
     }
 }
 
@@ -893,6 +899,7 @@ mod tests {
         let labels = HashMap::new();
         let mut repeaters: Vec<RepeatState> = Vec::new();
         let settings = Settings::default();
+        let (own_kind, own_mouse_event_code) = crate::command::probe(&commands, 0);
         let mut cx = CommandContext {
             index: 0,
             commands: &commands,
@@ -901,6 +908,8 @@ mod tests {
             host,
             playback,
             settings: &settings,
+            own_kind,
+            own_mouse_event_code,
         };
         let _ = cmd.process(&mut cx);
     }

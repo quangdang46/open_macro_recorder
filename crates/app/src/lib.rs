@@ -1,0 +1,349 @@
+//! Compile-to-EXE (internal notes.md E5, option (a)) — a Rust-built runner
+//! template replaces the original `extp.etl` .NET assembly.
+//!
+//! Layout of a compiled exe, appended after the `openrecorder-run` template
+//! bytes (self-extracting, our own design — the original patched a
+//! `MacroRecorder.MacroText.txt` embedded resource with Mono.Cecil, which has
+//! no Rust equivalent):
+//!
+//! ```text
+//! <openrecorder-run executable bytes>
+//! PAYLOAD_MAGIC
+//! u64 LE payload length
+//! <payload: serialize_with_trailer() output — command lines + trailer>
+//! ```
+//!
+//! [`compile_macro`] is the `CompileMacro.cs` port (30-command trial cap
+//! included — the Rust port has no licence check, so the cap always applies,
+//! matching the C# unlicensed/stub path). [`play_payload`] is the
+//! `MacroRunner/Program.cs` port: split the trailer, parse the commands,
+//! play headless through [`PlaybackEngine`] + [`HeadlessHost`].
+
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use openrecorder_engine as eng;
+
+/// Separator between the runner template bytes and the appended payload.
+/// Chosen to be vanishingly unlikely inside a binary or `.mcr` text; the
+/// extractor validates the length trailer and requires the payload to end
+/// exactly at EOF, so accidental in-file occurrences are rejected.
+pub const PAYLOAD_MAGIC: &[u8] = b"\n-- openrecorder-rs compiled macro payload v1 --\n";
+
+/// Byte length of the little-endian u64 payload length following the magic.
+const PAYLOAD_LEN_SIZE: usize = 8;
+
+/// Trial-build command cap — `CompileMacro.cs:37-42` truncates to the first
+/// 30 commands when unlicensed. The Rust port has no licence system, so the
+/// cap applies unconditionally (documented in internal notes.md E5).
+pub const TRIAL_COMMAND_LIMIT: usize = 30;
+
+/// C# `MessageBox` text for the trial cap, surfaced on stderr instead.
+pub const TRIAL_LIMIT_MESSAGE: &str =
+    "Only the first 30 commands will be compiled in the trial version.";
+
+/// What [`compile_macro`] did — mirrors the information the C# `Compile`
+/// method surfaces through dialogs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompileReport {
+    /// Commands in the source `.mcr`.
+    pub total_commands: usize,
+    /// Commands actually embedded (after the trial cap).
+    pub compiled_commands: usize,
+    /// Whether the 30-command trial cap truncated the macro.
+    pub truncated: bool,
+}
+
+/// `template_bytes + PAYLOAD_MAGIC + u64 LE len + payload`.
+pub fn append_payload(template: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(template.len() + PAYLOAD_MAGIC.len() + PAYLOAD_LEN_SIZE + payload.len());
+    out.extend_from_slice(template);
+    out.extend_from_slice(PAYLOAD_MAGIC);
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Recover the appended payload from compiled-exe bytes. Tries every magic
+/// occurrence from the end backwards and accepts the first whose length
+/// field lands exactly on EOF — this skips the magic constant embedded in
+/// the runner's own `.rodata` and tolerates the string appearing inside the
+/// payload itself.
+pub fn extract_embedded_payload(bytes: &[u8]) -> Option<&[u8]> {
+    let mut search_from = bytes.len();
+    while let Some(pos) = find_magic(&bytes[..search_from]) {
+        let len_off = pos + PAYLOAD_MAGIC.len();
+        if len_off + PAYLOAD_LEN_SIZE <= bytes.len() {
+            let payload_len =
+                u64::from_le_bytes(bytes[len_off..len_off + PAYLOAD_LEN_SIZE].try_into().ok()?)
+                    as usize;
+            let start = len_off + PAYLOAD_LEN_SIZE;
+            if start.checked_add(payload_len) == Some(bytes.len()) {
+                return Some(&bytes[start..]);
+            }
+        }
+        // This occurrence didn't validate — keep looking earlier ones.
+        search_from = pos;
+    }
+    None
+}
+
+fn find_magic(haystack: &[u8]) -> Option<usize> {
+    haystack
+        .windows(PAYLOAD_MAGIC.len())
+        .rposition(|w| w == PAYLOAD_MAGIC)
+}
+
+/// Interpret raw file bytes as a runnable payload: compiled exe -> extract
+/// the appended section; anything else -> the bytes ARE the payload text
+/// (a `.mcrpack` / plain `.mcr`).
+pub fn payload_from_bytes(bytes: &[u8]) -> Result<String> {
+    if let Some(payload) = extract_embedded_payload(bytes) {
+        return String::from_utf8(payload.to_vec()).context("embedded payload is not valid UTF-8");
+    }
+    String::from_utf8(bytes.to_vec()).context("payload file is not valid UTF-8")
+}
+
+/// Tolerant per-line parse — the `MacroRunner/Program.cs` contract
+/// (`CreateFromCommandString` per line, `null` results skipped). Malformed
+/// lines are dropped instead of aborting the whole macro.
+pub fn parse_commands_tolerant(text: &str) -> Vec<eng::SharedCommand> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(cmds) = eng::mcr::parse_commands(line) {
+            out.extend(cmds);
+        }
+    }
+    out
+}
+
+/// Compile `input.mcr` into a standalone exe: parse the commands, serialize
+/// them with the settings trailer ([`eng::serialize_with_trailer`] — the
+/// `CompileMacro.cs` resource layout), and append the payload to the
+/// `openrecorder-run` template binary.
+///
+/// The Rust port has no licence check, so the 30-command trial cap always
+/// applies ([`TRIAL_COMMAND_LIMIT`]); the truncation is reported via
+/// [`CompileReport::truncated`] for the CLI to surface.
+pub fn compile_macro(
+    input: &Path,
+    output: &Path,
+    runner_template: &Path,
+    settings: &eng::CompiledExeSettings,
+) -> Result<CompileReport> {
+    let text = std::fs::read_to_string(input)
+        .with_context(|| format!("cannot read {}", input.display()))?;
+    let mut commands = parse_commands_tolerant(&text);
+
+    let total_commands = commands.len();
+    let truncated = total_commands > TRIAL_COMMAND_LIMIT;
+    if truncated {
+        commands.truncate(TRIAL_COMMAND_LIMIT);
+    }
+
+    let payload = eng::serialize_with_trailer(&commands, settings);
+    let template = std::fs::read(runner_template).with_context(|| {
+        format!(
+            "cannot read runner template {} — build the `openrecorder-run` binary first \
+             or pass --runner",
+            runner_template.display()
+        )
+    })?;
+    let exe = append_payload(&template, payload.as_bytes());
+    std::fs::write(output, &exe).with_context(|| format!("cannot write {}", output.display()))?;
+    // The output must be directly executable (the C# `asm.Write(fileName)`
+    // produces a runnable .exe; on Unix the template's mode isn't carried
+    // over by `fs::write`, which creates 0644).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("cannot chmod {}", output.display()))?;
+    }
+
+    Ok(CompileReport {
+        total_commands,
+        compiled_commands: commands.len(),
+        truncated,
+    })
+}
+
+/// Apply a parsed trailer to persisted [`eng::Settings`] — the
+/// `MacroRunner/Program.cs` `ApplySettings` port (the `*mod` keys are
+/// handled by [`eng::parse_compiled_exe_trailer`] itself).
+fn apply_trailer(settings: &mut eng::Settings, trailer: &eng::CompiledExeSettings) {
+    settings.abort_play_key = trailer.abort_play_key;
+    settings.abort_play_key_mod = trailer.abort_play_key_mod;
+    settings.pause_play_key = trailer.pause_play_key;
+    settings.pause_play_key_mod = trailer.pause_play_key_mod;
+    settings.hide_play_wnd = trailer.hide_play_wnd;
+    settings.block_input_on_playback = trailer.block_input_on_playback;
+}
+
+/// `MacroRunner/Program.cs` port: split the settings trailer, parse the
+/// command lines, play headless via `PlaybackEngine` + `HeadlessHost`, and
+/// block until `PlaybackEvent::Finished`. Returns the process exit code
+/// (0 on completion, 1 on an empty/unusable macro — same as the C#).
+pub fn play_payload(payload: &str) -> i32 {
+    let (macro_text, trailer) = eng::extract_compiled_exe_trailer(payload);
+
+    // C# `Settings.Load()` then `ApplySettings(trailer)`.
+    let mut settings = eng::load_settings();
+    if let Some(t) = &trailer {
+        apply_trailer(&mut settings, t);
+    }
+
+    let commands = parse_commands_tolerant(&macro_text);
+    if commands.is_empty() {
+        eprintln!("Empty macro.");
+        return 1;
+    }
+
+    // C# `host.IsStoppedFunc = () => engine.IsStopped`: the playback proxy
+    // already ORs the engine stop flag, so a constant-false predicate gives
+    // identical `is_stopped` semantics.
+    let mut playback_host = eng::HeadlessHost::new();
+    playback_host.set_is_stopped_func(|| false);
+
+    let engine = eng::PlaybackEngine::new(
+        Box::new(eng::HeadlessHost::new()),
+        Box::new(playback_host),
+        settings,
+    );
+    engine.load_commands(commands);
+
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    engine.add_event_handler(move |event| {
+        if matches!(event, eng::PlaybackEvent::Finished { .. }) {
+            let _ = tx.send(());
+        }
+    });
+    engine.start();
+    let _ = rx.recv();
+    0
+}
+
+/// Read `path` and return the runnable payload text — used by
+/// `openrecorder-run <file>` for `.mcrpack` payloads and for inspecting a
+/// compiled exe's embedded section.
+pub fn read_payload_file(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    payload_from_bytes(&bytes)
+}
+
+/// Locate the `openrecorder-run` template next to the running executable —
+/// the analogue of the C# `Path.Combine(AppContext.BaseDirectory, "extp.etl")`
+/// lookup. `.exe` suffix on Windows.
+pub fn default_runner_template() -> Option<std::path::PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let name = if cfg!(windows) {
+        "openrecorder-run.exe"
+    } else {
+        "openrecorder-run"
+    };
+    let candidate = dir.join(name);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Guard for CLI use: reject obviously wrong invocations early.
+pub fn ensure_output_differs(input: &Path, output: &Path) -> Result<()> {
+    if input == output {
+        bail!("input and output paths are identical: {}", input.display());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_extract_round_trip() {
+        let payload = b"DELAY : 10\nabortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=1";
+        let exe = append_payload(b"FAKE-RUNNER-BYTES", payload);
+        assert_eq!(extract_embedded_payload(&exe), Some(&payload[..]));
+    }
+
+    #[test]
+    fn extract_rejects_non_exe_and_bad_lengths() {
+        assert_eq!(extract_embedded_payload(b"plain text payload"), None);
+        // Magic present but length doesn't land on EOF.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(b"runner");
+        bad.extend_from_slice(PAYLOAD_MAGIC);
+        bad.extend_from_slice(&999u64.to_le_bytes());
+        bad.extend_from_slice(b"short");
+        assert_eq!(extract_embedded_payload(&bad), None);
+        // Truncated header.
+        let mut trunc = b"runner".to_vec();
+        trunc.extend_from_slice(&PAYLOAD_MAGIC[..PAYLOAD_MAGIC.len() - 1]);
+        assert_eq!(extract_embedded_payload(&trunc), None);
+    }
+
+    #[test]
+    fn extract_skips_magic_inside_payload() {
+        // Payload itself contains the magic string; the LAST valid
+        // occurrence (the real trailer) must win... actually the appended
+        // magic comes after the payload, so rposition finds it first.
+        let mut payload = b"COMMENT : hi\n".to_vec();
+        payload.extend_from_slice(PAYLOAD_MAGIC);
+        payload.extend_from_slice(b"not a length");
+        let exe = append_payload(b"RUNNER", &payload);
+        assert_eq!(extract_embedded_payload(&exe), Some(&payload[..]));
+    }
+
+    #[test]
+    fn payload_from_bytes_falls_back_to_raw_text() {
+        let text = "DELAY : 5\nabortkey=1;abortkeymod=0;pausekey=2;pausekeymod=0;hideplaybox=0;blockinput=0";
+        assert_eq!(payload_from_bytes(text.as_bytes()).unwrap(), text);
+    }
+
+    #[test]
+    fn parse_commands_tolerant_skips_bad_lines() {
+        let cmds = parse_commands_tolerant("DELAY : 5\nNOT A COMMAND\nENDIF\n\n");
+        assert_eq!(cmds.len(), 2);
+    }
+
+    #[test]
+    fn compile_macro_truncates_at_trial_cap() {
+        let tmp = std::env::temp_dir().join(format!("or_compile_test_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mcr = tmp.join("many.mcr");
+        let runner = tmp.join("runner-fake");
+        let exe = tmp.join("many.exe");
+        let mut text = String::new();
+        for _ in 0..TRIAL_COMMAND_LIMIT + 5 {
+            text.push_str("DELAY : 1\n");
+        }
+        std::fs::write(&mcr, &text).unwrap();
+        std::fs::write(&runner, b"FAKE-RUNNER").unwrap();
+
+        let report =
+            compile_macro(&mcr, &exe, &runner, &eng::CompiledExeSettings::default()).unwrap();
+        assert_eq!(report.total_commands, TRIAL_COMMAND_LIMIT + 5);
+        assert_eq!(report.compiled_commands, TRIAL_COMMAND_LIMIT);
+        assert!(report.truncated);
+
+        let exe_bytes = std::fs::read(&exe).unwrap();
+        let payload =
+            String::from_utf8(extract_embedded_payload(&exe_bytes).unwrap().to_vec()).unwrap();
+        assert_eq!(payload.matches("DELAY : 1").count(), TRIAL_COMMAND_LIMIT);
+        assert!(payload.contains("abortkey="));
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn play_payload_runs_headless_to_completion() {
+        // Tiny macro: two delays + comment + trailer. Exercises the whole
+        // MacroRunner path (trailer split, tolerant parse, engine finish).
+        let payload = "DELAY : 5\nCOMMENT : hi\nDELAY : 5\n\
+                       abortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
+        assert_eq!(play_payload(payload), 0);
+        assert_eq!(play_payload(""), 1);
+        assert_eq!(play_payload("   \n  "), 1);
+    }
+}

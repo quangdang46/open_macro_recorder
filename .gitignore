@@ -3,3 +3,4 @@ target/
 
 # bv (beads viewer) local config and caches
 .bv/
+.DS_Store

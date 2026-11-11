@@ -63,7 +63,7 @@ use std::time::Duration;
 
 use crate::collection::MacroCommandsCollection;
 use crate::command::{
-    hotkey_string, pause_execution, CommandContext, CommandKind, RepeatState, SharedCommand,
+    hotkey_string, pause_execution, CommandContext, RepeatState, SharedCommand,
 };
 use crate::host::{PlaybackHost, PlatformHost};
 use crate::primitives::KeyboardEventType;
@@ -609,18 +609,15 @@ fn worker_main(this: Arc<Shared>) {
             // PauseExecution(300) — C# passes no playback host, so the delay
             // itself does NOT check the stop flag.
             if first_screen_cmd {
-                let kind = loaded
+                // C# checks concrete command types here — `screen_search()`
+                // is the trait-level equivalent (the IF screen commands all
+                // report kind()==If for flow bookkeeping).
+                let is_screen = loaded
                     .commands
                     .get(curr)
-                    .and_then(|c| c.lock().ok().map(|g| g.kind()))
-                    .unwrap_or(CommandKind::Other);
-                if matches!(
-                    kind,
-                    CommandKind::FindPixel
-                        | CommandKind::FindImage
-                        | CommandKind::IfPixelColor
-                        | CommandKind::IfImage
-                ) {
+                    .and_then(|c| c.lock().ok().map(|g| g.screen_search()))
+                    .unwrap_or(false);
+                if is_screen {
                     first_screen_cmd = false;
                     pause_execution(300, 0, None);
                 }
@@ -653,6 +650,8 @@ fn worker_main(this: Arc<Shared>) {
                 match cmd.as_mut() {
                     Some(cmd) => {
                         let cmd_name = cmd.command_name();
+                        let own_kind = cmd.kind();
+                        let own_mouse_event_code = cmd.mouse_event_code();
                         let mut ctx = CommandContext {
                             index: curr,
                             commands: loaded.commands.as_slice(),
@@ -661,6 +660,8 @@ fn worker_main(this: Arc<Shared>) {
                             host: &*this.host,
                             playback: &mut playback,
                             settings: &settings,
+                            own_kind,
+                            own_mouse_event_code,
                         };
                         match catch_unwind(AssertUnwindSafe(|| cmd.process(&mut ctx))) {
                             Ok(jump) => Ok(jump),
@@ -775,8 +776,29 @@ impl PlaybackEngine {
         playback: Box<dyn PlaybackHost>,
         settings: Settings,
     ) -> Self {
+        Self::build(Arc::from(host), playback, settings)
+    }
+
+    /// [`PlaybackEngine::new`] variant taking an already-shared host — the
+    /// hotkey macro launcher registers its hotkeys through the same
+    /// backend instance the engine plays through (the macOS backend keeps
+    /// per-instance hotkey dispatch state, so two `MacosHost`s would not
+    /// share registrations).
+    pub fn new_shared(
+        host: Arc<dyn PlatformHost>,
+        playback: Box<dyn PlaybackHost>,
+        settings: Settings,
+    ) -> Self {
+        Self::build(host, playback, settings)
+    }
+
+    fn build(
+        host: Arc<dyn PlatformHost>,
+        playback: Box<dyn PlaybackHost>,
+        settings: Settings,
+    ) -> Self {
         let shared = Arc::new(Shared {
-            host: Arc::from(host),
+            host,
             playback: Mutex::new(playback),
             settings: Mutex::new(settings),
             loaded: Mutex::new(None),

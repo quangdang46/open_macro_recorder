@@ -220,6 +220,14 @@ impl MacroCommand for DelayCommand {
         true
     }
 
+    fn delay_milliseconds(&self) -> Option<i32> {
+        Some(self.pause_in_milliseconds)
+    }
+
+    fn set_delay_milliseconds(&mut self, milliseconds: i32) {
+        self.pause_in_milliseconds = milliseconds;
+    }
+
     fn to_line(&self) -> String {
         let mut s = format!("DELAY : {}", self.pause_in_milliseconds);
         if self.randomize {
@@ -397,6 +405,15 @@ impl MacroCommand for MouseCommand {
 
     fn mouse_event_code(&self) -> Option<MouseEventCodes> {
         Some(self.mouse_event_code)
+    }
+
+    fn shift_coordinates(&mut self, dx: i32, dy: i32) {
+        // C# BulkEditCoordsViaPrompt skips RelativeToCurrentMousePosition.
+        if self.coordinates_mode == CoordinatesMode::RelativeToCurrentMousePosition {
+            return;
+        }
+        self.mouse_x += dx;
+        self.mouse_y += dy;
     }
 }
 
@@ -811,6 +828,7 @@ mod tests {
     ) -> Option<usize> {
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
+        let (own_kind, own_mouse_event_code) = crate::command::probe(commands, index);
         let mut cx = CommandContext {
             index,
             commands,
@@ -819,6 +837,8 @@ mod tests {
             host,
             playback,
             settings,
+            own_kind,
+            own_mouse_event_code,
         };
         cmd.process(&mut cx)
     }

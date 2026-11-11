@@ -417,6 +417,9 @@ impl MacroCommand for IfPixelColorCommand {
     fn kind(&self) -> CommandKind {
         CommandKind::If
     }
+    fn screen_search(&self) -> bool {
+        true
+    }
 }
 
 // ---------- IF PIXEL FOUND ----------
@@ -464,6 +467,9 @@ impl MacroCommand for IfPixelFoundCommand {
     }
     fn kind(&self) -> CommandKind {
         CommandKind::If
+    }
+    fn screen_search(&self) -> bool {
+        true
     }
 }
 
@@ -535,6 +541,9 @@ impl MacroCommand for IfImageCommand {
     }
     fn kind(&self) -> CommandKind {
         CommandKind::If
+    }
+    fn screen_search(&self) -> bool {
+        true
     }
 }
 
@@ -686,6 +695,7 @@ mod tests {
         f: impl FnOnce(&mut CommandContext) -> Option<usize>,
     ) -> Option<usize> {
         let (cmds, labels, repeaters, host, playback, settings) = parts;
+        let (own_kind, own_mouse_event_code) = crate::command::probe(cmds, index);
         let mut cx = CommandContext {
             index,
             commands: cmds,
@@ -694,6 +704,8 @@ mod tests {
             host,
             playback,
             settings,
+            own_kind,
+            own_mouse_event_code,
         };
         f(&mut cx)
     }

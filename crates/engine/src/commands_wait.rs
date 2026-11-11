@@ -463,7 +463,7 @@ impl MacroCommand for WaitForCursorCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::SharedCommand;
+    use crate::command::{probe, SharedCommand};
     use crate::host::InputWatch;
     use crate::settings::Settings;
     use std::cell::Cell;
@@ -627,6 +627,7 @@ mod tests {
         }
 
         fn ctx(&mut self) -> CommandContext<'_> {
+            let (own_kind, own_mouse_event_code) = probe(&self.commands, 2);
             CommandContext {
                 index: 2,
                 commands: &self.commands,
@@ -635,6 +636,8 @@ mod tests {
                 host: &self.host,
                 playback: &mut self.playback,
                 settings: &self.settings,
+                own_kind,
+                own_mouse_event_code,
             }
         }
     }

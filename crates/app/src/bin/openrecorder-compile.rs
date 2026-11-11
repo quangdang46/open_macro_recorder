@@ -1,0 +1,148 @@
+//! `openrecorder-compile` — compile a `.mcr` into a standalone exe
+//! (internal notes.md E5). Port of the `CompileMacro.cs` CLI surface:
+//!
+//! ```text
+//! openrecorder-compile <input.mcr> -o <output.exe>
+//!     [--runner <path/to/openrecorder-run>]
+//!     [--abortkey <vk|name>] [--abortkeymod <0-15>]
+//!     [--pausekey <vk|name>] [--pausekeymod <0-15>]
+//!     [--hideplaybox] [--blockinput]
+//! ```
+//!
+//! Key arguments accept a Windows VK code or a key name understood by
+//! `vk_by_key_name` (e.g. `--abortkey Q --abortkeymod 2`). Defaults come
+//! from `CompiledExeSettings::default()` (Q+Ctrl abort, P+Ctrl pause).
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{bail, Context, Result};
+use openrecorder_app as app;
+use openrecorder_engine as eng;
+
+struct Args {
+    input: PathBuf,
+    output: Option<PathBuf>,
+    runner: Option<PathBuf>,
+    settings: eng::CompiledExeSettings,
+}
+
+const USAGE: &str = "usage: openrecorder-compile <input.mcr> -o <output.exe> \
+     [--runner <path>] [--abortkey <vk|name>] [--abortkeymod <n>] \
+     [--pausekey <vk|name>] [--pausekeymod <n>] [--hideplaybox] [--blockinput]";
+
+fn parse_key(value: &str) -> Result<i32> {
+    if let Ok(vk) = value.parse::<i32>() {
+        return Ok(vk);
+    }
+    let vk = eng::vk_by_key_name(value);
+    if vk != 0 {
+        return Ok(vk);
+    }
+    bail!("unrecognised key `{value}` — pass a VK code or a key name")
+}
+
+fn parse_mod(value: &str) -> Result<u8> {
+    let v: u8 = value
+        .parse()
+        .with_context(|| format!("--*mod expects a HotkeyModifiers bitmask 0-15, got `{value}`"))?;
+    if v > 15 {
+        bail!("--*mod expects a HotkeyModifiers bitmask 0-15, got {v}");
+    }
+    Ok(v)
+}
+
+fn parse_args() -> Result<Args> {
+    let mut args = Args {
+        input: PathBuf::new(),
+        output: None,
+        runner: None,
+        settings: eng::CompiledExeSettings::default(),
+    };
+    let mut iter = std::env::args().skip(1);
+    let mut positional: Vec<String> = Vec::new();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-o" | "--output" => {
+                args.output = Some(PathBuf::from(iter.next().context("-o requires a path")?));
+            }
+            "--runner" => {
+                args.runner = Some(PathBuf::from(
+                    iter.next().context("--runner requires a path")?,
+                ));
+            }
+            "--abortkey" => {
+                args.settings.abort_play_key =
+                    parse_key(&iter.next().context("--abortkey requires a value")?)?;
+            }
+            "--abortkeymod" => {
+                args.settings.abort_play_key_mod = eng::HotkeyModifiers(parse_mod(
+                    &iter.next().context("--abortkeymod requires a value")?,
+                )?);
+            }
+            "--pausekey" => {
+                args.settings.pause_play_key =
+                    parse_key(&iter.next().context("--pausekey requires a value")?)?;
+            }
+            "--pausekeymod" => {
+                args.settings.pause_play_key_mod = eng::HotkeyModifiers(parse_mod(
+                    &iter.next().context("--pausekeymod requires a value")?,
+                )?);
+            }
+            "--hideplaybox" => args.settings.hide_play_wnd = true,
+            "--blockinput" => args.settings.block_input_on_playback = true,
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            _ if arg.starts_with('-') => bail!("unknown option `{arg}`\n{USAGE}"),
+            _ => positional.push(arg),
+        }
+    }
+    if positional.len() != 1 {
+        bail!("{USAGE}");
+    }
+    args.input = PathBuf::from(&positional[0]);
+    let output = args
+        .output
+        .clone()
+        .context("missing -o <output.exe>\n{USAGE}")?;
+    args.output = Some(output);
+    Ok(args)
+}
+
+fn run() -> Result<()> {
+    let args = parse_args()?;
+    let input = args.input;
+    let output = args.output.expect("checked in parse_args");
+    app::ensure_output_differs(&input, &output)?;
+
+    let runner = match &args.runner {
+        Some(p) => p.clone(),
+        None => app::default_runner_template().context(
+            "cannot find `openrecorder-run` next to this executable — \
+             pass --runner <path> or build the workspace",
+        )?,
+    };
+
+    let report = app::compile_macro(&input, &output, &runner, &args.settings)?;
+    if report.truncated {
+        eprintln!("{}", app::TRIAL_LIMIT_MESSAGE);
+    }
+    println!(
+        "Build successful: {} command(s) compiled to {}",
+        report.compiled_commands,
+        output.display()
+    );
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("openrecorder-compile: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
