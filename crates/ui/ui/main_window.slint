@@ -538,7 +538,9 @@ export component MainWindow inherits Window {
                     MenuItem { title: "\"IF Pixel Color Equals\" command..."; activated => { root.insert-command("IfPixelColorCommand"); } }
                     MenuItem { title: "\"IF Pixel Found\" command...."; activated => { root.insert-command("IfPixelFoundCommand"); } }
                 }
-                MenuSeparator {}
+                // NOTE: no separator here — the clone drops the plain
+                // ToolStripSeparator that followed "Image commands" in the
+                // source menu (CloneDropDownItems skips non-clonable items).
                 MenuItem { title: "\"Shutdown/Reboot/Logoff\" command"; activated => { root.insert-command("ShutdownCommand"); } }
                 MenuItem { title: "\"Connect to Dial-up/VPN\" command..."; activated => { root.insert-command("RASCommand"); } }
                 MenuItem { title: "\"Message box\" command..."; activated => { root.insert-command("MessageBoxCommand"); } }
