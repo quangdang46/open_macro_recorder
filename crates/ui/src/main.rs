@@ -173,6 +173,38 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // holds a `Weak`, so dropping the handle here would close the strip.
     let record_strip_weak = record_strip.as_ref().map(|s| s.as_weak());
 
+    // Playback strip (PlaybackForm port): the borderless topmost strip
+    // shown while `RecorderApp::playback_strip_visible()` — pause/resume,
+    // stop and close wired to the same paths the playback hotkeys use.
+    let playback_strip = match ui::PlaybackStrip::new() {
+        Ok(strip) => {
+            let (pause_tip, stop_tip) = ui::strips::playback_button_tips(&recorder.settings());
+            strip.set_pause_tip(pause_tip.into());
+            strip.set_stop_tip(stop_tip.into());
+            {
+                let recorder = recorder.clone();
+                strip.on_pause_resume(move || recorder.play_pause_toggle());
+            }
+            {
+                let recorder = recorder.clone();
+                strip.on_stop(move || recorder.play_stop());
+            }
+            {
+                let recorder = recorder.clone();
+                strip.on_close_strip(move || recorder.playback_strip_close());
+            }
+            // C# chrome: FormBorderStyle.None + TopMost + no taskbar.
+            ui::strips::install_strip_chrome(strip.window());
+            let _ = strip.hide();
+            Some(strip)
+        }
+        Err(e) => {
+            eprintln!("openrecorder: cannot create playback strip: {e}");
+            None
+        }
+    };
+    let playback_strip_weak = playback_strip.as_ref().map(|s| s.as_weak());
+
     let window = match ui::MainWindow::new() {
         Ok(w) => w,
         Err(e) => {
@@ -261,6 +293,8 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let mut window_visible: Option<bool> = None;
         let mut strip_shown = false;
         let mut strip_paused: Option<bool> = None;
+        let mut playback_strip_shown = false;
+        let mut playback_state_pushed: Option<ui::strips::PlaybackStripState> = None;
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, SHELL_TICK, move || {
             let Some(win) = weak.upgrade() else { return };
@@ -358,6 +392,61 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         if let Some(strip) = weak.upgrade() {
                             strip
                                 .set_pause_text(recorder.record_state().pause_button_text().into());
+                        }
+                    }
+                }
+            }
+
+            // Playback strip (PlaybackForm): show while
+            // `playback_strip_visible()` (engine state + HidePlayWnd +
+            // autoclose/dismissed gates); push the whole
+            // `PlaybackStripState` only when it changed — engine events
+            // arrive on the worker thread, so the 50 ms tick is the
+            // marshalling point (same as the record strip).
+            if let Some(weak) = &playback_strip_weak {
+                let want = recorder.playback_strip_visible();
+                if want != playback_strip_shown {
+                    playback_strip_shown = want;
+                    playback_state_pushed = None;
+                    if let Some(strip) = weak.upgrade() {
+                        if want {
+                            // PlaybackForm placement: top of the working
+                            // area, or its right edge when
+                            // PlayRecFormsOnTheRight. `PlatformHost`
+                            // exposes no working-area rect, so the full
+                            // screen size stands in for both the origin
+                            // and the width basis (same documented
+                            // approximation as the record strip).
+                            let s = recorder.settings();
+                            let w = recorder.host().screen_width();
+                            let (x, y) = ui::strips::playback_strip_origin(
+                                0,
+                                0,
+                                w,
+                                s.play_rec_forms_on_the_right,
+                            );
+                            strip
+                                .window()
+                                .set_position(slint::PhysicalPosition::new(x, y));
+                            let _ = strip.show();
+                        } else {
+                            let _ = strip.hide();
+                        }
+                    }
+                }
+                if want {
+                    let state = recorder.playback_state();
+                    if playback_state_pushed.as_ref() != Some(&state) {
+                        playback_state_pushed = Some(state.clone());
+                        if let Some(strip) = weak.upgrade() {
+                            strip.set_status_text(state.status_text.as_str().into());
+                            strip.set_progress_value(state.progress_value);
+                            strip.set_play_count(state.play_count.as_str().into());
+                            strip.set_paused(state.paused);
+                            strip.set_finished(state.finished);
+                            strip.set_pause_enabled(state.pause_enabled);
+                            strip.set_abort_enabled(state.abort_enabled);
+                            strip.set_exit_enabled(state.exit_enabled);
                         }
                     }
                 }

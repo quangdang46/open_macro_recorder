@@ -335,6 +335,10 @@ pub(crate) struct Inner {
     /// `AutoCloseAfterPlayback` for `PlayMode::Current` /
     /// `PlayAllThenRecord`.
     close_playback_strip: AtomicBool,
+    /// The strip's Close button was clicked — the C# `FormClosed` disposes
+    /// the form, so it must stay hidden even though the `Finished` event
+    /// re-asserts `PlaybackStripState::visible`. Reset by `start_playback`.
+    playback_strip_dismissed: AtomicBool,
     last_record_merge: Mutex<Option<RecordMergeInfo>>,
     last_playback_result: Mutex<Option<PlaybackResult>>,
     /// Last hotkey-registration failure (`RegisterHotkeyWarn`).
@@ -998,6 +1002,7 @@ impl Inner {
         *lock(&self.engine) = Some(Arc::clone(&engine));
         *lock(&self.last_playback_result) = None;
         self.close_playback_strip.store(false, Ordering::SeqCst);
+        self.playback_strip_dismissed.store(false, Ordering::SeqCst);
 
         // Original Replay(): unregisters ALL main hotkeys; the engine
         // registers its own abort/pause inside Start().
@@ -1177,6 +1182,7 @@ impl RecorderApp {
             plays_before_playback: Mutex::new(None),
             main_window_visible: AtomicBool::new(true),
             close_playback_strip: AtomicBool::new(false),
+            playback_strip_dismissed: AtomicBool::new(false),
             last_record_merge: Mutex::new(None),
             last_playback_result: Mutex::new(None),
             hotkey_warning: Mutex::new(None),
@@ -1234,10 +1240,12 @@ impl RecorderApp {
 
     /// Whether the playback strip should be shown — mirrors the
     /// `!Settings.HidePlayWnd` gating plus the finished/`Current`-mode
-    /// auto-close.
+    /// auto-close and a user-initiated Close.
     pub fn playback_strip_visible(&self) -> bool {
         let st = lock(&self.inner.playback_state);
-        st.visible && !self.inner.close_playback_strip.load(Ordering::SeqCst)
+        st.visible
+            && !self.inner.close_playback_strip.load(Ordering::SeqCst)
+            && !self.inner.playback_strip_dismissed.load(Ordering::SeqCst)
     }
 
     /// Take-and-clear the "close the playback strip" request
@@ -1478,6 +1486,19 @@ impl RecorderApp {
     /// Playback strip abort button — `_engine.Stop()`.
     pub fn play_stop(&self) {
         self.inner.play_stop_inner();
+    }
+
+    /// Playback strip Close button — `tbtnExit_Click` -> `Close()`. The
+    /// C# `FormClosed` handler unregisters the playback hotkeys and calls
+    /// `_engine.Stop()`; here `play_stop` covers both (the `Finished`
+    /// event runs `finish_playback`, which restores the main hotkeys) and
+    /// the dismissed flag keeps the strip hidden afterwards — the form is
+    /// gone until the next playback, like the disposed C# form.
+    pub fn playback_strip_close(&self) {
+        self.inner
+            .playback_strip_dismissed
+            .store(true, Ordering::SeqCst);
+        self.play_stop();
     }
 }
 
@@ -1789,6 +1810,28 @@ mod tests {
         assert!(!app.inner.engine().unwrap().is_paused());
         // AbortPlayKey default: Ctrl+Q (vk 0x51).
         assert!(host.press_registered_hotkey(0x51));
+        assert!(wait_for(|| app.playback_state().finished));
+    }
+
+    #[test]
+    fn playback_strip_close_stops_and_stays_hidden() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(400));
+            c.add(key_cmd(0x41));
+        });
+        app.play_all();
+        assert!(app.playback_strip_visible());
+        app.playback_strip_close();
+        // Engine stop -> Finished -> state.visible re-asserts true, but the
+        // dismissed flag keeps the strip hidden (C# FormClosed disposes).
+        assert!(wait_for(|| app.playback_state().finished));
+        assert!(app.playback_state().visible);
+        assert!(!app.playback_strip_visible());
+        assert!(!app.is_playing());
+        // The next playback clears the dismissal and shows the strip again.
+        app.play_all();
+        assert!(app.playback_strip_visible());
         assert!(wait_for(|| app.playback_state().finished));
     }
 
