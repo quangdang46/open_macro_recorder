@@ -15,8 +15,8 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 use crate::backends::windows::input::{InputHook, RecordedInput};
@@ -125,8 +125,7 @@ impl InputRecorder for WinInputRecorder {
     }
 
     fn trim_last_mouse_clicks(&mut self, host: &dyn PlatformHost, settings: &Settings) {
-        lock(&self.shared.recorder)
-            .trim_last_mouse_clicks(host, settings);
+        lock(&self.shared.recorder).trim_last_mouse_clicks(host, settings);
     }
 
     /// C# `Stop`: unhook first, then trim trailing DELAYs and hand back the

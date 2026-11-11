@@ -220,7 +220,18 @@ pub fn capture_screen_rgb24(rect: Rect) -> Option<ScreenCaptureRgb24> {
                 return None;
             }
             old = win::SelectObject(mem_dc, bmp);
-            if win::BitBlt(mem_dc, 0, 0, w, h, screen_dc, rect.left, rect.top, win::SRCCOPY) == 0 {
+            if win::BitBlt(
+                mem_dc,
+                0,
+                0,
+                w,
+                h,
+                screen_dc,
+                rect.left,
+                rect.top,
+                win::SRCCOPY,
+            ) == 0
+            {
                 return None;
             }
 
@@ -255,7 +266,11 @@ pub fn capture_screen_rgb24(rect: Rect) -> Option<ScreenCaptureRgb24> {
                 return None;
             }
             let rgb24 = bgr24_dib_to_rgb24(&dib, w, h)?;
-            Some(ScreenCaptureRgb24 { width: w, height: h, rgb24 })
+            Some(ScreenCaptureRgb24 {
+                width: w,
+                height: h,
+                rgb24,
+            })
         })();
 
         // Same release order as the C# `finally`.
@@ -308,7 +323,12 @@ pub fn foreground_window_rect() -> Option<Rect> {
         if win::is_null(hwnd) {
             return None;
         }
-        let mut r = win::Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut r = win::Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
         if win::GetWindowRect(hwnd, &mut r) == 0 {
             return None;
         }

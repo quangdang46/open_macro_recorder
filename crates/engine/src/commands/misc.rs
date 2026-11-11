@@ -10,8 +10,6 @@
 
 use std::path::Path;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-
 use crate::command::{escape_text, CommandContext, CommandKind, MacroCommand, SharedCommand};
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
@@ -56,6 +54,22 @@ impl MacroCommand for MessageBoxCommand {
     fn to_line(&self) -> String {
         format!("MESSAGE BOX : {}", escape_text(&self.message_text))
     }
+
+    // ---- EditMessageBoxForm dialog accessors (batch 4) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::MessageBox(
+            crate::command::MessageBoxDialogFields {
+                message_text: self.message_text.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::MessageBox(f) = fields {
+            self.message_text = f.message_text.clone();
+        }
+    }
 }
 
 /// `URLCommand` — file keyword is `OPEN WEBSITE`, display name `OPEN URL`.
@@ -76,6 +90,22 @@ impl MacroCommand for UrlCommand {
     }
     fn to_line(&self) -> String {
         format!("OPEN WEBSITE : {}", self.url)
+    }
+
+    // ---- EditURLForm dialog accessors (batch 4) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::Url(
+            crate::command::UrlDialogFields {
+                url: self.url.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::Url(f) = fields {
+            self.url = f.url.clone();
+        }
     }
 }
 
@@ -111,6 +141,26 @@ impl MacroCommand for FileOpenCommand {
             flag(self.run_as_administrator)
         )
     }
+
+    // ---- EditFileOpenForm dialog accessors (batch 2) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::FileOpen(
+            crate::command::FileOpenDialogFields {
+                filename: self.filename.clone(),
+                arguments: self.arguments.clone(),
+                run_as_administrator: self.run_as_administrator,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::FileOpen(f) = fields {
+            self.filename = f.filename.clone();
+            self.arguments = f.arguments.clone();
+            self.run_as_administrator = f.run_as_administrator;
+        }
+    }
 }
 
 /// `DeleteFileCommand` — swallows all errors, deletes only existing files.
@@ -134,6 +184,22 @@ impl MacroCommand for DeleteFileCommand {
     }
     fn to_line(&self) -> String {
         format!("DELETE FILE : {}", self.filename)
+    }
+
+    // ---- EditDelFileForm dialog accessors (batch 2) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::FilePath(
+            crate::command::FilePathDialogFields {
+                filename: self.filename.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::FilePath(f) = fields {
+            self.filename = f.filename.clone();
+        }
     }
 }
 
@@ -163,6 +229,24 @@ impl MacroCommand for CopyFileCommand {
     }
     fn to_line(&self) -> String {
         format!("COPY FILE : {} : {}", self.from_filename, self.to_filename)
+    }
+
+    // ---- EditCopyFileForm dialog accessors (batch 2) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::CopyFile(
+            crate::command::CopyFileDialogFields {
+                from_filename: self.from_filename.clone(),
+                to_filename: self.to_filename.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::CopyFile(f) = fields {
+            self.from_filename = f.from_filename.clone();
+            self.to_filename = f.to_filename.clone();
+        }
     }
 }
 
@@ -213,6 +297,22 @@ impl MacroCommand for ShutdownCommand {
     fn to_line(&self) -> String {
         format!("SHUTDOWN : {}", self.shut_type)
     }
+
+    // ---- EditShutdownForm dialog accessors (batch 4) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::Shutdown(
+            crate::command::ShutdownDialogFields {
+                shut_type: self.shut_type,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::Shutdown(f) = fields {
+            self.shut_type = f.shut_type;
+        }
+    }
 }
 
 /// `RASCommand` — file keyword `RASCONNECT`, display name `DIAL-UP/VPN`.
@@ -233,6 +333,22 @@ impl MacroCommand for RasCommand {
     }
     fn to_line(&self) -> String {
         format!("RASCONNECT : {}", self.connection_name)
+    }
+
+    // ---- EditRasForm dialog accessors (batch 4) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::Ras(
+            crate::command::RasDialogFields {
+                connection_name: self.connection_name.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::Ras(f) = fields {
+            self.connection_name = f.connection_name.clone();
+        }
     }
 }
 
@@ -263,6 +379,24 @@ impl MacroCommand for CloseWindowCommand {
             flag(self.treat_as_regex)
         )
     }
+
+    // ---- EditCloseWindowForm dialog accessors (batch 2) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::WindowCaption(
+            crate::command::WindowCaptionDialogFields {
+                window_caption: self.window_caption.clone(),
+                treat_as_regex: self.treat_as_regex,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::WindowCaption(f) = fields {
+            self.window_caption = f.window_caption.clone();
+            self.treat_as_regex = f.treat_as_regex;
+        }
+    }
 }
 
 /// `SwitchToWindowCommand`.
@@ -289,6 +423,24 @@ impl MacroCommand for SwitchToWindowCommand {
             escape_caption(&self.window_caption),
             flag(self.treat_as_regex)
         )
+    }
+
+    // ---- EditSwitchToWindowForm dialog accessors (batch 2) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::WindowCaption(
+            crate::command::WindowCaptionDialogFields {
+                window_caption: self.window_caption.clone(),
+                treat_as_regex: self.treat_as_regex,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::WindowCaption(f) = fields {
+            self.window_caption = f.window_caption.clone();
+            self.treat_as_regex = f.treat_as_regex;
+        }
     }
 }
 
@@ -376,6 +528,28 @@ impl MacroCommand for MoveWindowCommand {
             self.rect.height()
         )
     }
+
+    // ---- EditMoveWndForm dialog accessors (batch 2) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::MoveWindow(
+            crate::command::MoveWindowDialogFields {
+                window_caption: self.window_caption.clone(),
+                treat_as_regex: self.treat_as_regex,
+                state: self.state,
+                rect: self.rect,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::MoveWindow(f) = fields {
+            self.window_caption = f.window_caption.clone();
+            self.treat_as_regex = f.treat_as_regex;
+            self.state = f.state;
+            self.rect = f.rect;
+        }
+    }
 }
 
 // ---------- screen commands ----------
@@ -443,12 +617,14 @@ pub struct FindImageCommand {
 
 impl FindImageCommand {
     /// Port of `FindImageCommand(string base64Image)` — invalid base64
-    /// yields `image_bytes: None` (C# catches and stores null).
+    /// yields `image_bytes: None` (C# catches and stores null);
+    /// `Convert.FromBase64String` ignores whitespace, so it is stripped
+    /// before decoding.
     pub fn from_base64(base64_image: &str) -> Self {
         let image_bytes = if base64_image.is_empty() {
             None
         } else {
-            BASE64.decode(base64_image).ok()
+            crate::screen_match::decode_base64_payload(base64_image)
         };
         Self {
             image_bytes,
@@ -546,6 +722,22 @@ impl MacroCommand for RunCSharpCommand {
             "RUN CSHARP : {}",
             self.csharp_code.replace('\n', "{#crlf#}").replace('\r', "")
         )
+    }
+
+    // ---- EditCSharpForm dialog accessors (batch 4) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::RunCSharp(
+            crate::command::RunCSharpDialogFields {
+                csharp_code: self.csharp_code.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::RunCSharp(f) = fields {
+            self.csharp_code = f.csharp_code.clone();
+        }
     }
 }
 
@@ -729,6 +921,7 @@ mod tests {
     use crate::command::RepeatState;
     use crate::host::{PlatformHost, PlaybackHost, ScreenCaptureRgb24};
     use crate::settings::Settings;
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -806,10 +999,16 @@ mod tests {
             self.vpn.lock().unwrap().push(name.to_string());
         }
         fn close_window_by_title(&self, title: &str, _regex: bool) {
-            self.window_ops.lock().unwrap().push(format!("close:{title}"));
+            self.window_ops
+                .lock()
+                .unwrap()
+                .push(format!("close:{title}"));
         }
         fn switch_to_window_by_title(&self, title: &str, _regex: bool) {
-            self.window_ops.lock().unwrap().push(format!("switch:{title}"));
+            self.window_ops
+                .lock()
+                .unwrap()
+                .push(format!("switch:{title}"));
         }
         fn set_window_rect_by_title(
             &self,
@@ -890,11 +1089,7 @@ mod tests {
         }
     }
 
-    fn run(
-        cmd: &mut dyn MacroCommand,
-        host: &dyn PlatformHost,
-        playback: &mut dyn PlaybackHost,
-    ) {
+    fn run(cmd: &mut dyn MacroCommand, host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
         let commands: Vec<crate::command::SharedCommand> = vec![Arc::new(Mutex::new(Shared))];
         let labels = HashMap::new();
         let mut repeaters: Vec<RepeatState> = Vec::new();

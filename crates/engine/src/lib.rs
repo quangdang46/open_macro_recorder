@@ -17,12 +17,12 @@ pub mod settings;
 pub mod settings_store;
 pub mod single_instance;
 
+pub use backends::{create_host, create_playback_host, HeadlessHost, MockHost, RecordedCall};
 #[cfg(target_os = "macos")]
 pub use backends::{
     MacInputRecorder, MacOsPlaybackHost, MacosHost, RecordedInputEvent, RecordedMouseButton,
     MACOS_SCROLL_UNITS_PER_NOTCH,
 };
-pub use backends::{create_host, create_playback_host, HeadlessHost, MockHost, RecordedCall};
 pub use clipboard::{
     clipboard_matches, clipboard_text, clipboard_value_matches, empty_clipboard,
     increment_clipboard, paste, restore, set_clipboard_value, snapshot_all,

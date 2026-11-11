@@ -43,10 +43,35 @@ fn fields<'a>(matched: MatchedLine<'a>) -> Result<(&'a str, Vec<&'a str>), Strin
 }
 
 /// `WAIT FOR`/`WAIT FOR PROCESS` shared tail: `<appear|disappear> : <ms> : <regex>`.
+///
+/// C# (`MacroCommand.CreateFromCommandString`, reference
+/// `MacroRecorder/MacroRecorder/MacroCommand.cs:267-275` and `:491-499`):
+/// `Exists`/`WindowCaption` are read unguarded, then ONE try wraps
+/// `PauseInMilliseconds = Math.Abs(int.Parse(array[3]))` and
+/// `TreatAsRegex = array[4] == "1"`. Any failure inside the try leaves the
+/// defaults (ms=0, regex=false) and STILL returns the command — but the
+/// assignments are sequential, so a good `array[3]` survives a missing
+/// `array[4]`. `Math.Abs(int.MinValue)` throws inside the try too, discarding
+/// both fields.
 fn wait_tail(fields: &[&str], start: usize) -> Result<(bool, i64, bool), String> {
+    // Outside the C# try: a missing field here is a real parse error.
     let exists = field(fields, start)? == "appear";
-    let ms = parse_int(field(fields, start + 1)?)? as i64;
-    let regex = flag_field(fields, start + 2);
+    let mut ms = 0i64;
+    let mut regex = false;
+    // Inside the try: first `array[3]` must index AND parse AND abs safely.
+    if let Ok(raw) = field(fields, start + 1) {
+        if let Ok(v) = parse_int(raw) {
+            if v != i32::MIN {
+                ms = i64::from(v).abs();
+                // `array[4]` is only reached when the ms assignment
+                // succeeded; a missing/bad index leaves regex=false but
+                // keeps the parsed ms (sequential try semantics).
+                if let Ok(f) = field(fields, start + 2) {
+                    regex = f == "1";
+                }
+            }
+        }
+    }
     Ok((exists, ms, regex))
 }
 
@@ -128,23 +153,67 @@ impl CommandParser for FlowParser {
 /// `SET CLIPBOARD`, `INCREMENT CLIPBOARD`.
 pub struct InputParser;
 
-/// `Mouse : X : Y : Event : WheelDelta : useCurXY : randCoords` — X/Y may
-/// carry `R`/`C` coordinate-mode prefixes; the mode is a single field so the
-/// X prefix wins when both are present.
-fn mouse_coord(s: &str) -> Result<(i32, Option<CoordinatesMode>), String> {
-    if let Some(rest) = s.strip_prefix('R') {
-        return Ok((
-            parse_int(rest)?,
-            Some(CoordinatesMode::RelativeToForegroundWnd),
-        ));
+/// C# `s.Substring(1)` for the coordinate-prefix path: drops the first
+/// char unconditionally; an empty string is the `ArgumentOutOfRange`
+/// throw (a parse error here).
+fn substring1(s: &str) -> Result<String, String> {
+    if s.is_empty() {
+        return Err("Substring(1) out of range".to_string());
     }
-    if let Some(rest) = s.strip_prefix('C') {
-        return Ok((
-            parse_int(rest)?,
-            Some(CoordinatesMode::RelativeToCurrentMousePosition),
-        ));
-    }
-    Ok((parse_int(s)?, None))
+    Ok(s.chars().skip(1).collect())
+}
+
+/// `Mouse : X : Y : Event : WheelDelta : useCurXY : randCoords`.
+///
+/// C# (`MacroCommand.CreateFromCommandString`, reference
+/// `MacroRecorder/MacroRecorder/MacroCommand.cs:190-223`): the `R`/`C`
+/// prefix is read from **X only** — `CoordinatesMode` is set and BOTH
+/// `xs`/`ys` lose their first char blindly (`ys.Substring(1)` runs even
+/// when Y carries no prefix, so `Mouse : R10 : 20 : ...` parses Y as `0`
+/// and `Mouse : 10 : R20 : ...` is an `int.Parse` error). `WheelDelta` is
+/// read (`int.Parse(array[4])`) ONLY when the resolved event is `Wheel` —
+/// every other event ignores `array[4]` entirely and keeps 0, which is
+/// also what `ToString` emits. `useCurXY`/`randCoords` keep the
+/// `array.Length > n` guards.
+fn parse_mouse(fields: &[&str]) -> Result<MouseCommand, String> {
+    let xs = field(fields, 1)?;
+    let ys = field(fields, 2)?;
+    let (x_text, y_text, coordinates_mode) = if let Some(rest) = xs.strip_prefix('R') {
+        (
+            rest,
+            substring1(ys)?,
+            CoordinatesMode::RelativeToForegroundWnd,
+        )
+    } else if let Some(rest) = xs.strip_prefix('C') {
+        (
+            rest,
+            substring1(ys)?,
+            CoordinatesMode::RelativeToCurrentMousePosition,
+        )
+    } else {
+        (xs, ys.to_string(), CoordinatesMode::Absolute)
+    };
+    let event = MouseEventCodes::from_event_name(field(fields, 3)?)?;
+    // `if (MouseEventCode == Wheel) WheelDelta = int.Parse(array[4])` —
+    // missing `array[4]` is a real error ONLY for Wheel.
+    let wheel_delta = if event == MouseEventCodes::Wheel {
+        parse_int(field(fields, 4)?)?
+    } else {
+        0
+    };
+    Ok(MouseCommand {
+        mouse_x: parse_int(x_text)?,
+        mouse_y: parse_int(&y_text)?,
+        mouse_event_code: event,
+        wheel_delta,
+        use_current_position_ignore_xy: flag_field(fields, 5),
+        coordinates_mode,
+        randomize_coordinates_by: if fields.len() > 6 {
+            parse_int(field(fields, 6)?)?
+        } else {
+            0
+        },
+    })
 }
 
 impl CommandParser for InputParser {
@@ -189,38 +258,7 @@ impl CommandParser for InputParser {
                         randomize_milliseconds: rand_ms,
                     })
                 }
-                "Mouse" => {
-                    let (x, xm) = mouse_coord(field(&fields, 1)?)?;
-                    let (y, ym) = mouse_coord(field(&fields, 2)?)?;
-                    let event = MouseEventCodes::from_event_name(field(&fields, 3)?);
-                    // Wheel delta is `array[4]`: required for wheel events,
-                    // optional-but-parsed for the rest.
-                    let wheel_delta = if matches!(
-                        event,
-                        MouseEventCodes::Wheel | MouseEventCodes::HorizontalWheel
-                    ) {
-                        parse_int(field(&fields, 4)?)?
-                    } else {
-                        fields
-                            .get(4)
-                            .map(|s| parse_int(s))
-                            .transpose()?
-                            .unwrap_or(0)
-                    };
-                    mcr::shared_command(MouseCommand {
-                        mouse_x: x,
-                        mouse_y: y,
-                        mouse_event_code: event,
-                        wheel_delta,
-                        use_current_position_ignore_xy: flag_field(&fields, 5),
-                        coordinates_mode: xm.or(ym).unwrap_or_default(),
-                        randomize_coordinates_by: fields
-                            .get(6)
-                            .map(|s| parse_int(s))
-                            .transpose()?
-                            .unwrap_or(0),
-                    })
-                }
+                "Mouse" => mcr::shared_command(parse_mouse(&fields)?),
                 "Keyboard" => mcr::shared_command(KeyboardCommand {
                     key_code: vk_by_key_name(field(&fields, 1)?),
                     key_event_type: KeyboardEventType::from_event_name(field(&fields, 2)?),
@@ -235,11 +273,12 @@ impl CommandParser for InputParser {
                     var_name: field(&fields, 1)?.to_string(),
                 }),
                 // `SET CLIPBOARD : <text> : <promptFlag> : <promptText>` —
-                // only `{#crlf#}` is unescaped: `to_line` writes `" : "`
-                // raw, so a `" :: "` -> `" : "` decode would not round-trip
-                // (the documented asymmetric C# flaw).
+                // the C# parse runs the FULL `Unescape` chain
+                // (`{#crlf#}` -> CRLF, then ` :: ` -> ` : `;
+                // MacroCommand.cs:355-360 reference), while `to_line`
+                // writes `" : "` raw — the documented asymmetric flaw.
                 "SET CLIPBOARD" => {
-                    let mut c = SetClipboardCommand::new(mcr::unescape_csharp(field(&fields, 1)?));
+                    let mut c = SetClipboardCommand::new(crate::unescape_text(field(&fields, 1)?));
                     c.set_prompt_for_value(flag_field(&fields, 2));
                     if let Some(t) = fields.get(3) {
                         c.prompt_text = t.to_string();
@@ -295,30 +334,38 @@ impl CommandParser for WaitParser {
                     if let Some(t) = fields.get(4) {
                         c.prompt_text = t.to_string();
                     }
-                    if let Some(f) = fields.get(5) {
-                        c.set_random_number_repeats(*f == "1");
-                    }
-                    if let Some(u) = fields.get(6) {
-                        c.random_repeats_upper_limit = parse_int(u)? as i64;
+                    // `array.Length > 6` guards BOTH random fields — a
+                    // 6-field `REPEAT : 5 : 0 : 0 : p : 1` leaves
+                    // RandomNumberRepeats=false (MacroCommand.cs:399-403).
+                    if fields.len() > 6 {
+                        c.set_random_number_repeats(field(&fields, 5)? == "1");
+                        c.random_repeats_upper_limit = parse_int(field(&fields, 6)?)? as i64;
                     }
                     mcr::shared_command(c)
                 }
                 // `WAIT FOR USER : <key> : <mods> : <anything> : <ms>` —
                 // when anything==1 the key/modifier fields are present but
-                // NOT parsed (C# keeps the defaults).
+                // NOT parsed (C# keeps the defaults). `Modifiers` stores
+                // the raw int (C# `(HotkeyModifiers)int.Parse`) and
+                // `PauseInMilliseconds` is `Math.Abs`'d at parse time
+                // (MacroCommand.cs:307-327 reference).
                 "WAIT FOR USER" => {
                     let mut c = WaitForUserCommand::new();
-                    c.pause_in_milliseconds = fields
-                        .get(4)
-                        .map(|s| parse_int(s))
-                        .transpose()?
-                        .unwrap_or(0) as i64;
+                    if let Some(raw) = fields.get(4) {
+                        let v = parse_int(raw)?;
+                        // `Math.Abs(int.MinValue)` throws in C# — outside
+                        // the try, so it propagates as a parse error.
+                        if v == i32::MIN {
+                            return Err("Math.Abs(int.MinValue)".to_string());
+                        }
+                        c.pause_in_milliseconds = i64::from(v).abs();
+                    }
                     if flag_field(&fields, 3) {
                         c.wait_for_anything = true;
                     } else {
                         c.wait_for_anything = false;
                         c.key = parse_int(field(&fields, 1)?)?;
-                        c.modifiers = HotkeyModifiers(parse_int(field(&fields, 2)?)? as u8);
+                        c.modifiers = HotkeyModifiers(parse_int(field(&fields, 2)?)?);
                     }
                     mcr::shared_command(c)
                 }
@@ -354,13 +401,21 @@ impl CommandParser for WaitParser {
 /// The ten `IF ...` field keywords.
 pub struct IfParser;
 
-/// `IF PIXEL COLOR EQUALS` X/Y: only the `R` prefix is recognised (relative
-/// coordinates); `C10` falls through to `int.Parse` and errors, verbatim.
-fn pixel_coord(s: &str) -> Result<(i32, bool), String> {
-    if let Some(rest) = s.strip_prefix('R') {
-        return Ok((parse_int(rest)?, true));
+/// `IF PIXEL COLOR EQUALS` coordinate pair with the C# X-prefix quirk.
+/// C# (`MacroCommand.cs:449-462` reference) checks `xs.StartsWith("R")`
+/// ONLY: `RelativeCoordinates` is set and BOTH `xs`/`ys` lose their first
+/// char blindly (`ys.Substring(1)` runs even when Y carries no prefix, so
+/// `IF PIXEL COLOR EQUALS : R10 : 20 : ...` parses Y as `0` and
+/// `... : 10 : R20 : ...` is an `int.Parse` error). There is no `C`
+/// prefix here, unlike `Mouse`.
+fn pixel_xy(fields: &[&str]) -> Result<(i32, i32, bool), String> {
+    let xs = field(fields, 1)?;
+    let ys = field(fields, 2)?;
+    if xs.starts_with('R') {
+        Ok((parse_int(&xs[1..])?, parse_int(&substring1(ys)?)?, true))
+    } else {
+        Ok((parse_int(xs)?, parse_int(ys)?, false))
     }
-    Ok((parse_int(s)?, false))
 }
 
 /// `FIND PIXEL`/`IF PIXEL FOUND` rect: file order `T : L : B : R` ->
@@ -415,17 +470,33 @@ impl CommandParser for IfParser {
             // `IF CLIPBOARD EQUALS : <text> : <notEquals> : <compareType>` —
             // CompareType is the int discriminant; `contains` is derived
             // (the C# reads only CompareType at evaluation).
+            //
+            // C# (`MacroCommand.cs:338-353` reference): `NOTEquals`,
+            // `Contains` and `CompareType` are read inside ONE try —
+            // missing tail fields leave the defaults
+            // (false/false/Equals) instead of aborting. The assignments are
+            // sequential, so a present `array[2]` survives a missing
+            // `array[3]`.
             "IF CLIPBOARD EQUALS" => {
-                let compare_type = match parse_int(field(&fields, 3)?)? {
-                    1 => ClipboardCompareType::Contains,
-                    2 => ClipboardCompareType::GreaterThan,
-                    3 => ClipboardCompareType::Empty,
-                    _ => ClipboardCompareType::Equals,
-                };
+                let mut not_equals = false;
+                let mut contains = false;
+                let mut compare_type = ClipboardCompareType::Equals;
+                if let Ok(f2) = field(&fields, 2) {
+                    not_equals = f2 == "1";
+                    if let Ok(f3) = field(&fields, 3) {
+                        contains = f3 == "1";
+                        compare_type = match f3 {
+                            "1" => ClipboardCompareType::Contains,
+                            "2" => ClipboardCompareType::GreaterThan,
+                            "3" => ClipboardCompareType::Empty,
+                            _ => ClipboardCompareType::Equals,
+                        };
+                    }
+                }
                 mcr::shared_command(IfClipboardCommand {
                     compared_text: crate::unescape_text(field(&fields, 1)?),
-                    contains: compare_type == ClipboardCompareType::Contains,
-                    not_equals: flag_field(&fields, 2),
+                    contains,
+                    not_equals,
                     compare_type,
                 })
             }
@@ -447,10 +518,9 @@ impl CommandParser for IfParser {
                 mod_flag: flag_field(&fields, 2),
             }),
             "IF PIXEL COLOR EQUALS" => {
-                let (x, xr) = pixel_coord(field(&fields, 1)?)?;
-                let (y, yr) = pixel_coord(field(&fields, 2)?)?;
+                let (x, y, relative) = pixel_xy(&fields)?;
                 mcr::shared_command(IfPixelColorCommand {
-                    relative_coordinates: xr || yr,
+                    relative_coordinates: relative,
                     x,
                     y,
                     color: parse_uint(field(&fields, 3)?)?,

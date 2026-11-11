@@ -17,8 +17,8 @@ use std::time::Duration;
 use core_foundation::runloop::CFRunLoop;
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
-    CallbackResult, CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
-    CGEventTapProxy, CGEventType, CGMouseButton, EventField,
+    CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+    CGEventTapProxy, CGEventType, CGMouseButton, CallbackResult, EventField,
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
@@ -69,9 +69,7 @@ fn mouse_event_kind(code: MouseEventCodes) -> Option<(CGEventType, CGMouseButton
         MouseEventCodes::LeftButtonUp => (CGEventType::LeftMouseUp, CGMouseButton::Left),
         MouseEventCodes::RightButtonDown => (CGEventType::RightMouseDown, CGMouseButton::Right),
         MouseEventCodes::RightButtonUp => (CGEventType::RightMouseUp, CGMouseButton::Right),
-        MouseEventCodes::MiddleButtonDown => {
-            (CGEventType::OtherMouseDown, CGMouseButton::Center)
-        }
+        MouseEventCodes::MiddleButtonDown => (CGEventType::OtherMouseDown, CGMouseButton::Center),
         MouseEventCodes::MiddleButtonUp => (CGEventType::OtherMouseUp, CGMouseButton::Center),
         MouseEventCodes::Move => (CGEventType::MouseMoved, CGMouseButton::Left),
         _ => return None,
@@ -86,8 +84,12 @@ fn mouse_event_kind(code: MouseEventCodes) -> Option<(CGEventType, CGMouseButton
 /// Divergence from C#: `HorizontalWheel` scrolls the horizontal axis
 /// (`wheel2`); the original passed the delta as `wheel1` for both codes.
 pub fn post_mouse_button(code: MouseEventCodes, delta: i32) -> bool {
-    let Some(source) = event_source() else { return false };
-    let Some(pos) = cursor_pos() else { return false };
+    let Some(source) = event_source() else {
+        return false;
+    };
+    let Some(pos) = cursor_pos() else {
+        return false;
+    };
     let point = CGPoint::new(pos.0 as f64, pos.1 as f64);
 
     match code {
@@ -110,8 +112,7 @@ pub fn post_mouse_button(code: MouseEventCodes, delta: i32) -> bool {
                 w1,
                 w2,
                 0,
-            )
-            else {
+            ) else {
                 return false;
             };
             event.set_location(point);
@@ -140,7 +141,9 @@ pub fn post_key(vk: i32, event_type: KeyboardEventType) -> bool {
     let Some(keycode) = vk_to_mac_keycode(vk) else {
         return false;
     };
-    let Some(source) = event_source() else { return false };
+    let Some(source) = event_source() else {
+        return false;
+    };
     let Ok(event) =
         CGEvent::new_keyboard_event(source, keycode, event_type != KeyboardEventType::KeyUp)
     else {
@@ -495,9 +498,30 @@ fn letter_code(vk: i32) -> Option<Code> {
 fn f_key_code(vk: i32) -> Option<Code> {
     // VK_F1..F24 (0x70..=0x87).
     const F: [Code; 24] = [
-        Code::F1, Code::F2, Code::F3, Code::F4, Code::F5, Code::F6, Code::F7, Code::F8,
-        Code::F9, Code::F10, Code::F11, Code::F12, Code::F13, Code::F14, Code::F15, Code::F16,
-        Code::F17, Code::F18, Code::F19, Code::F20, Code::F21, Code::F22, Code::F23, Code::F24,
+        Code::F1,
+        Code::F2,
+        Code::F3,
+        Code::F4,
+        Code::F5,
+        Code::F6,
+        Code::F7,
+        Code::F8,
+        Code::F9,
+        Code::F10,
+        Code::F11,
+        Code::F12,
+        Code::F13,
+        Code::F14,
+        Code::F15,
+        Code::F16,
+        Code::F17,
+        Code::F18,
+        Code::F19,
+        Code::F20,
+        Code::F21,
+        Code::F22,
+        Code::F23,
+        Code::F24,
     ];
     F.get((vk - 0x70) as usize).copied()
 }
@@ -618,10 +642,7 @@ where
     // serialised behind a mutex (the tap delivers events on one thread).
     let on_event = std::sync::Mutex::new(on_event);
     let callback = move |_: CGEventTapProxy, etype: CGEventType, event: &CGEvent| {
-        let keep_going = on_event
-            .lock()
-            .map(|mut f| f(etype, event))
-            .unwrap_or(true);
+        let keep_going = on_event.lock().map(|mut f| f(etype, event)).unwrap_or(true);
         if keep_going {
             CallbackResult::Keep
         } else {
@@ -660,7 +681,9 @@ where
         }),
         Err(e) => {
             let _ = handle.join();
-            Err(format!("CGEventTap setup failed: {e} (Accessibility/Input Monitoring permission?)"))
+            Err(format!(
+                "CGEventTap setup failed: {e} (Accessibility/Input Monitoring permission?)"
+            ))
         }
     }
 }
@@ -711,15 +734,21 @@ mod tests {
         // Vks that are the first-wins winners of the reverse map round-trip
         // exactly; collapsed aliases (0x10->0x38->0xA0) intentionally don't.
         for vk in [
-            0x41, 0x5A, 0x30, 0x39, 0x0D, 0x1B, 0x08, 0x20, 0x21, 0x70, 0x7F, 0x60, 0x6F,
-            0xBA, 0xC0,
+            0x41, 0x5A, 0x30, 0x39, 0x0D, 0x1B, 0x08, 0x20, 0x21, 0x70, 0x7F, 0x60, 0x6F, 0xBA,
+            0xC0,
         ] {
             let kc = vk_to_mac_keycode(vk).expect("vk should map");
             assert_eq!(mac_keycode_to_vk(kc), Some(vk), "vk {vk:#x}");
         }
         // Collapsed aliases map to the left-generic VK.
-        assert_eq!(vk_to_mac_keycode(0x10).and_then(mac_keycode_to_vk), Some(0xA0));
-        assert_eq!(vk_to_mac_keycode(0x5C).and_then(mac_keycode_to_vk), Some(0x5B));
+        assert_eq!(
+            vk_to_mac_keycode(0x10).and_then(mac_keycode_to_vk),
+            Some(0xA0)
+        );
+        assert_eq!(
+            vk_to_mac_keycode(0x5C).and_then(mac_keycode_to_vk),
+            Some(0x5B)
+        );
     }
 
     #[test]

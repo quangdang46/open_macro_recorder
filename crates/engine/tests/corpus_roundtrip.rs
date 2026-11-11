@@ -8,9 +8,7 @@
 
 use openrecorder_engine::command::SharedCommand;
 use openrecorder_engine::mcr::{self, ParseError};
-use openrecorder_engine::mcr_write::{
-    serialize_commands, serialize_commands_with_delay_prefixes,
-};
+use openrecorder_engine::mcr_write::{serialize_commands, serialize_commands_with_delay_prefixes};
 
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/mcr");
 
@@ -20,11 +18,7 @@ fn signature(cmds: &[SharedCommand]) -> Vec<(String, Vec<String>, String)> {
     cmds.iter()
         .map(|c| {
             let c = c.lock().unwrap();
-            (
-                c.command_name().to_string(),
-                c.describe(),
-                c.to_line(),
-            )
+            (c.command_name().to_string(), c.describe(), c.to_line())
         })
         .collect()
 }
@@ -44,6 +38,37 @@ fn parse_fixture(name: &str) -> Vec<SharedCommand> {
     mcr::parse_commands(&text).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
+/// Fixtures containing `SET CLIPBOARD` payloads whose UNESCAPED text
+/// contains a literal `" : "` (written in the file as the ` :: ` escape).
+/// C# parses with the full unescape chain
+/// (`MacroCommand.cs:355-360` reference: `{#crlf#}` -> CRLF, then
+/// ` :: ` -> ` : `) but `ToString` writes the payload RAW with no
+/// re-escaping (`SetClipboardCommand.cs` `ToString`), so `serialize ->
+/// parse` is genuinely NOT idempotent for
+/// exactly those commands — the emitted `" : "` re-splits the fields on
+/// the next parse. Verified C#-faithful; these commands are excluded from
+/// the round-trip signature comparison (by index — order and count are
+/// still asserted) and the fixpoint is checked from the SECOND
+/// serialization onward, where the cascade has settled.
+const NON_IDEMPOTENT_FIXTURES: &[&str] = &["04-text-clipboard.mcr", "14-escapes.mcr"];
+
+/// Indices of commands whose stored text contains `" : "` after unescape —
+/// the only payloads `to_line` emits raw enough to re-split on parse.
+/// (`IF CLIPBOARD EQUALS` is excluded: its `ToString` re-escapes
+/// `" : "` -> `" :: "` like `escape_text`, so it stays idempotent —
+/// `IfClipboardCommand.cs:29`.)
+fn unstable_clipboard_indices(cmds: &[SharedCommand]) -> Vec<usize> {
+    cmds.iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let c = c.lock().unwrap();
+            let clipboard = c.command_name() == "SET CLIPBOARD";
+            let has_colon_sep = c.describe().get(1).is_some_and(|t| t.contains(" : "));
+            (clipboard && has_colon_sep).then_some(i)
+        })
+        .collect()
+}
+
 /// Every valid fixture: parse -> serialize (both variants) -> re-parse
 /// yields the identical command signature, and each serializer output is
 /// a fixpoint (`serialize(parse(serialize(x))) == serialize(x)`).
@@ -57,6 +82,11 @@ fn every_fixture_round_trips_through_both_serializers() {
         }
         let cmds = parse_fixture(&name);
         assert!(!cmds.is_empty(), "{name} produced no commands");
+        let unstable = if NON_IDEMPOTENT_FIXTURES.contains(&name.as_str()) {
+            unstable_clipboard_indices(&cmds)
+        } else {
+            Vec::new()
+        };
 
         for (variant, serialized) in [
             ("plain", serialize_commands(&cmds)),
@@ -65,22 +95,64 @@ fn every_fixture_round_trips_through_both_serializers() {
                 serialize_commands_with_delay_prefixes(&cmds),
             ),
         ] {
-            let reparsed = mcr::parse_commands(&serialized)
-                .unwrap_or_else(|e| panic!("{name} ({variant}) re-parse failed: {e}\n{serialized}"));
+            let reparsed = mcr::parse_commands(&serialized).unwrap_or_else(|e| {
+                panic!("{name} ({variant}) re-parse failed: {e}\n{serialized}")
+            });
             assert_eq!(
-                signature(&cmds),
-                signature(&reparsed),
-                "{name} ({variant}) round-trip changed commands\n{serialized}"
+                cmds.len(),
+                reparsed.len(),
+                "{name} ({variant}) re-parse changed command count\n{serialized}"
             );
-            // Fixpoint: serializing the re-parsed list reproduces the same text.
-            let reserialized = match variant {
-                "plain" => serialize_commands(&reparsed),
-                _ => serialize_commands_with_delay_prefixes(&reparsed),
-            };
-            assert_eq!(
-                serialized, reserialized,
-                "{name} ({variant}) serialization is not a fixpoint"
-            );
+            if unstable.is_empty() {
+                assert_eq!(
+                    signature(&cmds),
+                    signature(&reparsed),
+                    "{name} ({variant}) round-trip changed commands\n{serialized}"
+                );
+                // Fixpoint: serializing the re-parsed list reproduces the same text.
+                let reserialized = match variant {
+                    "plain" => serialize_commands(&reparsed),
+                    _ => serialize_commands_with_delay_prefixes(&reparsed),
+                };
+                assert_eq!(
+                    serialized, reserialized,
+                    "{name} ({variant}) serialization is not a fixpoint"
+                );
+            } else {
+                // C#-faithful non-idempotent clipboard lines: every command
+                // EXCEPT the flagged indices keeps its signature, and the
+                // serialization reaches a fixpoint from the second pass on
+                // (the mangled clipboard line re-parses to a stable form).
+                let expected: Vec<_> = signature(&cmds)
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| !unstable.contains(i))
+                    .map(|(_, s)| s)
+                    .collect();
+                let actual: Vec<_> = signature(&reparsed)
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| !unstable.contains(i))
+                    .map(|(_, s)| s)
+                    .collect();
+                assert_eq!(
+                    expected, actual,
+                    "{name} ({variant}) round-trip changed stable commands\n{serialized}"
+                );
+                let reserialized = match variant {
+                    "plain" => serialize_commands(&reparsed),
+                    _ => serialize_commands_with_delay_prefixes(&reparsed),
+                };
+                let reparsed2 = mcr::parse_commands(&reserialized).unwrap();
+                let reserialized2 = match variant {
+                    "plain" => serialize_commands(&reparsed2),
+                    _ => serialize_commands_with_delay_prefixes(&reparsed2),
+                };
+                assert_eq!(
+                    reserialized, reserialized2,
+                    "{name} ({variant}) serialization never reaches a fixpoint"
+                );
+            }
         }
         checked += 1;
     }
@@ -95,7 +167,9 @@ fn malformed_edge_fixture_aborts_at_line_12() {
     openrecorder_engine::register_command_parsers();
     let text = std::fs::read_to_string(format!("{FIXTURE_DIR}/16-malformed-edge.mcr")).unwrap();
     match mcr::parse_commands(&text) {
-        Err(ParseError { line, line_text, .. }) => {
+        Err(ParseError {
+            line, line_text, ..
+        }) => {
             assert_eq!(line, 12);
             assert_eq!(line_text, "DELAY");
         }
@@ -123,7 +197,10 @@ fn documented_serialization_normalizations() {
     // No folded prefixes survive in the plain form.
     assert!(!plain.lines().any(|l| l.starts_with("100 : ")), "{plain}");
     let prefixed = serialize_commands_with_delay_prefixes(&cmds);
-    assert!(prefixed.contains("250 : Keyboard : Enter : KeyPress\n"), "{prefixed}");
+    assert!(
+        prefixed.contains("250 : Keyboard : Enter : KeyPress\n"),
+        "{prefixed}"
+    );
     assert!(prefixed.contains("500 : DELAY : 0\n"), "{prefixed}");
 
     // `10-labels-goto.mcr`: `LABEL`/`COMMENT` are StartsWith+Substring
@@ -155,7 +232,10 @@ fn documented_serialization_normalizations() {
         .filter(|c| c.lock().unwrap().command_name() == "COMMENT")
         .map(|c| c.lock().unwrap().describe()[1].clone())
         .collect();
-    assert!(comments.contains(&"_space_after_keyword".to_string()), "{comments:?}");
+    assert!(
+        comments.contains(&"_space_after_keyword".to_string()),
+        "{comments:?}"
+    );
     // Only the three well-formed GOTO lines survived.
     let gotos: Vec<String> = cmds
         .iter()
@@ -164,7 +244,11 @@ fn documented_serialization_normalizations() {
         .collect();
     assert_eq!(
         gotos,
-        vec!["start".to_string(), "done".to_string(), "loop_begin".to_string()]
+        vec![
+            "start".to_string(),
+            "done".to_string(),
+            "loop_begin".to_string()
+        ]
     );
 
     // `15-compiled-exe-trailer.mcr`: the `abortkey=…` trailer parses to
@@ -177,10 +261,14 @@ fn documented_serialization_normalizations() {
 
     // `14-escapes.mcr`: `SET CLIPBOARD`'s `to_line` writes the payload RAW
     // (no ` :: ` escaping — the asymmetric quirk), so its serialized line
-    // keeps literal `" : "` sequences inside the text fields.
+    // keeps literal `" : "` sequences inside the text fields. Because the
+    // parser now applies the FULL C# unescape (` :: ` -> ` : `), the stored
+    // text really does contain `" : "` and the emitted line re-splits on
+    // re-parse — a verified C# non-idempotency (see
+    // `NON_IDEMPOTENT_FIXTURES` above).
     let plain = serialize_commands(&parse_fixture("14-escapes.mcr"));
     assert!(
-        plain.contains("SET CLIPBOARD :  :: leading and trailing  ::  : 0 : p\n"),
+        plain.contains("SET CLIPBOARD :  : leading and trailing  :  : 0 : p\n"),
         "{plain}"
     );
 

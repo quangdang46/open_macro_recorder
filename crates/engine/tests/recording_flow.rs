@@ -8,8 +8,7 @@
 use openrecorder_engine::backends::MockHost;
 use openrecorder_engine::primitives::{MouseEventCodes, Rect};
 use openrecorder_engine::recording::{
-    merge_recorded, InputRecorder, RecordMergeMode, Recorder, WheelScroll,
-    WINDOWS_WHEEL_DELTA,
+    merge_recorded, InputRecorder, RecordMergeMode, Recorder, WheelScroll, WINDOWS_WHEEL_DELTA,
 };
 use openrecorder_engine::settings::Settings;
 use openrecorder_engine::KeyboardEventType;
@@ -115,8 +114,8 @@ fn first_keyup_after_start_is_suppressed() {
     rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
     host.tick_ms = 22;
     rec.on_key_event(0x41, KeyboardEventType::KeyUp, &host, &settings); // recorded
-    // The suppressed keyup never advanced the delay clock, so the
-    // keydown's delay is measured from start (0), not from tick 10.
+                                                                        // The suppressed keyup never advanced the delay clock, so the
+                                                                        // keydown's delay is measured from start (0), not from tick 10.
     assert_eq!(
         lines(&rec),
         vec![
@@ -146,8 +145,16 @@ fn relative_coords_inside_and_outside_foreground_rect() {
     rec.on_mouse_button(500, 600, MouseEventCodes::LeftButtonUp, &host, &settings);
 
     let ls = lines(&rec);
-    assert!(ls.iter().any(|l| l == "Mouse : R50 : R60 : LeftButtonDown : 0 : 0 : 0"), "{ls:?}");
-    assert!(ls.iter().any(|l| l == "Mouse : 500 : 600 : LeftButtonUp : 0 : 0 : 0"), "{ls:?}");
+    assert!(
+        ls.iter()
+            .any(|l| l == "Mouse : R50 : R60 : LeftButtonDown : 0 : 0 : 0"),
+        "{ls:?}"
+    );
+    assert!(
+        ls.iter()
+            .any(|l| l == "Mouse : 500 : 600 : LeftButtonUp : 0 : 0 : 0"),
+        "{ls:?}"
+    );
 }
 
 /// Special foreground windows (desktop/taskbar/self) force absolute coords
@@ -186,9 +193,21 @@ fn offsets_mode_records_deltas() {
 
     let ls = lines(&rec);
     // First event has no last point -> absolute; later ones are C-deltas.
-    assert!(ls.iter().any(|l| l == "Mouse : 100 : 100 : Move : 0 : 0 : 0"), "{ls:?}");
-    assert!(ls.iter().any(|l| l == "Mouse : C30 : C-10 : LeftButtonDown : 0 : 0 : 0"), "{ls:?}");
-    assert!(ls.iter().any(|l| l == "Mouse : C10 : C5 : LeftButtonUp : 0 : 0 : 0"), "{ls:?}");
+    assert!(
+        ls.iter()
+            .any(|l| l == "Mouse : 100 : 100 : Move : 0 : 0 : 0"),
+        "{ls:?}"
+    );
+    assert!(
+        ls.iter()
+            .any(|l| l == "Mouse : C30 : C-10 : LeftButtonDown : 0 : 0 : 0"),
+        "{ls:?}"
+    );
+    assert!(
+        ls.iter()
+            .any(|l| l == "Mouse : C10 : C5 : LeftButtonUp : 0 : 0 : 0"),
+        "{ls:?}"
+    );
 }
 
 /// OS-level or settings-level button swap rewrites Left<->Right codes in
@@ -250,10 +269,7 @@ fn trim_last_key_event_removes_hotkey_keys() {
     let ls = lines(&rec);
     // Ctrl down/up (modifiers) and Q (first non-modifier) are gone; the
     // earlier 'A' keydown survives.
-    assert_eq!(
-        ls.iter().filter(|l| l.starts_with("Keyboard")).count(),
-        1
-    );
+    assert_eq!(ls.iter().filter(|l| l.starts_with("Keyboard")).count(), 1);
     assert!(ls.iter().any(|l| l == "Keyboard : A : KeyDown"), "{ls:?}");
 }
 
@@ -292,7 +308,7 @@ fn pause_resume_gating_and_delay_clock_reset() {
 
     host.tick_ms = 9000;
     rec.resume(&host); // clock resets to 9000
-    // First keyup after resume is suppressed even though the list is non-empty.
+                       // First keyup after resume is suppressed even though the list is non-empty.
     host.tick_ms = 9010;
     rec.on_key_event(0x42, KeyboardEventType::KeyUp, &host, &settings);
     assert_eq!(rec.command_count(), 2);

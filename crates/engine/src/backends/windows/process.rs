@@ -11,8 +11,7 @@ use regex::Regex;
 
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-    TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 
 use crate::backends::windows_pure::strip_exe_suffix;
@@ -20,7 +19,7 @@ use crate::command::like;
 
 /// All process names (without the ".exe" extension), like
 /// `Process.GetProcesses().Select(p => p.ProcessName)`.
-fn process_names() -> Vec<String> {
+pub(crate) fn process_names() -> Vec<String> {
     let mut names = Vec::new();
     // SAFETY: snapshot handle is closed on all paths below.
     unsafe {

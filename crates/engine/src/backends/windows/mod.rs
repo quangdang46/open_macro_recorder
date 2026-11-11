@@ -23,8 +23,9 @@ pub use recorder::WinInputRecorder;
 use std::process::Command;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -33,7 +34,6 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorInfo, GetSystemMetrics, LoadCursorW, CURSORINFO, SM_SWAPBUTTON, SW_SHOWNORMAL,
 };
-use windows::core::{HSTRING, PCWSTR};
 
 use crate::host::{InputWatch, PlatformHost, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
@@ -56,9 +56,7 @@ impl WindowsHost {
             // SAFETY: plain Win32 call; failure is ignored like the C#
             // manifest path which simply wouldn't apply.
             unsafe {
-                let _ = SetProcessDpiAwarenessContext(
-                    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-                );
+                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             }
         });
         Self {
@@ -196,10 +194,7 @@ impl PlatformHost for WindowsHost {
     fn unregister_hotkeys(&self) {
         self.hotkeys.unregister_all();
     }
-    fn watch_any_input(
-        &self,
-        on_input: Box<dyn FnMut() + Send>,
-    ) -> Option<Box<dyn InputWatch>> {
+    fn watch_any_input(&self, on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
         input::watch_any_input(on_input)
     }
 
@@ -283,6 +278,10 @@ impl PlatformHost for WindowsHost {
     /// `IfProcessExistsCommand.FindProcessByName` via Toolhelp32 snapshot.
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
         process::process_exists(name, treat_as_regex)
+    }
+    /// `Process.GetProcesses().Select(p => p.ProcessName)` — EditWaitProcessForm.
+    fn process_names(&self) -> Vec<String> {
+        process::process_names()
     }
 
     // ---- misc ----

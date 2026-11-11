@@ -80,6 +80,22 @@ impl MacroCommand for LabelCommand {
     fn apply_import_suffix(&mut self, suffix: &str) {
         self.label_name.push_str(suffix);
     }
+
+    // ---- EditLabelForm dialog accessors (batch 4) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::Label(
+            crate::command::LabelDialogFields {
+                label_name: self.label_name.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::Label(f) = fields {
+            self.label_name = f.label_name.clone();
+        }
+    }
 }
 
 /// `CommentCommand`.
@@ -99,6 +115,22 @@ impl MacroCommand for CommentCommand {
     }
     fn to_line(&self) -> String {
         format!("COMMENT : {}", self.text)
+    }
+
+    // ---- EditCommentForm dialog accessors (batch 4) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::Comment(
+            crate::command::CommentDialogFields {
+                text: self.text.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::Comment(f) = fields {
+            self.text = f.text.clone();
+        }
     }
 }
 
@@ -159,6 +191,22 @@ impl MacroCommand for GotoCommand {
     }
     fn apply_import_suffix(&mut self, suffix: &str) {
         self.label_name.push_str(suffix);
+    }
+
+    // ---- EditGotoForm dialog accessors (batch 4) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::Goto(
+            crate::command::GotoDialogFields {
+                label_name: self.label_name.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::Goto(f) = fields {
+            self.label_name = f.label_name.clone();
+        }
     }
 }
 
@@ -317,6 +365,22 @@ impl MacroCommand for PlayMacroCommand {
     }
     fn play_macro_path(&self) -> Option<String> {
         Some(self.filename.clone())
+    }
+
+    // ---- EditPlayMacroForm dialog accessors (batch 4) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::PlayMacro(
+            crate::command::PlayMacroDialogFields {
+                filename: self.filename.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::PlayMacro(f) = fields {
+            self.filename = f.filename.clone();
+        }
     }
 }
 

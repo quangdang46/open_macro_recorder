@@ -101,8 +101,19 @@ pub fn get_bitmap_as_base64(bmp: &[u8]) -> String {
 /// Decode a base64 image payload (the on-disk FIND IMAGE / IF IMAGE format)
 /// straight to RGB24. `None` on bad base64 or undecodable bytes.
 pub fn decode_base64_image(base64_image: &str) -> Option<Rgb24Image> {
-    let bytes = BASE64.decode(base64_image).ok()?;
+    let bytes = decode_base64_payload(base64_image)?;
     decode_to_rgb24(&bytes)
+}
+
+/// `Convert.FromBase64String` semantics for the FIND IMAGE / IF IMAGE
+/// payload: it ignores whitespace, so strip it before the strict decode.
+/// `None` on bad base64 (the C# ctor's catch stores null).
+pub(crate) fn decode_base64_payload(base64_image: &str) -> Option<Vec<u8>> {
+    let cleaned: String = base64_image
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    BASE64.decode(cleaned).ok()
 }
 
 /// Port of `FindPixelCommand.GetPixelColor`: 0xRRGGBB of one pixel via

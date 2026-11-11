@@ -134,33 +134,35 @@ fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEve
             x: pos.x.round() as i32,
             y: pos.y.round() as i32,
         }),
-        CGEventType::LeftMouseDown | CGEventType::LeftMouseUp => Some(
-            RecordedInputEvent::MouseButton {
+        CGEventType::LeftMouseDown | CGEventType::LeftMouseUp => {
+            Some(RecordedInputEvent::MouseButton {
                 button: RecordedMouseButton::Left,
                 down: matches!(etype, CGEventType::LeftMouseDown),
                 x: pos.x.round() as i32,
                 y: pos.y.round() as i32,
-            },
-        ),
-        CGEventType::RightMouseDown | CGEventType::RightMouseUp => Some(
-            RecordedInputEvent::MouseButton {
+            })
+        }
+        CGEventType::RightMouseDown | CGEventType::RightMouseUp => {
+            Some(RecordedInputEvent::MouseButton {
                 button: RecordedMouseButton::Right,
                 down: matches!(etype, CGEventType::RightMouseDown),
                 x: pos.x.round() as i32,
                 y: pos.y.round() as i32,
-            },
-        ),
-        CGEventType::OtherMouseDown | CGEventType::OtherMouseUp => Some(
-            RecordedInputEvent::MouseButton {
+            })
+        }
+        CGEventType::OtherMouseDown | CGEventType::OtherMouseUp => {
+            Some(RecordedInputEvent::MouseButton {
                 button: RecordedMouseButton::Middle,
                 down: matches!(etype, CGEventType::OtherMouseDown),
                 x: pos.x.round() as i32,
                 y: pos.y.round() as i32,
-            },
-        ),
+            })
+        }
         CGEventType::ScrollWheel => {
             let delta = event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1);
-            Some(RecordedInputEvent::Scroll { delta_y: delta as i32 })
+            Some(RecordedInputEvent::Scroll {
+                delta_y: delta as i32,
+            })
         }
         _ => None,
     }

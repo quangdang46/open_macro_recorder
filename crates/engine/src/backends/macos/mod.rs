@@ -38,7 +38,7 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use xcap::{Monitor, Window};
 
 use crate::command::like;
-use crate::host::{InputWatch, PlaybackHost, PlatformHost, ScreenCaptureRgb24};
+use crate::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
 /// Millisecond tick count — same unix-epoch-millis default as the
@@ -213,10 +213,7 @@ impl PlatformHost for MacosHost {
     /// Watch for any user input; fires once on the first event. Backed by
     /// a `CGEventTap` listener thread (RAII — dropping the returned guard
     /// stops the tap).
-    fn watch_any_input(
-        &self,
-        on_input: Box<dyn FnMut() + Send>,
-    ) -> Option<Box<dyn InputWatch>> {
+    fn watch_any_input(&self, on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
         let mut on_input = Some(on_input);
         let tap = input::spawn_event_tap(input::all_input_event_types(), move |_, _| {
             if let Some(mut cb) = on_input.take() {
@@ -288,7 +285,12 @@ impl PlatformHost for MacosHost {
             return None;
         }
         let img = monitor
-            .capture_region(left as u32, top as u32, (right - left) as u32, (bottom - top) as u32)
+            .capture_region(
+                left as u32,
+                top as u32,
+                (right - left) as u32,
+                (bottom - top) as u32,
+            )
             .ok()?;
         let (w, h) = (img.width() as usize, img.height() as usize);
         let rgba = img.into_raw();
@@ -319,7 +321,9 @@ impl PlatformHost for MacosHost {
     // ---- windows (xcap::Window wraps CGWindowListCopyWindowInfo) ----
 
     fn foreground_window_title(&self) -> Option<String> {
-        front_window().and_then(|w| w.title().ok()).filter(|t| !t.is_empty())
+        front_window()
+            .and_then(|w| w.title().ok())
+            .filter(|t| !t.is_empty())
     }
 
     /// C# `IsForegroundWindowSpecial`: no front window, or the front
@@ -368,8 +372,12 @@ impl PlatformHost for MacosHost {
 
     fn close_window_by_title(&self, title: &str, treat_as_regex: bool) {
         // Port of MacOSBackend.CloseWindow: activate owner, Cmd+W.
-        let Some(w) = find_window(title, treat_as_regex) else { return };
-        let Some(owner) = w.app_name().ok() else { return };
+        let Some(w) = find_window(title, treat_as_regex) else {
+            return;
+        };
+        let Some(owner) = w.app_name().ok() else {
+            return;
+        };
         activate_app(&owner);
         apple_script(&format!(
             "tell application \"System Events\" to tell (first process whose name is {}) to keystroke \"w\" using command down",
@@ -395,7 +403,9 @@ impl PlatformHost for MacosHost {
         _state: i32,
         rect: Option<Rect>,
     ) {
-        let Some(w) = find_window(title, treat_as_regex) else { return };
+        let Some(w) = find_window(title, treat_as_regex) else {
+            return;
+        };
         let (Some(owner), Ok(name)) = (w.app_name().ok(), w.title()) else {
             return;
         };
@@ -444,9 +454,7 @@ impl PlatformHost for MacosHost {
             0 => "log out",
             _ => "shut down",
         };
-        apple_script(&format!(
-            "tell application \"System Events\" to {event}"
-        ));
+        apple_script(&format!("tell application \"System Events\" to {event}"));
     }
 
     /// C# `LockWorkStation` -> CGSession -suspend.
@@ -725,11 +733,13 @@ impl PlaybackHost for MacOsPlaybackHost {
     /// Latch the wait-for-user flag; the actual resume is driven by the
     /// WAIT command's hotkey/watch path plus `resume_play_wait_for_user`.
     fn pause_play_wait_for_user(&mut self) {
-        self.pause_play_wait_for_user_active.store(true, Ordering::SeqCst);
+        self.pause_play_wait_for_user_active
+            .store(true, Ordering::SeqCst);
     }
 
     fn resume_play_wait_for_user(&mut self) {
-        self.pause_play_wait_for_user_active.store(false, Ordering::SeqCst);
+        self.pause_play_wait_for_user_active
+            .store(false, Ordering::SeqCst);
     }
 
     /// stderr + optional UI message handler (native dialogs need the UI
@@ -774,15 +784,10 @@ impl PlaybackHost for MacOsPlaybackHost {
     /// onto the same thread would deadlock if the caller blocks on the
     /// result; our actions are `FnOnce` fire-and-forget so this is safe.
     fn run_on_ui_thread(&self, action: Box<dyn FnOnce() + Send>) {
-        let dispatcher = self
-            .ui_dispatcher
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone());
+        let dispatcher = self.ui_dispatcher.lock().ok().and_then(|slot| slot.clone());
         match dispatcher {
             Some(d) => d(action),
             None => action(),
         }
     }
 }
-

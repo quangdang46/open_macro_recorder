@@ -16,17 +16,17 @@ use std::time::Duration;
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, MapVirtualKeyW, MAP_VIRTUAL_KEY_TYPE, MOUSEINPUT, MOUSE_EVENT_FLAGS,
-    RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY,
+    GetAsyncKeyState, MapVirtualKeyW, RegisterHotKey, SendInput, UnregisterHotKey,
+    HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    MAP_VIRTUAL_KEY_TYPE, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, KBDLLHOOKSTRUCT,
-    MSLLHOOKSTRUCT, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    HC_ACTION, HHOOK, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_USER, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK,
+    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER,
 };
 
 use crate::backends::windows_pure as pure;
@@ -107,9 +107,7 @@ pub fn set_cursor_pos(x: i32, y: i32) {
     let (ox, oy, w, h) = virtual_screen();
     let nx = pure::abs_coord_65535(x, ox, w);
     let ny = pure::abs_coord_65535(y, oy, h);
-    let flags = pure::MOUSEEVENTF_ABSOLUTE
-        | pure::MOUSEEVENTF_MOVE
-        | pure::MOUSEEVENTF_VIRTUALDESK;
+    let flags = pure::MOUSEEVENTF_ABSOLUTE | pure::MOUSEEVENTF_MOVE | pure::MOUSEEVENTF_VIRTUALDESK;
     send_inputs(&[mouse_input(nx as i32, ny as i32, 0, flags)]);
 }
 
@@ -253,7 +251,9 @@ impl HotkeyManager {
         self.post_wake();
         // The pump answers promptly; a dead pump yields `false` like a
         // failed RegisterHotKey.
-        reply_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or(false)
     }
 
     pub fn unregister(&self, vk: i32, mods: HotkeyModifiers) {
@@ -293,19 +293,14 @@ impl Drop for HotkeyManager {
     }
 }
 
-fn hotkey_pump(
-    ops: Arc<Mutex<VecDeque<HotkeyOp>>>,
-    thread_id: Arc<AtomicU32>,
-    ready: Sender<u32>,
-) {
+fn hotkey_pump(ops: Arc<Mutex<VecDeque<HotkeyOp>>>, thread_id: Arc<AtomicU32>, ready: Sender<u32>) {
     // SAFETY: GetCurrentThreadId has no preconditions.
     let tid = unsafe { GetCurrentThreadId() };
     thread_id.store(tid, Ordering::Release);
     let _ = ready.send(tid);
 
     // id -> (vk, mods, callback). Owned entirely by this thread.
-    let mut entries: HashMap<i32, (i32, HotkeyModifiers, Box<dyn FnMut() + Send>)> =
-        HashMap::new();
+    let mut entries: HashMap<i32, (i32, HotkeyModifiers, Box<dyn FnMut() + Send>)> = HashMap::new();
     let mut next_id: i32 = 1;
 
     // SAFETY: standard message loop; `msg` is a valid out-param.
@@ -322,9 +317,8 @@ fn hotkey_pump(
                     if let Some(entry) = entries.get_mut(&id) {
                         // C# wraps the invoke in try/catch — a panicking
                         // callback must not kill the pump.
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                            || (entry.2)(),
-                        ));
+                        let result =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (entry.2)()));
                         let _ = result;
                     }
                 }
@@ -457,7 +451,10 @@ impl RecordedInput {
     /// enum — the C# records the raw int verbatim, which we surface via
     /// [`RecordedInput::Mouse::msg`] for the recorder to interpret.
     pub fn mouse_event_code(&self) -> Option<MouseEventCodes> {
-        let Self::Mouse { msg, mouse_data, .. } = self else {
+        let Self::Mouse {
+            msg, mouse_data, ..
+        } = self
+        else {
             return None;
         };
         Some(match *msg {
@@ -541,9 +538,7 @@ impl InputHook {
     /// Install both LL hooks. `on_event` is invoked on the dispatcher thread
     /// once per observed input event until the recorder is dropped.
     /// Returns `Err` if either hook fails to install.
-    pub fn start(
-        on_event: impl FnMut(RecordedInput) + Send + 'static,
-    ) -> std::io::Result<Self> {
+    pub fn start(on_event: impl FnMut(RecordedInput) + Send + 'static) -> std::io::Result<Self> {
         let (events_tx, events_rx) = std::sync::mpsc::channel::<RecordedInput>();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
         let (dispatcher_quit_tx, dispatcher_quit_rx) = channel::<()>();
@@ -557,12 +552,10 @@ impl InputHook {
                 *RECORDER_TX.lock().unwrap() = Some(events_tx);
                 // SAFETY: LL hooks with hMod NULL install for the calling
                 // thread; the procs are 'static fns.
-                let kbd = unsafe {
-                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook_proc), None, 0)
-                };
-                let mouse = unsafe {
-                    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0)
-                };
+                let kbd =
+                    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook_proc), None, 0) };
+                let mouse =
+                    unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0) };
                 match (kbd, mouse) {
                     (Ok(k), Ok(m)) => {
                         let _ = ready_tx.send(Ok(tid));
@@ -607,9 +600,9 @@ impl InputHook {
                 loop {
                     match events_rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(ev) => {
-                            let _ = std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| on_event(ev)),
-                            );
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                on_event(ev)
+                            }));
                         }
                         Err(_) => {
                             if dispatcher_quit_rx.try_recv().is_ok() {
@@ -673,11 +666,7 @@ fn hook_pump_loop(kbd: HHOOK, mouse: HHOOK) {
     *RECORDER_TX.lock().unwrap() = None;
 }
 
-unsafe extern "system" fn kbd_hook_proc(
-    n_code: i32,
-    w_param: WPARAM,
-    l_param: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn kbd_hook_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
     // SAFETY: for HC_ACTION, l_param points to a KBDLLHOOKSTRUCT for the
     // duration of the callback (guaranteed by Win32 for LL hooks).
     if n_code == HC_ACTION as i32 {

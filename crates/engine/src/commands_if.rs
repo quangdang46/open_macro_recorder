@@ -11,7 +11,6 @@
 
 use std::path::Path;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use regex::Regex;
 
 use crate::command::{escape_text, is_numeric, like, CommandContext, CommandKind, MacroCommand};
@@ -65,6 +64,22 @@ impl MacroCommand for IfMessageCommand {
     }
     fn kind(&self) -> CommandKind {
         CommandKind::If
+    }
+
+    // ---- EditIfMessageForm dialog accessors (batch 4) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::IfMessage(
+            crate::command::IfMessageDialogFields {
+                message_text: self.message_text.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::IfMessage(f) = fields {
+            self.message_text = f.message_text.clone();
+        }
     }
 }
 
@@ -146,6 +161,22 @@ impl MacroCommand for IfFileExistsCommand {
     fn kind(&self) -> CommandKind {
         CommandKind::If
     }
+
+    // ---- EditIfFileExistsForm dialog accessors (batch 2) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::FilePath(
+            crate::command::FilePathDialogFields {
+                filename: self.filename.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::FilePath(f) = fields {
+            self.filename = f.filename.clone();
+        }
+    }
 }
 
 // ---------- IF CLIPBOARD EQUALS ----------
@@ -195,6 +226,28 @@ impl MacroCommand for IfClipboardCommand {
     fn kind(&self) -> CommandKind {
         CommandKind::If
     }
+
+    // ---- EditIfClipForm dialog accessors (batch 4) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::IfClip(
+            crate::command::IfClipDialogFields {
+                compared_text: self.compared_text.clone(),
+                not_equals: self.not_equals,
+                contains: self.contains,
+                compare_type: self.compare_type,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::IfClip(f) = fields {
+            self.compared_text = f.compared_text.clone();
+            self.not_equals = f.not_equals;
+            self.contains = f.contains;
+            self.compare_type = f.compare_type;
+        }
+    }
 }
 
 // ---------- IF WINDOW EXISTS ----------
@@ -228,6 +281,24 @@ impl MacroCommand for IfWindowExistsCommand {
     fn kind(&self) -> CommandKind {
         CommandKind::If
     }
+
+    // ---- EditIfWindowExistsForm dialog accessors (batch 2) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::WindowCaption(
+            crate::command::WindowCaptionDialogFields {
+                window_caption: self.window_name.clone(),
+                treat_as_regex: self.treat_as_regex,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::WindowCaption(f) = fields {
+            self.window_name = f.window_caption.clone();
+            self.treat_as_regex = f.treat_as_regex;
+        }
+    }
 }
 
 // ---------- IF WINDOW IN FOCUS ----------
@@ -239,8 +310,11 @@ pub struct IfWindowInFocusCommand {
 }
 
 impl IfWindowInFocusCommand {
-    fn evaluate(&self, ctx: &CommandContext) -> bool {
-        let Some(title) = ctx.host.foreground_window_title() else {
+    /// Condition check shared by `process` and the edit dialog's
+    /// `btnTest` — only `ctx.host`/`host` is read, so the signature takes
+    /// the host directly.
+    fn evaluate(&self, host: &dyn crate::host::PlatformHost) -> bool {
+        let Some(title) = host.foreground_window_title() else {
             return false;
         };
         if title.is_empty() {
@@ -262,7 +336,7 @@ impl IfWindowInFocusCommand {
 
 impl MacroCommand for IfWindowInFocusCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        if_process(self.evaluate(ctx), ctx)
+        if_process(self.evaluate(ctx.host), ctx)
     }
     fn command_name(&self) -> &'static str {
         "IF WINDOW IN FOCUS"
@@ -279,6 +353,24 @@ impl MacroCommand for IfWindowInFocusCommand {
     }
     fn kind(&self) -> CommandKind {
         CommandKind::If
+    }
+
+    // ---- EditIfWndInFocusForm dialog accessors (batch 2) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::WindowCaption(
+            crate::command::WindowCaptionDialogFields {
+                window_caption: self.window_name.clone(),
+                treat_as_regex: self.treat_as_regex,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::WindowCaption(f) = fields {
+            self.window_name = f.window_caption.clone();
+            self.treat_as_regex = f.treat_as_regex;
+        }
     }
 }
 
@@ -315,6 +407,24 @@ impl MacroCommand for IfProcessExistsCommand {
     }
     fn kind(&self) -> CommandKind {
         CommandKind::If
+    }
+
+    // ---- EditIfProcessForm dialog accessors (batch 2) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::ProcessName(
+            crate::command::ProcessNameDialogFields {
+                process_name: self.process_name.clone(),
+                treat_as_regex: self.treat_as_regex,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::ProcessName(f) = fields {
+            self.process_name = f.process_name.clone();
+            self.treat_as_regex = f.treat_as_regex;
+        }
     }
 }
 
@@ -357,6 +467,24 @@ impl MacroCommand for IfCurIterCommand {
     }
     fn kind(&self) -> CommandKind {
         CommandKind::If
+    }
+
+    // ---- EditIfCurIterForm dialog accessors (batch 4) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::IfCurIter(
+            crate::command::IfCurIterDialogFields {
+                iteration_number: self.iteration_number,
+                mod_flag: self.mod_flag,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::IfCurIter(f) = fields {
+            self.iteration_number = f.iteration_number;
+            self.mod_flag = f.mod_flag;
+        }
     }
 }
 
@@ -490,12 +618,14 @@ pub struct IfImageCommand {
 
 impl IfImageCommand {
     /// Port of `IfImageCommand(string base64Image)` — invalid base64 yields
-    /// `image_bytes: None` (C# catches and stores null).
+    /// `image_bytes: None` (C# catches and stores null);
+    /// `Convert.FromBase64String` ignores whitespace, so it is stripped
+    /// before decoding.
     pub fn from_base64(base64_image: &str) -> Self {
         let image_bytes = if base64_image.is_empty() {
             None
         } else {
-            BASE64.decode(base64_image).ok()
+            crate::screen_match::decode_base64_payload(base64_image)
         };
         Self {
             image_bytes,
@@ -579,6 +709,174 @@ impl IfImageCommand {
         } else {
             flag
         }
+    }
+}
+
+// ---------- edit-dialog "Test" evaluation ----------
+
+impl IfPixelColorCommand {
+    /// Condition evaluation for the edit dialog's `btnTest` —
+    /// `BaseEditIfForm.btnTest_Click` runs `SaveCommand()` then
+    /// `EvaluateCondition()`. Identical to the `process` condition minus
+    /// flow control; `relative_coordinates` is ignored exactly like the
+    /// original `EvaluateCondition` (see the struct doc).
+    pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
+        match get_pixel_color(self.x, self.y, host) {
+            None => false,
+            Some(c) => {
+                let eq = self.color == c;
+                if self.not_equals {
+                    !eq
+                } else {
+                    eq
+                }
+            }
+        }
+    }
+}
+
+impl IfPixelFoundCommand {
+    /// `btnTest` condition for IF PIXEL FOUND — `find_pixel(...).is_some()`.
+    pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
+        find_pixel(
+            self.color,
+            self.foreground_window_only,
+            self.search_in_rect,
+            self.rectangle_to_search_in,
+            host,
+        )
+        .is_some()
+    }
+}
+
+// ---------- edit-dialog "Test" evaluation (batch 4) ----------
+
+impl IfClipboardCommand {
+    /// Condition evaluation for the edit dialog's `btnTest` —
+    /// `BaseEditIfForm.btnTest_Click` runs `SaveCommand()` then
+    /// `EvaluateCondition()`. Identical to the `process` condition minus
+    /// flow control (the C# `EvaluateCondition` and our `process` both
+    /// reduce to `flag != NOTEquals`).
+    pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
+        let flag = crate::clipboard::clipboard_matches(
+            host,
+            &self.compared_text,
+            self.compare_type,
+        );
+        if self.not_equals {
+            !flag
+        } else {
+            flag
+        }
+    }
+}
+
+impl IfCurIterCommand {
+    /// `btnTest` condition for IF ITERATION EQUALS. `current_iteration`
+    /// is the innermost repeater's `RepeatState.iteration` (`None` =
+    /// empty `RepeatersStack` — the C# `Peek()` catch returns `false`).
+    ///
+    /// Returns `None` where the C# `EvaluateCondition` throws — MOD with
+    /// `IterationNumber == 0` (`% 0`); `btnTest_Click`'s catch then shows
+    /// "Error. Could not test the IF command."
+    pub fn eval_condition(&self, current_iteration: Option<i64>) -> Option<bool> {
+        let Some(iteration) = current_iteration else {
+            return Some(false);
+        };
+        if self.mod_flag {
+            if self.iteration_number == 0 {
+                return None;
+            }
+            Some((iteration + 1) % self.iteration_number == 0)
+        } else {
+            Some(iteration + 1 == self.iteration_number)
+        }
+    }
+}
+
+impl IfMessageCommand {
+    /// `btnTest` condition for IF MESSAGE — `EvaluateCondition` is just
+    /// `PlayList.Host.ConfirmYesNo(MessageText)`, i.e. the YES/NO prompt.
+    pub fn eval_condition(&self, playback: &dyn crate::host::PlaybackHost) -> bool {
+        playback.confirm_yes_no(&self.message_text)
+    }
+}
+
+impl IfImageCommand {
+    /// `btnTest` condition for IF IMAGE — the same logic as the private
+    /// `evaluate`, minus the `CommandContext` (only `ctx.host` was read).
+    /// Keeps the `position_mouse_to_img` side effect: the C#
+    /// `EvaluateCondition` moves the cursor on a hit too.
+    pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
+        let Some(bytes) = &self.image_bytes else {
+            return self.not_found;
+        };
+        // C# IfImageCommand uses SearchRegion ?? full screen with NO clamping.
+        let region = self.search_region.unwrap_or(Rect::new(
+            0,
+            0,
+            host.screen_width(),
+            host.screen_height(),
+        ));
+        let Some(small) = decode_to_rgb24(bytes) else {
+            return self.not_found;
+        };
+        let Some(cap) = capture_with_cursor_park(region, host) else {
+            return self.not_found;
+        };
+        let found = search_bitmap(&small, &cap, self.similarity);
+        let flag = found.is_some();
+        if flag && self.position_mouse_to_img {
+            if let Some(f) = found {
+                set_cursor_to_match(f, region, host);
+            }
+        }
+        if self.not_found {
+            !flag
+        } else {
+            flag
+        }
+    }
+}
+
+// ---------- edit-dialog "Test" evaluation (batch 2) ----------
+//
+// `BaseEditIfForm.btnTest_Click` runs `SaveCommand()` then
+// `EvaluateCondition()` and shows the bool in a MessageBox. These are the
+// batch-2 `EvaluateCondition` ports — same shape as the batch-3
+// `eval_condition` methods above: concrete-type helpers taking only the
+// `PlatformHost` (the C# reaches the static `Host`).
+
+impl IfFileExistsCommand {
+    /// `btnTest` condition for IF FILE EXISTS — the wildcard/`is_file`
+    /// check needs no host services (`_host` unused, kept for a uniform
+    /// signature across the IF dialogs).
+    pub fn eval_condition(&self, _host: &dyn crate::host::PlatformHost) -> bool {
+        self.evaluate()
+    }
+}
+
+impl IfWindowExistsCommand {
+    /// `btnTest` condition for IF WINDOW EXISTS —
+    /// `Host.WindowExists(name, regex)`.
+    pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
+        host.window_exists(&self.window_name, self.treat_as_regex)
+    }
+}
+
+impl IfWindowInFocusCommand {
+    /// `btnTest` condition for IF WINDOW IN FOCUS — the private
+    /// `evaluate`, minus the `CommandContext` (only `ctx.host` was read).
+    pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
+        self.evaluate(host)
+    }
+}
+
+impl IfProcessExistsCommand {
+    /// `btnTest` condition for IF PROCESS EXISTS —
+    /// `Host.ProcessExists(name, regex)`.
+    pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
+        host.process_exists(&self.process_name, self.treat_as_regex)
     }
 }
 

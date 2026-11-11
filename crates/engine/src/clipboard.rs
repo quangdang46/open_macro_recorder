@@ -244,7 +244,10 @@ mod tests {
             if !self.formats_supported {
                 return None;
             }
-            self.log.lock().unwrap().push("snapshot_formats".to_string());
+            self.log
+                .lock()
+                .unwrap()
+                .push("snapshot_formats".to_string());
             Some(Box::new("snap".to_string()) as Box<dyn Any + Send>)
         }
         fn clipboard_restore_formats(&self, snapshot: Box<dyn Any + Send>) {
@@ -254,7 +257,10 @@ mod tests {
             }
         }
         fn send_key(&self, vk: i32, event: KeyboardEventType) {
-            self.log.lock().unwrap().push(format!("key({vk},{event:?})"));
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("key({vk},{event:?})"));
         }
     }
 
@@ -367,7 +373,11 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(900), "elapsed {elapsed:?}");
         assert!(elapsed < Duration::from_millis(1500), "elapsed {elapsed:?}");
         // It kept polling (~100 reads at 10ms) rather than giving up early.
-        assert!(host.reads.load(Ordering::Relaxed) > 10, "reads {}", host.reads.load(Ordering::Relaxed));
+        assert!(
+            host.reads.load(Ordering::Relaxed) > 10,
+            "reads {}",
+            host.reads.load(Ordering::Relaxed)
+        );
     }
 
     #[test]

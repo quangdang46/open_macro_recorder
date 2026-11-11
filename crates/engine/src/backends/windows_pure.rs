@@ -93,7 +93,7 @@ pub fn abs_coord_65535(pos: i32, origin: i32, extent: i32) -> u32 {
 /// `RegisterHotKey` fsModifiers: HotkeyModifiers bits already equal the
 /// MOD_ALT/MOD_CONTROL/MOD_SHIFT/MOD_WIN values (1/2/4/8); pass through.
 pub fn hotkey_fs_modifiers(mods: HotkeyModifiers) -> u32 {
-    u32::from(mods.0)
+    mods.0 as u32
 }
 
 /// Wheel delta in WHEEL_DELTA (120) units from the signed high word of
@@ -198,5 +198,4 @@ mod tests {
         assert_eq!(strip_exe_suffix("chrome"), "chrome");
         assert_eq!(strip_exe_suffix("exe"), "exe");
     }
-
 }

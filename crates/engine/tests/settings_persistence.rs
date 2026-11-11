@@ -7,11 +7,11 @@
 use std::fs;
 use std::path::PathBuf;
 
+use openrecorder_engine::settings::Settings;
 use openrecorder_engine::settings_store::{
     add_recent_file, load_recent_files_from, load_settings_from, save_recent_files_to,
     save_settings_to, MAX_RECENT_FILES,
 };
-use openrecorder_engine::settings::Settings;
 use openrecorder_engine::HotkeyModifiers;
 
 fn temp_file(name: &str) -> PathBuf {
@@ -64,15 +64,24 @@ fn full_settings_round_trip() {
 fn missing_and_corrupt_files_yield_defaults() {
     let missing = temp_file("missing");
     // temp_file creates the dir but not the file.
-    assert_eq!(as_json(&load_settings_from(&missing)), as_json(&Settings::default()));
+    assert_eq!(
+        as_json(&load_settings_from(&missing)),
+        as_json(&Settings::default())
+    );
 
     let corrupt = temp_file("corrupt");
     fs::write(&corrupt, b"{ this is not json").unwrap();
-    assert_eq!(as_json(&load_settings_from(&corrupt)), as_json(&Settings::default()));
+    assert_eq!(
+        as_json(&load_settings_from(&corrupt)),
+        as_json(&Settings::default())
+    );
 
     let garbage = temp_file("garbage");
     fs::write(&garbage, b"\x00\x01\x02binary").unwrap();
-    assert_eq!(as_json(&load_settings_from(&garbage)), as_json(&Settings::default()));
+    assert_eq!(
+        as_json(&load_settings_from(&garbage)),
+        as_json(&Settings::default())
+    );
 }
 
 /// Partial JSON merges onto defaults field-by-field (`#[serde(default)]`
@@ -101,7 +110,10 @@ fn partial_json_merges_with_defaults() {
         HotkeyModifiers::SHIFT | HotkeyModifiers::CONTROL // raw value 6
     );
     // Everything else stays at defaults.
-    assert_eq!(s.number_of_playbacks, Settings::default().number_of_playbacks);
+    assert_eq!(
+        s.number_of_playbacks,
+        Settings::default().number_of_playbacks
+    );
     assert_eq!(s.pause_play_key, Settings::default().pause_play_key);
     // Window* keys are not part of the JSON schema — ignored entirely.
     assert_eq!(s.window_top, -1);
@@ -112,7 +124,10 @@ fn partial_json_merges_with_defaults() {
 fn empty_object_yields_defaults() {
     let path = temp_file("empty");
     fs::write(&path, b"{}").unwrap();
-    assert_eq!(as_json(&load_settings_from(&path)), as_json(&Settings::default()));
+    assert_eq!(
+        as_json(&load_settings_from(&path)),
+        as_json(&Settings::default())
+    );
 }
 
 /// The `PausePlayKey == 19 -> P + Ctrl` migration runs on every JSON load

@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 use rand::Rng;
 
 use crate::host::{PlatformHost, PlaybackHost};
-use crate::primitives::{key_name_by_vk, HotkeyModifiers, KeyboardEventType, MouseEventCodes};
+use crate::primitives::{
+    key_name_by_vk, ClipboardCompareType, CoordinatesMode, HotkeyModifiers, KeyboardEventType,
+    MouseEventCodes, Rect,
+};
 use crate::settings::Settings;
 
 /// Row text color in the command list — mirrors `ListItemColorKind`.
@@ -269,6 +272,315 @@ pub trait MacroCommand: Send {
     fn delay_prefix_ms(&self) -> Option<i32> {
         None
     }
+
+    /// Edit-dialog field snapshot — `Some` only for the editable
+    /// commands covered by an `Edit*Form` dialog (batches 1, 2 and 4).
+    /// `None` for everything else, including the non-editable
+    /// WAIT FOR CURSOR.
+    fn edit_dialog_fields(&self) -> Option<EditDialogFields> {
+        None
+    }
+
+    /// Write side of [`Self::edit_dialog_fields`]; no-op unless the
+    /// command is an editable type and `fields` is the matching variant.
+    fn apply_edit_dialog_fields(&mut self, _fields: &EditDialogFields) {}
+}
+
+// ---------- edit-dialog field payloads (batch 1) ----------
+//
+// Plain-data snapshots of the editable fields of MouseCommand,
+// KeyboardCommand, DelayCommand and the three WAIT commands, used by the
+// UI edit dialogs so they never need to downcast `SharedCommand` trait
+// objects. Populated via `MacroCommand::edit_dialog_fields` /
+// `apply_edit_dialog_fields`.
+
+/// `MouseCommand` editable fields (EditMouseForm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseDialogFields {
+    pub mouse_x: i32,
+    pub mouse_y: i32,
+    pub mouse_event_code: MouseEventCodes,
+    /// Only persisted when the event is `Wheel` (the C# checks
+    /// `cmbEventType.Text == "Wheel"`, NOT `HorizontalWheel`).
+    pub wheel_delta: i32,
+    pub use_current_position_ignore_xy: bool,
+    pub coordinates_mode: CoordinatesMode,
+    pub randomize_coordinates_by: i32,
+}
+
+/// `KeyboardCommand` editable fields (EditKeyboardForm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyboardDialogFields {
+    /// Windows VK code.
+    pub key_code: i32,
+    pub key_event_type: KeyboardEventType,
+}
+
+/// `DelayCommand` editable fields (EditDelayForm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DelayDialogFields {
+    pub pause_in_milliseconds: i32,
+    pub randomize: bool,
+    pub randomize_milliseconds: i32,
+}
+
+/// `WaitForWindowCommand` editable fields (EditWaitForWindowForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitForWindowDialogFields {
+    pub window_caption: String,
+    /// Wait for appear (true) or disappear (false).
+    pub exists: bool,
+    /// 0 waits forever; the dialog stores it verbatim.
+    pub pause_in_milliseconds: i64,
+    pub treat_as_regex: bool,
+}
+
+/// `WaitForUserCommand` editable fields (EditWaitForUserForm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitForUserDialogFields {
+    /// `WaitForAnything` — any input resumes; otherwise `key`/`modifiers`
+    /// name the resume hotkey.
+    pub wait_for_anything: bool,
+    /// Windows VK code of the resume hotkey.
+    pub key: i32,
+    pub modifiers: HotkeyModifiers,
+    /// 0 waits forever.
+    pub pause_in_milliseconds: i64,
+}
+
+/// `WaitForProcessCommand` editable fields (EditWaitProcessForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitForProcessDialogFields {
+    pub process_name: String,
+    /// Wait for appear (true) or disappear (false).
+    pub exists: bool,
+    /// 0 waits forever.
+    pub pause_in_milliseconds: i64,
+    pub treat_as_regex: bool,
+}
+
+/// Tagged union returned by [`MacroCommand::edit_dialog_fields`] — one
+/// variant per editable command with an `Edit*Form` dialog.
+#[derive(Debug, Clone)]
+pub enum EditDialogFields {
+    Mouse(MouseDialogFields),
+    Keyboard(KeyboardDialogFields),
+    Delay(DelayDialogFields),
+    WaitForWindow(WaitForWindowDialogFields),
+    WaitForUser(WaitForUserDialogFields),
+    WaitForProcess(WaitForProcessDialogFields),
+    // ---- batch 2 (file/window/clipboard dialogs) ----
+    FileOpen(FileOpenDialogFields),
+    CopyFile(CopyFileDialogFields),
+    /// Shared by `DeleteFileCommand` and `IfFileExistsCommand` — both
+    /// dialogs edit a single path.
+    FilePath(FilePathDialogFields),
+    /// Shared by `CloseWindowCommand`, `SwitchToWindowCommand`,
+    /// `IfWindowExistsCommand` and `IfWindowInFocusCommand` — all four
+    /// dialogs edit a caption plus the regex flag.
+    WindowCaption(WindowCaptionDialogFields),
+    MoveWindow(MoveWindowDialogFields),
+    ProcessName(ProcessNameDialogFields),
+    SetClipboard(SetClipboardDialogFields),
+    IncrementClipboard(IncrementClipboardDialogFields),
+    /// Shared by `TypeTextCommand`, `TypeDateCommand` and
+    /// `TypeEnvironmentCommand` — each stores one verbatim string.
+    PlainText(PlainTextDialogFields),
+    // ---- batch 4 (IF/repeat/flow/misc dialogs) ----
+    Comment(CommentDialogFields),
+    RunCSharp(RunCSharpDialogFields),
+    Goto(GotoDialogFields),
+    IfClip(IfClipDialogFields),
+    IfCurIter(IfCurIterDialogFields),
+    IfMessage(IfMessageDialogFields),
+    Label(LabelDialogFields),
+    MessageBox(MessageBoxDialogFields),
+    PlayMacro(PlayMacroDialogFields),
+    Ras(RasDialogFields),
+    Repeat(RepeatDialogFields),
+    Shutdown(ShutdownDialogFields),
+    Url(UrlDialogFields),
+}
+
+// ---------- edit-dialog field payloads (batch 2) ----------
+//
+// Same purpose as the batch-1 payloads above: plain-data snapshots so the
+// UI dialogs never downcast `SharedCommand`. Trimming/validation stays in
+// the UI layer (it mirrors each C# `SaveCommand`); these structs carry
+// the final values to store.
+
+/// `FileOpenCommand` editable fields (EditFileOpenForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileOpenDialogFields {
+    pub filename: String,
+    pub arguments: String,
+    pub run_as_administrator: bool,
+}
+
+/// `CopyFileCommand` editable fields (EditCopyFileForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyFileDialogFields {
+    pub from_filename: String,
+    pub to_filename: String,
+}
+
+/// Single-path file commands (EditDelFileForm, EditIfFileExistsForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePathDialogFields {
+    pub filename: String,
+}
+
+/// Caption + regex flag shared by the four window-title dialogs
+/// (EditCloseWindowForm, EditSwitchToWindowForm, EditIfWindowExistsForm,
+/// EditIfWndInFocusForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowCaptionDialogFields {
+    pub window_caption: String,
+    pub treat_as_regex: bool,
+}
+
+/// `MoveWindowCommand` editable fields (EditMoveWndForm). `state` is the
+/// stored (swapped) value — see `MoveWindowCommand::state_code`; `rect`
+/// is stored as edges like the command itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveWindowDialogFields {
+    pub window_caption: String,
+    pub treat_as_regex: bool,
+    /// Stored `MoveWindowCommand.state`: 0 normal, 1 minimized,
+    /// 2 maximized (the C# `State`, NOT the file `StateCode`).
+    pub state: i32,
+    /// `Rect.FromSize(numX, numY, numWidth, numHeight)` — edges.
+    pub rect: Rect,
+}
+
+/// `IfProcessExistsCommand` editable fields (EditIfProcessForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessNameDialogFields {
+    pub process_name: String,
+    pub treat_as_regex: bool,
+}
+
+/// `SetClipboardCommand` editable fields (EditSetClipForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetClipboardDialogFields {
+    /// Already trimmed by the dialog, like the C# `SaveCommand`.
+    pub text: String,
+    pub prompt_for_value: bool,
+    /// Already trimmed by the dialog.
+    pub prompt_text: String,
+}
+
+/// `IncrementClipboardCommand` editable fields (EditIncrClipForm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncrementClipboardDialogFields {
+    pub value: i32,
+}
+
+/// Single-string text commands (EditTypeTextForm, EditTypeDateForm,
+/// EditTypeEnvirForm). `text` is the already-normalized value (the C#
+/// trims TYPE DATE's format but stores the others verbatim).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlainTextDialogFields {
+    pub text: String,
+}
+
+// ---------- edit-dialog field payloads (batch 4) ----------
+//
+// Same purpose as the batch-1/2 payloads: plain-data snapshots so the UI
+// dialogs never downcast `SharedCommand`. Trimming/validation stays in the
+// UI layer (it mirrors each C# `SaveCommand`); these structs carry the
+// final values to store.
+
+/// `CommentCommand` editable fields (EditCommentForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentDialogFields {
+    pub text: String,
+}
+
+/// `RunCSharpCommand` editable fields (EditCSharpForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunCSharpDialogFields {
+    pub csharp_code: String,
+}
+
+/// `GotoCommand` editable fields (EditGotoForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GotoDialogFields {
+    pub label_name: String,
+}
+
+/// `IfClipboardCommand` editable fields (EditIfClipForm). `contains` is
+/// kept for parser fidelity alongside `compare_type` — the dialog derives
+/// both from the four-way comparison radio like the C# `SaveCommand`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IfClipDialogFields {
+    pub compared_text: String,
+    pub not_equals: bool,
+    pub contains: bool,
+    pub compare_type: ClipboardCompareType,
+}
+
+/// `IfCurIterCommand` editable fields (EditIfCurIterForm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IfCurIterDialogFields {
+    pub iteration_number: i64,
+    pub mod_flag: bool,
+}
+
+/// `IfMessageCommand` editable fields (EditIfMessageForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IfMessageDialogFields {
+    pub message_text: String,
+}
+
+/// `LabelCommand` editable fields (EditLabelForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelDialogFields {
+    pub label_name: String,
+}
+
+/// `MessageBoxCommand` editable fields (EditMessageBoxForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageBoxDialogFields {
+    pub message_text: String,
+}
+
+/// `PlayMacroCommand` editable fields (EditPlayMacroForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayMacroDialogFields {
+    pub filename: String,
+}
+
+/// `RasCommand` editable fields (EditRasForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RasDialogFields {
+    pub connection_name: String,
+}
+
+/// `RepeatCommand` editable fields (EditRepeatForm) — all six serialized
+/// values so the four-mode radio state round-trips exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepeatDialogFields {
+    pub repeat_count: i64,
+    pub prompt_number_repeats: bool,
+    pub clipboard_number_repeats: bool,
+    /// Written raw into `to_line` (the C# does not escape it).
+    pub prompt_text: String,
+    pub random_number_repeats: bool,
+    pub random_repeats_upper_limit: i64,
+}
+
+/// `ShutdownCommand` editable fields (EditShutdownForm) — the raw
+/// `ShutdownType` discriminant (1=ShutDown 2=Reboot 3=LogOff 4=Lock).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownDialogFields {
+    pub shut_type: i32,
+}
+
+/// `UrlCommand` editable fields (EditURLForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlDialogFields {
+    pub url: String,
 }
 
 /// Port of `MacroCommand.SendControlV` — Ctrl+V with the original 100ms

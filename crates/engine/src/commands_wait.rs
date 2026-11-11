@@ -141,10 +141,40 @@ impl MacroCommand for RepeatCommand {
     fn kind(&self) -> CommandKind {
         CommandKind::Repeat
     }
+
+    // ---- EditRepeatForm dialog accessors (batch 4) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::Repeat(
+            crate::command::RepeatDialogFields {
+                repeat_count: self.repeat_count,
+                prompt_number_repeats: self.prompt_number_repeats(),
+                clipboard_number_repeats: self.clipboard_number_repeats(),
+                prompt_text: self.prompt_text.clone(),
+                random_number_repeats: self.random_number_repeats(),
+                random_repeats_upper_limit: self.random_repeats_upper_limit,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        // C# SaveCommand order: RepeatCount first, then the mode
+        // properties — their setters zero RepeatCount when enabled, so a
+        // dynamic mode always stores count 0 like the original.
+        if let crate::command::EditDialogFields::Repeat(f) = fields {
+            self.repeat_count = f.repeat_count;
+            self.set_prompt_number_repeats(f.prompt_number_repeats);
+            self.set_clipboard_number_repeats(f.clipboard_number_repeats);
+            self.prompt_text = f.prompt_text.clone();
+            self.set_random_number_repeats(f.random_number_repeats);
+            self.random_repeats_upper_limit = f.random_repeats_upper_limit;
+        }
+    }
 }
 
-/// Port of `WaitForUserCommand`. `pause_in_milliseconds` is stored verbatim
-/// but `abs()`ed when used, matching the C# parser's `Math.Abs`.
+/// Port of `WaitForUserCommand`. `pause_in_milliseconds` is stored
+/// `Math.Abs`'d — the C# parser applies `Math.Abs(int.Parse(array[4]))`
+/// at load time, so `to_line` serializes the positive value.
 pub struct WaitForUserCommand {
     /// `WaitForAnything` — default true (any input resumes).
     pub wait_for_anything: bool,
@@ -262,6 +292,30 @@ impl MacroCommand for WaitForUserCommand {
             self.key, self.modifiers.0, self.wait_for_anything as i32, self.pause_in_milliseconds
         )
     }
+
+    // ---- EditWaitForUserForm dialog accessors (batch 1) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::WaitForUser(
+            crate::command::WaitForUserDialogFields {
+                wait_for_anything: self.wait_for_anything,
+                key: self.key,
+                modifiers: self.modifiers,
+                pause_in_milliseconds: self.pause_in_milliseconds,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::WaitForUser(f) = fields {
+            self.pause_in_milliseconds = f.pause_in_milliseconds;
+            self.wait_for_anything = f.wait_for_anything;
+            if !f.wait_for_anything {
+                self.key = f.key;
+                self.modifiers = f.modifiers;
+            }
+        }
+    }
 }
 
 /// Escape a window/process caption for `to_line` — the C# only replaces
@@ -296,7 +350,7 @@ pub struct WaitForWindowCommand {
     pub window_caption: String,
     /// `Exists` — wait for appear (true) or disappear (false). Default true.
     pub exists: bool,
-    /// `PauseInMilliseconds` — abs()ed at runtime (C# parser Math.Abs).
+    /// `PauseInMilliseconds` — stored `Math.Abs`'d (the C# parser abses at load).
     pub pause_in_milliseconds: i64,
     pub treat_as_regex: bool,
 }
@@ -353,6 +407,28 @@ impl MacroCommand for WaitForWindowCommand {
             self.treat_as_regex as i32
         )
     }
+
+    // ---- EditWaitForWindowForm dialog accessors (batch 1) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::WaitForWindow(
+            crate::command::WaitForWindowDialogFields {
+                window_caption: self.window_caption.clone(),
+                exists: self.exists,
+                pause_in_milliseconds: self.pause_in_milliseconds,
+                treat_as_regex: self.treat_as_regex,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::WaitForWindow(f) = fields {
+            self.window_caption = f.window_caption.clone();
+            self.exists = f.exists;
+            self.pause_in_milliseconds = f.pause_in_milliseconds;
+            self.treat_as_regex = f.treat_as_regex;
+        }
+    }
 }
 
 /// Port of `WaitForProcessCommand` (`WAIT FOR PROCESS : ...`).
@@ -360,7 +436,7 @@ pub struct WaitForProcessCommand {
     pub process_name: String,
     /// `Exists` — wait for appear (true) or disappear (false). Default true.
     pub exists: bool,
-    /// `PauseInMilliseconds` — abs()ed at runtime (C# parser Math.Abs).
+    /// `PauseInMilliseconds` — stored `Math.Abs`'d (the C# parser abses at load).
     pub pause_in_milliseconds: i64,
     pub treat_as_regex: bool,
 }
@@ -426,6 +502,28 @@ impl MacroCommand for WaitForProcessCommand {
             self.pause_in_milliseconds,
             self.treat_as_regex as i32
         )
+    }
+
+    // ---- EditWaitProcessForm dialog accessors (batch 1) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::WaitForProcess(
+            crate::command::WaitForProcessDialogFields {
+                process_name: self.process_name.clone(),
+                exists: self.exists,
+                pause_in_milliseconds: self.pause_in_milliseconds,
+                treat_as_regex: self.treat_as_regex,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::WaitForProcess(f) = fields {
+            self.process_name = f.process_name.clone();
+            self.exists = f.exists;
+            self.pause_in_milliseconds = f.pause_in_milliseconds;
+            self.treat_as_regex = f.treat_as_regex;
+        }
     }
 }
 
@@ -545,7 +643,8 @@ mod tests {
 
         fn window_exists(&self, _title: &str, treat_as_regex: bool) -> bool {
             self.window_exists_calls.fetch_add(1, Ordering::SeqCst);
-            self.last_window_regex.store(treat_as_regex, Ordering::SeqCst);
+            self.last_window_regex
+                .store(treat_as_regex, Ordering::SeqCst);
             self.window_exists_result
         }
 
@@ -558,9 +657,7 @@ mod tests {
 
         fn is_wait_cursor(&self) -> bool {
             self.wait_cursor_remaining
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                    n.checked_sub(1)
-                })
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
         }
     }

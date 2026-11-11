@@ -61,45 +61,96 @@ impl Rect {
 }
 
 /// Port of Primitives.cs `MouseEventCodes`. `Click`/`RightClick` are synthetic
-/// (-1/-2) and never appear on the wire as raw values.
+/// (-1/-2) and never appear on the wire as raw values. `Other` covers the
+/// C# `Enum.Parse` numeric escape: `(MouseEventCodes)999` stores the raw
+/// value, `ToString()` emits the number and playback ignores it — exactly
+/// like an undefined enum member in C#.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
 pub enum MouseEventCodes {
-    LeftButtonDown = 513,
-    LeftButtonUp = 514,
-    Move = 512,
-    Wheel = 522,
-    HorizontalWheel = 526,
-    RightButtonDown = 516,
-    RightButtonUp = 517,
-    MiddleButtonDown = 519,
-    MiddleButtonUp = 520,
-    Click = -1,
-    RightClick = -2,
+    // Discriminants are auto-assigned (the C# values live in `value()` —
+    // explicit ones would collide with `Other`'s implicit tag).
+    LeftButtonDown,
+    LeftButtonUp,
+    Move,
+    Wheel,
+    HorizontalWheel,
+    RightButtonDown,
+    RightButtonUp,
+    MiddleButtonDown,
+    MiddleButtonUp,
+    Click,
+    RightClick,
+    /// Undefined discriminant reached via numeric `Enum.Parse` input
+    /// (e.g. `Mouse : 1 : 2 : 999`).
+    Other(i32),
 }
 
 impl MouseEventCodes {
-    /// C# `c.ToString()` — the variant name used in .mcr files.
-    pub fn name(self) -> &'static str {
+    /// The C# discriminant — `Other(v)` carries `v`.
+    pub const fn value(self) -> i32 {
         match self {
-            Self::LeftButtonDown => "LeftButtonDown",
-            Self::LeftButtonUp => "LeftButtonUp",
-            Self::Move => "Move",
-            Self::Wheel => "Wheel",
-            Self::HorizontalWheel => "HorizontalWheel",
-            Self::RightButtonDown => "RightButtonDown",
-            Self::RightButtonUp => "RightButtonUp",
-            Self::MiddleButtonDown => "MiddleButtonDown",
-            Self::MiddleButtonUp => "MiddleButtonUp",
-            Self::Click => "Click",
-            Self::RightClick => "RightClick",
+            Self::LeftButtonDown => 513,
+            Self::LeftButtonUp => 514,
+            Self::Move => 512,
+            Self::Wheel => 522,
+            Self::HorizontalWheel => 526,
+            Self::RightButtonDown => 516,
+            Self::RightButtonUp => 517,
+            Self::MiddleButtonDown => 519,
+            Self::MiddleButtonUp => 520,
+            Self::Click => -1,
+            Self::RightClick => -2,
+            Self::Other(v) => v,
         }
     }
 
-    /// Port of `MouseCommand.GetMouseCodeByEventName`: unknown names fall back
-    /// to `LeftButtonDown` (C# catches ArgumentException from Enum.Parse).
-    pub fn from_event_name(name: &str) -> Self {
-        match name {
+    /// C# `c.ToString()` — the variant name used in .mcr files; undefined
+    /// numeric values render as the decimal number, like `Enum.ToString`.
+    pub fn name(self) -> String {
+        match self {
+            Self::LeftButtonDown => "LeftButtonDown".to_string(),
+            Self::LeftButtonUp => "LeftButtonUp".to_string(),
+            Self::Move => "Move".to_string(),
+            Self::Wheel => "Wheel".to_string(),
+            Self::HorizontalWheel => "HorizontalWheel".to_string(),
+            Self::RightButtonDown => "RightButtonDown".to_string(),
+            Self::RightButtonUp => "RightButtonUp".to_string(),
+            Self::MiddleButtonDown => "MiddleButtonDown".to_string(),
+            Self::MiddleButtonUp => "MiddleButtonUp".to_string(),
+            Self::Click => "Click".to_string(),
+            Self::RightClick => "RightClick".to_string(),
+            Self::Other(v) => v.to_string(),
+        }
+    }
+
+    /// Port of `MouseCommand.GetMouseCodeByEventName`
+    /// (`(MouseEventCodes)Enum.Parse(typeof(MouseEventCodes), eventName)`):
+    /// numeric strings parse to their discriminant (defined or `Other`),
+    /// names match case-sensitively, and only `ArgumentException` falls back
+    /// to `LeftButtonDown`. An out-of-i32-range number throws
+    /// `OverflowException` in C# — NOT caught — so it is a parse `Err` here.
+    pub fn from_event_name(name: &str) -> Result<Self, String> {
+        let trimmed = name.trim();
+        // Enum.Parse treats an all-numeric string as the discriminant first.
+        if let Ok(v) = trimmed.parse::<i64>() {
+            let v = i32::try_from(v).map_err(|_| format!("Enum.Parse overflow `{name}`"))?;
+            return Ok(match v {
+                513 => Self::LeftButtonDown,
+                514 => Self::LeftButtonUp,
+                512 => Self::Move,
+                522 => Self::Wheel,
+                526 => Self::HorizontalWheel,
+                516 => Self::RightButtonDown,
+                517 => Self::RightButtonUp,
+                519 => Self::MiddleButtonDown,
+                520 => Self::MiddleButtonUp,
+                -1 => Self::Click,
+                -2 => Self::RightClick,
+                _ => Self::Other(v),
+            });
+        }
+        Ok(match trimmed {
             "LeftButtonUp" => Self::LeftButtonUp,
             "Move" => Self::Move,
             "Wheel" => Self::Wheel,
@@ -110,8 +161,10 @@ impl MouseEventCodes {
             "MiddleButtonUp" => Self::MiddleButtonUp,
             "Click" => Self::Click,
             "RightClick" => Self::RightClick,
+            "LeftButtonDown" => Self::LeftButtonDown,
+            // ArgumentException -> LeftButtonDown (C# catch arm).
             _ => Self::LeftButtonDown,
-        }
+        })
     }
 }
 
@@ -177,11 +230,13 @@ impl KeyboardEventType {
     }
 }
 
-/// Port of Primitives.cs `[Flags] HotkeyModifiers` (Alt=1, Control=2,
-/// Shift=4, Win=8). Key codes are Windows VK codes everywhere.
+/// Port of `Hotkey.HotkeyModifiers` `[Flags]` (Alt=1, Control=2, Shift=4,
+/// Win=8). The C# parser stores the raw `int.Parse` result — including
+/// out-of-range values like `300` — so the payload is `i32`, not a
+/// truncated bitmask. Key codes are Windows VK codes everywhere.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct HotkeyModifiers(pub u8);
+pub struct HotkeyModifiers(pub i32);
 
 impl HotkeyModifiers {
     pub const NONE: Self = Self(0);

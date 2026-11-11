@@ -229,10 +229,7 @@ impl PlatformHost for MockHost {
         self.hotkeys.lock().unwrap().clear();
     }
 
-    fn watch_any_input(
-        &self,
-        on_input: Box<dyn FnMut() + Send>,
-    ) -> Option<Box<dyn InputWatch>> {
+    fn watch_any_input(&self, on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
         self.record("watch_any_input", "<callback>".into());
         if self.watch_supported {
             self.input_watches.lock().unwrap().push(on_input);

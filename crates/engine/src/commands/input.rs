@@ -246,6 +246,26 @@ impl MacroCommand for DelayCommand {
             Some(self.pause_in_milliseconds)
         }
     }
+
+    // ---- EditDelayForm dialog accessors (batch 1) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::Delay(
+            crate::command::DelayDialogFields {
+                pause_in_milliseconds: self.pause_in_milliseconds,
+                randomize: self.randomize,
+                randomize_milliseconds: self.randomize_milliseconds,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::Delay(f) = fields {
+            self.pause_in_milliseconds = f.pause_in_milliseconds;
+            self.randomize = f.randomize;
+            self.randomize_milliseconds = f.randomize_milliseconds;
+        }
+    }
 }
 
 // ---------- MOUSE (MouseCommand) ----------
@@ -415,6 +435,34 @@ impl MacroCommand for MouseCommand {
         self.mouse_x += dx;
         self.mouse_y += dy;
     }
+
+    // ---- EditMouseForm dialog accessors (batch 1) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::Mouse(
+            crate::command::MouseDialogFields {
+                mouse_x: self.mouse_x,
+                mouse_y: self.mouse_y,
+                mouse_event_code: self.mouse_event_code,
+                wheel_delta: self.wheel_delta,
+                use_current_position_ignore_xy: self.use_current_position_ignore_xy,
+                coordinates_mode: self.coordinates_mode,
+                randomize_coordinates_by: self.randomize_coordinates_by,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::Mouse(f) = fields {
+            self.mouse_x = f.mouse_x;
+            self.mouse_y = f.mouse_y;
+            self.mouse_event_code = f.mouse_event_code;
+            self.wheel_delta = f.wheel_delta;
+            self.use_current_position_ignore_xy = f.use_current_position_ignore_xy;
+            self.coordinates_mode = f.coordinates_mode;
+            self.randomize_coordinates_by = f.randomize_coordinates_by;
+        }
+    }
 }
 
 // ---------- KEYBOARD (KeyboardCommand) ----------
@@ -487,6 +535,24 @@ impl MacroCommand for KeyboardCommand {
     fn keyboard_key_info(&self) -> Option<(i32, KeyboardEventType)> {
         Some((self.key_code, self.key_event_type))
     }
+
+    // ---- EditKeyboardForm dialog accessors (batch 1) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::Keyboard(
+            crate::command::KeyboardDialogFields {
+                key_code: self.key_code,
+                key_event_type: self.key_event_type,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::Keyboard(f) = fields {
+            self.key_code = f.key_code;
+            self.key_event_type = f.key_event_type;
+        }
+    }
 }
 
 // ---------- clipboard / text commands ----------
@@ -517,6 +583,22 @@ impl MacroCommand for TypeTextCommand {
 
     fn to_line(&self) -> String {
         format!("TYPE TEXT : {}", escape_text(&self.text))
+    }
+
+    // ---- EditTypeTextForm dialog accessors (batch 2) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::PlainText(
+            crate::command::PlainTextDialogFields {
+                text: self.text.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::PlainText(f) = fields {
+            self.text = f.text.clone();
+        }
     }
 }
 
@@ -555,6 +637,22 @@ impl MacroCommand for TypeDateCommand {
     fn to_line(&self) -> String {
         format!("TYPE DATE : {}", self.format_string)
     }
+
+    // ---- EditTypeDateForm dialog accessors (batch 2) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::PlainText(
+            crate::command::PlainTextDialogFields {
+                text: self.format_string.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::PlainText(f) = fields {
+            self.format_string = f.text.clone();
+        }
+    }
 }
 
 /// Port of `TypeEnvirVar` — `'TYPE ENVIRONMENT : <name>'`, red row.
@@ -583,6 +681,22 @@ impl MacroCommand for TypeEnvironmentCommand {
 
     fn to_line(&self) -> String {
         format!("TYPE ENVIRONMENT : {}", self.var_name)
+    }
+
+    // ---- EditTypeEnvirForm dialog accessors (batch 2) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::PlainText(
+            crate::command::PlainTextDialogFields {
+                text: self.var_name.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::PlainText(f) = fields {
+            self.var_name = f.text.clone();
+        }
     }
 }
 
@@ -652,6 +766,30 @@ impl MacroCommand for SetClipboardCommand {
             self.prompt_text
         )
     }
+
+    // ---- EditSetClipForm dialog accessors (batch 2) ----
+    //
+    // Apply order mirrors the C# `SaveCommand`: Text first, then the
+    // `PromptForValue` setter (which clears `Text` when enabling — the
+    // preserved quirk), then `PromptText`.
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::SetClipboard(
+            crate::command::SetClipboardDialogFields {
+                text: self.text().to_string(),
+                prompt_for_value: self.prompt_for_value(),
+                prompt_text: self.prompt_text.clone(),
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::SetClipboard(f) = fields {
+            self.set_text(f.text.clone());
+            self.set_prompt_for_value(f.prompt_for_value);
+            self.prompt_text = f.prompt_text.clone();
+        }
+    }
 }
 
 /// Port of `IncrementClpbrdCommand` — `'INCREMENT CLIPBOARD : <value>'`,
@@ -678,6 +816,20 @@ impl MacroCommand for IncrementClipboardCommand {
 
     fn to_line(&self) -> String {
         format!("INCREMENT CLIPBOARD : {}", self.value)
+    }
+
+    // ---- EditIncrClipForm dialog accessors (batch 2) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::IncrementClipboard(
+            crate::command::IncrementClipboardDialogFields { value: self.value },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::IncrementClipboard(f) = fields {
+            self.value = f.value;
+        }
     }
 }
 
@@ -1239,7 +1391,10 @@ mod tests {
         };
         run(&mut k, 0, &commands, &mut host, &mut playback, &settings);
         assert!(start.elapsed() >= Duration::from_millis(95));
-        assert_eq!(&host.events.lock().unwrap()[2..], &["key:67:KeyDown", "key:67:KeyUp"]);
+        assert_eq!(
+            &host.events.lock().unwrap()[2..],
+            &["key:67:KeyDown", "key:67:KeyUp"]
+        );
     }
 
     #[test]
@@ -1313,7 +1468,11 @@ mod tests {
             var_name: "OPENREC_TEST_VAR".to_string(),
         };
         run(&mut e, 0, &commands, &mut host, &mut playback, &settings);
-        assert!(host.events.lock().unwrap().contains(&"clip:set:env-value".to_string()));
+        assert!(host
+            .events
+            .lock()
+            .unwrap()
+            .contains(&"clip:set:env-value".to_string()));
 
         // Missing var -> empty string is still pasted (C# has no empty
         // check on the env value).
@@ -1322,7 +1481,11 @@ mod tests {
             var_name: "OPENREC_DEFINITELY_MISSING".to_string(),
         };
         run(&mut e2, 0, &commands, &mut host2, &mut playback, &settings);
-        assert!(host2.events.lock().unwrap().contains(&"clip:set:".to_string()));
+        assert!(host2
+            .events
+            .lock()
+            .unwrap()
+            .contains(&"clip:set:".to_string()));
         assert_eq!(host2.clipboard.lock().unwrap().as_deref(), Some(""));
     }
 
@@ -1364,7 +1527,12 @@ mod tests {
         let mut i2 = IncrementClipboardCommand { value: 1 };
         run(&mut i2, 0, &commands, &mut host2, &mut playback, &settings);
         assert_eq!(host2.clipboard.lock().unwrap().as_deref(), Some("abc"));
-        assert!(!host2.events.lock().unwrap().iter().any(|e| e.starts_with("clip:set:")));
+        assert!(!host2
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.starts_with("clip:set:")));
     }
 
     #[test]

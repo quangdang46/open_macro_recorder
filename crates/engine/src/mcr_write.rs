@@ -191,8 +191,8 @@ pub fn parse_compiled_exe_trailer(line: &str) -> Option<CompiledExeSettings> {
             "pausekey" => s.pause_play_key = v,
             "hideplaybox" => s.hide_play_wnd = v != 0,
             "blockinput" => s.block_input_on_playback = v != 0,
-            "abortkeymod" => s.abort_play_key_mod = HotkeyModifiers(v as u8),
-            "pausekeymod" => s.pause_play_key_mod = HotkeyModifiers(v as u8),
+            "abortkeymod" => s.abort_play_key_mod = HotkeyModifiers(v),
+            "pausekeymod" => s.pause_play_key_mod = HotkeyModifiers(v),
             _ => {}
         }
     }

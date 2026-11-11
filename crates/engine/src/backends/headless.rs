@@ -26,10 +26,7 @@ impl HeadlessHost {
     }
 
     /// Install the stop predicate (e.g. a shutdown flag polled by the runner).
-    pub fn set_is_stopped_func(
-        &mut self,
-        func: impl Fn() -> bool + Send + Sync + 'static,
-    ) {
+    pub fn set_is_stopped_func(&mut self, func: impl Fn() -> bool + Send + Sync + 'static) {
         self.is_stopped_func = Some(Box::new(func));
     }
 }

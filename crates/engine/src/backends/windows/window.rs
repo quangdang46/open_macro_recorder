@@ -5,13 +5,13 @@
 
 use regex::Regex;
 
+use windows::core::{BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetForegroundWindow, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNORMAL, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
+    EnumWindows, FindWindowW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, SWP_SHOWWINDOW,
+    SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL,
 };
-use windows::core::{BOOL, HSTRING, PCWSTR};
 
 use crate::command::like;
 use crate::primitives::Rect;
@@ -163,10 +163,7 @@ pub fn is_foreground_window_special() -> bool {
         }
         let tray_class = HSTRING::from(TRAY_WND_CLASS);
         // C# `FindWindow("Shell_TrayWnd", null)` — class name, not title.
-        let tray = FindWindowW(
-            PCWSTR(tray_class.as_ptr()),
-            PCWSTR::null(),
-        );
+        let tray = FindWindowW(PCWSTR(tray_class.as_ptr()), PCWSTR::null());
         if let Ok(tray) = tray {
             if !tray.is_invalid() && hwnd == tray {
                 return true;
@@ -223,12 +220,7 @@ pub fn switch_to_window_by_title(title: &str, treat_as_regex: bool) {
 /// anything else = normal. `rect` applies only to the normal state (the
 /// C# `rect.HasValue` check happens after ShowWindow regardless of state —
 /// preserved: rect is applied whenever provided).
-pub fn set_window_rect_by_title(
-    title: &str,
-    treat_as_regex: bool,
-    state: i32,
-    rect: Option<Rect>,
-) {
+pub fn set_window_rect_by_title(title: &str, treat_as_regex: bool, state: i32, rect: Option<Rect>) {
     let Some(hwnd) = find_window_by_title(title, treat_as_regex) else {
         return;
     };

@@ -49,9 +49,10 @@
 //! * Field-level unescaping — `mcr` hands factories the raw split fields:
 //!   - [`crate::unescape_text`] (`{#crlf#}` -> CRLF, then ` :: ` -> ` : `)
 //!     for text payloads: `MESSAGE BOX`, `TYPE TEXT`, `IF MESSAGE`,
-//!     `IF CLIPBOARD EQUALS`. `SET CLIPBOARD` is the asymmetric exception —
-//!     its `to_line` writes `" : "` raw, so it unescapes `{#crlf#}` only
-//!     (same helper as [`unescape_csharp`]).
+//!     `IF CLIPBOARD EQUALS`, `SET CLIPBOARD`. `SET CLIPBOARD` is the
+//!     asymmetric exception on the WRITE side only — its `to_line` emits
+//!     `" : "` raw, so a text containing `" : "` does not round-trip (the
+//!     C# flaw, preserved).
 //!   - [`unescape_title`] (` :: ` -> ` : ` only) for window/process titles:
 //!     `WAIT FOR`, `CLOSE WINDOW`, `SWITCH TO WINDOW`, `IF WINDOW EXISTS`,
 //!     `IF PROCESS EXISTS`, `WAIT FOR PROCESS`, `IF WINDOW IN FOCUS`,
@@ -481,11 +482,32 @@ pub fn parse_commands_detailed_with(
 
 /// Lenient variant for `MacroFileParser`/`FileMacroParser` wiring
 /// (`Fn(&str) -> Vec<SharedCommand>`): parses like [`parse_commands`] but
-/// returns the commands collected before the first error instead of
-/// propagating it — matching the collection's "never an error" contract.
-/// Prefer [`parse_commands`] where the `Result` can be surfaced.
+/// returns the commands collected **before the first error** instead of
+/// propagating it — matching this function's documented contract and the
+/// collection's "never an error" shape. (The C# `ReadCommandsFromFile`
+/// throws and loses the whole list; partial collection is strictly more
+/// useful for PLAY MACRO children, launcher replay and edit-flow import —
+/// a deliberate, documented divergence.) The failing line contributes
+/// nothing, including its `<int> : ` delay prefix. Prefer
+/// [`parse_commands`] where the `Result` can be surfaced.
 pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
-    parse_commands(text).unwrap_or_default()
+    crate::command_parsers::register_all();
+    let factories = parsers().lock().expect("mcr parser registry poisoned");
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let ctx = LineCtx {
+            number: i + 1,
+            raw: line,
+        };
+        match parse_raw_line(line, &factories, &ctx) {
+            Ok(cmds) => out.extend(cmds.into_iter().map(|p| p.command)),
+            Err(_) => break,
+        }
+    }
+    out
 }
 
 /// `ReadCommandsFromMultilineString` port: `Split('\n')`, skip

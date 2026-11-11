@@ -62,10 +62,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::collection::MacroCommandsCollection;
-use crate::command::{
-    hotkey_string, pause_execution, CommandContext, RepeatState, SharedCommand,
-};
-use crate::host::{PlaybackHost, PlatformHost};
+use crate::command::{hotkey_string, pause_execution, CommandContext, RepeatState, SharedCommand};
+use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::KeyboardEventType;
 use crate::settings::Settings;
 
@@ -85,7 +83,10 @@ pub enum PlaybackEvent {
     ProgressChanged { current: usize, total: usize },
     /// `(iteration about to run, NumberOfPlaybacks)` — C#
     /// `PlaybackIterationChanged`; mirrors `lblPlayCount`.
-    IterationChanged { iteration: usize, total_playbacks: i32 },
+    IterationChanged {
+        iteration: usize,
+        total_playbacks: i32,
+    },
     /// Playback bar status text — C# `StatusChanged`.
     StatusChanged(String),
     /// Playback ended (finished or aborted) — C# `PlaybackFinished`.
@@ -317,7 +318,10 @@ impl Shared {
 
         // _origMousePos = Host.GetCursorPos?.Invoke()
         let orig = this.host.get_cursor_pos();
-        *this.orig_mouse_pos.lock().unwrap_or_else(|e| e.into_inner()) = orig;
+        *this
+            .orig_mouse_pos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = orig;
         // WinApi.TimeBeginPeriod(2) for precise delays.
         this.host.time_begin_period(2);
         // Ui.RunOnUiThread(() => { }) — kept for compatibility; hosts may marshal.
@@ -345,10 +349,15 @@ impl Shared {
         self.is_paused.store(false, Ordering::SeqCst);
 
         let pause_on_mouse = self.settings_lock().pause_on_mouse;
-        let dont_restore = self.settings_lock().dont_restore_mouse_position_after_playback
+        let dont_restore = self
+            .settings_lock()
+            .dont_restore_mouse_position_after_playback
             || self.dont_restore_mouse_position.load(Ordering::SeqCst);
         let block_input = self.block_input_enabled();
-        let orig = *self.orig_mouse_pos.lock().unwrap_or_else(|e| e.into_inner());
+        let orig = *self
+            .orig_mouse_pos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
 
         // C# quirk kept verbatim: hotkeys are only unregistered here when
         // PauseOnMouse is set (Finish() unregisters them regardless).
@@ -442,21 +451,28 @@ impl Shared {
             )
         };
         // `me` is the weak self-ref installed by `PlaybackEngine::new`.
-        let weak: Weak<Shared> =
-            self.me.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let weak: Weak<Shared> = self.me.lock().unwrap_or_else(|e| e.into_inner()).clone();
         {
             let weak = weak.clone();
-            self.host.try_register_hotkey(abort_vk, abort_mods, Box::new(move || {
-                if let Some(shared) = weak.upgrade() {
-                    shared.stop();
-                }
-            }));
+            self.host.try_register_hotkey(
+                abort_vk,
+                abort_mods,
+                Box::new(move || {
+                    if let Some(shared) = weak.upgrade() {
+                        shared.stop();
+                    }
+                }),
+            );
         }
-        self.host.try_register_hotkey(pause_vk, pause_mods, Box::new(move || {
-            if let Some(shared) = weak.upgrade() {
-                Shared::pause_resume(&shared);
-            }
-        }));
+        self.host.try_register_hotkey(
+            pause_vk,
+            pause_mods,
+            Box::new(move || {
+                if let Some(shared) = weak.upgrade() {
+                    Shared::pause_resume(&shared);
+                }
+            }),
+        );
     }
 
     /// Port of `PlaybackEngine.PausePlayWaitForUser`'s engine side —
@@ -514,7 +530,8 @@ impl Shared {
             .unwrap_or(0);
         let curr = self.curr_cmd_number.load(Ordering::SeqCst);
         let last_cmd_played = curr.saturating_sub(imported);
-        self.last_cmd_played.store(last_cmd_played, Ordering::SeqCst);
+        self.last_cmd_played
+            .store(last_cmd_played, Ordering::SeqCst);
 
         if self.block_input_enabled() {
             self.host.block_input(false);
@@ -718,9 +735,7 @@ fn worker_main(this: Arc<Shared>) {
 fn mouse_poll_main(this: Arc<Shared>) {
     let host = &*this.host;
     let mut last = host.get_cursor_pos();
-    while !this.mouse_poll_stop.load(Ordering::SeqCst)
-        && !this.is_stopped.load(Ordering::SeqCst)
-    {
+    while !this.mouse_poll_stop.load(Ordering::SeqCst) && !this.is_stopped.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(15));
         let cur = host.get_cursor_pos();
         let (Some(cur), Some(last_pos)) = (cur, last) else {
@@ -963,10 +978,7 @@ impl PlaybackEngine {
     /// Register an event consumer (PlaybackForm UI). Handlers fire on the
     /// worker/poll thread — marshal to the UI thread inside the handler if
     /// needed. Multiple handlers allowed; `clear_event_handlers` removes all.
-    pub fn add_event_handler(
-        &self,
-        handler: impl Fn(PlaybackEvent) + Send + Sync + 'static,
-    ) {
+    pub fn add_event_handler(&self, handler: impl Fn(PlaybackEvent) + Send + Sync + 'static) {
         self.shared
             .event_handlers
             .lock()
@@ -982,18 +994,17 @@ impl PlaybackEngine {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::MacroCommand;
     use crate::commands::flow::{
         ElseCommand, EndIfCommand, EndRepeatCommand, GotoCommand, LabelCommand,
     };
     use crate::commands::input::{DelayCommand, KeyboardCommand};
     use crate::commands::misc::FindImageCommand;
-    use crate::commands_wait::{RepeatCommand, WaitForUserCommand};
     use crate::commands_if::IfClipboardCommand;
-    use crate::command::MacroCommand;
+    use crate::commands_wait::{RepeatCommand, WaitForUserCommand};
     use crate::primitives::{ClipboardCompareType, HotkeyModifiers, Rect};
     use std::sync::atomic::{AtomicU64, AtomicUsize};
 
@@ -1233,16 +1244,16 @@ mod tests {
 
     fn fixture(settings: Settings, commands: Vec<SharedCommand>) -> Fixture {
         let host = TestHost::new();
-        let engine = PlaybackEngine::new(
-            Box::new(host.clone()),
-            Box::new(host.clone()),
-            settings,
-        );
+        let engine = PlaybackEngine::new(Box::new(host.clone()), Box::new(host.clone()), settings);
         engine.load_commands(commands);
         let events = Arc::new(Mutex::new(Vec::new()));
         let events2 = events.clone();
         engine.add_event_handler(move |e| events2.lock().unwrap().push(e));
-        Fixture { engine, host, events }
+        Fixture {
+            engine,
+            host,
+            events,
+        }
     }
 
     fn settings() -> Settings {
@@ -1286,7 +1297,11 @@ mod tests {
 
         assert_eq!(
             send_keys(&f.host),
-            vec!["send_key:65:KeyDown", "send_key:66:KeyDown", "send_key:67:KeyDown"]
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:66:KeyDown",
+                "send_key:67:KeyDown"
+            ]
         );
         assert_eq!(f.engine.playback_count(), 1);
         assert_eq!(f.engine.last_cmd_played(), 3);
@@ -1301,27 +1316,33 @@ mod tests {
 
     #[test]
     fn goto_jumps_to_label() {
-        let f = fixture(settings(), vec![
-            kb(65),
-            sc(GotoCommand { label_name: "end".into() }),
-            kb(66),
-            sc(LabelCommand { label_name: "end".into() }),
-            kb(67),
-        ]);
+        let f = fixture(
+            settings(),
+            vec![
+                kb(65),
+                sc(GotoCommand {
+                    label_name: "end".into(),
+                }),
+                kb(66),
+                sc(LabelCommand {
+                    label_name: "end".into(),
+                }),
+                kb(67),
+            ],
+        );
         f.engine.start();
         assert!(wait_for(|| f.engine.is_stopped(), 3000));
-        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown", "send_key:67:KeyDown"]);
+        assert_eq!(
+            send_keys(&f.host),
+            vec!["send_key:65:KeyDown", "send_key:67:KeyDown"]
+        );
     }
 
     #[test]
     fn repeat_runs_body_n_times() {
         let mut repeat = RepeatCommand::new();
         repeat.repeat_count = 3;
-        let f = fixture(settings(), vec![
-            sc(repeat),
-            kb(65),
-            sc(EndRepeatCommand),
-        ]);
+        let f = fixture(settings(), vec![sc(repeat), kb(65), sc(EndRepeatCommand)]);
         f.engine.start();
         assert!(wait_for(|| f.engine.is_stopped(), 3000));
         assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown"; 3]);
@@ -1329,44 +1350,56 @@ mod tests {
 
     #[test]
     fn if_clipboard_false_takes_else_branch() {
-        let f = fixture(settings(), vec![
-            sc(IfClipboardCommand {
-                compared_text: "x".into(),
-                contains: false,
-                not_equals: false,
-                compare_type: ClipboardCompareType::Equals,
-            }),
-            kb(65),
-            sc(ElseCommand),
-            kb(66),
-            sc(EndIfCommand),
-            kb(67),
-        ]);
+        let f = fixture(
+            settings(),
+            vec![
+                sc(IfClipboardCommand {
+                    compared_text: "x".into(),
+                    contains: false,
+                    not_equals: false,
+                    compare_type: ClipboardCompareType::Equals,
+                }),
+                kb(65),
+                sc(ElseCommand),
+                kb(66),
+                sc(EndIfCommand),
+                kb(67),
+            ],
+        );
         f.engine.start();
         assert!(wait_for(|| f.engine.is_stopped(), 3000));
         // Clipboard empty != "x" -> ELSE branch (66) then after ENDIF (67).
-        assert_eq!(send_keys(&f.host), vec!["send_key:66:KeyDown", "send_key:67:KeyDown"]);
+        assert_eq!(
+            send_keys(&f.host),
+            vec!["send_key:66:KeyDown", "send_key:67:KeyDown"]
+        );
     }
 
     #[test]
     fn if_clipboard_true_skips_else_branch() {
-        let f = fixture(settings(), vec![
-            sc(IfClipboardCommand {
-                compared_text: "x".into(),
-                contains: false,
-                not_equals: false,
-                compare_type: ClipboardCompareType::Equals,
-            }),
-            kb(65),
-            sc(ElseCommand),
-            kb(66),
-            sc(EndIfCommand),
-            kb(67),
-        ]);
+        let f = fixture(
+            settings(),
+            vec![
+                sc(IfClipboardCommand {
+                    compared_text: "x".into(),
+                    contains: false,
+                    not_equals: false,
+                    compare_type: ClipboardCompareType::Equals,
+                }),
+                kb(65),
+                sc(ElseCommand),
+                kb(66),
+                sc(EndIfCommand),
+                kb(67),
+            ],
+        );
         f.host.set_clipboard("x");
         f.engine.start();
         assert!(wait_for(|| f.engine.is_stopped(), 3000));
-        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown", "send_key:67:KeyDown"]);
+        assert_eq!(
+            send_keys(&f.host),
+            vec!["send_key:65:KeyDown", "send_key:67:KeyDown"]
+        );
     }
 
     #[test]
@@ -1390,7 +1423,10 @@ mod tests {
 
         f.engine.resume();
         assert!(wait_for(|| f.engine.is_stopped(), 3000));
-        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown", "send_key:66:KeyDown"]);
+        assert_eq!(
+            send_keys(&f.host),
+            vec!["send_key:65:KeyDown", "send_key:66:KeyDown"]
+        );
 
         // Progress continued at curr=1 after resume — no restart at 0.
         let currents: Vec<usize> = f
@@ -1469,10 +1505,7 @@ mod tests {
 
     #[test]
     fn first_screen_command_pauses_300ms() {
-        let f = fixture(settings(), vec![
-            sc(FindImageCommand::default()),
-            kb(65),
-        ]);
+        let f = fixture(settings(), vec![sc(FindImageCommand::default()), kb(65)]);
         let start = std::time::Instant::now();
         f.engine.start();
         assert!(wait_for(|| f.engine.is_stopped(), 3000));
@@ -1484,11 +1517,10 @@ mod tests {
     fn second_screen_command_does_not_pause() {
         // A non-screen first command means first_screen_cmd stays armed
         // until the FIRST screen-kind command — which here is second.
-        let f = fixture(settings(), vec![
-            kb(64),
-            sc(FindImageCommand::default()),
-            kb(65),
-        ]);
+        let f = fixture(
+            settings(),
+            vec![kb(64), sc(FindImageCommand::default()), kb(65)],
+        );
         let start = std::time::Instant::now();
         f.engine.start();
         assert!(wait_for(|| f.engine.is_stopped(), 3000));
@@ -1506,10 +1538,17 @@ mod tests {
         let mut s = settings();
         s.number_of_playbacks = 0; // infinite
         let progress = Arc::new(AtomicUsize::new(0));
-        let f = fixture(s, vec![
-            sc(LabelCommand { label_name: "x".into() }),
-            sc(GotoCommand { label_name: "x".into() }),
-        ]);
+        let f = fixture(
+            s,
+            vec![
+                sc(LabelCommand {
+                    label_name: "x".into(),
+                }),
+                sc(GotoCommand {
+                    label_name: "x".into(),
+                }),
+            ],
+        );
         let progress2 = progress.clone();
         f.engine.add_event_handler(move |e| {
             if matches!(e, PlaybackEvent::ProgressChanged { .. }) {
@@ -1538,14 +1577,13 @@ mod tests {
                 "PANIC".into()
             }
         }
-        let f = fixture(settings(), vec![
-            sc(PanicCommand),
-            kb(65),
-        ]);
+        let f = fixture(settings(), vec![sc(PanicCommand), kb(65)]);
         f.engine.start();
         assert!(wait_for(|| f.engine.is_stopped(), 3000));
         let messages = f.host.messages.lock().unwrap();
-        assert!(messages.iter().any(|m| m.contains("Error executing command 'PANIC'")));
+        assert!(messages
+            .iter()
+            .any(|m| m.contains("Error executing command 'PANIC'")));
         drop(messages);
         assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown"]);
         assert_eq!(finished_events(&f.events).len(), 1);
@@ -1594,12 +1632,15 @@ mod tests {
     fn wait_for_user_calls_playback_wait_hooks() {
         let mut s = settings();
         s.number_of_playbacks = 1;
-        let f = fixture(s, vec![sc(WaitForUserCommand {
-            wait_for_anything: true,
-            key: 88,
-            modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
-            pause_in_milliseconds: 0,
-        })]);
+        let f = fixture(
+            s,
+            vec![sc(WaitForUserCommand {
+                wait_for_anything: true,
+                key: 88,
+                modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
+                pause_in_milliseconds: 0,
+            })],
+        );
         f.engine.start();
         // Simulate user input after ~100ms to release the wait.
         let host2 = f.host.clone();
@@ -1627,7 +1668,10 @@ mod tests {
         let f = fixture(s, vec![kb(65)]);
         f.engine.start();
         assert!(wait_for(|| f.engine.is_stopped(), 3000));
-        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown", "send_key:65:KeyDown"]);
+        assert_eq!(
+            send_keys(&f.host),
+            vec!["send_key:65:KeyDown", "send_key:65:KeyDown"]
+        );
         assert_eq!(f.engine.playback_count(), 2);
         assert_eq!(f.engine.last_cmd_played(), 1);
         let iterations: Vec<usize> = f
@@ -1699,17 +1743,25 @@ mod tests {
         // (The OS hotkey is unregistered at Finish, so invoke the same
         // code path the callback would: PlaybackEngine::pause_resume.)
         f.engine.pause_resume();
-        assert!(wait_for(|| {
-            f.engine.is_stopped() && f.host.calls("send_key:").len() == 2
-        }, 3000));
-        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown", "send_key:65:KeyDown"]);
+        assert!(wait_for(
+            || { f.engine.is_stopped() && f.host.calls("send_key:").len() == 2 },
+            3000
+        ));
+        assert_eq!(
+            send_keys(&f.host),
+            vec!["send_key:65:KeyDown", "send_key:65:KeyDown"]
+        );
     }
 
     #[test]
     fn load_collection_uses_its_label_map() {
         let mut coll = MacroCommandsCollection::new();
-        coll.add(sc(LabelCommand { label_name: "loop".into() }));
-        coll.add(sc(GotoCommand { label_name: "loop".into() }));
+        coll.add(sc(LabelCommand {
+            label_name: "loop".into(),
+        }));
+        coll.add(sc(GotoCommand {
+            label_name: "loop".into(),
+        }));
         // GOTO "loop" jumps to index 0 -> infinite; just verify it runs once
         // then stop.
         let f = fixture(settings(), vec![]);

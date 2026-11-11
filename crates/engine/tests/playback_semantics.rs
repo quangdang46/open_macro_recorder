@@ -16,16 +16,16 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use openrecorder_engine::RecordedCall;
 use openrecorder_engine::collection::{FileMacroParser, MacroCommandsCollection};
-use openrecorder_engine::commands::input::{DelayCommand, KeyboardCommand};
 use openrecorder_engine::commands::flow::{EndRepeatCommand, PlayMacroCommand};
+use openrecorder_engine::commands::input::{DelayCommand, KeyboardCommand};
 use openrecorder_engine::commands_wait::RepeatCommand;
 use openrecorder_engine::host::{InputWatch, PlatformHost, PlaybackHost};
 use openrecorder_engine::mcr;
 use openrecorder_engine::playback::{PlaybackEngine, PlaybackEvent};
 use openrecorder_engine::primitives::{HotkeyModifiers, KeyboardEventType, Rect};
 use openrecorder_engine::settings::Settings;
+use openrecorder_engine::RecordedCall;
 use openrecorder_engine::{MacroCommand, SharedCommand};
 
 // ---------- Rig: clone-shared recording host ----------
@@ -172,7 +172,11 @@ impl PlatformHost for Rig {
         self.rec("get_cursor_pos", "()".into());
         *self.cursor.lock().unwrap()
     }
-    fn send_mouse_button(&self, code: openrecorder_engine::primitives::MouseEventCodes, delta: i32) {
+    fn send_mouse_button(
+        &self,
+        code: openrecorder_engine::primitives::MouseEventCodes,
+        delta: i32,
+    ) {
         self.rec("send_mouse_button", format!("({code:?}, delta={delta})"));
     }
     fn mouse_buttons_swapped(&self) -> bool {
@@ -348,7 +352,11 @@ fn fixture(settings: Settings, mcr_text: &str) -> Fixture {
     let events = Arc::new(Mutex::new(Vec::new()));
     let events2 = events.clone();
     engine.add_event_handler(move |e| events2.lock().unwrap().push(e));
-    Fixture { engine, rig, events }
+    Fixture {
+        engine,
+        rig,
+        events,
+    }
 }
 
 fn wait_for(mut cond: impl FnMut() -> bool, timeout_ms: u64) -> bool {
@@ -394,13 +402,16 @@ fn sc(cmd: impl MacroCommand + 'static) -> SharedCommand {
 /// current index from cached `own_kind`/`own_mouse_event_code`.
 #[test]
 fn goto_inside_repeat_keeps_repeater() {
-    let f = fixture(Settings::default(), "\
+    let f = fixture(
+        Settings::default(),
+        "\
 REPEAT : 2 : 0 : 0 :  : 0 : 0
 Keyboard : A : KeyDown
 GOTO : mid
 LABEL : mid
 ENDREPEAT
-");
+",
+    );
     f.engine.start();
     assert!(wait_for(|| finished_count(&f.events) == 1, 5000));
     // Two iterations of the loop body: A down, GOTO->LABEL mid, ENDREPEAT.
@@ -417,10 +428,13 @@ ENDREPEAT
 /// command (the C# `LabelCommands.Count != 0` + try/catch path).
 #[test]
 fn goto_missing_label_is_noop() {
-    let f = fixture(Settings::default(), "\
+    let f = fixture(
+        Settings::default(),
+        "\
 GOTO : nowhere
 Keyboard : A : KeyDown
-");
+",
+    );
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
     assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
@@ -431,11 +445,14 @@ Keyboard : A : KeyDown
 /// LAST command is skipped entirely. Faithful C# quirk.
 #[test]
 fn exit_loop_unterminated_skips_last_command() {
-    let f = fixture(Settings::default(), "\
+    let f = fixture(
+        Settings::default(),
+        "\
 Keyboard : A : KeyDown
 EXIT LOOP
 Keyboard : B : KeyDown
-");
+",
+    );
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
     assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
@@ -447,19 +464,25 @@ Keyboard : B : KeyDown
 /// ENDOREPEAT itself are skipped.
 #[test]
 fn exit_loop_inside_repeat_exits_once() {
-    let f = fixture(Settings::default(), "\
+    let f = fixture(
+        Settings::default(),
+        "\
 REPEAT : 5 : 0 : 0 :  : 0 : 0
 Keyboard : A : KeyDown
 EXIT LOOP
 Keyboard : B : KeyDown
 ENDREPEAT
 Keyboard : C : KeyDown
-");
+",
+    );
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
     assert_eq!(
         f.rig.send_keys(),
-        vec!["(vk=65, KeyDown)".to_string(), "(vk=67, KeyDown)".to_string()]
+        vec![
+            "(vk=65, KeyDown)".to_string(),
+            "(vk=67, KeyDown)".to_string()
+        ]
     );
 }
 
@@ -467,13 +490,16 @@ Keyboard : C : KeyDown
 /// 2 outer × 3 inner = 6 body executions.
 #[test]
 fn nested_repeats_inner_counter_resets_per_outer() {
-    let f = fixture(Settings::default(), "\
+    let f = fixture(
+        Settings::default(),
+        "\
 REPEAT : 2 : 0 : 0 :  : 0 : 0
 REPEAT : 3 : 0 : 0 :  : 0 : 0
 Keyboard : A : KeyDown
 ENDREPEAT
 ENDREPEAT
-");
+",
+    );
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
     assert_eq!(f.rig.send_keys().len(), 6);
@@ -483,16 +509,22 @@ ENDREPEAT
 /// ENDOREPEAT with an empty repeater stack is a no-op.
 #[test]
 fn endrepeat_without_repeat_is_noop() {
-    let f = fixture(Settings::default(), "\
+    let f = fixture(
+        Settings::default(),
+        "\
 Keyboard : A : KeyDown
 ENDREPEAT
 Keyboard : B : KeyDown
-");
+",
+    );
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
     assert_eq!(
         f.rig.send_keys(),
-        vec!["(vk=65, KeyDown)".to_string(), "(vk=66, KeyDown)".to_string()]
+        vec![
+            "(vk=65, KeyDown)".to_string(),
+            "(vk=66, KeyDown)".to_string()
+        ]
     );
 }
 
@@ -525,10 +557,8 @@ fn number_of_playbacks_repeats_whole_macro() {
 /// Playback then runs parent + inlined child commands in order.
 #[test]
 fn play_macro_inlines_child_commands() {
-    let dir = std::env::temp_dir().join(format!(
-        "openrecorder-playback-test-{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("openrecorder-playback-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let child = dir.join("child.mcr");
     std::fs::write(&child, "Keyboard : A : KeyDown\n").unwrap();
@@ -545,14 +575,21 @@ fn play_macro_inlines_child_commands() {
     assert_eq!(collection.imported_commands_counter(), 1);
 
     let rig = Rig::new();
-    let engine = PlaybackEngine::new(Box::new(rig.clone()), Box::new(rig.clone()), Settings::default());
+    let engine = PlaybackEngine::new(
+        Box::new(rig.clone()),
+        Box::new(rig.clone()),
+        Settings::default(),
+    );
     engine.load_collection(&collection);
     engine.start();
     assert!(wait_for(|| engine.is_stopped(), 3000));
     // PLAY MACRO itself is a no-op; the inlined child A runs, then B.
     assert_eq!(
         rig.send_keys(),
-        vec!["(vk=65, KeyDown)".to_string(), "(vk=66, KeyDown)".to_string()]
+        vec![
+            "(vk=65, KeyDown)".to_string(),
+            "(vk=66, KeyDown)".to_string()
+        ]
     );
     // last_cmd_played subtracts ImportedCommandsCounter: curr 3 - 1 = 2.
     assert_eq!(engine.last_cmd_played(), 2);
@@ -641,12 +678,18 @@ fn short_delay_between_keys_keeps_full_duration() {
     s.playback_speed = 0;
 
     // Bracketed by keyboard commands -> speedup -> full ~29ms.
-    let f = fixture(s.clone(), "Keyboard : A : KeyDown\nDELAY : 29\nKeyboard : B : KeyDown\n");
+    let f = fixture(
+        s.clone(),
+        "Keyboard : A : KeyDown\nDELAY : 29\nKeyboard : B : KeyDown\n",
+    );
     let start = Instant::now();
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
     let bracketed = start.elapsed();
-    assert!(bracketed >= Duration::from_millis(20), "elapsed {bracketed:?}");
+    assert!(
+        bracketed >= Duration::from_millis(20),
+        "elapsed {bracketed:?}"
+    );
 
     // Same delay at index 0 (no prev keyboard) -> scaled to ~8ms —
     // measurably faster than the bracketed run even with thread-spawn
@@ -699,7 +742,10 @@ fn pause_resume_via_hotkey_continues_at_cursor() {
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
     assert_eq!(
         f.rig.send_keys(),
-        vec!["(vk=65, KeyDown)".to_string(), "(vk=66, KeyDown)".to_string()]
+        vec![
+            "(vk=65, KeyDown)".to_string(),
+            "(vk=66, KeyDown)".to_string()
+        ]
     );
     let statuses: Vec<String> = f
         .events
@@ -856,13 +902,12 @@ fn load_commands_slice_supports_goto() {
         Box::new(rig.clone()),
         Settings::default(),
     );
-    engine.load_commands(parse("GOTO : end\nKeyboard : A : KeyDown\nLABEL : end\nKeyboard : B : KeyDown\n"));
+    engine.load_commands(parse(
+        "GOTO : end\nKeyboard : A : KeyDown\nLABEL : end\nKeyboard : B : KeyDown\n",
+    ));
     engine.start();
     assert!(wait_for(|| engine.is_stopped(), 3000));
-    assert_eq!(
-        rig.send_keys(),
-        vec!["(vk=66, KeyDown)".to_string()]
-    );
+    assert_eq!(rig.send_keys(), vec!["(vk=66, KeyDown)".to_string()]);
 }
 
 /// Commands constructed directly (not parsed) drive the same engine —
@@ -889,7 +934,10 @@ fn constructed_commands_run() {
     assert!(wait_for(|| engine.is_stopped(), 3000));
     assert_eq!(
         rig.send_keys(),
-        vec!["(vk=65, KeyDown)".to_string(), "(vk=66, KeyDown)".to_string()]
+        vec![
+            "(vk=65, KeyDown)".to_string(),
+            "(vk=66, KeyDown)".to_string()
+        ]
     );
 }
 
@@ -900,11 +948,14 @@ fn constructed_commands_run() {
 /// jumped to the ENDOREPEAT.
 #[test]
 fn exit_loop_empty_stack_reports_error_and_continues() {
-    let f = fixture(Settings::default(), "\
+    let f = fixture(
+        Settings::default(),
+        "\
 EXIT LOOP
 ENDREPEAT
 Keyboard : A : KeyDown
-");
+",
+    );
     f.engine.start();
     assert!(wait_for(|| finished_count(&f.events) == 1, 5000));
     let messages = f.rig.messages.lock().unwrap();

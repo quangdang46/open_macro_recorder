@@ -160,8 +160,14 @@ mod tests {
             Some(Rect::new(-50, 0, 100, 100))
         );
         // Rect fully off-screen -> None (skip capture).
-        assert_eq!(clamp_rect_to_screen(Rect::new(1000, 0, 1100, 50), screen), None);
+        assert_eq!(
+            clamp_rect_to_screen(Rect::new(1000, 0, 1100, 50), screen),
+            None
+        );
         // Rect inverted after clamping -> None.
-        assert_eq!(clamp_rect_to_screen(Rect::new(-2000, 0, -1900, 10), screen), Some(Rect::new(-1920, 0, -1900, 10)));
+        assert_eq!(
+            clamp_rect_to_screen(Rect::new(-2000, 0, -1900, 10), screen),
+            Some(Rect::new(-1920, 0, -1900, 10))
+        );
     }
 }

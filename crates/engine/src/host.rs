@@ -57,10 +57,7 @@ pub trait PlatformHost: Send + Sync {
     fn unregister_hotkeys(&self) {}
     /// Watch for any user input; the callback fires once on the first event.
     /// Returning `None` means unsupported (C# `WatchAnyInput` null).
-    fn watch_any_input(
-        &self,
-        _on_input: Box<dyn FnMut() + Send>,
-    ) -> Option<Box<dyn InputWatch>> {
+    fn watch_any_input(&self, _on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
         None
     }
 
@@ -129,6 +126,12 @@ pub trait PlatformHost: Send + Sync {
     // ---- processes ----
     fn process_exists(&self, _name: &str, _treat_as_regex: bool) -> bool {
         false
+    }
+    /// Running process names without the ".exe" suffix — feeds the
+    /// EditWaitProcessForm dropdown (C# `Process.GetProcesses().Select(
+    /// p => p.ProcessName)`). Default empty like the other unsupported ops.
+    fn process_names(&self) -> Vec<String> {
+        Vec::new()
     }
 
     // ---- misc ----
