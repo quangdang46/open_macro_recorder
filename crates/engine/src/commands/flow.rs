@@ -4,14 +4,7 @@
 //! `PlayMacroCommand` from `SimpleCommands.cs`, plus the `SkipToENDIF` /
 //! `SkipToELSEOrENDIF` depth-counted scans shared with the IF commands.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-
-use crate::command::{
-    CommandContext, CommandKind, ItemColor, MacroCommand, RepeatState, SharedCommand,
-};
-use crate::host::{PlaybackHost, PlatformHost};
-use crate::settings::Settings;
+use crate::command::{CommandContext, CommandKind, ItemColor, MacroCommand, SharedCommand};
 
 /// `ElseCommand.SkipToENDIF`: scan forward counting nested IFs; the ENDIF
 /// at depth 0 terminates the skip (its index is the jump target).
@@ -191,7 +184,7 @@ impl MacroCommand for ExitLoopCommand {
         match end {
             Some(i) => {
                 // C# also pops + resets the repeater on success.
-                if let Some(state) = ctx.repeaters.pop() {
+                if let Some(mut state) = ctx.repeaters.pop() {
                     state.iteration = 0;
                 }
                 Some(i)
@@ -320,7 +313,12 @@ impl MacroCommand for PlayMacroCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::RepeatState;
+    use crate::host::{PlaybackHost, PlatformHost};
+    use crate::settings::Settings;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     struct Stub {
         kind: CommandKind,
