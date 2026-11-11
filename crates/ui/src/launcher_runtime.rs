@@ -1,0 +1,687 @@
+//! Runtime for the Hotkey Macro Launcher — port of the launcher's
+//! `MainForm` hotkey plumbing (`MacroHotkeyCollection.RegisterAllHotkeys` /
+//! `UnregisterAllHotkeys`, `MacroHotkey.Replay`, `Program.Main` mutex +
+//! `WM_SHOWME2`).
+//!
+//! Threading model (mirrors the C# `Hotkey`/`IMessageFilter` design):
+//! - OS hotkey callbacks arrive on the backend's input thread
+//!   (`PlatformHost::try_register_hotkey`'s `FnMut`). They only touch
+//!   `Arc`/`Mutex` state and spawn the playback worker via
+//!   `PlaybackEngine::start` — no UI thread needed, like C# where
+//!   `PreFilterMessage` runs `Replay` synchronously on the message loop.
+//!   DIVERGENCE: C# runs `Replay` on the UI thread; here it runs on the
+//!   hotkey thread. `PlaybackEngine` is `Send + Sync` so this is safe,
+//!   but UI-bound `PlaybackHost` prompts must marshal themselves.
+//! - `PlaybackFinished` -> `register_all()` re-arms every enabled
+//!   hotkey, exactly like `frmPlay_PlaybackFinished`.
+//!
+//! Playback host: the C# `PlaybackForm` supplies `IPlaybackHost` UI
+//! callbacks (message boxes, prompts, the playback window itself). That
+//! form is a separate bead (`open-recorder-rs-launcher-dialogs-*` /
+//! playback-form work), so this runtime uses
+//! [`backends::create_playback_host`] — `MacOsPlaybackHost` on macOS,
+//! `HeadlessHost` elsewhere — and loads commands straight into
+//! `PlaybackEngine` (no visible playback window until that bead lands).
+//!
+//! Single instance: [`try_acquire_instance`] takes the launcher mutex
+//! equivalent (`InstanceKind::Launcher` -> `{41758B52-...}` lock file);
+//! a second instance should call [`forward_show_me`] and exit — the
+//! first instance's [`InstanceServer`] delivers a [`ShowMeRequest`] to
+//! [`LauncherRuntime::request_show`] (the launcher's `ShowMe()` only
+//! restores the window; it never loads a file, so `path`/flags are
+//! ignored — recorder-only semantics).
+//!
+//! TRAY DIVERGENCE: Slint has no `NotifyIcon`. The "Minimize to tray"
+//! button hides the window (`LauncherWindow.hidden`); the tray icon +
+//! "Show Hotkey Macro Launcher tool"/"Exit" menu are exposed as
+//! [`LauncherRuntime::set_show_handler`] / [`set_exit_handler`] callbacks
+//! plus [`request_show`] / [`request_exit`]. A future tray integration
+//! (e.g. the `tray-icon` crate) calls `request_show`/`request_exit`;
+//! until then the window simply hides and the callbacks are the contract.
+
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+use openrecorder_engine::backends;
+use openrecorder_engine::collection::{FileMacroParser, MacroCommandsCollection};
+use openrecorder_engine::host::{PlatformHost, PlaybackHost};
+use openrecorder_engine::mcr;
+use openrecorder_engine::playback::{PlaybackEngine, PlaybackEvent};
+use openrecorder_engine::primitives::HotkeyModifiers;
+use openrecorder_engine::settings::Settings;
+use openrecorder_engine::settings_store;
+use openrecorder_engine::single_instance::{
+    forward_to_instance, AcquireError, InstanceKind, InstanceServer, ShowMeRequest,
+    SingleInstanceGuard,
+};
+
+use crate::launcher::{rows_from_entries, LauncherStore, MAX_HOTKEYS};
+use crate::LauncherRow;
+
+/// Shared runtime state — everything behind `Arc` so hotkey callbacks,
+/// the playback worker and the UI thread can all reach it (same pattern
+/// as `PlaybackEngine`'s `Shared`).
+struct Inner {
+    store: Mutex<LauncherStore>,
+    /// ONE backend instance shared between hotkey registration and the
+    /// playback engine — required because the macOS backend keeps
+    /// per-instance hotkey dispatch state (`GlobalHotKeyEvent` handler +
+    /// callback map). See `PlaybackEngine::new_shared`.
+    host: Arc<dyn PlatformHost>,
+    engine: PlaybackEngine,
+    /// C# effectively serialises replay by unregistering all hotkeys
+    /// during playback; the `Play` toolbar button can still fire, so we
+    /// keep an explicit re-entrancy guard (documented divergence: C#'s
+    /// second `Replay` would open a second `PlaybackForm`).
+    playing: AtomicBool,
+    /// Entry index currently playing (-1 = none) — UI status tint.
+    playing_index: AtomicI32,
+    /// Weak self-ref for hotkey/Finished callbacks (installed post-`Arc`).
+    me: Mutex<Weak<Inner>>,
+    on_message: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    on_show: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    on_exit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl Inner {
+    fn store_lock(&self) -> std::sync::MutexGuard<'_, LauncherStore> {
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Clone of the self weak-ref for `'static` callbacks.
+    fn weak(&self) -> Weak<Inner> {
+        self.me.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn emit_message(&self, text: &str) {
+        if let Some(f) = self.on_message.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            f(text);
+        }
+    }
+}
+
+/// Cheap-cloneable handle to the launcher runtime (all state is `Arc`).
+#[derive(Clone)]
+pub struct LauncherRuntime {
+    inner: Arc<Inner>,
+}
+
+impl LauncherRuntime {
+    /// Production constructor: platform backend via
+    /// [`backends::create_host`], playback host via
+    /// [`backends::create_playback_host`], settings/hotkeys from the JSON
+    /// stores. Panics on OSes without a backend (same as the recorder).
+    pub fn new() -> Self {
+        let host: Arc<dyn PlatformHost> = Arc::from(backends::create_host());
+        let playback = backends::create_playback_host();
+        let settings = settings_store::load_settings();
+        Self::with_hosts(LauncherStore::load(), host, playback, settings)
+    }
+
+    /// Test/injection constructor — same shape as `PlaybackEngine::new`
+    /// but the platform host is shared (`Arc`) so hotkey registration and
+    /// playback see one backend.
+    pub fn with_hosts(
+        store: LauncherStore,
+        host: Arc<dyn PlatformHost>,
+        playback: Box<dyn PlaybackHost>,
+        settings: Settings,
+    ) -> Self {
+        let engine = PlaybackEngine::new_shared(
+            Arc::clone(&host),
+            playback,
+            settings,
+        );
+        let inner = Arc::new(Inner {
+            store: Mutex::new(store),
+            host,
+            engine,
+            playing: AtomicBool::new(false),
+            playing_index: AtomicI32::new(-1),
+            me: Mutex::new(Weak::new()),
+            on_message: Mutex::new(None),
+            on_show: Mutex::new(None),
+            on_exit: Mutex::new(None),
+        });
+        *inner.me.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&inner);
+
+        // C# frmPlay_PlaybackFinished: dispose PlaybackForm +
+        // MacroHotkeyCollection.RegisterAllHotkeys.
+        let weak = Arc::downgrade(&inner);
+        inner.engine.add_event_handler(move |event| {
+            if let PlaybackEvent::Finished { .. } = event {
+                if let Some(inner) = weak.upgrade() {
+                    inner.playback_finished();
+                }
+            }
+        });
+        Self { inner }
+    }
+
+    // ---------------- store access --------------------------------------
+
+    /// Snapshot of the persisted store (entries + `StartLauncherMinimized`).
+    pub fn store(&self) -> LauncherStore {
+        self.inner.store_lock().clone()
+    }
+
+    pub fn entries(&self) -> Vec<crate::launcher::HotkeyEntry> {
+        self.inner.store_lock().entries.clone()
+    }
+
+    /// [`LauncherRow`] model for `LauncherWindow.rows` (`playing` marks
+    /// the row whose macro is currently replaying).
+    pub fn rows(&self) -> Vec<LauncherRow> {
+        let playing = self.playing_index();
+        rows_from_entries(&self.entries(), playing)
+    }
+
+    /// `btnNew_Click` + `MacroHotkeyCollection.Add` — appends a blank
+    /// entry (`Hotkey.Empty`, enabled, empty path). Returns its index, or
+    /// `None` when the 255-entry cap is reached.
+    pub fn add_entry(&self, entry: crate::launcher::HotkeyEntry) -> Option<usize> {
+        let mut store = self.inner.store_lock();
+        if store.entries.len() >= MAX_HOTKEYS {
+            return None;
+        }
+        store.entries.push(entry);
+        let index = store.entries.len() - 1;
+        drop(store);
+        self.inner.register_entry_at(index);
+        Some(index)
+    }
+
+    /// `btnDelete_Click` — removes the entry and unregisters its hotkey.
+    pub fn remove_entry(&self, index: usize) -> Option<crate::launcher::HotkeyEntry> {
+        let entry = {
+            let mut store = self.inner.store_lock();
+            if index >= store.entries.len() {
+                return None;
+            }
+            let entry = store.entries.remove(index);
+            self.inner.host.unregister_hotkey(
+                entry.vk,
+                HotkeyModifiers((entry.modifier & 0x0F) as u8),
+            );
+            entry
+        };
+        Some(entry)
+    }
+
+    /// `EditHotkeyForm` OK path (`OpenForEditing` wraps the edit in
+    /// UnregisterAll/RegisterAll — we unregister just the old chord,
+    /// which is equivalent since only that entry changed).
+    pub fn update_entry(&self, index: usize, entry: crate::launcher::HotkeyEntry) {
+        let old = {
+            let mut store = self.inner.store_lock();
+            let Some(slot) = store.entries.get_mut(index) else {
+                return;
+            };
+            let old = std::mem::replace(slot, entry);
+            self.inner.host.unregister_hotkey(
+                old.vk,
+                HotkeyModifiers((old.modifier & 0x0F) as u8),
+            );
+            old
+        };
+        let _ = old;
+        self.inner.register_entry_at(index);
+    }
+
+    /// `lstHotKeys_ItemChecked` -> `MacroHotkey.IsEnabled` setter:
+    /// enabled registers the OS hotkey, disabled unregisters it.
+    pub fn set_enabled(&self, index: usize, enabled: bool) {
+        let entry = {
+            let mut store = self.inner.store_lock();
+            let Some(e) = store.entries.get_mut(index) else {
+                return;
+            };
+            e.enabled = enabled;
+            e.clone()
+        };
+        if enabled {
+            self.inner.register_entry(&entry);
+        } else {
+            self.inner.host.unregister_hotkey(
+                entry.vk,
+                HotkeyModifiers((entry.modifier & 0x0F) as u8),
+            );
+        }
+    }
+
+    /// `MainForm_FormClosing` -> `SaveHotkeysToRegistry`.
+    pub fn save(&self) -> io::Result<()> {
+        self.inner.store_lock().save()
+    }
+
+    /// `Settings.StartMinimized && !_noMinimize` — see
+    /// [`crate::launcher::starts_minimized`].
+    pub fn starts_minimized(&self, args: &[String]) -> bool {
+        crate::launcher::starts_minimized(&self.store(), args)
+    }
+
+    /// Persist `StartLauncherMinimized` (SettingsForm bead will own the
+    /// UI; exposed now so the store round-trips).
+    pub fn set_start_minimized(&self, value: bool) {
+        self.inner.store_lock().start_minimized = value;
+    }
+
+    // ---------------- hotkey registration --------------------------------
+
+    /// `MacroHotkeyCollection.RegisterAllHotkeys` — registers every
+    /// non-empty enabled entry; registration failures (chord already
+    /// taken) are ignored like C# `Hotkey.Register` returning false.
+    pub fn register_all(&self) {
+        self.inner.register_all();
+    }
+
+    /// `MacroHotkeyCollection.UnregisterAllHotkeys` — around edit and
+    /// playback. NOTE: `unregister_hotkeys` clears every hotkey on the
+    /// shared host, including playback's pause/stop hotkeys — matching
+    /// the C# effect since playback hotkeys are (re)registered by
+    /// `PlaybackEngine::start` afterwards anyway.
+    pub fn unregister_all(&self) {
+        self.inner.host.unregister_hotkeys();
+    }
+
+    // ---------------- replay ----------------------------------------------
+
+    /// `btnPlay_Click` / hotkey press / double-click Play — replay the
+    /// entry at `index` (the selected row). Returns false when the entry
+    /// is empty, its macro file is missing (`File.Exists` gate), another
+    /// replay is running, or the `.mcr` fails to parse.
+    pub fn replay_index(&self, index: usize) -> bool {
+        let entry = {
+            let store = self.inner.store_lock();
+            store.entries.get(index).cloned()
+        };
+        match entry {
+            Some(entry) => self.inner.replay(index, &entry),
+            None => false,
+        }
+    }
+
+    /// `MacroHotkey.Replay` for an entry value (used by the hotkey
+    /// callback which already holds the entry).
+    pub fn replay_entry(&self, index: usize, entry: &crate::launcher::HotkeyEntry) -> bool {
+        self.inner.replay(index, entry)
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.inner.playing.load(Ordering::SeqCst)
+    }
+
+    pub fn playing_index(&self) -> Option<usize> {
+        let i = self.inner.playing_index.load(Ordering::SeqCst);
+        usize::try_from(i).ok()
+    }
+
+    // ---------------- tray / show-me callbacks ----------------------------
+
+    /// Message sink for parse warnings/errors (duplicate LABEL warning,
+    /// unreadable `.mcr`). Defaults to `eprintln!`-free no-op; wire to a
+    /// UI dialog when the PlaybackForm bead lands.
+    pub fn set_on_message(&self, f: impl Fn(&str) + Send + Sync + 'static) {
+        *self.inner.on_message.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(f));
+    }
+
+    /// Tray "Show Hotkey Macro Launcher tool" / tray-icon double-click /
+    /// second-instance `ShowMe` — restore the window. The callback fires
+    /// on the CALLER's thread (instance-server or tray thread); marshal
+    /// to the UI thread inside it.
+    pub fn set_show_handler(&self, f: impl Fn() + Send + Sync + 'static) {
+        *self.inner.on_show.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+    }
+
+    /// Tray "Exit" — quit the app (C# `exitToolStripMenuItem_Click` ->
+    /// `Application.Exit`).
+    pub fn set_exit_handler(&self, f: impl Fn() + Send + Sync + 'static) {
+        *self.inner.on_exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+    }
+
+    /// `MainForm.ShowMe` / tray show — invokes the show handler.
+    pub fn request_show(&self) {
+        if let Some(f) = self.inner.on_show.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            f();
+        }
+    }
+
+    /// Tray "Exit" — invokes the exit handler.
+    pub fn request_exit(&self) {
+        if let Some(f) = self.inner.on_exit.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            f();
+        }
+    }
+
+    // ---------------- single instance --------------------------------------
+
+    /// `Program.Main` mutex check — acquire the launcher instance lock.
+    /// On `AlreadyRunning` the caller should [`forward_show_me`] and exit.
+    pub fn try_acquire_instance() -> Result<SingleInstanceGuard, AcquireError> {
+        SingleInstanceGuard::try_acquire(InstanceKind::Launcher)
+    }
+
+    /// Second-instance side: `PostMessage(HWND_BROADCAST, WM_SHOWME2)`
+    /// equivalent — ask the running launcher to show itself, then exit.
+    /// The launcher's `ShowMe` ignores file/flag payloads.
+    pub fn forward_show_me() -> io::Result<()> {
+        forward_to_instance(InstanceKind::Launcher, &ShowMeRequest::default())
+    }
+
+    /// First-instance side: accept second-instance show-me requests and
+    /// route them to [`LauncherRuntime::request_show`]. Call after
+    /// [`try_acquire_instance`] succeeds; keep the returned server alive
+    /// for the process lifetime.
+    pub fn bind_instance_server(runtime: &LauncherRuntime) -> io::Result<InstanceServer> {
+        let runtime = runtime.clone();
+        InstanceServer::bind(InstanceKind::Launcher, move |_request| {
+            runtime.request_show();
+        })
+    }
+}
+
+impl Inner {
+    // ---------------- hotkey plumbing ------------------------------------
+
+    /// `Hotkey.Register` wrapper — registers `entry`'s chord if it is
+    /// non-empty and enabled. The press callback captures `(vk, mods)`
+    /// and re-resolves the entry at press time (C# binds the
+    /// `MacroHotkey` object; resolving by chord is equivalent because the
+    /// collection is append/remove only while registered entries are
+    /// stable — edits go through unregister-first paths).
+    fn register_entry(&self, entry: &crate::launcher::HotkeyEntry) {
+        if entry.is_empty() || !entry.enabled {
+            return;
+        }
+        // Only the four HotkeyModifiers flag bits exist (Alt/Control/
+        // Shift/Win); mask so stray high bits can't reach the backend.
+        let (vk, mods) = (entry.vk, entry.modifier & 0x0F);
+        let weak = self.weak();
+        let on_press = move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.hotkey_pressed(vk, mods);
+            }
+        };
+        self.host.try_register_hotkey(
+            vk,
+            HotkeyModifiers((mods & 0x0F) as u8),
+            Box::new(on_press),
+        );
+    }
+
+    fn register_entry_at(&self, index: usize) {
+        let entry = self.store_lock().entries.get(index).cloned();
+        if let Some(entry) = entry {
+            self.register_entry(&entry);
+        }
+    }
+
+    fn register_all(&self) {
+        let entries = self.store_lock().entries.clone();
+        for entry in &entries {
+            // C# RegisterAllHotkeys: KeyCode != 0 && IsEnabled.
+            if !entry.is_empty() && entry.enabled {
+                self.register_entry(entry);
+            }
+        }
+    }
+
+    /// `Hotkey.Pressed` -> `MacroHotkey._hotkey_Pressed` -> `Replay`.
+    fn hotkey_pressed(&self, vk: i32, mods: i32) {
+        let found = {
+            let store = self.store_lock();
+            store
+                .entries
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.vk == vk && (e.modifier & 0x0F) == mods)
+                .map(|(i, e)| (i, e.clone()))
+        };
+        let Some((index, entry)) = found else {
+            return;
+        };
+        if !entry.enabled {
+            return; // MacroHotkey._hotkey_Pressed IsEnabled check
+        }
+        self.replay(index, &entry);
+    }
+
+    /// `MacroHotkey.Replay`: File.Exists gate -> UnregisterAllHotkeys ->
+    /// load .mcr -> play -> (Finished) dispose + RegisterAllHotkeys.
+    fn replay(&self, index: usize, entry: &crate::launcher::HotkeyEntry) -> bool {
+        // C# `Replay` gates ONLY on `File.Exists(Macropath)` — an empty
+        // hotkey chord doesn't block the Play button / double-click path.
+        if !entry.macro_file_exists() {
+            return false;
+        }
+        if self.playing.swap(true, Ordering::SeqCst) {
+            return false; // re-entrancy guard (see `playing` field docs)
+        }
+        self.host.unregister_hotkeys();
+        match self.load_collection(&entry.path) {
+            Ok(collection) => {
+                self.engine.load_collection(&collection);
+                self.playing_index.store(index as i32, Ordering::SeqCst);
+                self.engine.start();
+                true
+            }
+            Err(message) => {
+                // C# would propagate the parse exception; degrade to a
+                // message + re-arm instead of wedging the launcher.
+                self.playing.store(false, Ordering::SeqCst);
+                self.register_all();
+                self.emit_message(&message);
+                false
+            }
+        }
+    }
+
+    /// `MacroHotkey.LoadFromFile` -> `ReadCommandsFromFile` +
+    /// `MacroCommandsCollection(playForm, cmds)`: parse the top-level
+    /// file strictly ([`mcr::parse_commands`], first bad line aborts like
+    /// the C# throw), then `add` each command so PLAY MACRO inlining and
+    /// the LABEL map behave exactly like the collection ctor.
+    fn load_collection(&self, path: &str) -> Result<MacroCommandsCollection, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read macro '{path}': {e}"))?;
+        let commands = mcr::parse_commands(&text)
+            .map_err(|e| format!("cannot parse macro '{path}': {e}"))?;
+        let mut collection = MacroCommandsCollection::new();
+        // PLAY MACRO children parse leniently — FileMacroParser's
+        // `Fn(&str) -> Vec` contract can't surface errors (same choice as
+        // the engine's playback tests).
+        collection.set_parser(FileMacroParser::new(mcr::parse_commands_lossy));
+        // Route the duplicate-LABEL ShowMessage warning to our sink.
+        let weak = self.weak();
+        collection.set_message_handler(move |msg| {
+            if let Some(inner) = weak.upgrade() {
+                inner.emit_message(msg);
+            }
+        });
+        for command in commands {
+            collection.add(command);
+        }
+        Ok(collection)
+    }
+
+    /// `frmPlay_PlaybackFinished`: dispose form + `RegisterAllHotkeys`.
+    fn playback_finished(&self) {
+        self.playing.store(false, Ordering::SeqCst);
+        self.playing_index.store(-1, Ordering::SeqCst);
+        self.register_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launcher::HotkeyEntry;
+    use openrecorder_engine::backends::MockHost;
+    use std::sync::atomic::AtomicUsize;
+
+    fn entry(vk: i32, modifier: i32, path: &str, enabled: bool) -> HotkeyEntry {
+        HotkeyEntry {
+            vk,
+            modifier,
+            path: path.to_string(),
+            enabled,
+        }
+    }
+
+    fn runtime_with(entries: Vec<HotkeyEntry>) -> (LauncherRuntime, Arc<MockHost>) {
+        let mut platform = MockHost::new();
+        platform.hotkey_registration_ok = true;
+        let host = Arc::new(platform);
+        let playback_host = MockHost::new();
+        let runtime = LauncherRuntime::with_hosts(
+            LauncherStore {
+                entries,
+                start_minimized: true,
+            },
+            host.clone(),
+            Box::new(playback_host),
+            Settings::default(),
+        );
+        (runtime, host)
+    }
+
+    fn wait_until_stopped(rt: &LauncherRuntime) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt.is_playing() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn add_remove_update_roundtrip() {
+        let (rt, _host) = runtime_with(Vec::new());
+        let i = rt.add_entry(entry(0x58, 2, "", true));
+        assert_eq!(i, Some(0));
+        assert_eq!(rt.entries().len(), 1);
+
+        rt.update_entry(0, entry(0x59, 0, "x.mcr", false));
+        assert_eq!(rt.entries()[0].vk, 0x59);
+        assert!(!rt.entries()[0].enabled);
+
+        assert!(rt.remove_entry(0).is_some());
+        assert!(rt.entries().is_empty());
+        assert!(rt.remove_entry(0).is_none());
+    }
+
+    #[test]
+    fn register_all_skips_empty_and_disabled() {
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 2, "", true),   // registers
+            entry(0, 0, "x.mcr", true), // Hotkey.Empty -> skipped
+            entry(0x59, 0, "y.mcr", false), // disabled -> skipped
+        ]);
+        rt.register_all();
+        let registered: Vec<i32> = host
+            .calls_named("try_register_hotkey")
+            .iter()
+            .filter_map(|c| {
+                // args look like "(vk=88, mods=Control)"
+                c.args
+                    .trim_start_matches("(vk=")
+                    .split(',')
+                    .next()
+                    .and_then(|s| s.parse().ok())
+            })
+            .collect();
+        assert_eq!(registered, vec![0x58]);
+    }
+
+    #[test]
+    fn set_enabled_registers_and_unregisters() {
+        let (rt, host) = runtime_with(vec![entry(0x58, 0, "x.mcr", false)]);
+        rt.register_all();
+        assert!(host.calls_named("try_register_hotkey").is_empty());
+
+        rt.set_enabled(0, true);
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 1);
+
+        rt.set_enabled(0, false);
+        assert_eq!(host.calls_named("unregister_hotkey").len(), 1);
+    }
+
+    #[test]
+    fn hotkey_press_replays_and_finished_rearms() {
+        let dir = std::env::temp_dir().join(format!("launcher-rt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "Keyboard : A : KeyDown\n").unwrap();
+
+        let (rt, host) = runtime_with(vec![entry(
+            0x58,
+            0,
+            &mcr.to_string_lossy(),
+            true,
+        )]);
+        rt.register_all();
+        assert!(host.press_registered_hotkey(0x58));
+        assert!(rt.is_playing());
+        assert_eq!(rt.playing_index(), Some(0));
+        wait_until_stopped(&rt);
+        assert!(!rt.is_playing());
+        assert_eq!(rt.playing_index(), None);
+        // Finished -> RegisterAllHotkeys: the chord is armed again.
+        assert!(host.press_registered_hotkey(0x58));
+        wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_gates_on_missing_file() {
+        let (rt, _host) = runtime_with(vec![entry(0x58, 0, "/nonexistent/none.mcr", true)]);
+        assert!(!rt.replay_index(0));
+        assert!(!rt.is_playing());
+    }
+
+    #[test]
+    fn replay_ignores_empty_chord_but_requires_file() {
+        // C# `Replay` gates only on File.Exists — vk=0 entries can still be
+        // played via the Play button (they just never register a hotkey).
+        let dir = std::env::temp_dir().join(format!("launcher-rt-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "Keyboard : A : KeyDown\n").unwrap();
+
+        let (rt, _host) = runtime_with(vec![entry(0, 0, &mcr.to_string_lossy(), true)]);
+        assert!(rt.replay_index(0));
+        wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_error_aborts_and_rearms() {
+        let dir = std::env::temp_dir().join(format!("launcher-rt-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.mcr");
+        // First malformed line aborts the parse (C# throw port).
+        std::fs::write(&bad, "DELAY : abc\n").unwrap();
+
+        let messages = Arc::new(AtomicUsize::new(0));
+        let (rt, _host) = runtime_with(vec![entry(0x58, 0, &bad.to_string_lossy(), true)]);
+        let m = Arc::clone(&messages);
+        rt.set_on_message(move |_| {
+            m.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(!rt.replay_index(0));
+        assert!(!rt.is_playing());
+        assert_eq!(messages.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rows_reflect_entries_and_playing() {
+        let (rt, _host) = runtime_with(vec![entry(0x58, 2 | 4, "a.mcr", true)]);
+        let rows = rt.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].hotkey, "Shift+Ctrl+X");
+        assert!(rows[0].enabled);
+        assert!(!rows[0].playing);
+        assert_eq!(rt.playing_index(), None);
+    }
+}

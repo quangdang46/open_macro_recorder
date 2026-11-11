@@ -5,6 +5,9 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/menus.slint");
     println!("cargo:rerun-if-changed=ui/palette_rail.slint");
     println!("cargo:rerun-if-changed=ui/command_list.slint");
+    println!("cargo:rerun-if-changed=ui/context_menu.slint");
+    println!("cargo:rerun-if-changed=ui/playback_strip.slint");
+    println!("cargo:rerun-if-changed=ui/record_strip.slint");
     slint_build::compile("src/hotkey_control.slint").unwrap();
     slint_build::compile("src/demo.slint").unwrap();
     slint_build::compile("ui/menus.slint").unwrap();
@@ -13,7 +16,16 @@ fn main() {
     // struct lands in main_window.rs's public API); lib.rs wraps this
     // generated file in `command_list_widget` to avoid the collision.
     slint_build::compile("ui/command_list.slint").unwrap();
+    // ContextMenu/ContextMenuPanel are also imported by main_window.slint
+    // (its ContextMenuItem struct lands in main_window.rs's public API);
+    // lib.rs wraps this generated file in `context_menu_widget`.
+    slint_build::compile("ui/context_menu.slint").unwrap();
     slint_build::compile("ui/main_window.slint").unwrap();
+
+    // PlaybackForm/RecordForm borderless strips (bead ui-strips-zpa).
+    // Each is a top-level Window; PlaybackStrip/RecordStrip names are unique.
+    slint_build::compile("ui/playback_strip.slint").unwrap();
+    slint_build::compile("ui/record_strip.slint").unwrap();
 
     // Edit*Form dialogs (beads edit1/edit2/edit3). Each file is its own
     // slint-build entry so the generated .rs files land in OUT_DIR; lib.rs
@@ -79,4 +91,9 @@ fn main() {
     slint_build::compile("ui/dialogs/misc_image_overlay.slint").unwrap();
     slint_build::compile("ui/dialogs/misc_hotkey_bind.slint").unwrap();
     slint_build::compile("ui/dialogs/misc_input_box.slint").unwrap();
+
+    // Hotkey Macro Launcher window (bead launcher-window). Exports
+    // LauncherWindow/LauncherRow — unique names, no module wrapper needed.
+    println!("cargo:rerun-if-changed=ui/launcher_window.slint");
+    slint_build::compile("ui/launcher_window.slint").unwrap();
 }

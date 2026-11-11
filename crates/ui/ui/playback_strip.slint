@@ -1,0 +1,274 @@
+// PlaybackForm port — borderless topmost playback strip.
+// Source: reference-design/src/MacroRecorder.WinForms/PlaybackForm.cs (+ the
+// original reference PlaybackForm.InitializeComponent for designer values).
+//
+// C# geometry: FormBorderStyle.None, TopMost, ShowInTaskbar=false,
+// ClientSize 547x44 -> Load sets Height = toolStrip1.Height (31), and
+// StatusText sets Width = toolStrip1.Width. toolStrip1 is a 345x31
+// non-docked ToolStrip at (0,0); its items (all 28px high, separators 6px):
+//   tbtnPlayPause 28x28 image-only (icon swaps pause/play), tbtnPlayStub
+//   28x28 HIDDEN, sep, tbtnAbort "Stop" 28x28, sep, tbtnExit "Close" 28x28,
+//   sep, playbackProgress 100x15 (Maximum=50), sep, lblStatus 55x28
+//   MiddleRight "Playing...", sep, lblPlayCount 12x28 "-" -> "N of M".
+//
+// Position: Top = WorkingArea.Top, Left = WorkingArea.Left or
+// WorkingArea.Width - Width when Settings.PlayRecFormsOnTheRight —
+// computed by `playback_strip_origin()` in strips.rs (Slint windows have
+// no x/y; the Rust side positions the window).
+//
+// internal notes (Slint cannot express these):
+//  * No borderless/topmost/no-taskbar window flags — the runtime/winit
+//    layer decides window chrome; main.rs wiring may need platform code.
+//  * lblStatus is a fixed 55px label in C# (long status text clips or the
+//    bar auto-grows via Width = toolStrip1.Width). Here the status text is
+//    elastic and right-aligned so the full "Playing... X to abort, Y to
+//    pause" string stays readable; the right ~200px of the 547px window is
+//    the same empty chrome colour as the original.
+//  * tbtnPlayStub (hidden placeholder that owns the "play" icon) is
+//    omitted — its image is used directly for the paused/finished state.
+//  * Tooltips carry the "(hotkey)" suffix the original appends to button
+//    Text (DisplayStyle=Image hid it anyway; xplat moved it to ToolTipText).
+//  * The C# progress fill is the themed WinForms bar; here it is a flat
+//    green fill — close enough at 100x15.
+
+export component PlaybackStrip inherits Window {
+    width: 547px;
+    height: 31px;
+    default-font-size: 11px;
+    background: #f0f0f0;
+    title: "PlaybackForm";
+
+    // ---- dynamic state (fed by strips.rs `PlaybackStripState`) -----------
+    // lblStatus.Text — engine PlayStatus / PauseStatus verbatim, or the
+    // literal "Stopped." / "Waiting for user..." from PlaybackForm.
+    in property <string> status-text: "Playing...";
+    // playbackProgress.Value — 0..=50 (ToolStripProgressBar.Maximum).
+    in property <int> progress-value: 0;
+    // lblPlayCount.Text — "-" until the first IterationChanged.
+    in property <string> play-count: "-";
+    // _engine.IsPaused — swaps the pause button between pause/play icons.
+    in property <bool> paused: false;
+    // OnEngineStopped ran — pause button shows the "Play" icon and a click
+    // restarts playback (C# tbtnPlayPause_Click -> PauseResume -> Start).
+    in property <bool> finished: false;
+    // ToolStripItem.Enabled for the three buttons.
+    in property <bool> pause-enabled: true;
+    in property <bool> abort-enabled: true;
+    in property <bool> exit-enabled: true;
+    // ToolTipText incl. the "(Ctrl+Q)" hotkey suffix (strips.rs helpers).
+    in property <string> pause-tip: "";
+    in property <string> stop-tip: "";
+
+    // tbtnPlayPause.Click -> PlaybackForm.PauseResume (engine.pause_resume,
+    // which restarts when stopped — handled in Rust glue).
+    callback pause-resume();
+    // tbtnAbort.Click -> _engine.Stop().
+    callback stop();
+    // tbtnExit.Click -> Close() (FormClosed cleanup lives in the glue).
+    callback close-strip();
+
+    // Clamp the progress to the designer Maximum like the C# `num <= Maximum`
+    // guard (the Rust helper already clamps; this is belt & braces).
+    property <int> progress-clamped: max(0, min(50, root.progress-value));
+
+    // ---- tbtnPlayPause: 28x28 image-only, icon = play_tbtnPlayPause ------
+    // (pause glyph) while running, play_tbtnPlayStub (play glyph) while
+    // paused or finished — mirrors _pauseImg/_playImg swapping.
+    btn-pause := Rectangle {
+        x: 3px;
+        y: (parent.height - 28px) / 2;
+        width: 28px;
+        height: 28px;
+        background: pause-touch.has-hover ? #316ac5 : transparent;
+        opacity: root.pause-enabled ? 1.0 : 0.4;
+
+        Image {
+            source: @image-url("../../../assets/recorder/Icons/play_tbtnPlayPause.png");
+            x: 2px;
+            y: 2px;
+            width: 24px;
+            height: 24px;
+            visible: !root.paused && !root.finished;
+        }
+        Image {
+            source: @image-url("../../../assets/recorder/Icons/play_tbtnPlayStub.png");
+            x: 2px;
+            y: 2px;
+            width: 24px;
+            height: 24px;
+            visible: root.paused || root.finished;
+        }
+
+        if root.pause-tip != "" : Tooltip {
+            text: @markdown("\{root.pause-tip}");
+        }
+
+        pause-touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            enabled: root.pause-enabled;
+            clicked => { root.pause-resume(); }
+        }
+    }
+
+    // toolStripSeparator1 — 6px slot, 1px centred line.
+    sep-1 := Rectangle {
+        x: 31px;
+        width: 6px;
+        height: parent.height;
+        Rectangle {
+            x: (parent.width - 1px) / 2;
+            width: 1px;
+            height: parent.height;
+            background: #a0a0a0;
+        }
+    }
+
+    // ---- tbtnAbort "Stop": 28x28 image-only ------------------------------
+    btn-stop := Rectangle {
+        x: 37px;
+        y: (parent.height - 28px) / 2;
+        width: 28px;
+        height: 28px;
+        background: stop-touch.has-hover ? #316ac5 : transparent;
+        opacity: root.abort-enabled ? 1.0 : 0.4;
+
+        Image {
+            source: @image-url("../../../assets/recorder/Icons/play_tbtnAbort.png");
+            x: 2px;
+            y: 2px;
+            width: 24px;
+            height: 24px;
+        }
+
+        if root.stop-tip != "" : Tooltip {
+            text: @markdown("\{root.stop-tip}");
+        }
+
+        stop-touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            enabled: root.abort-enabled;
+            clicked => { root.stop(); }
+        }
+    }
+
+    // toolStripSeparator5
+    sep-2 := Rectangle {
+        x: 65px;
+        width: 6px;
+        height: parent.height;
+        Rectangle {
+            x: (parent.width - 1px) / 2;
+            width: 1px;
+            height: parent.height;
+            background: #a0a0a0;
+        }
+    }
+
+    // ---- tbtnExit "Close": 28x28 image-only ------------------------------
+    btn-exit := Rectangle {
+        x: 71px;
+        y: (parent.height - 28px) / 2;
+        width: 28px;
+        height: 28px;
+        background: exit-touch.has-hover ? #316ac5 : transparent;
+        opacity: root.exit-enabled ? 1.0 : 0.4;
+
+        Image {
+            source: @image-url("../../../assets/recorder/Icons/play_tbtnExit.png");
+            x: 2px;
+            y: 2px;
+            width: 24px;
+            height: 24px;
+        }
+
+        exit-touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            enabled: root.exit-enabled;
+            clicked => { root.close-strip(); }
+        }
+    }
+
+    // toolStripSeparator4
+    sep-3 := Rectangle {
+        x: 99px;
+        width: 6px;
+        height: parent.height;
+        Rectangle {
+            x: (parent.width - 1px) / 2;
+            width: 1px;
+            height: parent.height;
+            background: #a0a0a0;
+        }
+    }
+
+    // ---- playbackProgress: 100x15, Maximum=50 ----------------------------
+    progress := Rectangle {
+        x: 105px;
+        y: (parent.height - 15px) / 2;
+        width: 100px;
+        height: 15px;
+        background: white;
+        border-width: 1px;
+        border-color: #7a7a7a;
+
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            height: parent.height - 2px;
+            width: (parent.width - 2px) * root.progress-clamped / 50;
+            background: #3c873a;
+        }
+    }
+
+    // toolStripSeparator6
+    sep-4 := Rectangle {
+        x: 205px;
+        width: 6px;
+        height: parent.height;
+        Rectangle {
+            x: (parent.width - 1px) / 2;
+            width: 1px;
+            height: parent.height;
+            background: #a0a0a0;
+        }
+    }
+
+    // ---- lblStatus: MiddleRight aligned, elastic width -------------------
+    // (C# fixes it at 55px; we let it use the space up to the count
+    // separator so the full status/hotkey text is readable — see header).
+    status-label := Text {
+        x: 211px;
+        y: (parent.height - 12px) / 2;
+        width: sep-5.x - self.x - 4px;
+        text: root.status-text;
+        color: #202020;
+        horizontal-alignment: right;
+        overflow: elide;
+    }
+
+    // toolStripSeparator2
+    sep-5 := Rectangle {
+        x: parent.width - 58px;
+        width: 6px;
+        height: parent.height;
+        Rectangle {
+            x: (parent.width - 1px) / 2;
+            width: 1px;
+            height: parent.height;
+            background: #a0a0a0;
+        }
+    }
+
+    // ---- lblPlayCount: "-" / "N" / "N of M" ------------------------------
+    count-label := Text {
+        x: parent.width - 48px;
+        y: (parent.height - 12px) / 2;
+        width: 44px;
+        text: root.play-count;
+        color: #202020;
+        overflow: elide;
+    }
+}

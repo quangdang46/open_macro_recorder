@@ -1,0 +1,151 @@
+// RecordForm port — borderless topmost recording strip.
+// Source: reference-design/src/MacroRecorder.WinForms/RecordForm.cs (+ the
+// original reference RecordForm.InitializeComponent).
+//
+// C# geometry: FormBorderStyle.None, TopMost, ShowInTaskbar=false,
+// WS_EX_NOACTIVATE (CreateParams), AutoScaleMode=None, ClientSize 268x30.
+// toolStrip1 is a 282x31 non-docked ToolStrip at (0,0) with the default
+// VISIBLE grip (GripStyle is left at its designer default — the grip column
+// is part of the strip's preferred width). Items:
+//   tbtnPause 120x28 "Pause recording" (image + text, toggles to
+//   "Resume recording"), toolStripSeparator1 6x31, tbtnStop 113x28
+//   "Stop recording" in BOLD (FontStyle.Bold) — MouseUp, not Click.
+// RecordForm_Load sets Height = toolStrip1.Height (31) and
+// Width = toolStrip1.Width (282) — effective strip is 282x31.
+//
+// There is deliberately NO status label, counter or close button: the
+// original strip is just the two buttons (pausing/resuming and
+// trim+stop+save are driven by hotkeys registered on the form).
+//
+// Position: Top = WorkingArea.Top, Left = WorkingArea.Left or
+// Screen.PrimaryScreen.Bounds.Width - Width when
+// Settings.PlayRecFormsOnTheRight — note the original quirk: the right-edge
+// basis is the full screen Bounds.Width, NOT WorkingArea.Width (that is
+// the PlaybackForm basis). `record_strip_origin()` in strips.rs handles it.
+//
+// internal notes (Slint cannot express these):
+//  * No borderless/topmost/no-taskbar/WS_EX_NOACTIVATE window flags.
+//  * The visible ToolStrip grip is approximated by left padding — no drag
+//    affordance is drawn.
+//  * tbtnStop fires on MouseUp in C#; Slint TouchArea only has `clicked`
+//    (down+up) — functionally identical for a button.
+//  * "Stop recording" trims trailing clicks then stops AND saves via the
+//    owner — that orchestration lives in the Rust glue, not the strip.
+
+export component RecordStrip inherits Window {
+    width: 282px;
+    height: 31px;
+    default-font-size: 11px;
+    background: #f0f0f0;
+    title: "RecordForm";
+    icon: @image-url("../../../assets/recorder/Icons/app_icon.png");
+
+    // ---- dynamic state (fed by strips.rs `RecordStripState`) -------------
+    // _btnPause.Text — "Pause recording" / "Resume recording" per
+    // recorder.IsPaused (RecordForm.UpdatePauseText).
+    in property <string> pause-text: "Pause recording";
+    // ToolTipText incl. the "(Ctrl+R)" hotkey suffix (strips.rs helpers).
+    in property <string> pause-tip: "";
+    in property <string> stop-tip: "";
+
+    // tbtnPause.Click -> TogglePause: recorder.Pause()+TrimLastMouseClicks
+    // or recorder.Resume(), then UpdatePauseText (Rust glue).
+    callback toggle-pause();
+    // tbtnStop.MouseUp -> TrimLastMouseClicks + owner.StopRecording()
+    // (trim + stop + save — Rust glue).
+    callback stop();
+
+    // Grip column approximation: the C# ToolStrip grip (~14px) is just
+    // padding here; documented in the header.
+    grip := Rectangle {
+        x: 0px;
+        width: 8px;
+        height: parent.height;
+    }
+
+    // ---- tbtnPause: 120x28, image + text ---------------------------------
+    btn-pause := Rectangle {
+        x: 10px;
+        y: (parent.height - 28px) / 2;
+        width: 120px;
+        height: 28px;
+        background: pause-touch.has-hover ? #316ac5 : transparent;
+
+        Image {
+            source: @image-url("../../../assets/recorder/Icons/rec_tbtnPause.png");
+            x: 4px;
+            y: 2px;
+            width: 24px;
+            height: 24px;
+        }
+
+        Text {
+            x: 32px;
+            y: (parent.height - 12px) / 2;
+            width: parent.width - 36px;
+            text: root.pause-text;
+            color: pause-touch.has-hover ? white : #202020;
+            overflow: elide;
+        }
+
+        if root.pause-tip != "" : Tooltip {
+            text: @markdown("\{root.pause-tip}");
+        }
+
+        pause-touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.toggle-pause(); }
+        }
+    }
+
+    // toolStripSeparator1 — 6px slot, 1px centred line.
+    sep := Rectangle {
+        x: 134px;
+        width: 6px;
+        height: parent.height;
+        Rectangle {
+            x: (parent.width - 1px) / 2;
+            width: 1px;
+            height: parent.height;
+            background: #a0a0a0;
+        }
+    }
+
+    // ---- tbtnStop: 113x28, image + BOLD text -----------------------------
+    btn-stop := Rectangle {
+        x: 142px;
+        y: (parent.height - 28px) / 2;
+        width: 113px;
+        height: 28px;
+        background: stop-touch.has-hover ? #316ac5 : transparent;
+
+        Image {
+            source: @image-url("../../../assets/recorder/Icons/rec_tbtnStop.png");
+            x: 4px;
+            y: 2px;
+            width: 24px;
+            height: 24px;
+        }
+
+        Text {
+            x: 32px;
+            y: (parent.height - 12px) / 2;
+            width: parent.width - 36px;
+            text: "Stop recording";
+            color: stop-touch.has-hover ? white : #202020;
+            font-weight: 700;
+            overflow: elide;
+        }
+
+        if root.stop-tip != "" : Tooltip {
+            text: @markdown("\{root.stop-tip}");
+        }
+
+        stop-touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.stop(); }
+        }
+    }
+}

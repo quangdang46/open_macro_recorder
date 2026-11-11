@@ -1,0 +1,500 @@
+//! Port of `MainForm.BuildContextMenu`
+//! (`reference-design/src/MacroRecorder.WinForms/MainForm.cs` L512-546) — the
+//! `lstContextMenu` `ContextMenuStrip` (`ImageScalingSize = 24x24`), a clone
+//! of the Edit menu minus non-clonables. Verified against the C# `Add` calls:
+//!
+//! ```text
+//! Edit selected command... | Cut Copy Paste | Move up/down |
+//! Insert> (GetCloneInsertSpec tree) | Select all/none | Invert selection |
+//! Delete selected | Bulk delays/X/Y | Calculate total duration ...
+//! ```
+//!
+//! NOTE: this is NOT the full Edit menu — the C# hand-builds the strip, so
+//! Undo/Redo, Find, "Select commands by type" and "Edit macro in notepad"
+//! are absent (the bead description's longer list was superseded by the
+//! pixel-verified C# port).
+//!
+//! Dispatch: top-level `action_id`s reuse the Edit menu's `"edit.*"` ids
+//! (same handlers as `menu-action`); the Insert subtree carries
+//! `insert_spec` action ids verbatim (`insert-command`). [`is_edit_action`]
+//! splits the two — edit ids always start with `"edit."` while insert ids
+//! (class names like `"MouseCommand"`, command strings like `"ENDIF"`)
+//! never contain a `'.'`.
+//!
+//! Icons: only Cut/Copy/Paste/Move up/Move down carry one in the C#
+//! (`Icons.Load("main_*ToolStripMenuItem1")`); `BuildInsertItem` never sets
+//! an image, so the whole Insert subtree is icon-less here too. The 16px
+//! `main_*` assets are loaded raw — `context_menu.slint` renders them at
+//! 24px and lets the toolkit scale (pre-scaling caused pixel diffs).
+
+use crate::insert_spec::{clone_insert_spec, EntryKind, PaletteEntry};
+use crate::palette::icon_path;
+use crate::{ContextMenuItem as SlintItem, ContextMenuLeaf as SlintLeaf, ContextMenuSubItem as SlintSubItem};
+use slint::{Image, SharedString};
+
+/// Item row height in px — keep in sync with `item-h` in
+/// `ui/context_menu.slint` (26px: 24px icon column + padding, the
+/// ContextMenuStrip `ImageScalingSize` metrics).
+pub const ITEM_HEIGHT_PX: i32 = 26;
+/// Separator row height in px — `sep-h` in `ui/context_menu.slint`.
+pub const SEPARATOR_HEIGHT_PX: i32 = 9;
+
+/// Menu model item — the fields the C# `ToolStripMenuItem`/`ToolStripSeparator`
+/// carry that the port needs. `children` is empty for leaves and separators.
+#[derive(Clone, Debug)]
+pub struct ContextMenuItem {
+    pub label: &'static str,
+    /// Dispatch id (`"edit.*"` or an insert_spec action id); `""` for
+    /// submenu parents and separators.
+    pub action_id: &'static str,
+    /// Right-aligned shortcut text as WinForms renders it (`""` = none).
+    pub shortcut: &'static str,
+    /// `main_*` icon asset base name under `assets/recorder/Icons/`;
+    /// `None` = no icon (the C# passes `icon: null`).
+    pub icon_name: Option<&'static str>,
+    pub children: Vec<ContextMenuItem>,
+    pub enabled: bool,
+    pub separator: bool,
+}
+
+fn leaf(
+    label: &'static str,
+    action_id: &'static str,
+    shortcut: &'static str,
+    icon_name: Option<&'static str>,
+) -> ContextMenuItem {
+    ContextMenuItem {
+        label,
+        action_id,
+        shortcut,
+        icon_name,
+        children: Vec::new(),
+        enabled: true,
+        separator: false,
+    }
+}
+
+fn sep() -> ContextMenuItem {
+    ContextMenuItem {
+        label: "",
+        action_id: "",
+        shortcut: "",
+        icon_name: None,
+        children: Vec::new(),
+        enabled: true,
+        separator: true,
+    }
+}
+
+fn submenu(label: &'static str, children: Vec<ContextMenuItem>) -> ContextMenuItem {
+    ContextMenuItem {
+        label,
+        action_id: "",
+        shortcut: "",
+        icon_name: None,
+        children,
+        enabled: true,
+        separator: false,
+    }
+}
+
+/// `PaletteEntry` -> [`ContextMenuItem`] for the Insert clone tree.
+/// `BuildInsertItem` (MainForm.cs L487-499) builds plain
+/// `ToolStripMenuItem`s — labels and actions only, NEVER images — so
+/// `icon_name` is always `None` here even though the spec carries icons.
+fn palette_entry_to_item(e: &PaletteEntry) -> ContextMenuItem {
+    match e.kind {
+        EntryKind::Separator => sep(),
+        EntryKind::Submenu => submenu(
+            e.label.unwrap_or(""),
+            e.children.iter().map(palette_entry_to_item).collect(),
+        ),
+        EntryKind::Button => ContextMenuItem {
+            label: e.label.unwrap_or(""),
+            action_id: e.action_id.unwrap_or(""),
+            shortcut: "",
+            icon_name: None,
+            children: Vec::new(),
+            enabled: true,
+            separator: false,
+        },
+    }
+}
+
+/// `BuildContextMenu()` — the exact top-level tree, separators included.
+/// All items are enabled in the C# (nothing calls `Enabled = false`).
+pub fn build_context_menu() -> Vec<ContextMenuItem> {
+    vec![
+        leaf("Edit selected command...", "edit.edit-selected", "", None),
+        sep(),
+        leaf("Cut", "edit.cut", "Ctrl+X", Some("main_cutToolStripMenuItem1")),
+        leaf("Copy", "edit.copy", "Ctrl+C", Some("main_copyToolStripMenuItem1")),
+        leaf("Paste", "edit.paste", "Ctrl+V", Some("main_pasteToolStripMenuItem1")),
+        sep(),
+        leaf("Move up", "edit.move-up", "Ctrl+Up", Some("main_moveUpToolStripMenuItem1")),
+        leaf("Move down", "edit.move-down", "Ctrl+Down", Some("main_moveDownToolStripMenuItem1")),
+        sep(),
+        submenu(
+            "Insert",
+            clone_insert_spec().iter().map(palette_entry_to_item).collect(),
+        ),
+        sep(),
+        leaf("Select all", "edit.select-all", "Ctrl+A", None),
+        leaf("Select none", "edit.select-none", "", None),
+        leaf("Invert selection", "edit.invert-selection", "", None),
+        sep(),
+        leaf("Delete selected", "edit.delete-selected", "Del", None),
+        sep(),
+        leaf("Bulk edit delays in the selection...", "edit.bulk-delays", "", None),
+        leaf("Bulk edit X-coordinate in the selection...", "edit.bulk-x", "", None),
+        leaf("Bulk edit Y-coordinate in the selection...", "edit.bulk-y", "", None),
+        leaf("Calculate total duration of the selection...", "edit.calc-duration", "", None),
+    ]
+}
+
+/// Pixel height of a popup showing `items` — the same 26px/9px row math
+/// `context_menu.slint` uses. Used for the root panel's `menu-height`;
+/// nested panels carry their own `submenu-height` on each item.
+pub fn menu_height_px(items: &[ContextMenuItem]) -> i32 {
+    items
+        .iter()
+        .map(|i| {
+            if i.separator {
+                SEPARATOR_HEIGHT_PX
+            } else {
+                ITEM_HEIGHT_PX
+            }
+        })
+        .sum()
+}
+
+fn node_height_px(children: &[ContextMenuItem]) -> i32 {
+    menu_height_px(children)
+}
+
+fn icon_image(icon_name: Option<&'static str>) -> Image {
+    icon_name
+        .map(|name| Image::load_from_path(&icon_path(name)).unwrap_or_default())
+        .unwrap_or_default()
+}
+
+// Slint structs can't self-reference (or forward-reference), so
+// `context_menu.slint` models the tree as a fixed 3-level chain —
+// `ContextMenuItem` (top) > `ContextMenuSubItem` (Insert children) >
+// `ContextMenuLeaf` (group children) — matching the real depth of
+// `BuildContextMenu` (top > Insert > group > command). The conversion
+// below maps by depth; anything deeper is unreachable in this menu and
+// `to_slint_leaf` debug-asserts it stays empty.
+fn to_slint_leaf(item: &ContextMenuItem) -> SlintLeaf {
+    debug_assert!(item.children.is_empty(), "menu deeper than 3 levels");
+    SlintLeaf {
+        label: SharedString::from(item.label),
+        action: SharedString::from(item.action_id),
+        shortcut: SharedString::from(item.shortcut),
+        icon: icon_image(item.icon_name),
+        enabled: item.enabled,
+        separator: item.separator,
+    }
+}
+
+fn to_slint_sub_item(item: &ContextMenuItem) -> SlintSubItem {
+    let children: Vec<_> = item.children.iter().map(to_slint_leaf).collect();
+    SlintSubItem {
+        label: SharedString::from(item.label),
+        action: SharedString::from(item.action_id),
+        shortcut: SharedString::from(item.shortcut),
+        icon: icon_image(item.icon_name),
+        enabled: item.enabled,
+        separator: item.separator,
+        children: children.as_slice().into(),
+        submenu_height: node_height_px(&item.children),
+    }
+}
+
+fn to_slint_item(item: &ContextMenuItem) -> SlintItem {
+    let children: Vec<_> = item.children.iter().map(to_slint_sub_item).collect();
+    SlintItem {
+        label: SharedString::from(item.label),
+        action: SharedString::from(item.action_id),
+        shortcut: SharedString::from(item.shortcut),
+        icon: icon_image(item.icon_name),
+        enabled: item.enabled,
+        separator: item.separator,
+        children: children.as_slice().into(),
+        submenu_height: node_height_px(&item.children),
+    }
+}
+
+/// Convert the model into the `context-menu-items` property value
+/// (`[ContextMenuItem]` — the top level). Pair with
+/// [`menu_height_px`] for `context-menu-height`.
+pub fn to_slint_items(items: &[ContextMenuItem]) -> Vec<SlintItem> {
+    items.iter().map(to_slint_item).collect()
+}
+
+/// One-call helper: `(items, height_px)` for `MainWindow`'s
+/// `context-menu-items` / `context-menu-height` properties.
+pub fn slint_menu() -> (Vec<SlintItem>, i32) {
+    let items = build_context_menu();
+    let height = menu_height_px(&items);
+    (to_slint_items(&items), height)
+}
+
+/// Dispatch routing: `true` => the id is an `"edit.*"` menu-action id
+/// (Edit-menu handlers); `false` => an insert_spec action id for
+/// `insert-command`. Insert ids are class names (`"MouseCommand"`) or
+/// verbatim command strings (`"ENDIF"`, `"EXIT LOOP"`) — none contain a
+/// `'.'`, while every edit id starts with `"edit."`.
+pub fn is_edit_action(action: &str) -> bool {
+    action.starts_with("edit.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::insert_spec::{clone_insert_spec, view_insert_spec, EntryKind};
+    use slint::Model as _;
+
+    fn labels(items: &[ContextMenuItem]) -> Vec<&'static str> {
+        items.iter().map(|i| i.label).collect()
+    }
+
+    fn sep_positions(items: &[ContextMenuItem]) -> Vec<usize> {
+        items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.separator)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    #[test]
+    fn top_level_order_matches_build_context_menu() {
+        let items = build_context_menu();
+        // C# order: Edit selected, Cut/Copy/Paste, Move up/down,
+        // Insert submenu, Select all/none, Invert, Delete selected,
+        // Bulk delays/X/Y, Calculate duration — 14 leaves + Insert +
+        // 6 separators = 21 entries.
+        assert_eq!(items.len(), 21);
+        assert_eq!(items.iter().filter(|i| i.separator).count(), 6);
+        assert_eq!(
+            labels(&items),
+            vec![
+                "Edit selected command...",
+                "",
+                "Cut",
+                "Copy",
+                "Paste",
+                "",
+                "Move up",
+                "Move down",
+                "",
+                "Insert",
+                "",
+                "Select all",
+                "Select none",
+                "Invert selection",
+                "",
+                "Delete selected",
+                "",
+                "Bulk edit delays in the selection...",
+                "Bulk edit X-coordinate in the selection...",
+                "Bulk edit Y-coordinate in the selection...",
+                "Calculate total duration of the selection...",
+            ]
+        );
+        assert_eq!(sep_positions(&items), vec![1, 5, 8, 10, 14, 16]);
+    }
+
+    #[test]
+    fn leaf_actions_shortcuts_and_icons_match_csharp() {
+        let items = build_context_menu();
+        let get = |label: &str| items.iter().find(|i| i.label == label).unwrap();
+
+        // C# Add(...) calls: only Cut/Copy/Paste/Move up/down carry icons
+        // and only they plus Select all/Delete selected carry shortcuts.
+        assert_eq!(get("Cut").action_id, "edit.cut");
+        assert_eq!(get("Cut").shortcut, "Ctrl+X");
+        assert_eq!(get("Cut").icon_name, Some("main_cutToolStripMenuItem1"));
+        assert_eq!(get("Copy").shortcut, "Ctrl+C");
+        assert_eq!(get("Copy").icon_name, Some("main_copyToolStripMenuItem1"));
+        assert_eq!(get("Paste").shortcut, "Ctrl+V");
+        assert_eq!(get("Paste").icon_name, Some("main_pasteToolStripMenuItem1"));
+        assert_eq!(get("Move up").shortcut, "Ctrl+Up");
+        assert_eq!(get("Move up").icon_name, Some("main_moveUpToolStripMenuItem1"));
+        assert_eq!(get("Move down").shortcut, "Ctrl+Down");
+        assert_eq!(get("Move down").icon_name, Some("main_moveDownToolStripMenuItem1"));
+        assert_eq!(get("Select all").shortcut, "Ctrl+A");
+        assert_eq!(get("Delete selected").shortcut, "Del");
+
+        // Everything else: no icon, no shortcut.
+        for i in items.iter().filter(|i| !i.separator && i.label != "Insert") {
+            if !["Cut", "Copy", "Paste", "Move up", "Move down", "Select all", "Delete selected"]
+                .contains(&i.label)
+            {
+                assert_eq!(i.icon_name, None, "{}", i.label);
+                assert_eq!(i.shortcut, "", "{}", i.label);
+            }
+        }
+        // The Insert parent itself carries no icon/shortcut/action.
+        let insert = get("Insert");
+        assert_eq!(insert.action_id, "");
+        assert_eq!(insert.icon_name, None);
+        assert!(insert.children.len() > 0);
+    }
+
+    #[test]
+    fn insert_subtree_is_clone_spec_without_icons() {
+        let items = build_context_menu();
+        let insert = items.iter().find(|i| i.label == "Insert").unwrap();
+
+        // Same shape as clone_insert_spec: 23 top-level entries.
+        let clone = clone_insert_spec();
+        assert_eq!(insert.children.len(), clone.len());
+        assert_eq!(insert.children.len(), 23);
+
+        // Walk both trees in parallel: labels, kinds and action ids must
+        // match the spec exactly; icons must be stripped (BuildInsertItem).
+        fn walk(menu: &[ContextMenuItem], spec: &[PaletteEntry]) {
+            assert_eq!(menu.len(), spec.len());
+            for (m, s) in menu.iter().zip(spec.iter()) {
+                assert_eq!(m.label, s.label.unwrap_or(""));
+                assert_eq!(m.icon_name, None, "{}", m.label);
+                assert!(m.enabled);
+                match s.kind {
+                    EntryKind::Separator => assert!(m.separator),
+                    EntryKind::Submenu => {
+                        assert!(!m.separator);
+                        assert_eq!(m.action_id, "");
+                        walk(&m.children, s.children);
+                    }
+                    EntryKind::Button => {
+                        assert!(!m.separator);
+                        assert_eq!(m.action_id, s.action_id.unwrap());
+                        assert!(m.children.is_empty());
+                    }
+                }
+            }
+        }
+        walk(&insert.children, &clone);
+
+        // Spot-check the deep nesting: "IF" conditional statements group.
+        let if_group = insert
+            .children
+            .iter()
+            .find(|c| c.label == "\"IF\" conditional statements")
+            .unwrap();
+        assert_eq!(if_group.children.len(), 14);
+        assert!(if_group.children.iter().any(|c| c.separator));
+        assert!(if_group
+            .children
+            .iter()
+            .any(|c| c.action_id == "ENDIF" && c.label == "\"END IF\" statement..."));
+    }
+
+    #[test]
+    fn separators_have_no_action_or_children() {
+        fn walk(items: &[ContextMenuItem]) {
+            for i in items {
+                if i.separator {
+                    assert_eq!(i.action_id, "");
+                    assert_eq!(i.label, "");
+                    assert!(i.children.is_empty());
+                } else {
+                    assert!(!i.children.is_empty() || !i.action_id.is_empty() || i.label == "Insert");
+                }
+                walk(&i.children);
+            }
+        }
+        walk(&build_context_menu());
+    }
+
+    #[test]
+    fn menu_height_matches_row_metrics() {
+        let items = build_context_menu();
+        // 15 non-separator * 26 + 6 separators * 9 = 390 + 54 = 444.
+        assert_eq!(menu_height_px(&items), 444);
+        // A leaf-only subtree sanity check via the Insert node's groups.
+        let insert = items.iter().find(|i| i.label == "Insert").unwrap();
+        let expected: i32 = insert
+            .children
+            .iter()
+            .map(|c| {
+                if c.separator {
+                    SEPARATOR_HEIGHT_PX
+                } else {
+                    ITEM_HEIGHT_PX
+                }
+            })
+            .sum();
+        assert_eq!(node_height_px(&insert.children), expected);
+    }
+
+    #[test]
+    fn slint_conversion_carries_height_and_children() {
+        let (slint_items, height) = slint_menu();
+        assert_eq!(height, 444);
+        assert_eq!(slint_items.len(), 21);
+        let insert = slint_items.iter().find(|i| i.label == "Insert").unwrap();
+        // Insert popup height covers its 23 clone-spec children.
+        assert_eq!(
+            insert.submenu_height as usize,
+            menu_height_px(
+                &build_context_menu()
+                    .into_iter()
+                    .find(|i| i.label == "Insert")
+                    .unwrap()
+                    .children
+            ) as usize
+        );
+        // Nested group carries its own submenu-height.
+        let if_group = insert
+            .children
+            .iter()
+            .find(|c| c.label == "\"IF\" conditional statements")
+            .unwrap();
+        assert!(if_group.submenu_height > 0);
+        assert_eq!(if_group.children.row_count() as usize, 14);
+        // Icons loaded for the five icon-bearing leaves.
+        let cut = slint_items.iter().find(|i| i.label == "Cut").unwrap();
+        assert!(cut.icon.path().is_some());
+        let select_all = slint_items.iter().find(|i| i.label == "Select all").unwrap();
+        assert!(select_all.icon.path().is_none());
+    }
+
+    #[test]
+    fn action_routing_splits_edit_from_insert() {
+        assert!(is_edit_action("edit.cut"));
+        assert!(is_edit_action("edit.calc-duration"));
+        assert!(!is_edit_action("MouseCommand"));
+        assert!(!is_edit_action("ENDIF"));
+        assert!(!is_edit_action("EXIT LOOP"));
+        assert!(!is_edit_action("ImportMacro"));
+        // Every leaf action in the tree routes to exactly one dispatch.
+        fn walk(items: &[ContextMenuItem]) {
+            for i in items {
+                if !i.separator && !i.action_id.is_empty() {
+                    assert!(is_edit_action(i.action_id) || !i.action_id.contains('.'));
+                }
+                walk(&i.children);
+            }
+        }
+        walk(&build_context_menu());
+        // And every insert_spec action id is reachable inside Insert.
+        let spec_ids: Vec<&str> = view_insert_spec()
+            .iter()
+            .flat_map(|e| std::iter::once(e).chain(e.children.iter()))
+            .filter_map(|e| e.action_id)
+            .collect();
+        assert!(spec_ids.iter().all(|id| !id.contains('.')));
+    }
+
+    #[test]
+    fn icon_assets_exist() {
+        for i in build_context_menu() {
+            if let Some(name) = i.icon_name {
+                assert!(icon_path(name).is_file(), "missing {name}.png");
+            }
+        }
+    }
+}

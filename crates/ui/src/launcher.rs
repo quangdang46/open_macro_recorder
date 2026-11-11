@@ -1,0 +1,391 @@
+//! Hotkey-macro-launcher model — port of `MacroHotkey`,
+//! `MacroHotkeyCollection` and the launcher's `Settings`/`Program` bits
+//! (reference-design `MacroLauncher/MacroRecorder/{MacroHotkey,
+//! MacroHotkeyCollection,Settings,Program}.cs`).
+//!
+//! C# compatibility notes:
+//! - Up to 255 assignments (`SaveHotkeysToRegistry` deletes
+//!   `Hotkey1..255` values then writes `Hotkey{n}key|modifier|path|
+//!   enabled` for n = 1..count). [`MAX_HOTKEYS`] keeps that cap.
+//! - `RegisterAllHotkeys` registers only non-empty, enabled entries;
+//!   `UnregisterAllHotkeys` unregisters everything (used around edit and
+//!   playback — see `launcher_runtime.rs`).
+//! - `MainForm` reads `Settings.StartMinimized` (`StartLauncherMinimized`
+//!   registry value, default **true**) and suppresses it when the first
+//!   command-line arg is `nominimize` (`Program.Main` checks
+//!   `GetCommandLineArgs()[1]`).
+//! - `btnPlay`/`lstHotKeys_DoubleClick`/hotkey press all funnel into
+//!   `MacroHotkey.Replay`: `File.Exists(path)` gate, unregister all,
+//!   play, dispose, re-register.
+//!
+//! internal notes (see docs/internal notes.md):
+//! - Registry `HKCU\Software\OpenMacroRecorder\Macro Recorder` `Hotkey{n}*` values
+//!   -> JSON at `<config dir>/OpenMacroRecorder/launcher.json`
+//!   ([`launcher_path`]), same convention as `settings_store.rs`
+//!   (`settings.json`/`recent.json`). The C# key names are preserved as
+//!   JSON field names (`Hotkeys[].Key|Modifier|Path|Enabled`,
+//!   `StartLauncherMinimized`) so a future Windows import can map 1:1.
+//!   The launcher shares the recorder's registry key in C#, so the JSON
+//!   store deliberately sits next to `settings.json` in the same dir.
+//! - `StartLauncherMinimized` default stays `true` (C# registry default);
+//!   `AutoStart` (the `...\CurrentVersion\Run` key) is NOT ported — no
+//!   portable autostart equivalent; it belongs to the settings bead.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use openrecorder_engine::settings_store::config_dir;
+
+use crate::hotkey::hotkey_string;
+use crate::LauncherRow;
+
+/// C# writes at most `Hotkey1`..`Hotkey255` (the delete loop runs
+/// `num = 1; num < 256`).
+pub const MAX_HOTKEYS: usize = 255;
+
+const LAUNCHER_FILE: &str = "launcher.json";
+
+/// `<config>/OpenMacroRecorder/launcher.json`.
+pub fn launcher_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join(LAUNCHER_FILE))
+}
+
+/// One `Hotkey{n}` registry value set — port of `MacroHotkey` minus the
+/// WinForms `Control`/`Hotkey` plumbing (that lives in
+/// `launcher_runtime.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct HotkeyEntry {
+    /// Windows VK code (`Hotkey{n}key`; `Keys` enum value). 0 = empty,
+    /// matching `Hotkey.Empty` — such rows can't be registered or played
+    /// (C# `RegisterAllHotkeys` skips `KeyCode == 0`).
+    #[serde(rename = "Key")]
+    pub vk: i32,
+    /// `Hotkey.HotkeyModifiers` flags (Alt=1, Control=2, Shift=4, Win=8) —
+    /// same bit values as `crate::hotkey::MOD_*` and
+    /// `openrecorder_engine::primitives::HotkeyModifiers`.
+    pub modifier: i32,
+    /// `Hotkey{n}path` — `.mcr` file path verbatim (may be relative;
+    /// `FileMacroParser` resolves against the process CWD like C#
+    /// `File.ReadLines`).
+    pub path: String,
+    /// `Hotkey{n}enabled` — the list checkbox; toggling registers or
+    /// unregisters the OS hotkey (`MacroHotkey.IsEnabled` setter).
+    pub enabled: bool,
+}
+
+impl Default for HotkeyEntry {
+    /// C# `new MacroHotkey(windowControl)` — `(Keys)0`, no modifiers,
+    /// empty path, `isEnabled: true`.
+    fn default() -> Self {
+        Self {
+            vk: 0,
+            modifier: 0,
+            path: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+impl HotkeyEntry {
+    /// `MacroHotkey.TextRepresentation` / `Hotkey.ToString()`.
+    pub fn hotkey_display(&self) -> String {
+        hotkey_string(self.vk, self.modifier)
+    }
+
+    /// `Hotkey.Empty` (`(int)KeyCode == 0`).
+    pub fn is_empty(&self) -> bool {
+        self.vk <= 0
+    }
+
+    /// `MacroHotkey.Replay`'s `File.Exists(Macropath)` gate.
+    pub fn macro_file_exists(&self) -> bool {
+        !self.path.is_empty() && Path::new(&self.path).is_file()
+    }
+}
+
+/// Persisted launcher state — the `Hotkey{n}*` registry values plus
+/// `StartLauncherMinimized`, as one JSON document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LauncherStore {
+    /// Ordered assignment list (registry `Hotkey1..n`, list order).
+    #[serde(rename = "Hotkeys")]
+    pub entries: Vec<HotkeyEntry>,
+    /// `StartLauncherMinimized` — C# registry default is `true`, so the
+    /// field defaults to `true` here too (see [`default_start_minimized`]).
+    #[serde(rename = "StartLauncherMinimized", default = "default_start_minimized")]
+    pub start_minimized: bool,
+}
+
+fn default_start_minimized() -> bool {
+    true
+}
+
+impl Default for LauncherStore {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            start_minimized: default_start_minimized(),
+        }
+    }
+}
+
+impl LauncherStore {
+    /// Load from the platform path ([`launcher_path`]). Missing file,
+    /// unreadable file or parse error all yield defaults truncated to
+    /// [`MAX_HOTKEYS`] — same fallbacks as `settings_store` loads.
+    pub fn load() -> Self {
+        match launcher_path() {
+            Some(path) => Self::load_from(&path),
+            None => Self::default(),
+        }
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let mut store = match fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str::<LauncherStore>(&text).unwrap_or_default(),
+            Err(_) => LauncherStore::default(),
+        };
+        store.entries.truncate(MAX_HOTKEYS);
+        store
+    }
+
+    /// Write to the platform path, creating the config dir. Returns the
+    /// I/O error (the C# `SaveHotkeysToRegistry` swallows registry errors;
+    /// surfacing them matches `settings_store::save_settings`).
+    pub fn save(&self) -> io::Result<()> {
+        match launcher_path() {
+            Some(path) => self.save_to(&path),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no platform config directory",
+            )),
+        }
+    }
+
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        fs::write(path, json)
+    }
+}
+
+/// `MainForm_Load`/`MainForm_Shown`: `Settings.StartMinimized &&
+/// !_noMinimize`. `_noMinimize` is `commandLineArgs[1] == "nominimize"`
+/// in C# — i.e. the FIRST real argument here (argv[0] is the exe).
+pub fn starts_minimized(store: &LauncherStore, args: &[String]) -> bool {
+    store.start_minimized && !nominimize_arg(args)
+}
+
+/// `args[1] == "nominimize"` (ordinal, case-sensitive — C# `==`).
+pub fn nominimize_arg(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("nominimize")
+}
+
+// ---------------- list model helpers (MainForm glue) ---------------------
+
+/// Build the [`LauncherRow`] display model from entries — port of
+/// `AddHotkeyToListView` (`item.Text = TextRepresentation`,
+/// `SubItems.Add(Macropath)`, `Checked = IsEnabled`). `selected` starts
+/// false and `playing` marks the row whose macro is currently replaying
+/// (extension; C# has no such indicator).
+pub fn rows_from_entries(entries: &[HotkeyEntry], playing: Option<usize>) -> Vec<LauncherRow> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| LauncherRow {
+            hotkey: e.hotkey_display().into(),
+            macro_path: e.path.clone().into(),
+            enabled: e.enabled,
+            selected: false,
+            playing: Some(i) == playing,
+        })
+        .collect()
+}
+
+/// `ListViewSorter.Compare` — case-insensitive text compare on the
+/// clicked column (`SubItems[column].Text`; column 0 is `item.Text`).
+/// Returns negative/0/positive like `IComparer.Compare`.
+fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_lowercase().cmp(&b.to_lowercase())
+}
+
+/// Apply one `lstHotKeys_ColumnClick` toggle: same column flips
+/// asc<->desc, new column starts ascending (C# `Order` starts
+/// `SortOrder.None`(0) -> first click sets Ascending(1)).
+/// Returns `(column, ascending)`.
+pub fn next_sort(column: i32, ascending: bool, clicked: i32) -> (i32, bool) {
+    if clicked == column {
+        (column, !ascending)
+    } else {
+        (clicked, true)
+    }
+}
+
+/// Sort `rows` in place like `lstHotKeys.Sort()` — stable sort on the
+/// display text of `column` (0 = hotkey, 1 = macro path), case-insensitive.
+/// NOTE: sorting reorders the VIEW only; the underlying entry order (and
+/// therefore `Hotkey{n}` numbering on save) is unchanged, matching C#.
+pub fn sort_rows(rows: &mut [LauncherRow], column: i32, ascending: bool) {
+    let col = if column == 1 { 1 } else { 0 };
+    rows.sort_by(|a, b| {
+        let (ta, tb) = if col == 1 {
+            (a.macro_path.as_str(), b.macro_path.as_str())
+        } else {
+            (a.hotkey.as_str(), b.hotkey.as_str())
+        };
+        let ord = compare_text(ta, tb);
+        if ascending { ord } else { ord.reverse() }
+    });
+}
+
+/// Map a sorted/display row index back to the entry index — needed
+/// because `sort_rows` reorders rows while entries keep registry order.
+/// Rows carry no identity in the .slint model, so the UI glue keeps a
+/// parallel `row_to_entry: Vec<usize>` permutation instead; this helper
+/// builds it for a given sort state (stable sort of entry indices by the
+/// same keys `rows_from_entries`+`sort_rows` produce).
+pub fn entry_order_for_sort(
+    entries: &[HotkeyEntry],
+    column: i32,
+    ascending: bool,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    let col = if column == 1 { 1 } else { 0 };
+    order.sort_by(|&a, &b| {
+        let ea = &entries[a];
+        let eb = &entries[b];
+        let ord = if col == 1 {
+            compare_text(ea.path.as_str(), eb.path.as_str())
+        } else {
+            // Sort on the DISPLAY string, not (vk,mods) — ListViewSorter
+            // compares SubItems text.
+            compare_text(&ea.hotkey_display(), &eb.hotkey_display())
+        };
+        if ascending { ord } else { ord.reverse() }
+    });
+    order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hotkey::{hotkey_string, MOD_ALT, MOD_CTRL, MOD_SHIFT};
+
+    fn entry() -> HotkeyEntry {
+        HotkeyEntry {
+            vk: 0x58, // X
+            modifier: MOD_CTRL | MOD_ALT,
+            path: "C:\\macros\\test.mcr".into(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn entry_display_matches_hotkey_string() {
+        assert_eq!(entry().hotkey_display(), hotkey_string(0x58, MOD_CTRL | MOD_ALT));
+        assert_eq!(entry().hotkey_display(), "Ctrl+Alt+X");
+        assert!(entry().is_empty() == false);
+        assert!(HotkeyEntry::default().is_empty());
+        assert_eq!(HotkeyEntry::default().enabled, true);
+    }
+
+    #[test]
+    fn store_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("launcher-test-{}", std::process::id()));
+        let path = dir.join("launcher.json");
+        let mut store = LauncherStore::default();
+        store.entries.push(entry());
+        store.entries.push(HotkeyEntry {
+            vk: 0x70,
+            modifier: MOD_SHIFT,
+            path: "rel/path.mcr".into(),
+            enabled: false,
+        });
+        store.save_to(&path).unwrap();
+
+        let loaded = LauncherStore::load_from(&path);
+        assert_eq!(loaded.entries, store.entries);
+        assert_eq!(loaded.entries[0].hotkey_display(), "Ctrl+Alt+X");
+        assert!(!loaded.entries[1].enabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_and_corrupt_load_as_default() {
+        let dir = std::env::temp_dir().join(format!("launcher-test-bad-{}", std::process::id()));
+        let missing = dir.join("nope.json");
+        assert_eq!(LauncherStore::load_from(&missing), LauncherStore::default());
+
+        fs::create_dir_all(&dir).unwrap();
+        let corrupt = dir.join("bad.json");
+        fs::write(&corrupt, "{not json").unwrap();
+        assert_eq!(LauncherStore::load_from(&corrupt), LauncherStore::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_minimized_defaults_true_and_nominimize_wins() {
+        // C# registry default for StartLauncherMinimized is true.
+        let store = LauncherStore::default();
+        assert!(store.start_minimized);
+        assert!(starts_minimized(&store, &[]));
+        assert!(!starts_minimized(&store, &["nominimize".to_string()]));
+        assert!(starts_minimized(&store, &["other".to_string()]));
+
+        let mut off = LauncherStore::default();
+        off.start_minimized = false;
+        assert!(!starts_minimized(&off, &[]));
+    }
+
+    #[test]
+    fn corrupt_entries_fields_fall_back_per_field() {
+        // serde(default) on HotkeyEntry: a partial JSON object still loads.
+        let e: HotkeyEntry = serde_json::from_str(r#"{"Key": 0, "Path": "x.mcr"}"#).unwrap();
+        assert_eq!(e.vk, 0);
+        assert_eq!(e.path, "x.mcr");
+        assert_eq!(e.enabled, true); // field default
+    }
+
+    #[test]
+    fn sort_rows_and_entry_order_agree() {
+        let mut entries = vec![
+            HotkeyEntry { vk: 0x58, modifier: 0, path: "b.mcr".into(), enabled: true },
+            HotkeyEntry { vk: 0x59, modifier: 0, path: "A.mcr".into(), enabled: true },
+            HotkeyEntry { vk: 0x5A, modifier: MOD_CTRL, path: "c.mcr".into(), enabled: true },
+        ];
+        // display: "X", "Y", "Ctrl+Z" -> ascending hotkey sort: Ctrl+Z, X, Y
+        let order = entry_order_for_sort(&entries, 0, true);
+        assert_eq!(order, vec![2, 0, 1]);
+
+        let mut rows = rows_from_entries(&entries, None);
+        sort_rows(&mut rows, 0, true);
+        assert_eq!(rows[0].hotkey, "Ctrl+Z");
+        assert_eq!(rows[1].hotkey, "X");
+        assert_eq!(rows[2].hotkey, "Y");
+
+        // Macro column, descending, case-insensitive: c.mcr, b.mcr, A.mcr
+        let order = entry_order_for_sort(&entries, 1, false);
+        assert_eq!(order, vec![2, 0, 1]);
+
+        // next_sort toggle semantics (ColumnClick handler).
+        assert_eq!(next_sort(0, true, 0), (0, false));
+        assert_eq!(next_sort(0, false, 1), (1, true));
+        entries.clear();
+    }
+
+    #[test]
+    fn macro_file_exists_gate() {
+        let mut e = entry();
+        assert!(!e.macro_file_exists()); // path doesn't exist
+        e.path = String::new();
+        assert!(!e.macro_file_exists());
+    }
+}

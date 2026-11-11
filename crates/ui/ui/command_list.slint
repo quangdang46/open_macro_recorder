@@ -29,7 +29,16 @@
 //   * drag reorder — `drag-request` is a stub callback; the original
 //     InsertionMark midpoint logic + "does NOT set dirty" quirk is pending.
 //   * .mcr file drop (AllowDrop) — pending.
-//   * context menu — owned by the ui-context-menu bead.
+//
+// Right-click (PointerEventButton.right on pointer-down, matching the
+// WinForms ContextMenuStrip which opens on right-button down) focuses the
+// list and reports `context-menu-request(x, y)` in LIST-LOCAL coordinates
+// (origin = top-left of the list client area, below the header). The
+// parent (MainWindow) turns that into body coords and shows the
+// context_menu.slint overlay. NOTE: like WinForms, right-click does NOT
+// itself move the selection — the C# relies on ListView's built-in
+// select-under-cursor, which is not replicated here (follow-up if needed).
+// Escape reports `escape-request` so the parent can dismiss an open menu.
 
 export struct CommandRow {
     name: string,        // column 0 — CommandName (NOT describe()[0])
@@ -61,6 +70,11 @@ export component CommandList inherits Rectangle {
     callback delete-request();
     // STUB: row drag started (drag reorder lands in a follow-up bead).
     callback drag-request(int);
+    // Right-button down on a row — open the context menu at (x, y),
+    // list-local px (see header comment for the coordinate space).
+    callback context-menu-request(length, length);
+    // Escape — the parent dismisses an open context menu with it.
+    callback escape-request();
 
     // ---- metrics (keep in sync with command_list.rs / MainForm.cs) ------
     private property <length> row-h: 20px;      // WinForms item height
@@ -198,7 +212,19 @@ export component CommandList inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 pointer-event(ev) => {
-                    if (ev.kind == PointerEventKind.up
+                    if (ev.kind == PointerEventKind.down
+                        && ev.button == PointerEventButton.right) {
+                        // WinForms: right-click focuses the list and the
+                        // ContextMenuStrip opens at the cursor.
+                        fs.focus();
+                        // List-local point: rows live in flick content at
+                        // y = i*row-h, scrolled by flick.content-y (<= 0),
+                        // below the 22px header.
+                        root.context-menu-request(
+                            row-ta.mouse-x,
+                            root.header-h + i * root.row-h
+                                + flick.content-y + row-ta.mouse-y);
+                    } else if (ev.kind == PointerEventKind.up
                         && ev.button == PointerEventButton.left) {
                         root.current-index = i;
                         fs.focus();
@@ -269,6 +295,11 @@ export component CommandList inherits Rectangle {
             keys: @keys(Backspace);
             enabled: root.current-index >= 0 && root.current-index < root.rows.length;
             activated => { root.delete-request(); }
+        }
+        // Escape dismisses an open context menu (handled by MainWindow).
+        KeyBinding {
+            keys: @keys(Escape);
+            activated => { root.escape-request(); }
         }
     }
 }

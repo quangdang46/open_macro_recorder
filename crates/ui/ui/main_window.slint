@@ -17,6 +17,7 @@
 import { PaletteRail, PaletteEntry } from "palette_rail.slint";
 import { DropDownMenu } from "menus.slint";
 import { CommandList, CommandRow } from "command_list.slint";
+import { ContextMenu, ContextMenuItem } from "context_menu.slint";
 
 export component MainWindow inherits Window {
     preferred-width: 1476px;
@@ -79,6 +80,23 @@ export component MainWindow inherits Window {
     // STUB: row drag started — drag reorder (InsertionMark midpoint logic)
     // and .mcr file drop land in follow-up beads.
     callback command-drag-request(int);
+
+    // ---- context menu (MainForm.BuildContextMenu port) ------------------
+    // `context-menu-items`/`context-menu-height` come from
+    // context_menu.rs (`to_slint_items` + `menu_height_px`); height is
+    // precomputed because Slint can't sum a model (slint#407).
+    // `context-menu-x/y` are BODY coords (below the MenuBar): the command
+    // list reports list-local coords and the handler below adds the
+    // palette-rail/toolbar offsets.
+    in property <[ContextMenuItem]> context-menu-items;
+    in-out property <bool> context-menu-visible: false;
+    in-out property <length> context-menu-x: 0px;
+    in-out property <length> context-menu-y: 0px;
+    in property <length> context-menu-height: 0px;
+    // Leaf action ids are "edit.*" (same handlers as the Edit menu); the
+    // Insert subtree carries insert_spec action ids — see
+    // context_menu::is_edit_action for the routing rule.
+    callback context-menu-action(string);
 
     // Which toolbar caret dropdown is open: 0 = RECORD specials, 1 = PLAY
     // specials, -1 = none (WinForms ToolStripDropDownButton state).
@@ -313,11 +331,44 @@ export component MainWindow inherits Window {
                     selection-changed(i, c, s) => {
                         root.command-selection-changed(i, c, s);
                     }
-                    activate(i) => { root.command-activate(i); }
-                    delete-request() => { root.command-delete-request(); }
+                    activate(i) => {
+                        // An open context menu is modal-ish in WinForms —
+                        // don't let Enter/double-click fire through it.
+                        if (!root.context-menu-visible) { root.command-activate(i); }
+                    }
+                    delete-request() => {
+                        if (!root.context-menu-visible) { root.command-delete-request(); }
+                    }
                     drag-request(i) => { root.command-drag-request(i); }
+                    context-menu-request(x, y) => {
+                        // List-local -> body coords: the palette rail is
+                        // 60px wide (palette_rail.slint `width`) and the
+                        // toolbar is 39px when visible (toolStrip1 height).
+                        root.context-menu-x = 60px + x;
+                        root.context-menu-y =
+                            (root.standard-toolbar-visible ? 39px : 0px) + y;
+                        root.context-menu-visible = true;
+                    }
+                    escape-request() => { root.context-menu-visible = false; }
                 }
             }
+        }
+
+        // Right-click context menu (BuildContextMenu): full-body overlay
+        // so any press outside the panel dismisses it; the panel itself
+        // is placed at the cursor inside ContextMenu with ContextMenuStrip
+        // edge flipping. `if` destroys it on close, resetting submenu state.
+        if root.context-menu-visible : ContextMenu {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            items: root.context-menu-items;
+            menu-x: root.context-menu-x;
+            menu-y: root.context-menu-y;
+            menu-height: root.context-menu-height;
+            item-activated(a) => { root.context-menu-action(a); }
+            dismissed => { root.context-menu-visible = false; }
         }
     }
 

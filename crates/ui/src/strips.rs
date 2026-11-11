@@ -1,0 +1,552 @@
+//! Glue between the engine (`PlaybackEngine` / `Recorder`) and the
+//! `PlaybackStrip` / `RecordStrip` Slint windows — ports the UI-side state
+//! updates `PlaybackForm.cs` and `RecordForm.cs` perform.
+//!
+//! The `.slint` files own pixels and callbacks; this module owns the
+//! verbatim strings, the progress/count math and the button-state machine,
+//! all unit-testable without a running engine or a display.
+//!
+//! C# references (xplat ports, which mirror the original reference code):
+//! - `PlaybackForm.cs`: `NotifyStarted`, `PauseResume`, `OnEngineStopped`,
+//!   `UpdatePlayCount`, the `ProgressChanged`/`PlaybackIterationChanged`/
+//!   `StatusChanged`/`PlaybackFinished` handlers and `IPlaybackHost`.
+//! - `RecordForm.cs`: `TogglePause`, `UpdatePauseText`, `StopRecording`
+//!   (MouseUp -> trim clicks -> owner stop) and the tooltip strings.
+
+use openrecorder_engine::{hotkey_string, PlaybackEvent, Settings};
+
+/// `playbackProgress.Maximum = 50` (PlaybackForm designer).
+pub const PLAYBACK_PROGRESS_MAX: i32 = 50;
+/// PlaybackForm: `ClientSize 547x44`, `Height = toolStrip1.Height` (31) on
+/// Load; `Width = toolStrip1.Width` on every StatusText set. The bead's
+/// verified effective size is 547x31.
+pub const PLAYBACK_STRIP_WIDTH: i32 = 547;
+pub const PLAYBACK_STRIP_HEIGHT: i32 = 31;
+/// RecordForm: `ClientSize 268x30`, then `Width = toolStrip1.Width` (282)
+/// and `Height = toolStrip1.Height` (31) on Load -> effective 282x31.
+pub const RECORD_STRIP_WIDTH: i32 = 282;
+pub const RECORD_STRIP_HEIGHT: i32 = 31;
+
+// ---------- PlaybackForm progress / count math ----------
+
+/// Port of the `engine.ProgressChanged` handler:
+/// `num = total > 0 ? cur * Maximum / total + 1 : 0`, applied only while
+/// `num <= Maximum` (otherwise the bar keeps its previous value — hence
+/// `Option`: `None` means "don't touch the bar").
+pub fn playback_progress_value(current: usize, total: usize) -> Option<i32> {
+    // u128 so `current * 50` can't overflow on 32-bit targets — and the
+    // compare stays in u128 so huge quotients can't wrap negative.
+    let num = if total > 0 {
+        current as u128 * PLAYBACK_PROGRESS_MAX as u128 / total as u128 + 1
+    } else {
+        0
+    };
+    (num <= PLAYBACK_PROGRESS_MAX as u128).then_some(num as i32)
+}
+
+/// Port of `PlaybackForm.UpdatePlayCount` / `lblPlayCount`:
+/// `(PlaybackCount + 1)` plus `" of N"` when `NumberOfPlaybacks > 1`.
+/// `playback_count` is the engine's 0-based `PlaybackCount`.
+pub fn play_count_text(playback_count: i64, number_of_playbacks: i32) -> String {
+    let mut text = (playback_count + 1).to_string();
+    if number_of_playbacks > 1 {
+        text += &format!(" of {number_of_playbacks}");
+    }
+    text
+}
+
+/// Same label for `PlaybackEvent::IterationChanged`, whose `iteration`
+/// field is already the 1-based `PlaybackCount + 1` the engine emits.
+pub fn iteration_count_text(iteration: usize, total_playbacks: i32) -> String {
+    let mut text = iteration.to_string();
+    if total_playbacks > 1 {
+        text += &format!(" of {total_playbacks}");
+    }
+    text
+}
+
+// ---------- Strip placement (both forms share the ctor pattern) ----------
+
+/// Shared strip origin: `Top = wa.Top`,
+/// `Left = PlayRecFormsOnTheRight ? width_basis - strip_width : wa.Left`.
+/// `width_basis` differs per form — see the wrappers below.
+pub fn strip_origin(
+    top: i32,
+    left: i32,
+    width_basis: i32,
+    strip_width: i32,
+    on_the_right: bool,
+) -> (i32, i32) {
+    let x = if on_the_right {
+        width_basis - strip_width
+    } else {
+        left
+    };
+    (x, top)
+}
+
+/// PlaybackForm ctor: the right-edge basis is
+/// `Screen.PrimaryScreen.WorkingArea.Width` (`wa.Width`), `Top = wa.Top`,
+/// `Left = wa.Left` when not on the right.
+pub fn playback_strip_origin(
+    wa_left: i32,
+    wa_top: i32,
+    wa_width: i32,
+    on_the_right: bool,
+) -> (i32, i32) {
+    strip_origin(
+        wa_top,
+        wa_left,
+        wa_width,
+        PLAYBACK_STRIP_WIDTH,
+        on_the_right,
+    )
+}
+
+/// RecordForm ctor — same shape but the right-edge basis is the quirk:
+/// `Screen.PrimaryScreen.Bounds.Width` (FULL screen width, not the
+/// working area). Preserved verbatim from the original.
+pub fn record_strip_origin(
+    wa_left: i32,
+    wa_top: i32,
+    screen_bounds_width: i32,
+    on_the_right: bool,
+) -> (i32, i32) {
+    strip_origin(
+        wa_top,
+        wa_left,
+        screen_bounds_width,
+        RECORD_STRIP_WIDTH,
+        on_the_right,
+    )
+}
+
+// ---------- Tooltips ("Stop (Ctrl+Q)" style, xplat RecordForm/PlaybackForm) --
+
+/// PlaybackForm tooltips: `"Pause (<pause hotkey>)"` and
+/// `"Stop (<abort hotkey>)"` — the xplat port moved the original's
+/// button-Text suffix into `ToolTipText`.
+pub fn playback_button_tips(settings: &Settings) -> (String, String) {
+    (
+        format!(
+            "Pause ({})",
+            hotkey_string(settings.pause_play_key, settings.pause_play_key_mod)
+        ),
+        format!(
+            "Stop ({})",
+            hotkey_string(settings.abort_play_key, settings.abort_play_key_mod)
+        ),
+    )
+}
+
+/// RecordForm tooltips: `"Pause recording (<record hotkey>)"` and
+/// `"Stop recording (<abort-rec hotkey>)"`.
+pub fn record_button_tips(settings: &Settings) -> (String, String) {
+    (
+        format!(
+            "Pause recording ({})",
+            hotkey_string(settings.record_key, settings.record_key_mod)
+        ),
+        format!(
+            "Stop recording ({})",
+            hotkey_string(settings.abort_rec_key, settings.abort_rec_key_mod)
+        ),
+    )
+}
+
+// ---------- PlaybackStripState ----------
+
+/// Engine snapshot `PlaybackForm` reads live while handling events
+/// (`IsPaused`, `PlaybackCount`, `Settings.NumberOfPlaybacks`,
+/// `Settings.HidePlayWnd`). Passing it in keeps `apply_event` testable
+/// without a `PlaybackEngine`.
+#[derive(Debug, Clone)]
+pub struct StripEnv {
+    /// `Settings.NumberOfPlaybacks` (0 = infinite, >1 appends " of N").
+    pub number_of_playbacks: i32,
+    /// `PlaybackEngine.playback_count()` — 0-based iteration counter.
+    pub playback_count: i64,
+    /// `PlaybackEngine.is_paused()`.
+    pub is_paused: bool,
+    /// `PlaybackEngine.is_stopped()`.
+    pub is_stopped: bool,
+    /// `Settings.HidePlayWnd` — visibility while running/resumed.
+    pub hide_play_wnd: bool,
+}
+
+impl StripEnv {
+    /// Snapshot for tests / one-shot updates.
+    pub fn new(number_of_playbacks: i32) -> Self {
+        Self {
+            number_of_playbacks,
+            playback_count: 0,
+            is_paused: false,
+            is_stopped: false,
+            hide_play_wnd: false,
+        }
+    }
+}
+
+/// Every dynamic `PlaybackStrip` property — mirrors the fields
+/// `PlaybackForm` mutates. Feed it to the `.slint` component's in-properties.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaybackStripState {
+    /// lblStatus.Text.
+    pub status_text: String,
+    /// playbackProgress.Value, 0..=50.
+    pub progress_value: i32,
+    /// lblPlayCount.Text ("-" until the first iteration event).
+    pub play_count: String,
+    /// `_engine.IsPaused` — with `finished`, drives the pause/play icon
+    /// swap (`_btnPause.Image = _pauseImg` / `_playImg`).
+    pub paused: bool,
+    /// `OnEngineStopped` ran — pause button shows the "Play" icon and a
+    /// click restarts playback (C# tbtnPlayPause_Click -> PauseResume ->
+    /// Start). Cleared by `notify_started` / a fresh `StatusChanged`.
+    pub finished: bool,
+    /// tbtnPlayPause.Enabled.
+    pub pause_enabled: bool,
+    /// tbtnAbort.Enabled.
+    pub abort_enabled: bool,
+    /// tbtnExit.Enabled.
+    pub exit_enabled: bool,
+    /// Form Visible — C# toggles it on start/pause/resume/finish.
+    pub visible: bool,
+}
+
+impl Default for PlaybackStripState {
+    /// Designer defaults: status "Playing...", count "-", all buttons
+    /// enabled, bar empty.
+    fn default() -> Self {
+        Self {
+            status_text: "Playing...".to_string(),
+            progress_value: 0,
+            play_count: "-".to_string(),
+            paused: false,
+            finished: false,
+            pause_enabled: true,
+            abort_enabled: true,
+            exit_enabled: true,
+            visible: true,
+        }
+    }
+}
+
+impl PlaybackStripState {
+    /// `PlaybackForm.NotifyStarted` — called by the glue when playback
+    /// begins (C# `MainForm.Play`). `play_status` is `engine.play_status()`.
+    pub fn notify_started(&mut self, play_status: &str, hide_play_wnd: bool) {
+        self.status_text = play_status.to_string();
+        self.pause_enabled = true;
+        self.exit_enabled = false;
+        self.abort_enabled = true;
+        self.paused = false;
+        self.finished = false;
+        self.progress_value = 0;
+        self.visible = !hide_play_wnd;
+    }
+
+    /// `IPlaybackHost.PausePlayWaitForUser` — status text, pause button and
+    /// playback hotkeys disabled while a WAIT FOR USER command blocks.
+    pub fn pause_play_wait_for_user(&mut self) {
+        self.status_text = "Waiting for user...".to_string();
+        self.pause_enabled = false;
+    }
+
+    /// `IPlaybackHost.ResumePlayWaitForUser`.
+    pub fn resume_play_wait_for_user(&mut self, play_status: &str) {
+        self.status_text = play_status.to_string();
+        self.pause_enabled = true;
+    }
+
+    /// Apply one `PlaybackEvent` — ports the four `engine.* +=` handlers in
+    /// the PlaybackForm ctor plus `OnEngineStopped` for `Finished`.
+    /// `env` supplies the engine/settings reads the C# does inline.
+    pub fn apply_event(&mut self, event: &PlaybackEvent, env: &StripEnv) {
+        match event {
+            PlaybackEvent::ProgressChanged { current, total } => {
+                if let Some(value) = playback_progress_value(*current, *total) {
+                    self.progress_value = value;
+                }
+            }
+            PlaybackEvent::IterationChanged {
+                iteration,
+                total_playbacks,
+            } => {
+                self.play_count = iteration_count_text(*iteration, *total_playbacks);
+            }
+            PlaybackEvent::StatusChanged(status) => {
+                self.status_text = status.clone();
+                // A live status means playback is running again — clears the
+                // finished "Play" state (C# NotifyStarted/PauseResume paths).
+                self.finished = false;
+                self.paused = env.is_paused;
+                // C# PausePlayback sets Visible = true, ResumePlayback sets
+                // Visible = !HidePlayWnd — StatusChanged is the engine-side
+                // signal for both (pause() emits PauseStatus, resume() emits
+                // PlayStatus).
+                self.visible = if env.is_paused {
+                    true
+                } else {
+                    !env.hide_play_wnd
+                };
+            }
+            PlaybackEvent::Finished { .. } => {
+                // OnEngineStopped: abort off, "Stopped.", play icon, exit on,
+                // visible, UpdatePlayCount (PlaybackCount, not last_cmd).
+                self.abort_enabled = false;
+                self.status_text = "Stopped.".to_string();
+                self.paused = false;
+                self.finished = true;
+                self.exit_enabled = true;
+                self.visible = true;
+                self.play_count = play_count_text(env.playback_count, env.number_of_playbacks);
+            }
+        }
+    }
+}
+
+// ---------- RecordStripState ----------
+
+/// Dynamic `RecordStrip` state — the original has no status text, only the
+/// pause button's label follows `recorder.IsPaused`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RecordStripState {
+    /// `_recorder.IsPaused` — drives `UpdatePauseText`.
+    pub paused: bool,
+}
+
+impl RecordStripState {
+    /// `RecordForm.UpdatePauseText` — verbatim button captions.
+    pub fn pause_button_text(&self) -> &'static str {
+        if self.paused {
+            "Resume recording"
+        } else {
+            "Pause recording"
+        }
+    }
+
+    /// `RecordForm.TogglePause`: paused -> `Resume()`, else
+    /// `Pause()` + `TrimLastMouseClicks()` — returns the trim flag so the
+    /// caller knows whether to call `trim_last_mouse_clicks` before pausing.
+    /// (The actual recorder calls stay in the glue; this only encodes the
+    /// branch + caption.)
+    pub fn toggle_pause(&mut self) -> RecordPauseAction {
+        if self.paused {
+            self.paused = false;
+            RecordPauseAction::Resume
+        } else {
+            self.paused = true;
+            RecordPauseAction::PauseAndTrimClicks
+        }
+    }
+}
+
+/// What `RecordStripState::toggle_pause` decided — mirrors
+/// `RecordForm.TogglePause`'s two branches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordPauseAction {
+    /// `_recorder.Resume()`.
+    Resume,
+    /// `_recorder.Pause()` then `_recorder.TrimLastMouseClicks()`.
+    PauseAndTrimClicks,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openrecorder_engine::HotkeyModifiers;
+
+    fn settings() -> Settings {
+        Settings::default()
+    }
+
+    // ---- progress math (PlaybackForm ProgressChanged handler) ----
+
+    #[test]
+    fn progress_value_scales_to_fifty() {
+        // cur=5,total=10 -> 5*50/10+1 = 26
+        assert_eq!(playback_progress_value(5, 10), Some(26));
+        // cur=0 -> 1 (the +1 quirk)
+        assert_eq!(playback_progress_value(0, 10), Some(1));
+        // cur=total -> 51 > Maximum -> don't update
+        assert_eq!(playback_progress_value(10, 10), None);
+        // total == 0 -> 0
+        assert_eq!(playback_progress_value(3, 0), Some(0));
+    }
+
+    #[test]
+    fn progress_value_never_exceeds_max() {
+        assert_eq!(playback_progress_value(1, 1), None);
+        assert_eq!(playback_progress_value(usize::MAX, 1), None);
+    }
+
+    // ---- play count label (UpdatePlayCount) ----
+
+    #[test]
+    fn play_count_single_playback() {
+        assert_eq!(play_count_text(0, 1), "1");
+        assert_eq!(play_count_text(4, 1), "5");
+        // NumberOfPlaybacks <= 1 -> no suffix (0 = infinite, 1 = once)
+        assert_eq!(play_count_text(2, 0), "3");
+        assert_eq!(play_count_text(2, -3), "3");
+    }
+
+    #[test]
+    fn play_count_looping_appends_total() {
+        assert_eq!(play_count_text(0, 3), "1 of 3");
+        assert_eq!(play_count_text(2, 3), "3 of 3");
+    }
+
+    #[test]
+    fn iteration_count_uses_event_iteration() {
+        // IterationChanged.iteration is already count+1.
+        assert_eq!(iteration_count_text(1, 1), "1");
+        assert_eq!(iteration_count_text(2, 5), "2 of 5");
+    }
+
+    // ---- placement ----
+
+    #[test]
+    fn playback_origin_left_and_right() {
+        // wa: left=0, top=0, width=1920; not on right -> (0,0)
+        assert_eq!(playback_strip_origin(0, 0, 1920, false), (0, 0));
+        // on right -> 1920 - 547 = 1373 (WorkingArea.Width basis)
+        assert_eq!(playback_strip_origin(0, 0, 1920, true), (1373, 0));
+        // non-zero working-area origin is preserved on the left side
+        // (wa_left=30, wa_top=40 -> x=30, y=40)
+        assert_eq!(playback_strip_origin(30, 40, 1880, false), (30, 40));
+    }
+
+    #[test]
+    fn record_origin_uses_screen_bounds_quirk() {
+        // RecordForm basis is Bounds.Width (full screen), e.g. 1920 even
+        // though the working area is narrower (taskbar/dock).
+        assert_eq!(record_strip_origin(0, 0, 1920, true), (1920 - 282, 0));
+        assert_eq!(record_strip_origin(0, 0, 1920, false), (0, 0));
+    }
+
+    // ---- tooltips ----
+
+    #[test]
+    fn playback_tips_include_hotkeys() {
+        let s = settings(); // defaults: pause=Ctrl+P, abort=Ctrl+Q
+        let (pause, stop) = playback_button_tips(&s);
+        assert_eq!(pause, "Pause (Ctrl+P)");
+        assert_eq!(stop, "Stop (Ctrl+Q)");
+    }
+
+    #[test]
+    fn record_tips_include_hotkeys() {
+        let mut s = settings(); // record=Ctrl+R, abort_rec=Ctrl+Q
+        let (pause, stop) = record_button_tips(&s);
+        assert_eq!(pause, "Pause recording (Ctrl+R)");
+        assert_eq!(stop, "Stop recording (Ctrl+Q)");
+        s.record_key_mod = HotkeyModifiers::NONE;
+        assert_eq!(record_button_tips(&s).0, "Pause recording (R)");
+    }
+
+    // ---- PlaybackStripState ----
+
+    #[test]
+    fn notify_started_resets_and_hides() {
+        let mut st = PlaybackStripState {
+            abort_enabled: false,
+            exit_enabled: true,
+            progress_value: 42,
+            paused: true,
+            finished: true,
+            visible: true,
+            ..Default::default()
+        };
+        st.notify_started("Playing... Ctrl+Q to abort, Ctrl+P to pause", true);
+        assert_eq!(st.status_text, "Playing... Ctrl+Q to abort, Ctrl+P to pause");
+        assert!(st.pause_enabled && st.abort_enabled);
+        assert!(!st.exit_enabled);
+        assert!(!st.paused && !st.finished);
+        assert_eq!(st.progress_value, 0);
+        assert!(!st.visible); // HidePlayWnd
+    }
+
+    #[test]
+    fn apply_progress_and_iteration_events() {
+        let mut st = PlaybackStripState::default();
+        let env = StripEnv::new(3);
+        st.apply_event(
+            &PlaybackEvent::ProgressChanged {
+                current: 1,
+                total: 4,
+            },
+            &env,
+        );
+        assert_eq!(st.progress_value, 13); // 1*50/4+1
+        st.apply_event(
+            &PlaybackEvent::IterationChanged {
+                iteration: 2,
+                total_playbacks: 3,
+            },
+            &env,
+        );
+        assert_eq!(st.play_count, "2 of 3");
+        st.apply_event(
+            &PlaybackEvent::StatusChanged("Paused. Ctrl+P to resume, Ctrl+Q to abort".into()),
+            &StripEnv {
+                is_paused: true,
+                ..StripEnv::new(3)
+            },
+        );
+        assert_eq!(st.status_text, "Paused. Ctrl+P to resume, Ctrl+Q to abort");
+        assert!(st.paused); // paused -> play icon via slint `paused` prop
+        assert!(st.visible); // paused -> Visible = true
+
+        // Resume clears the icon state again (C# Image = _pauseImg).
+        st.apply_event(
+            &PlaybackEvent::StatusChanged("Playing... Ctrl+Q to abort, Ctrl+P to pause".into()),
+            &StripEnv::new(3),
+        );
+        assert!(!st.paused && !st.finished);
+    }
+
+    #[test]
+    fn finished_event_runs_on_engine_stopped() {
+        let mut st = PlaybackStripState::default();
+        st.notify_started("Playing...", false);
+        let env = StripEnv {
+            playback_count: 2,
+            number_of_playbacks: 5,
+            is_stopped: true,
+            ..StripEnv::new(5)
+        };
+        st.apply_event(&PlaybackEvent::Finished { last_cmd_played: 7 }, &env);
+        assert_eq!(st.status_text, "Stopped.");
+        assert!(!st.abort_enabled);
+        assert!(st.exit_enabled);
+        assert!(st.finished && !st.paused); // -> play icon
+        assert!(st.visible);
+        // UpdatePlayCount uses PlaybackCount+1 -> "3 of 5"
+        assert_eq!(st.play_count, "3 of 5");
+    }
+
+    #[test]
+    fn wait_for_user_disables_pause_button() {
+        let mut st = PlaybackStripState::default();
+        st.pause_play_wait_for_user();
+        assert_eq!(st.status_text, "Waiting for user...");
+        assert!(!st.pause_enabled);
+        st.resume_play_wait_for_user("Playing...");
+        assert_eq!(st.status_text, "Playing...");
+        assert!(st.pause_enabled);
+    }
+
+    // ---- RecordStripState ----
+
+    #[test]
+    fn record_pause_text_follows_state() {
+        let mut st = RecordStripState::default();
+        assert_eq!(st.pause_button_text(), "Pause recording");
+        assert_eq!(st.toggle_pause(), RecordPauseAction::PauseAndTrimClicks);
+        assert_eq!(st.pause_button_text(), "Resume recording");
+        assert_eq!(st.toggle_pause(), RecordPauseAction::Resume);
+        assert_eq!(st.pause_button_text(), "Pause recording");
+    }
+}

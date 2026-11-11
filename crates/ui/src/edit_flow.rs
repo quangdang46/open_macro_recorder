@@ -1,0 +1,2669 @@
+//! Insert/Edit command orchestration + undo — port of the
+//! `MainForm.cs` command-list flows (`InsertCommand`, `EditSelected`,
+//! `UndoEngine`, `DeleteSelected`, `MoveSelected`, `OnPaste`, file ops,
+//! play specials) onto [`MacroCommandsCollection`].
+//!
+//! This module is the testable orchestration layer: it owns the command
+//! collection, selection, undo/redo stacks, file path, dirty flag and all
+//! dispatch decisions. Anything needing the OS (file pickers, the clipboard,
+//! playback/recording engines, Slint dialogs) is returned as a
+//! [`MenuOutcome`] for the app shell to perform; the shell then calls back
+//! into the matching `AppState` method (`open_file`, `save_file`,
+//! `confirm_dialog`, `finish_recording`, ...).
+//!
+//! C#-faithful quirks preserved (see `reference-design/.../MainForm.cs`):
+//! - Undo is fine-grained add/delete tracking via serialized `.mcr` text
+//!   (`UndoEngine.cs`), NOT whole-document snapshots. Undo of an add
+//!   deletes the commands; undo of a delete re-parses and re-inserts them.
+//!   Undo of a delete marks dirty; undo of an add does NOT (C# asymmetry).
+//! - Insert opens the per-type editor immediately: Cancel removes the row
+//!   and restores the previous dirty flag; OK selects the new row and logs
+//!   an `AddCommands` undo entry. Plain edit never logs undo.
+//! - The 9 non-editable command types (`CommandEdit.NonEditable`) insert
+//!   raw — no dialog, but still select + undo-log like an OK'd insert.
+//! - `RefreshGrid` clears the ListView selection on every mutation, so
+//!   selection/current are reset after delete/paste/undo/open/bulk ops;
+//!   insert and move re-select explicitly like the C#.
+//! - Move up/down is NOT undoable and does NOT set `_dirty` (C# quirk).
+//! - Paste joins the clipboard text with `"\r\n"` per command on copy and
+//!   parses each trimmed line with `CreateFromCommandString`.
+//! - `AddRecent`'s MoveToTop SWAPS slots 0 and idx (settings_store port).
+
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use openrecorder_engine::collection::{FileMacroParser, MacroCommandsCollection};
+use openrecorder_engine::command::{MacroCommand, SharedCommand};
+use openrecorder_engine::commands::flow::{
+    CommentCommand, GotoCommand, LabelCommand, PlayMacroCommand,
+};
+use openrecorder_engine::commands::input::{
+    ClearClipboardCommand, DelayCommand, IncrementClipboardCommand, KeyboardCommand, MouseCommand,
+    PasteCommand, SetClipboardCommand, TypeDateCommand, TypeEnvironmentCommand, TypeTextCommand,
+};
+use openrecorder_engine::commands::misc::{
+    CloseWindowCommand, CopyFileCommand, DeleteFileCommand, FileOpenCommand, FindImageCommand,
+    FindPixelCommand, MessageBoxCommand, MoveWindowCommand, RasCommand, RunCSharpCommand,
+    ShutdownCommand, SwitchToWindowCommand, UrlCommand,
+};
+use openrecorder_engine::commands_if::{
+    IfClipboardCommand, IfCurIterCommand, IfFileExistsCommand, IfImageCommand, IfMessageCommand,
+    IfPixelColorCommand, IfPixelFoundCommand, IfProcessExistsCommand, IfWindowExistsCommand,
+    IfWindowInFocusCommand,
+};
+use openrecorder_engine::commands_wait::{
+    RepeatCommand, WaitForCursorCommand, WaitForProcessCommand, WaitForUserCommand,
+    WaitForWindowCommand,
+};
+use openrecorder_engine::mcr;
+use openrecorder_engine::primitives::{ClipboardCompareType, MouseEventCodes, Rect};
+use openrecorder_engine::recording::{merge_recorded, RecordMergeMode};
+use openrecorder_engine::settings::Settings;
+use openrecorder_engine::settings_store;
+
+use crate::command_list::click_selection;
+
+// ---------------------------------------------------------------------------
+// Dialog dispatch (CommandEdit.cs / EditFormRegistry.cs)
+// ---------------------------------------------------------------------------
+
+/// The Slint edit-dialog component to instantiate for a command — one
+/// variant per `Edit*Form` in `ui/dialogs/`. The app shell maps each
+/// variant to its generated component (`crate::EditMouseForm`, ...).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DialogKind {
+    EditMouse,
+    EditKeyboard,
+    EditDelay,
+    EditWaitForWindow,
+    EditWaitForUser,
+    EditWaitProcess,
+    EditFileOpen,
+    EditCopyFile,
+    EditDelFile,
+    EditIfFileExists,
+    EditCloseWindow,
+    EditSwitchToWindow,
+    EditMoveWnd,
+    EditIfWindowExists,
+    EditIfWndInFocus,
+    EditIfProcess,
+    EditSetClip,
+    EditIncrClip,
+    EditTypeText,
+    EditTypeDate,
+    EditTypeEnvir,
+    EditFindPixel,
+    EditIfPixel,
+    EditIfPixelFound,
+    EditFindImage,
+    EditIfImage,
+    EditIfMessage,
+    EditIfClip,
+    EditIfCurIter,
+    EditRepeat,
+    EditGoto,
+    EditLabel,
+    EditComment,
+    EditShutdown,
+    EditRas,
+    EditMessageBox,
+    EditURL,
+    EditPlayMacro,
+    EditCSharp,
+}
+
+/// `CommandEdit.NonEditable` — the 9 types that never show a dialog
+/// (BREAKPOINT, CLEAR CLIPBOARD, ELSE, END IF, END REPEAT, EXIT LOOP,
+/// PASTE, PAUSE PLAYBACK, WAIT FOR CURSOR). Everything else with a
+/// registered `Edit*Form` maps to a [`DialogKind`]; unknown command names
+/// fall through to the C# PropertyGrid (unreachable in practice — every
+/// shipped command is covered) and return `None` here.
+pub fn dialog_kind_for_name(command_name: &str) -> Option<DialogKind> {
+    Some(match command_name {
+        "MOUSE" => DialogKind::EditMouse,
+        "KEYBOARD" => DialogKind::EditKeyboard,
+        "DELAY" => DialogKind::EditDelay,
+        "WAIT FOR WINDOW" => DialogKind::EditWaitForWindow,
+        "WAIT FOR USER" => DialogKind::EditWaitForUser,
+        "WAIT FOR PROCESS" => DialogKind::EditWaitProcess,
+        "OPEN FILE" => DialogKind::EditFileOpen,
+        "COPY FILE" => DialogKind::EditCopyFile,
+        "DELETE FILE" => DialogKind::EditDelFile,
+        "IF FILE EXISTS" => DialogKind::EditIfFileExists,
+        "CLOSE WINDOW" => DialogKind::EditCloseWindow,
+        "SWITCH TO WINDOW" => DialogKind::EditSwitchToWindow,
+        "MOVE WINDOW" => DialogKind::EditMoveWnd,
+        "IF WINDOW EXISTS" => DialogKind::EditIfWindowExists,
+        "IF WINDOW IN FOCUS" => DialogKind::EditIfWndInFocus,
+        "IF PROCESS EXISTS" => DialogKind::EditIfProcess,
+        "SET CLIPBOARD" => DialogKind::EditSetClip,
+        "INCREMENT CLIPBOARD" => DialogKind::EditIncrClip,
+        "TYPE TEXT" => DialogKind::EditTypeText,
+        "TYPE DATE" => DialogKind::EditTypeDate,
+        "TYPE ENVIRONMENT" => DialogKind::EditTypeEnvir,
+        "FIND PIXEL" => DialogKind::EditFindPixel,
+        "IF PIXEL COLOR EQUALS" => DialogKind::EditIfPixel,
+        "IF PIXEL FOUND" => DialogKind::EditIfPixelFound,
+        "FIND IMAGE" => DialogKind::EditFindImage,
+        "IF IMAGE" => DialogKind::EditIfImage,
+        "IF MESSAGE" => DialogKind::EditIfMessage,
+        "IF CLIPBOARD EQUALS" => DialogKind::EditIfClip,
+        "IF ITERATION EQUALS" => DialogKind::EditIfCurIter,
+        "REPEAT" => DialogKind::EditRepeat,
+        "GOTO" => DialogKind::EditGoto,
+        "LABEL" => DialogKind::EditLabel,
+        "COMMENT" => DialogKind::EditComment,
+        "SHUTDOWN" => DialogKind::EditShutdown,
+        "DIAL-UP/VPN" => DialogKind::EditRas,
+        "MESSAGE BOX" => DialogKind::EditMessageBox,
+        "OPEN URL" => DialogKind::EditURL,
+        "PLAY MACRO" => DialogKind::EditPlayMacro,
+        "RUN CSHARP" => DialogKind::EditCSharp,
+        // NonEditable set + anything unregistered (C# PropertyGrid
+        // fallback — currently unreachable).
+        _ => return None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Insert factories (MainForm.GetViewInsertSpec `() => new XCommand()`)
+// ---------------------------------------------------------------------------
+
+fn shared<C: MacroCommand + 'static>(cmd: C) -> SharedCommand {
+    Arc::new(Mutex::new(cmd))
+}
+
+/// Build the default command for an `insert_spec`/`insert-command` action
+/// id — the `() => new XCommand()` factories of `GetViewInsertSpec`.
+/// Verbatim-string ids (`ENDIF`, `ELSE`, ...) go through
+/// `MacroCommand.CreateFromCommandString` and are handled by the caller.
+/// `ImportMacro` is not a command — the caller routes it to a file picker.
+fn default_command(action_id: &str) -> Option<SharedCommand> {
+    Some(match action_id {
+        "MouseCommand" => shared(MouseCommand::default()),
+        "KeyboardCommand" => shared(KeyboardCommand::default()),
+        "DelayCommand" => shared(DelayCommand {
+            pause_in_milliseconds: 0,
+            randomize: false,
+            randomize_milliseconds: 0,
+        }),
+        "WaitForWindowCommand" => shared(WaitForWindowCommand::new()),
+        "WaitForUserCommand" => shared(WaitForUserCommand::new()),
+        "WaitForProcessCommand" => shared(WaitForProcessCommand::new()),
+        "WaitForCursorCommand" => shared(WaitForCursorCommand::new()),
+        "FileOpenCommand" => shared(FileOpenCommand {
+            filename: String::new(),
+            arguments: String::new(),
+            run_as_administrator: false,
+        }),
+        "CopyFileCommand" => shared(CopyFileCommand {
+            from_filename: String::new(),
+            to_filename: String::new(),
+        }),
+        "DeleteFileCommand" => shared(DeleteFileCommand {
+            filename: String::new(),
+        }),
+        "IfFileExistsCommand" => shared(IfFileExistsCommand {
+            filename: String::new(),
+        }),
+        "CloseWindowCommand" => shared(CloseWindowCommand {
+            window_caption: String::new(),
+            treat_as_regex: false,
+        }),
+        "SwitchToWindowCommand" => shared(SwitchToWindowCommand {
+            window_caption: String::new(),
+            treat_as_regex: false,
+        }),
+        "MoveWindowCommand" => shared(MoveWindowCommand {
+            window_caption: String::new(),
+            treat_as_regex: false,
+            state: 0,
+            rect: Rect::EMPTY,
+        }),
+        "IfWindowExistsCommand" => shared(IfWindowExistsCommand {
+            window_name: String::new(),
+            treat_as_regex: false,
+        }),
+        "IfWindowInFocusCommand" => shared(IfWindowInFocusCommand {
+            window_name: String::new(),
+            treat_as_regex: false,
+        }),
+        "ClearClipboardCommand" => shared(ClearClipboardCommand),
+        "SetClipboardCommand" => shared(SetClipboardCommand::new("")),
+        "IncrementClpbrdCommand" => shared(IncrementClipboardCommand { value: 0 }),
+        "IfClipboardCommand" => shared(IfClipboardCommand {
+            compared_text: String::new(),
+            contains: false,
+            not_equals: false,
+            compare_type: ClipboardCompareType::Equals,
+        }),
+        "PasteCommand" => shared(PasteCommand),
+        "TypeTextCommand" => shared(TypeTextCommand { text: String::new() }),
+        "TypeDateCommand" => shared(TypeDateCommand::default()),
+        "TypeEnvirVar" => shared(TypeEnvironmentCommand {
+            var_name: String::new(),
+        }),
+        "FindPixelCommand" => shared(FindPixelCommand {
+            color: 0,
+            foreground_window_only: false,
+            search_in_rect: false,
+            rectangle_to_search_in: Rect::EMPTY,
+        }),
+        "IfPixelColorCommand" => shared(IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 0,
+            y: 0,
+            color: 0,
+            not_equals: false,
+        }),
+        "IfPixelFoundCommand" => shared(IfPixelFoundCommand {
+            color: 0,
+            foreground_window_only: false,
+            search_in_rect: false,
+            rectangle_to_search_in: Rect::EMPTY,
+        }),
+        "FindImageCommand" => shared(FindImageCommand::default()),
+        "IfImageCommand" => shared(IfImageCommand {
+            image_bytes: None,
+            position_mouse_to_img: false,
+            similarity: 0,
+            not_found: false,
+            search_region: None,
+        }),
+        "ShutdownCommand" => shared(ShutdownCommand::default()),
+        "RASCommand" => shared(RasCommand {
+            connection_name: String::new(),
+        }),
+        "MessageBoxCommand" => shared(MessageBoxCommand {
+            message_text: String::new(),
+        }),
+        "URLCommand" => shared(UrlCommand { url: String::new() }),
+        "PlayMacroCommand" => shared(PlayMacroCommand {
+            filename: String::new(),
+        }),
+        "RunCSharpCommand" => shared(RunCSharpCommand::default()),
+        "IfMessageCommand" => shared(IfMessageCommand {
+            message_text: String::new(),
+        }),
+        "IfProcessExistsCommand" => shared(IfProcessExistsCommand {
+            process_name: String::new(),
+            treat_as_regex: false,
+        }),
+        // C# `IfCurIterCommand() { IterationNumber = 1; MOD = false; }`.
+        "IfCurIterCommand" => shared(IfCurIterCommand {
+            iteration_number: 1,
+            mod_flag: false,
+        }),
+        "RepeatCommand" => shared(RepeatCommand::new()),
+        "LabelCommand" => shared(LabelCommand {
+            label_name: String::new(),
+        }),
+        "GotoCommand" => shared(GotoCommand {
+            label_name: String::new(),
+        }),
+        "CommentCommand" => shared(CommentCommand { text: String::new() }),
+        _ => return None,
+    })
+}
+
+/// Action ids that are verbatim `.mcr` command strings rather than class
+/// names — `MacroCommand.CreateFromCommandString("ENDIF")` etc.
+fn verbatim_command(action_id: &str) -> Option<SharedCommand> {
+    if !matches!(
+        action_id,
+        "ENDIF" | "ELSE" | "ENDREPEAT" | "EXIT LOOP" | "BREAKPOINT" | "PAUSE PLAYBACK"
+    ) {
+        return None;
+    }
+    mcr::parse_multiline(action_id)
+        .ok()
+        .and_then(|mut v| {
+            if v.len() == 1 {
+                Some(v.remove(0))
+            } else {
+                None
+            }
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Undo engine (UndoEngine.cs port — fine-grained add/delete, .mcr payloads)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UndoActionKind {
+    /// Commands were added — undo deletes them, redo re-inserts.
+    AddCommands,
+    /// Commands were deleted — undo re-inserts, redo deletes.
+    DeleteCommands,
+}
+
+/// One logged undo step (C# `UndoEngine.Action`).
+#[derive(Clone)]
+pub struct UndoAction {
+    pub kind: UndoActionKind,
+    pub index: usize,
+    /// Serialized `.mcr` payload: `SerializeCommands` (trailing `\n` per
+    /// command) for adds, `"\n"`-joined `ToString()` for deletes — exactly
+    /// like the C# `CommandsStr`.
+    pub commands_str: String,
+}
+
+/// Port of `UndoEngine`: an action list plus a cursor; logging truncates
+/// the redo tail. Applying the actions to the collection lives in
+/// [`AppState`] (the C# delegates to `MainForm.UndoBulkAdd`/`UndoDeleteAt`).
+#[derive(Default)]
+pub struct UndoEngine {
+    actions: Vec<UndoAction>,
+    /// `_currentIndex` — actions before it are undoable, from it redoable.
+    pos: usize,
+}
+
+impl UndoEngine {
+    /// `LogAction` — drops the redo tail, appends, moves the cursor.
+    pub fn log(&mut self, kind: UndoActionKind, index: usize, commands_str: String) {
+        self.actions.truncate(self.pos);
+        self.actions.push(UndoAction {
+            kind,
+            index,
+            commands_str,
+        });
+        self.pos += 1;
+    }
+
+    pub fn undo_enabled(&self) -> bool {
+        self.pos > 0
+    }
+
+    pub fn redo_enabled(&self) -> bool {
+        self.pos < self.actions.len()
+    }
+
+    /// Next action to undo (C# `_actionsList[_currentIndex - 1]`), cursor
+    /// already moved past it.
+    pub fn undo(&mut self) -> Option<UndoAction> {
+        if self.pos == 0 {
+            return None;
+        }
+        self.pos -= 1;
+        self.actions.get(self.pos).cloned()
+    }
+
+    /// Next action to redo (C# `_actionsList[_currentIndex]`).
+    pub fn redo(&mut self) -> Option<UndoAction> {
+        let action = self.actions.get(self.pos)?.clone();
+        self.pos += 1;
+        Some(action)
+    }
+
+    /// `Reset` — clears state only; enabled flags are derived anyway.
+    pub fn reset(&mut self) {
+        self.actions.clear();
+        self.pos = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outcomes returned to the app shell
+// ---------------------------------------------------------------------------
+
+/// Which integer prompt is pending (C# `PromptForm` integer mode).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IntegerPrompt {
+    /// Bulk edit X/Y coordinate delta (-2000..=2000).
+    BulkCoordDelta { is_x: bool },
+    /// "Play X times..." playback count.
+    PlayCount,
+}
+
+/// Misc (non-command) dialogs owned by other beads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MiscDialog {
+    Settings,
+    Schedule,
+    HotkeyBind,
+    About,
+    /// `help.register` — TrialForm with evaluate disabled.
+    Register,
+    /// `help.check-updates` — sets `Settings.CheckForUpdates` first.
+    CheckUpdates,
+}
+
+/// What `PlaybackEngine::load_commands` + `start` needs — the C# `Replay`
+/// arguments. The app shell owns the engine and the playback bar.
+#[derive(Clone)]
+pub struct PlayRequest {
+    pub commands: Vec<SharedCommand>,
+    /// First selected index (or variant-specific base) used by
+    /// [`AppState::playback_finished`] to restore the selection.
+    pub start_index: usize,
+    /// Step-by-step (`PlayAtCursorStep`) — `isCurrent` in C#.
+    pub is_current: bool,
+}
+
+/// Result of [`AppState::playback_finished`] — the C# `OnPlaybackBarClosed`
+/// tail: selection restore plus a possible deferred record start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaybackFinished {
+    /// Row to select/focus/ensure-visible after playback, if any.
+    pub selected: Option<usize>,
+    /// `PlayThenRecord`: app should call `begin_record(mode)` now.
+    pub record_mode: Option<RecordMergeMode>,
+}
+
+/// Result of [`AppState::open_file`]/[`AppState::import_file`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileOutcome {
+    /// Commands loaded/inserted; carries the parsed command count.
+    Loaded { count: usize },
+    /// Missing/unreadable file — C# `LoadFile` returns silently.
+    NotFound,
+    /// `.mcr` parse failure (first malformed line).
+    ParseError(String),
+}
+
+/// Everything `menu_action`/`insert_command`/dialog callbacks can ask the
+/// app shell to do. `Handled` means state changed and the UI should
+/// refresh rows + [`AppState::menu_state`]; `Unhandled` means the id is
+/// unknown or belongs to a bead that hasn't landed.
+/// (`Debug` is intentionally not derived: [`PlayRequest`] holds
+/// `SharedCommand`s, which are not `Debug`.)
+pub enum MenuOutcome {
+    Handled,
+    Unhandled,
+    /// Dirty gate (C# `ConfirmDiscard`): the shell shows
+    /// "Are you sure? Changes are not saved!" and on Yes re-dispatches via
+    /// [`AppState::menu_action_confirmed`] (or calls the operation
+    /// directly — the payload is the original action id / recent path).
+    ConfirmDiscard(String),
+    /// Show the `.mcr` open dialog, then call `open_file(path)`.
+    PickOpenFile,
+    /// Show the save dialog, then call `save_file(path)`.
+    PickSaveFile,
+    /// `ImportMacro` — show the open dialog, then `import_file(path)`.
+    PickImportFile,
+    /// Instantiate the given edit dialog for the command at `index`, then
+    /// call `confirm_dialog`/`cancel_dialog` with its result.
+    ShowEditDialog { index: usize, kind: DialogKind },
+    /// `edit.find` — show the find prompt, then call `find(text)`.
+    PromptFind,
+    /// `edit.bulk-delays` — show BulkEditTimeoutsForm, then
+    /// `bulk_set_delays(mode, value)`.
+    ShowBulkTimeouts,
+    /// Show an integer prompt, then call the matching method
+    /// (`bulk_shift_coords` / `play_x_times`).
+    PromptInteger(IntegerPrompt),
+    /// Status-bar/message-box text (CalcDuration, guard errors, ...).
+    Notify(String),
+    /// Load `commands` into a `PlaybackEngine` and start it.
+    Play(PlayRequest),
+    /// Start the input recorder with this merge mode (recorder wiring is
+    /// the record/play bead); on stop call `finish_recording`.
+    Record(RecordMergeMode),
+    /// C# "recording will overwrite your existing macro!" confirm —
+    /// on Yes call `begin_record_confirmed(mode)`.
+    ConfirmRecordOverwrite(RecordMergeMode),
+    ShowMiscDialog(MiscDialog),
+    /// `Process.Start(url)` — help.contents / help.online-support.
+    OpenUrl(String),
+    /// `Process.Start(file)` — edit.in-notepad (path included).
+    OpenExternal(String),
+    /// `tools.restart-admin` — relaunch elevated (app concern).
+    RestartAsAdmin,
+    /// `file.compile-exe` — compile-to-EXE bead.
+    CompileExe,
+    /// `file.exit` — the app runs the dirty-close prompt itself
+    /// (`state.dirty()`), then quits.
+    Exit,
+}
+
+/// ResetDelaysMode of `BulkEditTimeoutsForm`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DelayResetMode {
+    All,
+    /// Only delays GREATER than the value are reset.
+    NotGreater,
+    /// Only delays LESS than the value are reset.
+    NotLess,
+}
+
+// ---------------------------------------------------------------------------
+// AppState
+// ---------------------------------------------------------------------------
+
+/// A dialog currently open against a command row.
+#[derive(Clone)]
+enum PendingDialog {
+    /// InsertCommand flow: the row was inserted with default values; OK
+    /// selects + undo-logs, Cancel removes the row and restores dirty.
+    Insert {
+        index: usize,
+        command: SharedCommand,
+        was_dirty: bool,
+    },
+    /// EditSelected/EditCommandAt flow: OK marks dirty + selects; Cancel
+    /// is a no-op (the command is only mutated by the dialog on OK).
+    Edit { index: usize },
+}
+
+/// Orchestration state for the recorder main window — the Rust counterpart
+/// of `MainForm`'s `_commands`/`_dirty`/`_currentFile`/`_undoEngine`/
+/// selection/clipboard fields.
+pub struct AppState {
+    collection: MacroCommandsCollection,
+    settings: Settings,
+    /// Selected row indices, sorted ascending (C# `SelectedIndices`).
+    selection: Vec<usize>,
+    /// WinForms `FocusedItem` analogue — `command-current-index` in Slint.
+    current: Option<usize>,
+    /// Anchor for Shift+click range selection (`click_selection`).
+    selection_anchor: Option<usize>,
+    undo: UndoEngine,
+    file_path: Option<String>,
+    dirty: bool,
+    /// Internal clipboard for cut/copy/paste — the C# uses the OS
+    /// clipboard via `ClipboardHelper`; the app shell syncs this buffer
+    /// with the real clipboard (engine clipboard fns need a host).
+    clipboard_text: String,
+    recent_files: Vec<String>,
+    /// Whether recent-file changes are written through to
+    /// `settings_store::save_recent_files` (off in tests).
+    persist_recent: bool,
+    // ---- main_window.slint in-properties ---------------------------------
+    standard_toolbar_visible: bool,
+    insert_toolbar_visible: bool,
+    /// `is-admin` / `is-licensed` — set by the app (licensing bead).
+    pub is_admin: bool,
+    pub is_licensed: bool,
+    // ---- deferred-flow state ----------------------------------------------
+    pending_dialog: Option<PendingDialog>,
+    pending_record_mode: Option<RecordMergeMode>,
+    /// `_recordMode == PlayThenRecord` while a play-then-record runs.
+    play_then_record: bool,
+    /// `_tmpXTimesPlayback` — restores `NumberOfPlaybacks` on finish.
+    x_times_restore: Option<i32>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AppState {
+    /// Fresh state: default settings, empty recent list, no persistence —
+    /// the test-friendly constructor. Use [`AppState::load`] in the app.
+    pub fn new() -> Self {
+        let mut collection = MacroCommandsCollection::new();
+        // PLAY MACRO inlining on load (collection `add` path).
+        collection.set_parser(FileMacroParser::new(mcr::parse_commands_lossy));
+        let settings = Settings::default();
+        Self {
+            collection,
+            standard_toolbar_visible: settings.standart_toolbar,
+            insert_toolbar_visible: settings.insert_toolbar,
+            settings,
+            selection: Vec::new(),
+            current: None,
+            selection_anchor: None,
+            undo: UndoEngine::default(),
+            file_path: None,
+            dirty: false,
+            clipboard_text: String::new(),
+            recent_files: Vec::new(),
+            persist_recent: false,
+            is_admin: false,
+            is_licensed: false,
+            pending_dialog: None,
+            pending_record_mode: None,
+            play_then_record: false,
+            x_times_restore: None,
+        }
+    }
+
+    /// App constructor: loads settings + recent files from
+    /// `settings_store` and persists recent-file updates.
+    pub fn load() -> Self {
+        let mut state = Self::new();
+        state.settings = settings_store::load_settings();
+        state.standard_toolbar_visible = state.settings.standart_toolbar;
+        state.insert_toolbar_visible = state.settings.insert_toolbar;
+        state.recent_files = settings_store::load_recent_files();
+        state.persist_recent = true;
+        state
+    }
+
+    // ---------- accessors ---------------------------------------------------
+
+    pub fn collection(&self) -> &MacroCommandsCollection {
+        &self.collection
+    }
+
+    /// Direct collection access for the dialog layer — mutations through
+    /// it bypass dirty tracking, so call [`AppState::touch`] afterwards
+    /// (C# marks `WasChanged` inside the edit-form save path).
+    pub fn collection_mut(&mut self) -> &mut MacroCommandsCollection {
+        &mut self.collection
+    }
+
+    /// Mark the document dirty (dialog OK path, external edits).
+    pub fn touch(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn settings_mut(&mut self) -> &mut Settings {
+        &mut self.settings
+    }
+
+    pub fn file_path(&self) -> Option<&str> {
+        self.file_path.as_deref()
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// C# `_dirty && !ConfirmDiscard()` gate — true when the next
+    /// destructive op needs the "Changes are not saved!" prompt.
+    pub fn needs_discard_confirm(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn selection(&self) -> &[usize] {
+        &self.selection
+    }
+
+    /// Replace the selection (sorted, deduped, clamped to the list).
+    pub fn set_selection(&mut self, indices: &[usize]) {
+        let len = self.collection.len();
+        self.selection = indices
+            .iter()
+            .copied()
+            .filter(|&i| i < len)
+            .collect();
+        self.selection.sort_unstable();
+        self.selection.dedup();
+    }
+
+    /// `command-current-index` — the focused row (Enter/Backspace target).
+    pub fn current_index(&self) -> Option<usize> {
+        self.current
+    }
+
+    pub fn set_current_index(&mut self, index: Option<usize>) {
+        self.current = index.filter(|&i| i < self.collection.len());
+    }
+
+    pub fn undo_engine(&self) -> &UndoEngine {
+        &self.undo
+    }
+
+    pub fn clipboard_text(&self) -> &str {
+        &self.clipboard_text
+    }
+
+    /// Seed the internal clipboard buffer (app syncs OS clipboard -> here).
+    pub fn set_clipboard_text(&mut self, text: impl Into<String>) {
+        self.clipboard_text = text.into();
+    }
+
+    pub fn recent_files(&self) -> &[String] {
+        &self.recent_files
+    }
+
+    pub fn standard_toolbar_visible(&self) -> bool {
+        self.standard_toolbar_visible
+    }
+
+    pub fn insert_toolbar_visible(&self) -> bool {
+        self.insert_toolbar_visible
+    }
+
+    /// `UpdateNeedsCommands` + title/file-path/recent-files — the
+    /// `main_window.slint` in-properties bundle.
+    pub fn menu_state(&self) -> MenuState {
+        MenuState {
+            undo_enabled: self.undo.undo_enabled(),
+            redo_enabled: self.undo.redo_enabled(),
+            has_commands: !self.collection.is_empty(),
+            standard_toolbar_visible: self.standard_toolbar_visible,
+            insert_toolbar_visible: self.insert_toolbar_visible,
+            is_admin: self.is_admin,
+            is_licensed: self.is_licensed,
+            recent_files: self.recent_files.clone(),
+            file_path: self.file_path.clone().unwrap_or_default(),
+        }
+    }
+
+    // ---------- serialization helpers (C# SerializeCommands) ---------------
+
+    /// C# `SerializeCommands`: `ToString()` + `'\n'` per command.
+    fn serialize_commands(cmds: &[SharedCommand]) -> String {
+        let mut out = String::new();
+        for cmd in cmds {
+            if let Ok(c) = cmd.lock() {
+                out.push_str(&c.to_line());
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// C# delete payload: `string.Join("\n", ToString())` — NO trailing
+    /// newline (asymmetric with the add payload, kept verbatim).
+    fn serialize_joined(cmds: &[SharedCommand]) -> String {
+        cmds.iter()
+            .filter_map(|cmd| cmd.lock().ok().map(|c| c.to_line()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Commands serialized into `commands_str` — C# counts
+    /// `Split('\n', RemoveEmptyEntries).Length`.
+    fn serialized_count(commands_str: &str) -> usize {
+        commands_str
+            .split('\n')
+            .filter(|l| !l.is_empty())
+            .count()
+    }
+
+    /// Re-parse an undo payload — C# `ReadCommandsFromMultilineString`
+    /// (no `<int> : ` delay prefix). Falls back to per-line lenient parsing
+    /// so one bad line can't nuke the whole undo.
+    fn deserialize_commands(text: &str) -> Vec<SharedCommand> {
+        if let Ok(cmds) = mcr::parse_multiline(text) {
+            return cmds;
+        }
+        text.split('\n')
+            .map(|l| l.trim_end_matches('\r'))
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|line| {
+                mcr::parse_multiline(line)
+                    .ok()
+                    .and_then(|mut v| {
+                        if v.len() == 1 {
+                            Some(v.remove(0))
+                        } else {
+                            None
+                        }
+                    })
+            })
+            .collect()
+    }
+
+    /// Locate a `SharedCommand`'s current index by `Arc` identity — used
+    /// after dialog OK/Cancel where the row may have shifted.
+    fn index_of_command(&self, command: &SharedCommand) -> Option<usize> {
+        self.collection
+            .commands()
+            .iter()
+            .position(|c| Arc::ptr_eq(c, command))
+    }
+
+    // ---------- undo/redo ----------------------------------------------------
+
+    /// Port of `UndoEngine.Undo` + `MainForm.UndoBulkAdd`/`UndoDeleteAt`.
+    /// Returns true when an action was applied.
+    pub fn undo(&mut self) -> bool {
+        let Some(action) = self.undo.undo() else {
+            return false;
+        };
+        match action.kind {
+            // Undo of an add = UndoDeleteAt: remove the added commands.
+            // C# does NOT mark dirty here.
+            UndoActionKind::AddCommands => {
+                let count = Self::serialized_count(&action.commands_str);
+                if action.index < self.collection.len() && count > 0 {
+                    let end = (action.index + count).min(self.collection.len());
+                    self.collection.remove_range(action.index, end);
+                }
+            }
+            // Undo of a delete = UndoBulkAdd: re-parse + insert at index.
+            // C# sets _dirty = true.
+            UndoActionKind::DeleteCommands => {
+                let cmds = Self::deserialize_commands(&action.commands_str);
+                let at = action.index.min(self.collection.len());
+                for (offset, cmd) in cmds.into_iter().enumerate() {
+                    self.collection.insert_at(at + offset, cmd);
+                }
+                self.dirty = true;
+            }
+        }
+        // RefreshGrid clears the ListView selection.
+        self.clear_list_view_state();
+        true
+    }
+
+    /// Port of `UndoEngine.Redo` — inverse of [`AppState::undo`].
+    pub fn redo(&mut self) -> bool {
+        let Some(action) = self.undo.redo() else {
+            return false;
+        };
+        match action.kind {
+            UndoActionKind::DeleteCommands => {
+                let count = Self::serialized_count(&action.commands_str);
+                if action.index < self.collection.len() && count > 0 {
+                    let end = (action.index + count).min(self.collection.len());
+                    self.collection.remove_range(action.index, end);
+                }
+            }
+            UndoActionKind::AddCommands => {
+                let cmds = Self::deserialize_commands(&action.commands_str);
+                let at = action.index.min(self.collection.len());
+                for (offset, cmd) in cmds.into_iter().enumerate() {
+                    self.collection.insert_at(at + offset, cmd);
+                }
+                self.dirty = true;
+            }
+        }
+        self.clear_list_view_state();
+        true
+    }
+
+    /// `RefreshGrid` side effect: `_list.Items.Clear()` wipes selection
+    /// and focus.
+    fn clear_list_view_state(&mut self) {
+        self.selection.clear();
+        self.selection_anchor = None;
+        self.current = None;
+    }
+
+    // ---------- insert / edit ------------------------------------------------
+
+    /// `insert-command` callback — palette rail + Insert menus, same ids
+    /// as `insert_spec.rs` `action_id`s.
+    pub fn insert_command(&mut self, action_id: &str) -> MenuOutcome {
+        if action_id == "ImportMacro" {
+            return MenuOutcome::PickImportFile;
+        }
+        let command = match verbatim_command(action_id).or_else(|| default_command(action_id)) {
+            Some(cmd) => cmd,
+            None => return MenuOutcome::Unhandled,
+        };
+        self.insert_with_dialog(command)
+    }
+
+    /// `InsertCommand(MacroCommand)` — insert after the focused row (or
+    /// append), open the per-type editor; non-editable types go through
+    /// the same OK path immediately (C# `CommandEdit.Show` returns the
+    /// command for `NonEditable` types).
+    fn insert_with_dialog(&mut self, command: SharedCommand) -> MenuOutcome {
+        let was_dirty = self.dirty;
+        let at = self
+            .current
+            .map(|i| (i + 1).min(self.collection.len()))
+            .unwrap_or(self.collection.len());
+        self.collection.insert_at(at, command.clone());
+        self.dirty = true;
+
+        let kind = command
+            .lock()
+            .ok()
+            .and_then(|c| dialog_kind_for_name(c.command_name()));
+        match kind {
+            // Non-editable (or PropertyGrid-fallback): C# treats the
+            // immediate `cmd` return as OK — select + undo-log now.
+            None => {
+                self.finish_insert(at, &command);
+                MenuOutcome::Handled
+            }
+            Some(kind) => {
+                self.pending_dialog = Some(PendingDialog::Insert {
+                    index: at,
+                    command,
+                    was_dirty,
+                });
+                MenuOutcome::ShowEditDialog { index: at, kind }
+            }
+        }
+    }
+
+    /// InsertCommand OK path: select the new row and log `AddCommands`.
+    fn finish_insert(&mut self, at: usize, command: &SharedCommand) {
+        let index = self
+            .index_of_command(command)
+            .unwrap_or(at.min(self.collection.len().saturating_sub(1)));
+        self.selection = vec![index];
+        self.selection_anchor = Some(index);
+        self.current = Some(index);
+        self.dirty = true;
+        let payload = Self::serialize_commands(std::slice::from_ref(command));
+        self.undo.log(UndoActionKind::AddCommands, at, payload);
+    }
+
+    /// Edit dispatch — `command-activate` (Enter/double-click) and
+    /// `edit.edit-selected` both land here (the latter uses `sel[0]`,
+    /// see [`AppState::edit_selected`]). Non-editable commands get the
+    /// C# `edited != null` treatment: select the row, no dialog, no undo.
+    pub fn edit_command(&mut self, index: usize) -> MenuOutcome {
+        if index >= self.collection.len() {
+            return MenuOutcome::Unhandled;
+        }
+        let Some(command) = self.collection.get(index).cloned() else {
+            return MenuOutcome::Unhandled;
+        };
+        let kind = command
+            .lock()
+            .ok()
+            .and_then(|c| dialog_kind_for_name(c.command_name()));
+        match kind {
+            None => {
+                // CommandEdit.Show returns the command unchanged — the
+                // caller still refreshes + selects the row.
+                self.selection = vec![index];
+                self.selection_anchor = Some(index);
+                self.current = Some(index);
+                MenuOutcome::Handled
+            }
+            Some(kind) => {
+                self.pending_dialog = Some(PendingDialog::Edit { index });
+                MenuOutcome::ShowEditDialog { index, kind }
+            }
+        }
+    }
+
+    /// `EditSelected` — edits `sel[0]` (first selected index); silently
+    /// does nothing with an empty selection like the C#.
+    pub fn edit_selected(&mut self) -> MenuOutcome {
+        match self.selection.first().copied() {
+            Some(index) => self.edit_command(index),
+            None => MenuOutcome::Handled,
+        }
+    }
+
+    /// Dialog OK — InsertCommand logs undo + selects; EditCommandAt marks
+    /// dirty + selects (edits never log undo in the C#).
+    pub fn confirm_dialog(&mut self) -> MenuOutcome {
+        let Some(pending) = self.pending_dialog.take() else {
+            return MenuOutcome::Unhandled;
+        };
+        match pending {
+            PendingDialog::Insert {
+                index,
+                command,
+                ..
+            } => {
+                self.finish_insert(index, &command);
+            }
+            PendingDialog::Edit { index } => {
+                if index < self.collection.len() {
+                    self.selection = vec![index];
+                    self.selection_anchor = Some(index);
+                    self.current = Some(index);
+                    self.dirty = true;
+                }
+            }
+        }
+        MenuOutcome::Handled
+    }
+
+    /// Dialog Cancel — InsertCommand removes the row and restores the
+    /// pre-insert dirty flag; edit Cancel is a no-op.
+    pub fn cancel_dialog(&mut self) -> MenuOutcome {
+        let Some(pending) = self.pending_dialog.take() else {
+            return MenuOutcome::Unhandled;
+        };
+        if let PendingDialog::Insert {
+            index: _,
+            command,
+            was_dirty,
+        } = pending
+        {
+            if let Some(pos) = self.index_of_command(&command) {
+                self.collection.remove_at(pos);
+                // The removed row simply isn't re-selected; later rows
+                // shift down one (RefreshGrid cleared everything anyway).
+                self.selection.retain(|&i| i != pos);
+                for i in self.selection.iter_mut() {
+                    if *i > pos {
+                        *i -= 1;
+                    }
+                }
+                self.selection_anchor = None;
+                self.current = self.current.and_then(|c| {
+                    let shifted = if c > pos { c - 1 } else { c };
+                    (shifted < self.collection.len()).then_some(shifted)
+                });
+            }
+            self.dirty = was_dirty;
+        }
+        MenuOutcome::Handled
+    }
+
+    /// Swap a command object after a dialog produced a replacement
+    /// (C# `edited != cmd` -> `_commands[idx] = edited`). Dirty marking is
+    /// the caller's job via [`AppState::touch`].
+    pub fn replace_command(&mut self, index: usize, command: SharedCommand) {
+        if index < self.collection.len() {
+            // No replace API on the collection — remove+insert_at keeps
+            // label indices consistent for everything after `index`.
+            self.collection.remove_at(index);
+            self.collection.insert_at(index, command);
+        }
+    }
+
+    // ---------- selection ops -------------------------------------------------
+
+    /// `command-selection-changed` — WinForms ListView click semantics via
+    /// [`click_selection`].
+    pub fn on_selection_changed(&mut self, index: usize, control: bool, shift: bool) {
+        let anchor = self.selection_anchor.unwrap_or(index);
+        let (selection, new_anchor) =
+            click_selection(&self.selection, index, control, shift, anchor, self.collection.len());
+        self.selection = selection;
+        self.selection_anchor = Some(new_anchor);
+        self.current = if self.collection.is_empty() {
+            None
+        } else {
+            Some(index.min(self.collection.len() - 1))
+        };
+    }
+
+    /// Select-all (`SelectAll`).
+    pub fn select_all(&mut self) {
+        self.selection = (0..self.collection.len()).collect();
+    }
+
+    /// Select-none (`SelectNone`).
+    pub fn select_none(&mut self) {
+        self.selection.clear();
+    }
+
+    /// `SelectByType` — selects every row matching `pred` (replaces the
+    /// whole selection, like the C# `it.Selected = pred(c)` loop).
+    fn select_by<F>(&mut self, pred: F)
+    where
+        F: Fn(&dyn MacroCommand) -> bool,
+    {
+        let mut selection = Vec::new();
+        for (i, cmd) in self.collection.commands().iter().enumerate() {
+            if let Ok(c) = cmd.lock() {
+                if pred(&*c) {
+                    selection.push(i);
+                }
+            }
+        }
+        self.selection = selection;
+    }
+
+    /// "Select all delays" — `c is DelayCommand`.
+    pub fn select_delays(&mut self) {
+        self.select_by(|c| c.is_delay_command());
+    }
+
+    /// "Select all mouse moves" — `MouseCommand` with event `Move`.
+    pub fn select_mouse_moves(&mut self) {
+        self.select_by(|c| c.mouse_event_code() == Some(MouseEventCodes::Move));
+    }
+
+    /// `InvertSelection`.
+    pub fn invert_selection(&mut self) {
+        let selected: std::collections::HashSet<usize> = self.selection.iter().copied().collect();
+        self.selection = (0..self.collection.len())
+            .filter(|i| !selected.contains(i))
+            .collect();
+    }
+
+    /// `DeleteSelected` — logs `DeleteCommands` (unless `skip_undo`),
+    /// removes the rows descending, marks dirty, clears the list view.
+    pub fn delete_selected(&mut self, skip_undo: bool) {
+        if self.selection.is_empty() {
+            return;
+        }
+        let sel = self.selection.clone();
+        if !skip_undo {
+            let payload_cmds: Vec<SharedCommand> = sel
+                .iter()
+                .filter_map(|&i| self.collection.get(i).cloned())
+                .collect();
+            let payload = Self::serialize_joined(&payload_cmds);
+            self.undo
+                .log(UndoActionKind::DeleteCommands, sel[0], payload);
+        }
+        for &i in sel.iter().rev() {
+            if i < self.collection.len() {
+                self.collection.remove_at(i);
+            }
+        }
+        self.dirty = true;
+        self.clear_list_view_state();
+    }
+
+    /// `MoveSelected(delta)` — swaps the continuous selected block with
+    /// its neighbour. NOT undoable and does NOT set `_dirty` in the C#.
+    /// Non-continuous selections get the error message.
+    pub fn move_selected(&mut self, delta: i32) -> MenuOutcome {
+        if self.selection.is_empty() {
+            return MenuOutcome::Handled;
+        }
+        let sel = self.selection.clone();
+        let first = sel[0];
+        let last = *sel.last().unwrap();
+        let len = self.collection.len();
+        if sel.len() != last - first + 1 {
+            return MenuOutcome::Notify("Please select a continuous range for moving".to_string());
+        }
+        if (delta < 0 && first == 0) || (delta > 0 && last + 1 >= len) {
+            return MenuOutcome::Handled;
+        }
+        let boundary = if delta < 0 { first - 1 } else { last + 1 };
+        let Some(other) = self.collection.get(boundary).cloned() else {
+            return MenuOutcome::Handled;
+        };
+        self.collection.remove_at(boundary);
+        let insert_at = if delta < 0 { last } else { first };
+        self.collection.insert_at(insert_at, other);
+        // C# re-selects the moved block at its new position.
+        let nf = if delta < 0 { first - 1 } else { first + 1 };
+        let nl = nf + (last - first);
+        self.selection = (nf..=nl).collect();
+        self.selection_anchor = Some(nf);
+        self.current = None;
+        MenuOutcome::Handled
+    }
+
+    // ---------- clipboard (cut/copy/paste) -------------------------------------
+
+    /// `OnCopy` — selected commands' `ToString()` + `"\r\n"` each (trailing
+    /// CRLF) into the internal clipboard buffer.
+    pub fn copy(&mut self) {
+        if self.selection.is_empty() {
+            return;
+        }
+        let mut text = String::new();
+        for &i in &self.selection {
+            if let Some(cmd) = self.collection.get(i) {
+                if let Ok(c) = cmd.lock() {
+                    text.push_str(&c.to_line());
+                    text.push_str("\r\n");
+                }
+            }
+        }
+        self.clipboard_text = text;
+    }
+
+    /// `OnCut` — copy then `DeleteSelected`.
+    pub fn cut(&mut self) {
+        self.copy();
+        self.delete_selected(false);
+    }
+
+    /// `OnPaste` — parses each trimmed clipboard line via
+    /// `CreateFromCommandString` (== `mcr::parse_multiline` on one line),
+    /// inserts after the first selected row (or appends), replaces a
+    /// multi-selection first, and logs `AddCommands` even for an empty
+    /// parse like the C#. A parse error aborts the whole paste (C#'s
+    /// silent `catch`).
+    pub fn paste(&mut self) -> MenuOutcome {
+        if self.clipboard_text.is_empty() {
+            return MenuOutcome::Handled;
+        }
+        let mut parsed: Vec<SharedCommand> = Vec::new();
+        for line in self.clipboard_text.split('\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(mut cmds) = mcr::parse_multiline(trimmed) else {
+                return MenuOutcome::Handled; // C# catch-all abort
+            };
+            if cmds.len() != 1 {
+                continue; // CreateFromCommandString returns a single cmd
+            }
+            parsed.push(cmds.remove(0));
+        }
+
+        let sel = self.selection.clone();
+        let mut at = sel.first().map(|&i| i + 1).unwrap_or(self.collection.len());
+        let multi_sel = sel.len() > 1;
+        if multi_sel {
+            self.delete_selected(false);
+            at = at.saturating_sub(1);
+        }
+        let ins_at = at.min(self.collection.len());
+        for (offset, cmd) in parsed.iter().enumerate() {
+            self.collection.insert_at(ins_at + offset, cmd.clone());
+        }
+        self.dirty = true;
+        let payload = Self::serialize_commands(&parsed);
+        self.undo.log(UndoActionKind::AddCommands, ins_at, payload);
+        self.clear_list_view_state();
+        MenuOutcome::Handled
+    }
+
+    // ---------- find / bulk ops / misc edit --------------------------------------
+
+    /// `FindCommand` — searches the `.mcr` serialization case-insensitively
+    /// and selects the first matching command's row. Returns the selected
+    /// index (app should EnsureVisible).
+    pub fn find(&mut self, text: &str) -> Option<usize> {
+        let all = self.collection.to_lines();
+        let haystack = all.to_lowercase();
+        let needle = text.to_lowercase();
+        let pos = haystack.find(&needle)?;
+        // C#: Substring(0, pos+1).Split('\n').Length - 1 == newlines before
+        // the match (pos is a byte offset of a char boundary here).
+        let idx = all[..pos].bytes().filter(|&b| b == b'\n').count();
+        if idx >= self.collection.len() {
+            return None;
+        }
+        self.selection = vec![idx];
+        self.selection_anchor = Some(idx);
+        self.current = Some(idx);
+        Some(idx)
+    }
+
+    /// `BulkEditDelays` apply step — the dialog already ran; `mode`/`value`
+    /// come from `BulkEditTimeoutsForm`. Sets delays on the selection,
+    /// marks dirty, clears the list view.
+    pub fn bulk_set_delays(&mut self, mode: DelayResetMode, value: i32) {
+        let sel = self.selection.clone();
+        for i in sel {
+            let Some(cmd) = self.collection.get(i).cloned() else {
+                continue;
+            };
+            let Ok(mut c) = cmd.lock() else {
+                continue;
+            };
+            if let Some(ms) = c.delay_milliseconds() {
+                let applies = match mode {
+                    DelayResetMode::All => true,
+                    DelayResetMode::NotGreater => ms > value,
+                    DelayResetMode::NotLess => ms < value,
+                };
+                if applies {
+                    c.set_delay_milliseconds(value);
+                }
+            }
+        }
+        self.dirty = true;
+        self.clear_list_view_state();
+    }
+
+    /// `BulkEditCoordsViaPrompt` apply step — shifts mouse X or Y by
+    /// `delta` on the selection (RelativeToCurrentMousePosition commands
+    /// are skipped inside `shift_coordinates`).
+    pub fn bulk_shift_coords(&mut self, is_x: bool, delta: i32) {
+        let sel = self.selection.clone();
+        for i in sel {
+            let Some(cmd) = self.collection.get(i).cloned() else {
+                continue;
+            };
+            let Ok(mut c) = cmd.lock() else {
+                continue;
+            };
+            c.shift_coordinates(if is_x { delta } else { 0 }, if is_x { 0 } else { delta });
+        }
+        self.dirty = true;
+        self.clear_list_view_state();
+    }
+
+    /// `CalcDuration` — total milliseconds of DELAY commands in the
+    /// selection; the message text for the C# MessageBox.
+    pub fn calc_duration(&self) -> String {
+        let mut total: i64 = 0;
+        for &i in &self.selection {
+            if let Some(cmd) = self.collection.get(i) {
+                if let Ok(c) = cmd.lock() {
+                    if let Some(ms) = c.delay_milliseconds() {
+                        total += ms as i64;
+                    }
+                }
+            }
+        }
+        if total == 0 {
+            "No 'delays' found in the selection".to_string()
+        } else {
+            format!("The total duration is {total} milliseconds")
+        }
+    }
+
+    // ---------- file ops ---------------------------------------------------------
+
+    /// `NewMacro` — the caller already passed the dirty gate.
+    pub fn new_macro(&mut self) {
+        self.collection.clear();
+        self.file_path = None;
+        self.dirty = false;
+        self.undo.reset();
+        self.clear_list_view_state();
+        self.pending_dialog = None;
+        self.pending_record_mode = None;
+        self.play_then_record = false;
+        self.x_times_restore = None;
+    }
+
+    /// `LoadFile(path, insert: false)` — missing file is a silent no-op
+    /// (`FileOutcome::NotFound`); relative paths without a drive/`:` are
+    /// resolved against the CWD like the C# `CurrentDirectory` quirk
+    /// (Unix absolute paths are exempt — they contain no `:` either but
+    /// are already absolute).
+    pub fn open_file(&mut self, path: &str) -> FileOutcome {
+        self.load_file(path, false)
+    }
+
+    /// `ImportMacro`/`LoadFile(path, insert: true)` — inserts after the
+    /// first selected row, or at index 0 with no selection (C# quirk:
+    /// NOT the end). Logs `AddCommands`, marks dirty.
+    pub fn import_file(&mut self, path: &str) -> FileOutcome {
+        self.load_file(path, true)
+    }
+
+    fn load_file(&mut self, path: &str, insert: bool) -> FileOutcome {
+        let resolved = resolve_path(path);
+        let Ok(text) = std::fs::read_to_string(&resolved) else {
+            return FileOutcome::NotFound;
+        };
+        // C# AddRecent runs before parsing, right after the exists check.
+        self.record_recent(&resolved);
+        let parsed = match mcr::parse_commands(&text) {
+            Ok(cmds) => cmds,
+            Err(e) => return FileOutcome::ParseError(e.to_string()),
+        };
+        let count = parsed.len();
+
+        if !insert {
+            self.collection.clear();
+            for cmd in parsed {
+                // `add` registers LABELs and inlines PLAY MACRO files —
+                // the engine collection's load path (eng-collection bead).
+                self.collection.add(cmd);
+            }
+            self.file_path = Some(resolved);
+            self.dirty = false;
+            self.undo.reset();
+            self.clear_list_view_state();
+            self.pending_dialog = None;
+            self.pending_record_mode = None;
+            self.play_then_record = false;
+            self.x_times_restore = None;
+        } else {
+            let at = self
+                .selection
+                .first()
+                .map(|&i| (i + 1).min(self.collection.len()))
+                .unwrap_or(0);
+            for (offset, cmd) in parsed.iter().enumerate() {
+                self.collection.insert_at(at + offset, cmd.clone());
+            }
+            self.dirty = true;
+            let payload = Self::serialize_commands(&parsed);
+            self.undo.log(UndoActionKind::AddCommands, at, payload);
+            self.clear_list_view_state();
+        }
+        FileOutcome::Loaded { count }
+    }
+
+    /// `Save` — named file writes directly; Untitled + non-empty asks for
+    /// a path (`PickSaveFile`); Untitled + empty is a no-op.
+    pub fn save(&mut self) -> MenuOutcome {
+        if let Some(path) = self.file_path.clone() {
+            return match self.save_file(&path) {
+                Ok(()) => MenuOutcome::Handled,
+                Err(e) => MenuOutcome::Notify(e.to_string()),
+            };
+        }
+        if self.collection.is_empty() {
+            MenuOutcome::Handled
+        } else {
+            MenuOutcome::PickSaveFile
+        }
+    }
+
+    /// `SaveAs` — empty list shows the C# error instead of the dialog.
+    pub fn save_as(&mut self) -> MenuOutcome {
+        if self.collection.is_empty() {
+            return MenuOutcome::Notify("Nothing to save. The list is empty".to_string());
+        }
+        MenuOutcome::PickSaveFile
+    }
+
+    /// `SaveFile(path)` — writes `.mcr` lines, clears dirty, records the
+    /// path as current (SaveAs semantics). Returns the I/O error like a
+    /// failed `StreamWriter`.
+    pub fn save_file(&mut self, path: &str) -> io::Result<()> {
+        std::fs::write(path, self.collection.to_lines())?;
+        self.file_path = Some(path.to_string());
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Recent-files `AddRecent` — swap-to-front quirk via
+    /// `settings_store::add_recent_file`, persisted when `AppState::load`
+    /// was used.
+    fn record_recent(&mut self, path: &str) {
+        settings_store::add_recent_file(&mut self.recent_files, path);
+        if self.persist_recent {
+            let _ = settings_store::save_recent_files(&self.recent_files);
+        }
+    }
+
+    /// "Clear recent items" — wipes RecentFile1..5 (the whole list).
+    pub fn clear_recent_files(&mut self) {
+        self.recent_files.clear();
+        if self.persist_recent {
+            let _ = settings_store::save_recent_files(&self.recent_files);
+        }
+    }
+
+    /// `EditInNotepad` guard + target — the app opens `path` externally.
+    pub fn edit_in_notepad(&self) -> MenuOutcome {
+        if self.dirty || self.file_path.is_none() {
+            return MenuOutcome::Notify("Please save your changes first.".to_string());
+        }
+        match &self.file_path {
+            Some(path) => MenuOutcome::OpenExternal(path.clone()),
+            None => MenuOutcome::Unhandled,
+        }
+    }
+
+    // ---------- play specials -----------------------------------------------------
+
+    fn play_all_request(&self) -> MenuOutcome {
+        if self.collection.is_empty() {
+            return MenuOutcome::Handled;
+        }
+        MenuOutcome::Play(PlayRequest {
+            commands: self.collection.commands().to_vec(),
+            start_index: 0,
+            is_current: false,
+        })
+    }
+
+    /// `OnPlayClick` — play the whole list.
+    pub fn play_all(&mut self) -> MenuOutcome {
+        self.play_then_record = false;
+        self.play_all_request()
+    }
+
+    /// `PlaySelection`.
+    pub fn play_selection(&mut self) -> MenuOutcome {
+        self.play_then_record = false;
+        if self.collection.is_empty() {
+            return MenuOutcome::Handled;
+        }
+        let commands = self.collection.select(&self.selection);
+        let start_index = self.selection.first().copied().unwrap_or(0);
+        MenuOutcome::Play(PlayRequest {
+            commands,
+            start_index,
+            is_current: false,
+        })
+    }
+
+    /// `PlayFromCursor` — `Skip(start)`, start = first selected or 1.
+    pub fn play_from_cursor(&mut self) -> MenuOutcome {
+        self.play_then_record = false;
+        if self.collection.is_empty() {
+            return MenuOutcome::Handled;
+        }
+        let start = self.selection.first().copied().unwrap_or(1);
+        MenuOutcome::Play(PlayRequest {
+            commands: self.collection.skip(start),
+            start_index: start,
+            is_current: false,
+        })
+    }
+
+    /// `PlayToCursor` — `Take(end + 1)`, end = first selected or last row.
+    pub fn play_to_cursor(&mut self) -> MenuOutcome {
+        self.play_then_record = false;
+        if self.collection.is_empty() {
+            return MenuOutcome::Handled;
+        }
+        let end = self
+            .selection
+            .first()
+            .copied()
+            .unwrap_or(self.collection.len() - 1);
+        MenuOutcome::Play(PlayRequest {
+            commands: self.collection.take(end),
+            start_index: 0,
+            is_current: false,
+        })
+    }
+
+    /// `PlayAtCursorStep` — one command at the cursor, `isCurrent`.
+    pub fn play_step(&mut self) -> MenuOutcome {
+        self.play_then_record = false;
+        if self.collection.is_empty() {
+            return MenuOutcome::Handled;
+        }
+        let start_index = self.selection.first().copied().unwrap_or(0);
+        MenuOutcome::Play(PlayRequest {
+            commands: self.collection.at_cursor(start_index),
+            start_index,
+            is_current: true,
+        })
+    }
+
+    /// `PlayNTimes` apply step — the prompt already ran; stores the
+    /// previous `NumberOfPlaybacks` for [`AppState::playback_finished`]
+    /// to restore (C# `_tmpXTimesPlayback`).
+    pub fn play_x_times(&mut self, times: i32) -> MenuOutcome {
+        self.x_times_restore = Some(self.settings.number_of_playbacks);
+        self.settings.number_of_playbacks = times;
+        self.play_then_record = false;
+        self.play_all_request()
+    }
+
+    /// `PlayThenRecord` — play all, then record-append on finish.
+    pub fn play_then_record(&mut self) -> MenuOutcome {
+        self.play_then_record = true;
+        self.play_all_request()
+    }
+
+    /// `OnPlaybackBarClosed` — restores the X-times setting, computes the
+    /// post-playback selection (`startIdx + lastPlayed - 1`, `+1` when
+    /// step-by-step) and reports a deferred `PlayThenRecord` start.
+    pub fn playback_finished(
+        &mut self,
+        last_played: usize,
+        start_index: usize,
+        is_current: bool,
+    ) -> PlaybackFinished {
+        if let Some(restore) = self.x_times_restore.take() {
+            self.settings.number_of_playbacks = restore;
+        }
+        let mut record_mode = None;
+        if self.play_then_record {
+            self.play_then_record = false;
+            // C# converts PlayThenRecord -> Append when playback finishes.
+            record_mode = Some(RecordMergeMode::Append);
+        }
+        // C# int math: idx = startIdx + lastPlayed - 1 (+1 for current).
+        let idx = start_index as i64 + last_played as i64 - 1 + i64::from(is_current);
+        let selected = if idx >= 0 && (idx as usize) < self.collection.len() {
+            let idx = idx as usize;
+            self.selection = vec![idx];
+            self.selection_anchor = Some(idx);
+            self.current = Some(idx);
+            Some(idx)
+        } else {
+            None
+        };
+        PlaybackFinished {
+            selected,
+            record_mode,
+        }
+    }
+
+    // ---------- recording merge -----------------------------------------------------
+
+    /// `RecordAt`/`OnRecordClick`/`PlayThenRecord` entry —
+    /// `InsertAtCursor` with no selection falls back to `Replace` (C#
+    /// `RecordAt` early return). `Replace` over a non-empty list asks the
+    /// overwrite confirmation unless `HideRecordingConfirmation`.
+    pub fn begin_record(&mut self, mode: RecordMergeMode) -> MenuOutcome {
+        let mode = if mode == RecordMergeMode::InsertAtCursor && self.selection.is_empty() {
+            RecordMergeMode::Replace
+        } else {
+            mode
+        };
+        if mode == RecordMergeMode::Replace
+            && !self.collection.is_empty()
+            && !self.settings.hide_recording_confirmation
+        {
+            return MenuOutcome::ConfirmRecordOverwrite(mode);
+        }
+        self.begin_record_confirmed(mode)
+    }
+
+    /// `BeginRecording` after the overwrite confirm (or for modes that
+    /// never confirm). C# clears the list up-front for `Replace`.
+    pub fn begin_record_confirmed(&mut self, mode: RecordMergeMode) -> MenuOutcome {
+        let mode = if mode == RecordMergeMode::InsertAtCursor && self.selection.is_empty() {
+            RecordMergeMode::Replace
+        } else {
+            mode
+        };
+        if mode == RecordMergeMode::Replace && !self.collection.is_empty() {
+            self.collection.clear();
+            self.dirty = true;
+        }
+        self.pending_record_mode = Some(mode);
+        MenuOutcome::Record(mode)
+    }
+
+    /// `OnStopRecord` — merges the recorded commands per the pending mode
+    /// via `recording::merge_recorded`, logs `AddCommands` UNCONDITIONALLY
+    /// (even an empty recording truncates the redo tail, like the C#)
+    /// and marks dirty.
+    pub fn finish_recording(&mut self, recorded: Vec<SharedCommand>) -> MenuOutcome {
+        let mode = self.pending_record_mode.take().unwrap_or(RecordMergeMode::Replace);
+        let existing: Vec<SharedCommand> = self.collection.commands().to_vec();
+        let sel = self.selection.clone();
+        let outcome = merge_recorded(&existing, recorded.clone(), mode, &sel);
+        let payload = Self::serialize_commands(&recorded);
+
+        // Apply the merge. InsertAtCursor with an empty selection already
+        // collapsed to Replace inside merge_recorded.
+        let effective_replace = mode == RecordMergeMode::Replace
+            || (mode == RecordMergeMode::InsertAtCursor && sel.is_empty());
+        if effective_replace {
+            self.collection.clear();
+            for cmd in recorded {
+                self.collection.add(cmd);
+            }
+        } else {
+            match mode {
+                RecordMergeMode::InsertAtCursor => {
+                    let at = outcome.undo_index.min(self.collection.len());
+                    for (offset, cmd) in recorded.into_iter().enumerate() {
+                        self.collection.insert_at(at + offset, cmd);
+                    }
+                }
+                // Append / PlayThenRecord.
+                _ => {
+                    for cmd in recorded {
+                        self.collection.add(cmd);
+                    }
+                }
+            }
+        }
+        self.undo
+            .log(UndoActionKind::AddCommands, outcome.undo_index, payload);
+        self.dirty = true;
+        self.clear_list_view_state();
+        MenuOutcome::Handled
+    }
+
+    // ---------- menu / toolbar dispatch ----------------------------------------------
+
+    /// `menu-action` / `toolbar-action` / `toolbar-menu-action` entry —
+    /// every id emitted by `main_window.slint`. Destructive ops are gated
+    /// by [`MenuOutcome::ConfirmDiscard`]; re-dispatch with
+    /// [`AppState::menu_action_confirmed`] after the user confirms.
+    pub fn menu_action(&mut self, action: &str) -> MenuOutcome {
+        if self.dirty && requires_discard_confirm(action) {
+            return MenuOutcome::ConfirmDiscard(action.to_string());
+        }
+        self.dispatch(action)
+    }
+
+    /// Post-confirm dispatch — same as [`AppState::menu_action`] minus the
+    /// dirty gate.
+    pub fn menu_action_confirmed(&mut self, action: &str) -> MenuOutcome {
+        self.dispatch(action)
+    }
+
+    /// `toolbar-action` — "record"/"play"/"settings" buttons.
+    pub fn toolbar_action(&mut self, action: &str) -> MenuOutcome {
+        match action {
+            "record" => self.begin_record(RecordMergeMode::Replace),
+            "play" => self.play_all(),
+            "settings" => MenuOutcome::ShowMiscDialog(MiscDialog::Settings),
+            _ => MenuOutcome::Unhandled,
+        }
+    }
+
+    /// `toolbar-menu-action` — caret dropdown ids (`record.*`/`play.*`),
+    /// sharing the Actions-menu handlers.
+    pub fn toolbar_menu_action(&mut self, action: &str) -> MenuOutcome {
+        match action {
+            "record.at-cursor" => self.begin_record_at_cursor(),
+            "record.append" => self.begin_record(RecordMergeMode::Append),
+            "record.play-then-record" => self.play_then_record(),
+            "play.x-times" => MenuOutcome::PromptInteger(IntegerPrompt::PlayCount),
+            "play.selection" => self.play_selection(),
+            "play.from-cursor" => self.play_from_cursor(),
+            "play.to-cursor" => self.play_to_cursor(),
+            "play.step" => self.play_step(),
+            "play.play-then-record" => self.play_then_record(),
+            _ => MenuOutcome::Unhandled,
+        }
+    }
+
+    /// `RecordAt(InsertAtCursor)` — falls back to `Replace` when nothing
+    /// is selected.
+    fn begin_record_at_cursor(&mut self) -> MenuOutcome {
+        if self.selection.is_empty() {
+            return self.begin_record(RecordMergeMode::Replace);
+        }
+        self.begin_record(RecordMergeMode::InsertAtCursor)
+    }
+
+    fn dispatch(&mut self, action: &str) -> MenuOutcome {
+        // `file.open-recent:<path>` carries its payload in the id.
+        if let Some(path) = action.strip_prefix("file.open-recent:") {
+            return match self.open_file(path) {
+                FileOutcome::Loaded { .. } => MenuOutcome::Handled,
+                FileOutcome::NotFound | FileOutcome::ParseError(_) => MenuOutcome::Handled,
+            };
+        }
+        match action {
+            // ---------------- File ----------------
+            "file.new" => {
+                self.new_macro();
+                MenuOutcome::Handled
+            }
+            "file.open" => MenuOutcome::PickOpenFile,
+            "file.clear-recent" => {
+                self.clear_recent_files();
+                MenuOutcome::Handled
+            }
+            "file.save" => self.save(),
+            "file.save-as" => self.save_as(),
+            "file.compile-exe" => MenuOutcome::CompileExe,
+            "file.exit" => MenuOutcome::Exit,
+
+            // ---------------- Edit ----------------
+            "edit.undo" => {
+                self.undo();
+                MenuOutcome::Handled
+            }
+            "edit.redo" => {
+                self.redo();
+                MenuOutcome::Handled
+            }
+            "edit.edit-selected" => self.edit_selected(),
+            "edit.cut" => {
+                self.cut();
+                MenuOutcome::Handled
+            }
+            "edit.copy" => {
+                self.copy();
+                MenuOutcome::Handled
+            }
+            "edit.paste" => self.paste(),
+            "edit.move-up" => self.move_selected(-1),
+            "edit.move-down" => self.move_selected(1),
+            "edit.find" => MenuOutcome::PromptFind,
+            "edit.select-all" => {
+                self.select_all();
+                MenuOutcome::Handled
+            }
+            "edit.select-none" => {
+                self.select_none();
+                MenuOutcome::Handled
+            }
+            "edit.select-delays" => {
+                self.select_delays();
+                MenuOutcome::Handled
+            }
+            "edit.select-mouse-moves" => {
+                self.select_mouse_moves();
+                MenuOutcome::Handled
+            }
+            "edit.invert-selection" => {
+                self.invert_selection();
+                MenuOutcome::Handled
+            }
+            "edit.delete-selected" => {
+                self.delete_selected(false);
+                MenuOutcome::Handled
+            }
+            "edit.bulk-delays" => {
+                if self.selection.is_empty() {
+                    MenuOutcome::Handled
+                } else {
+                    MenuOutcome::ShowBulkTimeouts
+                }
+            }
+            "edit.bulk-x" => {
+                if self.selection.is_empty() {
+                    MenuOutcome::Handled
+                } else {
+                    MenuOutcome::PromptInteger(IntegerPrompt::BulkCoordDelta { is_x: true })
+                }
+            }
+            "edit.bulk-y" => {
+                if self.selection.is_empty() {
+                    MenuOutcome::Handled
+                } else {
+                    MenuOutcome::PromptInteger(IntegerPrompt::BulkCoordDelta { is_x: false })
+                }
+            }
+            "edit.calc-duration" => MenuOutcome::Notify(self.calc_duration()),
+            "edit.in-notepad" => self.edit_in_notepad(),
+
+            // ---------------- View ----------------
+            "view.toggle-standard-toolbar" => {
+                self.standard_toolbar_visible = !self.standard_toolbar_visible;
+                MenuOutcome::Handled
+            }
+            "view.toggle-insert-toolbar" => {
+                self.insert_toolbar_visible = !self.insert_toolbar_visible;
+                MenuOutcome::Handled
+            }
+
+            // ---------------- Actions ----------------
+            "actions.record" => self.begin_record(RecordMergeMode::Replace),
+            "actions.play" => self.play_all(),
+            "actions.record.at-cursor" => self.begin_record_at_cursor(),
+            "actions.record.append" => self.begin_record(RecordMergeMode::Append),
+            "actions.record.play-then-record" => self.play_then_record(),
+            "actions.play.x-times" => MenuOutcome::PromptInteger(IntegerPrompt::PlayCount),
+            "actions.play.selection" => self.play_selection(),
+            "actions.play.from-cursor" => self.play_from_cursor(),
+            "actions.play.to-cursor" => self.play_to_cursor(),
+            "actions.play.step" => self.play_step(),
+            "actions.play.play-then-record" => self.play_then_record(),
+
+            // ---------------- Tools ----------------
+            "tools.settings" => MenuOutcome::ShowMiscDialog(MiscDialog::Settings),
+            "tools.schedule" => {
+                // C# ShowScheduler: dirty OR Untitled -> error, no dialog.
+                if self.dirty || self.file_path.is_none() {
+                    MenuOutcome::Notify("Please save your changes first.".to_string())
+                } else {
+                    MenuOutcome::ShowMiscDialog(MiscDialog::Schedule)
+                }
+            }
+            "tools.bind-hotkeys" => {
+                if self.dirty {
+                    MenuOutcome::Notify("Please save your changes first".to_string())
+                } else {
+                    MenuOutcome::ShowMiscDialog(MiscDialog::HotkeyBind)
+                }
+            }
+            "tools.restart-admin" => MenuOutcome::RestartAsAdmin,
+
+            // ---------------- Help ----------------
+            "help.contents" => MenuOutcome::OpenUrl(
+                "http://www.OpenMacroRecorder.com/docs/macrorecorder/index.htm".to_string(),
+            ),
+            "help.online-support" => {
+                MenuOutcome::OpenUrl("http://www.OpenMacroRecorder.com/support.aspx".to_string())
+            }
+            "help.register" => MenuOutcome::ShowMiscDialog(MiscDialog::Register),
+            "help.about" => MenuOutcome::ShowMiscDialog(MiscDialog::About),
+            "help.check-updates" => {
+                // C# CheckUpdates sets Settings.CheckForUpdates = true.
+                self.settings.check_for_updates = true;
+                MenuOutcome::ShowMiscDialog(MiscDialog::CheckUpdates)
+            }
+
+            _ => MenuOutcome::Unhandled,
+        }
+    }
+}
+
+/// `main_window.slint` in-properties bundle (`UpdateNeedsCommands` +
+/// title inputs + recent files).
+#[derive(Clone, Debug)]
+pub struct MenuState {
+    pub undo_enabled: bool,
+    pub redo_enabled: bool,
+    /// `_needsCommands` — empty list disables PLAY and the specials.
+    pub has_commands: bool,
+    pub standard_toolbar_visible: bool,
+    pub insert_toolbar_visible: bool,
+    pub is_admin: bool,
+    pub is_licensed: bool,
+    pub recent_files: Vec<String>,
+    /// `file-path` property — "" renders as "Untitled" in the title.
+    pub file_path: String,
+}
+
+/// Menu ids that pass through the `ConfirmDiscard` dirty gate — the C#
+/// `NewMacro`, `OpenFileDialog`, `LoadFile` callers and recent-file clicks.
+fn requires_discard_confirm(action: &str) -> bool {
+    action == "file.new"
+        || action == "file.open"
+        || action.starts_with("file.open-recent:")
+}
+
+/// C# `LoadFile` path handling: colon-less relative paths resolve against
+/// `Environment.CurrentDirectory`. Unix absolute paths contain no `:` but
+/// start with `/`, so they're already absolute — exempt them.
+fn resolve_path(path: &str) -> String {
+    if !path.contains(':') && !std::path::Path::new(path).is_absolute() {
+        if let Ok(cwd) = std::env::current_dir() {
+            return cwd.join(path).to_string_lossy().into_owned();
+        }
+    }
+    path.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn state_with_commands(lines: &[&str]) -> AppState {
+        let mut state = AppState::new();
+        for line in lines {
+            let cmds = mcr::parse_multiline(line).unwrap();
+            for cmd in cmds {
+                state.collection_mut().add(cmd);
+            }
+        }
+        state.touch();
+        state
+    }
+
+    fn names(state: &AppState) -> Vec<String> {
+        state
+            .collection()
+            .commands()
+            .iter()
+            .map(|c| c.lock().unwrap().command_name().to_string())
+            .collect()
+    }
+
+    // ---------- dispatch coverage ----------
+
+    #[test]
+    fn every_menu_id_dispatches_without_unhandled_for_known_ids() {
+        let mut state = AppState::new();
+        // Every id literal emitted by ui/main_window.slint.
+        let ids = [
+            "file.new", "file.open", "file.clear-recent", "file.save", "file.save-as",
+            "file.compile-exe", "file.exit",
+            "edit.undo", "edit.redo", "edit.edit-selected", "edit.cut", "edit.copy",
+            "edit.paste", "edit.move-up", "edit.move-down", "edit.find",
+            "edit.select-all", "edit.select-none", "edit.select-delays",
+            "edit.select-mouse-moves", "edit.invert-selection", "edit.delete-selected",
+            "edit.bulk-delays", "edit.bulk-x", "edit.bulk-y", "edit.calc-duration",
+            "edit.in-notepad",
+            "view.toggle-standard-toolbar", "view.toggle-insert-toolbar",
+            "actions.record", "actions.play", "actions.record.at-cursor",
+            "actions.record.append", "actions.record.play-then-record",
+            "actions.play.x-times", "actions.play.selection", "actions.play.from-cursor",
+            "actions.play.to-cursor", "actions.play.step", "actions.play.play-then-record",
+            "tools.settings", "tools.schedule", "tools.bind-hotkeys", "tools.restart-admin",
+            "help.contents", "help.online-support", "help.register", "help.about",
+            "help.check-updates",
+        ];
+        for id in ids {
+            let outcome = state.menu_action(id);
+            assert!(
+                !matches!(outcome, MenuOutcome::Unhandled),
+                "{id} -> Unhandled"
+            );
+        }
+        // Toolbar ids.
+        for id in ["record", "play", "settings"] {
+            assert!(!matches!(state.toolbar_action(id), MenuOutcome::Unhandled));
+        }
+        for id in [
+            "record.at-cursor", "record.append", "record.play-then-record", "play.x-times",
+            "play.selection", "play.from-cursor", "play.to-cursor", "play.step",
+            "play.play-then-record",
+        ] {
+            assert!(!matches!(
+                state.toolbar_menu_action(id),
+                MenuOutcome::Unhandled
+            ));
+        }
+        // Unknown ids are ignored.
+        assert!(matches!(
+            state.menu_action("bogus.id"),
+            MenuOutcome::Unhandled
+        ));
+    }
+
+    #[test]
+    fn dirty_gate_returns_confirm_then_confirmed_dispatch_works() {
+        let mut state = state_with_commands(&["DELAY : 100"]);
+        // file.new is gated while dirty.
+        assert!(matches!(
+            state.menu_action("file.new"),
+            MenuOutcome::ConfirmDiscard(_)
+        ));
+        assert_eq!(state.collection().len(), 1);
+        // Confirmed dispatch performs the op.
+        assert!(matches!(
+            state.menu_action_confirmed("file.new"),
+            MenuOutcome::Handled
+        ));
+        assert!(state.collection().is_empty());
+        assert!(!state.dirty());
+        // Non-gated ids dispatch directly even when dirty.
+        let mut state = state_with_commands(&["DELAY : 100"]);
+        assert!(matches!(
+            state.menu_action("edit.select-all"),
+            MenuOutcome::Handled
+        ));
+    }
+
+    // ---------- insert ----------
+
+    #[test]
+    fn insert_spec_action_ids_all_resolve() {
+        // Walk the whole palette spec — every Button action_id must map.
+        fn walk(entries: &[crate::insert_spec::PaletteEntry], state: &mut AppState) {
+            for e in entries {
+                if let Some(id) = e.action_id {
+                    let outcome = state.insert_command(id);
+                    assert!(
+                        !matches!(outcome, MenuOutcome::Unhandled),
+                        "action_id {id} unresolved"
+                    );
+                }
+                walk(e.children, state);
+            }
+        }
+        walk(crate::insert_spec::view_insert_spec(), &mut AppState::new());
+    }
+
+    #[test]
+    fn non_editable_insert_is_immediate_and_undoable() {
+        let mut state = AppState::new();
+        // "ENDIF" is a verbatim non-editable command.
+        let outcome = state.insert_command("ENDIF");
+        assert!(matches!(outcome, MenuOutcome::Handled));
+        assert_eq!(names(&state), vec!["END IF"]);
+        assert_eq!(state.selection(), &[0]);
+        assert!(state.undo_engine().undo_enabled());
+        assert!(state.dirty());
+        // Undo removes it.
+        assert!(state.undo());
+        assert!(state.collection().is_empty());
+        // Redo restores.
+        assert!(state.redo());
+        assert_eq!(names(&state), vec!["END IF"]);
+    }
+
+    #[test]
+    fn editable_insert_cancel_removes_row_and_restores_dirty() {
+        let mut state = AppState::new();
+        state.touch(); // was_dirty = true
+        let outcome = state.insert_command("MouseCommand");
+        assert!(matches!(
+            outcome,
+            MenuOutcome::ShowEditDialog {
+                kind: DialogKind::EditMouse,
+                ..
+            }
+        ));
+        assert_eq!(state.collection().len(), 1);
+        assert!(!state.undo_engine().undo_enabled());
+        // Cancel: row gone, dirty restored to pre-insert value.
+        assert!(matches!(state.cancel_dialog(), MenuOutcome::Handled));
+        assert!(state.collection().is_empty());
+        assert!(state.dirty()); // was_dirty was true
+        assert!(!state.undo_engine().undo_enabled());
+    }
+
+    #[test]
+    fn editable_insert_confirm_selects_and_logs_undo() {
+        let mut state = AppState::new();
+        let _ = state.insert_command("DelayCommand");
+        assert!(matches!(state.confirm_dialog(), MenuOutcome::Handled));
+        assert_eq!(state.selection(), &[0]);
+        assert_eq!(state.current_index(), Some(0));
+        assert!(state.undo_engine().undo_enabled());
+        // Undo removes the inserted delay.
+        assert!(state.undo());
+        assert!(state.collection().is_empty());
+    }
+
+    #[test]
+    fn insert_position_is_after_focused_row() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_current_index(Some(0));
+        let _ = state.insert_command("CommentCommand");
+        state.confirm_dialog();
+        assert_eq!(names(&state)[1], "COMMENT");
+        // No focus -> append.
+        state.set_current_index(None);
+        let _ = state.insert_command("CommentCommand");
+        state.confirm_dialog();
+        assert_eq!(names(&state).len(), 5);
+        assert_eq!(names(&state)[4], "COMMENT");
+    }
+
+    #[test]
+    fn import_macro_routes_to_picker() {
+        let mut state = AppState::new();
+        assert!(matches!(
+            state.insert_command("ImportMacro"),
+            MenuOutcome::PickImportFile
+        ));
+    }
+
+    // ---------- edit dispatch ----------
+
+    #[test]
+    fn edit_selected_uses_first_selected_and_non_editable_is_noop() {
+        let mut state = state_with_commands(&["ENDIF", "DELAY : 5"]);
+        state.set_selection(&[0, 1]);
+        // sel[0] = END IF — non-editable: selects row, no dialog.
+        assert!(matches!(state.edit_selected(), MenuOutcome::Handled));
+        assert_eq!(state.selection(), &[0]);
+        // DELAY opens its dialog.
+        state.set_selection(&[1]);
+        assert!(matches!(
+            state.edit_selected(),
+            MenuOutcome::ShowEditDialog {
+                kind: DialogKind::EditDelay,
+                index: 1
+            }
+        ));
+        // Confirm marks dirty + selects; no undo entry (edits aren't undoable).
+        let undo_before = state.undo_engine().undo_enabled();
+        let _ = state.confirm_dialog();
+        assert!(state.dirty());
+        assert_eq!(state.undo_engine().undo_enabled(), undo_before);
+    }
+
+    #[test]
+    fn edit_cancel_is_noop_for_plain_edit() {
+        let mut state = state_with_commands(&["DELAY : 5"]);
+        let _ = state.edit_command(0);
+        assert!(matches!(state.cancel_dialog(), MenuOutcome::Handled));
+        assert_eq!(state.collection().len(), 1);
+    }
+
+    #[test]
+    fn dialog_kind_coverage_matches_edit_form_registry() {
+        // All 41 editable command names map; the 9 NonEditable don't.
+        for name in [
+            "MOUSE", "KEYBOARD", "DELAY", "WAIT FOR WINDOW", "WAIT FOR USER",
+            "WAIT FOR PROCESS", "OPEN FILE", "COPY FILE", "DELETE FILE",
+            "IF FILE EXISTS", "CLOSE WINDOW", "SWITCH TO WINDOW", "MOVE WINDOW",
+            "IF WINDOW EXISTS", "IF WINDOW IN FOCUS", "IF PROCESS EXISTS",
+            "SET CLIPBOARD", "INCREMENT CLIPBOARD", "TYPE TEXT", "TYPE DATE",
+            "TYPE ENVIRONMENT", "FIND PIXEL", "IF PIXEL COLOR EQUALS",
+            "IF PIXEL FOUND", "FIND IMAGE", "IF IMAGE", "IF MESSAGE",
+            "IF CLIPBOARD EQUALS", "IF ITERATION EQUALS", "REPEAT", "GOTO",
+            "LABEL", "COMMENT", "SHUTDOWN", "DIAL-UP/VPN", "MESSAGE BOX",
+            "OPEN URL", "PLAY MACRO", "RUN CSHARP",
+        ] {
+            assert!(dialog_kind_for_name(name).is_some(), "{name}");
+        }
+        for name in [
+            "BREAKPOINT", "CLEAR CLIPBOARD", "ELSE", "END IF", "END REPEAT",
+            "EXIT LOOP", "PASTE", "PAUSE PLAYBACK", "WAIT FOR CURSOR",
+        ] {
+            assert!(dialog_kind_for_name(name).is_none(), "{name}");
+        }
+    }
+
+    // ---------- selection ops ----------
+
+    #[test]
+    fn selection_ops_match_csharp() {
+        let mut state = state_with_commands(&[
+            "DELAY : 10",
+            "Mouse : 0 : 0 : Move : 0 : 0 : 0",
+            "Mouse : 5 : 5 : Click : 0 : 0 : 0",
+            "Keyboard : A : KeyPress",
+            "DELAY : 20",
+        ]);
+        state.select_all();
+        assert_eq!(state.selection(), &[0, 1, 2, 3, 4]);
+        state.select_delays();
+        assert_eq!(state.selection(), &[0, 4]);
+        state.select_mouse_moves();
+        assert_eq!(state.selection(), &[1]);
+        state.invert_selection();
+        assert_eq!(state.selection(), &[0, 2, 3, 4]);
+        state.select_none();
+        assert!(state.selection().is_empty());
+    }
+
+    #[test]
+    fn delete_selected_logs_undo_and_clears_selection() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[0, 2]);
+        state.delete_selected(false);
+        assert_eq!(names(&state), vec!["DELAY"]);
+        assert!(state.selection().is_empty());
+        assert!(state.dirty());
+        // Undo restores both deleted commands at index 0.
+        assert!(state.undo());
+        assert_eq!(names(&state), vec!["DELAY", "DELAY", "DELAY"]);
+        // Redo deletes them again.
+        assert!(state.redo());
+        assert_eq!(names(&state), vec!["DELAY"]);
+    }
+
+    #[test]
+    fn move_selected_swaps_block_and_reselects() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"]);
+        state.set_selection(&[1, 2]);
+        let dirty_before = state.dirty();
+        assert!(matches!(state.move_selected(-1), MenuOutcome::Handled));
+        // Block [1,2] moved above row 0.
+        let delays: Vec<i32> = state
+            .collection()
+            .commands()
+            .iter()
+            .map(|c| c.lock().unwrap().delay_milliseconds().unwrap())
+            .collect();
+        assert_eq!(delays, vec![2, 3, 1, 4]);
+        assert_eq!(state.selection(), &[0, 1]);
+        // C# quirk: move does not touch _dirty.
+        assert_eq!(state.dirty(), dirty_before);
+        // Non-continuous selection -> error message.
+        state.set_selection(&[0, 2]);
+        assert!(matches!(
+            state.move_selected(1),
+            MenuOutcome::Notify(_)
+        ));
+    }
+
+    #[test]
+    fn cut_copy_paste_roundtrip() {
+        let mut state = state_with_commands(&["DELAY : 100", "COMMENT : hi"]);
+        state.set_selection(&[0]);
+        state.copy();
+        assert!(state.clipboard_text().contains("DELAY : 100"));
+        // Paste appends after selection.
+        let mut other = AppState::new();
+        other.set_clipboard_text(state.clipboard_text().to_string());
+        other.paste();
+        assert_eq!(names(&other), vec!["DELAY"]);
+        // Cut removes + copies.
+        state.set_selection(&[0]);
+        state.cut();
+        assert_eq!(names(&state), vec!["COMMENT"]);
+        // Undo the delete.
+        assert!(state.undo());
+        assert_eq!(names(&state), vec!["DELAY", "COMMENT"]);
+    }
+
+    #[test]
+    fn find_selects_first_match() {
+        let mut state = state_with_commands(&["DELAY : 100", "COMMENT : needle here", "DELAY : 5"]);
+        let idx = state.find("needle");
+        assert_eq!(idx, Some(1));
+        assert_eq!(state.selection(), &[1]);
+        assert_eq!(state.find("absent"), None);
+    }
+
+    #[test]
+    fn bulk_ops_apply_to_selection() {
+        let mut state = state_with_commands(&[
+            "DELAY : 100",
+            "DELAY : 5",
+            "Mouse : 10 : 20 : Click : 0 : 0 : 0",
+            "Mouse : C1 : C2 : Move : 0 : 0 : 0",
+        ]);
+        state.set_selection(&[0, 1, 2, 3]);
+        // NotLess: only delays < 50 are reset to 50.
+        state.bulk_set_delays(DelayResetMode::NotLess, 50);
+        let delays: Vec<i32> = state
+            .collection()
+            .commands()
+            .iter()
+            .filter_map(|c| c.lock().unwrap().delay_milliseconds())
+            .collect();
+        assert_eq!(delays, vec![100, 50]);
+        // bulk_set_delays cleared the list view (RefreshGrid) — re-select.
+        state.set_selection(&[0, 1, 2, 3]);
+        state.bulk_shift_coords(true, 7);
+        // Mouse row 2 shifted +7 X; row 3 is RelativeToCurrentMousePosition -> skipped.
+        let mouse_x: Vec<i32> = state
+            .collection()
+            .commands()
+            .iter()
+            .filter_map(|c| {
+                let g = c.lock().unwrap();
+                g.describe()
+                    .get(2)
+                    .and_then(|s| s.strip_prefix("X = "))
+                    .and_then(|v| v.parse().ok())
+            })
+            .collect();
+        assert_eq!(mouse_x, vec![17]);
+    }
+
+    #[test]
+    fn calc_duration_sums_selected_delays() {
+        let mut state = state_with_commands(&["DELAY : 100", "COMMENT : x", "DELAY : 250"]);
+        state.set_selection(&[0, 2]);
+        assert_eq!(
+            state.calc_duration(),
+            "The total duration is 350 milliseconds"
+        );
+        state.set_selection(&[1]);
+        assert_eq!(
+            state.calc_duration(),
+            "No 'delays' found in the selection"
+        );
+    }
+
+    // ---------- undo edge cases ----------
+
+    #[test]
+    fn undo_redo_tail_truncation() {
+        let mut state = AppState::new();
+        let _ = state.insert_command("ENDIF"); // non-editable: logged
+        let _ = state.insert_command("ELSE");
+        assert!(state.undo()); // undo ELSE
+        // New action truncates the redo tail.
+        let _ = state.insert_command("CommentCommand");
+        state.confirm_dialog();
+        assert!(!state.undo_engine().redo_enabled());
+        assert!(state.undo());
+        assert!(state.undo());
+        assert!(!state.undo());
+    }
+
+    #[test]
+    fn undo_of_delete_marks_dirty_but_undo_of_add_does_not() {
+        let dir = std::env::temp_dir().join(format!("orr-ef-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mcr");
+        fs::write(&path, "DELAY : 5\n").unwrap();
+        let mut state = AppState::new();
+        assert!(matches!(
+            state.open_file(path.to_str().unwrap()),
+            FileOutcome::Loaded { .. }
+        ));
+        assert!(!state.dirty());
+
+        // Delete -> undo re-inserts -> dirty = true (C# UndoBulkAdd).
+        state.set_selection(&[0]);
+        state.delete_selected(false);
+        state.undo();
+        assert!(state.dirty());
+
+        // Redo deletes again — C# UndoDeleteAt does not touch _dirty.
+        let dirty_after_undo = state.dirty();
+        state.redo();
+        assert_eq!(state.dirty(), dirty_after_undo);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------- file ops ----------
+
+    #[test]
+    fn save_load_roundtrip_and_dirty() {
+        let dir = std::env::temp_dir().join(format!("orr-ef-rt-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("macro.mcr");
+        let path_str = path.to_str().unwrap().to_string();
+
+        let mut state = AppState::new();
+        let _ = state.insert_command("DelayCommand");
+        state.confirm_dialog();
+        // Untitled + non-empty -> PickSaveFile.
+        assert!(matches!(state.save(), MenuOutcome::PickSaveFile));
+        assert!(matches!(state.save_as(), MenuOutcome::PickSaveFile));
+        // save_file writes + sets path + clears dirty.
+        state.save_file(&path_str).unwrap();
+        assert!(!state.dirty());
+        assert_eq!(state.file_path(), Some(path_str.as_str()));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("DELAY"));
+
+        // save() on a named file writes directly.
+        state.touch();
+        assert!(matches!(state.save(), MenuOutcome::Handled));
+        assert!(!state.dirty());
+
+        // Open into a fresh state.
+        let mut state2 = AppState::new();
+        assert!(matches!(
+            state2.open_file(&path_str),
+            FileOutcome::Loaded { count: 1 }
+        ));
+        assert_eq!(names(&state2), vec!["DELAY"]);
+        assert!(!state2.dirty());
+        assert_eq!(state2.file_path(), Some(path_str.as_str()));
+
+        // Missing file -> NotFound, state untouched.
+        assert!(matches!(
+            state2.open_file("/nonexistent/dir/x.mcr"),
+            FileOutcome::NotFound
+        ));
+        assert_eq!(state2.collection().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_file_inserts_after_selection_or_at_zero() {
+        let dir = std::env::temp_dir().join(format!("orr-ef-imp-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let inc = dir.join("inc.mcr");
+        fs::write(&inc, "COMMENT : imported\n").unwrap();
+        let inc_str = inc.to_str().unwrap().to_string();
+
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
+        state.set_selection(&[0]);
+        assert!(matches!(
+            state.import_file(&inc_str),
+            FileOutcome::Loaded { count: 1 }
+        ));
+        assert_eq!(names(&state), vec!["DELAY", "COMMENT", "DELAY"]);
+        assert!(state.dirty());
+        // Undo removes the imported command.
+        assert!(state.undo());
+        assert_eq!(names(&state), vec!["DELAY", "DELAY"]);
+
+        // No selection -> inserts at index 0 (C# quirk, not the end).
+        let mut state2 = state_with_commands(&["DELAY : 1"]);
+        state2.select_none();
+        let _ = state2.import_file(&inc_str);
+        assert_eq!(names(&state2), vec!["COMMENT", "DELAY"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_files_swap_quirk_in_memory() {
+        let mut state = AppState::new();
+        for p in ["a", "b", "c"] {
+            state.record_recent(p);
+        }
+        assert_eq!(state.recent_files(), &["a", "b", "c"]);
+        // Re-record "c": swap slots 0 and 2.
+        state.record_recent("c");
+        assert_eq!(state.recent_files(), &["c", "b", "a"]);
+        state.clear_recent_files();
+        assert!(state.recent_files().is_empty());
+    }
+
+    // ---------- play ----------
+
+    #[test]
+    fn play_variants_slice_the_collection() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"]);
+        state.set_selection(&[1, 2]);
+
+        match state.play_selection() {
+            MenuOutcome::Play(req) => assert_eq!(req.commands.len(), 2),
+            _ => panic!("expected Play"),
+        }
+        match state.play_from_cursor() {
+            MenuOutcome::Play(req) => {
+                assert_eq!(req.commands.len(), 3); // skip(1)
+                assert_eq!(req.start_index, 1);
+            }
+            _ => panic!("expected Play"),
+        }
+        match state.play_to_cursor() {
+            MenuOutcome::Play(req) => {
+                assert_eq!(req.commands.len(), 2); // take(1 + 1)
+            }
+            _ => panic!("expected Play"),
+        }
+        match state.play_step() {
+            MenuOutcome::Play(req) => {
+                assert_eq!(req.commands.len(), 1);
+                assert!(req.is_current);
+            }
+            _ => panic!("expected Play"),
+        }
+        match state.play_all() {
+            MenuOutcome::Play(req) => assert_eq!(req.commands.len(), 4),
+            _ => panic!("expected Play"),
+        }
+        // Empty collection -> plain Handled (C# Replay guard).
+        let mut empty = AppState::new();
+        assert!(matches!(empty.play_all(), MenuOutcome::Handled));
+    }
+
+    #[test]
+    fn play_then_record_and_x_times_restore() {
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        state.settings.number_of_playbacks = 3;
+        // Play X times: prompt -> play_x_times.
+        assert!(matches!(
+            state.menu_action("actions.play.x-times"),
+            MenuOutcome::PromptInteger(IntegerPrompt::PlayCount)
+        ));
+        match state.play_x_times(7) {
+            MenuOutcome::Play(_) => {}
+            _ => panic!("expected Play"),
+        }
+        assert_eq!(state.settings.number_of_playbacks, 7);
+        // Finish restores the previous count.
+        let done = state.playback_finished(1, 0, false);
+        assert_eq!(state.settings.number_of_playbacks, 3);
+        assert_eq!(done.selected, Some(0));
+        assert_eq!(done.record_mode, None);
+
+        // Play-then-record defers an Append record start.
+        match state.play_then_record() {
+            MenuOutcome::Play(_) => {}
+            _ => panic!("expected Play"),
+        }
+        let done = state.playback_finished(1, 0, false);
+        assert_eq!(done.record_mode, Some(RecordMergeMode::Append));
+    }
+
+    // ---------- recording merge ----------
+
+    #[test]
+    fn record_merge_modes_wire_through() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
+
+        // Append.
+        let _ = state.begin_record(RecordMergeMode::Append);
+        let recorded = mcr::parse_multiline("COMMENT : rec").unwrap();
+        assert!(matches!(state.finish_recording(recorded), MenuOutcome::Handled));
+        assert_eq!(names(&state), vec!["DELAY", "DELAY", "COMMENT"]);
+        assert!(state.undo_engine().undo_enabled());
+
+        // InsertAtCursor with selection -> after first selected.
+        state.set_selection(&[0]);
+        let _ = state.begin_record(RecordMergeMode::InsertAtCursor);
+        let recorded = mcr::parse_multiline("COMMENT : at").unwrap();
+        let _ = state.finish_recording(recorded);
+        assert_eq!(names(&state)[1], "COMMENT");
+
+        // Replace over non-empty -> overwrite confirm, then confirmed clears.
+        let outcome = state.begin_record(RecordMergeMode::Replace);
+        assert!(matches!(
+            outcome,
+            MenuOutcome::ConfirmRecordOverwrite(RecordMergeMode::Replace)
+        ));
+        assert!(!state.collection().is_empty()); // not cleared before confirm
+        let _ = state.begin_record_confirmed(RecordMergeMode::Replace);
+        assert!(state.collection().is_empty());
+        let recorded = mcr::parse_multiline("DELAY : 9").unwrap();
+        let _ = state.finish_recording(recorded);
+        assert_eq!(names(&state), vec!["DELAY"]);
+        assert!(state.dirty());
+    }
+
+    #[test]
+    fn record_replace_with_hide_confirmation_skips_prompt() {
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        state.settings.hide_recording_confirmation = true;
+        assert!(matches!(
+            state.begin_record(RecordMergeMode::Replace),
+            MenuOutcome::Record(RecordMergeMode::Replace)
+        ));
+        assert!(state.collection().is_empty());
+    }
+
+    // ---------- menu state ----------
+
+    #[test]
+    fn menu_state_reflects_collection_and_flags() {
+        let mut state = AppState::new();
+        let ms = state.menu_state();
+        assert!(!ms.has_commands && !ms.undo_enabled && !ms.redo_enabled);
+        assert_eq!(ms.file_path, "");
+        assert!(ms.standard_toolbar_visible && ms.insert_toolbar_visible);
+
+        let mut state = state_with_commands(&["ENDIF"]);
+        state.is_admin = true;
+        state.is_licensed = true;
+        let _ = state.insert_command("ELSE"); // adds + undo log
+        let ms = state.menu_state();
+        assert!(ms.has_commands && ms.undo_enabled);
+        assert!(ms.is_admin && ms.is_licensed);
+        state.undo();
+        let ms = state.menu_state();
+        assert!(ms.redo_enabled);
+    }
+
+    // ---------- misc outcomes ----------
+
+    #[test]
+    fn guarded_outcomes_match_csharp() {
+        // Schedule/bind-hotkeys/notepad guards.
+        let mut state = AppState::new();
+        assert!(matches!(
+            state.menu_action("tools.schedule"),
+            MenuOutcome::Notify(_)
+        )); // untitled
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        state.file_path = Some("/tmp/x.mcr".to_string());
+        state.touch();
+        assert!(matches!(
+            state.menu_action("tools.schedule"),
+            MenuOutcome::Notify(_)
+        )); // dirty
+        assert!(matches!(
+            state.menu_action("edit.in-notepad"),
+            MenuOutcome::Notify(_)
+        ));
+        let _ = state.save_file("/tmp/x.mcr");
+        match state.edit_in_notepad() {
+            MenuOutcome::OpenExternal(p) => assert_eq!(p, "/tmp/x.mcr"),
+            _ => panic!("expected OpenExternal"),
+        }
+        // URLs.
+        assert!(matches!(
+            state.menu_action("help.contents"),
+            MenuOutcome::OpenUrl(_)
+        ));
+        // check-updates flips the setting.
+        let _ = state.menu_action("help.check-updates");
+        assert!(state.settings().check_for_updates);
+        // bulk/calc with empty selection are silent/Handled.
+        state.select_none();
+        assert!(matches!(
+            state.menu_action("edit.bulk-delays"),
+            MenuOutcome::Handled
+        ));
+        assert!(matches!(
+            state.menu_action("edit.calc-duration"),
+            MenuOutcome::Notify(_)
+        ));
+    }
+
+    #[test]
+    fn on_selection_changed_click_semantics() {
+        let mut state = state_with_commands(&["ENDIF", "ELSE", "DELAY : 1"]);
+        state.on_selection_changed(1, false, false);
+        assert_eq!(state.selection(), &[1]);
+        state.on_selection_changed(2, true, false);
+        assert_eq!(state.selection(), &[1, 2]);
+        state.on_selection_changed(0, false, true);
+        // shift from anchor=2 -> range 0..=2? anchor was last click (2).
+        assert_eq!(state.selection(), &[0, 1, 2]);
+    }
+
+    #[test]
+    fn verbatim_insert_ids_cover_pause_menu() {
+        for id in ["BREAKPOINT", "PAUSE PLAYBACK"] {
+            let mut state = AppState::new();
+            assert!(matches!(
+                state.insert_command(id),
+                MenuOutcome::Handled
+            ));
+            assert_eq!(state.collection().len(), 1);
+        }
+    }
+}

@@ -1,0 +1,459 @@
+// Hotkey Macro Launcher — 1:1 port of the launcher MainForm.cs
+// (reference-design `MacroLauncher`, a separate exe from the recorder).
+//
+// Window: ClientSize 417x262, MinimumSize 423x290 (verbatim — the minimum
+// is larger than the preferred size, exactly like the WinForms designer),
+// title "Hotkey Macro Launcher utility", MS Sans Serif 8.25 (~11px).
+//
+// Layout (designer InitializeComponent):
+//   * toolStrip1: 25px strip at top. Buttons New... 60x22, Delete 60x22,
+//     separator, Play 49x22, separator, Settings... 78x22,
+//     Minimize to tray 113x22 — with the app's toolbar icons.
+//   * lstHotKeys: ListView (View.Details, CheckBoxes, FullRowSelect,
+//     GridLines) at (0,28) size 417x198. Columns "Hotkey" 120px +
+//     "Macro" 270px, click-to-sort asc/desc (ListViewSorter), checkbox
+//     toggles IsEnabled (ItemChecked), double-click opens
+//     EditHotkeyForm.
+//   * label1: verbatim hint text at (5,229), anchored bottom.
+//
+// Slint has no ListView or NotifyIcon, so like command_list.slint this is
+// a hand-rolled equivalent: fixed 20px rows in a Flickable, a 22px header
+// row, 17px scrollbar when content overflows, and per-row TouchAreas.
+// Selection is OWNED BY RUST: clicks arrive via `selection-changed` and
+// the parent rewrites `rows` `selected` flags (multi-select needs
+// ctrl/shift state Slint can't iterate itself).
+//
+// internal notes (documented, see launcher_runtime.rs):
+//   * NotifyIcon + "Show Hotkey Macro Launcher tool"/"Exit" context menu
+//     has no Slint equivalent — the parent exposes `hidden` and calls
+//     `show-requested`/`exit-requested` when its tray layer (or the
+//     single-instance ShowMe path) asks for them.
+//   * "Are you sure?" delete confirm is a Rust-side MessageBox
+//     equivalent; the UI only emits `delete-request`.
+//   * EditHotkeyForm/SettingsForm are separate beads — this window only
+//     emits `edit-requested`/`settings-requested`.
+
+// ToolStripButton lookalike: 16px icon + text, hover/pressed states.
+// (WinForms ToolStripButton renders image-left/text-right on a flat
+// button; exact chrome is approximated — no native owner-draw in Slint.
+// Declared before LauncherWindow: Slint resolves elements in order.)
+component LauncherToolButton inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    background: !root.enabled ? transparent
+        : (ta.pressed ? #c8c8c8 : (ta.has-hover ? #e5e5e5 : transparent));
+
+    Image {
+        visible: root.enabled;
+        source: root.icon;
+        x: 4px;
+        y: (parent.height - 16px) / 2;
+        width: 16px;
+        height: 16px;
+    }
+    Text {
+        visible: root.enabled;
+        x: 24px;
+        y: (parent.height - 12px) / 2;
+        width: parent.width - 28px;
+        text: root.text;
+        color: #000000;
+        font-size: 11px;
+        overflow: elide;
+    }
+    Text {
+        visible: !root.enabled;
+        x: 4px;
+        y: (parent.height - 12px) / 2;
+        width: parent.width - 8px;
+        text: root.text;
+        color: #a0a0a0;
+        font-size: 11px;
+        overflow: elide;
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+export struct LauncherRow {
+    hotkey: string,       // column 0 — Hotkey.GetStringRepresentation
+    macro-path: string,   // column 1 — MacroHotkey.Macropath verbatim
+    enabled: bool,        // state-image checkbox -> MacroHotkey.IsEnabled
+    selected: bool,       // FullRowSelect highlight (owned by Rust)
+    playing: bool,        // extension: row currently playing (status tint)
+}
+
+export component LauncherWindow inherits Window {
+    preferred-width: 417px;
+    preferred-height: 262px;
+    min-width: 423px;
+    min-height: 290px;
+    default-font-size: 11px;
+    title: "Hotkey Macro Launcher utility";
+
+    in property <[LauncherRow]> rows;
+
+    /// True while the window is "minimised to tray" — the parent hides the
+    /// window and restores it via `show-requested` (tray double-click /
+    /// "Show Hotkey Macro Launcher tool" / second-instance ShowMe).
+    in-out property <bool> hidden: false;
+
+    // ---- toolbar callbacks ------------------------------------------------
+    callback new-hotkey();
+    callback delete-request();
+    callback play-request();
+    callback settings-request();
+    callback minimize-to-tray();
+
+    // ---- list callbacks ---------------------------------------------------
+    // Row click: (index, ctrl, shift) — parent recomputes multi-select.
+    callback selection-changed(int, bool, bool);
+    // Checkbox toggle: (index, new-state) -> MacroHotkey.IsEnabled setter
+    // (which registers/unregisters the hotkey, C# ItemChecked path).
+    callback row-toggled(int, bool);
+    // Double-click — open EditHotkeyForm for the row (separate bead).
+    callback edit-requested(int);
+    // Column header click — (0 = Hotkey, 1 = Macro); parent re-sorts.
+    callback sort-requested(int);
+
+    // ---- tray callbacks (no real NotifyIcon — see header docs) -----------
+    callback show-requested();
+    callback exit-requested();
+
+    // NOTE: `visible` can't be set on the Window root — the parent maps
+    // `hidden` to window show/hide itself (ComponentHandle::hide/show).
+
+    body := Rectangle {
+        background: #f0f0f0;
+
+        // ---------------- top toolbar (toolStrip1, height 25) -------------
+        toolbar := Rectangle {
+            y: 0px;
+            width: 100%;
+            height: 25px;
+            background: #f0f0f0;
+
+            // New... 60x22 — btnNew_Click adds a blank MacroHotkey and opens
+            // the edit dialog.
+            tb-new := LauncherToolButton {
+                x: 2px;
+                y: 2px;
+                width: 60px;
+                height: 21px;
+                text: "New...";
+                icon: @image-url("../../../assets/launcher/Icons/main_btnNew.png");
+                clicked => { root.new-hotkey(); }
+            }
+            // Delete 60x22 — btnDelete_Click ("Are you sure?" confirm).
+            tb-del := LauncherToolButton {
+                x: tb-new.x + tb-new.width + 2px;
+                y: 2px;
+                width: 60px;
+                height: 21px;
+                text: "Delete";
+                icon: @image-url("../../../assets/launcher/Icons/main_btnDelete.png");
+                clicked => { root.delete-request(); }
+            }
+            // separator (6px) — toolStripSeparator1
+            sep1 := Rectangle {
+                x: tb-del.x + tb-del.width + 1px;
+                y: 4px;
+                width: 6px;
+                height: 17px;
+                border-width: 1px;
+                border-color: #c8c8c8;
+            }
+            // Play 49x22 — btnPlay_Click replays the selected hotkey.
+            tb-play := LauncherToolButton {
+                x: sep1.x + sep1.width + 1px;
+                y: 2px;
+                width: 49px;
+                height: 21px;
+                text: "Play";
+                icon: @image-url("../../../assets/launcher/Icons/main_btnPlay.png");
+                clicked => { root.play-request(); }
+            }
+            // separator — toolStripSeparator2
+            sep2 := Rectangle {
+                x: tb-play.x + tb-play.width + 1px;
+                y: 4px;
+                width: 6px;
+                height: 17px;
+                border-width: 1px;
+                border-color: #c8c8c8;
+            }
+            // Settings... 78x22 — toolStripButton1_Click opens SettingsForm.
+            tb-set := LauncherToolButton {
+                x: sep2.x + sep2.width + 1px;
+                y: 2px;
+                width: 78px;
+                height: 21px;
+                text: "Settings...";
+                icon: @image-url("../../../assets/launcher/Icons/main_toolStripButton1.png");
+                clicked => { root.settings-request(); }
+            }
+            // Minimize to tray 113x22 — btnMin_Click sets WindowState.Minimized
+            // -> MainForm_Resize hides the form and shows the NotifyIcon.
+            tb-min := LauncherToolButton {
+                x: tb-set.x + tb-set.width + 1px;
+                y: 2px;
+                width: 113px;
+                height: 21px;
+                text: "Minimize to tray";
+                icon: @image-url("../../../assets/launcher/Icons/main_btnMin.png");
+                clicked => {
+                    root.hidden = true;
+                    root.minimize-to-tray();
+                }
+            }
+        }
+
+        // ------------- lstHotKeys ListView at (0,28) 417x198 ---------------
+        listview := Rectangle {
+            y: 28px;
+            width: root.width;
+            height: 198px;
+            background: white;
+
+            // ---- metrics (mirror command_list.slint) ----
+            private property <length> row-h: 20px;
+            private property <length> header-h: 22px;
+            private property <length> scroll-w: 17px;
+            private property <length> list-w: max(listview.width - listview.scroll-w, 0px);
+            // Fixed column widths from the designer (columnHeader1/2) —
+            // ListViewSorter never resizes them.
+            private property <length> col0-w: 120px;
+            private property <length> col1-w: 270px;
+            private property <length> content-h: root.rows.length * listview.row-h;
+            private property <length> view-h: flick.height;
+            private property <length> max-scroll: max(listview.content-h - listview.view-h, 0px);
+            private property <length> track-h: listview.view-h - 4px;
+            private property <length> thumb-h: max(
+                listview.view-h * listview.view-h / max(listview.content-h, listview.view-h), 24px);
+            private property <length> thumb-range: max(listview.track-h - listview.thumb-h, 0px);
+            private property <length> thumb-y: listview.thumb-range == 0px ? 0px :
+                (-flick.content-y / listview.max-scroll) * listview.thumb-range;
+            private property <length> drag-start-y: 0px;
+            private property <length> drag-start-scroll: 0px;
+
+            // ---- header: "Hotkey" 120 + "Macro" 270, click-sort ------------
+            header := Rectangle {
+                y: 0px;
+                width: listview.list-w;
+                height: listview.header-h;
+                background: white;
+
+                Text {
+                    x: 4px;
+                    y: (parent.height - 12px) / 2;
+                    text: "Hotkey";
+                    font-size: 11px;
+                }
+                Text {
+                    x: listview.col0-w + 4px;
+                    y: (parent.height - 12px) / 2;
+                    text: "Macro";
+                    font-size: 11px;
+                }
+                // Column separator + header underline (grid lines).
+                Rectangle {
+                    x: listview.col0-w;
+                    width: 1px;
+                    height: parent.height;
+                    background: #a0a0a0;
+                }
+                Rectangle {
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: #a0a0a0;
+                }
+                // ColumnClick -> lstHotKeys_ColumnClick -> ListView.Sort().
+                TouchArea {
+                    x: 0px;
+                    width: listview.col0-w;
+                    height: parent.height;
+                    clicked => { root.sort-requested(0); }
+                }
+                TouchArea {
+                    x: listview.col0-w;
+                    width: listview.col1-w;
+                    height: parent.height;
+                    clicked => { root.sort-requested(1); }
+                }
+            }
+
+            // ---- rows ------------------------------------------------------
+            flick := Flickable {
+                y: listview.header-h;
+                width: listview.list-w;
+                height: parent.height - listview.header-h;
+                content-width: listview.list-w;
+                content-height: listview.content-h;
+
+                for row[i] in root.rows : row-view := Rectangle {
+                    y: i * listview.row-h;
+                    width: listview.list-w;
+                    height: listview.row-h;
+                    // FullRowSelect highlight; `playing` rows get the same
+                    // selection tint (extension — C# has no playing state).
+                    background: row.selected ? #0078d7
+                        : (row-ta.has-hover ? #e5f1fb : transparent);
+
+                    // State-image checkbox (CheckBoxes = true). 13x13 box,
+                    // checked = filled + check glyph.
+                    Rectangle {
+                        x: 3px;
+                        y: (parent.height - 13px) / 2;
+                        width: 13px;
+                        height: 13px;
+                        border-width: 1px;
+                        border-color: row.selected ? white : #404040;
+                        background: row.enabled
+                            ? (row.selected ? white : #0078d7)
+                            : (row.selected ? #0078d7 : white);
+
+                        if row.enabled : Path {
+                            width: 9px;
+                            height: 7px;
+                            x: 2px;
+                            y: 3px;
+                            stroke: row.selected ? #0078d7 : #ffffff;
+                            stroke-width: 1.6px;
+                            MoveTo { x: 0; y: 3; }
+                            LineTo { x: 3; y: 6; }
+                            LineTo { x: 9; y: 0; }
+                        }
+                    }
+
+                    // Column 0: hotkey text (Item.Text = TextRepresentation).
+                    Text {
+                        x: 20px;
+                        y: (parent.height - 12px) / 2;
+                        width: max(listview.col0-w - 24px, 0px);
+                        text: row.hotkey;
+                        // `playing` tint: extension status indicator.
+                        color: row.selected ? white
+                            : (row.playing ? #008000 : #000000);
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                    // Column 1: macro path (Item.SubItems[0] = Macropath).
+                    Text {
+                        x: listview.col0-w + 4px;
+                        y: (parent.height - 12px) / 2;
+                        width: max(listview.col1-w - 8px, 0px);
+                        text: row.macro-path;
+                        color: row.selected ? white : #000000;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+
+                    // Grid lines: column separator + row bottom.
+                    Rectangle {
+                        x: listview.col0-w;
+                        width: 1px;
+                        height: parent.height;
+                        background: #d0d0d0;
+                    }
+                    Rectangle {
+                        y: parent.height - 1px;
+                        width: parent.width;
+                        height: 1px;
+                        background: #d0d0d0;
+                    }
+
+                    // Checkbox hit-area: ItemChecked -> IsEnabled setter.
+                    // Declared before row-ta so it wins the click; it also
+                    // reports the selection click like a normal row click.
+                    check-ta := TouchArea {
+                        x: 0px;
+                        y: 0px;
+                        width: 20px;
+                        height: parent.height;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.up
+                                && ev.button == PointerEventButton.left) {
+                                root.row-toggled(i, !row.enabled);
+                                root.selection-changed(i, ev.modifiers.control,
+                                                       ev.modifiers.shift);
+                            }
+                        }
+                    }
+
+                    row-ta := TouchArea {
+                        x: 20px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.up
+                                && ev.button == PointerEventButton.left) {
+                                root.selection-changed(i, ev.modifiers.control,
+                                                       ev.modifiers.shift);
+                            }
+                        }
+                        double-clicked => {
+                            root.edit-requested(i);
+                        }
+                    }
+                }
+            }
+
+            // ---- vertical scrollbar (same pattern as command_list) ---------
+            if listview.content-h > listview.view-h : scroll-track := Rectangle {
+                x: listview.list-w;
+                y: listview.header-h;
+                width: listview.scroll-w;
+                height: listview.view-h;
+                background: #f0f0f0;
+
+                thumb := Rectangle {
+                    width: parent.width;
+                    height: listview.thumb-h;
+                    y: listview.thumb-y + 2px;
+                    background: thumb-ta.pressed || thumb-ta.has-hover
+                        ? #b8b8b8 : #d4d4d4;
+
+                    thumb-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down) {
+                                listview.drag-start-y = thumb-ta.mouse-y;
+                                listview.drag-start-scroll = -flick.content-y;
+                            } else if (ev.kind == PointerEventKind.move
+                                       && thumb-ta.pressed) {
+                                let dy = thumb-ta.mouse-y - listview.drag-start-y;
+                                if (listview.thumb-range > 0px) {
+                                    let scrolled = listview.drag-start-scroll
+                                        + dy * listview.max-scroll / listview.thumb-range;
+                                    flick.content-y = -min(max(scrolled, 0px),
+                                                           listview.max-scroll);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- label1: verbatim designer text at (5,229), anchored bottom ---
+        Text {
+            x: 5px;
+            y: 229px;
+            text: "This tool allows binding saved macros to hotkeys.\nClick \"New hotkey\", then select a macro and you're done.";
+            color: #000000;
+            font-size: 11px;
+            overflow: elide;
+        }
+    }
+}
+

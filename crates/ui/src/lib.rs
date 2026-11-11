@@ -14,6 +14,11 @@
 //   type), so the standalone generated file is wrapped here. `crate::CommandRow`
 //   (the type `MainWindow.command_rows` expects) comes from `main_window.rs`;
 //   `command_list.rs` glue builds those.
+// - `ui/context_menu.slint` exports `ContextMenuItem`/`ContextMenuSubItem`/
+//   `ContextMenuLeaf`, which `main_window.slint` also re-exports (the
+//   `context-menu-items` property type); the standalone generated file is
+//   wrapped here. `crate::ContextMenuItem` (what `MainWindow` expects)
+//   comes from `main_window.rs`; `context_menu.rs` glue builds those.
 // Every other generated file has a unique component namespace and is included
 // at the crate root so `openrecorder_ui::<Component>` resolves directly.
 
@@ -35,7 +40,13 @@ pub mod command_list_widget {
     include!(concat!(env!("OUT_DIR"), "/command_list.rs"));
 }
 
+pub mod context_menu_widget {
+    include!(concat!(env!("OUT_DIR"), "/context_menu.rs"));
+}
+
 include!(concat!(env!("OUT_DIR"), "/main_window.rs"));
+include!(concat!(env!("OUT_DIR"), "/playback_strip.rs"));
+include!(concat!(env!("OUT_DIR"), "/record_strip.rs"));
 include!(concat!(env!("OUT_DIR"), "/edit_dialog_base.rs"));
 include!(concat!(env!("OUT_DIR"), "/edit1_delay.rs"));
 include!(concat!(env!("OUT_DIR"), "/edit1_keyboard.rs"));
@@ -90,8 +101,14 @@ include!(concat!(env!("OUT_DIR"), "/misc_trial.rs"));
 include!(concat!(env!("OUT_DIR"), "/misc_update_fail.rs"));
 include!(concat!(env!("OUT_DIR"), "/misc_update_progress.rs"));
 include!(concat!(env!("OUT_DIR"), "/misc_welcome.rs"));
+include!(concat!(env!("OUT_DIR"), "/launcher_window.rs"));
 
 pub mod command_list;
+pub mod context_menu;
+pub mod edit_flow;
 pub mod hotkey;
 pub mod insert_spec;
+pub mod launcher;
+pub mod launcher_runtime;
 pub mod palette;
+pub mod strips;
