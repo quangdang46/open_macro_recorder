@@ -20,12 +20,35 @@ export component HotkeyControl inherits TextInput {
     in-out property <int> vk-code: 0;
     in-out property <int> modifier-flags: 0;
 
-    out property <string> display-text: "None";
-    out property <string> hotkey-string: "None";
+    out property <string> display-text: {
+        if (root.override-active) {
+            root.override-label
+        } else if (root.vk-code <= 0) {
+            "None"
+        } else {
+            root.format-chord(root.vk-code, root.modifier-flags)
+        }
+    }
+    out property <string> hotkey-string: {
+        if (root.override-active || root.vk-code <= 0) {
+            "None"
+        } else {
+            root.format-chord(root.vk-code, root.modifier-flags)
+        }
+    }
 
     // Internal state -------------------------------------------------------
-    private property <bool> capturing: false;
+    // override-label shows a transient capture-time message ("... + Invalid key"
+    // or "... + None") and only applies while (vk-code, modifier-flags) still
+    // equals the state it was captured with, so programmatic sets of the
+    // public properties automatically fall back to the normal chord display.
     private property <string> override-label: "";
+    private property <int> override-vk: -1;
+    private property <int> override-mods: -1;
+    private property <bool> override-active:
+        root.override-label != ""
+        && root.vk-code == root.override-vk
+        && root.modifier-flags == root.override-mods;
 
     // Public API -----------------------------------------------------------
 
@@ -34,33 +57,15 @@ export component HotkeyControl inherits TextInput {
 
     /// Programmatically set the chord without validation (like C#'s setter).
     public function set-hotkey(vk: int, mods: int) {
-        root.capturing = true;
         root.vk-code = vk;
         root.modifier-flags = mods;
-        root.capturing = false;
         root.override-label = "";
-        root.refresh-display();
     }
 
     /// Reset to "None".
     public function reset() {
         root.set-hotkey(0, 0);
         root.chord-changed(0, 0);
-    }
-
-    // Property-change redraw: programmatic sets skip capture validation,
-    // mirroring C#'s Redraw(bCalledProgramatically: true).
-    changed vk-code => {
-        if (!root.capturing) {
-            root.override-label = "";
-            root.refresh-display();
-        }
-    }
-    changed modifier-flags => {
-        if (!root.capturing) {
-            root.override-label = "";
-            root.refresh-display();
-        }
     }
 
     // Read-only single-line display; `text` shows display-text.
@@ -80,12 +85,9 @@ export component HotkeyControl inherits TextInput {
         }
         if (vk == 8 || vk == 46) {
             // Backspace (VK 8) / Delete (VK 46): reset the chord.
-            root.capturing = true;
             root.vk-code = 0;
             root.modifier-flags = 0;
             root.override-label = "";
-            root.capturing = false;
-            root.refresh-display();
             root.chord-changed(0, 0);
             return accept;
         }
@@ -94,7 +96,6 @@ export component HotkeyControl inherits TextInput {
             return accept;
         }
 
-        root.capturing = true;
         root.modifier-flags = root.mods-flags(event.modifiers, root.allow-win-modifier);
         root.vk-code = vk;
 
@@ -108,7 +109,7 @@ export component HotkeyControl inherits TextInput {
                 if (root.modifier-flags != 0) {
                     // Shift + a key that needs a non-shift modifier: invalid.
                     root.vk-code = 0;
-                    root.override-label = root.mods-prefix(root.modifier-flags) + "Invalid key";
+                    root.set-override(root.mods-prefix(root.modifier-flags) + "Invalid key");
                 } else {
                     // Bare special key: assign default modifiers like the
                     // original (digits get Ctrl+Shift, others Ctrl+Alt).
@@ -123,18 +124,16 @@ export component HotkeyControl inherits TextInput {
                 // AltGr (Ctrl+Alt) + digit is invalid on layouts that use
                 // AltGr for character input.
                 root.vk-code = 0;
-                root.override-label = root.mods-prefix(root.modifier-flags) + "Invalid key";
+                root.set-override(root.mods-prefix(root.modifier-flags) + "Invalid key");
             }
             if (root.vk-code == 16 || root.vk-code == 17 || root.vk-code == 18) {
                 // Pressing a modifier key alone: drop it from the chord but
                 // keep showing the held modifiers like the original.
                 root.vk-code = 0;
-                root.override-label = root.mods-prefix(root.modifier-flags) + "None";
+                root.set-override(root.mods-prefix(root.modifier-flags) + "None");
             }
         }
 
-        root.capturing = false;
-        root.refresh-display();
         root.chord-changed(root.vk-code, root.modifier-flags);
         return accept;
     }
@@ -145,11 +144,8 @@ export component HotkeyControl inherits TextInput {
         if (root.vk-code == 0
             && !event.modifiers.control && !event.modifiers.alt
             && !event.modifiers.shift && !event.modifiers.meta) {
-            root.capturing = true;
             root.modifier-flags = 0;
             root.override-label = "";
-            root.capturing = false;
-            root.refresh-display();
         }
         return reject;
     }
@@ -158,17 +154,11 @@ export component HotkeyControl inherits TextInput {
     // Display helpers
     // ------------------------------------------------------------------
 
-    function refresh-display() {
-        if (root.override-label != "") {
-            root.display-text = root.override-label;
-            root.hotkey-string = "None";
-        } else if (root.vk-code <= 0) {
-            root.display-text = "None";
-            root.hotkey-string = "None";
-        } else {
-            root.display-text = root.format-chord(root.vk-code, root.modifier-flags);
-            root.hotkey-string = root.display-text;
-        }
+    /// Records a transient capture-time label bound to the current state.
+    function set-override(label: string) {
+        root.override-label = label;
+        root.override-vk = root.vk-code;
+        root.override-mods = root.modifier-flags;
     }
 
     /// Packs Slint's KeyboardModifiers into engine flags (Alt=1 Ctrl=2 Shift=4 Win=8).
