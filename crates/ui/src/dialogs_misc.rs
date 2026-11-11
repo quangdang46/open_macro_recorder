@@ -415,6 +415,10 @@ pub struct PromptSpec {
     pub mode: PromptMode,
     /// Empty -> the slint shows "Enter a value:" / title "Enter a value".
     pub prompt_text: String,
+    /// C# `promptForm.Text` override — only `FindCommand` sets it
+    /// ("Find command"); empty -> title follows `prompt_text` like the
+    /// `PromptText` setter does (`lblPrompt.Text` + `this.Text`).
+    pub window_title: String,
     pub ok_button_text: String,
     pub min_value: i32,
     pub max_value: i32,
@@ -428,6 +432,7 @@ impl PromptSpec {
         Self {
             mode,
             prompt_text: String::new(),
+            window_title: String::new(),
             ok_button_text: PROMPT_DEFAULT_OK_TEXT.to_string(),
             min_value: PROMPT_DEFAULT_MIN,
             max_value: PROMPT_DEFAULT_MAX,
@@ -438,11 +443,13 @@ impl PromptSpec {
 
     // ---- verbatim call sites -------------------------------------------
 
-    /// `MainForm.FindCommand` — string mode.
+    /// `MainForm.FindCommand` — string mode; the only caller that sets
+    /// `promptForm.Text = "Find command"` after `PromptText`.
     pub fn for_find() -> Self {
         Self {
             mode: PromptMode::String,
             prompt_text: "Enter label, filename, window-title, coordinates, anything".to_string(),
+            window_title: "Find command".to_string(),
             ..Self::new(PromptMode::String)
         }
     }
@@ -516,6 +523,7 @@ pub fn prompt_spec_from_form(form: &PromptForm) -> PromptSpec {
     PromptSpec {
         mode: PromptMode::from_i32(form.get_mode()),
         prompt_text: form.get_prompt_text().to_string(),
+        window_title: form.get_window_title().to_string(),
         ok_button_text: form.get_ok_button_text().to_string(),
         min_value: form.get_min_value(),
         max_value: form.get_max_value(),
@@ -529,6 +537,7 @@ pub fn prompt_spec_from_form(form: &PromptForm) -> PromptSpec {
 pub fn apply_prompt_spec_to_form(spec: &PromptSpec, form: &PromptForm) {
     form.set_mode(spec.mode.to_i32());
     form.set_prompt_text(spec.prompt_text.as_str().into());
+    form.set_window_title(spec.window_title.as_str().into());
     form.set_ok_button_text(spec.ok_button_text.as_str().into());
     form.set_min_value(spec.min_value);
     form.set_max_value(spec.max_value);
@@ -1584,6 +1593,11 @@ mod tests {
             find.prompt_text,
             "Enter label, filename, window-title, coordinates, anything"
         );
+        // FindCommand is the only caller setting promptForm.Text.
+        assert_eq!(find.window_title, "Find command");
+        // Other prompts leave the title tracking PromptText (C# setter
+        // writes both lblPrompt.Text and this.Text).
+        assert!(PromptSpec::for_bulk_coord_delta(true).window_title.is_empty());
         let bulk = PromptSpec::for_bulk_coord_delta(true);
         assert_eq!(bulk.mode, PromptMode::Integer);
         assert_eq!(bulk.min_value, -2000);

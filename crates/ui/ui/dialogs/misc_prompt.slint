@@ -10,8 +10,11 @@ export component PromptForm inherits Window {
     height: 120px;
     default-font-size: 11px;
     background: #f0f0f0;
-    // PromptText sets both the label and the window title in C#.
-    title: root.prompt-text == "" ? "Enter a value" : root.prompt-text;
+    // PromptText sets both the label and the window title in C#; an
+    // explicit window-title wins (FindCommand sets Text="Find command").
+    in-out property <string> window-title: "";
+    title: root.window-title != "" ? root.window-title
+        : (root.prompt-text == "" ? "Enter a value" : root.prompt-text);
 
     // PromptMode: 0 = Integer, 1 = String, 2 = StringMultiLine.
     in-out property <int> mode: 0;
