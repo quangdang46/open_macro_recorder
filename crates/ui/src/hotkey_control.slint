@@ -112,9 +112,12 @@ export component HotkeyControl inherits TextInput {
                     root.set-override(root.mods-prefix(root.modifier-flags) + "Invalid key");
                 } else {
                     // Bare special key: assign default modifiers like the
-                    // original (digits get Ctrl+Shift, others Ctrl+Alt).
+                    // original. C# Redraw: keys NOT in needNonAltGrModifier
+                    // (i.e. non-digits) get Keys 393216 = Ctrl+Alt; digits
+                    // get 327680 = Shift+Alt. (Both the recorder and the
+                    // launcher HotkeyControl share this identical code.)
                     if (root.need-non-altgr(vk)) {
-                        root.modifier-flags = 6;   // Shift+Ctrl
+                        root.modifier-flags = 5;   // Shift+Alt
                     } else {
                         root.modifier-flags = 3;   // Alt+Ctrl
                     }

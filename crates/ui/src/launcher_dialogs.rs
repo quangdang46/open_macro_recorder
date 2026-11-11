@@ -1,0 +1,567 @@
+//! Glue for the launcher's `EditHotkeyForm` and `SettingsForm`
+//! (`ui/dialogs/launcher_edit_hotkey.slint`,
+//! `ui/dialogs/launcher_settings.slint`) — ports of
+//! `EditHotkeyForm.cs` / `SettingsForm.cs` + `Settings.cs` from
+//! reference-design `MacroLauncher.WinForms`.
+//!
+//! C# compatibility notes:
+//! - `EditHotkeyForm.btnOK_Click`: `tbPath.Text.Trim() == "" ||
+//!   !File.Exists(tbPath.Text)` -> `MessageBox.Show("Please enter a
+//!   valid path.")`, `_preventClosing = true`, `_tbPath.Focus()` and the
+//!   form stays open. NOTE `File.Exists` sees the UNtrimmed text — only
+//!   the emptiness check trims (see [`macro_path_valid`]). On success the
+//!   form writes `Macropath`/`KeyCode`/`Modifiers` back onto the
+//!   `MacroHotkey`; `IsEnabled` is NOT touched by the dialog.
+//! - `EditHotkeyForm_Load` assigns `HotkeyModifiersNative`, whose setter
+//!   maps only Control/Alt/Shift — a stored Win bit is dropped when the
+//!   dialog loads (and again on OK). [`HotkeyDraft::from_entry`] masks
+//!   `modifier & 0x07` to match.
+//! - `MacroHotkey.OpenForEditing` wraps the dialog in
+//!   `UnregisterAllHotkeys`/`RegisterAllHotkeys`; [`commit_edit`] goes
+//!   through [`LauncherRuntime::update_entry`], which re-arms only the
+//!   edited chord — equivalent because no other entry changed.
+//! - `btnBrowse_Click`: `OpenFileDialog.InitialDirectory =
+//!   Path.GetDirectoryName(tbPath.Text)` when non-empty; filter
+//!   `"Macro files|*.mcr"`, `DefaultExt = "*.mcr"`. The picker itself is
+//!   host-side (`browse()` callback) — `rfd` is not a `ui` dependency.
+//! - `SettingsForm` edits five values: `AutoStart` + `StartMinimized`
+//!   (launcher-only) and `AbortPlayKey`/`AbortPlayKeyMod`/`HidePlayWnd`
+//!   (shared engine `Settings`, delegated in C# too).
+//!
+//! internal notes:
+//! - `Settings.AutoStart` writes `HKCU\...\CurrentVersion\Run`
+//!   ("OpenMacroRecorder Hotkey Macro Launcher") in C#. There is no portable
+//!   autostart equivalent, so the flag persists in
+//!   `<config>/OpenMacroRecorder/launcher_settings.json`
+//!   ([`LauncherSettingsStore`]); actually registering at login remains
+//!   out of scope (the C# registry write is only half the mechanism —
+//!   Windows reads the Run key).
+//! - `AbortPlayKey`/`AbortPlayKeyMod`/`HidePlayWnd` persist through
+//!   `settings_store` (`settings.json`), but [`LauncherRuntime`] does not
+//!   expose its live engine `Settings`, so a running launcher picks the
+//!   new values up on next start. Same for `StartMinimized` (already
+//!   runtime-backed via [`LauncherRuntime::set_start_minimized`]).
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use openrecorder_engine::primitives::HotkeyModifiers;
+use openrecorder_engine::settings::Settings;
+use openrecorder_engine::settings_store::{self, config_dir};
+
+use crate::launcher::{HotkeyEntry, LauncherStore};
+use crate::launcher_runtime::LauncherRuntime;
+use crate::{LauncherEditHotkeyForm, LauncherSettingsForm};
+
+// ---------------- EditHotkeyForm ------------------------------------------
+
+/// Verbatim `MessageBox.Show` text from `EditHotkeyForm.btnOK_Click`.
+pub const INVALID_PATH_MESSAGE: &str = "Please enter a valid path.";
+
+/// `OpenFileDialog.Filter` — kept for the host's file picker.
+pub const MACRO_FILE_FILTER: &str = "Macro files|*.mcr";
+/// `OpenFileDialog.DefaultExt`.
+pub const MACRO_FILE_DEFAULT_EXT: &str = "*.mcr";
+
+/// The three fields `EditHotkeyForm` edits, as plain Rust state. Mirrors
+/// the form's `path-text` / `hotkey-vk` / `hotkey-mods` properties so the
+/// logic is testable without a Slint runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HotkeyDraft {
+    /// `tbPath.Text` — the `.mcr` path verbatim (may be relative).
+    pub path: String,
+    /// `hotkeyControl1.Hotkey` — Windows VK code, 0 = "None".
+    pub vk: i32,
+    /// `hotkeyControl1.HotkeyModifiersNative` — Alt=1 Ctrl=2 Shift=4.
+    /// Never contains Win (the launcher's native modifiers drop it).
+    pub modifier: i32,
+}
+
+/// Bits the launcher `HotkeyModifiersNative` can represent (Alt|Ctrl|Shift;
+/// Win=8 is dropped by both the control's getter and its native setter).
+const LAUNCHER_MOD_MASK: i32 = 0x07;
+
+impl HotkeyDraft {
+    /// `EditHotkeyForm_Load`: seed the form from a `MacroHotkey`. The Win
+    /// bit is masked off like the C# `HotkeyModifiersNative` setter.
+    pub fn from_entry(entry: &HotkeyEntry) -> Self {
+        Self {
+            path: entry.path.clone(),
+            vk: entry.vk,
+            modifier: entry.modifier & LAUNCHER_MOD_MASK,
+        }
+    }
+
+    /// Read the current form field values (call on `ok()`).
+    pub fn from_form(form: &LauncherEditHotkeyForm) -> Self {
+        Self {
+            path: form.get_path_text().to_string(),
+            vk: form.get_hotkey_vk(),
+            modifier: form.get_hotkey_mods(),
+        }
+    }
+
+    /// `EditHotkeyForm_Load` equivalent — push a draft into the form.
+    pub fn apply_to_form(&self, form: &LauncherEditHotkeyForm) {
+        form.set_path_text(self.path.as_str().into());
+        form.set_hotkey_vk(self.vk);
+        form.set_hotkey_mods(self.modifier);
+    }
+
+    /// `EditHotkeyForm_Load` for a whole entry.
+    pub fn load_entry(entry: &HotkeyEntry, form: &LauncherEditHotkeyForm) {
+        Self::from_entry(entry).apply_to_form(form);
+    }
+
+    /// `btnOK_Click` validation + write-back. Returns
+    /// [`INVALID_PATH_MESSAGE`] (the verbatim MessageBox text) when the
+    /// path is blank or the file does not exist — the caller keeps the
+    /// dialog open and calls `form.focus_path()` like `_tbPath.Focus()`.
+    /// On success writes `Macropath`/`KeyCode`/`Modifiers` onto `entry`
+    /// (`IsEnabled` untouched, exactly like C#).
+    pub fn commit(&self, entry: &mut HotkeyEntry) -> Result<(), &'static str> {
+        if !macro_path_valid(&self.path) {
+            return Err(INVALID_PATH_MESSAGE);
+        }
+        entry.path = self.path.clone();
+        entry.vk = self.vk;
+        entry.modifier = self.modifier & LAUNCHER_MOD_MASK;
+        Ok(())
+    }
+}
+
+/// `tbPath.Text.Trim() == "" || !File.Exists(tbPath.Text)` — note the
+/// `File.Exists` check sees the UNtrimmed text in C#, so a path with
+/// stray whitespace fails even when the trimmed name exists.
+pub fn macro_path_valid(path: &str) -> bool {
+    !path.trim().is_empty() && Path::new(path).is_file()
+}
+
+/// `btnBrowse_Click`: `OpenFileDialog.InitialDirectory =
+/// Path.GetDirectoryName(tbPath.Text)` when the text is non-empty.
+/// Returns the directory to seed the host's picker, or `None` for the
+/// picker default (C# passes "" -> default location). Path separators
+/// are platform-native, matching `File.Exists`/`Path::is_file`.
+pub fn browse_initial_dir(path: &str) -> Option<PathBuf> {
+    if path.is_empty() {
+        return None;
+    }
+    Path::new(path)
+        .parent()
+        .map(Path::to_path_buf)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// `MacroHotkey.OpenForEditing` OK path end-to-end: validate the draft,
+/// then [`LauncherRuntime::update_entry`] (which unregisters the old
+/// chord and registers the new one — equivalent to C#'s
+/// UnregisterAll/RegisterAll around a single changed entry). Returns the
+/// validation error without touching the store, like a cancelled dialog.
+pub fn commit_edit(
+    runtime: &LauncherRuntime,
+    index: usize,
+    draft: &HotkeyDraft,
+) -> Result<(), &'static str> {
+    let mut entry = match runtime.entries().get(index) {
+        Some(entry) => entry.clone(),
+        None => return Ok(()),
+    };
+    draft.commit(&mut entry)?;
+    runtime.update_entry(index, entry);
+    Ok(())
+}
+
+// ---------------- SettingsForm ----------------------------------------------
+
+/// The five values `SettingsForm` edits, as plain Rust state (mirrors the
+/// form's `auto-start`/`start-minimized`/`hide-play-wnd`/`abort-vk`/
+/// `abort-mods` properties).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LauncherSettingsDraft {
+    /// `Settings.AutoStart` — launcher-only (see [`LauncherSettingsStore`]).
+    pub auto_start: bool,
+    /// `Settings.StartMinimized` — `StartLauncherMinimized`, default true.
+    pub start_minimized: bool,
+    /// `Settings.HidePlayWnd` — shared engine setting.
+    pub hide_play_wnd: bool,
+    /// `Settings.AbortPlayKey` — Windows VK code (0 = "None").
+    pub abort_play_key: i32,
+    /// `Settings.AbortPlayKeyMod` — engine `HotkeyModifiers` flags
+    /// (Alt=1 Ctrl=2 Shift=4 Win=8); the launcher control never yields Win.
+    pub abort_play_key_mod: i32,
+}
+
+impl Default for LauncherSettingsDraft {
+    /// `SettingsForm` field defaults before `SettingsForm_Load`: checkboxes
+    /// unchecked except `start_minimized` isn't a C# field default — the
+    /// real defaults come from [`settings_draft`]. This impl only exists so
+    /// the struct can be built piecemeal; prefer [`settings_draft`].
+    fn default() -> Self {
+        Self {
+            auto_start: false,
+            start_minimized: true, // C# StartLauncherMinimized registry default
+            hide_play_wnd: false,
+            abort_play_key: 0,
+            abort_play_key_mod: 0,
+        }
+    }
+}
+
+/// `SettingsForm_Load`: gather the five values from their canonical stores
+/// — launcher `StartMinimized` from [`LauncherStore`], the shared engine
+/// trio from [`Settings`] (already Win-masked like the C#
+/// `HotkeyModifiersNative` setter) and `AutoStart` from
+/// [`LauncherSettingsStore`].
+pub fn settings_draft(
+    store: &LauncherStore,
+    settings: &Settings,
+    auto_start: bool,
+) -> LauncherSettingsDraft {
+    LauncherSettingsDraft {
+        auto_start,
+        start_minimized: store.start_minimized,
+        hide_play_wnd: settings.hide_play_wnd,
+        abort_play_key: settings.abort_play_key,
+        // HotkeyModifiersNative drops the Win bit on load.
+        abort_play_key_mod: (i32::from(settings.abort_play_key_mod.0) & LAUNCHER_MOD_MASK),
+    }
+}
+
+/// `SettingsForm_Load` straight from the runtime's persisted launcher
+/// store + the on-disk engine settings (see module docs for why the live
+/// engine settings aren't reachable through `LauncherRuntime`).
+pub fn settings_draft_for_runtime(runtime: &LauncherRuntime) -> LauncherSettingsDraft {
+    settings_draft(
+        &runtime.store(),
+        &settings_store::load_settings(),
+        load_launcher_settings().auto_start,
+    )
+}
+
+/// Read the current form field values (call on `ok()`).
+pub fn settings_draft_from_form(form: &LauncherSettingsForm) -> LauncherSettingsDraft {
+    LauncherSettingsDraft {
+        auto_start: form.get_auto_start(),
+        start_minimized: form.get_start_minimized(),
+        hide_play_wnd: form.get_hide_play_wnd(),
+        abort_play_key: form.get_abort_vk(),
+        abort_play_key_mod: form.get_abort_mods(),
+    }
+}
+
+/// Push a draft into the form (`SettingsForm_Load` write side).
+pub fn apply_settings_draft_to_form(draft: &LauncherSettingsDraft, form: &LauncherSettingsForm) {
+    form.set_auto_start(draft.auto_start);
+    form.set_start_minimized(draft.start_minimized);
+    form.set_hide_play_wnd(draft.hide_play_wnd);
+    form.set_abort_vk(draft.abort_play_key);
+    form.set_abort_mods(draft.abort_play_key_mod);
+}
+
+/// `btnOk_Click` write side, in-memory: mutate the three stores exactly
+/// like the C# setters (`Settings.AutoStart`, `Settings.StartMinimized`,
+/// `Settings.AbortPlayKey(+Mod)`, `Settings.HidePlayWnd`). The Win bit is
+/// masked off `abort_play_key_mod` because the launcher
+/// `HotkeyModifiersNative` getter can't represent it.
+pub fn apply_settings_draft(
+    store: &mut LauncherStore,
+    settings: &mut Settings,
+    auto_start: &mut LauncherSettingsStore,
+    draft: &LauncherSettingsDraft,
+) {
+    auto_start.auto_start = draft.auto_start;
+    store.start_minimized = draft.start_minimized;
+    settings.abort_play_key = draft.abort_play_key;
+    settings.abort_play_key_mod =
+        HotkeyModifiers((draft.abort_play_key_mod & LAUNCHER_MOD_MASK) as u8);
+    settings.hide_play_wnd = draft.hide_play_wnd;
+}
+
+/// `btnOk_Click` end-to-end: persist all five values. Writes
+/// `launcher_settings.json` (AutoStart), `launcher.json` via the runtime
+/// (StartMinimized) and `settings.json` (the shared engine trio) — the
+/// same stores [`settings_draft_for_runtime`] reads. Returns the first
+/// I/O error (the C# registry setters swallow errors; we surface them
+/// like `settings_store::save_settings`).
+///
+/// NOTE: the engine trio lands on disk but the running
+/// [`LauncherRuntime`]'s playback engine keeps its in-memory `Settings`
+/// until restart — `LauncherRuntime` exposes no settings setter (see
+/// module internal notes).
+pub fn commit_settings(
+    runtime: &LauncherRuntime,
+    draft: &LauncherSettingsDraft,
+) -> io::Result<()> {
+    save_launcher_settings(&LauncherSettingsStore {
+        auto_start: draft.auto_start,
+    })?;
+    runtime.set_start_minimized(draft.start_minimized);
+    runtime.save()?;
+    let mut settings = settings_store::load_settings();
+    settings.abort_play_key = draft.abort_play_key;
+    settings.abort_play_key_mod =
+        HotkeyModifiers((draft.abort_play_key_mod & LAUNCHER_MOD_MASK) as u8);
+    settings.hide_play_wnd = draft.hide_play_wnd;
+    settings_store::save_settings(&settings)
+}
+
+// ---------------- launcher-only settings store -------------------------------
+
+const LAUNCHER_SETTINGS_FILE: &str = "launcher_settings.json";
+
+/// Launcher-only persisted settings — currently just `AutoStart`. Kept
+/// out of [`LauncherStore`] (owned by `launcher.rs`, shared with the
+/// window bead) and out of the engine [`Settings`] (which is the
+/// recorder's store). JSON field names use PascalCase like the other
+/// stores.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct LauncherSettingsStore {
+    /// C# `Settings.AutoStart` — true when the `...\CurrentVersion\Run`
+    /// value "OpenMacroRecorder Hotkey Macro Launcher" exists. Default false.
+    pub auto_start: bool,
+}
+
+impl Default for LauncherSettingsStore {
+    fn default() -> Self {
+        Self { auto_start: false }
+    }
+}
+
+/// `<config>/OpenMacroRecorder/launcher_settings.json`.
+pub fn launcher_settings_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join(LAUNCHER_SETTINGS_FILE))
+}
+
+/// Load from the platform path; missing/unreadable/corrupt -> default
+/// (same fallbacks as [`LauncherStore::load`]).
+pub fn load_launcher_settings() -> LauncherSettingsStore {
+    match launcher_settings_path() {
+        Some(path) => load_launcher_settings_from(&path),
+        None => LauncherSettingsStore::default(),
+    }
+}
+
+pub fn load_launcher_settings_from(path: &Path) -> LauncherSettingsStore {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str::<LauncherSettingsStore>(&text)
+            .unwrap_or_default(),
+        Err(_) => LauncherSettingsStore::default(),
+    }
+}
+
+/// Write to the platform path, creating the config dir.
+pub fn save_launcher_settings(store: &LauncherSettingsStore) -> io::Result<()> {
+    match launcher_settings_path() {
+        Some(path) => save_launcher_settings_to(&path, store),
+        None => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no platform config directory",
+        )),
+    }
+}
+
+pub fn save_launcher_settings_to(path: &Path, store: &LauncherSettingsStore) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let json = serde_json::to_string_pretty(store)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    fs::write(path, json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hotkey::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
+    use crate::launcher::MAX_HOTKEYS;
+    use openrecorder_engine::backends::MockHost;
+    use std::sync::Arc;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("launcher-dlg-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn entry() -> HotkeyEntry {
+        HotkeyEntry {
+            vk: 0x58,
+            modifier: MOD_CTRL | MOD_ALT,
+            path: String::new(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn draft_roundtrip_masks_win_bit() {
+        // HotkeyModifiersNative setter/getter drop Win (bit 8).
+        let mut e = entry();
+        e.modifier = MOD_CTRL | MOD_WIN;
+        let draft = HotkeyDraft::from_entry(&e);
+        assert_eq!(draft.modifier, MOD_CTRL);
+        assert_eq!(draft.vk, 0x58);
+
+        // commit writes the masked modifier back.
+        let mut target = HotkeyEntry::default();
+        target.enabled = false; // untouched by the dialog
+        let d = HotkeyDraft { path: String::new(), vk: 0x59, modifier: MOD_SHIFT | MOD_WIN };
+        // path invalid -> commit fails before writing anything
+        assert!(d.commit(&mut target).is_err());
+        assert_eq!(target.vk, 0);
+        assert_eq!(target.enabled, false);
+    }
+
+    #[test]
+    fn ok_validation_matches_cs() {
+        let dir = temp_dir("valid");
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "Keyboard : A : KeyDown\n").unwrap();
+        let good = mcr.to_string_lossy().to_string();
+
+        let mut e = entry();
+        // blank / whitespace-only -> invalid (trim check)
+        for bad in ["", "   ", "\t\n"] {
+            let d = HotkeyDraft { path: bad.into(), vk: 1, modifier: 0 };
+            assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
+        }
+        // nonexistent -> invalid
+        let d = HotkeyDraft { path: dir.join("nope.mcr").to_string_lossy().into(), vk: 1, modifier: 0 };
+        assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
+        // directory is not a file (File.Exists == false for dirs)
+        let d = HotkeyDraft { path: dir.to_string_lossy().into(), vk: 1, modifier: 0 };
+        assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
+        // trailing whitespace: trim passes but File.Exists(untrimmed) fails
+        let d = HotkeyDraft { path: format!("{good} "), vk: 1, modifier: 0 };
+        assert_eq!(d.commit(&mut e), Err(INVALID_PATH_MESSAGE));
+
+        // valid path commits path/vk/modifier, keeps enabled
+        let d = HotkeyDraft { path: good.clone(), vk: 0x59, modifier: MOD_SHIFT | MOD_WIN };
+        e.enabled = false;
+        assert_eq!(d.commit(&mut e), Ok(()));
+        assert_eq!(e.path, good);
+        assert_eq!(e.vk, 0x59);
+        assert_eq!(e.modifier, MOD_SHIFT); // Win dropped
+        assert!(!e.enabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macro_path_valid_helper() {
+        let dir = temp_dir("helper");
+        let f = dir.join("a.mcr");
+        fs::write(&f, "x").unwrap();
+        let p = f.to_string_lossy().to_string();
+        assert!(macro_path_valid(&p));
+        assert!(!macro_path_valid("  "));
+        assert!(!macro_path_valid(&format!("{p} ")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browse_initial_dir_matches_getdirectoryname() {
+        assert_eq!(browse_initial_dir(""), None);
+        assert_eq!(browse_initial_dir("file.mcr"), None);
+        assert_eq!(
+            browse_initial_dir("/tmp/macros/a.mcr"),
+            Some(PathBuf::from("/tmp/macros"))
+        );
+        // NOTE: separator semantics are platform-native like
+        // `File.Exists` — a Windows-style "C:\macros\a.mcr" only yields a
+        // parent on Windows (on Unix the whole string is one component).
+    }
+
+    #[test]
+    fn commit_edit_updates_runtime_entry() {
+        let dir = temp_dir("commit");
+        let mcr = dir.join("ok.mcr");
+        fs::write(&mcr, "Keyboard : A : KeyDown\n").unwrap();
+
+        let mut platform = MockHost::new();
+        platform.hotkey_registration_ok = true;
+        let host = Arc::new(platform);
+        let runtime = LauncherRuntime::with_hosts(
+            LauncherStore { entries: vec![entry()], start_minimized: true },
+            host,
+            Box::new(MockHost::new()),
+            Settings::default(),
+        );
+
+        let draft = HotkeyDraft {
+            path: mcr.to_string_lossy().into(),
+            vk: 0x59,
+            modifier: MOD_CTRL,
+        };
+        assert_eq!(commit_edit(&runtime, 0, &draft), Ok(()));
+        let entries = runtime.entries();
+        assert_eq!(entries[0].vk, 0x59);
+        assert_eq!(entries[0].modifier, MOD_CTRL);
+        assert!(entries[0].path.ends_with("ok.mcr"));
+
+        // invalid draft leaves the store untouched
+        let bad = HotkeyDraft { path: "".into(), vk: 0x5A, modifier: 0 };
+        assert_eq!(commit_edit(&runtime, 0, &bad), Err(INVALID_PATH_MESSAGE));
+        assert_eq!(runtime.entries()[0].vk, 0x59);
+        // out-of-range index is a no-op like a missing ListViewItem
+        assert_eq!(commit_edit(&runtime, 99, &draft), Ok(()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_draft_and_apply_roundtrip() {
+        let mut store = LauncherStore { entries: Vec::new(), start_minimized: false };
+        let mut settings = Settings::default();
+        settings.hide_play_wnd = true;
+        settings.abort_play_key = 0x51;
+        settings.abort_play_key_mod = HotkeyModifiers::CONTROL | HotkeyModifiers::WIN;
+
+        let draft = settings_draft(&store, &settings, true);
+        assert!(draft.auto_start);
+        assert!(!draft.start_minimized);
+        assert!(draft.hide_play_wnd);
+        assert_eq!(draft.abort_play_key, 0x51);
+        assert_eq!(draft.abort_play_key_mod, MOD_CTRL); // Win masked on load
+
+        // btnOk_Click write side
+        let mut auto = LauncherSettingsStore::default();
+        let draft2 = LauncherSettingsDraft {
+            auto_start: false,
+            start_minimized: true,
+            hide_play_wnd: false,
+            abort_play_key: 0x70,
+            abort_play_key_mod: MOD_ALT | MOD_SHIFT | MOD_WIN, // Win dropped
+        };
+        apply_settings_draft(&mut store, &mut settings, &mut auto, &draft2);
+        assert!(!auto.auto_start);
+        assert!(store.start_minimized);
+        assert!(!settings.hide_play_wnd);
+        assert_eq!(settings.abort_play_key, 0x70);
+        assert_eq!(settings.abort_play_key_mod, HotkeyModifiers::ALT | HotkeyModifiers::SHIFT);
+        assert_eq!(store.entries.len(), 0);
+        assert!(store.entries.len() <= MAX_HOTKEYS);
+    }
+
+    #[test]
+    fn launcher_settings_store_roundtrip() {
+        let dir = temp_dir("store");
+        let path = dir.join("launcher_settings.json");
+        let mut store = LauncherSettingsStore::default();
+        assert!(!store.auto_start);
+        store.auto_start = true;
+        save_launcher_settings_to(&path, &store).unwrap();
+        assert_eq!(load_launcher_settings_from(&path), store);
+
+        // missing + corrupt fall back to default (auto_start = false)
+        assert_eq!(
+            load_launcher_settings_from(&dir.join("nope.json")),
+            LauncherSettingsStore::default()
+        );
+        fs::write(&path, "{bad").unwrap();
+        assert_eq!(load_launcher_settings_from(&path), LauncherSettingsStore::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

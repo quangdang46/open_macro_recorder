@@ -456,7 +456,7 @@ impl MacroCommand for WaitForCursorCommand {
     }
 
     fn item_color(&self) -> ItemColor {
-        ItemColor::Gray
+        ItemColor::Red
     }
 }
 
@@ -892,7 +892,9 @@ mod tests {
 
     #[test]
     fn item_colors_match_csharp() {
-        assert_eq!(WaitForCursorCommand::new().item_color(), ItemColor::Gray);
+        // C# WaitForCursorCommand has no ItemColor override -> default Red
+        // (only DelayCommand is Gray, Mouse green, Keyboard blue).
+        assert_eq!(WaitForCursorCommand::new().item_color(), ItemColor::Red);
         assert_eq!(RepeatCommand::new().item_color(), ItemColor::Red);
         assert_eq!(WaitForUserCommand::new().item_color(), ItemColor::Red);
         assert_eq!(WaitForWindowCommand::new().item_color(), ItemColor::Red);

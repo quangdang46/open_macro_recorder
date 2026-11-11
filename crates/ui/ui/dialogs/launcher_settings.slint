@@ -1,0 +1,107 @@
+// LauncherSettingsForm — port of the launcher's SettingsForm.cs
+// (reference-design `MacroLauncher.WinForms`, designer layout preserved):
+// FixedDialog ClientSize 306x270, Form.Text "Settings",
+// StartPosition=CenterParent, no min/max box.
+//
+// Layout (designer InitializeComponent, WinForms client coords 1:1):
+//   cbAutoStart      "Auto start Macro Launcher with Windows" @12,35  (TabIndex 0)
+//   cbStartMinimized "Start minimized"                        @12,70  (TabIndex 1)
+//   cbHidePlayWnd    "Hide the blue \"Playing\" box"           @12,104 (TabIndex 2)
+//   label1           "Abort playback hotkey:"                 @9,149  (TabIndex 2)
+//   hkControl        HotkeyControl                             @12,165 282x20 (TabIndex 3)
+//   btnOk            "OK"                                      @138,235 75x23 (TabIndex 4, AcceptButton)
+//   btnCancel        "Cancel"                                  @219,235 75x23 (TabIndex 5, CancelButton)
+//
+// SettingsForm_Load reads Settings.AutoStart / StartMinimized /
+// AbortPlayKey(+Mod) / HidePlayWnd; btnOk_Click writes them all back.
+// AbortPlayKey/Mod + HidePlayWnd are shared engine settings (the C# port
+// delegates to MacroRecorder.Settings); AutoStart + StartMinimized are
+// launcher-only. Persistence lives in `crate::launcher_dialogs`.
+//
+// internal notes:
+//   * AcceptButton/CancelButton (Enter/Esc) have no Slint equivalent.
+//   * The launcher HotkeyControl maps only Ctrl/Alt/Shift ->
+//     `allow-win-modifier: false` (HotkeyModifiersNative drops Win).
+
+import { DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
+import { HotkeyControl } from "../../src/hotkey_control.slint";
+
+export component LauncherSettingsForm inherits Window {
+    width: 306px;
+    height: 270px;
+    default-font-size: 11px;
+    background: #f0f0f0;
+    title: "Settings";
+
+    // ---- field state ------------------------------------------------------
+    in-out property <bool> auto-start: false;
+    in-out property <bool> start-minimized: true;  // C# registry default true
+    in-out property <bool> hide-play-wnd: false;
+    in-out property <int> abort-vk: 0;
+    in-out property <int> abort-mods: 0;
+
+    // ---- callbacks --------------------------------------------------------
+    callback ok();      // btnOk -> Rust persists all five values
+    callback cancel();  // btnCancel
+
+    // cbAutoStart @12,35 — "Auto start Macro Launcher with Windows"
+    DlgCheckBox {
+        x: 12px;
+        y: 35px;
+        text: "Auto start Macro Launcher with Windows";
+        checked <=> root.auto-start;
+    }
+
+    // cbStartMinimized @12,70 — "Start minimized"
+    DlgCheckBox {
+        x: 12px;
+        y: 70px;
+        text: "Start minimized";
+        checked <=> root.start-minimized;
+    }
+
+    // cbHidePlayWnd @12,104 — verbatim escaped quotes
+    DlgCheckBox {
+        x: 12px;
+        y: 104px;
+        text: "Hide the blue \"Playing\" box";
+        checked <=> root.hide-play-wnd;
+    }
+
+    // label1 "Abort playback hotkey:" @9,149
+    Text {
+        x: 9px;
+        y: 149px;
+        text: "Abort playback hotkey:";
+        color: #000000;
+    }
+
+    // hkControl @12,165 282x20 — launcher variant (no Win modifier).
+    HotkeyControl {
+        x: 12px;
+        y: 165px;
+        width: 282px;
+        height: 20px;
+        allow-win-modifier: false;
+        vk-code <=> root.abort-vk;
+        modifier-flags <=> root.abort-mods;
+    }
+
+    // btnOk @138,235 75x23 — AcceptButton in C#.
+    DlgButton {
+        x: 138px;
+        y: 235px;
+        width: 75px;
+        text: "OK";
+        clicked => { root.ok(); }
+    }
+
+    // btnCancel @219,235 75x23 — CancelButton in C#.
+    DlgButton {
+        x: 219px;
+        y: 235px;
+        width: 75px;
+        text: "Cancel";
+        clicked => { root.cancel(); }
+    }
+}

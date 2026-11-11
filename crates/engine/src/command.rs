@@ -201,12 +201,12 @@ pub trait MacroCommand: Send {
         CommandKind::Other
     }
 
-    /// True for the five screen-scanning commands the C# playback engine
+    /// True for the four screen-scanning commands the C# playback engine
     /// detects by concrete type for the 300ms first-screen-command delay
     /// (`FindPixelCommand`, `FindImageCommand`, `IfPixelColorCommand`,
-    /// `IfPixelFoundCommand`, `IfImageCommand`). Kept separate from `kind()`
-    /// because the IF commands all report `CommandKind::If` for flow
-    /// bookkeeping.
+    /// `IfImageCommand` — `IfPixelFoundCommand` is NOT in the C# list).
+    /// Kept separate from `kind()` because the IF commands all report
+    /// `CommandKind::If` for flow bookkeeping.
     fn screen_search(&self) -> bool {
         false
     }

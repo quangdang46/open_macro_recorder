@@ -102,6 +102,8 @@ include!(concat!(env!("OUT_DIR"), "/misc_update_fail.rs"));
 include!(concat!(env!("OUT_DIR"), "/misc_update_progress.rs"));
 include!(concat!(env!("OUT_DIR"), "/misc_welcome.rs"));
 include!(concat!(env!("OUT_DIR"), "/launcher_window.rs"));
+include!(concat!(env!("OUT_DIR"), "/launcher_edit_hotkey.rs"));
+include!(concat!(env!("OUT_DIR"), "/launcher_settings.rs"));
 
 pub mod command_list;
 pub mod context_menu;
@@ -109,6 +111,8 @@ pub mod edit_flow;
 pub mod hotkey;
 pub mod insert_spec;
 pub mod launcher;
+pub mod launcher_dialogs;
 pub mod launcher_runtime;
 pub mod palette;
+pub mod record_play;
 pub mod strips;

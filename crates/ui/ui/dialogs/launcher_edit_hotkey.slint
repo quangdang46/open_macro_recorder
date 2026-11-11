@@ -1,0 +1,115 @@
+// LauncherEditHotkeyForm — port of the launcher's EditHotkeyForm.cs
+// (reference-design `MacroLauncher.WinForms`, designer layout preserved):
+// FixedDialog ClientSize 363x136, Form.Text "Edit Hotkey",
+// StartPosition=CenterParent, no min/max box.
+//
+// Layout (designer InitializeComponent, WinForms client coords 1:1):
+//   label1  "Macro file:"      @12,17  (AutoSize)
+//   tbPath  TextBox            @96,14  174x20  (TabIndex 1)
+//   btnBrowse "browse..."      @276,12 75x23   (TabIndex 2)
+//   label2  "Bind to hotkey:"  @12,44  (AutoSize)
+//   hotkeyControl1             @96,41  255x20  (TabIndex 4)
+//   btnOK   "OK"               @195,101 75x23  (AcceptButton, TabIndex 5)
+//   btnCancel "Cancel"         @276,101 75x23  (CancelButton, TabIndex 6)
+//
+// btnOK_Click validates in Rust (`crate::launcher_dialogs`): empty/blank
+// path or `!File.Exists` -> MessageBox "Please enter a valid path." and the
+// form stays open with tbPath focused (`focus-path()`). On success the
+// draft is written back to the MacroHotkey (Macropath/KeyCode/Modifiers).
+//
+// The launcher HotkeyControl maps only Ctrl/Alt/Shift (HotkeyModifiersNative
+// has no Win bit) -> `allow-win-modifier: false`.
+//
+// internal notes:
+//   * AcceptButton/CancelButton (Enter/Esc) have no Slint equivalent — the
+//     host must forward them to `ok()`/`cancel()` if it wants compatibility.
+//   * OpenFileDialog ("Macro files|*.mcr") is a `browse()` callback; the
+//     host supplies the picker (rfd is not a ui dependency yet).
+
+import { DlgButton, DlgEdit } from "../edit_dialog_base.slint";
+import { HotkeyControl } from "../../src/hotkey_control.slint";
+
+export component LauncherEditHotkeyForm inherits Window {
+    width: 363px;
+    height: 136px;
+    default-font-size: 11px;
+    background: #f0f0f0;
+    title: "Edit Hotkey";
+
+    // ---- field state (bound to HotkeyControl / DlgEdit) -------------------
+    in-out property <string> path-text: "";
+    in-out property <int> hotkey-vk: 0;
+    in-out property <int> hotkey-mods: 0;
+
+    // ---- callbacks --------------------------------------------------------
+    callback ok();       // btnOK -> Rust validates + commits (or shows msg)
+    callback cancel();   // btnCancel
+    callback browse();   // btnBrowse -> host file picker (.mcr filter)
+
+    /// `_tbPath.Focus()` after a failed OK — moves focus to the path field.
+    public function focus-path() {
+        path-edit.focus-input();
+    }
+
+    // label1 "Macro file:" @12,17
+    Text {
+        x: 12px;
+        y: 17px;
+        text: "Macro file:";
+        color: #000000;
+    }
+
+    // tbPath @96,14 174x20
+    path-edit := DlgEdit {
+        x: 96px;
+        y: 14px;
+        width: 174px;
+        text <=> root.path-text;
+    }
+
+    // btnBrowse "browse..." @276,12 75x23
+    DlgButton {
+        x: 276px;
+        y: 12px;
+        width: 75px;
+        text: "browse...";
+        clicked => { root.browse(); }
+    }
+
+    // label2 "Bind to hotkey:" @12,44
+    Text {
+        x: 12px;
+        y: 44px;
+        text: "Bind to hotkey:";
+        color: #000000;
+    }
+
+    // hotkeyControl1 @96,41 255x20 — launcher variant (no Win modifier).
+    HotkeyControl {
+        x: 96px;
+        y: 41px;
+        width: 255px;
+        height: 20px;
+        allow-win-modifier: false;
+        vk-code <=> root.hotkey-vk;
+        modifier-flags <=> root.hotkey-mods;
+    }
+
+    // btnOK @195,101 75x23 — AcceptButton in C#.
+    DlgButton {
+        x: 195px;
+        y: 101px;
+        width: 75px;
+        text: "OK";
+        clicked => { root.ok(); }
+    }
+
+    // btnCancel @276,101 75x23 — CancelButton in C#.
+    DlgButton {
+        x: 276px;
+        y: 101px;
+        width: 75px;
+        text: "Cancel";
+        clicked => { root.cancel(); }
+    }
+}

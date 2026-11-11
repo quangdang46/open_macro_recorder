@@ -107,6 +107,12 @@ export component DlgEdit inherits Rectangle {
         horizontal-alignment: left;
         vertical-alignment: center;
     }
+
+    /// Moves focus to the inner TextInput (WinForms `Control.Focus()`),
+    /// e.g. EditHotkeyForm refocuses tbPath after a failed OK.
+    public function focus-input() {
+        ti.focus();
+    }
 }
 
 /// WinForms CheckBox approximation: 13px box + label, 17px row height.

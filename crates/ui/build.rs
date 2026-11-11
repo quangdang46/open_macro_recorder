@@ -96,4 +96,11 @@ fn main() {
     // LauncherWindow/LauncherRow — unique names, no module wrapper needed.
     println!("cargo:rerun-if-changed=ui/launcher_window.slint");
     slint_build::compile("ui/launcher_window.slint").unwrap();
+
+    // Launcher dialogs (bead launcher-dialogs-kbd): EditHotkeyForm +
+    // SettingsForm ports. Unique component names — no module wrapper.
+    println!("cargo:rerun-if-changed=ui/dialogs/launcher_edit_hotkey.slint");
+    println!("cargo:rerun-if-changed=ui/dialogs/launcher_settings.slint");
+    slint_build::compile("ui/dialogs/launcher_edit_hotkey.slint").unwrap();
+    slint_build::compile("ui/dialogs/launcher_settings.slint").unwrap();
 }

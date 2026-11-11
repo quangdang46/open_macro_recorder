@@ -892,3 +892,29 @@ fn constructed_commands_run() {
         vec!["(vk=65, KeyDown)".to_string(), "(vk=66, KeyDown)".to_string()]
     );
 }
+
+/// EXIT LOOP outside any REPEAT, with a later ENDOREPEAT: C# `RepeatersStack.
+/// Pop()` throws InvalidOperationException -> engine catch -> ShowMessage and
+/// the jump is lost (playback continues linearly). Regression test for the
+/// verify-playback audit D2 — Rust previously popped silently and still
+/// jumped to the ENDOREPEAT.
+#[test]
+fn exit_loop_empty_stack_reports_error_and_continues() {
+    let f = fixture(Settings::default(), "\
+EXIT LOOP
+ENDREPEAT
+Keyboard : A : KeyDown
+");
+    f.engine.start();
+    assert!(wait_for(|| finished_count(&f.events) == 1, 5000));
+    let messages = f.rig.messages.lock().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("Error executing command 'EXIT LOOP'")),
+        "expected EXIT LOOP error message, got {messages:?}"
+    );
+    drop(messages);
+    // Jump was lost: ENDOREPEAT no-ops (empty stack), then A executes once.
+    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+}

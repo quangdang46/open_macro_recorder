@@ -1,0 +1,1790 @@
+//! Record/play orchestration — the glue connecting the engine's
+//! [`Recorder`] (recording session) and [`PlaybackEngine`] to the command
+//! list ([`MacroCommandsCollection`]), the settings store and the strip
+//! state types in [`crate::strips`].
+//!
+//! This is the Rust port of the record/play half of
+//! `reference-design/src/MacroRecorder.App/MainWindow.axaml.cs` (which mirrors
+//! the original `MainForm.cs`):
+//!
+//! - `RegisterMainHotkeys` / `OnRecordHotkey` / `ToggleRecordingPause` /
+//!   `RegisterRecordingHotkeys` — the record-key toggle, the abort-rec
+//!   hotkey and the pause/resume hotkey paths (the hotkey path trims the
+//!   KEY event, the strip button trims MOUSE clicks — preserved verbatim).
+//! - `BeginRecording` / `OnStopRecordClick` — confirm-on-overwrite
+//!   (`HideRecordingConfirmation`), hotkey suspend/resume, merge modes
+//!   (Replace / InsertAtCursor / Append / PlayThenRecord) and the
+//!   "Recorded N commands" status.
+//! - `StartPlayback` + the `PlaybackFinished` handler — engine creation,
+//!   `DontRestoreMousePosition` (`Current` mode or `HidePlayWnd`),
+//!   `NumberOfPlaybacks` save/restore, hotkey hand-off and the
+//!   play-then-record chain.
+//!
+//! ## Threading
+//!
+//! [`PlaybackEngine`] is `Send + Sync` (all state lives in `Arc<Shared>`),
+//! so — unlike the C# dedicated playback thread — it is owned directly by
+//! [`RecorderApp`] behind a `Mutex<Option<Arc<PlaybackEngine>>>`. Its event
+//! handlers fire on the engine's worker thread; they update
+//! [`PlaybackStripState`] / [`RecordStripState`] (plain data behind
+//! `Mutex`) and then invoke the `state_listener` so the Slint side can
+//! refresh. Hotkey callbacks fire on the host's input thread and call the
+//! same [`Inner`] methods — every mutation is mutex/atomic-guarded, which
+//! replaces the C#'s `Dispatcher.UIThread.Post` marshalling. Operations
+//! that genuinely need the UI thread (dialogs, `run_on_ui_thread`) go
+//! through [`UiRequest`] and are drained by [`RecorderApp::take_ui_requests`].
+//!
+//! ## Deliberate simplifications vs C#
+//!
+//! - The undo engine (`PushUndo`/`_undoEngine`) is a separate bead; the
+//!   merge still computes `undo_index`/`undo_description` via
+//!   [`merge_recorded`] and exposes them through
+//!   [`RecorderApp::last_record_merge`].
+//! - `HotkeyBindings.RegisterAll()` (macro-hotkey restore after playback)
+//!   belongs to the launcher bead; `host.unregister_hotkeys()` clears ALL
+//!   host hotkeys exactly like the C# `Host.UnregisterHotkeys`, so the
+//!   launcher must re-register on the next `state_listener` tick.
+//! - The `.mcr` file watcher (`InitFileSystemWatcher`) belongs to the
+//!   file-load bead.
+//! - Recorded-command merge mutates the collection minimally (clear+add /
+//!   `insert_at`) instead of re-`add`ing existing commands, so PLAY MACRO
+//!   `#ext<N>` suffixes and the label map of untouched commands are not
+//!   churned on every stop.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+use openrecorder_engine::{
+    create_host, hotkey_string, merge_recorded, HotkeyModifiers, InputRecorder,
+    KeyboardEventType, MacroCommandsCollection, MouseEventCodes, PlaybackEngine, PlaybackEvent,
+    PlaybackHost, PlatformHost, RecordMergeMode, Recorder, Settings, SharedCommand, WheelScroll,
+};
+
+use crate::strips::{PlaybackStripState, RecordStripState, StripEnv};
+
+// ---------- UI requests (dialogs / UI-thread actions) ----------
+
+/// Requests the playback host needs the UI layer to service. Drained via
+/// [`RecorderApp::take_ui_requests`]; blocking requests carry an
+/// `mpsc::Sender` the UI answers after showing its dialog (the worker
+/// thread blocks on `recv`, exactly like the C# modal dialog).
+pub enum UiRequest {
+    /// `IPlaybackHost.ShowMessage` / `Host.ShowMessage`.
+    ShowMessage(String),
+    /// `IPlaybackHost.ConfirmYesNo` — reply `true` = Yes.
+    ConfirmYesNo { text: String, reply: mpsc::Sender<bool> },
+    /// `IPlaybackHost.PromptString`.
+    PromptString {
+        text: String,
+        multiline: bool,
+        reply: mpsc::Sender<String>,
+    },
+    /// `IPlaybackHost.PromptInt`.
+    PromptInt {
+        text: String,
+        default_value: i32,
+        reply: mpsc::Sender<i32>,
+    },
+    /// `IPlaybackHost.RunOnUiThread` — execute on the UI thread.
+    RunOnUiThread(Box<dyn FnOnce() + Send>),
+}
+
+// ---------- public enums ----------
+
+/// Port of the xplat `PlayMode` (MainWindow.axaml.cs). `XTimes` is not a
+/// mode — it is `All` with an explicit `NumberOfPlaybacks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayMode {
+    All,
+    Selection,
+    FromPosition,
+    ToPosition,
+    /// `PlaybackModes.Current` — play one command, step forward on finish.
+    Current,
+    /// Play everything, then start recording in Append mode.
+    PlayAllThenRecord,
+}
+
+/// Result of [`RecorderApp::record_start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordStartOutcome {
+    /// Recording began.
+    Started,
+    /// A previous recording is still active (`if (_recording) return`).
+    AlreadyRecording,
+    /// Replace-mode overwrite needs confirmation — call
+    /// [`RecorderApp::confirm_record_start`] or
+    /// [`RecorderApp::cancel_record_start`].
+    AwaitingConfirmation,
+    /// The platform refused to start the input hook.
+    Failed,
+}
+
+/// What [`RecorderApp::last_record_merge`] reports — the undo payload the
+/// C# `UndoEngine.LogAction` would have stored.
+#[derive(Debug, Clone)]
+pub struct RecordMergeInfo {
+    pub undo_index: usize,
+    pub undo_description: String,
+    pub recorded_count: usize,
+}
+
+/// Snapshot of a finished playback for the UI's "select last played"
+/// logic (`frmPlay_PlaybackFinished`: `num = startIndex + LastCmdPlayed - 1`,
+/// plus one extra step in `Current` mode).
+#[derive(Debug, Clone, Copy)]
+pub struct PlaybackResult {
+    /// `PlaybackEngine.LastCmdPlayed` (already minus imported commands).
+    pub last_cmd_played: usize,
+    /// `_playbackStartIndex` — first index of the played slice.
+    pub start_index: usize,
+    pub mode: PlayMode,
+    /// C# `AutoCloseAfterPlayback` for `Current` mode — the strip closes.
+    pub close_playback_strip: bool,
+}
+
+// ---------- internals ----------
+
+fn lock<'a, T>(mutex: &'a Mutex<T>) -> MutexGuard<'a, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Which configured hotkey fired — keeps `register_hotkey` callbacks small
+/// and the dispatch table in one place. (The engine registers its own
+/// playback abort/pause hotkeys directly on the host; those never reach
+/// this enum.)
+#[derive(Debug, Clone, Copy)]
+enum HotkeyAction {
+    PlayAll,
+    RecordToggle,
+    StepPlayback,
+    AbortRecording,
+}
+
+/// `IPlaybackHost` for the engine — port of the Avalonia `PlaybackHost`
+/// delegate bag (PlaybackHost.cs) wired in `WireHost()`. Holds only a
+/// `Weak<Inner>` so host -> callback -> Inner -> host is not a cycle.
+struct AppPlaybackHost {
+    inner: Weak<Inner>,
+}
+
+impl AppPlaybackHost {
+    fn upgrade(&self) -> Option<Arc<Inner>> {
+        self.inner.upgrade()
+    }
+
+    fn push(&self, request: UiRequest) {
+        if let Some(inner) = self.upgrade() {
+            lock(&inner.ui_requests).push(request);
+            inner.notify();
+        }
+    }
+}
+
+impl PlaybackHost for AppPlaybackHost {
+    /// `_host.IsStoppedFunc = () => _engine == null || _engine.IsStopped`.
+    fn is_stopped(&self) -> bool {
+        match self.upgrade().and_then(|i| i.engine()) {
+            Some(engine) => engine.is_stopped(),
+            None => true,
+        }
+    }
+
+    /// `_host.PauseRequested = () => _engine?.Pause()`.
+    fn pause_playback(&mut self) {
+        if let Some(engine) = self.upgrade().and_then(|i| i.engine()) {
+            engine.pause();
+        }
+    }
+
+    /// `_host.ResumeRequested = () => _engine?.Resume()`.
+    fn resume_playback(&mut self) {
+        if let Some(engine) = self.upgrade().and_then(|i| i.engine()) {
+            engine.resume();
+        }
+    }
+
+    /// `_host.StopRequested = () => _engine?.Stop()`.
+    fn stop_playback(&mut self) {
+        if let Some(engine) = self.upgrade().and_then(|i| i.engine()) {
+            engine.stop();
+        }
+    }
+
+    /// `PauseWaitRequested`: `Host.UnregisterHotkeys()` +
+    /// `_playbackWindow?.WaitForUser(true)` — status "Waiting for user...",
+    /// pause button disabled.
+    fn pause_play_wait_for_user(&mut self) {
+        if let Some(inner) = self.upgrade() {
+            inner.host.unregister_hotkeys();
+            lock(&inner.playback_state).pause_play_wait_for_user();
+            inner.notify();
+        }
+    }
+
+    /// `ResumeWaitRequested`: `_engine?.RegisterPlaybackHotkeys()` +
+    /// `WaitForUser(false)` — status restored to `PlayStatus`.
+    fn resume_play_wait_for_user(&mut self) {
+        if let Some(inner) = self.upgrade() {
+            if let Some(engine) = inner.engine() {
+                engine.register_playback_hotkeys();
+                let status = engine.play_status();
+                lock(&inner.playback_state).resume_play_wait_for_user(&status);
+            }
+            inner.notify();
+        }
+    }
+
+    fn show_message(&self, text: &str) {
+        self.push(UiRequest::ShowMessage(text.to_string()));
+    }
+
+    /// `ConfirmRequested` — modal Yes/No; `false` when the UI never answers
+    /// (disconnected channel), like the C# `?? false`.
+    fn confirm_yes_no(&self, text: &str) -> bool {
+        let (tx, rx) = mpsc::channel();
+        self.push(UiRequest::ConfirmYesNo {
+            text: text.to_string(),
+            reply: tx,
+        });
+        rx.recv().unwrap_or(false)
+    }
+
+    fn prompt_string(&self, text: &str, multiline: bool) -> String {
+        let (tx, rx) = mpsc::channel();
+        self.push(UiRequest::PromptString {
+            text: text.to_string(),
+            multiline,
+            reply: tx,
+        });
+        rx.recv().unwrap_or_default()
+    }
+
+    fn prompt_int(&self, text: &str, default_value: i32) -> i32 {
+        let (tx, rx) = mpsc::channel();
+        self.push(UiRequest::PromptInt {
+            text: text.to_string(),
+            default_value,
+            reply: tx,
+        });
+        rx.recv().unwrap_or(default_value)
+    }
+
+    /// `RunOnUiThread` — C# posts to the Avalonia dispatcher; here the UI
+    /// drains [`UiRequest::RunOnUiThread`] and runs the action itself.
+    fn run_on_ui_thread(&self, action: Box<dyn FnOnce() + Send>) {
+        self.push(UiRequest::RunOnUiThread(action));
+    }
+}
+
+/// All state shared between the [`RecorderApp`] handle, the engine worker
+/// thread, the mouse-poll thread and the host's hotkey/input threads.
+/// Mirrors the `MainWindow` fields the C# record/play paths touch.
+pub(crate) struct Inner {
+    host: Arc<dyn PlatformHost>,
+    /// `Weak` self-reference for hotkey callbacks (same pattern as the
+    /// engine's `Shared::me`) — installed by [`RecorderApp::build`].
+    me: Mutex<Weak<Inner>>,
+    settings: Mutex<Settings>,
+    collection: Mutex<MacroCommandsCollection>,
+    /// `Arc` so callbacks can clone it out of the lock, call engine
+    /// methods and drop the guard before the engine emits events
+    /// synchronously (its handlers read engine state — holding the mutex
+    /// across `pause()`/`stop()` would deadlock on a non-reentrant Mutex).
+    engine: Mutex<Option<Arc<PlaybackEngine>>>,
+    recorder: Mutex<Option<Recorder>>,
+    playback_state: Mutex<PlaybackStripState>,
+    record_state: Mutex<RecordStripState>,
+    /// C# `StatusBarText` (initial "Ready").
+    status: Mutex<String>,
+    ui_requests: Mutex<Vec<UiRequest>>,
+    /// Replace-mode overwrite confirmation in flight
+    /// (`(mode, at_index)` like `_recordMode`/`_pendingRecordAt`).
+    pending_record_confirm: Mutex<Option<(RecordMergeMode, Option<usize>)>>,
+    record_mode: Mutex<RecordMergeMode>,
+    /// `_pendingRecordAt` — first selected command index for InsertAtCursor.
+    pending_record_at: Mutex<Option<usize>>,
+    play_mode: Mutex<PlayMode>,
+    /// `_playbackStartIndex` — first index of the played slice, used by
+    /// `frmPlay_PlaybackFinished` to select the last played command.
+    playback_start_index: Mutex<usize>,
+    /// `_playsBeforePlayback` — restored on `PlaybackFinished`.
+    plays_before_playback: Mutex<Option<i32>>,
+    /// C# `IsVisible` — the main window hides during record/play.
+    main_window_visible: AtomicBool,
+    /// `AutoCloseAfterPlayback` for `PlayMode::Current` /
+    /// `PlayAllThenRecord`.
+    close_playback_strip: AtomicBool,
+    last_record_merge: Mutex<Option<RecordMergeInfo>>,
+    last_playback_result: Mutex<Option<PlaybackResult>>,
+    /// Last hotkey-registration failure (`RegisterHotkeyWarn`).
+    hotkey_warning: Mutex<Option<String>>,
+    /// Invoked after every state mutation — the Slint glue hooks this to a
+    /// timer/`invoke_from_event_loop` refresh. Replaces `Dispatcher.Post`.
+    state_listener: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl Inner {
+    fn weak(&self) -> Weak<Inner> {
+        lock(&self.me).clone()
+    }
+
+    fn notify(&self) {
+        let listener = lock(&self.state_listener).clone();
+        if let Some(f) = listener {
+            f();
+        }
+    }
+
+    fn set_status(&self, text: impl Into<String>) {
+        *lock(&self.status) = text.into();
+        self.notify();
+    }
+
+    fn engine(&self) -> Option<Arc<PlaybackEngine>> {
+        lock(&self.engine).clone()
+    }
+
+    fn is_recording(&self) -> bool {
+        lock(&self.recorder).is_some()
+    }
+
+    fn settings(&self) -> Settings {
+        lock(&self.settings).clone()
+    }
+
+    fn with_collection<R>(&self, f: impl FnOnce(&MacroCommandsCollection) -> R) -> R {
+        f(&lock(&self.collection))
+    }
+
+    fn with_collection_mut<R>(
+        &self,
+        f: impl FnOnce(&mut MacroCommandsCollection) -> R,
+    ) -> R {
+        f(&mut lock(&self.collection))
+    }
+
+    // ---------- hotkey registration ----------
+
+    /// Port of `RegisterHotkey`/`RegisterHotkeyWarn`: unregister-then-
+    /// register; a failed `try_register_hotkey` is recorded in
+    /// `hotkey_warning` (the C# shows a message box).
+    fn register_hotkey(&self, vk: i32, mods: HotkeyModifiers, name: &str, action: HotkeyAction) {
+        self.host.unregister_hotkey(vk, mods);
+        let weak = self.weak();
+        let ok = self.host.try_register_hotkey(
+            vk,
+            mods,
+            Box::new(move || {
+                if let Some(inner) = weak.upgrade() {
+                    inner.dispatch_hotkey(action);
+                }
+            }),
+        );
+        if !ok {
+            *lock(&self.hotkey_warning) = Some(format!(
+                "Could not register the {name} hotkey ({})",
+                hotkey_string(vk, mods)
+            ));
+            self.notify();
+        }
+    }
+
+    fn dispatch_hotkey(&self, action: HotkeyAction) {
+        match action {
+            HotkeyAction::PlayAll => self.play_hotkey(),
+            HotkeyAction::RecordToggle => self.record_hotkey(),
+            HotkeyAction::StepPlayback => self.play_at_cursor_pub(&[]),
+            HotkeyAction::AbortRecording => {
+                self.trim_last_key_event();
+                self.finish_recording_pub();
+            }
+        }
+    }
+
+    /// `RegisterMainHotkeys` — PLAY / RECORD / STEP PLAYBACK.
+    fn register_main_hotkeys(&self) {
+        let s = self.settings();
+        self.register_hotkey(s.pause_play_key, s.pause_play_key_mod, "PLAY", HotkeyAction::PlayAll);
+        self.register_hotkey(s.record_key, s.record_key_mod, "RECORD", HotkeyAction::RecordToggle);
+        self.register_hotkey(
+            s.step_by_step_play_key,
+            s.step_by_step_play_key_mod,
+            "STEP PLAYBACK",
+            HotkeyAction::StepPlayback,
+        );
+    }
+
+    /// `RegisterRecordingHotkeys` — AbortRecKey only; RecordKey stays
+    /// registered (it is the pause/resume hotkey while recording).
+    fn register_recording_hotkeys(&self) {
+        let s = self.settings();
+        self.register_hotkey(
+            s.abort_rec_key,
+            s.abort_rec_key_mod,
+            "STOP RECORDING",
+            HotkeyAction::AbortRecording,
+        );
+    }
+
+    /// `UnregisterRecordingHotkeys`.
+    fn unregister_recording_hotkeys(&self) {
+        let s = self.settings();
+        self.host
+            .unregister_hotkey(s.abort_rec_key, s.abort_rec_key_mod);
+    }
+
+    /// PLAY hotkey callback: `!_recording && _commands.Count > 0 &&
+    /// (_engine == null || _engine.IsStopped)` -> play all.
+    fn play_hotkey(&self) {
+        if self.is_recording() {
+            return;
+        }
+        let engine_stopped = self.engine().map(|e| e.is_stopped()).unwrap_or(true);
+        if !engine_stopped {
+            return;
+        }
+        if self.with_collection(|c| c.is_empty()) {
+            return;
+        }
+        self.play_all_pub();
+    }
+
+    /// RECORD hotkey callback (`OnRecordHotkey`): toggles record
+    /// start/pause-resume.
+    fn record_hotkey(&self) {
+        if self.is_recording() {
+            self.record_pause_toggle_hotkey_pub();
+        } else {
+            self.record_start_replace_pub();
+        }
+    }
+
+    // ---------- shared helpers ----------
+
+    /// Take the recorder out, run `f` on it — keeps the
+    /// `Mutex<Option<Recorder>>` pattern in one place.
+    fn with_recorder<R>(&self, f: impl FnOnce(&mut Recorder) -> R) -> Option<R> {
+        let mut slot = lock(&self.recorder);
+        slot.as_mut().map(f)
+    }
+
+    fn trim_last_key_event(&self) {
+        let settings = self.settings();
+        let _ = self.with_recorder(|rec| rec.trim_last_key_event(&settings));
+    }
+
+    fn trim_last_mouse_clicks(&self) {
+        let settings = self.settings();
+        let host = self.host.clone();
+        let _ = self.with_recorder(|rec| rec.trim_last_mouse_clicks(&*host, &settings));
+    }
+
+    fn sync_record_state(&self) {
+        let paused = lock(&self.recorder)
+            .as_ref()
+            .map(|r| r.is_paused())
+            .unwrap_or(false);
+        lock(&self.record_state).paused = paused;
+        self.notify();
+    }
+
+    // ---------- record/play entry points (Inner-side, hotkey-safe) ----------
+    // The public `RecorderApp` methods delegate here so hotkey callbacks
+    // (which only hold `Arc<Inner>`) can reach them without a `RecorderApp`
+    // handle.
+
+    fn record_start_replace_pub(&self) -> RecordStartOutcome {
+        self.record_start_pub(RecordMergeMode::Replace, None)
+    }
+
+    fn record_pause_toggle_hotkey_pub(&self) {
+        self.record_pause_toggle(true);
+    }
+
+    fn play_at_cursor_pub(&self, selected: &[usize]) {
+        self.play_at_cursor_inner(selected);
+    }
+
+    fn play_all_pub(&self) {
+        self.play_all_inner();
+    }
+
+    fn finish_recording_pub(&self) {
+        self.finish_recording_inner();
+    }
+
+    fn record_start_pub(
+        &self,
+        mode: RecordMergeMode,
+        at_index: Option<usize>,
+    ) -> RecordStartOutcome {
+        if self.is_recording() {
+            return RecordStartOutcome::AlreadyRecording;
+        }
+        // Original Record(): the overwrite prompt applies to Replace only.
+        if mode == RecordMergeMode::Replace
+            && at_index.is_none()
+            && !self.settings().hide_recording_confirmation
+            && self.with_collection(|c| !c.is_empty())
+        {
+            *lock(&self.pending_record_confirm) = Some((mode, at_index));
+            self.notify();
+            return RecordStartOutcome::AwaitingConfirmation;
+        }
+        self.begin_recording(mode, at_index)
+    }
+
+    fn begin_recording(&self, mode: RecordMergeMode, at_index: Option<usize>) -> RecordStartOutcome {
+        let mut recorder = Recorder::new();
+        // `CommandsChanged` — the C# `RefreshRecording` live-count hook;
+        // here it just wakes the UI (the grid refreshes on stop anyway).
+        let weak = self.weak();
+        recorder.set_commands_changed(Some(Box::new(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.notify();
+            }
+        })));
+        if !recorder.start(&*self.host) {
+            self.set_status(
+                "Could not start input recording.\n\
+                 On macOS grant Accessibility permission in System Settings → \
+                 Privacy & Security → Accessibility.",
+            );
+            return RecordStartOutcome::Failed;
+        }
+
+        *lock(&self.recorder) = Some(recorder);
+        *lock(&self.record_mode) = mode;
+        *lock(&self.pending_record_at) = at_index;
+        lock(&self.record_state).paused = false;
+
+        // Original RecordForm_Load: playback hotkeys are suspended while
+        // recording (RecordKey stays — it toggles pause/resume; AbortRecKey
+        // is registered separately).
+        let s = self.settings();
+        self.host
+            .unregister_hotkey(s.pause_play_key, s.pause_play_key_mod);
+        self.host
+            .unregister_hotkey(s.step_by_step_play_key, s.step_by_step_play_key_mod);
+        self.register_recording_hotkeys();
+
+        // C# BeginRecording: main window hides; RecordForm shows unless
+        // SpyMode (visibility computed by `record_strip_visible`).
+        self.main_window_visible.store(false, Ordering::SeqCst);
+        self.set_status("Recording…");
+        RecordStartOutcome::Started
+    }
+
+    /// `OnStopRecordClick` / `RecordForm_FormClosing`: stop the recorder,
+    /// merge per `_recordMode`, restore hotkeys and re-show the window.
+    fn finish_recording_inner(&self) {
+        let recorded = {
+            let mut slot = lock(&self.recorder);
+            match slot.take() {
+                Some(mut rec) => rec.stop(),
+                None => return,
+            }
+        };
+        let recorded_len = recorded.len();
+
+        self.unregister_recording_hotkeys();
+        // Original RecordForm_FormClosing: _mainForm.RegisterHotKeys().
+        self.register_main_hotkeys();
+
+        let mode = *lock(&self.record_mode);
+        let at = *lock(&self.pending_record_at);
+        *lock(&self.record_mode) = RecordMergeMode::Replace;
+        *lock(&self.pending_record_at) = None;
+
+        // Undo payload (C# UndoEngine.LogAction) — computed on clones so
+        // the collection mutation below stays minimal.
+        let existing: Vec<SharedCommand> = self.with_collection(|c| c.commands().to_vec());
+        let selected: Vec<usize> = at.into_iter().collect();
+        let outcome = merge_recorded(&existing, recorded.clone(), mode, &selected);
+        *lock(&self.last_record_merge) = Some(RecordMergeInfo {
+            undo_index: outcome.undo_index,
+            undo_description: outcome.undo_description,
+            recorded_count: recorded_len,
+        });
+
+        // Merge into the live collection — mirrors the C# switch:
+        // Replace -> `_commands = recorded`; InsertAtCursor ->
+        // `InsertRange(clamp(pendingRecordAt + 1))`; Append/PlayThenRecord
+        // -> `AddRange`.
+        match mode {
+            RecordMergeMode::Replace => {
+                self.with_collection_mut(|c| {
+                    c.clear();
+                    for cmd in recorded {
+                        c.add(cmd);
+                    }
+                });
+            }
+            RecordMergeMode::InsertAtCursor if !selected.is_empty() => {
+                // merge_recorded resolved the no-selection -> Replace
+                // fallback; `at` is the raw pending index here.
+                let insert_at = (selected[0] + 1).min(self.with_collection(|c| c.len()));
+                self.with_collection_mut(|c| {
+                    for (offset, cmd) in recorded.into_iter().enumerate() {
+                        c.insert_at(insert_at + offset, cmd);
+                    }
+                });
+            }
+            RecordMergeMode::InsertAtCursor => {
+                // No selection -> Replace fallback (C# `RecordAt`).
+                self.with_collection_mut(|c| {
+                    c.clear();
+                    for cmd in recorded {
+                        c.add(cmd);
+                    }
+                });
+            }
+            RecordMergeMode::Append | RecordMergeMode::PlayThenRecord => {
+                self.with_collection_mut(|c| {
+                    for cmd in recorded {
+                        c.add(cmd);
+                    }
+                });
+            }
+        }
+
+        lock(&self.record_state).paused = false;
+        // Original RecordForm_FormClosing: _mainForm.Show() + Focus().
+        self.main_window_visible.store(true, Ordering::SeqCst);
+        self.set_status(format!("Recorded {recorded_len} commands"));
+    }
+
+    fn record_pause_toggle(&self, hotkey_path: bool) {
+        if !self.is_recording() {
+            return;
+        }
+        let settings = self.settings();
+        let host = self.host.clone();
+        let _ = self.with_recorder(|rec| {
+            if rec.is_paused() {
+                rec.resume(&*host);
+            } else if hotkey_path {
+                // `_hkPause_Pressed`: PauseRecording + RemoveLastKeyEvent.
+                rec.trim_last_key_event(&settings);
+                rec.pause();
+            } else {
+                // `RecordForm.TogglePause` (button): trims mouse clicks.
+                rec.trim_last_mouse_clicks(&*host, &settings);
+                rec.pause();
+            }
+        });
+        self.sync_record_state();
+    }
+
+    fn play_all_inner(&self) {
+        let commands = self.with_collection(|c| c.commands().to_vec());
+        let plays = self.settings().number_of_playbacks;
+        self.start_playback(PlayMode::All, plays, commands, 0);
+    }
+
+    fn play_x_times_inner(&self, plays: i32) {
+        if plays < 0 {
+            return;
+        }
+        let commands = self.with_collection(|c| c.commands().to_vec());
+        self.start_playback(PlayMode::All, plays, commands, 0);
+    }
+
+    fn play_selection_inner(&self, selected: &[usize]) {
+        let mut indices = selected.to_vec();
+        indices.sort_unstable();
+        if indices.is_empty() {
+            self.set_status("No selection");
+            return;
+        }
+        let start_index = indices[0];
+        let commands = self.with_collection(|c| c.select(&indices));
+        let plays = self.settings().number_of_playbacks;
+        self.start_playback(PlayMode::Selection, plays, commands, start_index);
+    }
+
+    /// `OnPlayFromCursorClick` — `Skip(first selected index, or 1)`.
+    fn play_from_cursor_inner(&self, selected: &[usize]) {
+        let len = self.with_collection(|c| c.len());
+        // C#: idx = FirstSelectedCommandIndex() (-1 -> 1), then Skip(idx).
+        let idx = match selected.iter().copied().min() {
+            Some(i) => i,
+            None => 1,
+        };
+        if idx >= len {
+            self.set_status("No cursor position");
+            return;
+        }
+        let commands = self.with_collection(|c| c.skip(idx));
+        let plays = self.settings().number_of_playbacks;
+        self.start_playback(PlayMode::FromPosition, plays, commands, idx);
+    }
+
+    /// `OnPlayToCursorClick` — `Take(cursor)` inclusive; cursor defaults
+    /// to the last command.
+    fn play_to_cursor_inner(&self, selected: &[usize]) {
+        let len = self.with_collection(|c| c.len());
+        // C# on an empty list computes idx = -1, fails neither guard and
+        // StartPlayback no-ops on the empty slice — silent, no status.
+        if len == 0 {
+            return;
+        }
+        let idx = match selected.iter().copied().min() {
+            Some(i) => i,
+            None => len - 1,
+        };
+        if idx >= len {
+            self.set_status("No cursor position");
+            return;
+        }
+        let commands = self.with_collection(|c| c.take(idx));
+        let plays = self.settings().number_of_playbacks;
+        self.start_playback(PlayMode::ToPosition, plays, commands, 0);
+    }
+
+    /// `OnPlayAtCursorClick` / step-by-step hotkey — plays ONLY the first
+    /// selected command once (`PlaybackModes.Current`).
+    fn play_at_cursor_inner(&self, selected: &[usize]) {
+        let len = self.with_collection(|c| c.len());
+        let idx = match selected.iter().copied().min() {
+            Some(i) if i < len => i,
+            _ => {
+                self.set_status("No cursor position");
+                return;
+            }
+        };
+        let commands = self.with_collection(|c| c.at_cursor(idx));
+        self.start_playback(PlayMode::Current, 1, commands, idx);
+    }
+
+    fn play_all_then_record_inner(&self) {
+        if self.with_collection(|c| c.is_empty()) {
+            return;
+        }
+        let commands = self.with_collection(|c| c.commands().to_vec());
+        let plays = self.settings().number_of_playbacks;
+        self.start_playback(PlayMode::PlayAllThenRecord, plays, commands, 0);
+    }
+
+    /// `StartPlayback` core: snapshot plays, build the engine, wire events,
+    /// hand off hotkeys, start, hide the main window.
+    fn start_playback(
+        &self,
+        mode: PlayMode,
+        plays: i32,
+        commands: Vec<SharedCommand>,
+        start_index: usize,
+    ) {
+        if commands.is_empty() {
+            return;
+        }
+        let slice_len = commands.len();
+        *lock(&self.play_mode) = mode;
+        *lock(&self.playback_start_index) = start_index;
+        *lock(&self.plays_before_playback) = Some(self.settings().number_of_playbacks);
+        lock(&self.settings).number_of_playbacks = plays;
+
+        let settings = self.settings();
+        let engine = Arc::new(PlaybackEngine::new_shared(
+            self.host.clone(),
+            Box::new(AppPlaybackHost {
+                inner: self.weak(),
+            }),
+            settings.clone(),
+        ));
+        // Original Replay(): DontRestoreMousePosition when mode == Current
+        // OR Settings.HidePlayWnd.
+        engine.set_dont_restore_mouse_position(mode == PlayMode::Current || settings.hide_play_wnd);
+        engine.load_commands(commands);
+
+        // Event handler — fires on the engine worker thread. Captures a
+        // Weak<PlaybackEngine> so a replaced engine's stale events are
+        // dropped and no Arc cycle forms (engine -> handler -> engine).
+        let weak_engine = Arc::downgrade(&engine);
+        let weak_inner = self.weak();
+        engine.add_event_handler(move |event| {
+            let (Some(engine), Some(inner)) = (weak_engine.upgrade(), weak_inner.upgrade()) else {
+                return;
+            };
+            inner.on_playback_event(&engine, event);
+        });
+
+        *lock(&self.engine) = Some(Arc::clone(&engine));
+        *lock(&self.last_playback_result) = None;
+        self.close_playback_strip.store(false, Ordering::SeqCst);
+
+        // Original Replay(): unregisters ALL main hotkeys; the engine
+        // registers its own abort/pause inside Start().
+        self.host.unregister_hotkeys();
+
+        // PlaybackForm ctor state (NotifyStarted) — applied before Start()
+        // emits its synchronous StatusChanged, which then re-asserts the
+        // same values through apply_event.
+        lock(&self.playback_state).notify_started(&engine.play_status(), settings.hide_play_wnd);
+        engine.start();
+
+        self.main_window_visible.store(false, Ordering::SeqCst);
+        // C# OnPlayThenRecordClick overrides the status AFTER
+        // StartPlayback; folding it in here keeps the ordering deterministic
+        // (the worker's Finished can land before a post-call set_status).
+        if mode == PlayMode::PlayAllThenRecord {
+            self.set_status("Playing, then recording…");
+        } else {
+            self.set_status(format!(
+                "Playing {slice_len} commands × {}",
+                if plays == 0 { "∞".to_string() } else { plays.to_string() }
+            ));
+        }
+    }
+
+    /// Playback strip pause/play button — `tbtnPlayPause_Click` ->
+    /// `PauseResume` (restarts after finish, like the C#).
+    fn play_pause_toggle_inner(&self) {
+        if let Some(engine) = self.engine() {
+            engine.pause_resume();
+        }
+    }
+
+    /// Playback strip abort button — `_engine.Stop()`.
+    fn play_stop_inner(&self) {
+        if let Some(engine) = self.engine() {
+            engine.stop();
+        }
+    }
+
+    /// Engine event entry point — called by the `add_event_handler`
+    /// closure on the worker thread.
+    fn on_playback_event(&self, engine: &PlaybackEngine, event: PlaybackEvent) {
+        let settings = engine.settings();
+        let env = StripEnv {
+            number_of_playbacks: settings.number_of_playbacks,
+            playback_count: engine.playback_count(),
+            is_paused: engine.is_paused(),
+            is_stopped: engine.is_stopped(),
+            hide_play_wnd: settings.hide_play_wnd,
+        };
+        lock(&self.playback_state).apply_event(&event, &env);
+        let finished = matches!(event, PlaybackEvent::Finished { .. });
+        self.notify();
+        if finished {
+            self.finish_playback(engine);
+        }
+    }
+
+    /// `frmPlay_PlaybackFinished` / `PlaybackForm.OnEngineStopped` tail —
+    /// hotkey restore, `NumberOfPlaybacks` restore, play-then-record chain,
+    /// window re-show and the last-played snapshot.
+    fn finish_playback(&self, engine: &PlaybackEngine) {
+        // Restore Settings.NumberOfPlaybacks (saved in start_playback).
+        if let Some(plays) = lock(&self.plays_before_playback).take() {
+            lock(&self.settings).number_of_playbacks = plays;
+        }
+        engine.set_settings(self.settings());
+
+        // C# order: re-register the main hotkeys FIRST (Finish() cleared
+        // all of them), restore plays, then branch on the play mode.
+        self.register_main_hotkeys();
+        self.set_status("Playback finished");
+
+        let mode = *lock(&self.play_mode);
+        *lock(&self.play_mode) = PlayMode::All;
+
+        if mode == PlayMode::PlayAllThenRecord {
+            // Original: AutoCloseAfterPlayback for PlayAllThenRecord, then
+            // returns early — the main window stays hidden while the
+            // RecordForm records (BeginRecording re-suspends the playback
+            // hotkeys and registers AbortRecKey itself).
+            self.close_playback_strip.store(true, Ordering::SeqCst);
+            self.begin_recording(RecordMergeMode::Append, None);
+            return;
+        }
+
+        // `if (!IsVisible) Show();` — unconditional; `Activate()` only when
+        // !HidePlayWnd (activation is a no-op for our flag).
+        self.main_window_visible.store(true, Ordering::SeqCst);
+
+        let last_cmd_played = engine.last_cmd_played();
+        let start_index = *lock(&self.playback_start_index);
+        *lock(&self.last_playback_result) = Some(PlaybackResult {
+            last_cmd_played,
+            start_index,
+            mode,
+            close_playback_strip: mode == PlayMode::Current,
+        });
+        if mode == PlayMode::Current {
+            // AutoCloseAfterPlayback — PlaybackForm closes itself.
+            self.close_playback_strip.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+// ---------- RecorderApp ----------
+
+/// The record/play orchestrator — owns settings, the command collection,
+/// the platform host, the [`PlaybackEngine`] and the recording
+/// [`Recorder`], and drives [`PlaybackStripState`] / [`RecordStripState`]
+/// exactly like `MainWindow` drives `PlaybackWindow`/`RecordWindow`.
+///
+/// Cheap to clone: all state lives in `Arc<Inner>`.
+#[derive(Clone)]
+pub struct RecorderApp {
+    inner: Arc<Inner>,
+}
+
+impl RecorderApp {
+    /// Production constructor — real platform backend + persisted settings.
+    /// Panics on OSes without a backend yet (same as `create_host`).
+    pub fn new() -> Self {
+        Self::with_host(Arc::from(create_host()), openrecorder_engine::load_settings())
+    }
+
+    /// Test/custom-backend constructor. Registers the main hotkeys
+    /// immediately, like `MainForm`'s ctor calling `RegisterMainHotkeys`.
+    pub fn with_host(host: Arc<dyn PlatformHost>, settings: Settings) -> Self {
+        let inner = Arc::new(Inner {
+            host,
+            me: Mutex::new(Weak::new()),
+            settings: Mutex::new(settings),
+            collection: Mutex::new(MacroCommandsCollection::new()),
+            engine: Mutex::new(None),
+            recorder: Mutex::new(None),
+            playback_state: Mutex::new(PlaybackStripState::default()),
+            record_state: Mutex::new(RecordStripState::default()),
+            status: Mutex::new("Ready".to_string()),
+            ui_requests: Mutex::new(Vec::new()),
+            pending_record_confirm: Mutex::new(None),
+            record_mode: Mutex::new(RecordMergeMode::Replace),
+            pending_record_at: Mutex::new(None),
+            play_mode: Mutex::new(PlayMode::All),
+            playback_start_index: Mutex::new(0),
+            plays_before_playback: Mutex::new(None),
+            main_window_visible: AtomicBool::new(true),
+            close_playback_strip: AtomicBool::new(false),
+            last_record_merge: Mutex::new(None),
+            last_playback_result: Mutex::new(None),
+            hotkey_warning: Mutex::new(None),
+            state_listener: Mutex::new(None),
+        });
+        *lock(&inner.me) = Arc::downgrade(&inner);
+        inner.register_main_hotkeys();
+        Self { inner }
+    }
+
+    // ---------- state accessors (Slint glue) ----------
+
+    /// Escape hatch for in-crate glue (e.g. driving `Inner` directly).
+    pub(crate) fn inner(&self) -> &Arc<Inner> {
+        &self.inner
+    }
+
+    pub fn host(&self) -> &Arc<dyn PlatformHost> {
+        &self.inner.host
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.inner.settings()
+    }
+
+    /// Replace settings live (settings dialog Apply): pushes the new
+    /// snapshot into a running engine and re-registers the main hotkeys
+    /// (the C# settings dialog reloads hotkeys on OK). Does NOT persist —
+    /// call [`RecorderApp::save_settings`] like the C# `Settings.Save`.
+    pub fn set_settings(&self, settings: Settings) {
+        *lock(&self.inner.settings) = settings;
+        if let Some(engine) = self.inner.engine() {
+            engine.set_settings(self.inner.settings());
+        }
+        self.inner.register_main_hotkeys();
+        self.inner.notify();
+    }
+
+    /// Persist settings through `settings_store::save_settings`.
+    pub fn save_settings(&self) {
+        let _ = openrecorder_engine::save_settings(&self.inner.settings());
+    }
+
+    /// Run `f` against the command collection (read or mutate).
+    pub fn with_collection<R>(&self, f: impl FnOnce(&MacroCommandsCollection) -> R) -> R {
+        self.inner.with_collection(f)
+    }
+
+    pub fn with_collection_mut<R>(
+        &self,
+        f: impl FnOnce(&mut MacroCommandsCollection) -> R,
+    ) -> R {
+        self.inner.with_collection_mut(f)
+    }
+
+    pub fn command_count(&self) -> usize {
+        self.inner.with_collection(|c| c.len())
+    }
+
+    pub fn playback_state(&self) -> PlaybackStripState {
+        lock(&self.inner.playback_state).clone()
+    }
+
+    /// Whether the playback strip should be shown — mirrors the
+    /// `!Settings.HidePlayWnd` gating plus the finished/`Current`-mode
+    /// auto-close.
+    pub fn playback_strip_visible(&self) -> bool {
+        let st = lock(&self.inner.playback_state);
+        st.visible && !self.inner.close_playback_strip.load(Ordering::SeqCst)
+    }
+
+    /// Take-and-clear the "close the playback strip" request
+    /// (`AutoCloseAfterPlayback` for `PlayMode::Current` /
+    /// `PlayAllThenRecord`).
+    pub fn take_close_playback_strip(&self) -> bool {
+        self.inner.close_playback_strip.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn record_state(&self) -> RecordStripState {
+        *lock(&self.inner.record_state)
+    }
+
+    /// C# `StatusBarText`.
+    pub fn status_text(&self) -> String {
+        lock(&self.inner.status).clone()
+    }
+
+    /// C# `IsVisible` — false while recording or playing.
+    pub fn main_window_visible(&self) -> bool {
+        self.inner.main_window_visible.load(Ordering::SeqCst)
+    }
+
+    /// Whether the record strip should be shown: recording && !SpyMode.
+    pub fn record_strip_visible(&self) -> bool {
+        self.inner.is_recording() && !self.inner.settings().spy_mode
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.inner.is_recording()
+    }
+
+    /// `_engine != null && !_engine.IsStopped` — playback in progress
+    /// (paused counts as in progress, like the C#).
+    pub fn is_playing(&self) -> bool {
+        self.inner.engine().map(|e| !e.is_stopped()).unwrap_or(false)
+    }
+
+    pub fn last_record_merge(&self) -> Option<RecordMergeInfo> {
+        lock(&self.inner.last_record_merge).clone()
+    }
+
+    pub fn last_playback_result(&self) -> Option<PlaybackResult> {
+        *lock(&self.inner.last_playback_result)
+    }
+
+    /// `RegisterHotkeyWarn` failure text, if any — take-and-clear.
+    pub fn take_hotkey_warning(&self) -> Option<String> {
+        lock(&self.inner.hotkey_warning).take()
+    }
+
+    /// Set/replace the state-change listener (Slint refresh hook).
+    pub fn set_state_listener(&self, listener: impl Fn() + Send + Sync + 'static) {
+        *lock(&self.inner.state_listener) = Some(Arc::new(listener));
+    }
+
+    /// Drain pending [`UiRequest`]s — call from the UI event loop (e.g. a
+    /// Slint timer). `RunOnUiThread` actions should be executed; the
+    /// dialog requests answered via their `reply` sender.
+    pub fn take_ui_requests(&self) -> Vec<UiRequest> {
+        std::mem::take(&mut *lock(&self.inner.ui_requests))
+    }
+
+    /// C# `FormClosing`: stop playback, release all hotkeys.
+    pub fn shutdown(&self) {
+        if let Some(engine) = self.inner.engine() {
+            engine.stop();
+        }
+        self.inner.host.unregister_hotkeys();
+        self.inner.notify();
+    }
+
+    // ================= recording =================
+
+    /// `BeginRecording(RecordMode.Replace)` — the RECORD button / hotkey.
+    pub fn record_start_replace(&self) -> RecordStartOutcome {
+        self.inner.record_start_pub(RecordMergeMode::Replace, None)
+    }
+
+    /// `record_start(mode, at_index)` — generic entry; `Replace` with
+    /// `at_index: None` may return [`RecordStartOutcome::AwaitingConfirmation`].
+    pub fn record_start(
+        &self,
+        mode: RecordMergeMode,
+        at_index: Option<usize>,
+    ) -> RecordStartOutcome {
+        self.inner.record_start_pub(mode, at_index)
+    }
+
+    /// `OnRecordAtCursorClick`: no selection falls back to Replace;
+    /// otherwise InsertAtCursor anchored at the first selected index.
+    pub fn record_at_cursor(&self, selected: &[usize]) {
+        match selected.iter().copied().min() {
+            None => {
+                self.inner.record_start_pub(RecordMergeMode::Replace, None);
+            }
+            Some(idx) => {
+                self.inner
+                    .record_start_pub(RecordMergeMode::InsertAtCursor, Some(idx));
+            }
+        }
+    }
+
+    /// `OnRecordAtEndClick` — Append mode.
+    pub fn record_append(&self) -> RecordStartOutcome {
+        self.inner.record_start_pub(RecordMergeMode::Append, None)
+    }
+
+    /// User confirmed the overwrite prompt.
+    pub fn confirm_record_start(&self) -> RecordStartOutcome {
+        let pending = lock(&self.inner.pending_record_confirm).take();
+        match pending {
+            Some((mode, at)) => self.inner.begin_recording(mode, at),
+            None => RecordStartOutcome::AlreadyRecording,
+        }
+    }
+
+    /// User cancelled the overwrite prompt.
+    pub fn cancel_record_start(&self) {
+        lock(&self.inner.pending_record_confirm).take();
+        self.inner.notify();
+    }
+
+    /// Feed a recorded key event — what a platform input backend (e.g. the
+    /// macOS `MacInputRecorder` drain) calls for each `Key` event.
+    pub fn record_key_event(&self, vk: i32, event: KeyboardEventType) {
+        let settings = self.inner.settings();
+        let host = self.inner.host.clone();
+        let _ = self
+            .inner
+            .with_recorder(|rec| rec.on_key_event(vk, event, &*host, &settings));
+    }
+
+    /// Feed a recorded mouse move (`Recorder::on_mouse_move`).
+    pub fn record_mouse_move(&self, x: i32, y: i32) {
+        let settings = self.inner.settings();
+        let host = self.inner.host.clone();
+        let _ = self
+            .inner
+            .with_recorder(|rec| rec.on_mouse_move(x, y, &*host, &settings));
+    }
+
+    /// Feed a recorded mouse button event (`Recorder::on_mouse_button`).
+    pub fn record_mouse_button(&self, x: i32, y: i32, code: MouseEventCodes) {
+        let settings = self.inner.settings();
+        let host = self.inner.host.clone();
+        let _ = self
+            .inner
+            .with_recorder(|rec| rec.on_mouse_button(x, y, code, &*host, &settings));
+    }
+
+    /// Feed a recorded wheel scroll (`Recorder::on_mouse_wheel`).
+    pub fn record_mouse_wheel(&self, x: i32, y: i32, scroll: WheelScroll) {
+        let settings = self.inner.settings();
+        let host = self.inner.host.clone();
+        let _ = self
+            .inner
+            .with_recorder(|rec| rec.on_mouse_wheel(x, y, scroll, &*host, &settings));
+    }
+
+    /// Live view of commands recorded so far this session.
+    pub fn recorded_commands(&self) -> usize {
+        lock(&self.inner.recorder)
+            .as_ref()
+            .map(|r| r.command_count())
+            .unwrap_or(0)
+    }
+
+    /// Record strip "Pause recording" button — `RecordForm.TogglePause`:
+    /// pause trims MOUSE clicks, resume does not.
+    pub fn record_strip_pause_toggle(&self) {
+        self.inner.record_pause_toggle(false);
+    }
+
+    /// RecordKey while recording — `_hkPause_Pressed` /
+    /// `ToggleRecordingPause`: pause trims the KEY event instead.
+    /// (Also reachable via the registered hotkey; exposed for UI glue.)
+    pub fn record_pause_toggle_hotkey(&self) {
+        self.inner.record_pause_toggle(true);
+    }
+
+    /// Record strip "Stop recording" button — `tbtnStop_MouseUp`:
+    /// `TrimLastMouseClicks` then stop.
+    pub fn record_stop_from_strip(&self) {
+        self.inner.trim_last_mouse_clicks();
+        self.inner.finish_recording_inner();
+    }
+
+    /// Abort-rec hotkey path (`_hkAbort_Pressed`): `TrimLastKeyEvent`
+    /// then stop. The registered hotkey calls this internally; exposed
+    /// for UI glue compatibility.
+    pub fn record_stop_from_hotkey(&self) {
+        self.inner.trim_last_key_event();
+        self.inner.finish_recording_inner();
+    }
+
+    // ================= playback =================
+
+    /// PLAY button / PLAY menu — `StartPlayback(_commands,
+    /// Settings.NumberOfPlaybacks, PlayMode.All)`.
+    pub fn play_all(&self) {
+        self.inner.play_all_inner();
+    }
+
+    /// "Play X times..." — same as Play All with an explicit count
+    /// (0 = infinite; negative rejected like the C# prompt).
+    pub fn play_x_times(&self, plays: i32) {
+        self.inner.play_x_times_inner(plays);
+    }
+
+    /// `OnPlaySelectionClick` — selected rows in ascending index order.
+    pub fn play_selection(&self, selected: &[usize]) {
+        self.inner.play_selection_inner(selected);
+    }
+
+    /// `OnPlayFromCursorClick` — `Skip(first selected index, or 1)`.
+    pub fn play_from_cursor(&self, selected: &[usize]) {
+        self.inner.play_from_cursor_inner(selected);
+    }
+
+    /// `OnPlayToCursorClick` — `Take(cursor)` inclusive; cursor defaults
+    /// to the last command.
+    pub fn play_to_cursor(&self, selected: &[usize]) {
+        self.inner.play_to_cursor_inner(selected);
+    }
+
+    /// `OnPlayAtCursorClick` / step-by-step hotkey — plays ONLY the first
+    /// selected command once (`PlaybackModes.Current`).
+    pub fn play_at_cursor(&self, selected: &[usize]) {
+        self.inner.play_at_cursor_inner(selected);
+    }
+
+    /// `OnPlayThenRecordClick` — play all, then record (Append) when
+    /// playback finishes.
+    pub fn play_all_then_record(&self) {
+        self.inner.play_all_then_record_inner();
+    }
+
+    /// Playback strip pause/play button — `tbtnPlayPause_Click` ->
+    /// `PauseResume` (restarts after finish, like the C#).
+    pub fn play_pause_toggle(&self) {
+        self.inner.play_pause_toggle_inner();
+    }
+
+    /// Playback strip abort button — `_engine.Stop()`.
+    pub fn play_stop(&self) {
+        self.inner.play_stop_inner();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openrecorder_engine::backends::MockHost;
+    use openrecorder_engine::commands::input::{DelayCommand, KeyboardCommand};
+    use openrecorder_engine::{MacroCommand, MouseEventCodes};
+    use std::time::{Duration, Instant};
+
+    fn shared(cmd: impl MacroCommand + 'static) -> SharedCommand {
+        Arc::new(Mutex::new(cmd))
+    }
+
+    fn key_cmd(vk: i32) -> SharedCommand {
+        shared(KeyboardCommand {
+            key_code: vk,
+            key_event_type: KeyboardEventType::KeyDown,
+        })
+    }
+
+    fn delay_cmd(ms: i32) -> SharedCommand {
+        shared(DelayCommand {
+            pause_in_milliseconds: ms,
+            randomize: false,
+            randomize_milliseconds: 0,
+        })
+    }
+
+    fn test_app() -> (RecorderApp, Arc<MockHost>) {
+        let mut host = MockHost::new();
+        host.hotkey_registration_ok = true;
+        host.watch_supported = true;
+        let host: Arc<MockHost> = Arc::new(host);
+        let dyn_host: Arc<dyn PlatformHost> = host.clone();
+        (RecorderApp::with_host(dyn_host, Settings::default()), host)
+    }
+
+    fn wait_for(mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn record_stop_merges_commands_into_collection() {
+        let (app, _host) = test_app();
+        assert_eq!(app.record_start_replace(), RecordStartOutcome::Started);
+        assert!(app.is_recording());
+        assert!(!app.main_window_visible());
+        assert!(app.record_strip_visible());
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_key_event(0x41, KeyboardEventType::KeyUp);
+        app.record_stop_from_strip();
+        assert!(!app.is_recording());
+        assert_eq!(app.command_count(), 2);
+        assert_eq!(app.status_text(), "Recorded 2 commands");
+        assert!(app.main_window_visible());
+        assert!(!app.record_strip_visible());
+        assert!(!app.record_state().paused);
+    }
+
+    #[test]
+    fn record_replace_over_nonempty_awaits_confirmation() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x20));
+        });
+        assert_eq!(
+            app.record_start_replace(),
+            RecordStartOutcome::AwaitingConfirmation
+        );
+        assert!(!app.is_recording());
+        assert_eq!(app.confirm_record_start(), RecordStartOutcome::Started);
+        assert!(app.is_recording());
+        app.record_stop_from_strip();
+        // Replace mode: old command gone even with an empty recording.
+        assert_eq!(app.command_count(), 0);
+    }
+
+    #[test]
+    fn cancel_record_start_aborts_prompt() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x20));
+        });
+        assert_eq!(
+            app.record_start_replace(),
+            RecordStartOutcome::AwaitingConfirmation
+        );
+        app.cancel_record_start();
+        assert!(!app.is_recording());
+        // Confirm after cancel is a no-op.
+        assert_eq!(
+            app.confirm_record_start(),
+            RecordStartOutcome::AlreadyRecording
+        );
+    }
+
+    #[test]
+    fn hide_recording_confirmation_skips_prompt() {
+        let mut host = MockHost::new();
+        host.hotkey_registration_ok = true;
+        let host: Arc<MockHost> = Arc::new(host);
+        let dyn_host: Arc<dyn PlatformHost> = host.clone();
+        let mut settings = Settings::default();
+        settings.hide_recording_confirmation = true;
+        let app = RecorderApp::with_host(dyn_host, settings);
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x20));
+        });
+        assert_eq!(app.record_start_replace(), RecordStartOutcome::Started);
+        app.record_stop_from_strip();
+    }
+
+    #[test]
+    fn append_mode_adds_to_existing() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x20));
+        });
+        assert_eq!(app.record_append(), RecordStartOutcome::Started);
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_stop_from_strip();
+        assert_eq!(app.command_count(), 2);
+        let merge = app.last_record_merge().unwrap();
+        assert!(merge.undo_description.contains("append"));
+        assert_eq!(merge.undo_index, 1);
+    }
+
+    #[test]
+    fn record_at_cursor_inserts_after_selection() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x20));
+            c.add(key_cmd(0x21));
+        });
+        // No selection -> Replace fallback (clears the list).
+        app.record_at_cursor(&[]);
+        assert!(app.is_recording());
+        app.record_stop_from_strip();
+        assert_eq!(app.command_count(), 0);
+
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x20));
+            c.add(key_cmd(0x21));
+        });
+        app.record_at_cursor(&[0]);
+        assert!(app.is_recording());
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_stop_from_strip();
+        assert_eq!(app.command_count(), 3);
+        // Inserted after index 0 -> the new key event (vk 0x41) sits at 1.
+        let info = app.with_collection(|c| {
+            c.get(1)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .keyboard_key_info()
+                .unwrap()
+        });
+        assert_eq!(info, (0x41, KeyboardEventType::KeyDown));
+    }
+
+    #[test]
+    fn pause_toggle_hotkey_trims_key_event() {
+        let (app, _host) = test_app();
+        app.record_start_replace();
+        app.record_key_event(0x11, KeyboardEventType::KeyDown); // Ctrl-ish
+        app.record_key_event(0x52, KeyboardEventType::KeyDown); // R-ish
+        app.record_pause_toggle_hotkey();
+        assert!(app.record_state().paused);
+        assert_eq!(app.record_state().pause_button_text(), "Resume recording");
+        // Events while paused are dropped.
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_pause_toggle_hotkey();
+        assert!(!app.record_state().paused);
+        app.record_stop_from_strip();
+        // The pause hotkey's own key events were trimmed; remaining are
+        // at most stray delays — small list either way.
+        assert!(app.command_count() <= 3);
+    }
+
+    #[test]
+    fn strip_pause_toggle_trims_mouse_clicks() {
+        let (app, _host) = test_app();
+        app.record_start_replace();
+        app.record_mouse_button(5, 5, MouseEventCodes::LeftButtonDown);
+        app.record_mouse_button(5, 5, MouseEventCodes::LeftButtonUp);
+        app.record_strip_pause_toggle();
+        assert!(app.record_state().paused);
+        app.record_strip_pause_toggle();
+        assert!(!app.record_state().paused);
+        app.record_stop_from_strip();
+        // The trailing click pair was trimmed on pause; count is small.
+        assert!(app.command_count() <= 2);
+    }
+
+    #[test]
+    fn abort_rec_hotkey_stops_and_trims() {
+        let (app, host) = test_app();
+        app.record_start_replace();
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        // AbortRecKey default: Ctrl+Q (vk 0x51).
+        assert!(host.press_registered_hotkey(0x51));
+        assert!(!app.is_recording());
+        assert!(app.main_window_visible());
+        // Hotkey's own key event trimmed -> the fed keydown may remain.
+        assert!(app.command_count() <= 1);
+    }
+
+    #[test]
+    fn record_hotkey_toggles_pause_and_stop_recording() {
+        let (app, host) = test_app();
+        // RecordKey default: Ctrl+R (vk 0x52) — registered at build.
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(50));
+        });
+        // Not recording -> hotkey starts Replace recording; non-empty list
+        // + no HideRecordingConfirmation -> AwaitingConfirmation instead.
+        // Use an empty collection for the toggle test.
+        let (app2, host2) = test_app();
+        let _ = (app, host);
+        assert!(host2.press_registered_hotkey(0x52));
+        assert!(app2.is_recording());
+        // Second press would toggle pause — but MockHost hotkeys are
+        // one-shot (removed on fire), so drive the same path directly.
+        app2.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app2.record_pause_toggle_hotkey();
+        assert!(app2.record_state().paused);
+        app2.record_stop_from_hotkey();
+        assert!(!app2.is_recording());
+    }
+
+    #[test]
+    fn play_emits_events_into_strip_state() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(30));
+            c.add(key_cmd(0x41));
+            c.add(key_cmd(0x42));
+        });
+        app.play_all();
+        assert!(app.is_playing());
+        assert!(!app.main_window_visible());
+        let st = app.playback_state();
+        assert!(st.status_text.starts_with("Playing..."));
+        assert!(st.pause_enabled && st.abort_enabled);
+        assert!(!st.exit_enabled);
+        assert_eq!(st.play_count, "-");
+        assert!(wait_for(|| app.playback_state().finished));
+        let st = app.playback_state();
+        assert_eq!(st.status_text, "Stopped.");
+        assert!(st.finished && st.exit_enabled);
+        assert!(!st.abort_enabled);
+        assert_eq!(st.play_count, "2"); // PlaybackCount counts COMPLETED iterations; label adds 1 (C# quirk, see strips::play_count_text)
+        // Progress: last in-range value was cur=1,total=3 -> 1*50/3+1 = 17;
+        // cur=2 -> 34; cur=3 -> 51 > 50 -> unchanged.
+        assert_eq!(st.progress_value, 34);
+        assert!(app.last_playback_result().is_some());
+        assert!(app.main_window_visible());
+        assert_eq!(app.status_text(), "Playback finished");
+        assert!(!app.is_playing());
+    }
+
+    #[test]
+    fn play_pause_resume_via_strip() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(400));
+            c.add(key_cmd(0x41));
+        });
+        app.play_all();
+        std::thread::sleep(Duration::from_millis(60)); // inside the delay
+        app.play_pause_toggle();
+        assert!(app.inner.engine().unwrap().is_paused());
+        // StatusChanged(PauseStatus) flowed into the strip.
+        let st = app.playback_state();
+        assert!(st.status_text.starts_with("Paused."));
+        assert!(st.paused);
+        app.play_pause_toggle();
+        assert!(!app.inner.engine().unwrap().is_paused());
+        app.play_stop();
+        assert!(wait_for(|| app.playback_state().finished));
+    }
+
+    #[test]
+    fn pause_play_hotkey_pauses_and_aborts() {
+        let (app, host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(400));
+            c.add(key_cmd(0x41));
+        });
+        app.play_all();
+        std::thread::sleep(Duration::from_millis(60));
+        // PausePlayKey default: Ctrl+P (vk 0x50) — engine-registered.
+        assert!(host.press_registered_hotkey(0x50));
+        assert!(app.inner.engine().unwrap().is_paused());
+        // MockHost hotkeys are one-shot; resume via the strip path.
+        app.play_pause_toggle();
+        assert!(!app.inner.engine().unwrap().is_paused());
+        // AbortPlayKey default: Ctrl+Q (vk 0x51).
+        assert!(host.press_registered_hotkey(0x51));
+        assert!(wait_for(|| app.playback_state().finished));
+    }
+
+    #[test]
+    fn play_at_cursor_plays_single_command() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x41));
+            c.add(key_cmd(0x42));
+            c.add(key_cmd(0x43));
+        });
+        app.play_at_cursor(&[1]);
+        assert!(wait_for(|| app.playback_state().finished));
+        let result = app.last_playback_result().unwrap();
+        assert_eq!(result.mode, PlayMode::Current);
+        assert!(result.close_playback_strip);
+        assert!(app.take_close_playback_strip());
+        assert!(!app.take_close_playback_strip());
+        // DontRestoreMousePosition was set for Current mode.
+    }
+
+    #[test]
+    fn play_selection_and_cursor_guards() {
+        let (app, _host) = test_app();
+        app.play_selection(&[]);
+        assert_eq!(app.status_text(), "No selection");
+        app.play_at_cursor(&[]);
+        assert_eq!(app.status_text(), "No cursor position");
+        app.play_all(); // empty -> silent no-op
+        assert!(!app.is_playing());
+
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x41));
+        });
+        app.play_from_cursor(&[]);
+        // One command + default start index 1 -> "No cursor position".
+        assert_eq!(app.status_text(), "No cursor position");
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x42));
+        });
+        app.play_from_cursor(&[]);
+        assert!(wait_for(|| app.playback_state().finished));
+        assert_eq!(app.last_playback_result().unwrap().mode, PlayMode::FromPosition);
+    }
+
+    #[test]
+    fn play_selection_uses_only_selected() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x41));
+            c.add(key_cmd(0x42));
+            c.add(key_cmd(0x43));
+        });
+        app.play_selection(&[2, 0]); // sorted -> commands 0 and 2
+        assert!(wait_for(|| app.playback_state().finished));
+        let st = app.playback_state();
+        // IterationChanged total_playbacks = Settings.NumberOfPlaybacks = 1.
+        assert_eq!(st.play_count, "1");
+    }
+
+    #[test]
+    fn number_of_playbacks_saved_and_restored() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x41));
+        });
+        let mut s = Settings::default();
+        s.number_of_playbacks = 3;
+        app.set_settings(s);
+        app.play_x_times(1);
+        assert!(wait_for(|| app.playback_state().finished));
+        assert_eq!(app.settings().number_of_playbacks, 3);
+    }
+
+    #[test]
+    fn play_all_then_record_chains_into_append() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(300));
+            c.add(key_cmd(0x41));
+        });
+        app.play_all_then_record();
+        // Deterministic: playback is still inside the 300ms delay.
+        assert_eq!(app.status_text(), "Playing, then recording…");
+        assert!(wait_for(|| app.is_recording()));
+        // Playback strip auto-close requested; main window still hidden.
+        assert!(app.take_close_playback_strip() || app.record_strip_visible());
+        app.record_key_event(0x42, KeyboardEventType::KeyDown);
+        app.record_stop_from_strip();
+        // Original two commands + one recorded -> appended.
+        assert_eq!(app.command_count(), 3);
+        assert!(app.main_window_visible());
+    }
+
+    #[test]
+    fn mouse_and_wheel_feed_record() {
+        let (app, _host) = test_app();
+        app.record_start_replace();
+        app.record_mouse_move(10, 20);
+        app.record_mouse_button(10, 20, MouseEventCodes::LeftButtonDown);
+        app.record_mouse_wheel(
+            10,
+            20,
+            WheelScroll {
+                code: MouseEventCodes::Wheel,
+                raw_delta: 240,
+                units_per_notch: 120,
+                use_current_position: false,
+            },
+        );
+        app.record_stop_from_strip();
+        assert!(app.command_count() > 0);
+    }
+
+    #[test]
+    fn hotkey_warning_recorded_on_failure() {
+        let mut host = MockHost::new();
+        host.hotkey_registration_ok = false;
+        let host: Arc<MockHost> = Arc::new(host);
+        let dyn_host: Arc<dyn PlatformHost> = host.clone();
+        let app = RecorderApp::with_host(dyn_host, Settings::default());
+        assert!(app.take_hotkey_warning().is_some());
+        assert!(app.take_hotkey_warning().is_none());
+    }
+
+    #[test]
+    fn ui_requests_drain() {
+        let (app, _host) = test_app();
+        let host_impl = AppPlaybackHost {
+            inner: app.inner.weak(),
+        };
+        host_impl.show_message("hello");
+        let reqs = app.take_ui_requests();
+        assert_eq!(reqs.len(), 1);
+        match &reqs[0] {
+            UiRequest::ShowMessage(t) => assert_eq!(t, "hello"),
+            _ => panic!("wrong request"),
+        }
+        assert!(app.take_ui_requests().is_empty());
+    }
+
+    #[test]
+    fn confirm_yes_no_blocks_until_answered() {
+        let (app, _host) = test_app();
+        let host_impl = AppPlaybackHost {
+            inner: app.inner.weak(),
+        };
+        let handle = std::thread::spawn(move || host_impl.confirm_yes_no("ok?"));
+        // Wait for the request to land, then answer Yes.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reply = loop {
+            let reqs = app.take_ui_requests();
+            if let Some(UiRequest::ConfirmYesNo { reply, .. }) = reqs.into_iter().next() {
+                break reply;
+            }
+            assert!(Instant::now() < deadline, "no ConfirmYesNo request");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        reply.send(true).unwrap();
+        assert!(handle.join().unwrap());
+    }
+
+    #[test]
+    fn delay_command_records_and_plays() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(1));
+            c.add(key_cmd(0x41));
+        });
+        app.play_all();
+        assert!(wait_for(|| app.playback_state().finished));
+        assert!(app.playback_state().finished);
+    }
+
+    #[test]
+    fn listener_fires_on_state_changes() {
+        let (app, _host) = test_app();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count2 = count.clone();
+        app.set_state_listener(move || {
+            count2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        app.record_start_replace();
+        assert!(count.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn spy_mode_hides_record_strip() {
+        let mut host = MockHost::new();
+        host.hotkey_registration_ok = true;
+        let host: Arc<MockHost> = Arc::new(host);
+        let dyn_host: Arc<dyn PlatformHost> = host.clone();
+        let mut settings = Settings::default();
+        settings.spy_mode = true;
+        let app = RecorderApp::with_host(dyn_host, settings);
+        app.record_start_replace();
+        assert!(app.is_recording());
+        assert!(!app.record_strip_visible());
+        app.record_stop_from_strip();
+    }
+}

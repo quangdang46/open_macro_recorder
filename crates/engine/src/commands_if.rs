@@ -468,9 +468,10 @@ impl MacroCommand for IfPixelFoundCommand {
     fn kind(&self) -> CommandKind {
         CommandKind::If
     }
-    fn screen_search(&self) -> bool {
-        true
-    }
+    // NOTE: deliberately NO screen_search() override — the C#
+    // PlaybackEngine first-screen 300ms check lists exactly four concrete
+    // types (FindPixel/FindImage/IfPixelColor/IfImage); IfPixelFoundCommand
+    // is not among them (likely an upstream oversight kept for compatibility).
 }
 
 // ---------- IF IMAGE ----------
