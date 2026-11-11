@@ -71,15 +71,18 @@ pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) {
 }
 
 /// Port of `MacroCommand.SendControlV` for callers that don't have a
-/// `CommandContext` — same VK_LCONTROL/'V' sequence with 100ms gaps.
+/// `CommandContext` — same modifier/'V' sequence with 100ms gaps. The
+/// modifier VK comes from `host.shortcut_modifier_vk()` (VK_LCONTROL on
+/// Windows, VK_LWIN/Command on macOS).
 fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
-    host.send_key(0xA2, KeyboardEventType::KeyDown); // VK_LCONTROL
+    let mod_vk = host.shortcut_modifier_vk();
+    host.send_key(mod_vk, KeyboardEventType::KeyDown);
     pause_execution(100, 0, Some(&*playback));
     host.send_key(0x56, KeyboardEventType::KeyDown); // 'V'
     pause_execution(100, 0, Some(&*playback));
     host.send_key(0x56, KeyboardEventType::KeyUp);
     pause_execution(100, 0, Some(&*playback));
-    host.send_key(0xA2, KeyboardEventType::KeyUp);
+    host.send_key(mod_vk, KeyboardEventType::KeyUp);
 }
 
 /// The exact clipboard dance shared by TYPE TEXT / TYPE DATE / TYPE

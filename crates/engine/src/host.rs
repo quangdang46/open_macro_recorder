@@ -44,6 +44,13 @@ pub trait PlatformHost: Send + Sync {
     // ---- keyboard ----
     /// Inject a key event; `vk` is a Windows virtual-key code.
     fn send_key(&self, _vk: i32, _event: KeyboardEventType) {}
+    /// VK code of the "primary" shortcut modifier used by the clipboard
+    /// chords (`SendControlV`: the C# original hardcodes VK_LCONTROL).
+    /// Defaults to VK_LCONTROL; macOS overrides to VK_LWIN so the chord
+    /// becomes Cmd+V (kVK_Command) — Control+V is not paste on macOS.
+    fn shortcut_modifier_vk(&self) -> i32 {
+        0xA2 // VK_LCONTROL
+    }
     /// Register a global hotkey; callback fires on the host's input thread.
     fn try_register_hotkey(
         &self,

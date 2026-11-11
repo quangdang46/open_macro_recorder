@@ -583,16 +583,19 @@ pub struct UrlDialogFields {
     pub url: String,
 }
 
-/// Port of `MacroCommand.SendControlV` — Ctrl+V with the original 100ms
-/// gaps, used by PASTE and the TYPE * commands.
+/// Port of `MacroCommand.SendControlV` — shortcut-modifier+V with the
+/// original 100ms gaps, used by PASTE and the TYPE * commands. The
+/// modifier VK comes from `host.shortcut_modifier_vk()` (VK_LCONTROL on
+/// Windows, VK_LWIN/Command on macOS).
 pub fn send_control_v(ctx: &mut CommandContext) {
-    ctx.host.send_key(0xA2, KeyboardEventType::KeyDown); // VK_LCONTROL
+    let mod_vk = ctx.host.shortcut_modifier_vk();
+    ctx.host.send_key(mod_vk, KeyboardEventType::KeyDown);
     ctx.pause(100, 0);
     ctx.host.send_key(0x56, KeyboardEventType::KeyDown); // 'V'
     ctx.pause(100, 0);
     ctx.host.send_key(0x56, KeyboardEventType::KeyUp);
     ctx.pause(100, 0);
-    ctx.host.send_key(0xA2, KeyboardEventType::KeyUp);
+    ctx.host.send_key(mod_vk, KeyboardEventType::KeyUp);
 }
 
 /// Port of `MacroCommand.HotkeyString`: `"(none)"` or mods + key name.

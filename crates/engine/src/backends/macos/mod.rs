@@ -143,6 +143,12 @@ impl PlatformHost for MacosHost {
         input::post_key(vk, event);
     }
 
+    /// macOS paste chord is Cmd+V, not Ctrl+V: VK_LWIN maps to
+    /// kVK_Command (see `input::vk_to_mac_keycode`).
+    fn shortcut_modifier_vk(&self) -> i32 {
+        0x5B // VK_LWIN
+    }
+
     fn try_register_hotkey(
         &self,
         vk: i32,
