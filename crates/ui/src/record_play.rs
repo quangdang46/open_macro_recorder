@@ -974,11 +974,6 @@ impl RecorderApp {
 
     // ---------- state accessors (Slint glue) ----------
 
-    /// Escape hatch for in-crate glue (e.g. driving `Inner` directly).
-    pub(crate) fn inner(&self) -> &Arc<Inner> {
-        &self.inner
-    }
-
     pub fn host(&self) -> &Arc<dyn PlatformHost> {
         &self.inner.host
     }
@@ -1421,8 +1416,13 @@ mod tests {
             c.add(key_cmd(0x20));
             c.add(key_cmd(0x21));
         });
-        // No selection -> Replace fallback (clears the list).
+        // No selection -> Replace fallback (clears the list) — and Replace
+        // over a non-empty list asks for confirmation first.
         app.record_at_cursor(&[]);
+        assert_eq!(
+            app.confirm_record_start(),
+            RecordStartOutcome::Started
+        );
         assert!(app.is_recording());
         app.record_stop_from_strip();
         assert_eq!(app.command_count(), 0);
@@ -1643,8 +1643,9 @@ mod tests {
         app.play_selection(&[2, 0]); // sorted -> commands 0 and 2
         assert!(wait_for(|| app.playback_state().finished));
         let st = app.playback_state();
-        // IterationChanged total_playbacks = Settings.NumberOfPlaybacks = 1.
-        assert_eq!(st.play_count, "1");
+        // Finished -> UpdatePlayCount(PlaybackCount=1 completed) -> "2"
+        // (the label's +1 quirk, see strips::play_count_text).
+        assert_eq!(st.play_count, "2");
     }
 
     #[test]
