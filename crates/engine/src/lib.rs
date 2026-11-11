@@ -1,4 +1,5 @@
 pub mod command;
+pub mod commands;
 pub mod host;
 pub mod primitives;
 pub mod settings;

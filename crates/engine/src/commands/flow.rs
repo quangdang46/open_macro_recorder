@@ -1,0 +1,602 @@
+//! Flow / structural commands — ports of `LabelCommand`, `CommentCommand`,
+//! `BreakpointCommand`, `GotoCommand`, `ExitLoopCommand`, `ElseCommand`,
+//! `EndIfCommand`, `EndRepeatCommand`, `PausePlaybackCommand` and
+//! `PlayMacroCommand` from `SimpleCommands.cs`, plus the `SkipToENDIF` /
+//! `SkipToELSEOrENDIF` depth-counted scans shared with the IF commands.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use crate::command::{
+    CommandContext, CommandKind, ItemColor, MacroCommand, RepeatState, SharedCommand,
+};
+use crate::host::{PlaybackHost, PlatformHost};
+use crate::settings::Settings;
+
+/// `ElseCommand.SkipToENDIF`: scan forward counting nested IFs; the ENDIF
+/// at depth 0 terminates the skip (its index is the jump target).
+pub(crate) fn skip_to_endif(ctx: &CommandContext) -> usize {
+    let mut depth = 0usize;
+    let mut i = ctx.index;
+    while i < ctx.commands.len().saturating_sub(1) {
+        i += 1;
+        match ctx.command_kind(i) {
+            Some(CommandKind::If) => depth += 1,
+            Some(CommandKind::EndIf) => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    i
+}
+
+/// `IfMacroCommand.SkipToELSEOrENDIF`: like `skip_to_endif` but stops at
+/// the first depth-0 ELSE or ENDIF. Nested ELSEs are ignored; only ENDIF
+/// decrements the depth.
+pub(crate) fn skip_to_else_or_endif(ctx: &CommandContext) -> usize {
+    let mut depth = 0usize;
+    let mut i = ctx.index;
+    while i < ctx.commands.len().saturating_sub(1) {
+        i += 1;
+        let kind = ctx.command_kind(i);
+        match kind {
+            Some(CommandKind::If) => depth += 1,
+            Some(CommandKind::EndIf) | Some(CommandKind::Else) => {
+                if depth == 0 {
+                    break;
+                }
+                if kind == Some(CommandKind::EndIf) {
+                    depth -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    i
+}
+
+/// `LabelCommand` — registers itself in the collection's label map via
+/// `label_name()`; playback is a plain no-op.
+pub struct LabelCommand {
+    pub label_name: String,
+}
+
+impl MacroCommand for LabelCommand {
+    fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "LABEL"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["LABEL".to_string(), self.label_name.clone()]
+    }
+    fn to_line(&self) -> String {
+        format!("LABEL : {}", self.label_name)
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::Label
+    }
+    fn label_name(&self) -> Option<&str> {
+        Some(&self.label_name)
+    }
+}
+
+/// `CommentCommand`.
+pub struct CommentCommand {
+    pub text: String,
+}
+
+impl MacroCommand for CommentCommand {
+    fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "COMMENT"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["COMMENT".to_string(), self.text.clone()]
+    }
+    fn to_line(&self) -> String {
+        format!("COMMENT : {}", self.text)
+    }
+}
+
+/// `BreakpointCommand` — stops playback.
+pub struct BreakpointCommand;
+
+impl MacroCommand for BreakpointCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        ctx.playback.stop_playback();
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "BREAKPOINT"
+    }
+    fn to_line(&self) -> String {
+        "BREAKPOINT".to_string()
+    }
+}
+
+/// `GotoCommand` — jumps to the label's command index. Inside a REPEAT
+/// whose body does not contain the target, the repeater is popped (and its
+/// counter reset) before jumping. Missing label = no-op.
+pub struct GotoCommand {
+    pub label_name: String,
+}
+
+impl MacroCommand for GotoCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        // C# guards the whole lookup with `LabelCommands.Count != 0` and a
+        // try/catch; `label_index` returning None covers both.
+        let command_index = ctx.label_index(&self.label_name)?;
+        if let Some(repeat) = ctx.repeaters.last() {
+            // The boundary is the LAST EndRepeatCommand after the repeat
+            // start (faithful to the C# scan, not nesting-matched). `num != 0`
+            // means "an EndRepeat was found" since index 0 can't be one here.
+            let mut last_end_repeat = 0usize;
+            for i in repeat.command_index..ctx.commands.len() {
+                if ctx.command_kind(i) == Some(CommandKind::EndRepeat) {
+                    last_end_repeat = i;
+                }
+            }
+            if last_end_repeat != 0
+                && (command_index < repeat.command_index || command_index > last_end_repeat)
+            {
+                ctx.repeaters.pop();
+            }
+        }
+        Some(command_index)
+    }
+    fn command_name(&self) -> &'static str {
+        "GOTO"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["GOTO".to_string(), self.label_name.clone()]
+    }
+    fn to_line(&self) -> String {
+        format!("GOTO : {}", self.label_name)
+    }
+}
+
+/// `ExitLoopCommand` — forward scan counting nested REPEAT/ENDREPEAT to
+/// find the matching ENDREPEAT, pops the repeater and jumps there.
+/// Unterminated loop returns `count - 1` (end of list).
+pub struct ExitLoopCommand;
+
+impl MacroCommand for ExitLoopCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        let mut depth = 0usize;
+        let mut i = ctx.index;
+        let end = loop {
+            i += 1;
+            if i >= ctx.commands.len() {
+                break None;
+            }
+            match ctx.command_kind(i) {
+                Some(CommandKind::EndRepeat) => {
+                    if depth == 0 {
+                        break Some(i);
+                    }
+                    depth -= 1;
+                }
+                Some(CommandKind::Repeat) => depth += 1,
+                _ => {}
+            }
+        };
+        match end {
+            Some(i) => {
+                // C# also pops + resets the repeater on success.
+                if let Some(state) = ctx.repeaters.pop() {
+                    state.iteration = 0;
+                }
+                Some(i)
+            }
+            None => Some(ctx.commands.len() - 1),
+        }
+    }
+    fn command_name(&self) -> &'static str {
+        "EXIT LOOP"
+    }
+    fn to_line(&self) -> String {
+        "EXIT LOOP".to_string()
+    }
+}
+
+/// `ElseCommand` — skips to the matching ENDIF.
+pub struct ElseCommand;
+
+impl MacroCommand for ElseCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        Some(skip_to_endif(ctx))
+    }
+    fn command_name(&self) -> &'static str {
+        "ELSE"
+    }
+    fn to_line(&self) -> String {
+        "ELSE".to_string()
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::Else
+    }
+}
+
+/// `EndIfCommand` — file keyword is `ENDIF`, display name `END IF`.
+pub struct EndIfCommand;
+
+impl MacroCommand for EndIfCommand {
+    fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "END IF"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["ENDIF".to_string()]
+    }
+    fn to_line(&self) -> String {
+        "ENDIF".to_string()
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::EndIf
+    }
+}
+
+/// `EndRepeatCommand` — iterates the innermost repeater; loops back to the
+/// REPEAT command (engine +1 resumes at REPEAT+1) or pops and continues.
+pub struct EndRepeatCommand;
+
+impl MacroCommand for EndRepeatCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        let Some(state) = ctx.repeaters.last_mut() else {
+            return None;
+        };
+        if state.iterate() {
+            return Some(state.command_index);
+        }
+        ctx.repeaters.pop();
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "END REPEAT"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["END REPEAT".to_string()]
+    }
+    fn to_line(&self) -> String {
+        "ENDREPEAT".to_string()
+    }
+    fn kind(&self) -> CommandKind {
+        CommandKind::EndRepeat
+    }
+}
+
+/// `PausePlaybackCommand`.
+pub struct PausePlaybackCommand;
+
+impl MacroCommand for PausePlaybackCommand {
+    fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        ctx.playback.pause_playback();
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "PAUSE PLAYBACK"
+    }
+    fn to_line(&self) -> String {
+        "PAUSE PLAYBACK".to_string()
+    }
+}
+
+/// `PlayMacroCommand` — runtime no-op; the collection inlines the file's
+/// commands at load time (see `play_macro_path`).
+pub struct PlayMacroCommand {
+    pub filename: String,
+}
+
+impl MacroCommand for PlayMacroCommand {
+    fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+        None
+    }
+    fn command_name(&self) -> &'static str {
+        "PLAY MACRO"
+    }
+    fn describe(&self) -> Vec<String> {
+        vec!["PLAY MACRO".to_string(), self.filename.clone()]
+    }
+    fn to_line(&self) -> String {
+        format!("PLAY MACRO : {}", self.filename)
+    }
+    fn play_macro_path(&self) -> Option<String> {
+        Some(self.filename.clone())
+    }
+}
+
+// ---------- tests ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Stub {
+        kind: CommandKind,
+    }
+
+    impl MacroCommand for Stub {
+        fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+            None
+        }
+        fn command_name(&self) -> &'static str {
+            "STUB"
+        }
+        fn to_line(&self) -> String {
+            "STUB".to_string()
+        }
+        fn kind(&self) -> CommandKind {
+            self.kind
+        }
+    }
+
+    struct MockHost;
+    impl PlatformHost for MockHost {}
+
+    struct MockPlayback {
+        stopped: AtomicBool,
+        paused: AtomicBool,
+    }
+    impl PlaybackHost for MockPlayback {
+        fn is_stopped(&self) -> bool {
+            self.stopped.load(Ordering::Relaxed)
+        }
+        fn pause_playback(&mut self) {
+            self.paused.store(true, Ordering::Relaxed);
+        }
+        fn resume_playback(&mut self) {}
+        fn stop_playback(&mut self) {
+            self.stopped.store(true, Ordering::Relaxed);
+        }
+        fn pause_play_wait_for_user(&mut self) {}
+        fn resume_play_wait_for_user(&mut self) {}
+    }
+
+    fn cmd(kind: CommandKind) -> SharedCommand {
+        Arc::new(Mutex::new(Stub { kind }))
+    }
+
+    fn ctx<'a>(
+        index: usize,
+        commands: &'a [SharedCommand],
+        labels: &'a HashMap<String, usize>,
+        repeaters: &'a mut Vec<RepeatState>,
+        host: &'a mut dyn PlatformHost,
+        playback: &'a mut dyn PlaybackHost,
+        settings: &'a Settings,
+    ) -> CommandContext<'a> {
+        CommandContext { index, commands, label_commands: labels, repeaters, host, playback, settings }
+    }
+
+    #[test]
+    fn goto_jumps_to_label_index() {
+        let commands = vec![cmd(CommandKind::Other), cmd(CommandKind::Label)];
+        let labels = HashMap::from([("start".to_string(), 1usize)]);
+        let mut repeaters = Vec::new();
+        let mut host = MockHost;
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let settings = Settings::default();
+        let mut c = GotoCommand { label_name: "start".into() };
+        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(c.process(&mut cx), Some(1));
+    }
+
+    #[test]
+    fn goto_missing_label_is_noop() {
+        let commands = vec![cmd(CommandKind::Other)];
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let mut host = MockHost;
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let settings = Settings::default();
+        let mut c = GotoCommand { label_name: "nope".into() };
+        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(c.process(&mut cx), None);
+    }
+
+    #[test]
+    fn goto_inside_repeat_pops_repeater_when_target_outside() {
+        // REPEAT@0 .. ENDOREPEAT@3 ; label "out"@5 is outside -> pop.
+        let commands = vec![
+            cmd(CommandKind::Repeat),
+            cmd(CommandKind::Other),
+            cmd(CommandKind::Other),
+            cmd(CommandKind::EndRepeat),
+            cmd(CommandKind::Other),
+            cmd(CommandKind::Label),
+        ];
+        let labels = HashMap::from([("out".to_string(), 5usize)]);
+        let mut repeaters = vec![RepeatState::new(0, 3)];
+        let mut host = MockHost;
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let settings = Settings::default();
+        let mut c = GotoCommand { label_name: "out".into() };
+        let mut cx = ctx(1, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(c.process(&mut cx), Some(5));
+        assert!(repeaters.is_empty());
+    }
+
+    #[test]
+    fn goto_inside_repeat_keeps_repeater_when_target_inside() {
+        let commands = vec![
+            cmd(CommandKind::Repeat),
+            cmd(CommandKind::Other),
+            cmd(CommandKind::Label),
+            cmd(CommandKind::Other),
+            cmd(CommandKind::EndRepeat),
+        ];
+        let labels = HashMap::from([("in".to_string(), 2usize)]);
+        let mut repeaters = vec![RepeatState::new(0, 3)];
+        let mut host = MockHost;
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let settings = Settings::default();
+        let mut c = GotoCommand { label_name: "in".into() };
+        let mut cx = ctx(1, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(c.process(&mut cx), Some(2));
+        assert_eq!(repeaters.len(), 1);
+    }
+
+    #[test]
+    fn exit_loop_finds_matching_endrepeat_with_nesting() {
+        // 0 EXIT LOOP, 1 REPEAT, 2 REPEAT, 3 ENDOREPEAT(inner), 4 ENDOREPEAT(outer)
+        let commands = vec![
+            cmd(CommandKind::Other),
+            cmd(CommandKind::Repeat),
+            cmd(CommandKind::Repeat),
+            cmd(CommandKind::EndRepeat),
+            cmd(CommandKind::EndRepeat),
+        ];
+        let labels = HashMap::new();
+        let mut repeaters = vec![RepeatState::new(1, 2)];
+        let mut host = MockHost;
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let settings = Settings::default();
+        let mut c = ExitLoopCommand;
+        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(c.process(&mut cx), Some(4));
+        assert!(repeaters.is_empty());
+    }
+
+    #[test]
+    fn exit_loop_unterminated_returns_last_index() {
+        let commands = vec![cmd(CommandKind::Other), cmd(CommandKind::Other), cmd(CommandKind::Other)];
+        let labels = HashMap::new();
+        let mut repeaters = vec![RepeatState::new(0, 2)];
+        let mut host = MockHost;
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let settings = Settings::default();
+        let mut c = ExitLoopCommand;
+        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(c.process(&mut cx), Some(2));
+    }
+
+    #[test]
+    fn else_skips_nested_if_to_endif() {
+        // 0 ELSE, 1 IF, 2 ELSE, 3 ENDIF(inner), 4 ENDIF(outer)
+        let commands = vec![
+            cmd(CommandKind::Else),
+            cmd(CommandKind::If),
+            cmd(CommandKind::Else),
+            cmd(CommandKind::EndIf),
+            cmd(CommandKind::EndIf),
+        ];
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let mut host = MockHost;
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let settings = Settings::default();
+        let mut c = ElseCommand;
+        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(c.process(&mut cx), Some(4));
+    }
+
+    #[test]
+    fn skip_to_else_or_endif_stops_at_first_depth0_boundary() {
+        // 0 IF, 1 ELSE, 2 IF, 3 ENDIF, 4 ENDIF
+        let commands = vec![
+            cmd(CommandKind::If),
+            cmd(CommandKind::Else),
+            cmd(CommandKind::If),
+            cmd(CommandKind::EndIf),
+            cmd(CommandKind::EndIf),
+        ];
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let mut host = MockHost;
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let settings = Settings::default();
+        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(skip_to_else_or_endif(&cx), 1);
+    }
+
+    #[test]
+    fn endrepeat_iterates_then_pops() {
+        let commands = vec![cmd(CommandKind::Repeat), cmd(CommandKind::Other), cmd(CommandKind::EndRepeat)];
+        let labels = HashMap::new();
+        let mut repeaters = vec![RepeatState::new(0, 2)];
+        let mut host = MockHost;
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let settings = Settings::default();
+        let mut c = EndRepeatCommand;
+        // First ENDOREPEAT: iteration 1 <= count-1 -> jump back to REPEAT@0.
+        let mut cx = ctx(2, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(c.process(&mut cx), Some(0));
+        assert_eq!(repeaters.len(), 1);
+        // Second: iteration 2 > count-1 -> reset + pop -> None.
+        let mut cx = ctx(2, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(c.process(&mut cx), None);
+        assert!(repeaters.is_empty());
+    }
+
+    #[test]
+    fn endrepeat_without_repeater_is_noop() {
+        let commands = vec![cmd(CommandKind::EndRepeat)];
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let mut host = MockHost;
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let settings = Settings::default();
+        let mut c = EndRepeatCommand;
+        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(c.process(&mut cx), None);
+    }
+
+    #[test]
+    fn breakpoint_stops_and_pause_pauses_playback() {
+        let commands = Vec::new();
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let mut host = MockHost;
+        let mut playback = MockPlayback { stopped: AtomicBool::new(false), paused: AtomicBool::new(false) };
+        let settings = Settings::default();
+        let mut b = BreakpointCommand;
+        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(b.process(&mut cx), None);
+        assert!(playback.stopped.load(Ordering::Relaxed));
+
+        let mut p = PausePlaybackCommand;
+        let mut cx = ctx(0, &commands, &labels, &mut repeaters, &mut host, &mut playback, &settings);
+        assert_eq!(p.process(&mut cx), None);
+        assert!(playback.paused.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn to_line_and_describe_match_csharp() {
+        assert_eq!(LabelCommand { label_name: "start".into() }.to_line(), "LABEL : start");
+        assert_eq!(CommentCommand { text: "hi".into() }.to_line(), "COMMENT : hi");
+        assert_eq!(BreakpointCommand.to_line(), "BREAKPOINT");
+        assert_eq!(GotoCommand { label_name: "l".into() }.to_line(), "GOTO : l");
+        assert_eq!(ExitLoopCommand.to_line(), "EXIT LOOP");
+        assert_eq!(ElseCommand.to_line(), "ELSE");
+        assert_eq!(EndIfCommand.to_line(), "ENDIF");
+        assert_eq!(EndIfCommand.command_name(), "END IF");
+        assert_eq!(EndRepeatCommand.to_line(), "ENDREPEAT");
+        assert_eq!(PausePlaybackCommand.to_line(), "PAUSE PLAYBACK");
+        assert_eq!(PlayMacroCommand { filename: "a.mcr".into() }.to_line(), "PLAY MACRO : a.mcr");
+
+        assert_eq!(LabelCommand { label_name: "s".into() }.describe(), vec!["LABEL", "s"]);
+        assert_eq!(EndIfCommand.describe(), vec!["ENDIF"]);
+        assert_eq!(PlayMacroCommand { filename: "a.mcr".into() }.play_macro_path().as_deref(), Some("a.mcr"));
+        assert_eq!(LabelCommand { label_name: "x".into() }.kind(), CommandKind::Label);
+        assert_eq!(EndRepeatCommand.kind(), CommandKind::EndRepeat);
+        assert_eq!(CommentCommand { text: "t".into() }.item_color(), ItemColor::Red);
+    }
+
+    #[test]
+    fn comment_payload_is_not_escaped_like_csharp() {
+        // C# `ToString()` concatenates CommentText raw (no " : " escaping).
+        let c = CommentCommand { text: "a : b".into() };
+        assert_eq!(c.to_line(), "COMMENT : a : b");
+    }
+}
