@@ -1,0 +1,145 @@
+//! Platform input-tap plumbing for the recording session — the missing
+//! half of `RecorderApp::begin_recording` (E2E-VERIFICATION.md Bug 2).
+//!
+//! The engine owns two different tap shapes:
+//!
+//! - macOS [`MacInputRecorder`] is a raw `CGEventTap` event *source*; it
+//!   converts `CGEvent`s into [`RecordedInputEvent`]s. `Inner` feeds them
+//!   into the shared [`Recorder`] through `record_*_event`, exactly like
+//!   the documented drain mapping in `backends/macos/recorder.rs`.
+//! - Windows has no equivalent raw source wired to the UI: the LL hooks
+//!   live in `backends::windows::InputHook`, which delivers
+//!   [`RecordedInput`]s on its dispatcher thread. `Inner::feed_windows_input`
+//!   applies the same translation `WinInputRecorder::dispatch_event` uses.
+//!
+//! Both taps call back into `Inner` through a `Weak`, so a stopped or
+//! dropped app never keeps the tap alive, and `RecorderApp::with_host`
+//! (the test constructor) disables the tap entirely — unit tests feed
+//! events through `Inner::feed_*` directly.
+
+use std::sync::Weak;
+
+use crate::record_play::Inner;
+
+/// Running platform input tap. `stop` tears the OS hook down and joins
+/// the tap's threads (bounded — the macOS wrapper waits on a channel the
+/// tap thread services, Windows `InputHook::drop` joins its pump).
+#[cfg(target_os = "macos")]
+pub(crate) struct InputTapHandle {
+    /// Signals the owner thread to stop the `MacInputRecorder`.
+    stop_tx: std::sync::mpsc::Sender<()>,
+    /// The owner thread — joins after the recorder reports stopped.
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Running platform input tap — Windows keeps the `InputHook` itself;
+/// dropping it unhooks and joins the pump/dispatcher threads.
+#[cfg(windows)]
+pub(crate) struct InputTapHandle {
+    hook: Option<openrecorder_engine::backends::InputHook>,
+}
+
+/// Placeholder on platforms without an input backend.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) struct InputTapHandle;
+
+impl InputTapHandle {
+    /// Stop the tap. Idempotent; also runs on drop.
+    pub(crate) fn stop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.stop_tx.send(());
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+        #[cfg(windows)]
+        {
+            // Drop runs InputHook's unhook + thread joins.
+            self.hook = None;
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {}
+    }
+}
+
+impl Drop for InputTapHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Install the platform input tap feeding `inner`. Returns `Err` when the
+/// OS refuses the hook (missing Accessibility/Input Monitoring permission
+/// on macOS, `SetWindowsHookEx` failure on Windows) — the caller treats
+/// that like the C# `Start()` returning false.
+#[cfg(target_os = "macos")]
+pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, String> {
+    use openrecorder_engine::MacInputRecorder;
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    // `MacInputRecorder` owns a `CFRunLoop`-holding `InputTap` and is not
+    // `Send`; it must live on its own thread for its whole lifetime.
+    let join = std::thread::Builder::new()
+        .name("MacInputRecorder".into())
+        .spawn(move || {
+            let mut recorder = MacInputRecorder::new();
+            recorder.set_event_handler(move |ev| {
+                if let Some(inner) = inner.upgrade() {
+                    inner.feed_recorded_event(ev);
+                }
+            });
+            let ok = recorder.start();
+            let _ = ready_tx.send(ok);
+            if !ok {
+                return;
+            }
+            // Block until `InputTapHandle::stop` signals (or the sender is
+            // dropped), then tear the CGEventTap down — `stop` joins the
+            // tap's runloop thread, so no handler call outlives this.
+            let _ = stop_rx.recv();
+            recorder.stop();
+        })
+        .map_err(|e| format!("cannot spawn input tap thread: {e}"))?;
+
+    match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(true) => Ok(InputTapHandle {
+            stop_tx,
+            join: Some(join),
+        }),
+        Ok(false) => {
+            let _ = join.join();
+            Err("CGEventTap could not be created — grant Accessibility and \
+                 Input Monitoring permission in System Settings → Privacy & \
+                 Security."
+                .to_string())
+        }
+        Err(e) => {
+            let _ = join.join();
+            Err(format!("input tap did not start: {e}"))
+        }
+    }
+}
+
+/// Windows: `InputHook` runs its own pump + dispatcher threads and calls
+/// `on_event` per low-level input event — feed them straight into `Inner`.
+#[cfg(windows)]
+pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, String> {
+    use openrecorder_engine::backends::InputHook;
+
+    let hook = InputHook::start(move |ev| {
+        if let Some(inner) = inner.upgrade() {
+            inner.feed_windows_input(ev);
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(InputTapHandle { hook: Some(hook) })
+}
+
+/// No platform input backend on this OS — recording still "works" for
+/// manually fed events (`RecorderApp::record_*`), it just captures nothing.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn start_input_tap(_inner: Weak<Inner>) -> Result<InputTapHandle, String> {
+    Ok(InputTapHandle)
+}

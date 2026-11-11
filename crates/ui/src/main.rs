@@ -143,6 +143,36 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     let recorder = RecorderApp::new();
     dialog_shell::sync_recorder_collection(&state, &recorder);
 
+    // Record strip (RecordForm port): the borderless topmost strip shown
+    // while `RecorderApp::record_strip_visible()` — pause/resume and
+    // trim+stop buttons wired to the same paths the hotkeys use.
+    let record_strip = match ui::RecordStrip::new() {
+        Ok(strip) => {
+            let (pause_tip, stop_tip) = ui::strips::record_button_tips(&recorder.settings());
+            strip.set_pause_tip(pause_tip.into());
+            strip.set_stop_tip(stop_tip.into());
+            {
+                let recorder = recorder.clone();
+                strip.on_toggle_pause(move || recorder.record_strip_pause_toggle());
+            }
+            {
+                let recorder = recorder.clone();
+                strip.on_stop(move || recorder.record_stop_from_strip());
+            }
+            // C# chrome: FormBorderStyle.None + TopMost + no taskbar.
+            ui::strips::install_strip_chrome(strip.window());
+            let _ = strip.hide();
+            Some(strip)
+        }
+        Err(e) => {
+            eprintln!("openrecorder: cannot create record strip: {e}");
+            None
+        }
+    };
+    // `record_strip` itself must outlive `window.run()` — the tick only
+    // holds a `Weak`, so dropping the handle here would close the strip.
+    let record_strip_weak = record_strip.as_ref().map(|s| s.as_weak());
+
     let window = match ui::MainWindow::new() {
         Ok(w) => w,
         Err(e) => {
@@ -229,6 +259,8 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let autoplay = autoplay_launched;
         let mut last_handled_result: Option<(usize, usize, ui::record_play::PlayMode)> = None;
         let mut window_visible: Option<bool> = None;
+        let mut strip_shown = false;
+        let mut strip_paused: Option<bool> = None;
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, SHELL_TICK, move || {
             let Some(win) = weak.upgrade() else { return };
@@ -284,6 +316,50 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     let _ = win.show();
                 } else {
                     let _ = win.hide();
+                }
+            }
+
+            // Record strip (RecordForm): show while recording && !SpyMode,
+            // hide on stop; the pause caption follows `RecordStripState`.
+            if let Some(weak) = &record_strip_weak {
+                let want = recorder.record_strip_visible();
+                if want != strip_shown {
+                    strip_shown = want;
+                    strip_paused = None;
+                    if let Some(strip) = weak.upgrade() {
+                        if want {
+                            // RecordForm placement: top-left of the working
+                            // area, or right edge of the full screen bounds
+                            // (the original Bounds.Width quirk) when
+                            // PlayRecFormsOnTheRight. `PlatformHost` exposes
+                            // no working-area rect, so screen size stands in
+                            // for both (documented approximation).
+                            let s = recorder.settings();
+                            let w = recorder.host().screen_width();
+                            let (x, y) = ui::strips::record_strip_origin(
+                                0,
+                                0,
+                                w,
+                                s.play_rec_forms_on_the_right,
+                            );
+                            strip
+                                .window()
+                                .set_position(slint::PhysicalPosition::new(x, y));
+                            let _ = strip.show();
+                        } else {
+                            let _ = strip.hide();
+                        }
+                    }
+                }
+                if want {
+                    let paused = recorder.record_state().paused;
+                    if strip_paused != Some(paused) {
+                        strip_paused = Some(paused);
+                        if let Some(strip) = weak.upgrade() {
+                            strip
+                                .set_pause_text(recorder.record_state().pause_button_text().into());
+                        }
+                    }
                 }
             }
 

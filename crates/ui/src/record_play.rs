@@ -55,12 +55,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+#[cfg(windows)]
+use openrecorder_engine::backends::RecordedInput;
+#[cfg(windows)]
+use openrecorder_engine::WINDOWS_WHEEL_DELTA;
 use openrecorder_engine::{
     create_host, hotkey_string, merge_recorded, HotkeyModifiers, InputRecorder, KeyboardEventType,
     MacroCommandsCollection, MouseEventCodes, PlatformHost, PlaybackEngine, PlaybackEvent,
     PlaybackHost, RecordMergeMode, Recorder, Settings, SharedCommand, WheelScroll,
 };
+#[cfg(target_os = "macos")]
+use openrecorder_engine::{RecordedInputEvent, MACOS_SCROLL_UNITS_PER_NOTCH};
 
+use crate::record_tap::{self, InputTapHandle};
 use crate::strips::{PlaybackStripState, RecordStripState, StripEnv};
 
 // ---------- UI requests (dialogs / UI-thread actions) ----------
@@ -297,6 +304,15 @@ pub(crate) struct Inner {
     /// across `pause()`/`stop()` would deadlock on a non-reentrant Mutex).
     engine: Mutex<Option<Arc<PlaybackEngine>>>,
     recorder: Mutex<Option<Recorder>>,
+    /// Running platform input tap (CGEventTap / LL hooks) feeding the
+    /// recorder — installed by `begin_recording`, torn down by
+    /// `finish_recording_inner`/`shutdown`.
+    input_tap: Mutex<Option<InputTapHandle>>,
+    /// Whether `begin_recording` installs the platform tap. `true` for
+    /// [`RecorderApp::new`] (production); `false` for
+    /// [`RecorderApp::with_host`] so tests with a `MockHost` never spawn a
+    /// real OS hook.
+    use_platform_tap: bool,
     playback_state: Mutex<PlaybackStripState>,
     record_state: Mutex<RecordStripState>,
     /// C# `StatusBarText` (initial "Ready").
@@ -491,6 +507,140 @@ impl Inner {
         let _ = self.with_recorder(|rec| rec.trim_last_mouse_clicks(&*host, &settings));
     }
 
+    // ---------- recorded-event feeds (RecorderApp + platform tap) ----------
+
+    /// `Recorder::on_key_event` with the live settings/host snapshot.
+    /// Called by [`RecorderApp::record_key_event`] and the platform taps.
+    pub(crate) fn record_key_event(&self, vk: i32, event: KeyboardEventType) {
+        let settings = self.settings();
+        let host = self.host.clone();
+        let _ = self.with_recorder(|rec| rec.on_key_event(vk, event, &*host, &settings));
+    }
+
+    /// `Recorder::on_mouse_move` — see [`Self::record_key_event`].
+    pub(crate) fn record_mouse_move(&self, x: i32, y: i32) {
+        let settings = self.settings();
+        let host = self.host.clone();
+        let _ = self.with_recorder(|rec| rec.on_mouse_move(x, y, &*host, &settings));
+    }
+
+    /// `Recorder::on_mouse_button` — see [`Self::record_key_event`].
+    pub(crate) fn record_mouse_button(&self, x: i32, y: i32, code: MouseEventCodes) {
+        let settings = self.settings();
+        let host = self.host.clone();
+        let _ = self.with_recorder(|rec| rec.on_mouse_button(x, y, code, &*host, &settings));
+    }
+
+    /// `Recorder::on_mouse_wheel` — see [`Self::record_key_event`].
+    pub(crate) fn record_mouse_wheel(&self, x: i32, y: i32, scroll: WheelScroll) {
+        let settings = self.settings();
+        let host = self.host.clone();
+        let _ = self.with_recorder(|rec| rec.on_mouse_wheel(x, y, scroll, &*host, &settings));
+    }
+
+    /// macOS tap drain entry point — maps one [`RecordedInputEvent`] onto
+    /// the `Recorder::on_*` calls documented in
+    /// `backends/macos/recorder.rs`. Runs on the CGEventTap runloop thread.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn feed_recorded_event(&self, ev: RecordedInputEvent) {
+        match ev {
+            RecordedInputEvent::Key { vk, down } | RecordedInputEvent::Modifier { vk, down } => {
+                // C# `RecordModifier` emits a plain KeyboardCommand —
+                // flagsChanged inference already happened in the tap.
+                self.record_key_event(
+                    vk,
+                    if down {
+                        KeyboardEventType::KeyDown
+                    } else {
+                        KeyboardEventType::KeyUp
+                    },
+                );
+            }
+            RecordedInputEvent::MouseMove { x, y } => self.record_mouse_move(x, y),
+            RecordedInputEvent::MouseButton { button, down, x, y } => {
+                self.record_mouse_button(x, y, button.event_code(down))
+            }
+            RecordedInputEvent::Scroll { delta_y } => {
+                // C# `RecordScroll`: `round(delta / 3)` notches with
+                // `UseCurrentPositionIgnoreXY`. The shared
+                // `wheel_delta_units` truncates, so pre-round to a whole
+                // number of notches — a multiple of `units_per_notch`
+                // divides exactly.
+                let notches =
+                    (f64::from(delta_y) / f64::from(MACOS_SCROLL_UNITS_PER_NOTCH)).round() as i32;
+                self.record_mouse_wheel(
+                    0,
+                    0,
+                    WheelScroll {
+                        code: MouseEventCodes::Wheel,
+                        raw_delta: notches * MACOS_SCROLL_UNITS_PER_NOTCH,
+                        units_per_notch: MACOS_SCROLL_UNITS_PER_NOTCH,
+                        use_current_position: true,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Windows tap drain entry point — the same `RecordedInput` →
+    /// `Recorder::on_*` translation as `WinInputRecorder::dispatch_event`,
+    /// but feeding this session's `Recorder` instead of the backend's own.
+    /// Runs on the hook dispatcher thread.
+    #[cfg(windows)]
+    pub(crate) fn feed_windows_input(&self, ev: RecordedInput) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        };
+
+        match ev {
+            RecordedInput::Key { vk, up, .. } => self.record_key_event(
+                vk as i32,
+                if up {
+                    KeyboardEventType::KeyUp
+                } else {
+                    KeyboardEventType::KeyDown
+                },
+            ),
+            RecordedInput::Mouse {
+                msg,
+                x,
+                y,
+                mouse_data,
+            } => match msg {
+                WM_MOUSEMOVE => self.record_mouse_move(x, y),
+                WM_LBUTTONDOWN => self.record_mouse_button(x, y, MouseEventCodes::LeftButtonDown),
+                WM_LBUTTONUP => self.record_mouse_button(x, y, MouseEventCodes::LeftButtonUp),
+                WM_RBUTTONDOWN => self.record_mouse_button(x, y, MouseEventCodes::RightButtonDown),
+                WM_RBUTTONUP => self.record_mouse_button(x, y, MouseEventCodes::RightButtonUp),
+                WM_MBUTTONDOWN => self.record_mouse_button(x, y, MouseEventCodes::MiddleButtonDown),
+                WM_MBUTTONUP => self.record_mouse_button(x, y, MouseEventCodes::MiddleButtonUp),
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                    // Signed high word of mouseData — `(short)(mouseData >> 16)`.
+                    let raw = (mouse_data >> 16) as u16 as i16 as i32;
+                    if raw != 0 {
+                        self.record_mouse_wheel(
+                            x,
+                            y,
+                            WheelScroll {
+                                code: if msg == WM_MOUSEWHEEL {
+                                    MouseEventCodes::Wheel
+                                } else {
+                                    MouseEventCodes::HorizontalWheel
+                                },
+                                raw_delta: raw,
+                                units_per_notch: WINDOWS_WHEEL_DELTA,
+                                use_current_position: false,
+                            },
+                        );
+                    }
+                }
+                // Unknown messages dropped, like `WinInputRecorder`.
+                _ => {}
+            },
+        }
+    }
+
     fn sync_record_state(&self) {
         let paused = lock(&self.recorder)
             .as_ref()
@@ -574,6 +724,22 @@ impl Inner {
         *lock(&self.pending_record_at) = at_index;
         lock(&self.record_state).paused = false;
 
+        // Install the platform input tap (CGEventTap on macOS, LL hooks on
+        // Windows) that feeds the recorder. A refusal rolls the session
+        // back, like the C# `WinInputHook.Start` returning false.
+        if self.use_platform_tap {
+            match record_tap::start_input_tap(self.weak()) {
+                Ok(tap) => *lock(&self.input_tap) = Some(tap),
+                Err(e) => {
+                    lock(&self.recorder).take();
+                    *lock(&self.record_mode) = RecordMergeMode::Replace;
+                    *lock(&self.pending_record_at) = None;
+                    self.set_status(format!("Could not start input recording.\n{e}"));
+                    return RecordStartOutcome::Failed;
+                }
+            }
+        }
+
         // Original RecordForm_Load: playback hotkeys are suspended while
         // recording (RecordKey stays — it toggles pause/resume; AbortRecKey
         // is registered separately).
@@ -594,6 +760,12 @@ impl Inner {
     /// `OnStopRecordClick` / `RecordForm_FormClosing`: stop the recorder,
     /// merge per `_recordMode`, restore hotkeys and re-show the window.
     fn finish_recording_inner(&self) {
+        // Stop the platform tap FIRST so no more events arrive while the
+        // session drains/merges (C# `WinInputHook.Stop` unhooks before the
+        // trim). Joining the tap thread also flushes every in-flight feed.
+        if let Some(mut tap) = lock(&self.input_tap).take() {
+            tap.stop();
+        }
         let recorded = {
             let mut slot = lock(&self.recorder);
             match slot.take() {
@@ -950,18 +1122,40 @@ pub struct RecorderApp {
 }
 
 impl RecorderApp {
-    /// Production constructor — real platform backend + persisted settings.
-    /// Panics on OSes without a backend yet (same as `create_host`).
+    /// Production constructor — real platform backend + persisted settings
+    /// + the platform input tap (CGEventTap / LL hooks) that captures
+    /// recorded input. Panics on OSes without a backend yet (same as
+    /// `create_host`).
     pub fn new() -> Self {
-        Self::with_host(
+        Self::build(
             Arc::from(create_host()),
             openrecorder_engine::load_settings(),
+            true,
         )
     }
 
-    /// Test/custom-backend constructor. Registers the main hotkeys
-    /// immediately, like `MainForm`'s ctor calling `RegisterMainHotkeys`.
+    /// Test/custom-backend constructor — does NOT install the platform
+    /// input tap, so a `MockHost` (or any custom host) never spawns a real
+    /// OS hook; feed events through the `record_*_event` methods instead.
+    /// Registers the main hotkeys immediately, like `MainForm`'s ctor
+    /// calling `RegisterMainHotkeys`.
     pub fn with_host(host: Arc<dyn PlatformHost>, settings: Settings) -> Self {
+        Self::build(host, settings, false)
+    }
+
+    /// Constructor with explicit control over the platform input tap —
+    /// `platform_input_tap: true` makes `begin_recording` install the OS
+    /// hook (same as [`RecorderApp::new`]); `false` matches
+    /// [`RecorderApp::with_host`].
+    pub fn with_host_and_input_tap(
+        host: Arc<dyn PlatformHost>,
+        settings: Settings,
+        platform_input_tap: bool,
+    ) -> Self {
+        Self::build(host, settings, platform_input_tap)
+    }
+
+    fn build(host: Arc<dyn PlatformHost>, settings: Settings, use_platform_tap: bool) -> Self {
         let inner = Arc::new(Inner {
             host,
             me: Mutex::new(Weak::new()),
@@ -969,6 +1163,8 @@ impl RecorderApp {
             collection: Mutex::new(MacroCommandsCollection::new()),
             engine: Mutex::new(None),
             recorder: Mutex::new(None),
+            input_tap: Mutex::new(None),
+            use_platform_tap,
             playback_state: Mutex::new(PlaybackStripState::default()),
             record_state: Mutex::new(RecordStripState::default()),
             status: Mutex::new("Ready".to_string()),
@@ -1110,10 +1306,14 @@ impl RecorderApp {
         std::mem::take(&mut *lock(&self.inner.ui_requests))
     }
 
-    /// C# `FormClosing`: stop playback, release all hotkeys.
+    /// C# `FormClosing`: stop playback and any live input tap, release all
+    /// hotkeys.
     pub fn shutdown(&self) {
         if let Some(engine) = self.inner.engine() {
             engine.stop();
+        }
+        if let Some(mut tap) = lock(&self.inner.input_tap).take() {
+            tap.stop();
         }
         self.inner.host.unregister_hotkeys();
         self.inner.notify();
@@ -1171,40 +1371,24 @@ impl RecorderApp {
     }
 
     /// Feed a recorded key event — what a platform input backend (e.g. the
-    /// macOS `MacInputRecorder` drain) calls for each `Key` event.
+    /// macOS `MacInputRecorder` tap) calls for each `Key` event.
     pub fn record_key_event(&self, vk: i32, event: KeyboardEventType) {
-        let settings = self.inner.settings();
-        let host = self.inner.host.clone();
-        let _ = self
-            .inner
-            .with_recorder(|rec| rec.on_key_event(vk, event, &*host, &settings));
+        self.inner.record_key_event(vk, event);
     }
 
     /// Feed a recorded mouse move (`Recorder::on_mouse_move`).
     pub fn record_mouse_move(&self, x: i32, y: i32) {
-        let settings = self.inner.settings();
-        let host = self.inner.host.clone();
-        let _ = self
-            .inner
-            .with_recorder(|rec| rec.on_mouse_move(x, y, &*host, &settings));
+        self.inner.record_mouse_move(x, y);
     }
 
     /// Feed a recorded mouse button event (`Recorder::on_mouse_button`).
     pub fn record_mouse_button(&self, x: i32, y: i32, code: MouseEventCodes) {
-        let settings = self.inner.settings();
-        let host = self.inner.host.clone();
-        let _ = self
-            .inner
-            .with_recorder(|rec| rec.on_mouse_button(x, y, code, &*host, &settings));
+        self.inner.record_mouse_button(x, y, code);
     }
 
     /// Feed a recorded wheel scroll (`Recorder::on_mouse_wheel`).
     pub fn record_mouse_wheel(&self, x: i32, y: i32, scroll: WheelScroll) {
-        let settings = self.inner.settings();
-        let host = self.inner.host.clone();
-        let _ = self
-            .inner
-            .with_recorder(|rec| rec.on_mouse_wheel(x, y, scroll, &*host, &settings));
+        self.inner.record_mouse_wheel(x, y, scroll);
     }
 
     /// Live view of commands recorded so far this session.
@@ -1808,5 +1992,85 @@ mod tests {
         assert!(app.is_recording());
         assert!(!app.record_strip_visible());
         app.record_stop_from_strip();
+    }
+
+    /// The platform-tap drain path (Bug 2): `Inner::feed_recorded_event`
+    /// is exactly what the macOS `CGEventTap` handler invokes per
+    /// `RecordedInputEvent` — feed synthetic events and verify they land
+    /// in the merged command list.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tap_events_drain_into_recording() {
+        use openrecorder_engine::{RecordedInputEvent, RecordedMouseButton};
+
+        let (app, _host) = test_app();
+        assert_eq!(app.record_start_replace(), RecordStartOutcome::Started);
+        app.inner
+            .feed_recorded_event(RecordedInputEvent::MouseMove { x: 10, y: 20 });
+        app.inner
+            .feed_recorded_event(RecordedInputEvent::MouseButton {
+                button: RecordedMouseButton::Left,
+                down: true,
+                x: 10,
+                y: 20,
+            });
+        app.inner
+            .feed_recorded_event(RecordedInputEvent::MouseButton {
+                button: RecordedMouseButton::Left,
+                down: false,
+                x: 10,
+                y: 20,
+            });
+        app.inner.feed_recorded_event(RecordedInputEvent::Key {
+            vk: 0x41,
+            down: true,
+        });
+        app.inner.feed_recorded_event(RecordedInputEvent::Key {
+            vk: 0x41,
+            down: false,
+        });
+        app.inner.feed_recorded_event(RecordedInputEvent::Modifier {
+            vk: 0xA0,
+            down: true,
+        });
+        app.inner
+            .feed_recorded_event(RecordedInputEvent::Scroll { delta_y: 6 });
+        // Hotkey stop trims the trailing KEY event (the pause/stop chord),
+        // not mouse clicks — the strip stop would trim the two clicks.
+        app.record_stop_from_hotkey();
+
+        // MockHost::tick_count is constant -> no DELAY commands inserted.
+        let (codes, keys, lines) = app.with_collection(|c| {
+            let mut codes = Vec::new();
+            let mut keys = Vec::new();
+            let mut lines = Vec::new();
+            for cmd in c.commands() {
+                let g = cmd.lock().unwrap();
+                if let Some(code) = g.mouse_event_code() {
+                    codes.push(code);
+                }
+                if let Some(k) = g.keyboard_key_info() {
+                    keys.push(k);
+                }
+                lines.push(g.to_line());
+            }
+            (codes, keys, lines)
+        });
+        // 5 commands: the stop hotkey's own trailing key events (the
+        // Modifier down + the 'A' KeyUp) were trimmed by
+        // `trim_last_key_event`.
+        assert_eq!(lines.len(), 5);
+        assert_eq!(
+            codes,
+            vec![
+                MouseEventCodes::Move,
+                MouseEventCodes::LeftButtonDown,
+                MouseEventCodes::LeftButtonUp,
+                MouseEventCodes::Wheel,
+            ]
+        );
+        assert_eq!(keys, vec![(0x41, KeyboardEventType::KeyDown)]);
+        // Scroll{delta_y:6} -> round(6/3) = 2 notches, UseCurrentPosition.
+        assert!(lines.iter().any(|l| l.contains(": Wheel : 2 : 1")));
     }
 }

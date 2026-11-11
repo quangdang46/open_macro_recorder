@@ -5,8 +5,9 @@
 //! implements the `InputRecorder` trait and platform backends feed it via
 //! `on_key_event` / `on_mouse_move` / `on_mouse_button` / `on_mouse_wheel`.
 //! The glue (UI or a `MacOsInputRecorder` adapter bead) should drain
-//! [`MacInputRecorder::drain_events`] — typically on the UI thread — and
-//! map each [`RecordedInputEvent`]:
+//! [`MacInputRecorder::drain_events`] — typically on the UI thread — or
+//! install [`MacInputRecorder::set_event_handler`] for per-event delivery
+//! on the tap thread — and map each [`RecordedInputEvent`]:
 //!
 //! - `Key { vk, down }` -> `Recorder::on_key_event(vk, KeyDown|KeyUp, host, settings)`
 //! - `Modifier { vk, down }` -> same (C# `RecordModifier` emits a plain
@@ -176,6 +177,11 @@ fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEve
 pub struct MacInputRecorder {
     tap: Option<InputTap>,
     events: Arc<Mutex<Vec<RecordedInputEvent>>>,
+    /// Optional per-event sink installed via [`Self::set_event_handler`].
+    /// When set it replaces the `events` buffer — the handler runs on the
+    /// tap's runloop thread, so it must be cheap; `Send + Sync` because
+    /// the tap callback is shared.
+    handler: Option<Arc<dyn Fn(RecordedInputEvent) + Send + Sync>>,
 }
 
 impl MacInputRecorder {
@@ -183,7 +189,18 @@ impl MacInputRecorder {
         Self {
             tap: None,
             events: Arc::new(Mutex::new(Vec::new())),
+            handler: None,
         }
+    }
+
+    /// Route each converted event to `handler` instead of buffering it for
+    /// [`Self::drain_events`]. Call before `start`; in handler mode
+    /// `drain_events` always returns empty.
+    pub fn set_event_handler(
+        &mut self,
+        handler: impl Fn(RecordedInputEvent) + Send + Sync + 'static,
+    ) {
+        self.handler = Some(Arc::new(handler));
     }
 
     /// Start recording. Returns `false` on permission failure.
@@ -192,12 +209,15 @@ impl MacInputRecorder {
             return true;
         }
         let events = Arc::clone(&self.events);
+        let handler = self.handler.clone();
         match spawn_event_tap(all_input_event_types(), move |etype, event| {
             if is_injected_event(event) {
                 return true;
             }
             if let Some(ev) = convert_event(etype, event) {
-                if let Ok(mut buf) = events.lock() {
+                if let Some(handler) = &handler {
+                    handler(ev);
+                } else if let Ok(mut buf) = events.lock() {
                     buf.push(ev);
                 }
             }
