@@ -169,6 +169,13 @@ pub trait MacroCommand: Send {
     fn mouse_event_code(&self) -> Option<MouseEventCodes> {
         None
     }
+
+    /// File path for PLAY MACRO commands (`Some` only there) — lets the
+    /// collection inline the referenced macro at load time; the command
+    /// itself is a runtime no-op like the C# `ProcessCommand() => null`.
+    fn play_macro_path(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Port of `MacroCommand.SendControlV` — Ctrl+V with the original 100ms

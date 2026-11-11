@@ -352,3 +352,189 @@ export component MainWindow inherits Window {
                 activated => { root.menu-action("file.exit"); }
             }
         }
+
+        // ------------------------------ Edit -----------------------------
+        Menu {
+            title: "Edit";
+            MenuItem {
+                title: "Undo";
+                shortcut: @keys(Control + Z);
+                enabled: root.undo-enabled;
+                activated => { root.menu-action("edit.undo"); }
+            }
+            MenuItem {
+                title: "Redo";
+                shortcut: @keys(Control + Y);
+                enabled: root.redo-enabled;
+                activated => { root.menu-action("edit.redo"); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Edit selected command...";
+                activated => { root.menu-action("edit.edit-selected"); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Cut";
+                shortcut: @keys(Control + X);
+                icon: @image-url("../../../assets/recorder/Icons/main_cutToolStripMenuItem1.png");
+                activated => { root.menu-action("edit.cut"); }
+            }
+            MenuItem {
+                title: "Copy";
+                shortcut: @keys(Control + C);
+                icon: @image-url("../../../assets/recorder/Icons/main_copyToolStripMenuItem1.png");
+                activated => { root.menu-action("edit.copy"); }
+            }
+            MenuItem {
+                title: "Paste";
+                shortcut: @keys(Control + V);
+                icon: @image-url("../../../assets/recorder/Icons/main_pasteToolStripMenuItem1.png");
+                activated => { root.menu-action("edit.paste"); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Move up";
+                shortcut: @keys(Control + Up);
+                icon: @image-url("../../../assets/recorder/Icons/main_moveUpToolStripMenuItem1.png");
+                activated => { root.menu-action("edit.move-up"); }
+            }
+            MenuItem {
+                title: "Move down";
+                shortcut: @keys(Control + Down);
+                icon: @image-url("../../../assets/recorder/Icons/main_moveDownToolStripMenuItem1.png");
+                activated => { root.menu-action("edit.move-down"); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Find";
+                shortcut: @keys(Control + F);
+                activated => { root.menu-action("edit.find"); }
+            }
+            MenuSeparator {}
+            // Edit > Insert — the clone spec (GetCloneInsertSpec): the full
+            // Insert tree MINUS the "Image commands" group + its following
+            // separator, "Run C# code" command and the "Pause/Break" group.
+            Menu {
+                title: "Insert";
+                MenuItem { title: "Mouse command..."; activated => { root.insert-command("MouseCommand"); } }
+                MenuItem { title: "Keyboard command..."; activated => { root.insert-command("KeyboardCommand"); } }
+                MenuSeparator {}
+                Menu {
+                    title: "Delay commands";
+                    MenuItem { title: "\"Delay\" command..."; activated => { root.insert-command("DelayCommand"); } }
+                    MenuItem { title: "\"Wait for window\" command..."; activated => { root.insert-command("WaitForWindowCommand"); } }
+                    MenuItem { title: "\"Wait for user input\" command..."; activated => { root.insert-command("WaitForUserCommand"); } }
+                    MenuItem { title: "\"Wait for process\" command..."; activated => { root.insert-command("WaitForProcessCommand"); } }
+                    MenuItem { title: "\"Wait while cursor is hourglass\" command..."; activated => { root.insert-command("WaitForCursorCommand"); } }
+                }
+                Menu {
+                    title: "File commands";
+                    MenuItem { title: "\"Open file/program\" command..."; activated => { root.insert-command("FileOpenCommand"); } }
+                    MenuItem { title: "\"Copy file\" command..."; activated => { root.insert-command("CopyFileCommand"); } }
+                    MenuItem { title: "\"Delete file\" command..."; activated => { root.insert-command("DeleteFileCommand"); } }
+                    MenuItem { title: "\"IF file exists\" command..."; activated => { root.insert-command("IfFileExistsCommand"); } }
+                }
+                Menu {
+                    title: "Window commands";
+                    MenuItem { title: "\"Close window\" command..."; activated => { root.insert-command("CloseWindowCommand"); } }
+                    MenuItem { title: "\"Switch to window\" command..."; activated => { root.insert-command("SwitchToWindowCommand"); } }
+                    MenuItem { title: "\"Wait for window\" command..."; activated => { root.insert-command("WaitForWindowCommand"); } }
+                    MenuItem { title: "\"Move/Resize window\" command..."; activated => { root.insert-command("MoveWindowCommand"); } }
+                    MenuItem { title: "\"IF Window exists\" command...."; activated => { root.insert-command("IfWindowExistsCommand"); } }
+                    MenuItem { title: "\"IF Window in focus\" command..."; activated => { root.insert-command("IfWindowInFocusCommand"); } }
+                }
+                Menu {
+                    title: "Clipboard commands";
+                    MenuItem { title: "\"Clear clipboard\" command..."; activated => { root.insert-command("ClearClipboardCommand"); } }
+                    MenuItem { title: "\"Set clipboard value\" command..."; activated => { root.insert-command("SetClipboardCommand"); } }
+                    MenuItem { title: "\"Increment clipboard value\" command..."; activated => { root.insert-command("IncrementClpbrdCommand"); } }
+                    MenuItem { title: "\"IF clipboard value equals\" command..."; activated => { root.insert-command("IfClipboardCommand"); } }
+                    MenuItem { title: "\"Paste from clipboard\" command"; activated => { root.insert-command("PasteCommand"); } }
+                }
+                Menu {
+                    title: "\"Type text\" commands";
+                    MenuItem { title: "\"Type text\" command..."; activated => { root.insert-command("TypeTextCommand"); } }
+                    MenuItem { title: "\"Type system date\" command..."; activated => { root.insert-command("TypeDateCommand"); } }
+                    MenuItem { title: "\"Type environment variable\" command..."; activated => { root.insert-command("TypeEnvirVar"); } }
+                }
+                Menu {
+                    title: "Pixel commands";
+                    MenuItem { title: "\"Find pixel by color\" command..."; activated => { root.insert-command("FindPixelCommand"); } }
+                    MenuItem { title: "\"IF Pixel Color Equals\" command..."; activated => { root.insert-command("IfPixelColorCommand"); } }
+                    MenuItem { title: "\"IF Pixel Found\" command...."; activated => { root.insert-command("IfPixelFoundCommand"); } }
+                }
+                MenuSeparator {}
+                MenuItem { title: "\"Shutdown/Reboot/Logoff\" command"; activated => { root.insert-command("ShutdownCommand"); } }
+                MenuItem { title: "\"Connect to Dial-up/VPN\" command..."; activated => { root.insert-command("RASCommand"); } }
+                MenuItem { title: "\"Message box\" command..."; activated => { root.insert-command("MessageBoxCommand"); } }
+                MenuItem { title: "\"Launch website\" command..."; activated => { root.insert-command("URLCommand"); } }
+                MenuItem { title: "\"Play another macro\" command..."; activated => { root.insert-command("PlayMacroCommand"); } }
+                MenuSeparator {}
+                Menu {
+                    title: "\"IF\" conditional statements";
+                    MenuItem { title: "\"IF file exists\" statement..."; activated => { root.insert-command("IfFileExistsCommand"); } }
+                    MenuItem { title: "\"IF text in Clipboard equals\" statement..."; activated => { root.insert-command("IfClipboardCommand"); } }
+                    MenuItem { title: "\"IF Message\" statement..."; activated => { root.insert-command("IfMessageCommand"); } }
+                    MenuItem { title: "\"IF Windows exists\" statement..."; activated => { root.insert-command("IfWindowExistsCommand"); } }
+                    MenuItem { title: "\"IF Window in focus\" statement..."; activated => { root.insert-command("IfWindowInFocusCommand"); } }
+                    MenuItem { title: "\"IF Process exists\" statement..."; activated => { root.insert-command("IfProcessExistsCommand"); } }
+                    MenuItem { title: "\"IF Number of the current iteration equals\" statement..."; activated => { root.insert-command("IfCurIterCommand"); } }
+                    MenuItem { title: "\"IF Pixel Color equals\" statement..."; activated => { root.insert-command("IfPixelColorCommand"); } }
+                    MenuItem { title: "\"IF Pixel Found\" statement..."; activated => { root.insert-command("IfPixelFoundCommand"); } }
+                    MenuItem { title: "\"IF Image found\" statement..."; activated => { root.insert-command("IfImageCommand"); } }
+                    MenuSeparator {}
+                    MenuItem { title: "\"END IF\" statement..."; activated => { root.insert-command("ENDIF"); } }
+                    MenuSeparator {}
+                    MenuItem { title: "\"ELSE\" statement..."; activated => { root.insert-command("ELSE"); } }
+                }
+                Menu {
+                    title: "\"REPEAT X TIMES\" statements";
+                    MenuItem { title: "\"REPEAT X TIMES\" statement"; activated => { root.insert-command("RepeatCommand"); } }
+                    MenuItem { title: "\"END REPEAT\" statement"; activated => { root.insert-command("ENDREPEAT"); } }
+                    MenuSeparator {}
+                    MenuItem { title: "\"EXIT LOOP\" statement"; activated => { root.insert-command("EXIT LOOP"); } }
+                }
+                MenuSeparator {}
+                MenuItem { title: "LABEL..."; activated => { root.insert-command("LabelCommand"); } }
+                MenuItem { title: "GOTO statement..."; activated => { root.insert-command("GotoCommand"); } }
+                MenuItem { title: "COMMENT..."; activated => { root.insert-command("CommentCommand"); } }
+                MenuSeparator {}
+                MenuItem { title: "Import a saved macro..."; activated => { root.insert-command("ImportMacro"); } }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Select all";
+                shortcut: @keys(Control + A);
+                activated => { root.menu-action("edit.select-all"); }
+            }
+            MenuItem {
+                title: "Select none";
+                activated => { root.menu-action("edit.select-none"); }
+            }
+            Menu {
+                title: "Select commands by type";
+                MenuItem { title: "Select all delays"; activated => { root.menu-action("edit.select-delays"); } }
+                MenuItem { title: "Select all mouse moves"; activated => { root.menu-action("edit.select-mouse-moves"); } }
+            }
+            MenuItem {
+                title: "Invert selection";
+                activated => { root.menu-action("edit.invert-selection"); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Delete selected";
+                shortcut: @keys(Delete);
+                activated => { root.menu-action("edit.delete-selected"); }
+            }
+            MenuSeparator {}
+            MenuItem { title: "Bulk edit delays in the selection..."; activated => { root.menu-action("edit.bulk-delays"); } }
+            MenuItem { title: "Bulk edit X-coordinate in the selection..."; activated => { root.menu-action("edit.bulk-x"); } }
+            MenuItem { title: "Bulk edit Y-coordinate in the selection..."; activated => { root.menu-action("edit.bulk-y"); } }
+            MenuItem { title: "Calculate total duration of the selection..."; activated => { root.menu-action("edit.calc-duration"); } }
+            MenuSeparator {}
+            MenuItem {
+                title: "Edit macro in notepad...";
+                activated => { root.menu-action("edit.in-notepad"); }
+            }
+        }

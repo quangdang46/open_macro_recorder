@@ -241,7 +241,7 @@ fn main() -> anyhow::Result<()> {
         let timer = slint::Timer::default();
         timer.start(
             slint::TimerMode::SingleShot,
-            Duration::from_millis(45_000),
+            Duration::from_millis(1000),
             move || run_enigo_tests(&log),
         );
         timer
@@ -302,14 +302,12 @@ fn main() -> anyhow::Result<()> {
         let timer = slint::Timer::default();
         timer.start(
             slint::TimerMode::SingleShot,
-            // Opened late on purpose: an NSOpenPanel on screen appears to stall
-            // xcap's first ScreenCaptureKit capture, so let the latency tests
-            // finish first.
-            Duration::from_millis(50_000),
+            // Opened after the background capture/poll tests (~8s) so the
+            // synthetic input events and the modal panel don't overlap them.
+            Duration::from_millis(10_000),
             move || {
                 let weak = weak.clone();
                 let log2 = log.clone();
-                println!("[rfd] auto-open timer fired");
                 push(&log2, "[rfd] auto-open timer fired");
                 let _ = slint::spawn_local(async move {
                     println!("[rfd] spawn_local future polled, opening dialog");
