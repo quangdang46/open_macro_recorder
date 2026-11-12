@@ -1228,12 +1228,23 @@ impl AppState {
         self.collection.remove_at(boundary);
         let insert_at = if delta < 0 { last } else { first };
         self.collection.insert_at(insert_at, other);
-        // C# re-selects the moved block at its new position.
+        // C# re-selects the moved block at its new position; the swapped
+        // neighbour stays unselected. Focus/anchor ride along with their
+        // row (the C# ListViewItems keep their state).
         let nf = if delta < 0 { first - 1 } else { first + 1 };
         let nl = nf + (last - first);
         self.selection = (nf..=nl).collect();
-        self.selection_anchor = Some(nf);
-        self.current = None;
+        let shift = |i: Option<usize>| {
+            i.map(|v| {
+                if (first..=last).contains(&v) {
+                    (v as i64 + delta as i64).max(0) as usize
+                } else {
+                    v
+                }
+            })
+        };
+        self.selection_anchor = shift(self.selection_anchor).or(Some(nf));
+        self.current = shift(self.current);
         MenuOutcome::Handled
     }
 
