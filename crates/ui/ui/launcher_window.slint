@@ -217,11 +217,13 @@ export component LauncherWindow inherits Window {
             }
         }
 
-        // ------------- lstHotKeys ListView at (0,28) 417x198 ---------------
+        // ------------- lstHotKeys ListView at (0,28), Anchor=All -----------
+        // C# `lstHotKeys.Anchor = All` — the list fills whatever the
+        // toolbar (28px) and bottom-anchored label1 (33px) leave.
         listview := Rectangle {
             y: 28px;
             width: root.width;
-            height: 198px;
+            height: root.height - 61px;
             background: white;
 
             // ---- metrics (mirror command_list.slint) ----
@@ -446,10 +448,12 @@ export component LauncherWindow inherits Window {
             }
         }
 
-        // ---- label1: verbatim designer text at (5,229), anchored bottom ---
+        // ---- label1: verbatim designer text, Anchor=Bottom ----------------
+        // C# `label1.Anchor = Bottom` — pinned to the window's bottom edge
+        // (262 - 229 = 33px zone at the default size).
         Text {
             x: 5px;
-            y: 229px;
+            y: root.height - 33px;
             text: "This tool allows binding saved macros to hotkeys.\nClick \"New hotkey\", then select a macro and you're done.";
             color: #000000;
             font-size: 11px;

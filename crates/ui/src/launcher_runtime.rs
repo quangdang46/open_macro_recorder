@@ -411,6 +411,14 @@ impl LauncherRuntime {
         self.inner.engine.settings()
     }
 
+    /// Push settings into the live playback engine. The C# launcher
+    /// `Settings.AbortPlayKey`/`PausePlayKey`/`HidePlayWnd` setters write
+    /// through to statics that `PlaybackForm` reads on every `Replay`,
+    /// so launcher Settings changes apply without a restart.
+    pub fn apply_engine_settings(&self, settings: &Settings) {
+        self.inner.engine.set_settings(settings.clone());
+    }
+
     /// Full screen width — `playback_strip_origin`'s width basis
     /// (`PlatformHost` exposes no working-area rect; same approximation
     /// as the recorder's strip in `main.rs`).

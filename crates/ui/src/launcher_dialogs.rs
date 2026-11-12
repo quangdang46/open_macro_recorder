@@ -296,11 +296,13 @@ pub fn apply_settings_draft(
 /// I/O error (the C# registry setters swallow errors; we surface them
 /// like `settings_store::save_settings`).
 ///
-/// NOTE: the engine trio lands on disk but the running
-/// [`LauncherRuntime`]'s playback engine keeps its in-memory `Settings`
-/// until restart — `LauncherRuntime` exposes no settings setter (see
-/// module internal notes).
+/// The engine trio is also pushed into the running
+/// [`LauncherRuntime`]'s playback engine — the C# `Settings` setters are
+/// read live by `PlaybackForm`, so no restart is needed.
 pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft) -> io::Result<()> {
+    // `Settings.AutoStart` setter — the C# writes/deletes the Run key
+    // value immediately, independent of the JSON store.
+    apply_auto_start(draft.auto_start);
     save_launcher_settings(&LauncherSettingsStore {
         auto_start: draft.auto_start,
     })?;
@@ -310,7 +312,131 @@ pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft)
     settings.abort_play_key = draft.abort_play_key;
     settings.abort_play_key_mod = HotkeyModifiers(draft.abort_play_key_mod & LAUNCHER_MOD_MASK);
     settings.hide_play_wnd = draft.hide_play_wnd;
-    settings_store::save_settings(&settings)
+    settings_store::save_settings(&settings)?;
+    runtime.apply_engine_settings(&settings);
+    Ok(())
+}
+
+// ---------------- AutoStart (login item) -------------------------------------
+//
+// C# `Settings.AutoStart` setter:
+// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value
+// "OpenMacroRecorder Hotkey Macro Launcher" = `Assembly.Location` (set),
+// `DeleteValue` inside try/catch (clear). Platform equivalents: the
+// same Run key on Windows, a `~/Library/LaunchAgents` plist on macOS
+// (documented substitution — no login-items API is wired). Both take
+// effect at next logon, like the Run key.
+
+/// Best-effort `AutoStart` apply — mirrors the C# setter, which lets
+/// the `SetValue` error propagate but swallows `DeleteValue` failures.
+/// We log-and-continue either way (the JSON store stays authoritative
+/// for the checkbox state).
+fn apply_auto_start(enabled: bool) {
+    if let Err(e) = apply_auto_start_platform(enabled) {
+        eprintln!("openrecorder-launcher: autostart {} failed: {e}", if enabled { "enable" } else { "disable" });
+    }
+}
+
+#[cfg(windows)]
+fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_CREATE_SUB_KEY, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
+        REG_SZ,
+    };
+
+    const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const VALUE_NAME: &str = "OpenMacroRecorder Hotkey Macro Launcher";
+
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let sub_key = wide(RUN_KEY);
+    let value_name = wide(VALUE_NAME);
+    let mut hk: HKEY = std::ptr::null_mut();
+    let mut disp: u32 = 0;
+    // SAFETY: standard registry calls; buffers are NUL-terminated UTF-16.
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sub_key.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE | KEY_CREATE_SUB_KEY,
+            std::ptr::null(),
+            &mut hk,
+            &mut disp,
+        )
+    };
+    if rc != 0 || hk.is_null() {
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
+    let result = (|| -> io::Result<()> {
+        if enabled {
+            let exe = std::env::current_exe()?;
+            let data = wide(&exe.to_string_lossy());
+            let rc = unsafe {
+                RegSetValueExW(
+                    hk,
+                    value_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    data.as_ptr() as *const u8,
+                    (data.len() * 2) as u32,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::from_raw_os_error(rc as i32));
+            }
+        } else {
+            let rc = unsafe { RegDeleteValueW(hk, value_name.as_ptr()) };
+            // C# swallows delete failures (value may not exist) — ERROR_FILE_NOT_FOUND
+            // (2) and ERROR_PATH_NOT_FOUND (3) are both benign.
+            if rc != 0 && rc != 2 && rc != 3 {
+                return Err(io::Error::from_raw_os_error(rc as i32));
+            }
+        }
+        Ok(())
+    })();
+    unsafe {
+        RegCloseKey(hk);
+    }
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
+    let dir = directories::BaseDirs::new()
+        .map(|b| b.home_dir().join("Library/LaunchAgents"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home dir"))?;
+    let plist = dir.join("com.OpenMacroRecorder.hotkeymacrolauncher.plist");
+    if !enabled {
+        return match std::fs::remove_file(&plist) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+    }
+    std::fs::create_dir_all(&dir)?;
+    let exe = std::env::current_exe()?;
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\"><dict>\n\
+         \x20 <key>Label</key><string>OpenMacroRecorder Hotkey Macro Launcher</string>\n\
+         \x20 <key>ProgramArguments</key><array>\n\
+         \x20   <string>{}</string>\n\
+         \x20 </array>\n\
+         \x20 <key>RunAtLoad</key><true/>\n\
+         </dict></plist>\n",
+        exe.display()
+    );
+    std::fs::write(&plist, body)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn apply_auto_start_platform(_enabled: bool) -> io::Result<()> {
+    // No login-item mechanism wired for other platforms (documented).
+    Ok(())
 }
 
 // ---------------- launcher-only settings store -------------------------------

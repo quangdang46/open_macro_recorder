@@ -645,6 +645,34 @@ fn foreground_window_handle(_handle: &slint::WindowHandle) -> bool {
     false
 }
 
+/// Native minimize probe for the launcher's `MainForm_Resize` compatibility.
+/// `slint::Window::is_minimized` is fed by winit, which does not report
+/// miniaturize on macOS — read `NSWindow.isMiniaturized` directly there.
+/// Windows already reports through `is_minimized`, so this is a no-op.
+pub fn native_window_minimized(window: &slint::Window) -> bool {
+    native_window_minimized_handle(&window.window_handle())
+}
+
+#[cfg(target_os = "macos")]
+fn native_window_minimized_handle(handle: &slint::WindowHandle) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(rwh) = handle.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(appkit) = rwh.as_raw() else {
+        return false;
+    };
+    unsafe {
+        let view = &*(appkit.ns_view.as_ptr() as *const objc2_app_kit::NSView);
+        view.window().is_some_and(|w| w.isMiniaturized())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn native_window_minimized_handle(_handle: &slint::WindowHandle) -> bool {
+    false
+}
+
 // ---------- RecordStripState ----------
 
 /// Dynamic `RecordStrip` state — the original has no status text, only the

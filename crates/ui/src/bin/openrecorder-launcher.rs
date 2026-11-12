@@ -198,6 +198,14 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     // `MainForm_Load`: RegisterAllHotkeys.
     runtime.register_all();
 
+    // `MainForm_Resize` hides the window on minimise — and tray-mode
+    // means *every* Slint window can be hidden, which would drop
+    // Slint's keepalive count to zero and quit the event loop (same
+    // bug class as the recorder's record/play swap). The invisible
+    // anchor holds one keepalive for the app's lifetime; real exit
+    // still goes through `quit_event_loop`/`on_close_requested`.
+    let _anchor = strips::spawn_keepalive_anchor();
+
     // Parse warnings/errors (`MacroHotkey.Replay` exceptions degrade to
     // messages — same policy as the recorder's UiRequest handling).
     runtime.set_on_message(|text| eprintln!("openrecorder-launcher: {text}"));
@@ -209,6 +217,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // `FormStartPosition.CenterParent` anchor for the launcher dialogs
+    // (EditHotkeyForm/SettingsForm) — same mechanism the recorder uses.
+    openrecorder_ui::dialog_shell::set_launcher_dialog_parent(&window);
 
     // ---- tray icon (NotifyIcon port) ---------------------------------------
     // `TrayIcon` is `!Send`: created and polled on this UI thread only.
@@ -281,6 +292,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let _ = tray; // unused where no tray backend exists
         window.set_hidden(false);
         let _ = window.show();
+        // `ShowMe` pulses `TopMost` + activates so the window comes to
+        // the front — `foreground_window` is the closest equivalent.
+        let _ = strips::foreground_window(&window.window());
         #[cfg(any(windows, target_os = "macos"))]
         {
             if let Some(t) = tray.borrow().as_ref() {
@@ -467,6 +481,26 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                             TrayEvent::ShowWindow => show_window(&win, &tray),
                             TrayEvent::Exit => exit_app(&state),
                         }
+                    }
+                }
+            }
+
+            // `MainForm_Resize`: ANY minimise — titlebar button, Win+Down,
+            // taskbar — `Hide()`s the form and shows the tray icon. Slint
+            // exposes no minimise event, so poll `is_minimized` on the
+            // tick; unminimize first so `hide()` leaves a clean state
+            // (same end state as the C# `Hide()` — not iconic).
+            if !win.get_hidden()
+                && (win.window().is_minimized()
+                    || strips::native_window_minimized(&win.window()))
+            {
+                win.window().set_minimized(false);
+                win.set_hidden(true);
+                let _ = win.hide();
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    if let Some(t) = tray.borrow().as_ref() {
+                        t.set_visible(true);
                     }
                 }
             }
@@ -664,16 +698,20 @@ fn open_edit_dialog(
                 Ok(()) => {
                     let _ = form.hide();
                     runtime.register_all();
-                    // `btnNew_Click` OK path: `SelectedItems.Clear()` +
-                    // `val.Selected = true` + `FocusedItem = val`.
+                    // `MacroHotkey.OpenForEditing` OK path calls
+                    // `FormatListItem(item)` unconditionally — the row
+                    // refreshes for edits too, not just `btnNew_Click`.
+                    // Only the New path also does
+                    // `SelectedItems.Clear()` + `val.Selected = true` +
+                    // `FocusedItem = val`.
+                    let mut st = state.borrow_mut();
                     if is_new {
-                        let mut st = state.borrow_mut();
                         st.selection.clear();
                         st.selection.insert(index);
                         st.anchor = Some(index);
-                        if let Some(win) = window_weak.upgrade() {
-                            st.refresh_rows(&win);
-                        }
+                    }
+                    if let Some(win) = window_weak.upgrade() {
+                        st.refresh_rows(&win);
                     }
                 }
                 Err(message) => {
@@ -740,8 +778,14 @@ fn open_edit_dialog(
             }
         });
     }
-    if let Err(e) = form.show() {
-        eprintln!("openrecorder-launcher: cannot show edit dialog: {e}");
+    match form.show() {
+        Ok(()) => {
+            // `ShowDialog` + `StartPosition.CenterParent` compatibility —
+            // centre on the launcher window and raise to modal level.
+            openrecorder_ui::dialog_shell::center_dialog(&form);
+            strips::install_dialog_chrome(&form);
+        }
+        Err(e) => eprintln!("openrecorder-launcher: cannot show edit dialog: {e}"),
     }
 }
 
@@ -799,7 +843,11 @@ fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
             }
         });
     }
-    if let Err(e) = form.show() {
-        eprintln!("openrecorder-launcher: cannot show settings dialog: {e}");
+    match form.show() {
+        Ok(()) => {
+            openrecorder_ui::dialog_shell::center_dialog(&form);
+            strips::install_dialog_chrome(&form);
+        }
+        Err(e) => eprintln!("openrecorder-launcher: cannot show settings dialog: {e}"),
     }
 }

@@ -73,7 +73,8 @@ use crate::edit_flow::{
 };
 use crate::record_play::{PlayMode, RecorderApp, UiRequest};
 use crate::{
-    AboutForm, BulkEditTimeoutsForm, HotkeyBindDialog, MainWindow, PromptForm, SettingsForm,
+    AboutForm, BulkEditTimeoutsForm, HotkeyBindDialog, LauncherWindow, MainWindow, PromptForm,
+    SettingsForm,
     TrialForm, UpdateFailForm, UpdateProgressForm, WelcomeForm,
 };
 
@@ -101,10 +102,8 @@ impl ShellCtx {
         refresh: Rc<Cell<bool>>,
         window: &MainWindow,
     ) -> Self {
-        // Register the `CenterParent` anchor — idempotent, and the
-        // launcher binary never builds a ShellCtx so its dialogs keep
-        // the OS default placement.
-        PARENT_WINDOW.with(|p| *p.borrow_mut() = Some(window.as_weak()));
+        // Register the `CenterParent` anchor — idempotent.
+        set_main_dialog_parent(window);
         Self {
             state,
             recorder,
@@ -176,16 +175,39 @@ fn post_dialog(ctx: &ShellCtx) {
     ctx.refresh.set(true);
 }
 
+/// `CenterParent` anchor for dialog placement — the recorder's
+/// [`MainWindow`] or the launcher's [`LauncherWindow`]. `slint::Window`
+/// is not `Clone`, so the anchor stores the component weak and reads
+/// geometry through `window()`.
+enum DialogParent {
+    Main(slint::Weak<MainWindow>),
+    Launcher(slint::Weak<LauncherWindow>),
+}
+
 thread_local! {
-    /// Main-window weak handle used as the `CenterParent` anchor for
-    /// dialog placement. Set once by [`ShellCtx::new`]; `None` in the
-    /// launcher binary (its dialogs then keep the OS default position).
-    static PARENT_WINDOW: RefCell<Option<slint::Weak<MainWindow>>> =
+    /// Set once by [`ShellCtx::new`] / [`set_launcher_dialog_parent`];
+    /// `None` before then.
+    static PARENT_WINDOW: RefCell<Option<DialogParent>> =
         const { RefCell::new(None) };
     /// `WelcomeForm.ShowDialog` blocks `MainForm_Shown` — `/sched` must
     /// wait for the dialog to close. Modeless Slint can't block, so the
     /// scheduler timer polls this flag instead.
     static WELCOME_OPEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Register the recorder main window as the `CenterParent` anchor —
+/// called by [`ShellCtx::new`].
+pub fn set_main_dialog_parent(window: &MainWindow) {
+    PARENT_WINDOW.with(|p| *p.borrow_mut() = Some(DialogParent::Main(window.as_weak())));
+}
+
+/// Register the launcher window as the `CenterParent` anchor so
+/// `EditHotkeyForm`/`SettingsForm` get `FormStartPosition.CenterParent`
+/// placement. Called once by `openrecorder-launcher`.
+pub fn set_launcher_dialog_parent(window: &LauncherWindow) {
+    PARENT_WINDOW.with(|p| {
+        *p.borrow_mut() = Some(DialogParent::Launcher(window.as_weak()))
+    });
 }
 
 /// Whether the startup Welcome dialog is currently open.
@@ -203,7 +225,7 @@ fn set_welcome_open(open: bool) {
 /// only exists once the event loop has realised it; centring against a
 /// 0x0 parent produces negative coordinates that the WM clamps to the
 /// screen corner (observed: Welcome at 0,30 instead of centred).
-pub(crate) fn center_dialog<T: ComponentHandle + 'static>(form: &T) {
+pub fn center_dialog<T: ComponentHandle + 'static>(form: &T) {
     center_dialog_retry(form.as_weak(), 0, None);
 }
 
@@ -219,17 +241,22 @@ fn center_dialog_retry<T: ComponentHandle + 'static>(
     let Some(form) = weak.upgrade() else {
         return;
     };
-    let Some(parent) = PARENT_WINDOW.with(|p| p.borrow().clone()) else {
-        return;
-    };
-    let Some(parent) = parent.upgrade() else {
+    // Read the parent's geometry while the component upgrade is alive —
+    // `ComponentHandle::window()` borrows the component.
+    let parent_geom = PARENT_WINDOW.with(|p| {
+        let guard = p.borrow();
+        let geom = |win: &slint::Window| (win.position(), win.size());
+        match guard.as_ref() {
+            Some(DialogParent::Main(w)) => w.upgrade().map(|c| geom(c.window())),
+            Some(DialogParent::Launcher(w)) => w.upgrade().map(|c| geom(c.window())),
+            None => None,
+        }
+    });
+    let Some((parent_pos, parent_size)) = parent_geom else {
         return;
     };
     let child = form.window();
     let child_size = child.size();
-    let parent_win = parent.window();
-    let parent_size = parent_win.size();
-    let parent_pos = parent_win.position();
     let dims = (parent_size.width, parent_size.height);
     let ready = dims.0 != 0 && dims.1 != 0 && child_size.width != 0 && child_size.height != 0;
     if ready {

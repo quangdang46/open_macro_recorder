@@ -4144,6 +4144,7 @@ name = "openrecorder-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "directories",
  "image",
  "notify",
  "objc2 0.6.5",
