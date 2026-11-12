@@ -131,6 +131,16 @@ impl HotkeyDraft {
         entry.modifier = self.modifier & LAUNCHER_MOD_MASK;
         Ok(())
     }
+
+    /// The C# failed-OK quirk: `btnOK_Click` assigns
+    /// `Macropath`/`KeyCode`/`Modifiers` unconditionally — the
+    /// `preventClosing` flag only cancels the *close*, the mutation
+    /// already happened. No validation.
+    pub fn apply_unchecked(&self, entry: &mut HotkeyEntry) {
+        entry.path = self.path.clone();
+        entry.vk = self.vk;
+        entry.modifier = self.modifier & LAUNCHER_MOD_MASK;
+    }
 }
 
 /// `tbPath.Text.Trim() == "" || !File.Exists(tbPath.Text)` — note the

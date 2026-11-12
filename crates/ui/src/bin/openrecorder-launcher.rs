@@ -305,7 +305,10 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             match index {
                 Some(index) => {
                     state.borrow_mut().refresh_rows(&win);
-                    open_edit_dialog(&state, index);
+                    // `btnNew_Click`: a non-OK `OpenForEditing` removes the
+                    // just-added entry — `open_edit_dialog` handles it via
+                    // `is_new`.
+                    open_edit_dialog(&state, index, true, win.as_weak());
                 }
                 None => eprintln!("openrecorder-launcher: hotkey limit ({MAX_HOTKEYS}) reached"),
             }
@@ -355,10 +358,11 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     }
     {
         let state = Rc::clone(&state);
+        let weak_win = window.as_weak();
         window.on_edit_requested(move |row| {
             let st = state.borrow();
             if let Some(&idx) = st.view_order.get(row.max(0) as usize) {
-                open_edit_dialog(&state, idx);
+                open_edit_dialog(&state, idx, false, weak_win.clone());
             }
         });
     }
@@ -507,8 +511,17 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
     st.refresh_rows(window);
 }
 
-/// `btnNew_Click`'s `OpenForEditing` -> `EditHotkeyForm.ShowDialog`.
-fn open_edit_dialog(state: &Rc<RefCell<LauncherState>>, index: usize) {
+/// `btnNew_Click`'s / `lstHotKeys_DoubleClick`'s `OpenForEditing` ->
+/// `EditHotkeyForm.ShowDialog`. `is_new` marks the `btnNew_Click` path:
+/// C# removes the just-added `MacroHotkey` when the dialog result isn't
+/// OK — Cancel AND the window's X button both count (ShowDialog X =
+/// Cancel).
+fn open_edit_dialog(
+    state: &Rc<RefCell<LauncherState>>,
+    index: usize,
+    is_new: bool,
+    window_weak: slint::Weak<LauncherWindow>,
+) {
     let form = match LauncherEditHotkeyForm::new() {
         Ok(f) => f,
         Err(e) => {
@@ -525,9 +538,15 @@ fn open_edit_dialog(state: &Rc<RefCell<LauncherState>>, index: usize) {
         .unwrap_or_default();
     launcher_dialogs::HotkeyDraft::load_entry(&entry, &form);
 
+    // `MacroHotkey.OpenForEditing`: `UnregisterAllHotkeys()` before
+    // `ShowDialog`, `RegisterAllHotkeys()` after — hotkeys must not fire
+    // while the edit dialog is open.
+    state.borrow().runtime.unregister_all();
+
     {
         let weak = form.as_weak();
         let state = Rc::clone(state);
+        let window_weak = window_weak.clone();
         form.on_ok(move || {
             let Some(form) = weak.upgrade() else { return };
             let draft = launcher_dialogs::HotkeyDraft::from_form(&form);
@@ -535,8 +554,31 @@ fn open_edit_dialog(state: &Rc<RefCell<LauncherState>>, index: usize) {
             match commit_edit(&runtime, index, &draft) {
                 Ok(()) => {
                     let _ = form.hide();
+                    runtime.register_all();
+                    // `btnNew_Click` OK path: `SelectedItems.Clear()` +
+                    // `val.Selected = true` + `FocusedItem = val`.
+                    if is_new {
+                        let mut st = state.borrow_mut();
+                        st.selection.clear();
+                        st.selection.insert(index);
+                        st.anchor = Some(index);
+                        if let Some(win) = window_weak.upgrade() {
+                            st.refresh_rows(&win);
+                        }
+                    }
                 }
                 Err(message) => {
+                    // `btnOK_Click` assigns the fields BEFORE the
+                    // preventClosing check cancels the close — the
+                    // invalid values stick on the entry (no re-register;
+                    // hotkeys stay down until the dialog closes).
+                    let mut mutated = runtime
+                        .entries()
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_default();
+                    draft.apply_unchecked(&mut mutated);
+                    runtime.store_entry(index, mutated);
                     // `MessageBox.Show("Please enter a valid path.")` +
                     // `_tbPath.Focus()` — dialog stays open.
                     rfd::MessageDialog::new()
@@ -551,10 +593,24 @@ fn open_edit_dialog(state: &Rc<RefCell<LauncherState>>, index: usize) {
     }
     {
         let weak = form.as_weak();
+        let state = Rc::clone(state);
+        let window_weak = window_weak.clone();
         form.on_cancel(move || {
             if let Some(form) = weak.upgrade() {
                 let _ = form.hide();
             }
+            state.borrow().runtime.register_all();
+            cancel_new_entry(&state, index, is_new, &window_weak);
+        });
+    }
+    {
+        // The window's X button is a `ShowDialog` Cancel in WinForms.
+        let state = Rc::clone(state);
+        let window_weak = window_weak.clone();
+        form.window().on_close_requested(move || {
+            state.borrow().runtime.register_all();
+            cancel_new_entry(&state, index, is_new, &window_weak);
+            slint::CloseRequestResponse::HideWindow
         });
     }
     {
@@ -577,6 +633,27 @@ fn open_edit_dialog(state: &Rc<RefCell<LauncherState>>, index: usize) {
     }
     if let Err(e) = form.show() {
         eprintln!("openrecorder-launcher: cannot show edit dialog: {e}");
+    }
+}
+
+/// `btnNew_Click`'s `else` branch: `OpenForEditing != OK` removes the
+/// appended `MacroHotkey` (`lstHotKeys.Items.Remove` +
+/// `HotkeyCollection.RemoveAt(Count - 1)`) — only for the New path;
+/// editing an existing entry never deletes it.
+fn cancel_new_entry(
+    state: &Rc<RefCell<LauncherState>>,
+    index: usize,
+    is_new: bool,
+    window_weak: &slint::Weak<LauncherWindow>,
+) {
+    if !is_new {
+        return;
+    }
+    let mut st = state.borrow_mut();
+    st.runtime.remove_entry(index);
+    st.selection.retain(|&i| i != index);
+    if let Some(win) = window_weak.upgrade() {
+        st.refresh_rows(&win);
     }
 }
 

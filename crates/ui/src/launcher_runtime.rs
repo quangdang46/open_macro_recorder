@@ -228,6 +228,18 @@ impl LauncherRuntime {
         self.inner.register_entry_at(index);
     }
 
+    /// Store-only write — no hotkey (un)registration. Used by the
+    /// `EditHotkeyForm` failed-OK path: C# `btnOK_Click` assigns
+    /// `Macropath`/`KeyCode`/`Modifiers` even when the path is invalid
+    /// (the close is cancelled but the mutation sticks), and hotkeys
+    /// only re-register when the dialog finally closes.
+    pub fn store_entry(&self, index: usize, entry: crate::launcher::HotkeyEntry) {
+        let mut store = self.inner.store_lock();
+        if let Some(slot) = store.entries.get_mut(index) {
+            *slot = entry;
+        }
+    }
+
     /// `lstHotKeys_ItemChecked` -> `MacroHotkey.IsEnabled` setter:
     /// enabled registers the OS hotkey, disabled unregisters it.
     pub fn set_enabled(&self, index: usize, enabled: bool) {
