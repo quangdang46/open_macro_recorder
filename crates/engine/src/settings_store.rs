@@ -9,8 +9,10 @@
 //! C# compatibility notes (`Settings.Load`/`Save`, `MainForm.AddRecent`):
 //! - Missing or corrupt files fall back to defaults / an empty list; the
 //!   original swallows all I/O errors, so loads are infallible here.
-//! - `WindowTop/Left/Width/Height` are never written to JSON (they are
-//!   `#[serde(skip)]` on [`Settings`], matching `SettingsData`).
+//! - `WindowTop/Left/Width/Height` persist in JSON like every other
+//!   setting — C# keeps them in the same registry key as the rest of
+//!   `Settings`, and JSON is our single store (see the field comment on
+//!   [`Settings`]).
 //! - The `PausePlayKey == 19 -> P+Ctrl` migration is a registry-path quirk
 //!   in C#; we apply it on every JSON load since JSON is our only store.
 

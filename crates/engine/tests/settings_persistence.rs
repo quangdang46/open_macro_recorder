@@ -115,8 +115,9 @@ fn partial_json_merges_with_defaults() {
         Settings::default().number_of_playbacks
     );
     assert_eq!(s.pause_play_key, Settings::default().pause_play_key);
-    // Window* keys are not part of the JSON schema — ignored entirely.
-    assert_eq!(s.window_top, -1);
+    // Window* keys ARE part of the JSON schema — C# persists them in the
+    // same registry key as every other setting.
+    assert_eq!(s.window_top, 999);
 }
 
 /// `{}` deserializes to pure defaults.
@@ -146,10 +147,11 @@ fn pause_play_key_19_migration_on_load() {
     assert_eq!(s.pause_play_key_mod, HotkeyModifiers::NONE);
 }
 
-/// Window geometry is never written to or read from JSON (matches C#
-/// `SettingsData`, which has no Window* properties).
+/// Window geometry round-trips through JSON — C# `Settings.WindowTop`/
+/// `Left`/`Width`/`Height` live in the same registry key as the rest of
+/// `Settings`, so the single JSON store keeps them too.
 #[test]
-fn window_geometry_not_persisted() {
+fn window_geometry_persisted() {
     let path = temp_file("geometry");
     let mut s = Settings::default();
     s.window_top = 111;
@@ -159,13 +161,13 @@ fn window_geometry_not_persisted() {
     save_settings_to(&path, &s).unwrap();
     let text = fs::read_to_string(&path).unwrap();
     for key in ["WindowTop", "WindowLeft", "WindowWidth", "WindowHeight"] {
-        assert!(!text.contains(key), "{key} leaked into JSON: {text}");
+        assert!(text.contains(key), "{key} missing from JSON: {text}");
     }
     let loaded = load_settings_from(&path);
-    assert_eq!(loaded.window_top, -1);
-    assert_eq!(loaded.window_left, -1);
-    assert_eq!(loaded.window_width, -1);
-    assert_eq!(loaded.window_height, -1);
+    assert_eq!(loaded.window_top, 111);
+    assert_eq!(loaded.window_left, 222);
+    assert_eq!(loaded.window_width, 333);
+    assert_eq!(loaded.window_height, 444);
 }
 
 /// Recent files: JSON round-trip, over-cap truncation to
