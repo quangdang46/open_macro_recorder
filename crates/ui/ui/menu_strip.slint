@@ -16,9 +16,9 @@
 // `MenuRecentPanel` (the `for f in recent-files` loop) and the per-menu
 // dropdowns themselves inside `MenuDropOverlay`.
 //
-// Metrics (WinForms MenuDropDown): 24px item rows with a 24px image
-// column, 9px separator rules (designer says ~30px incl. padding; 24px
-// matches the context menu's visual language and stays compact).
+// Metrics (WinForms MenuDropDown designer sizes): 30px item rows with
+// a 24px image column, 6px separator rules (designer `Size.Height` =
+// 30 for items, 6 for separators).
 // `sub-h`/`sub-w` are the pixel size of a node's children popup —
 // hand-computed literals because Slint can't sum a model (slint#407).
 //
@@ -112,7 +112,7 @@ export component MenuLeafPanel inherits Rectangle {
 
         for item[i] in root.items : row := Rectangle {
             visible: item.visible;
-            height: item.sep ? 9px : 24px;
+            height: item.sep ? 6px : 30px;
             width: 100%;
 
             if item.sep : Rectangle {
@@ -208,7 +208,7 @@ export component MenuMidPanel inherits Rectangle {
 
         for item[i] in root.items : row := Rectangle {
             visible: item.visible;
-            height: item.sep ? 9px : 24px;
+            height: item.sep ? 6px : 30px;
             width: 100%;
 
             if item.sep : Rectangle {
@@ -313,7 +313,8 @@ export component MenuMidPanel inherits Rectangle {
 
 /// File > Recent popup — the only data-driven-by-Rust menu: paths come
 /// from `recent-files` (registry RecentFile1..5 order, max 5). Height is
-/// assigned by the parent: n*24px rows + 9px separator + 24px "Clear".
+/// assigned by the parent: n*30px rows + 6px separator + 30px "Clear"
+/// + 2px border.
 export component MenuRecentPanel inherits Rectangle {
     in property <[string]> files;
 
@@ -329,7 +330,7 @@ export component MenuRecentPanel inherits Rectangle {
         spacing: 0px;
 
         for f in root.files : row := Rectangle {
-            height: 24px;
+            height: 30px;
             width: 100%;
 
             r := Rectangle {
@@ -358,7 +359,7 @@ export component MenuRecentPanel inherits Rectangle {
 
         // MenuSeparator + "Clear recent items".
         Rectangle {
-            height: 9px;
+            height: 6px;
             width: 100%;
             Rectangle {
                 x: 8px;
@@ -369,7 +370,7 @@ export component MenuRecentPanel inherits Rectangle {
             }
         }
         row-clear := Rectangle {
-            height: 24px;
+            height: 30px;
             width: 100%;
 
             r2 := Rectangle {
@@ -418,7 +419,7 @@ export component MenuDropPanel inherits Rectangle {
 
         for item[i] in root.items : row := Rectangle {
             visible: item.visible;
-            height: item.sep ? 9px : 24px;
+            height: item.sep ? 6px : 30px;
             width: 100%;
 
             if item.sep : Rectangle {
@@ -518,7 +519,7 @@ export component MenuDropPanel inherits Rectangle {
                 x: root.width;
                 y: 0px;
                 width: 240px;
-                height: root.recent-files.length * 24px + 33px;
+                height: root.recent-files.length * 30px + 38px;
                 files: root.recent-files;
                 item-activated(a, k) => { root.item-activated(a, k); }
             }
@@ -652,8 +653,8 @@ export component MenuDropOverlay inherits Rectangle {
     if root.open-index == 0 : MenuDropPanel {
         x: root.menu-x;
         y: 0px;
-        width: 180px;
-        height: 186px;   // 7 items * 24 + 2 separators * 9
+        width: 277px;
+        height: 224px;   // 7 items * 30 + 2 separators * 6 + 2 border
         recent-files: root.recent-files;
         items: [
             { label: "New", action: "file.new", shortcut: "Ctrl+N", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
@@ -676,8 +677,8 @@ export component MenuDropOverlay inherits Rectangle {
     if root.open-index == 1 : MenuDropPanel {
         x: root.menu-x;
         y: 0px;
-        width: 290px;
-        height: 561px;   // 20 items * 24 + 9 separators * 9
+        width: 418px;
+        height: 656px;   // 20 items * 30 + 9 separators * 6 + 2 border
         recent-files: [];
         items: [
             { label: "Undo", action: "edit.undo", shortcut: "Ctrl+Z", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: root.undo-enabled, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
@@ -707,13 +708,13 @@ export component MenuDropOverlay inherits Rectangle {
                     { label: "\"Wait for user input\" command...", action: "WaitForUserCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"Wait for process\" command...", action: "WaitForProcessCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"Wait while cursor is hourglass\" command...", action: "WaitForCursorCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
-                ], sub-h: 120, sub-w: 290, },
+                ], sub-h: 152, sub-w: 442, },
                 { label: "File commands", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [
                     { label: "\"Open file/program\" command...", action: "FileOpenCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"Copy file\" command...", action: "CopyFileCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"Delete file\" command...", action: "DeleteFileCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"IF file exists\" command...", action: "IfFileExistsCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
-                ], sub-h: 96, sub-w: 220, },
+                ], sub-h: 122, sub-w: 358, },
                 { label: "Window commands", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [
                     { label: "\"Close window\" command...", action: "CloseWindowCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"Switch to window\" command...", action: "SwitchToWindowCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
@@ -721,24 +722,24 @@ export component MenuDropOverlay inherits Rectangle {
                     { label: "\"Move/Resize window\" command...", action: "MoveWindowCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"IF Window exists\" command....", action: "IfWindowExistsCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"IF Window in focus\" command...", action: "IfWindowInFocusCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
-                ], sub-h: 144, sub-w: 240, },
+                ], sub-h: 182, sub-w: 376, },
                 { label: "Clipboard commands", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [
                     { label: "\"Clear clipboard\" command...", action: "ClearClipboardCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"Set clipboard value\" command...", action: "SetClipboardCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"Increment clipboard value\" command...", action: "IncrementClpbrdCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"IF clipboard value equals\" command...", action: "IfClipboardCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"Paste from clipboard\" command", action: "PasteCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
-                ], sub-h: 120, sub-w: 260, },
+                ], sub-h: 152, sub-w: 414, },
                 { label: "\"Type text\" commands", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [
                     { label: "\"Type text\" command...", action: "TypeTextCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"Type system date\" command...", action: "TypeDateCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"Type environment variable\" command...", action: "TypeEnvirVar", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
-                ], sub-h: 72, sub-w: 250, },
+                ], sub-h: 92, sub-w: 417, },
                 { label: "Pixel commands", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [
                     { label: "\"Find pixel by color\" command...", action: "FindPixelCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"IF Pixel Color Equals\" command...", action: "IfPixelColorCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"IF Pixel Found\" command....", action: "IfPixelFoundCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
-                ], sub-h: 72, sub-w: 220, },
+                ], sub-h: 92, sub-w: 367, },
                 // NOTE: no separator here — the clone drops the plain
                 // ToolStripSeparator that followed "Image commands".
                 { label: "\"Shutdown/Reboot/Logoff\" command", action: "ShutdownCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
@@ -762,27 +763,27 @@ export component MenuDropOverlay inherits Rectangle {
                     { label: "\"END IF\" statement...", action: "ENDIF", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: true, kind: 1, visible: true, },
                     { label: "\"ELSE\" statement...", action: "ELSE", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
-                ], sub-h: 306, sub-w: 360, },
+                ], sub-h: 404, sub-w: 529, },
                 { label: "\"REPEAT X TIMES\" statements", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [
                     { label: "\"REPEAT X TIMES\" statement", action: "RepeatCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "\"END REPEAT\" statement", action: "ENDREPEAT", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
                     { label: "", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: true, kind: 1, visible: true, },
                     { label: "\"EXIT LOOP\" statement", action: "EXIT LOOP", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, },
-                ], sub-h: 81, sub-w: 200, },
+                ], sub-h: 98, sub-w: 324, },
                 { label: "", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: true, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "LABEL...", action: "LabelCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "GOTO statement...", action: "GotoCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "COMMENT...", action: "CommentCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: true, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "Import a saved macro...", action: "ImportMacro", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
-            ], sub-h: 492, sub-w: 250, },
+            ], sub-h: 596, sub-w: 250, },
             { label: "", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: true, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
             { label: "Select all", action: "edit.select-all", shortcut: "Ctrl+A", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
             { label: "Select none", action: "edit.select-none", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
             { label: "Select commands by type", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [
                 { label: "Select all delays", action: "edit.select-delays", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "Select all mouse moves", action: "edit.select-mouse-moves", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
-            ], sub-h: 48, sub-w: 180, },
+            ], sub-h: 62, sub-w: 282, },
             { label: "Invert selection", action: "edit.invert-selection", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
             { label: "", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: true, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
             { label: "Delete selected", action: "edit.delete-selected", shortcut: "Del", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
@@ -804,8 +805,8 @@ export component MenuDropOverlay inherits Rectangle {
     if root.open-index == 2 : MenuDropPanel {
         x: root.menu-x;
         y: 0px;
-        width: 190px;
-        height: 48px;    // 2 items * 24
+        width: 293px;
+        height: 62px;    // 2 items * 30 + 2 border
         recent-files: [];
         items: [
             { label: "Show \"standard\" toolbar", action: "view.toggle-standard-toolbar", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: root.standard-toolbar-visible, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
@@ -824,8 +825,8 @@ export component MenuDropOverlay inherits Rectangle {
     if root.open-index == 3 : MenuDropPanel {
         x: root.menu-x;
         y: 0px;
-        width: 260px;
-        height: 573px;   // 22 items * 24 + 5 separators * 9
+        width: 403px;
+        height: 692px;   // 22 items * 30 + 5 separators * 6 + 2 border
         recent-files: [];
         items: [
             { label: "Mouse command...", action: "MouseCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
@@ -837,13 +838,13 @@ export component MenuDropOverlay inherits Rectangle {
                 { label: "\"Wait for user input\" command...", action: "WaitForUserCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"Wait for process\" command...", action: "WaitForProcessCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"Wait while cursor is hourglass\" command...", action: "WaitForCursorCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
-            ], sub-h: 120, sub-w: 290, },
+            ], sub-h: 152, sub-w: 442, },
             { label: "File commands", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [
                 { label: "\"Open file/program\" command...", action: "FileOpenCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"Copy file\" command...", action: "CopyFileCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"Delete file\" command...", action: "DeleteFileCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"IF file exists\" command...", action: "IfFileExistsCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
-            ], sub-h: 96, sub-w: 220, },
+            ], sub-h: 122, sub-w: 358, },
             { label: "Window commands", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [
                 { label: "\"Close window\" command...", action: "CloseWindowCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"Switch to window\" command...", action: "SwitchToWindowCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
@@ -851,28 +852,28 @@ export component MenuDropOverlay inherits Rectangle {
                 { label: "\"Move/Resize window\" command...", action: "MoveWindowCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"IF Window exists\" command....", action: "IfWindowExistsCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"IF Window in focus\" command...", action: "IfWindowInFocusCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
-            ], sub-h: 144, sub-w: 240, },
+            ], sub-h: 182, sub-w: 376, },
             { label: "Clipboard commands", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [
                 { label: "\"Clear clipboard\" command...", action: "ClearClipboardCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"Set clipboard value\" command...", action: "SetClipboardCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"Increment clipboard value\" command...", action: "IncrementClpbrdCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"IF clipboard value equals\" command...", action: "IfClipboardCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"Paste from clipboard\" command", action: "PasteCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
-            ], sub-h: 120, sub-w: 260, },
+            ], sub-h: 152, sub-w: 414, },
             { label: "\"Type text\" commands", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [
                 { label: "\"Type text\" command...", action: "TypeTextCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"Type system date\" command...", action: "TypeDateCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"Type environment variable\" command...", action: "TypeEnvirVar", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
-            ], sub-h: 72, sub-w: 250, },
+            ], sub-h: 92, sub-w: 417, },
             { label: "Pixel commands", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [
                 { label: "\"Find pixel by color\" command...", action: "FindPixelCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"IF Pixel Color Equals\" command...", action: "IfPixelColorCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"IF Pixel Found\" command....", action: "IfPixelFoundCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
-            ], sub-h: 72, sub-w: 220, },
+            ], sub-h: 92, sub-w: 367, },
             { label: "Image commands", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [
                 { label: "\"Find image on the screen\" command...", action: "FindImageCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"IF Image found\" command...", action: "IfImageCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
-            ], sub-h: 48, sub-w: 240, },
+            ], sub-h: 62, sub-w: 408, },
             { label: "", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: true, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
             { label: "\"Shutdown/Reboot/Logoff\" command", action: "ShutdownCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
             { label: "\"Connect to Dial-up/VPN\" command...", action: "RASCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
@@ -896,20 +897,20 @@ export component MenuDropOverlay inherits Rectangle {
                 { label: "\"END IF\" statement...", action: "ENDIF", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: true, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"ELSE\" statement...", action: "ELSE", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
-            ], sub-h: 306, sub-w: 360, },
+            ], sub-h: 404, sub-w: 529, },
             { label: "\"REPEAT X TIMES\" statements", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [
                 { label: "\"REPEAT X TIMES\" statement", action: "RepeatCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"END REPEAT\" statement", action: "ENDREPEAT", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: true, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "\"EXIT LOOP\" statement", action: "EXIT LOOP", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
-            ], sub-h: 81, sub-w: 200, },
+            ], sub-h: 98, sub-w: 324, },
             { label: "", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: true, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
             { label: "LABEL...", action: "LabelCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
             { label: "GOTO statement...", action: "GotoCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
             { label: "Pause/Break", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [
                 { label: "BREAKPOINT", action: "BREAKPOINT", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "PAUSE", action: "PAUSE PLAYBACK", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, children: [], sub-h: 0, sub-w: 0, },
-            ], sub-h: 48, sub-w: 140, },
+            ], sub-h: 62, sub-w: 200, },
             { label: "COMMENT...", action: "CommentCommand", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
             { label: "", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: true, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
             { label: "Import a saved macro...", action: "ImportMacro", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 1, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
@@ -924,8 +925,8 @@ export component MenuDropOverlay inherits Rectangle {
     if root.open-index == 4 : MenuDropPanel {
         x: root.menu-x;
         y: 0px;
-        width: 170px;
-        height: 105px;   // 4 items * 24 + 1 separator * 9
+        width: 210px;
+        height: 128px;   // 4 items * 30 + 1 separator * 6 + 2 border
         recent-files: [];
         items: [
             { label: "RECORD", action: "actions.record", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/main_startRecordingToolStripMenuItem1.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
@@ -937,7 +938,7 @@ export component MenuDropOverlay inherits Rectangle {
                 { label: "Record at cursor (insert)", action: "actions.record.at-cursor", shortcut: "Ctrl+F4", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "Record at the end (append to existing)", action: "actions.record.append", shortcut: "Ctrl+Shift+F4", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "Play all then start recording (append to existing)", action: "actions.record.play-then-record", shortcut: "Ctrl+Alt+Shift+F4", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: root.has-commands, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
-            ], sub-h: 72, sub-w: 440, },
+            ], sub-h: 92, sub-w: 627, },
             { label: "Play special", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: root.has-commands, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [
                 { label: "Play X times...", action: "actions.play.x-times", shortcut: "Ctrl+Shift+F5", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "Play selection", action: "actions.play.selection", shortcut: "Ctrl+F5", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
@@ -945,7 +946,7 @@ export component MenuDropOverlay inherits Rectangle {
                 { label: "Play TO cursor from the start", action: "actions.play.to-cursor", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "Play AT cursor and move to the next (step-by-step)", action: "actions.play.step", shortcut: "Ctrl+Alt+F10", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "Play all then start recording (append to existing)", action: "actions.play.play-then-record", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: root.has-commands, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
-            ], sub-h: 144, sub-w: 450, },
+            ], sub-h: 182, sub-w: 614, },
         ];
         item-activated(a, k) => {
             if (k == 0) { root.menu-action(a); } else { root.insert-command(a); }
@@ -957,10 +958,10 @@ export component MenuDropOverlay inherits Rectangle {
     if root.open-index == 5 : MenuDropPanel {
         x: root.menu-x;
         y: 0px;
-        width: 210px;
-        // 4 items * 24 + 3 separators * 9, +24 while "Restart as
+        width: 296px;
+        // 4 items * 30 + 3 separators * 6 + 2 border, +30 while "Restart as
         // administrator" is shown (hidden once running elevated).
-        height: 123px + (root.is-admin ? 0px : 24px);
+        height: 140px + (root.is-admin ? 0px : 30px);
         recent-files: [];
         items: [
             { label: "Settings...", action: "tools.settings", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/main_settingsToolStripMenuItem1.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
@@ -981,10 +982,10 @@ export component MenuDropOverlay inherits Rectangle {
     if root.open-index == 6 : MenuDropPanel {
         x: root.menu-x;
         y: 0px;
-        width: 180px;
-        // 5 items * 24 + 1 separator * 9, +24 while "Register..." is
-        // shown (hidden once licensed).
-        height: 129px + (root.is-licensed ? 0px : 24px);
+        width: 253px;
+        // 5 items * 30 + 1 separator * 6 + 2 border, +30 while "Register..."
+        // is shown (hidden once licensed).
+        height: 158px + (root.is-licensed ? 0px : 30px);
         recent-files: [];
         items: [
             { label: "Help contents...", action: "help.contents", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },

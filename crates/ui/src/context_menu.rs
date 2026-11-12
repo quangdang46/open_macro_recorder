@@ -35,11 +35,11 @@ use crate::{
 use slint::{Image, SharedString};
 
 /// Item row height in px — keep in sync with `item-h` in
-/// `ui/context_menu.slint` (26px: 24px icon column + padding, the
+/// `ui/context_menu.slint` (30px rows = 24px icon column + padding, the
 /// ContextMenuStrip `ImageScalingSize` metrics).
-pub const ITEM_HEIGHT_PX: i32 = 26;
+pub const ITEM_HEIGHT_PX: i32 = 30;
 /// Separator row height in px — `sep-h` in `ui/context_menu.slint`.
-pub const SEPARATOR_HEIGHT_PX: i32 = 9;
+pub const SEPARATOR_HEIGHT_PX: i32 = 6;
 
 /// Menu model item — the fields the C# `ToolStripMenuItem`/`ToolStripSeparator`
 /// carry that the port needs. `children` is empty for leaves and separators.
@@ -202,7 +202,7 @@ pub fn build_context_menu() -> Vec<ContextMenuItem> {
     ]
 }
 
-/// Pixel height of a popup showing `items` — the same 26px/9px row math
+/// Pixel height of a popup showing `items` — the same 30px/6px row math
 /// `context_menu.slint` uses. Used for the root panel's `menu-height`;
 /// nested panels carry their own `submenu-height` on each item.
 pub fn menu_height_px(items: &[ContextMenuItem]) -> i32 {
@@ -478,8 +478,8 @@ mod tests {
     #[test]
     fn menu_height_matches_row_metrics() {
         let items = build_context_menu();
-        // 15 non-separator * 26 + 6 separators * 9 = 390 + 54 = 444.
-        assert_eq!(menu_height_px(&items), 444);
+        // 15 non-separator * 30 + 6 separators * 6 = 450 + 36 = 486.
+        assert_eq!(menu_height_px(&items), 486);
         // A leaf-only subtree sanity check via the Insert node's groups.
         let insert = items.iter().find(|i| i.label == "Insert").unwrap();
         let expected: i32 = insert
@@ -499,7 +499,7 @@ mod tests {
     #[test]
     fn slint_conversion_carries_height_and_children() {
         let (slint_items, height) = slint_menu();
-        assert_eq!(height, 444);
+        assert_eq!(height, 486);
         assert_eq!(slint_items.len(), 21);
         let insert = slint_items.iter().find(|i| i.label == "Insert").unwrap();
         // Insert popup height covers its 23 clone-spec children.

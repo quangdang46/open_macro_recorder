@@ -15,7 +15,7 @@
 // order: `ContextMenuLeafPanel`, `ContextMenuSubPanel`,
 // `ContextMenuPanel`, then the `ContextMenu` overlay.
 //
-// Metrics (WinForms ContextMenuStrip): ~26px item rows with a 24px
+// Metrics (WinForms ContextMenuStrip): ~30px item rows with a 24px
 // image column, thin separator rules. `submenu-height` is the pixel
 // height of a node's children popup — precomputed in
 // crates/ui/src/context_menu.rs because Slint can't sum a model
@@ -81,8 +81,8 @@ export struct ContextMenuItem {
 export component ContextMenuLeafPanel inherits Rectangle {
     in property <[ContextMenuLeaf]> items;
 
-    private property <length> item-row-h: 26px;
-    private property <length> sep-row-h: 9px;
+    private property <length> item-row-h: 30px;
+    private property <length> sep-row-h: 6px;
 
     background: white;
     border-width: 1px;
@@ -168,8 +168,8 @@ export component ContextMenuSubPanel inherits Rectangle {
     in property <[ContextMenuSubItem]> items;
     in-out property <int> open-sub: -1;
 
-    private property <length> item-row-h: 26px;
-    private property <length> sep-row-h: 9px;
+    private property <length> item-row-h: 30px;
+    private property <length> sep-row-h: 6px;
 
     background: white;
     border-width: 1px;
@@ -296,8 +296,8 @@ export component ContextMenuPanel inherits Rectangle {
     // own so nested groups behave independently.
     in-out property <int> open-sub: -1;
 
-    private property <length> item-row-h: 26px;
-    private property <length> sep-row-h: 9px;
+    private property <length> item-row-h: 30px;
+    private property <length> sep-row-h: 6px;
 
     background: white;
     border-width: 1px;

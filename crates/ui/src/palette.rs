@@ -6,8 +6,9 @@
 //! `icon` via [`icon_path`] + `slint::Image::load_from_path`).
 //!
 //! Row heights must stay in sync with `palette_rail.slint`:
-//! rail rows are 28px (buttons/submenus) / 8px (separators), popup items
-//! are 24px / 6px.
+//! rail rows are 28px (buttons/submenus) / 6px (separators), popup items
+//! are 30px / 6px (WinForms `ToolStripMenuItem.Size.Height = 30`,
+//! `ToolStripSeparator.Size.Height = 6` — `MainForm.cs` designer).
 
 use crate::insert_spec::{clone_insert_spec, view_insert_spec, EntryKind, PaletteEntry};
 use std::path::PathBuf;
@@ -21,7 +22,7 @@ pub const KIND_SUBMENU: i32 = 2;
 // Separators are `ToolStripSeparator.Size = (57, 6)` in toolStrip2.
 pub const RAIL_ROW_HEIGHT: i32 = 28;
 pub const RAIL_SEPARATOR_HEIGHT: i32 = 6;
-pub const MENU_ITEM_HEIGHT: i32 = 24;
+pub const MENU_ITEM_HEIGHT: i32 = 30;
 pub const MENU_SEPARATOR_HEIGHT: i32 = 6;
 
 /// Row model for the rail's `entries` property (one per top-level spec entry).
@@ -38,6 +39,9 @@ pub struct PaletteEntryRow {
     pub action: String,
     /// Dropdown popup height in px (submenus only; see `menu_height`).
     pub menu_height: i32,
+    /// Dropdown popup width in px — estimated from the longest child
+    /// label (WinForms auto-sizes `ToolStripDropDownMenu` to content).
+    pub menu_width: i32,
     pub children: Vec<PaletteChildRow>,
 }
 
@@ -72,6 +76,27 @@ fn menu_height(children: &[PaletteEntry]) -> i32 {
         .sum()
 }
 
+/// Estimated popup width: widest child label at ~7px/char (11px font)
+/// plus the WinForms image/check margin (~34px) and right padding/border.
+/// The original auto-sizes each dropdown; this is the closest static
+/// approximation without a text-measure pass.
+fn menu_width(children: &[PaletteEntry]) -> i32 {
+    children
+        .iter()
+        .filter(|c| c.kind != EntryKind::Separator)
+        .map(|c| {
+            c.label
+                .unwrap_or_default()
+                .chars()
+                .count() as i32
+                * 7
+                + 52
+        })
+        .max()
+        .unwrap_or(120)
+        .clamp(120, 560)
+}
+
 fn child_row(c: &PaletteEntry) -> PaletteChildRow {
     PaletteChildRow {
         kind: if c.kind == EntryKind::Separator {
@@ -93,6 +118,7 @@ fn entry_row(e: &PaletteEntry) -> PaletteEntryRow {
         tip: e.tip.unwrap_or_default().to_string(),
         action: e.action_id.unwrap_or_default().to_string(),
         menu_height: menu_height(e.children),
+        menu_width: menu_width(e.children),
         children: e.children.iter().map(child_row).collect(),
     }
 }
@@ -151,6 +177,7 @@ pub fn palette_slint_entries() -> Vec<crate::PaletteEntry> {
             tip: r.tip.as_str().into(),
             action: r.action.as_str().into(),
             menu_height: r.menu_height,
+            menu_width: r.menu_width,
             children: slint::ModelRc::new(slint::VecModel::from(
                 r.children
                     .iter()

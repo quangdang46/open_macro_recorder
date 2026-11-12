@@ -21,9 +21,13 @@ export struct MenuRow {
 // The parent toggles `visible` and positions it under the caret button.
 export component DropDownMenu inherits Rectangle {
     in property <[MenuRow]> items;
-    // Total pixel height — 24px per row, matching WinForms menu item height.
-    height: items.length * 24px;
-    width: 200px;
+    // WinForms ToolStripMenuItem rows are 30px tall (designer
+    // `Size.Height = 30`); +2px for the 1px border top and bottom.
+    height: items.length * 30px + 2px;
+    // Auto-sized to content in WinForms — caller passes the designer
+    // dropdown width (recordSpecial 627px, playPartial 614px).
+    in property <length> popup-width: 400px;
+    width: popup-width;
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
@@ -33,28 +37,30 @@ export component DropDownMenu inherits Rectangle {
     callback dismissed();
 
     for row[i] in root.items : Rectangle {
-        y: i * 24px;
+        y: i * 30px;
         width: 100%;
-        height: 24px;
-        background: touch.has-hover ? #316ac5 : transparent;
-        opacity: row.enabled ? 1.0 : 0.4;
+        height: 30px;
+        background: row.enabled && touch.has-hover ? #316ac5 : transparent;
 
         Text {
-            x: 8px;
+            // ~34px image/check margin like the cloned menu dropdowns.
+            x: 34px;
             y: (parent.height - 12px) / 2;
             text: row.label;
-            // WinForms ToolStripDropDown highlight: white text on #316ac5.
-            color: touch.has-hover ? #ffffff : #202020;
+            // WinForms ToolStripDropDown highlight: white text on #316ac5;
+            // disabled items render grey text, not translucency.
+            color: touch.has-hover && row.enabled ? #ffffff
+                : (row.enabled ? #202020 : #a0a0a0);
             font-size: 11px;
             overflow: elide;
-            width: parent.width - 16px - (row.shortcut != "" ? 60px : 0px);
+            width: parent.width - 34px - 14px - (row.shortcut != "" ? 100px : 0px);
         }
 
         if row.shortcut != "" : Text {
-            x: parent.width - 8px - self.width;
+            x: parent.width - 12px - self.width;
             y: (parent.height - 12px) / 2;
             text: row.shortcut;
-            color: touch.has-hover ? #ffffff : #606060;
+            color: touch.has-hover && row.enabled ? #ffffff : #606060;
             font-size: 11px;
         }
 

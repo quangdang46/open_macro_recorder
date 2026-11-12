@@ -173,7 +173,7 @@ export component MainWindow inherits Window {
                         text: "RECORD";
                         color: #202020;
                         font-size: 12px;
-                        font-weight: 600;
+                        font-weight: 700;
                     }
                     rec-touch := TouchArea {
                         width: 100%;
@@ -242,7 +242,7 @@ export component MainWindow inherits Window {
                         text: "PLAY";
                         color: root.has-commands ? #202020 : #a0a0a0;
                         font-size: 12px;
-                        font-weight: 600;
+                        font-weight: 700;
                     }
                     play-touch := TouchArea {
                         width: 100%;
@@ -323,6 +323,7 @@ export component MainWindow inherits Window {
                 // RECORD specials dropdown (ToolStripDropDownButton menu).
                 rec-menu := DropDownMenu {
                     visible: root.open-menu == 0;
+                    popup-width: 627px; // recordSpecial dropdown designer width
                     x: rec-caret.x;
                     y: toolbar.height;
                     items: [
@@ -337,6 +338,7 @@ export component MainWindow inherits Window {
                 // PLAY specials dropdown.
                 play-menu := DropDownMenu {
                     visible: root.open-menu == 1;
+                    popup-width: 614px; // playPartial dropdown designer width
                     x: play-caret.x;
                     y: toolbar.height;
                     items: [
