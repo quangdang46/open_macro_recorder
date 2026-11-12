@@ -628,6 +628,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // start hidden for `StartLauncherMinimized` — `run()` always
         // calls `show()` first. `tick` must outlive the loop.
         let _tick = tick;
+        // macOS dark mode would otherwise give every window a dark
+        // titlebar/traffic lights — the original is a light-theme app.
+        slint::Timer::single_shot(std::time::Duration::ZERO, strips::force_light_appearance);
         match slint::run_event_loop() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {

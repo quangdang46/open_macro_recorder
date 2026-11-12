@@ -980,6 +980,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     };
     let _timers = (sched_timer, tick);
 
+    // macOS dark mode would otherwise give every window a dark
+    // titlebar/traffic lights — the original is a light-theme app.
+    // Fires once the run loop (and NSApplication) exists.
+    slint::Timer::single_shot(Duration::ZERO, ui::strips::force_light_appearance);
+
     match window.run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

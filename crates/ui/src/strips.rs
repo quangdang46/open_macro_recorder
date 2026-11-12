@@ -1052,6 +1052,33 @@ fn hide_anchor_appkit(ns_view: *mut core::ffi::c_void) -> bool {
     true
 }
 
+/// Force the Aqua (light) appearance app-wide on macOS. The port is a
+/// light-themed WinForms clone; without this, macOS dark mode renders
+/// every window's titlebar and traffic-light buttons dark — chrome the
+/// original (a light-theme app) never has. Call once after the event
+/// loop starts (NSApplication must exist). No-op elsewhere.
+pub fn force_light_appearance() {
+    force_light_appearance_inner();
+}
+
+#[cfg(target_os = "macos")]
+fn force_light_appearance_inner() {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSAppearance, NSAppearanceNameAqua, NSApplication};
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    // `NSAppearanceNameAqua` is an extern static — reading it is unsafe.
+    let aqua_name = unsafe { NSAppearanceNameAqua };
+    if let Some(aqua) = NSAppearance::appearanceNamed(aqua_name) {
+        app.setAppearance(Some(&aqua));
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn force_light_appearance_inner() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
