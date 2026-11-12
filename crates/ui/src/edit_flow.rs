@@ -1618,7 +1618,7 @@ impl AppState {
     /// C# `Settings` property setters write the registry on every
     /// assignment — mirror that for the fields mutated outside the
     /// Settings dialog (off in tests via `persist_settings`).
-    fn persist_settings_now(&self) {
+    pub(crate) fn persist_settings_now(&self) {
         if self.persist_settings {
             let _ = settings_store::save_settings(&self.settings);
         }

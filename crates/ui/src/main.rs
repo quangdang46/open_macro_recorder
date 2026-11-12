@@ -289,9 +289,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         });
     }
 
-    // Welcome screen — the C# `MainForm_Shown` branch that shows
-    // WelcomeForm while `DisableStartupScreen` is false.
-    dialog_shell::maybe_show_welcome(&ctx);
+    // Startup gate — C# `Program.Main` shows `TrialForm` before
+    // `MainForm` while unlicensed (only "Evaluate" continues; any other
+    // close exits). Licensed builds fall through to the Welcome screen,
+    // which is the C# `MainForm_Shown` branch.
+    dialog_shell::maybe_show_startup_gate(&ctx);
 
     // `menu-action` — the shell's single dispatch point; every
     // `MenuOutcome` is handled by `dialog_shell`.

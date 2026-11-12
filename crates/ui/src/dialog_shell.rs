@@ -1095,25 +1095,32 @@ fn open_register_dialog(ctx: &ShellCtx) {
         let weak = form.as_weak();
         let host = ctx.recorder.host().clone();
         form.on_purchase(move || {
+            // C# `btnPurchase_Click` only opens the URL — the dialog
+            // stays open.
             host.open_url(dialogs_misc::TRIAL_PURCHASE_URL);
-            if let Some(f) = weak.upgrade() {
-                let _ = f.hide();
-            }
+            let _ = weak.upgrade();
         });
     }
     {
         let weak = form.as_weak();
+        let ctx2 = ctx.clone();
         form.on_register(move || {
             let Some(f) = weak.upgrade() else {
                 return;
             };
             let draft = dialogs_misc::trial_draft_from_form(&f);
             match dialogs_misc::trial_register_attempt(&draft) {
-                dialogs_misc::LicenseVerify::Invalid => {
-                    // C# `Register()` -> Invalid -> MessageBox; the
-                    // exact caption isn't recoverable from the stub,
-                    // so use the generic invalid-serial wording.
-                    notify_user("Invalid serial number.");
+                // C# `Register() == Expired` -> Yes/No "Serial expired";
+                // Yes opens the upgrade URL. `Invalid` is silent.
+                dialogs_misc::LicenseVerify::Expired => {
+                    if confirm_yes_no_titled(
+                        "Gosh, sorry, your serial number is not valid for this version. Would you like to purchase an upgrade? It's only half the price for you.",
+                        "Serial expired",
+                    ) {
+                        ctx2.recorder
+                            .host()
+                            .open_url(dialogs_misc::TRIAL_UPGRADE_URL);
+                    }
                 }
                 _ => {}
             }
@@ -1139,7 +1146,11 @@ fn open_register_dialog(ctx: &ShellCtx) {
 /// EnterSerial opens the register dialog).
 fn open_check_updates_dialog(ctx: &ShellCtx) {
     // The C# path first flips `Settings.CheckForUpdates = true`.
-    ctx.state.borrow_mut().settings_mut().check_for_updates = true;
+    {
+        let mut state = ctx.state.borrow_mut();
+        state.settings_mut().check_for_updates = true;
+        state.persist_settings_now();
+    }
 
     // No updater backend exists, so the C# "checking for updates"
     // progress sheet (`UpdateProgressForm`) is skipped — the check
@@ -1164,6 +1175,7 @@ fn open_check_updates_dialog(ctx: &ShellCtx) {
             {
                 let mut state = ctx2.state.borrow_mut();
                 dialogs_misc::update_fail_apply_choice(choice, state.settings_mut());
+                state.persist_settings_now();
             }
             match choice {
                 UpdateFailChoice::CheckPricing => {
@@ -1179,6 +1191,92 @@ fn open_check_updates_dialog(ctx: &ShellCtx) {
     }
     if let Err(e) = show_centered(&form) {
         eprintln!("openrecorder: cannot show update dialog: {e}");
+    }
+}
+
+/// C# `Program.Main` startup gate (`Program.cs:52-67`): while
+/// `VerifySerialNumber() != OK` a modal `TrialForm` precedes `MainForm`
+/// — only `DialogResult.OK` ("Evaluate") continues into the normal
+/// startup (Welcome etc.); closing it any other way exits the app
+/// (`Application.Exit` before `Application.Run`). Licensed builds skip
+/// the gate. Under the licensing stub `is_licensed` is always false,
+/// so the trial dialog shows on every launch — the same nag the
+/// original gives unlicensed users.
+pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
+    if ctx.state.borrow().is_licensed {
+        maybe_show_welcome(ctx);
+        return;
+    }
+    let form = match TrialForm::new() {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("openrecorder: cannot create trial dialog: {e}");
+            maybe_show_welcome(ctx);
+            return;
+        }
+    };
+    // Normal trial state: "N trial days left" caption, Evaluate enabled.
+    let view = dialogs_misc::trial_view(dialogs_misc::TRIAL_LENGTH_DAYS, false);
+    dialogs_misc::load_trial_form(&form, &view);
+
+    {
+        let weak = form.as_weak();
+        let host = ctx.recorder.host().clone();
+        form.on_purchase(move || {
+            // `btnPurchase_Click` opens the URL; the dialog stays open.
+            host.open_url(dialogs_misc::TRIAL_PURCHASE_URL);
+            let _ = weak.upgrade();
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let ctx2 = ctx.clone();
+        form.on_register(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let draft = dialogs_misc::trial_draft_from_form(&f);
+            match dialogs_misc::trial_register_attempt(&draft) {
+                dialogs_misc::LicenseVerify::Expired => {
+                    if confirm_yes_no_titled(
+                        "Gosh, sorry, your serial number is not valid for this version. Would you like to purchase an upgrade? It's only half the price for you.",
+                        "Serial expired",
+                    ) {
+                        ctx2.recorder
+                            .host()
+                            .open_url(dialogs_misc::TRIAL_UPGRADE_URL);
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let ctx2 = ctx.clone();
+        form.on_evaluate(move || {
+            // DialogResult.OK — the only result that continues startup.
+            if let Some(f) = weak.upgrade() {
+                let _ = f.hide();
+            }
+            maybe_show_welcome(&ctx2);
+        });
+    }
+    {
+        // Any other close (X button) -> `ShowDialog() != OK` ->
+        // `Application.Exit` before MainForm ever runs.
+        let weak = form.as_weak();
+        form.window().on_close_requested(move || {
+            if let Some(f) = weak.upgrade() {
+                let _ = f.hide();
+            }
+            let _ = slint::quit_event_loop();
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+    if let Err(e) = show_centered(&form) {
+        eprintln!("openrecorder: cannot show trial dialog: {e}");
+        maybe_show_welcome(ctx);
     }
 }
 
