@@ -62,16 +62,14 @@ pub struct Settings {
     pub check_for_updates: bool,
 
     // ---- window geometry (-1 = unset) ----
-    // C# `SettingsData` (the JSON store) has no Window* properties —
-    // geometry is registry-only on Windows — so these are skipped in
-    // serde on every platform. They stay in-memory for the UI shell.
-    #[serde(skip)]
+    // C# keeps these in the registry (`WindowTop`/`WindowLeft`/
+    // `WindowWidth`/`WindowHeight`, `StartMaximized`); the port persists
+    // them in the JSON store like every other setting. `-1` means "never
+    // saved" and maps to the C# `GetValue` defaults computed against the
+    // primary screen at apply time.
     pub window_top: i32,
-    #[serde(skip)]
     pub window_left: i32,
-    #[serde(skip)]
     pub window_width: i32,
-    #[serde(skip)]
     pub window_height: i32,
 }
 

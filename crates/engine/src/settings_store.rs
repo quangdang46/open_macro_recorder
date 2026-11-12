@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn json_round_trip_omits_window_geometry() {
+    fn json_round_trip_persists_window_geometry() {
         let mut s = Settings::default();
         s.playback_speed = 9;
         s.window_top = 100;
@@ -268,19 +268,18 @@ mod tests {
         let path = temp_file("roundtrip");
         save_settings_to(&path, &s).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("WindowTop"));
-        assert!(!text.contains("WindowWidth"));
+        assert!(text.contains("\"WindowTop\":100"));
+        assert!(text.contains("\"WindowWidth\":800"));
         assert!(text.contains("\"PlaybackSpeed\":9"));
 
         let loaded = load_settings_from(&path);
         assert_eq!(loaded.playback_speed, 9);
-        // Geometry is never persisted through JSON; unset stays -1.
-        assert_eq!(loaded.window_top, -1);
-        assert_eq!(loaded.window_width, -1);
+        assert_eq!(loaded.window_top, 100);
+        assert_eq!(loaded.window_width, 800);
     }
 
     #[test]
-    fn serde_skip_keeps_window_defaults_on_empty_object() {
+    fn serde_default_keeps_window_defaults_on_empty_object() {
         let s: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(s.window_top, -1);
         assert_eq!(s.window_height, -1);

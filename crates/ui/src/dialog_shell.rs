@@ -1492,17 +1492,57 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, action: &str) {
         MenuOutcome::LaunchHotkeyLauncher => launch_hotkey_launcher(ctx),
         MenuOutcome::CompileExe => compile_to_exe(ctx),
         MenuOutcome::Exit => {
-            // C# `file.exit` runs the dirty-close prompt itself; the
-            // full Save/Don't-Save/Cancel tri-state isn't expressible
-            // through `ConfirmDiscard`'s Yes/No — Yes discards and
-            // quits (documented divergence).
-            if ctx.state.borrow().dirty() {
-                if confirm_yes_no(DISCARD_MESSAGE) {
-                    let _ = slint::quit_event_loop();
-                }
-            } else {
+            if confirm_app_close(ctx) {
                 let _ = slint::quit_event_loop();
             }
+        }
+    }
+}
+
+/// C# `MainForm_FormClosing` (`MainForm.cs:1076-1116`): a dirty document
+/// gets `"Changes are not saved! Would you like to save your changes?"`
+/// (title `"Confirm"`, YesNoCancel, Question icon, default Yes).
+/// Yes -> `Save()` then close anyway; No -> close without saving;
+/// Cancel -> abort the close. Shared by `file.exit` and the macOS
+/// `windowShouldClose:` guard so both quit paths behave identically.
+/// Returns `true` when the app may exit.
+pub fn confirm_app_close(ctx: &ShellCtx) -> bool {
+    if !ctx.state.borrow().dirty() {
+        return true;
+    }
+    let choice = rfd::MessageDialog::new()
+        .set_title("Confirm")
+        .set_description("Changes are not saved! Would you like to save your changes?")
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::YesNoCancel)
+        .show();
+    match choice {
+        rfd::MessageDialogResult::Yes => {
+            save_for_close(ctx);
+            true
+        }
+        rfd::MessageDialogResult::No => true,
+        _ => false, // Cancel — FormClosing sets e.Cancel = true.
+    }
+}
+
+/// C# `Save()` inside `FormClosing`: named file writes directly;
+/// Untitled + non-empty raises SaveAs (a cancelled picker still lets
+/// the close proceed — the C# Yes branch has already been consumed);
+/// Untitled + empty is a no-op.
+fn save_for_close(ctx: &ShellCtx) {
+    let (named, empty) = {
+        let state = ctx.state.borrow();
+        (state.file_path().map(str::to_string), state.collection().is_empty())
+    };
+    if let Some(path) = named {
+        let _ = ctx.state.borrow_mut().save_file(&path);
+    } else if !empty {
+        if let Some(path) = pick_save_file() {
+            let _ = ctx
+                .state
+                .borrow_mut()
+                .save_file(&path.to_string_lossy());
         }
     }
 }

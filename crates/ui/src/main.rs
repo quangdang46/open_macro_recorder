@@ -39,6 +39,7 @@ use openrecorder_ui as ui;
 use openrecorder_ui::dialog_shell::{self, ShellCtx};
 use openrecorder_ui::edit_flow::{AppState, FileOutcome};
 use openrecorder_ui::record_play::RecorderApp;
+use raw_window_handle::HasWindowHandle;
 use slint::{ComponentHandle, Model as _};
 
 /// How often the shell timer drains forwarded-instance requests, playback
@@ -135,6 +136,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     }
     // `Rc<RefCell>`: every consumer (menu callback, timers) runs on the
     // Slint UI thread, so no locking is needed.
+    // Snapshot for `MainForm_Load` geometry — applied once the OS window
+    // is realised (see the shell tick).
+    let startup_settings = state.settings().clone();
     let state = Rc::new(RefCell::new(state));
 
     // Record/play orchestrator — owns settings, the command collection,
@@ -258,6 +262,32 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         Rc::clone(&refresh),
         &window,
     );
+
+    // C# `MainForm_FormClosing` — the OS close paths (red button,
+    // Cmd+Q, Alt+F4, WM_CLOSE) all funnel through winit's
+    // `CloseRequested`, which Slint surfaces as `on_close_requested`.
+    // A dirty document gets the same Yes/No/Cancel save prompt as
+    // `file.exit`; allowing the close also quits the event loop —
+    // `window.run()` alone does not exit when the last window hides.
+    {
+        let ctx = ctx.clone();
+        // C# `MainForm_FormClosing` tail (`MainForm.cs:1103`): geometry
+        // is only persisted when there is no file+autoclose launch.
+        let persist_geometry = std::env::args().count() == 1 || !launch.autoclose;
+        let weak_win = window.as_weak();
+        window.window().on_close_requested(move || {
+            if !dialog_shell::confirm_app_close(&ctx) {
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            if persist_geometry {
+                if let Some(win) = weak_win.upgrade() {
+                    save_window_geometry(&ctx, &win.window());
+                }
+            }
+            let _ = slint::quit_event_loop();
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
 
     // Welcome screen — the C# `MainForm_Shown` branch that shows
     // WelcomeForm while `DisableStartupScreen` is false.
@@ -535,21 +565,37 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let mut playback_strip_shown = false;
         let mut playback_state_pushed: Option<ui::strips::PlaybackStripState> = None;
         // `preferred-width/height` alone opens at min-width under winit —
-        // `set_size` must wait for the realised window, so retry across
-        // the first ticks (MainForm `ClientSize = 1476x1172`,
-        // `MainForm.cs:4086`; outer bounds land on 1476x1204).
-        let mut size_attempts = 0u8;
+        // geometry must wait for the realised window. `MainForm_Load`
+        // (`MainForm.cs:907-919`) applies StartMaximized or the saved
+        // Top/Left/Width/Height; `window_handle()` only resolves once
+        // winit has created the OS window, so poll it across ticks.
+        let mut geometry_attempts = 0u8;
+        let mut geometry_applied = false;
+        let screen_w = recorder.host().screen_width();
+        let screen_h = recorder.host().screen_height();
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, SHELL_TICK, move || {
             let Some(win) = weak.upgrade() else { return };
-            // ~2s of retries covers slow first realisation; repeated
-            // set_size to the same value is a no-op for the window manager.
-            if size_attempts < 40 {
-                size_attempts += 1;
-                win.window()
-                    .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
-                        1476.0, 1172.0,
-                    )));
+            if !geometry_applied {
+                geometry_attempts += 1;
+                let handle = win.window().window_handle();
+                if handle.window_handle().is_ok() {
+                    apply_startup_geometry(
+                        &win.window(),
+                        &startup_settings,
+                        screen_w,
+                        screen_h,
+                    );
+                    geometry_applied = true;
+                } else if geometry_attempts >= 40 {
+                    // Never realised — fall back to the designer
+                    // ClientSize so the window is still usable.
+                    win.window()
+                        .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+                            1476.0, 1172.0,
+                        )));
+                    geometry_applied = true;
+                }
             }
 
             // Second-instance requests (C# `ShowMe`).
@@ -786,5 +832,86 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
     if req.scheduler {
         let outcome = ctx.state.borrow_mut().menu_action("tools.schedule");
         dialog_shell::handle_menu_outcome(ctx, outcome, "tools.schedule");
+    }
+}
+
+/// `MainForm_Load` geometry (`MainForm.cs:907-919`): `StartMaximized`
+/// maximizes; otherwise `Top`/`Left`/`Width`/`Height` come from
+/// settings. Unset (-1) maps to the C# `GetValue` defaults — 900x700
+/// centred on the primary screen — and the `WindowTop`/`WindowLeft`
+/// getters clamp out-of-range values to 0 (`Settings.cs:117-149`).
+fn apply_startup_geometry(
+    window: &slint::Window,
+    settings: &eng::Settings,
+    screen_w: i32,
+    screen_h: i32,
+) {
+    if settings.start_maximized {
+        window.set_maximized(true);
+        return;
+    }
+    let top = csharp_window_origin(settings.window_top, screen_h, 700);
+    let left = csharp_window_origin(settings.window_left, screen_w, 900);
+    let w = if settings.window_width > 0 {
+        settings.window_width
+    } else {
+        900
+    };
+    let h = if settings.window_height > 0 {
+        settings.window_height
+    } else {
+        700
+    };
+    // C# Width/Height are the whole window; Slint `set_size` is the
+    // client area. Measured delta on macOS: outer = client + 32px tall.
+    const FRAME_HEIGHT: i32 = 32;
+    window.set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+        w as f32,
+        (h - FRAME_HEIGHT).max(100) as f32,
+    )));
+    let sf = window.scale_factor();
+    window.set_position(slint::PhysicalPosition::new(
+        (left as f32 * sf) as i32,
+        (top as f32 * sf) as i32,
+    ));
+}
+
+/// `Settings.WindowTop`/`WindowLeft` getter: the stored value wins when
+/// it lies inside `[0, working_area - 50]`; the registry `GetValue`
+/// default `(screen - default_size) / 2` applies when unset (-1); anything
+/// else clamps to 0.
+fn csharp_window_origin(stored: i32, screen: i32, default_size: i32) -> i32 {
+    let raw = if stored >= 0 {
+        stored
+    } else {
+        (screen - default_size) / 2
+    };
+    if raw >= 0 && raw <= screen - 50 {
+        raw
+    } else {
+        0
+    }
+}
+
+/// `MainForm_FormClosing` tail (`MainForm.cs:1103-1112`): `StartMaximized`
+/// reflects `WindowState == Maximized`; otherwise `Top`/`Left`/`Width`/
+/// `Height` are written back. C# stores them in the registry — the port
+/// persists through the JSON settings store like every other setting.
+fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window) {
+    let mut settings = ctx.state.borrow().settings().clone();
+    let sf = window.scale_factor();
+    let pos = window.position();
+    let size = window.size();
+    settings.window_left = (pos.x as f32 / sf) as i32;
+    settings.window_top = (pos.y as f32 / sf) as i32;
+    // `size()`/`position()` are physical px including window chrome;
+    // C# `Width`/`Height` are the outer rect too, so the +32px frame
+    // delta used at apply time is added back for height.
+    const FRAME_HEIGHT: i32 = 32;
+    settings.window_width = (size.width as f32 / sf) as i32;
+    settings.window_height = ((size.height as f32 / sf) as i32 + FRAME_HEIGHT).max(1);
+    settings.start_maximized = window.is_maximized();
+    if let Err(e) = eng::save_settings(&settings) {
+        eprintln!("openrecorder: cannot persist window geometry: {e}");
     }
 }
