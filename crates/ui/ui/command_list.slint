@@ -119,7 +119,7 @@ export component CommandList inherits Rectangle {
         width: root.list-w;
         height: root.header-h;
         // WinForms ColumnHeader renders on ButtonFace (#F0F0F0), not white.
-        background: #f0f0f0;
+        background: #f7f7f8;
 
         Text {
             x: 4px;
@@ -135,7 +135,7 @@ export component CommandList inherits Rectangle {
             x: k * root.col-w;
             width: 1px;
             height: parent.height;
-            background: #a0a0a0;
+            background: #d0d0d0;
         }
 
         // Stronger line under the header (WinForms header edge).
@@ -143,7 +143,7 @@ export component CommandList inherits Rectangle {
             y: parent.height - 1px;
             width: parent.width;
             height: 1px;
-            background: #a0a0a0;
+            background: #d6d6d6;
         }
     }
 
@@ -170,13 +170,13 @@ export component CommandList inherits Rectangle {
                 x: k * root.col-w;
                 width: 1px;
                 height: parent.height;
-                background: #d0d0d0;
+                background: #f1f1f1;
             }
             Rectangle {
                 y: parent.height - 1px;
                 width: parent.width;
                 height: 1px;
-                background: #d0d0d0;
+                background: #f1f1f1;
             }
 
             // Column 0: 16x16 icon + CommandName, whole row indented.
