@@ -1030,6 +1030,13 @@ impl AppState {
         }
     }
 
+    /// Whether the pending dialog edits an existing command — the C#
+    /// `OpenSelectedItemForEditing` path cycles hotkeys around the form
+    /// while `AddNewCommandToList` (insert) does not.
+    pub fn pending_dialog_is_edit(&self) -> bool {
+        matches!(self.pending_dialog, Some(PendingDialog::Edit { .. }))
+    }
+
     /// Dialog OK — InsertCommand logs undo + selects; EditCommandAt marks
     /// dirty + selects (edits never log undo in the C#).
     pub fn confirm_dialog(&mut self) -> MenuOutcome {

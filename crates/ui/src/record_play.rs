@@ -1291,6 +1291,19 @@ impl RecorderApp {
         self.inner.main_window_visible.load(Ordering::SeqCst)
     }
 
+    /// `UnregisterHotKeys()` — drops every registered hotkey. Public for
+    /// the modal suspend the C# performs around `OpenSelectedItemForEditing`
+    /// and `SettingsForm` (`MainForm.cs:1407,1433`).
+    pub fn unregister_all_hotkeys(&self) {
+        self.inner.host.unregister_hotkeys();
+    }
+
+    /// `RegisterHotKeys()` — re-arms the main hotkeys after a modal
+    /// suspend (recording hotkeys re-arm via `finish_recording` like the C#).
+    pub fn register_main_hotkeys_pub(&self) {
+        self.inner.register_main_hotkeys();
+    }
+
     /// Arm `AutoCloseAfterPlayback` for the startup autoplay
     /// (`_bAutoPlayAlreadyLaunched` seen by `Replay()`). One-shot —
     /// consumed by `finish_playback`.

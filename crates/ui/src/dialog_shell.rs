@@ -349,6 +349,9 @@ fn edit2_hooks(_ctx: &ShellCtx) -> Edit2DialogHooks {
 /// removes the pending row, edit-cancel is a no-op — all inside
 /// `AppState`).
 fn finish_edit(ctx: &ShellCtx, outcome: DialogOutcome) {
+    // C# `OpenSelectedItemForEditing` re-registers hotkeys after the
+    // edit form closes (insert dialogs never suspended them).
+    let cycle_hotkeys = ctx.state.borrow().pending_dialog_is_edit();
     {
         let mut state = ctx.state.borrow_mut();
         match outcome {
@@ -359,6 +362,9 @@ fn finish_edit(ctx: &ShellCtx, outcome: DialogOutcome) {
                 state.cancel_dialog();
             }
         }
+    }
+    if cycle_hotkeys {
+        ctx.recorder.register_main_hotkeys_pub();
     }
     post_dialog(ctx);
 }
@@ -372,6 +378,7 @@ fn finish_edit3(
     outcome: DialogOutcome,
     replacement: Option<SharedCommand>,
 ) {
+    let cycle_hotkeys = ctx.state.borrow().pending_dialog_is_edit();
     {
         let mut state = ctx.state.borrow_mut();
         match outcome {
@@ -385,6 +392,9 @@ fn finish_edit3(
                 state.cancel_dialog();
             }
         }
+    }
+    if cycle_hotkeys {
+        ctx.recorder.register_main_hotkeys_pub();
     }
     post_dialog(ctx);
 }
@@ -533,6 +543,12 @@ fn attach_if_chrome<C>(
 /// dispatched; an unknown/missing command reports through the same
 /// `Cancelled` path the openers use for non-editable commands.
 fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
+    // C# `OpenSelectedItemForEditing` wraps the edit form in
+    // `UnregisterHotKeys()`/`RegisterHotKeys()` — insert dialogs
+    // (`AddNewCommandToList`) never suspend them.
+    if ctx.state.borrow().pending_dialog_is_edit() {
+        ctx.recorder.unregister_all_hotkeys();
+    }
     let Some(cmd) = command_at(ctx, index) else {
         ctx.refresh.set(true);
         return;
@@ -845,10 +861,14 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
 /// (hotkey conflicts keep the dialog open with the C# message), then
 /// settings are persisted and pushed into the recorder.
 fn open_settings_dialog(ctx: &ShellCtx) {
+    // C# `settingsToolStripMenuItem_Click` wraps `SettingsForm.ShowDialog`
+    // in `UnregisterHotKeys()`/`RegisterHotKeys()` too.
+    ctx.recorder.unregister_all_hotkeys();
     let form = match SettingsForm::new() {
         Ok(f) => f,
         Err(e) => {
             eprintln!("openrecorder: cannot create settings dialog: {e}");
+            ctx.recorder.register_main_hotkeys_pub();
             return;
         }
     };
@@ -879,6 +899,7 @@ fn open_settings_dialog(ctx: &ShellCtx) {
                     let _ = f.hide();
                     sync_settings(&ctx2);
                     ctx2.recorder.save_settings();
+                    ctx2.recorder.register_main_hotkeys_pub();
                     ctx2.refresh.set(true);
                 }
                 Err(conflict) => {
@@ -890,14 +911,17 @@ fn open_settings_dialog(ctx: &ShellCtx) {
     }
     {
         let weak = form.as_weak();
+        let ctx3 = ctx.clone();
         form.on_cancel(move || {
             if let Some(f) = weak.upgrade() {
                 let _ = f.hide();
+                ctx3.recorder.register_main_hotkeys_pub();
             }
         });
     }
     if let Err(e) = show_centered(&form) {
         eprintln!("openrecorder: cannot show settings dialog: {e}");
+        ctx.recorder.register_main_hotkeys_pub();
     }
 }
 
