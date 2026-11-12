@@ -33,6 +33,11 @@ export component MainWindow inherits Window {
     preferred-height: 1172px + 32px; // + drawn caption height
     min-width: 1114px;
     min-height: 816px + 32px;
+    // slint-backend-winit propagates `min-width` into the winit window's
+    // MAX inner size on macOS (NSWindow.maxSize.width = 1114), which
+    // clamps every programmatic resize. Explicit huge maxes override it.
+    max-width: 100000px;
+    max-height: 100000px;
     default-font-size: 11px;
     // WinForms default face is Microsoft Sans Serif 8.25pt; Segoe UI only
     // on the two toolbar buttons (designer Font overrides).
@@ -424,6 +429,11 @@ export component MainWindow inherits Window {
     callback caption-drag-tick();
     callback caption-drag-up();
 
+    // Manual maximize state — the OS `maximized` property stays false
+    // (winit's macOS zoom mis-sizes borderless windows); this drives
+    // the restore glyph and is mirrored to `strips::CAPTION_MAXIMIZED`.
+    in-out property <bool> caption-max: false;
+
     // Keyboard accelerators — the custom MenuStrip lost the native
     // MenuBar's ShortcutKeys handling, so menu shortcuts are rebound
     // here as KeyBindings. This FocusScope wraps the whole body so any
@@ -577,7 +587,7 @@ export component MainWindow inherits Window {
                     height: 100%;
                     background: max-touch.has-hover ? #e5e5e5 : transparent;
                     // Maximize glyph: 10x10 outline.
-                    if !root.maximized : Rectangle {
+                    if !root.caption-max : Rectangle {
                         x: (parent.width - 10px) / 2;
                         y: (parent.height - 10px) / 2;
                         width: 10px;
@@ -587,7 +597,7 @@ export component MainWindow inherits Window {
                     }
                     // Restore glyph: back square offset down-right, front
                     // square filled white on top.
-                    if root.maximized : Rectangle {
+                    if root.caption-max : Rectangle {
                         x: (parent.width - 10px) / 2 + 3px;
                         y: (parent.height - 10px) / 2 + 3px;
                         width: 10px;
@@ -595,7 +605,7 @@ export component MainWindow inherits Window {
                         border-width: 1px;
                         border-color: #1b1b1b;
                     }
-                    if root.maximized : Rectangle {
+                    if root.caption-max : Rectangle {
                         x: (parent.width - 10px) / 2;
                         y: (parent.height - 10px) / 2;
                         width: 10px;

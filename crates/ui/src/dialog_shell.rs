@@ -1899,13 +1899,21 @@ pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window) {
     let sf = window.scale_factor();
     let pos = window.position();
     let size = window.size();
-    settings.window_left = (pos.x as f32 / sf) as i32;
-    settings.window_top = (pos.y as f32 / sf) as i32;
-    // With `no-frame` chrome `size()` is already the outer rect C#
-    // Width/Height describe — no frame delta to add back.
-    settings.window_width = (size.width as f32 / sf) as i32;
-    settings.window_height = ((size.height as f32 / sf) as i32).max(1);
-    settings.start_maximized = window.is_maximized();
+    // C# `FormClosing`: `StartMaximized` reflects `WindowState ==
+    // Maximized`; the Top/Left/Width/Height write-back only happens in
+    // the else branch. The borderless caption's manual maximize lives
+    // in `strips::CAPTION_MAXIMIZED` (the OS flag is never set).
+    let maximized = window.is_maximized()
+        || crate::strips::CAPTION_MAXIMIZED.load(std::sync::atomic::Ordering::Relaxed);
+    if !maximized {
+        settings.window_left = (pos.x as f32 / sf) as i32;
+        settings.window_top = (pos.y as f32 / sf) as i32;
+        // With `no-frame` chrome `size()` is already the outer rect C#
+        // Width/Height describe — no frame delta to add back.
+        settings.window_width = (size.width as f32 / sf) as i32;
+        settings.window_height = ((size.height as f32 / sf) as i32).max(1);
+    }
+    settings.start_maximized = maximized;
     if let Err(e) = eng::save_settings(&settings) {
         eprintln!("openrecorder: cannot persist window geometry: {e}");
     }

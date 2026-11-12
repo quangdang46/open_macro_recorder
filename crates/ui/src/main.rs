@@ -489,14 +489,15 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         });
     }
 
-    // Caption maximize/restore. `set_maximized(false)` on macOS zooms a
-    // borderless window back to a computed "standard" frame rather than
-    // the rect it had before maximizing, so the pre-maximize geometry is
-    // saved here and re-applied once the zoom settles.
+    // Caption maximize/restore is fully manual: winit's macOS `zoom:`
+    // computes a wrong frame for borderless windows and `isZoomed`
+    // constrains later `setFrame:` calls, so the OS maximized state is
+    // never touched. `strips::CAPTION_MAXIMIZED` + the `caption-max`
+    // Slint property carry the state; the pre-maximize rect is saved
+    // and re-applied on restore (settings geometry as fallback).
     {
         let state = Rc::clone(&state);
         let weak = window.as_weak();
-        let weak_restore = window.as_weak();
         let restore_rect: Arc<Mutex<Option<(f32, f32, f32, f32)>>> =
             Arc::new(Mutex::new(None));
         let restore_rect_cb = Arc::clone(&restore_rect);
@@ -513,11 +514,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     pw, ph,
                 )));
             };
-            if w.is_maximized() {
-                w.set_maximized(false);
-                // Prefer the rect saved at maximize time; when the window
-                // started maximized (StartMaximized/geometry restore)
-                // fall back to the persisted C# Window*/Width/Height.
+            if ui::strips::CAPTION_MAXIMIZED.load(std::sync::atomic::Ordering::Relaxed) {
+                ui::strips::CAPTION_MAXIMIZED
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                win.set_caption_max(false);
+                // Prefer the rect saved at maximize time; when the
+                // window started maximized (StartMaximized) fall back
+                // to the persisted C# Window*/Width/Height.
                 let saved = restore_rect_cb
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -534,11 +537,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         })
                     });
                 if let Some((x, y, pw, ph)) = saved {
-                    let weak_restore = weak_restore.clone();
-                    slint::Timer::single_shot(Duration::from_millis(300), move || {
-                        let Some(win) = weak_restore.upgrade() else { return };
-                        apply_rect(x, y, pw, ph, win.window());
-                    });
+                    apply_rect(x, y, pw, ph, w);
                 }
             } else {
                 let pos = w.position();
@@ -550,7 +549,12 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     size.width as f32 / sf,
                     size.height as f32 / sf,
                 ));
-                w.set_maximized(true);
+                ui::strips::CAPTION_MAXIMIZED
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                win.set_caption_max(true);
+                if let Some((ax, ay, aw, ah)) = caption_work_area(w) {
+                    apply_max_rect(w, ax, ay, aw, ah);
+                }
             }
         });
 
@@ -567,7 +571,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             window.on_caption_drag_down(move || {
                 let Some(win) = weak_drag.upgrade() else { return };
                 let w = win.window();
-                if w.is_maximized() {
+                if ui::strips::CAPTION_MAXIMIZED
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
                     return;
                 }
                 let Some((mx, my)) = caption_cursor_pos() else { return };
@@ -757,6 +763,18 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         screen_w,
                         screen_h,
                     );
+                    if startup_settings.start_maximized {
+                        ui::strips::CAPTION_MAXIMIZED.store(
+                            true,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        win.set_caption_max(true);
+                        if let Some((ax, ay, aw, ah)) =
+                            caption_work_area(&win.window())
+                        {
+                            apply_max_rect(&win.window(), ax, ay, aw, ah);
+                        }
+                    }
                     geometry_applied = true;
                 } else if geometry_attempts >= 40 {
                     // Never realised — fall back to the designer
@@ -1096,7 +1114,9 @@ fn apply_startup_geometry(
     screen_h: i32,
 ) {
     if settings.start_maximized {
-        window.set_maximized(true);
+        // Handled by the caller via `caption_work_area` + the manual
+        // `CAPTION_MAXIMIZED` path — winit's OS zoom mis-sizes
+        // borderless windows.
         return;
     }
     let top = csharp_window_origin(settings.window_top, screen_h, 700);
@@ -1147,6 +1167,131 @@ fn caption_cursor_pos() -> Option<(f64, f64)> {
 #[cfg(not(any(target_os = "macos", windows)))]
 fn caption_cursor_pos() -> Option<(f64, f64)> {
     None
+}
+
+/// Apply the manual-maximize work-area rect. On macOS we go through
+/// `NSWindow.setFrame` directly: `slint::Window::set_size` lost the
+/// request for this borderless window and AppKit move/resize
+/// notifications keep winit/Slint bookkeeping in sync. Elsewhere the
+/// normal position/size calls are enough.
+#[cfg(target_os = "macos")]
+fn apply_max_rect(w: &slint::Window, x: f32, y: f32, pw: f32, ph: f32) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+    let Some(nswin) = ns_window_of(w) else { return };
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let screens = NSScreen::screens(mtm);
+    if screens.count() == 0 {
+        return;
+    }
+    // `x/y/w/h` are logical points in top-left-origin space; AppKit
+    // frames are bottom-left origin relative to the primary screen.
+    let primary_h = screens.objectAtIndex(0).frame().size.height as f32;
+    let cocoa_y = primary_h as f64 - (y as f64 + ph as f64);
+    let frame = objc2_foundation::NSRect::new(
+        objc2_foundation::NSPoint::new(x as f64, cocoa_y),
+        objc2_foundation::NSSize::new(pw as f64, ph as f64),
+    );
+    nswin.setFrame_display(frame, true);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_max_rect(w: &slint::Window, x: f32, y: f32, pw: f32, ph: f32) {
+    let sf = w.scale_factor();
+    w.set_position(slint::PhysicalPosition::new(
+        (x * sf) as i32,
+        (y * sf) as i32,
+    ));
+    w.set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+        pw, ph,
+    )));
+}
+
+/// Resolve the backing `NSWindow` for native frame control.
+#[cfg(target_os = "macos")]
+fn ns_window_of(
+    w: &slint::Window,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    use raw_window_handle::RawWindowHandle;
+    let handle = w.window_handle();
+    let Ok(h) = handle.window_handle() else {
+        return None;
+    };
+    if let RawWindowHandle::AppKit(a) = h.as_raw() {
+        // SAFETY: winit guarantees `ns_view` is a live NSView for the
+        // lifetime of the window handle.
+        let view = unsafe { &*(a.ns_view.as_ptr() as *const objc2_app_kit::NSView) };
+        view.window()
+    } else {
+        None
+    }
+}
+
+/// `NSScreen.visibleFrame` (menu bar / dock excluded) of the display
+/// containing the window center, in logical top-left-origin coords —
+/// the target rect for a Windows-style maximize. Returns `None` off
+/// macOS or when AppKit is unavailable.
+#[cfg(target_os = "macos")]
+fn work_area_logical(w: &slint::Window) -> Option<(f32, f32, f32, f32)> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+    let mtm = MainThreadMarker::new()?;
+    let pos = w.position();
+    let size = w.size();
+    let sf = w.scale_factor();
+    let cx = pos.x as f32 / sf + size.width as f32 / sf / 2.0;
+    let cy = pos.y as f32 / sf + size.height as f32 / sf / 2.0;
+    let screens = NSScreen::screens(mtm);
+    let n = screens.count();
+    if n == 0 {
+        return None;
+    }
+    // Cocoa y is bottom-left origin relative to the primary display;
+    // index 0 of `NSScreen.screens` is the primary (menu bar) screen.
+    let primary_h = screens.objectAtIndex(0).frame().size.height;
+    for i in 0..n {
+        let s = screens.objectAtIndex(i);
+        let vf = s.visibleFrame();
+        let top = primary_h - vf.origin.y - vf.size.height;
+        let (x0, y0) = (vf.origin.x, top);
+        let (x1, y1) = (x0 + vf.size.width, y0 + vf.size.height);
+        if cx >= x0 as f32 && cx < x1 as f32 && cy >= y0 as f32 && cy < y1 as f32
+        {
+            return Some((
+                x0 as f32,
+                y0 as f32,
+                vf.size.width as f32,
+                vf.size.height as f32,
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn work_area_logical(_w: &slint::Window) -> Option<(f32, f32, f32, f32)> {
+    None
+}
+
+/// Work-area rect `(x, y, w, h)` in logical top-left-origin coords for
+/// the caption maximize target — the display containing the window
+/// center on macOS, the primary-monitor work area on Windows.
+fn caption_work_area(w: &slint::Window) -> Option<(f32, f32, f32, f32)> {
+    #[cfg(target_os = "macos")]
+    {
+        work_area_logical(w)
+    }
+    #[cfg(windows)]
+    {
+        let _ = w;
+        ui::strips::primary_working_area()
+            .map(|(l, t, ww, hh)| (l as f32, t as f32, ww as f32, hh as f32))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = w;
+        None
+    }
 }
 
 /// `Settings.WindowTop`/`WindowLeft` getter: the stored value wins when

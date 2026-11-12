@@ -96,6 +96,10 @@ export component LauncherWindow inherits Window {
     preferred-height: 262px;
     min-width: 423px;
     min-height: 290px;
+    // Same slint-backend-winit min->max propagation guard as
+    // main_window.slint.
+    max-width: 100000px;
+    max-height: 100000px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     title: "Hotkey Macro Launcher utility";

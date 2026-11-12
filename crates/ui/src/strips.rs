@@ -15,6 +15,15 @@
 
 use openrecorder_engine::{hotkey_string, PlaybackEvent, Settings};
 
+/// Caption maximize state for the borderless main window. Maximizing
+/// is implemented manually (work-area frame + saved restore rect)
+/// because winit's macOS `zoom:` computes a wrong frame for borderless
+/// windows and `isZoomed` constrains later `setFrame:` calls — so the
+/// OS-level maximized flag is never set and this static +
+/// `MainWindow.caption-max` carry the state instead.
+pub static CAPTION_MAXIMIZED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// `playbackProgress.Maximum = 50` (PlaybackForm designer).
 pub const PLAYBACK_PROGRESS_MAX: i32 = 50;
 /// PlaybackForm: `ClientSize 547x44`, `Height = toolStrip1.Height` (31) on
