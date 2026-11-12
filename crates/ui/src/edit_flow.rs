@@ -465,6 +465,37 @@ pub enum FileOutcome {
     ParseError(String),
 }
 
+/// A C# `MessageBox.Show(text[, caption][, buttons][, icon])` info box.
+/// `title: None` shows the app name; `warning` maps `MessageBoxIcon`
+/// 32/48 (Question/Exclamation) onto rfd's Warning level, everything
+/// else stays Info (64 Asterisk / no icon).
+#[derive(Clone, Debug)]
+pub struct NotifyMsg {
+    pub text: String,
+    pub title: Option<String>,
+    pub warning: bool,
+}
+
+impl NotifyMsg {
+    /// `MessageBox.Show(text)` — caption defaults to the app name.
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            title: None,
+            warning: false,
+        }
+    }
+
+    /// `MessageBox.Show(text, caption, OK, icon)`.
+    pub fn boxed(text: impl Into<String>, title: &str, warning: bool) -> Self {
+        Self {
+            text: text.into(),
+            title: Some(title.to_string()),
+            warning,
+        }
+    }
+}
+
 /// Everything `menu_action`/`insert_command`/dialog callbacks can ask the
 /// app shell to do. `Handled` means state changed and the UI should
 /// refresh rows + [`AppState::menu_state`]; `Unhandled` means the id is
@@ -500,7 +531,8 @@ pub enum MenuOutcome {
     /// (`bulk_shift_coords` / `play_x_times`).
     PromptInteger(IntegerPrompt),
     /// Status-bar/message-box text (CalcDuration, guard errors, ...).
-    Notify(String),
+    /// Carries the C# `MessageBox.Show` caption/icon — see [`NotifyMsg`].
+    Notify(NotifyMsg),
     /// Load `commands` into a `PlaybackEngine` and start it.
     Play(PlayRequest),
     /// Start the input recorder with this merge mode (recorder wiring is
@@ -1160,7 +1192,12 @@ impl AppState {
         let last = *sel.last().unwrap();
         let len = self.collection.len();
         if sel.len() != last - first + 1 {
-            return MenuOutcome::Notify("Please select a continuous range for moving".to_string());
+            // C# MainForm.cs:1732 — "Error" caption, icon 48.
+            return MenuOutcome::Notify(NotifyMsg::boxed(
+                "Please select a continuous range for moving",
+                "Error",
+                true,
+            ));
         }
         if (delta < 0 && first == 0) || (delta > 0 && last + 1 >= len) {
             return MenuOutcome::Handled;
@@ -1503,7 +1540,7 @@ impl AppState {
         if let Some(path) = self.file_path.clone() {
             return match self.save_file(&path) {
                 Ok(()) => MenuOutcome::Handled,
-                Err(e) => MenuOutcome::Notify(e.to_string()),
+                Err(e) => MenuOutcome::Notify(NotifyMsg::plain(e.to_string())),
             };
         }
         if self.collection.is_empty() {
@@ -1516,7 +1553,12 @@ impl AppState {
     /// `SaveAs` — empty list shows the C# error instead of the dialog.
     pub fn save_as(&mut self) -> MenuOutcome {
         if self.collection.is_empty() {
-            return MenuOutcome::Notify("Nothing to save. The list is empty".to_string());
+            // C# MainForm.cs:1263 — "Error" caption, no icon.
+            return MenuOutcome::Notify(NotifyMsg::boxed(
+                "Nothing to save. The list is empty",
+                "Error",
+                false,
+            ));
         }
         MenuOutcome::PickSaveFile
     }
@@ -1552,7 +1594,12 @@ impl AppState {
     /// `EditInNotepad` guard + target — the app opens `path` externally.
     pub fn edit_in_notepad(&self) -> MenuOutcome {
         if self.dirty || self.file_path.is_none() {
-            return MenuOutcome::Notify("Please save your changes first.".to_string());
+            // C# MainForm.cs:1370 — "Cannot open", icon 48.
+            return MenuOutcome::Notify(NotifyMsg::boxed(
+                "Please save your changes first.",
+                "Cannot open",
+                true,
+            ));
         }
         match &self.file_path {
             Some(path) => MenuOutcome::OpenExternal(path.clone()),
@@ -1920,7 +1967,7 @@ impl AppState {
                     MenuOutcome::PromptInteger(IntegerPrompt::BulkCoordDelta { is_x: false })
                 }
             }
-            "edit.calc-duration" => MenuOutcome::Notify(self.calc_duration()),
+            "edit.calc-duration" => MenuOutcome::Notify(NotifyMsg::plain(self.calc_duration())),
             "edit.in-notepad" => self.edit_in_notepad(),
 
             // ---------------- View ----------------
@@ -1954,14 +2001,24 @@ impl AppState {
             "tools.schedule" => {
                 // C# ShowScheduler: dirty OR Untitled -> error, no dialog.
                 if self.dirty || self.file_path.is_none() {
-                    MenuOutcome::Notify("Please save your changes first.".to_string())
+                    // C# MainForm.cs:1682 — "Cannot schedule", icon 48.
+                    MenuOutcome::Notify(NotifyMsg::boxed(
+                        "Please save your changes first.",
+                        "Cannot schedule",
+                        true,
+                    ))
                 } else {
                     MenuOutcome::ShowMiscDialog(MiscDialog::Schedule)
                 }
             }
             "tools.bind-hotkeys" => {
                 if self.dirty {
-                    MenuOutcome::Notify("Please save your changes first".to_string())
+                    // C# MainForm.cs:2172 — "Error", icon 64 (no period).
+                    MenuOutcome::Notify(NotifyMsg::boxed(
+                        "Please save your changes first",
+                        "Error",
+                        false,
+                    ))
                 } else {
                     MenuOutcome::LaunchHotkeyLauncher
                 }

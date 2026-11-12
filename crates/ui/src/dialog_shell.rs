@@ -259,10 +259,15 @@ fn notify_user(text: &str) {
         .show();
 }
 
-/// Yes/No `MessageBox` — `true` on Yes.
+/// Yes/No `MessageBox` — `true` on Yes. `title` is the C# caption
+/// (`"Confirmation"` for the dirty/record prompts, app name elsewhere).
 fn confirm_yes_no(text: &str) -> bool {
+    confirm_yes_no_titled(text, "Macro Recorder")
+}
+
+fn confirm_yes_no_titled(text: &str, title: &str) -> bool {
     rfd::MessageDialog::new()
-        .set_title("Macro Recorder")
+        .set_title(title)
         .set_description(text)
         .set_level(rfd::MessageLevel::Warning)
         .set_buttons(rfd::MessageButtons::YesNo)
@@ -272,8 +277,9 @@ fn confirm_yes_no(text: &str) -> bool {
 
 /// The C# `ConfirmDiscard` text (`MainForm.ConfirmDiscard`).
 const DISCARD_MESSAGE: &str = "Are you sure? Changes are not saved!";
-/// The C# record-overwrite text (`MainForm` record confirm).
-const RECORD_OVERWRITE_MESSAGE: &str = "The current macro will be overwritten. Are you sure?";
+/// The C# record-overwrite text (`MainForm.Record`, `MainForm.cs:721`).
+const RECORD_OVERWRITE_MESSAGE: &str =
+    "Are you sure? The recording will overwrite your existing macro!";
 
 fn pick_open_file() -> Option<PathBuf> {
     rfd::FileDialog::new()
@@ -1181,8 +1187,13 @@ fn open_check_updates_dialog(ctx: &ShellCtx) {
 /// welcome branch). `record` starts a Replace recording, `recent-picked`
 /// opens the file, `closed` persists the disable checkbox.
 pub fn maybe_show_welcome(ctx: &ShellCtx) {
-    if ctx.state.borrow().settings().disable_startup_screen {
-        return;
+    // C# `MainForm_Shown`: `!DisableStartupScreen && listCommands.Items
+    // .IsListEmpty()` — a `.mcr` loaded at startup suppresses Welcome.
+    {
+        let state = ctx.state.borrow();
+        if state.settings().disable_startup_screen || !state.collection().is_empty() {
+            return;
+        }
     }
     let form = match WelcomeForm::new() {
         Ok(f) => f,
@@ -1410,15 +1421,21 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, action: &str) {
     match outcome {
         MenuOutcome::Handled => ctx.refresh.set(true),
         MenuOutcome::Unhandled => {}
-        MenuOutcome::Notify(text) => {
+        MenuOutcome::Notify(msg) => {
             // C# callers use `MessageBox.Show` — a modal box, not a log.
-            notify_user(&text);
+            let mut dialog = rfd::MessageDialog::new()
+                .set_title(msg.title.as_deref().unwrap_or("Macro Recorder"))
+                .set_description(&msg.text);
+            if msg.warning {
+                dialog = dialog.set_level(rfd::MessageLevel::Warning);
+            }
+            dialog.show();
             ctx.refresh.set(true);
         }
         MenuOutcome::ConfirmDiscard(payload) => {
             // C# `ConfirmDiscard` -> "Are you sure? Changes are not
             // saved!" Yes/No; Yes re-dispatches the original action.
-            if confirm_yes_no(DISCARD_MESSAGE) {
+            if confirm_yes_no_titled(DISCARD_MESSAGE, "Confirmation") {
                 let next = ctx.state.borrow_mut().menu_action_confirmed(&payload);
                 handle_menu_outcome(ctx, next, &payload);
             }
@@ -1468,7 +1485,7 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, action: &str) {
         MenuOutcome::ConfirmRecordOverwrite(mode) => {
             // C# "recording will overwrite your existing macro!" —
             // Yes -> `begin_record_confirmed`, No -> stay idle.
-            if confirm_yes_no(RECORD_OVERWRITE_MESSAGE) {
+            if confirm_yes_no_titled(RECORD_OVERWRITE_MESSAGE, "Confirmation") {
                 let next = ctx.state.borrow_mut().begin_record_confirmed(mode);
                 handle_menu_outcome(ctx, next, action);
             }
@@ -1614,7 +1631,7 @@ fn start_record(ctx: &ShellCtx, mode: eng::RecordMergeMode) {
     if ctx.recorder.record_start(mode, None)
         == crate::record_play::RecordStartOutcome::AwaitingConfirmation
     {
-        if confirm_yes_no(RECORD_OVERWRITE_MESSAGE) {
+        if confirm_yes_no_titled(RECORD_OVERWRITE_MESSAGE, "Confirmation") {
             let outcome = ctx.recorder.confirm_record_start();
             if outcome == crate::record_play::RecordStartOutcome::AwaitingConfirmation {
                 // Defensive: a second pending confirm can't happen, but
