@@ -354,27 +354,45 @@ pub fn apply_strip_chrome(window: &slint::Window) -> bool {
 /// should use — it must run on the UI thread, which `slint::Timer`
 /// guarantees. Single-shots delete themselves after firing, so nothing
 /// leaks or needs keeping alive.
-pub fn install_strip_chrome(window: &slint::Window) {
+pub fn install_strip_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
     schedule_chrome_attempt(
-        window.window_handle(),
+        form.as_weak(),
+        apply_strip_chrome_window,
         std::rc::Rc::new(std::cell::Cell::new(0)),
     );
 }
 
-fn schedule_chrome_attempt(
-    handle: slint::WindowHandle,
+fn schedule_chrome_attempt<T: slint::ComponentHandle + 'static>(
+    weak: slint::Weak<T>,
+    apply: fn(&slint::Window) -> bool,
     attempts: std::rc::Rc<std::cell::Cell<u8>>,
 ) {
     slint::Timer::single_shot(CHROME_RETRY_DELAY, move || {
-        if apply_strip_chrome_handle(&handle) {
+        // Re-fetch `window().window_handle()` on every attempt: a
+        // `WindowHandle` captured before the OS window exists resolves
+        // to `HandleError::Unavailable` forever (the winit backend only
+        // exposes the raw handle through the `HandleByRcRWH` fast path,
+        // which is sampled once at `Window::window_handle()` time).
+        let applied = weak
+            .upgrade()
+            .is_some_and(|form| apply(form.window()));
+        if applied {
             return;
         }
         let n = attempts.get() + 1;
         attempts.set(n);
         if n < CHROME_MAX_ATTEMPTS {
-            schedule_chrome_attempt(handle, attempts);
+            schedule_chrome_attempt(weak, apply, attempts);
         }
     });
+}
+
+fn apply_strip_chrome_window(window: &slint::Window) -> bool {
+    apply_strip_chrome_handle(&window.window_handle())
+}
+
+fn apply_dialog_chrome_window(window: &slint::Window) -> bool {
+    apply_dialog_chrome_handle(&window.window_handle())
 }
 
 /// Core of [`apply_strip_chrome`], split out so [`install_strip_chrome`]
@@ -452,6 +470,111 @@ fn chrome_appkit(ns_view: *mut core::ffi::c_void) -> bool {
 fn apply_strip_chrome_handle(_handle: &slint::WindowHandle) -> bool {
     // No portable chrome API on Linux (no taskbar concept; CSD
     // decorations are the window manager's). Documented in F4.
+    false
+}
+
+// ---------- Dialog modal chrome ----------
+//
+// The C# edit/misc dialogs are `ShowDialog()` — modal: they sit above
+// the owner and take keyboard focus. Slint windows are all modeless and
+// share the normal window level, so a centred dialog can render *behind*
+// the main window (observed: Welcome centred inside the main bounds was
+// fully occluded — clicks/Esc never reached it). [`install_dialog_chrome`]
+// approximates modality: raise the dialog above normal-level windows and
+// give it key focus. It does NOT disable the owner window — that part of
+// `ShowDialog` remains a documented gap.
+
+/// Deferred [`apply_dialog_chrome`] with the same retry pattern as
+/// [`install_strip_chrome`]. Call once per dialog `show()`.
+///
+/// Takes the component handle (not a `slint::Window`) because the raw
+/// window handle is only obtainable *after* the OS window exists — a
+/// `WindowHandle` captured before then permanently resolves to
+/// `HandleError::Unavailable`. Each retry re-fetches
+/// `window().window_handle()` on the upgraded handle so the
+/// `HandleByRcRWH` fast path engages once winit has created the window.
+pub fn install_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
+    schedule_chrome_attempt(
+        form.as_weak(),
+        apply_dialog_chrome_window,
+        std::rc::Rc::new(std::cell::Cell::new(0)),
+    );
+}
+
+/// Apply modal-equivalent chrome to `window`'s native window. Returns
+/// `true` when applied, `false` when the handle/backend is unavailable.
+///
+/// - macOS: `NSWindow.level = NSModalPanelWindowLevel` (8 — above
+///   normal windows *and* the floating strips at level 3) then
+///   `makeKeyAndOrderFront:` so the dialog takes keyboard focus, which
+///   is what makes `DialogKeyScope` Esc/Enter bindings reachable.
+/// - Windows: `HWND_TOPMOST` via `SetWindowPos` + `SetForegroundWindow`
+///   (the closest cheap equivalent of a modal dialog's z-order/focus;
+///   owner-disable is not replicated).
+/// - Other platforms: `false`.
+pub fn apply_dialog_chrome(window: &slint::Window) -> bool {
+    apply_dialog_chrome_handle(&window.window_handle())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn apply_dialog_chrome_handle(handle: &slint::WindowHandle) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(rwh) = handle.window_handle() else {
+        return false;
+    };
+    match rwh.as_raw() {
+        #[cfg(windows)]
+        RawWindowHandle::Win32(win) => chrome_dialog_win32(win.hwnd.get() as *mut core::ffi::c_void),
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(appkit) => {
+            chrome_dialog_appkit(appkit.ns_view.as_ptr())
+        }
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetForegroundWindow, SetWindowPos, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+    };
+    let hwnd = hwnd as HWND;
+    unsafe {
+        // HWND_TOPMOST = -1 (windows_sys exposes it as a constant).
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST as HWND,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        );
+        let _ = SetForegroundWindow(hwnd);
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void) -> bool {
+    use objc2_app_kit::{NSModalPanelWindowLevel, NSView};
+    unsafe {
+        let view = &*(ns_view as *const NSView);
+        let Some(window) = view.window() else {
+            return false;
+        };
+        window.setLevel(NSModalPanelWindowLevel);
+        // `makeKeyAndOrderFront:` both raises and makes the dialog the
+        // key window — required for key events (Esc/Enter) to reach the
+        // DialogKeyScope inside it.
+        window.makeKeyAndOrderFront(None);
+    }
+    true
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn apply_dialog_chrome_handle(_handle: &slint::WindowHandle) -> bool {
     false
 }
 

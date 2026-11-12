@@ -242,6 +242,7 @@ pub(crate) fn show_centered<T: ComponentHandle + 'static>(
 ) -> Result<(), slint::PlatformError> {
     form.show()?;
     center_dialog(form);
+    crate::strips::install_dialog_chrome(form);
     Ok(())
 }
 

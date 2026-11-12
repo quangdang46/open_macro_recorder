@@ -160,7 +160,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 strip.on_stop(move || recorder.record_stop_from_strip());
             }
             // C# chrome: FormBorderStyle.None + TopMost + no taskbar.
-            ui::strips::install_strip_chrome(strip.window());
+            ui::strips::install_strip_chrome(&strip);
             let _ = strip.hide();
             Some(strip)
         }
@@ -194,7 +194,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 strip.on_close_strip(move || recorder.playback_strip_close());
             }
             // C# chrome: FormBorderStyle.None + TopMost + no taskbar.
-            ui::strips::install_strip_chrome(strip.window());
+            ui::strips::install_strip_chrome(&strip);
             let _ = strip.hide();
             Some(strip)
         }
@@ -624,7 +624,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                             // The OS window only exists after show() — the
                             // creation-time install_strip_chrome retries all
                             // fired while hidden. Re-arm now that it's real.
-                            ui::strips::install_strip_chrome(strip.window());
+                            ui::strips::install_strip_chrome(&strip);
                         } else {
                             let _ = strip.hide();
                         }
@@ -676,7 +676,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                             let _ = strip.show();
                             // Same as the record strip: chrome must be
                             // (re)applied after the window is realised.
-                            ui::strips::install_strip_chrome(strip.window());
+                            ui::strips::install_strip_chrome(&strip);
                         } else {
                             let _ = strip.hide();
                         }
