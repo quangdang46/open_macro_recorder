@@ -184,10 +184,27 @@ thread_local! {
 }
 
 /// `FormStartPosition.CenterParent` compatibility: move `form`'s window to the
-/// centre of the main window. No-op when no parent is registered or the
-/// geometry is degenerate. Call after `show()` — the OS window (and a
-/// real size) only exists then.
-pub(crate) fn center_dialog<T: ComponentHandle>(form: &T) {
+/// centre of the main window. No-op when no parent is registered.
+/// Retries briefly after `show()` — the OS window (and a real size)
+/// only exists once the event loop has realised it; centring against a
+/// 0x0 parent produces negative coordinates that the WM clamps to the
+/// screen corner (observed: Welcome at 0,30 instead of centred).
+pub(crate) fn center_dialog<T: ComponentHandle + 'static>(form: &T) {
+    center_dialog_retry(form.as_weak(), 0, None);
+}
+
+fn center_dialog_retry<T: ComponentHandle + 'static>(
+    weak: slint::Weak<T>,
+    attempt: u8,
+    last_parent_size: Option<(u32, u32)>,
+) {
+    // ~3s of retries covers the startup resize (the main window opens at
+    // min-width and the tick grows it to 1476 over the first ~2s).
+    const MAX_ATTEMPTS: u8 = 60;
+    const RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+    let Some(form) = weak.upgrade() else {
+        return;
+    };
     let Some(parent) = PARENT_WINDOW.with(|p| p.borrow().clone()) else {
         return;
     };
@@ -199,14 +216,28 @@ pub(crate) fn center_dialog<T: ComponentHandle>(form: &T) {
     let parent_win = parent.window();
     let parent_size = parent_win.size();
     let parent_pos = parent_win.position();
-    let x = parent_pos.x + (parent_size.width as i32 - child_size.width as i32) / 2;
-    let y = parent_pos.y + (parent_size.height as i32 - child_size.height as i32) / 2;
-    child.set_position(slint::PhysicalPosition::new(x, y));
+    let dims = (parent_size.width, parent_size.height);
+    let ready = dims.0 != 0 && dims.1 != 0 && child_size.width != 0 && child_size.height != 0;
+    if ready {
+        let x = parent_pos.x + (parent_size.width as i32 - child_size.width as i32) / 2;
+        let y = parent_pos.y + (parent_size.height as i32 - child_size.height as i32) / 2;
+        child.set_position(slint::PhysicalPosition::new(x, y));
+    }
+    // Stop once the parent size is stable across two readings — the
+    // retry loop exists for the startup resize, not to fight a user
+    // dragging the dialog after it is placed.
+    let stable = ready && last_parent_size == Some(dims);
+    if attempt < MAX_ATTEMPTS && !stable {
+        let weak = weak.clone();
+        slint::Timer::single_shot(RETRY, move || {
+            center_dialog_retry(weak, attempt + 1, Some(dims));
+        });
+    }
 }
 
 /// `show()` + [`center_dialog`] in one call so every dialog opener
 /// gets `CenterParent` placement without repeating the pair.
-pub(crate) fn show_centered<T: ComponentHandle>(
+pub(crate) fn show_centered<T: ComponentHandle + 'static>(
     form: &T,
 ) -> Result<(), slint::PlatformError> {
     form.show()?;

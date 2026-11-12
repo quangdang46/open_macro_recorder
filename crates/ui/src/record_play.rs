@@ -1170,7 +1170,13 @@ impl RecorderApp {
             recorder: Mutex::new(None),
             input_tap: Mutex::new(None),
             use_platform_tap,
-            playback_state: Mutex::new(PlaybackStripState::default()),
+            // PlaybackForm only exists once playback starts — the
+            // designer-default `visible: true` would pin the strip on
+            // screen from launch (observed: strip visible at startup).
+            playback_state: Mutex::new(PlaybackStripState {
+                visible: false,
+                ..PlaybackStripState::default()
+            }),
             record_state: Mutex::new(RecordStripState::default()),
             status: Mutex::new("Ready".to_string()),
             ui_requests: Mutex::new(Vec::new()),
