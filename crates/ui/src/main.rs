@@ -213,6 +213,16 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         }
     };
 
+    // Context menu tree is static (BuildContextMenu — every item enabled
+    // in the C#), so populate it once alongside the palette rail.
+    {
+        let (items, height) = ui::context_menu::slint_menu();
+        window.set_context_menu_items(slint::ModelRc::new(slint::VecModel::from(
+            items,
+        )));
+        window.set_context_menu_height(height as f32);
+    }
+
     // Palette rail (toolStrip2): the entry tree is static — it mirrors
     // `GetViewInsertSpec` and never changes at runtime, so populate it once
     // here instead of inside `refresh_window`.
@@ -272,6 +282,112 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
         });
     }
+
+    // Toolbar buttons + caret dropdowns — same MenuOutcome dispatch as the
+    // menus (`AppState::toolbar_action`/`toolbar_menu_action`).
+    {
+        let state = Rc::clone(&state);
+        let recorder = recorder.clone();
+        let weak = window.as_weak();
+        let ctx = ctx.clone();
+        window.on_toolbar_action(move |id| {
+            let Some(_win) = weak.upgrade() else { return };
+            let id = id.to_string();
+            let outcome = state.borrow_mut().toolbar_action(&id);
+            dialog_shell::sync_recorder_collection(&state, &recorder);
+            dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let recorder = recorder.clone();
+        let weak = window.as_weak();
+        let ctx = ctx.clone();
+        window.on_toolbar_menu_action(move |id| {
+            let Some(_win) = weak.upgrade() else { return };
+            let id = id.to_string();
+            let outcome = state.borrow_mut().toolbar_menu_action(&id);
+            dialog_shell::sync_recorder_collection(&state, &recorder);
+            dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+        });
+    }
+
+    // Palette rail + Insert-menu commands (`insert-command` callback).
+    {
+        let state = Rc::clone(&state);
+        let recorder = recorder.clone();
+        let weak = window.as_weak();
+        let ctx = ctx.clone();
+        window.on_insert_command(move |id| {
+            let Some(_win) = weak.upgrade() else { return };
+            let id = id.to_string();
+            let outcome = state.borrow_mut().insert_command(&id);
+            dialog_shell::sync_recorder_collection(&state, &recorder);
+            dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+        });
+    }
+
+    // Right-click context menu — `"edit.*"` ids reuse the Edit-menu
+    // handlers; insert_spec ids go through `insert-command`.
+    {
+        let state = Rc::clone(&state);
+        let recorder = recorder.clone();
+        let weak = window.as_weak();
+        let ctx = ctx.clone();
+        window.on_context_menu_action(move |id| {
+            let Some(_win) = weak.upgrade() else { return };
+            let id = id.to_string();
+            let outcome = if ui::context_menu::is_edit_action(&id) {
+                state.borrow_mut().menu_action(&id)
+            } else {
+                state.borrow_mut().insert_command(&id)
+            };
+            dialog_shell::sync_recorder_collection(&state, &recorder);
+            dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+        });
+    }
+
+    // Command list: selection / activate / delete. Selection state lives
+    // in AppState; `refresh_window` re-flags the rows from `state.selection()`.
+    {
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh);
+        let weak = window.as_weak();
+        window.on_command_selection_changed(move |i, c, s| {
+            let Some(_win) = weak.upgrade() else { return };
+            state
+                .borrow_mut()
+                .on_selection_changed(i as usize, c, s);
+            refresh.set(true);
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let recorder = recorder.clone();
+        let weak = window.as_weak();
+        let ctx = ctx.clone();
+        window.on_command_activate(move |i| {
+            let Some(_win) = weak.upgrade() else { return };
+            let id = "command.activate".to_string();
+            let outcome = state.borrow_mut().edit_command(i as usize);
+            dialog_shell::sync_recorder_collection(&state, &recorder);
+            dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let recorder = recorder.clone();
+        let refresh = Rc::clone(&refresh);
+        let weak = window.as_weak();
+        window.on_command_delete_request(move || {
+            let Some(_win) = weak.upgrade() else { return };
+            state.borrow_mut().delete_selected(false);
+            dialog_shell::sync_recorder_collection(&state, &recorder);
+            refresh.set(true);
+        });
+    }
+    // `command-drag-request` is a documented stub (drag reorder lands in a
+    // follow-up bead) — no handler needed.
 
     // `/sched` — `MainForm_Shown` runs `shedulerToolStripMenuItem_Click`
     // whenever the switch is present, with or without a `.mcr` arg. The
@@ -505,8 +621,12 @@ fn refresh_window(window: &ui::MainWindow, state: &AppState) {
             .map(|s| s.as_str().into())
             .collect::<Vec<slint::SharedString>>(),
     )));
-    let rows = ui::command_list::rows_from_collection(state.collection());
+    let mut rows = ui::command_list::rows_from_collection(state.collection());
+    ui::command_list::apply_selection(&mut rows, state.selection());
     window.set_command_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    window.set_command_current_index(
+        state.current_index().map(|i| i as i32).unwrap_or(-1),
+    );
 }
 
 // ---------------------------------------------------------------------------
