@@ -1,18 +1,22 @@
-//! Port of `MainForm.BuildContextMenu`
-//! (`reference-design/src/MacroRecorder.WinForms/MainForm.cs` L512-546) — the
-//! `lstContextMenu` `ContextMenuStrip` (`ImageScalingSize = 24x24`), a clone
-//! of the Edit menu minus non-clonables. Verified against the C# `Add` calls:
+//! Port of the `lstContextMenu` `ContextMenuStrip` (`ImageScalingSize =
+//! 24x24`) — verified against the ORIGINAL reference `MainForm_Load`
+//! (`MacroRecorder/MacroRecorder/MainForm.cs:929`), which clones the
+//! Edit menu into `lstContextMenu.Items` via
+//! `ClonableToolStripMenuItem.CloneDropDownItems`. The clone keeps ONLY
+//! `ClonableToolStripMenuItem`/`ClonableToolStripSeparator` — plain
+//! `ToolStripMenuItem`/`ToolStripSeparator` items are skipped
+//! (ClonableToolStripMenuItem.cs:89-101). In the Edit menu that drops
+//! Undo, Redo, Find, "Select commands by type", "Edit macro in
+//! notepad" and three plain separators, leaving the 21-entry tree
+//! below. (The earlier reference-design port happened to produce the same
+//! set, but for the wrong reason — it hand-built a subset.)
 //!
 //! ```text
 //! Edit selected command... | Cut Copy Paste | Move up/down |
-//! Insert> (GetCloneInsertSpec tree) | Select all/none | Invert selection |
-//! Delete selected | Bulk delays/X/Y | Calculate total duration ...
+//! Insert> (clone_insert_spec tree) | Select all/none | Invert
+//! selection | Delete selected | Bulk delays/X/Y | Calculate total
+//! duration ...
 //! ```
-//!
-//! NOTE: this is NOT the full Edit menu — the C# hand-builds the strip, so
-//! Undo/Redo, Find, "Select commands by type" and "Edit macro in notepad"
-//! are absent (the bead description's longer list was superseded by the
-//! pixel-verified C# port).
 //!
 //! Dispatch: top-level `action_id`s reuse the Edit menu's `"edit.*"` ids
 //! (same handlers as `menu-action`); the Insert subtree carries
@@ -123,8 +127,14 @@ fn palette_entry_to_item(e: &PaletteEntry) -> ContextMenuItem {
     }
 }
 
-/// `BuildContextMenu()` — the exact top-level tree, separators included.
-/// All items are enabled in the C# (nothing calls `Enabled = false`).
+/// `BuildContextMenu()` — the Edit-menu clone minus non-clonables.
+/// `CloneDropDownItems` (ClonableToolStripMenuItem.cs:89-101) only
+/// copies `ClonableToolStripMenuItem`/`ClonableToolStripSeparator`;
+/// plain `ToolStripMenuItem`/`ToolStripSeparator` are SKIPPED. In the
+/// Edit menu that drops Undo, Redo, Find, "Select commands by type",
+/// "Edit macro in notepad" and the plain separators — leaving this
+/// 21-entry tree. All kept items are enabled in the C# (nothing calls
+/// `Enabled = false`).
 pub fn build_context_menu() -> Vec<ContextMenuItem> {
     vec![
         leaf("Edit selected command...", "edit.edit-selected", "", None),
