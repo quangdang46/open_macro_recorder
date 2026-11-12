@@ -32,7 +32,7 @@ export component EditWaitForUserForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     grp := GroupBoxPanel {
         x: 12px;
-        y: 68px;
+        y: 100px;
         width: 480px;
         height: 121px;
         title: "Wait type";
@@ -79,12 +79,12 @@ export component EditWaitForUserForm inherits EditDialogBase {
     // + label4 "(milliseconds, 0 - infinite)" @212,211
     Text {
         x: 12px;
-        y: 211px;
+        y: 243px;
         text: "Wait timeout:";
     }
     timeout-edit := WinSpinInt {
         x: 86px;
-        y: 209px;
+        y: 241px;
         width: 120px;
         text <=> root.timeout-text;
         // ntxPause Maximum = 1000000, Minimum = 0 (0 = infinite).
@@ -93,7 +93,7 @@ export component EditWaitForUserForm inherits EditDialogBase {
     }
     Text {
         x: 212px;
-        y: 211px;
+        y: 243px;
         text: "(milliseconds, 0 - infinite)";
     }
     } // dlg-keys

@@ -1174,7 +1174,25 @@ pub fn open_edit_csharp(
             }
         });
     }
-    crate::dialog_shell::show_centered(&form)?;
+    {
+        // Caption min/max — EditCSharpForm is the only C# Sizable
+        // dialog; maximize uses the manual work-area path.
+        let weak = form.as_weak();
+        form.on_minimize(move || {
+            if let Some(f) = weak.upgrade() {
+                crate::dialog_shell::sizable_dialog_minimize(&f);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        form.on_maximize_toggle(move || {
+            if let Some(f) = weak.upgrade() {
+                crate::dialog_shell::sizable_dialog_maximize_toggle(&f);
+            }
+        });
+    }
+    crate::dialog_shell::show_centered_resizable(&form)?;
     Ok(())
 }
 

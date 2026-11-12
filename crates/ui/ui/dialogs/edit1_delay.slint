@@ -47,12 +47,12 @@ export component EditDelayForm inherits EditDialogBase {
     // label1 "Milliseconds:" @112,63 + tbMilliseconds @185,61 120x20
     Text {
         x: 112px;
-        y: 63px;
+        y: 95px;
         text: "Milliseconds:";
     }
     ms-edit := WinSpinInt {
         x: 185px;
-        y: 61px;
+        y: 93px;
         width: 120px;
         text <=> root.ms-text;
         min-value: 0;
@@ -64,12 +64,12 @@ export component EditDelayForm inherits EditDialogBase {
     // tbMSS @185,199 + "milliseconds" @311,201
     Text {
         x: 128px;
-        y: 122px;
+        y: 154px;
         text: "Which is:";
     }
     hh-edit := WinSpinInt {
         x: 185px;
-        y: 120px;
+        y: 152px;
         width: 120px;
         text <=> root.hh-text;
         // tbHH has no designer Maximum — NumericUpDown default 100.
@@ -78,12 +78,12 @@ export component EditDelayForm inherits EditDialogBase {
     }
     Text {
         x: 311px;
-        y: 122px;
+        y: 154px;
         text: "hours";
     }
     mm-edit := WinSpinInt {
         x: 185px;
-        y: 146px;
+        y: 178px;
         width: 120px;
         text <=> root.mm-text;
         min-value: 0;
@@ -91,12 +91,12 @@ export component EditDelayForm inherits EditDialogBase {
     }
     Text {
         x: 311px;
-        y: 148px;
+        y: 180px;
         text: "minutes";
     }
     ss-edit := WinSpinInt {
         x: 185px;
-        y: 173px;
+        y: 205px;
         width: 120px;
         text <=> root.ss-text;
         min-value: 0;
@@ -104,12 +104,12 @@ export component EditDelayForm inherits EditDialogBase {
     }
     Text {
         x: 311px;
-        y: 175px;
+        y: 207px;
         text: "seconds";
     }
     mss-edit := WinSpinInt {
         x: 185px;
-        y: 199px;
+        y: 231px;
         width: 120px;
         text <=> root.mss-text;
         min-value: 0;
@@ -117,14 +117,14 @@ export component EditDelayForm inherits EditDialogBase {
     }
     Text {
         x: 311px;
-        y: 201px;
+        y: 233px;
         text: "milliseconds";
     }
 
     // cbRandomize @115,254 "Randomize the delay"
     rand-cb := DlgCheckBox {
         x: 115px;
-        y: 254px;
+        y: 286px;
         text: "Randomize the delay";
         checked <=> root.randomize;
     }
@@ -132,13 +132,13 @@ export component EditDelayForm inherits EditDialogBase {
     // lblRandomizeMilliseconds @128,279 + tbRandomizeMS @334,277 110x20
     Text {
         x: 128px;
-        y: 279px;
+        y: 311px;
         text: "Add random milliseconds between 0 and:";
         color: root.rand-enabled ? #000000 : #808080;
     }
     rand-ms-edit := WinSpinInt {
         x: 334px;
-        y: 277px;
+        y: 309px;
         width: 110px;
         text <=> root.randomize-ms-text;
         min-value: 0;

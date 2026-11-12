@@ -38,13 +38,13 @@ export component EditIfCurIterForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 62px;
-        y: 111px;
+        y: 143px;
         text: "Iteration number:";
         color: #000000;
     }
     WinSpinInt {
         x: 154px;
-        y: 109px;
+        y: 141px;
         width: 120px;
         value <=> root.iteration;
         min-value: 1;
@@ -54,7 +54,7 @@ export component EditIfCurIterForm inherits EditDialogBase {
     // groupBox1 "Advanced" at (65,170,336x74); cbMOD at group (18,31).
     GroupBoxPanel {
         x: 65px;
-        y: 170px;
+        y: 202px;
         width: 336px;
         height: 74px;
         title: "Advanced";

@@ -1153,8 +1153,18 @@ fn open_color_picker(
             }
         });
     }
-    // ColorPickerForm is SizableToolWindow — the only resizable dialog.
-    crate::dialog_shell::show_centered_resizable(&picker)
+    {
+        // Caption X — C# FormClosing: `PickColor` returns without a pick.
+        let weak = picker.as_weak();
+        picker.on_closed(move || {
+            if let Some(f) = weak.upgrade() {
+                let _ = f.hide();
+            }
+        });
+    }
+    // ColorPickerForm is FixedToolWindow (FormBorderStyle=5) — fixed
+    // size, close-only caption like every other FixedDialog.
+    crate::dialog_shell::show_centered(&picker)
 }
 
 /// `SelectorUtils.CaptureRectangle`/`CaptureImage` — ImageOverlayForm

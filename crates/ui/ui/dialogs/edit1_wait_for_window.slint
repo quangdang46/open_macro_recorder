@@ -33,7 +33,7 @@ export component EditWaitForWindowForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     grp := GroupBoxPanel {
         x: 16px;
-        y: 57px;
+        y: 89px;
         width: 476px;
         height: 92px;
         title: "Wait type";
@@ -59,14 +59,14 @@ export component EditWaitForWindowForm inherits EditDialogBase {
     // label1 "Window title:" @13,167
     Text {
         x: 13px;
-        y: 167px;
+        y: 199px;
         text: "Window title:";
     }
 
     // label2 wildcard NOTE @84,188 (ControlDarkDark, 2 lines)
     Text {
         x: 84px;
-        y: 188px;
+        y: 220px;
         width: 326px;
         height: 26px;
         text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
@@ -76,7 +76,7 @@ export component EditWaitForWindowForm inherits EditDialogBase {
     // cbTreatAsRegex @87,240
     regex-cb := DlgCheckBox {
         x: 87px;
-        y: 240px;
+        y: 272px;
         text: "Treat the above as a Regular Expression (for advanced users)";
         checked <=> root.treat-as-regex;
     }
@@ -85,12 +85,12 @@ export component EditWaitForWindowForm inherits EditDialogBase {
     // + label4 "(milliseconds, 0 - infinite)" @213,288
     Text {
         x: 12px;
-        y: 288px;
+        y: 320px;
         text: "Wait timeout:";
     }
     timeout-edit := WinSpinInt {
         x: 87px;
-        y: 286px;
+        y: 318px;
         width: 120px;
         text <=> root.timeout-text;
         min-value: 0;
@@ -98,14 +98,14 @@ export component EditWaitForWindowForm inherits EditDialogBase {
     }
     Text {
         x: 213px;
-        y: 288px;
+        y: 320px;
         text: "(milliseconds, 0 - infinite)";
     }
 
     // btnRefresh "refresh" @417,162 75x23
     DlgButton {
         x: 417px;
-        y: 162px;
+        y: 194px;
         width: 75px;
         height: 23px;
         text: "refresh";
@@ -115,7 +115,7 @@ export component EditWaitForWindowForm inherits EditDialogBase {
     // cmbWindows @87,164 324x21 — declared last so the dropdown overlays.
     windows-combo := EditableCombo {
         x: 87px;
-        y: 164px;
+        y: 196px;
         width: 324px;
         values: root.window-titles;
         text <=> root.window-title-text;

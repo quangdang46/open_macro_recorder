@@ -24,12 +24,12 @@ export component EditIncrClipForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
-        y: 96px;
+        y: 128px;
         text: "Increment by (can be negative):";
     }
     value-edit := WinSpinInt {
         x: 175px;
-        y: 94px;
+        y: 126px;
         width: 120px;
         text <=> root.value-text;
         // nValue Maximum = 100000, Minimum = -100000.

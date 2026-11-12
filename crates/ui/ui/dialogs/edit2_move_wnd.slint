@@ -42,14 +42,14 @@ export component EditMoveWndForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
-        y: 69px;
+        y: 101px;
         text: "Window title:";
     }
 
     // label2 wildcard NOTE @83,90 (ControlDarkDark, 2 lines)
     Text {
         x: 83px;
-        y: 90px;
+        y: 122px;
         width: 326px;
         height: 26px;
         text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
@@ -59,7 +59,7 @@ export component EditMoveWndForm inherits EditDialogBase {
     // cbTreatAsRegex @86,135
     regex-cb := DlgCheckBox {
         x: 86px;
-        y: 135px;
+        y: 167px;
         text: "Treat the above as a Regular Expression (for advanced users)";
         checked <=> root.treat-as-regex;
     }
@@ -67,7 +67,7 @@ export component EditMoveWndForm inherits EditDialogBase {
     // groupBox1 "Move window to" @12,194 480x140
     grp := GroupBoxPanel {
         x: 12px;
-        y: 194px;
+        y: 226px;
         width: 480px;
         height: 140px;
         title: "Move window to";
@@ -174,7 +174,7 @@ export component EditMoveWndForm inherits EditDialogBase {
     // btnRefresh "refresh" @417,64 75x23
     DlgButton {
         x: 417px;
-        y: 64px;
+        y: 96px;
         width: 75px;
         height: 23px;
         text: "refresh";
@@ -184,7 +184,7 @@ export component EditMoveWndForm inherits EditDialogBase {
     // cmbWindows @86,66 324x21 — declared last so the dropdown overlays.
     windows-combo := EditableCombo {
         x: 86px;
-        y: 66px;
+        y: 98px;
         width: 324px;
         values: root.window-titles;
         text <=> root.window-title-text;

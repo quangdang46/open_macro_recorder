@@ -84,14 +84,14 @@ export component EditMouseForm inherits EditDialogBase {
     // label2 "Event type:" @12,38 (AutoSize 61x13)
     Text {
         x: 12px;
-        y: 38px;
+        y: 70px;
         text: "Event type:";
     }
 
     // groupBox1 "Coordinates" @79,82 407x215
     grp := GroupBoxPanel {
         x: 79px;
-        y: 82px;
+        y: 114px;
         width: 407px;
         height: 215px;
         title: "Coordinates";
@@ -216,7 +216,7 @@ export component EditMouseForm inherits EditDialogBase {
     // cmbEventType @79,35 206x21 (editable, 11 items incl HorizontalWheel)
     event-combo := EditableCombo {
         x: 79px;
-        y: 35px;
+        y: 67px;
         width: 206px;
         values: [
             "Click", "RightClick", "Move", "LeftButtonDown", "LeftButtonUp",
@@ -230,13 +230,13 @@ export component EditMouseForm inherits EditDialogBase {
     // lblWheel "Wheel:" @12,305 + txWheelDelta @79,303 206x20
     Text {
         x: 12px;
-        y: 305px;
+        y: 337px;
         text: "Wheel:";
         color: root.is-wheel-event ? #000000 : #808080;
     }
     wheel-edit := WinSpinInt {
         x: 79px;
-        y: 303px;
+        y: 335px;
         width: 206px;
         text <=> root.wheel-delta-text;
         // txWheelDelta Maximum = 1000, Minimum = -1000.

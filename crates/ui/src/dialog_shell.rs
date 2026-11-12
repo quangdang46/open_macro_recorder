@@ -287,8 +287,8 @@ fn center_dialog_retry<T: ComponentHandle + 'static>(
 /// `show()` + [`center_dialog`] + fixed-dialog chrome in one call so
 /// every FixedDialog-family opener gets `CenterParent` placement and
 /// the C# non-resizable/no-taskbar chrome without repeating the trio.
-/// (Every C# dialog except `ColorPickerForm` = SizableToolWindow goes
-/// through here; the picker uses [`show_centered_resizable`].)
+/// (Every C# dialog is a FixedDialog/FixedSingle/FixedToolWindow and
+/// goes through here.)
 pub(crate) fn show_centered<T: ComponentHandle + 'static>(
     form: &T,
 ) -> Result<(), slint::PlatformError> {
@@ -299,8 +299,8 @@ pub(crate) fn show_centered<T: ComponentHandle + 'static>(
     Ok(())
 }
 
-/// Resizable variant of [`show_centered`] — `ColorPickerForm` is the
-/// only C# `SizableToolWindow` in the app.
+/// Resizable variant of [`show_centered`] — `EditCSharpForm` is the
+/// only C# `Sizable` dialog and the only caller.
 pub(crate) fn show_centered_resizable<T: ComponentHandle + 'static>(
     form: &T,
 ) -> Result<(), slint::PlatformError> {
@@ -555,6 +555,61 @@ fn caption_drag_tick() {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 fn caption_drag_tick() {}
+
+// ---------- Sizable-dialog caption buttons (EditCSharpForm) ----------
+//
+// The only C# `Sizable` dialog gets min/max like the main caption.
+// Maximize is the same manual work-area path (`strips::apply_max_rect`
+// + `caption_work_area`) because winit's macOS zoom mis-frames
+// borderless windows. Only one sizable dialog can be open at a time,
+// so a single saved-rect slot suffices.
+
+static SIZABLE_SAVED_RECT: std::sync::Mutex<Option<(f32, f32, f32, f32)>> =
+    std::sync::Mutex::new(None);
+
+/// Caption minimize — `NSWindow.miniaturize` / winit `set_minimized`.
+pub(crate) fn sizable_dialog_minimize<T: ComponentHandle>(form: &T) {
+    form.window().set_minimized(true);
+}
+
+/// Caption maximize-toggle — maximize to the work area, or restore the
+/// pre-maximize rect. Mirrors the main window's `CAPTION_MAXIMIZED`
+/// flow; the dialog's `caption-max` property is the glyph's source of
+/// truth. Concrete type: only `EditCSharpForm` is a sizable dialog.
+pub(crate) fn sizable_dialog_maximize_toggle(form: &crate::EditCSharpForm) {
+    let w = form.window();
+    if form.get_caption_max() {
+        let saved = SIZABLE_SAVED_RECT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((x, y, pw, ph)) = saved {
+            let sf = w.scale_factor();
+            w.set_position(slint::PhysicalPosition::new(
+                (x * sf) as i32,
+                (y * sf) as i32,
+            ));
+            w.set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+                pw, ph,
+            )));
+        }
+        form.set_caption_max(false);
+        return;
+    }
+    let pos = w.position();
+    let size = w.size();
+    let sf = w.scale_factor();
+    *SIZABLE_SAVED_RECT.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+        pos.x as f32 / sf,
+        pos.y as f32 / sf,
+        size.width as f32 / sf,
+        size.height as f32 / sf,
+    ));
+    if let Some((ax, ay, aw, ah)) = crate::strips::caption_work_area(&w) {
+        crate::strips::apply_max_rect(&w, ax, ay, aw, ah);
+    }
+    form.set_caption_max(true);
+}
 
 // ===========================================================================
 // Native dialogs (rfd)

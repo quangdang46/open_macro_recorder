@@ -24,13 +24,13 @@ export component EditURLForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 13px;
-        y: 125px;
+        y: 157px;
         text: "Web address:";
         color: #000000;
     }
     DlgEdit {
         x: 92px;
-        y: 122px;
+        y: 154px;
         width: 400px;
         height: 20px;
         text <=> root.url;
@@ -39,7 +39,7 @@ export component EditURLForm inherits EditDialogBase {
     // btnTest at (16,339,75x23) — Process.Start(url), Rust side opens it.
     DlgButton {
         x: 16px;
-        y: 339px;
+        y: 371px;
         width: 75px;
         height: 23px;
         text: "Test launch";

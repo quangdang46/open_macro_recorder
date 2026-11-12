@@ -2,6 +2,7 @@
 // file / hotkey / modifiers rows fed by Rust + Close button.
 
 import { DialogKeyScope, DlgButton } from "../edit_dialog_base.slint";
+import { DialogCaption } from "../dialog_caption.slint";
 
 // One row of the bind grid (mirrors the DataGridView rows).
 export struct HotkeyBindRow {
@@ -11,8 +12,11 @@ export struct HotkeyBindRow {
 }
 
 export component HotkeyBindDialog inherits Window {
+    // Borderless + drawn Windows caption (see dialog_caption.slint);
+    // height = 400 client + 32 caption.
+    no-frame: true;
     width: 520px;
-    height: 400px;
+    height: 432px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -23,10 +27,27 @@ export component HotkeyBindDialog inherits Window {
 
     callback closed();
 
+    caption := DialogCaption {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 32px;
+        title-text: root.title;
+        closed => { root.closed(); }
+    }
+    WindowMoveArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width - 46px;
+        height: 32px;
+    }
+
     // Column header strip (~20px), three columns over a 480px-wide area.
     dlg-keys := DialogKeyScope {
+        x: 0px;
+        y: 32px;
         width: 100%;
-        height: 100%;
+        height: parent.height - 32px;
         ok => { root.closed(); }
         cancel => { root.closed(); }
     Rectangle {

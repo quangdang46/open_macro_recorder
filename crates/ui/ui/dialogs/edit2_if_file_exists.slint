@@ -30,18 +30,18 @@ export component EditIfFileExistsForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 13px;
-        y: 133px;
+        y: 165px;
         text: "File path:";
     }
     path-edit := DlgEdit {
         x: 16px;
-        y: 149px;
+        y: 181px;
         width: 395px;
         text <=> root.path-text;
     }
     DlgButton {
         x: 417px;
-        y: 147px;
+        y: 179px;
         width: 75px;
         height: 23px;
         text: "browse...";
@@ -51,7 +51,7 @@ export component EditIfFileExistsForm inherits EditDialogBase {
     // label2 wildcard NOTE @13,172 (ControlDarkDark, 2 lines)
     Text {
         x: 13px;
-        y: 172px;
+        y: 204px;
         width: 326px;
         height: 26px;
         text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";

@@ -3,10 +3,14 @@
 // "Don't show this at startup" checkbox, Close button.
 
 import { DialogKeyScope, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
+import { DialogCaption } from "../dialog_caption.slint";
 
 export component WelcomeForm inherits Window {
+    // Borderless + drawn Windows caption (see dialog_caption.slint);
+    // height = 137 client + 32 caption.
+    no-frame: true;
     width: 386px;
-    height: 137px;
+    height: 169px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -28,12 +32,29 @@ export component WelcomeForm inherits Window {
     callback recent-picked(string);
     callback closed();
 
+    caption := DialogCaption {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 32px;
+        title-text: root.title;
+        closed => { root.closed(); }
+    }
+    WindowMoveArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width - 46px;
+        height: 32px;
+    }
+
     // btnRecord — 175x72 @ (12,12), welcome_btnRecord image + text
     // (ContentAlignment MiddleLeft; designer text has 14 leading spaces for
     // the image gutter — reproduced via image + label offset instead).
     dlg-keys := DialogKeyScope {
+        x: 0px;
+        y: 32px;
         width: 100%;
-        height: 100%;
+        height: parent.height - 32px;
         cancel => { root.closed(); }
     rec-btn := Rectangle {
         x: 12px;

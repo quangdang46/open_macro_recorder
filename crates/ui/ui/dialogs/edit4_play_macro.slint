@@ -24,13 +24,13 @@ export component EditPlayMacroForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
-        y: 123px;
+        y: 155px;
         text: "Macro path:";
         color: #000000;
     }
     DlgEdit {
         x: 15px;
-        y: 139px;
+        y: 171px;
         width: 395px;
         height: 20px;
         text <=> root.path;
@@ -40,7 +40,7 @@ export component EditPlayMacroForm inherits EditDialogBase {
     // "Macro files (*.mcr)|*.mcr|All files (*.*)|*.*".
     DlgButton {
         x: 416px;
-        y: 137px;
+        y: 169px;
         width: 75px;
         height: 23px;
         text: "browse...";

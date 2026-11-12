@@ -1,11 +1,14 @@
 // ColorPickerForm — port of EditForms/ColorPickerForm.cs (284x122 client,
-// FixedToolWindow, TopMost). Live "color under mouse" readout: the WinForms
+// FixedToolWindow=5, TopMost). Live "color under mouse" readout: the WinForms
 // 50ms timer samples GetCursorPos/GetPixel; here Rust owns sampling and
 // writes the properties, `poll` fires every 50ms as the tick.
 
+import { DialogCaption } from "../dialog_caption.slint";
+
 export component ColorPickerForm inherits Window {
+    no-frame: true;
     width: 284px;
-    height: 122px;
+    height: 154px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -24,6 +27,23 @@ export component ColorPickerForm inherits Window {
     callback poll();
     // F2 pressed (or Rust-driven confirm).
     callback confirm();
+    // Caption X — C# FormClosing with no pick (PickColor returns null).
+    callback closed();
+
+    caption := DialogCaption {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 32px;
+        title-text: root.title;
+        closed => { root.closed(); }
+    }
+    WindowMoveArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width - 46px;
+        height: 32px;
+    }
 
     poll-timer := Timer {
         interval: 50ms;
@@ -42,28 +62,28 @@ export component ColorPickerForm inherits Window {
         }
     }
 
-    // X:/Y: row at y=9.
+    // X:/Y: row at y=9 (+32 caption offset).
     Text {
         x: 12px;
-        y: 9px;
+        y: 41px;
         text: "X:";
         color: #000000;
     }
     Text {
         x: 35px;
-        y: 9px;
+        y: 41px;
         text: root.cursor-x;
         color: #000000;
     }
     Text {
         x: 116px;
-        y: 9px;
+        y: 41px;
         text: "Y:";
         color: #000000;
     }
     Text {
         x: 139px;
-        y: 9px;
+        y: 41px;
         text: root.cursor-y;
         color: #000000;
     }
@@ -71,7 +91,7 @@ export component ColorPickerForm inherits Window {
     // lblColor 260x60 @ (12,29), white bg, sunken border, centered text.
     Rectangle {
         x: 12px;
-        y: 29px;
+        y: 61px;
         width: 260px;
         height: 60px;
         background: root.sampled-color;
@@ -91,7 +111,7 @@ export component ColorPickerForm inherits Window {
     // label3 "Press F2 when done" at (12,100).
     Text {
         x: 12px;
-        y: 100px;
+        y: 132px;
         text: "Press F2 when done";
         color: #000000;
     }

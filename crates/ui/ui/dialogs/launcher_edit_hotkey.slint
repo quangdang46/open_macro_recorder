@@ -28,10 +28,14 @@
 
 import { DialogKeyScope, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
 import { HotkeyControl } from "../../src/hotkey_control.slint";
+import { DialogCaption } from "../dialog_caption.slint";
 
 export component LauncherEditHotkeyForm inherits Window {
+    // Borderless + drawn Windows caption (see dialog_caption.slint);
+    // height = 136 client + 32 caption.
+    no-frame: true;
     width: 363px;
-    height: 136px;
+    height: 168px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -52,10 +56,27 @@ export component LauncherEditHotkeyForm inherits Window {
         path-edit.focus-input();
     }
 
+    caption := DialogCaption {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 32px;
+        title-text: root.title;
+        closed => { root.cancel(); }
+    }
+    WindowMoveArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width - 46px;
+        height: 32px;
+    }
+
     // label1 "Macro file:" @12,17
     dlg-keys := DialogKeyScope {
+        x: 0px;
+        y: 32px;
         width: 100%;
-        height: 100%;
+        height: parent.height - 32px;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
     Text {

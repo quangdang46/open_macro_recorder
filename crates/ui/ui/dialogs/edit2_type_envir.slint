@@ -26,14 +26,14 @@ export component EditTypeEnvirForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
-        y: 105px;
+        y: 137px;
         text: "Environment variale name";
     }
 
     // cmbVarName @15,121 477x21 — declared last so the dropdown overlays.
     var-combo := EditableCombo {
         x: 15px;
-        y: 121px;
+        y: 153px;
         width: 477px;
         values: root.env-names;
         text <=> root.var-name-text;

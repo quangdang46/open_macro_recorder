@@ -28,7 +28,7 @@ export component EditSetClipForm inherits EditDialogBase {
         enter-commits: !clip-edit.input-has-focus;
     rb-explicit := DlgRadioButton {
         x: 15px;
-        y: 90px;
+        y: 122px;
         text: "Store the following text/number in the clipboard:";
         checked: !root.prompt-for-value;
         clicked => { root.prompt-for-value = false; }
@@ -37,7 +37,7 @@ export component EditSetClipForm inherits EditDialogBase {
     // txClipboardText @37,113 455x99 multiline (AcceptsReturn)
     clip-edit := DlgEdit {
         x: 37px;
-        y: 113px;
+        y: 145px;
         width: 455px;
         height: 99px;
         single-line: false;
@@ -48,7 +48,7 @@ export component EditSetClipForm inherits EditDialogBase {
     // rbPromptForValue @12,236 "Prompt the user for a value during playback"
     rb-prompt := DlgRadioButton {
         x: 12px;
-        y: 236px;
+        y: 268px;
         text: "Prompt the user for a value during playback";
         checked: root.prompt-for-value;
         clicked => { root.prompt-for-value = true; }
@@ -57,7 +57,7 @@ export component EditSetClipForm inherits EditDialogBase {
     // tbPromptText @248,235 244x20
     prompt-edit := DlgEdit {
         x: 248px;
-        y: 235px;
+        y: 267px;
         width: 244px;
         text <=> root.prompt-text;
         enabled: root.prompt-for-value;

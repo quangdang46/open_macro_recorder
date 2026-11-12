@@ -40,7 +40,7 @@ export component EditIfPixelForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
-        y: 85px;
+        y: 117px;
         text: "Coordinates:";
     }
 
@@ -48,7 +48,7 @@ export component EditIfPixelForm inherits EditDialogBase {
     // tbX/tbY Maximum = 10000, Minimum = -10000.
     x-edit := WinSpinInt {
         x: 84px;
-        y: 83px;
+        y: 115px;
         width: 55px;
         text <=> root.x-text;
         min-value: -10000;
@@ -56,7 +56,7 @@ export component EditIfPixelForm inherits EditDialogBase {
     }
     y-edit := WinSpinInt {
         x: 145px;
-        y: 83px;
+        y: 115px;
         width: 55px;
         text <=> root.y-text;
         min-value: -10000;
@@ -66,20 +66,20 @@ export component EditIfPixelForm inherits EditDialogBase {
     // label2 "RGB Color:" @12,118
     Text {
         x: 12px;
-        y: 118px;
+        y: 150px;
         text: "RGB Color:";
     }
 
     // tbRGBColor @84,115 116x20 + picColorShow @206,115 57x20
     rgb-edit := DlgEdit {
         x: 84px;
-        y: 115px;
+        y: 147px;
         width: 116px;
         text <=> root.rgb-text;
     }
     Rectangle {
         x: 206px;
-        y: 115px;
+        y: 147px;
         width: 57px;
         height: 20px;
         background: root.swatch-color;
@@ -90,7 +90,7 @@ export component EditIfPixelForm inherits EditDialogBase {
     // btnCaptureColor "Capture..." @269,113 97x23
     DlgButton {
         x: 269px;
-        y: 113px;
+        y: 145px;
         width: 97px;
         height: 23px;
         text: "Capture...";
@@ -100,7 +100,7 @@ export component EditIfPixelForm inherits EditDialogBase {
     // cbRelativeCoords @15,181
     rel-cb := DlgCheckBox {
         x: 15px;
-        y: 181px;
+        y: 213px;
         text: "Treat the entered coordinates as relative to a foreground window (for advanced users)";
         checked <=> root.relative-coords;
     }
@@ -108,7 +108,7 @@ export component EditIfPixelForm inherits EditDialogBase {
     // cbNOTEquals @15,205 "Test if pixel color NOT equals the one above"
     not-cb := DlgCheckBox {
         x: 15px;
-        y: 205px;
+        y: 237px;
         text: "Test if pixel color NOT equals the one above";
         checked <=> root.not-equals;
     }

@@ -41,13 +41,13 @@ export component EditIfClipForm inherits EditDialogBase {
         enter-commits: !tx-clip.input-has-focus;
     Text {
         x: 12px;
-        y: 86px;
+        y: 118px;
         text: "Value to compare clipboard with:";
         color: #000000;
     }
     tx-clip := DlgEdit {
         x: 15px;
-        y: 102px;
+        y: 134px;
         width: 477px;
         height: 53px;
         single-line: false;
@@ -60,7 +60,7 @@ export component EditIfClipForm inherits EditDialogBase {
     // 2=greater 3=empty.
     GroupBoxPanel {
         x: 15px;
-        y: 161px;
+        y: 193px;
         width: 477px;
         height: 116px;
         title: "Comparision mode";
@@ -98,7 +98,7 @@ export component EditIfClipForm inherits EditDialogBase {
     // cbNOTEqual at (15,283).
     DlgCheckBox {
         x: 15px;
-        y: 283px;
+        y: 315px;
         text: "NOT equals/contains/greater";
         checked <=> root.not-equal;
     }

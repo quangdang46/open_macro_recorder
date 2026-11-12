@@ -27,14 +27,14 @@ export component EditSwitchToWindowForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 13px;
-        y: 124px;
+        y: 156px;
         text: "Window title:";
     }
 
     // label2 wildcard NOTE @84,145 (ControlDarkDark, 2 lines)
     Text {
         x: 84px;
-        y: 145px;
+        y: 177px;
         width: 326px;
         height: 26px;
         text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
@@ -44,7 +44,7 @@ export component EditSwitchToWindowForm inherits EditDialogBase {
     // cbTreatAsRegex @87,204
     regex-cb := DlgCheckBox {
         x: 87px;
-        y: 204px;
+        y: 236px;
         text: "Treat the above as a Regular Expression (for advanced users)";
         checked <=> root.treat-as-regex;
     }
@@ -52,7 +52,7 @@ export component EditSwitchToWindowForm inherits EditDialogBase {
     // btnRefresh "refresh" @417,119 75x23
     DlgButton {
         x: 417px;
-        y: 119px;
+        y: 151px;
         width: 75px;
         height: 23px;
         text: "refresh";
@@ -62,7 +62,7 @@ export component EditSwitchToWindowForm inherits EditDialogBase {
     // cmbWindows @87,121 324x21 — declared last so the dropdown overlays.
     windows-combo := EditableCombo {
         x: 87px;
-        y: 121px;
+        y: 153px;
         width: 324px;
         values: root.window-titles;
         text <=> root.window-title-text;

@@ -5,6 +5,8 @@
 // (divergence noted). Escape cancels; releasing the drag reports the rect.
 
 export component ImageOverlayForm inherits Window {
+    // C# FormBorderStyle=None — chromeless fullscreen overlay.
+    no-frame: true;
     // Screen size is set by Rust before showing (Rust knows monitor metrics).
     in property <length> screen-width: 1920px;
     in property <length> screen-height: 1080px;

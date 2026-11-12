@@ -7,10 +7,20 @@
 // bottom margin 12px from the 504x375 reference).
 
 import { DialogKeyScope, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
+import { DialogCaption } from "../dialog_caption.slint";
 
 export component EditCSharpForm inherits Window {
-    width: 756px;
-    height: 577px;
+    no-frame: true;
+    preferred-width: 756px;
+    preferred-height: 609px;
+    // C# MinimumSize 769x607 (outer) — the borderless window IS the
+    // outer rect, and slint propagates min-* into winit's MAX inner
+    // size so the explicit max overrides below are required.
+    min-width: 769px;
+    min-height: 607px;
+    max-width: 100000px;
+    max-height: 100000px;
+    resize-border-width: 8px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -19,8 +29,37 @@ export component EditCSharpForm inherits Window {
     // CSharpCode (multiline, accepts tabs in WinForms — Slint TextInput has
     // no tab insertion, noted as a divergence).
     in-out property <string> code: "";
+    // Caption max glyph state — driven by `sizable_dialog_maximize_toggle`.
+    // Named caption-max like MainWindow because `maximized` shadows the
+    // Window builtin property.
+    in-out property <bool> caption-max: false;
+
+    callback minimize();
+    callback maximize-toggle();
 
     // lblTitle at (12,9) — "Execute the following C#-code".
+    caption := DialogCaption {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 32px;
+        title-text: root.title;
+        show-min-max: true;
+        maximized <=> root.caption-max;
+        closed => { root.cancel(); }
+        minimize => { root.minimize(); }
+        maximize-toggle => { root.maximize-toggle(); }
+    }
+    // Caption drag — WindowMoveArea covers backends where winit
+    // drag_window works; macOS uses the native poll in dialog_shell.
+    WindowMoveArea {
+        x: 0px;
+        y: 0px;
+        // show-min-max reserves 3 caption buttons, not just close.
+        width: parent.width - 3 * 46px;
+        height: 32px;
+    }
+
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;
@@ -29,7 +68,7 @@ export component EditCSharpForm inherits Window {
         enter-commits: !code-edit.input-has-focus;
     Text {
         x: 12px;
-        y: 9px;
+        y: 41px;
         text: "Execute the following C#-code";
         color: #000000;
     }
@@ -37,7 +76,7 @@ export component EditCSharpForm inherits Window {
     // txCSharpCode at (22,38,714x404), multiline + vertical scrollbar.
     code-edit := DlgEdit {
         x: 22px;
-        y: 38px;
+        y: 70px;
         width: 714px;
         height: 404px;
         single-line: false;
@@ -47,7 +86,7 @@ export component EditCSharpForm inherits Window {
     // label1 at (18,449) — verbatim "contan" typo preserved.
     Text {
         x: 18px;
-        y: 449px;
+        y: 481px;
         width: 660px;
         text: "IMPORTANT: This code MUST contan a class named \"Program\" with a static method \"Main\".";
         color: #000000;
@@ -56,10 +95,11 @@ export component EditCSharpForm inherits Window {
 
     // btnOk / btnCancel anchored Bottom|Right (AnchorStyles 10):
     // reference 504x375 positions (336,340)/(417,340) 75x23 -> recomputed
-    // for the 756x577 client: OK (588,542), Cancel (669,542).
+    // for the 756x577 client: OK (588,542), Cancel (669,542). Bound to
+    // parent.height so they follow window resizes like the C# anchors.
     DlgButton {
         x: 588px;
-        y: 542px;
+        y: parent.height - 35px;
         width: 75px;
         height: 23px;
         text: "OK";
@@ -67,7 +107,7 @@ export component EditCSharpForm inherits Window {
     }
     DlgButton {
         x: 669px;
-        y: 542px;
+        y: parent.height - 35px;
         width: 75px;
         height: 23px;
         text: "Cancel";
