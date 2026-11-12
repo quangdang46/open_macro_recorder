@@ -1169,6 +1169,87 @@ impl AppState {
         MenuOutcome::Handled
     }
 
+    /// `listCommands_DragDrop` (MainForm.cs:1882-1927) — move the selected
+    /// rows to the ListView `InsertionMark` position. `row`/`after` come
+    /// from the DragOver midpoint rule; `row == -1` means the mark was
+    /// cleared (drop does nothing).
+    ///
+    /// Verbatim quirks preserved:
+    /// - `AppearsAfterItem` bumps the index before the `num > sel[0]`
+    ///   decrement, matching the C# order of operations.
+    /// - Each dragged item is re-inserted as a clone then the original
+    ///   removed — net effect is a move, but the per-item index math
+    ///   (`val.Index >= num ? num + j : num + 1`) is replayed literally,
+    ///   including the `num2 == val.Index` early-out.
+    /// - Does NOT set `_dirty` and is NOT undoable (the C# bypasses both).
+    /// - Afterwards the moved rows stay selected, first one focused.
+    pub fn reorder_drag(&mut self, row: i32, after: bool) {
+        if self.selection.is_empty() || row < 0 {
+            return;
+        }
+        let mut num = row + i32::from(after);
+        if num > self.selection[0] as i32 {
+            num -= 1;
+        }
+        if num < 0 {
+            return;
+        }
+        // SelectedItems in index order — C# ListView.SelectedItems is
+        // index-sorted and `self.selection` is kept sorted/deduped.
+        let items: Vec<SharedCommand> = self
+            .selection
+            .iter()
+            .filter_map(|&i| self.collection.get(i).cloned())
+            .collect();
+        // `moved` collects the Arc of every item actually relocated;
+        // positions are resolved AFTER the loop because later iterations
+        // shift earlier ones (C# selects the inserted clones — same set).
+        let mut moved: Vec<SharedCommand> = Vec::with_capacity(items.len());
+        let mut unprocessed: &[SharedCommand] = &[];
+        for (j, cmd) in items.iter().enumerate() {
+            // `val.Index` — the command's live index (ListViewItem.Index
+            // mutates as earlier iterations insert/remove rows).
+            let Some(val_index) = self.collection.position_of(cmd) else {
+                continue;
+            };
+            if num as usize == val_index {
+                // `num2 == val.Index` — drop onto itself; mark cleared,
+                // stop processing further selected items (they stay put
+                // and selected, like the un-cloned C# originals).
+                unprocessed = &items[j..];
+                break;
+            }
+            // C# `num2 = val.Index >= num ? num + j : num + 1` — indices
+            // are pre-removal; the C# then inserts a clone at num2 and
+            // removes the original. Net effect: the command rests at
+            // `num2 - (val_index < num2)` in post-removal coordinates,
+            // which remove-then-insert reproduces exactly.
+            let num2 = if val_index >= num as usize {
+                num as usize + j
+            } else {
+                num as usize + 1
+            };
+            let insert_pos = num2.saturating_sub(usize::from(val_index < num2));
+            self.collection.remove_at(val_index);
+            self.collection
+                .insert_at(insert_pos.min(self.collection.len()), cmd.clone());
+            moved.push(cmd.clone());
+        }
+        if moved.is_empty() && unprocessed.is_empty() {
+            return;
+        }
+        let mut sel: Vec<usize> = moved
+            .iter()
+            .chain(unprocessed.iter())
+            .filter_map(|c| self.collection.position_of(c))
+            .collect();
+        sel.sort_unstable();
+        sel.dedup();
+        self.selection = sel;
+        self.selection_anchor = self.selection.first().copied();
+        self.current = None;
+    }
+
     // ---------- clipboard (cut/copy/paste) -------------------------------------
 
     /// `OnCopy` — selected commands' `ToString()` + `"\r\n"` each (trailing
@@ -2324,6 +2405,75 @@ mod tests {
     }
 
     #[test]
+    fn reorder_drag_single_item_down() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"]);
+        state.set_selection(&[0]);
+        let dirty_before = state.dirty();
+        // Drop row 2, AppearsAfterItem -> num=3, >sel[0] -> num=2;
+        // val.Index 0 < num -> insert at num+1=3 pre-removal = idx 2 after.
+        state.reorder_drag(2, true);
+        let delays: Vec<i32> = state
+            .collection()
+            .commands()
+            .iter()
+            .map(|c| c.lock().unwrap().delay_milliseconds().unwrap())
+            .collect();
+        assert_eq!(delays, vec![2, 3, 1, 4]);
+        assert_eq!(state.selection(), &[2]);
+        // C# quirk: DragDrop does not touch _dirty.
+        assert_eq!(state.dirty(), dirty_before);
+    }
+
+    #[test]
+    fn reorder_drag_single_item_up() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"]);
+        state.set_selection(&[3]);
+        state.reorder_drag(0, false);
+        let delays: Vec<i32> = state
+            .collection()
+            .commands()
+            .iter()
+            .map(|c| c.lock().unwrap().delay_milliseconds().unwrap())
+            .collect();
+        assert_eq!(delays, vec![4, 1, 2, 3]);
+        assert_eq!(state.selection(), &[0]);
+    }
+
+    #[test]
+    fn reorder_drag_block_preserves_order() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"]);
+        state.set_selection(&[1, 2]);
+        // Drop after row 3 -> num=4 > sel[0]=1 -> num=3; both items land
+        // after DELAY 4 keeping their relative order.
+        state.reorder_drag(3, true);
+        let delays: Vec<i32> = state
+            .collection()
+            .commands()
+            .iter()
+            .map(|c| c.lock().unwrap().delay_milliseconds().unwrap())
+            .collect();
+        assert_eq!(delays, vec![1, 4, 2, 3]);
+        assert_eq!(state.selection(), &[2, 3]);
+    }
+
+    #[test]
+    fn reorder_drag_self_drop_is_noop() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[1]);
+        state.reorder_drag(1, false);
+        state.reorder_drag(1, true);
+        state.reorder_drag(-1, true);
+        let delays: Vec<i32> = state
+            .collection()
+            .commands()
+            .iter()
+            .map(|c| c.lock().unwrap().delay_milliseconds().unwrap())
+            .collect();
+        assert_eq!(delays, vec![1, 2, 3]);
+        assert_eq!(state.selection(), &[1]);
+    }
+
+    #[test]
     fn cut_copy_paste_roundtrip() {
         let mut state = state_with_commands(&["DELAY : 100", "COMMENT : hi"]);
         state.set_selection(&[0]);
@@ -2654,7 +2804,7 @@ mod tests {
 
     #[test]
     fn menu_state_reflects_collection_and_flags() {
-        let mut state = AppState::new();
+        let state = AppState::new();
         let ms = state.menu_state();
         assert!(!ms.has_commands && !ms.undo_enabled && !ms.redo_enabled);
         assert_eq!(ms.file_path, "");

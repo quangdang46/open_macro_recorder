@@ -25,10 +25,9 @@
 //   Backspace -> delete-request        (DeleteSelected)
 //   Delete is intentionally NOT bound — WinForms KeyPress never sees it.
 //
-// NOT YET IMPLEMENTED (follow-up beads):
-//   * drag reorder — `drag-request` is a stub callback; the original
-//     InsertionMark midpoint logic + "does NOT set dirty" quirk is pending.
-//   * .mcr file drop (AllowDrop) — pending.
+// .mcr file drop is NOT ported: the original only sets AllowDrop on the
+// ListView for its internal ItemDrag — there is no form-level file drop
+// anywhere in the reference source.
 //
 // Right-click (PointerEventButton.right on pointer-down, matching the
 // WinForms ContextMenuStrip which opens on right-button down) focuses the
@@ -73,8 +72,12 @@ export component CommandList inherits Rectangle {
     callback activate(int);
     // Backspace — delete the current selection.
     callback delete-request();
-    // STUB: row drag started (drag reorder lands in a follow-up bead).
-    callback drag-request(int);
+    // Row drag reorder — fires once on release after a >4px press-drag.
+    // `row` is the hovered ListView index (InsertionMark.NearestIndex)
+    // and `after` is the midpoint rule (point.Y > top + height/2). The
+    // parent ports `listCommands_DragDrop` verbatim, including the
+    // "does NOT set dirty" quirk.
+    callback drag-drop(int, bool);
     // Right-button down on a row — open the context menu at (x, y),
     // list-local px (see header comment for the coordinate space).
     callback context-menu-request(length, length);
@@ -101,6 +104,14 @@ export component CommandList inherits Rectangle {
     // Drag state for the scrollbar thumb (content coords are negative).
     private property <length> drag-start-y: 0px;
     private property <length> drag-start-scroll: 0px;
+
+    // Row drag-reorder state (listCommands_ItemDrag/DragOver/DragDrop).
+    private property <int> press-row: -1;
+    private property <length> press-x: 0px;
+    private property <length> press-y: 0px;
+    private property <bool> drag-started: false;
+    private property <int> drop-row: -1;
+    private property <bool> drop-after: false;
 
     // ------------------------- header ----------------------------------
     header := Rectangle {
@@ -220,6 +231,66 @@ export component CommandList inherits Rectangle {
                 height: 100%;
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down
+                        && ev.button == PointerEventButton.left) {
+                        // Potential drag start — ItemDrag fires after the
+                        // OS drag threshold; we use 4px like WinForms.
+                        root.press-row = i;
+                        root.press-x = row-ta.mouse-x;
+                        root.press-y = row-ta.mouse-y;
+                        root.drag-started = false;
+                        root.drop-row = -1;
+                    } else if (ev.kind == PointerEventKind.move
+                               && row-ta.pressed
+                               && ev.button == PointerEventButton.left) {
+                        if (!root.drag-started) {
+                            let dx = row-ta.mouse-x - root.press-x;
+                            let dy = row-ta.mouse-y - root.press-y;
+                            if (dx * dx + dy * dy > 16px * 16px) {
+                                root.drag-started = true;
+                            }
+                        }
+                        if (root.drag-started) {
+                            // Pointer content-y: this row's content offset
+                            // plus the (possibly out-of-bounds) mouse-y —
+                            // the TouchArea keeps pointer capture while
+                            // pressed, so the drag tracks outside the row.
+                            let cy = i * root.row-h + row-ta.mouse-y;
+                            let h = max(
+                                min(floor(cy / root.row-h),
+                                    root.rows.length - 1), 0);
+                            root.drop-row = h;
+                            // DragOver midpoint rule: AppearsAfterItem when
+                            // point.Y > itemRect.Top + Height/2.
+                            root.drop-after =
+                                cy - h * root.row-h > root.row-h / 2;
+                            // Edge auto-scroll while dragging.
+                            let vy = cy + flick.content-y;
+                            if (vy < root.header-h + 24px) {
+                                flick.content-y =
+                                    min(flick.content-y + 8px, 0px);
+                            } else if (vy > root.header-h + root.view-h - 24px) {
+                                flick.content-y =
+                                    max(flick.content-y - 8px,
+                                        -root.max-scroll);
+                            }
+                        }
+                    } else if (ev.kind == PointerEventKind.up
+                               && ev.button == PointerEventButton.left) {
+                        if (root.drag-started) {
+                            root.drag-drop(root.drop-row, root.drop-after);
+                            root.drag-started = false;
+                            root.drop-row = -1;
+                        } else {
+                            root.current-index = i;
+                            fs.focus();
+                            root.selection-changed(i, ev.modifiers.control,
+                                                   ev.modifiers.shift);
+                        }
+                    } else if (ev.kind == PointerEventKind.cancel) {
+                        root.drag-started = false;
+                        root.drop-row = -1;
+                    }
+                    if (ev.kind == PointerEventKind.down
                         && ev.button == PointerEventButton.right) {
                         // WinForms: right-click focuses the list and the
                         // ContextMenuStrip opens at the cursor.
@@ -231,12 +302,6 @@ export component CommandList inherits Rectangle {
                             row-ta.mouse-x,
                             root.header-h + i * root.row-h
                                 + flick.content-y + row-ta.mouse-y);
-                    } else if (ev.kind == PointerEventKind.up
-                        && ev.button == PointerEventButton.left) {
-                        root.current-index = i;
-                        fs.focus();
-                        root.selection-changed(i, ev.modifiers.control,
-                                               ev.modifiers.shift);
                     }
                 }
                 double-clicked => {
@@ -245,6 +310,17 @@ export component CommandList inherits Rectangle {
                     root.activate(i);
                 }
             }
+        }
+
+        // InsertionMark: 2px bar on the drop boundary while dragging.
+        if root.drag-started && root.drop-row >= 0 : Rectangle {
+            y: min(
+                (root.drop-row + (root.drop-after ? 1 : 0)) * root.row-h
+                    - 1px,
+                root.content-h - 2px);
+            width: root.list-w;
+            height: 2px;
+            background: #0078d7;
         }
     }
 

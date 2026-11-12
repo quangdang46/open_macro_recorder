@@ -484,8 +484,20 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             refresh.set(true);
         });
     }
-    // `command-drag-request` is a documented stub (drag reorder lands in a
-    // follow-up bead) — no handler needed.
+    // `command-drag-drop` — `listCommands_DragDrop`: reorder the selected
+    // rows. Does NOT set dirty (C# quirk) and bypasses the undo engine.
+    {
+        let state = Rc::clone(&state);
+        let recorder = recorder.clone();
+        let refresh = Rc::clone(&refresh);
+        let weak = window.as_weak();
+        window.on_command_drag_drop(move |row, after| {
+            let Some(_win) = weak.upgrade() else { return };
+            state.borrow_mut().reorder_drag(row, after);
+            dialog_shell::sync_recorder_collection(&state, &recorder);
+            refresh.set(true);
+        });
+    }
 
     // `/sched` — `MainForm_Shown` runs `shedulerToolStripMenuItem_Click`
     // whenever the switch is present, with or without a `.mcr` arg. The

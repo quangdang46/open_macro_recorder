@@ -348,9 +348,9 @@ export component MainWindow inherits Window {
     callback command-activate(int);
     // Backspace — delete the selection (DeleteSelected).
     callback command-delete-request();
-    // STUB: row drag started — drag reorder (InsertionMark midpoint logic)
-    // and .mcr file drop land in follow-up beads.
-    callback command-drag-request(int);
+    // Row drag reorder — `listCommands_DragDrop` port (row + midpoint
+    // flag); Rust owns the InsertionMark index math + dirty quirk.
+    callback command-drag-drop(int, bool);
 
     // ---- context menu (MainForm.BuildContextMenu port) ------------------
     // `context-menu-items`/`context-menu-height` come from
@@ -761,7 +761,11 @@ export component MainWindow inherits Window {
                         delete-request() => {
                             if (!root.context-menu-visible) { root.command-delete-request(); }
                         }
-                        drag-request(i) => { root.command-drag-request(i); }
+                        drag-drop(row, after) => {
+                            if (!root.context-menu-visible) {
+                                root.command-drag-drop(row, after);
+                            }
+                        }
                         context-menu-request(x, y) => {
                             // List-local -> body coords: 35px MenuStrip +
                             // palette rail 60px + the 4px/5px Margin inset

@@ -242,6 +242,12 @@ impl MacroCommandsCollection {
         self.commands.get(index)
     }
 
+    /// Live index of `command` by `Arc` identity — the Rust equivalent of
+    /// reading `ListViewItem.Index` after earlier drag-drop mutations.
+    pub fn position_of(&self, command: &SharedCommand) -> Option<usize> {
+        self.commands.iter().position(|c| Arc::ptr_eq(c, command))
+    }
+
     /// LABEL name -> command index (C# `LabelCommands[name].CommandIndex`).
     pub fn label_commands(&self) -> &HashMap<String, usize> {
         &self.label_commands
