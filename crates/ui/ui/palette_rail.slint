@@ -32,7 +32,7 @@ export component PaletteRail inherits Rectangle {
     // Matches ToolStrip Size.Width = 60 (incl. 2px right padding).
     width: 60px;
     // height is set by the parent layout (rail fills the window height).
-    background: white;
+    background: #f0f0f0;
 
     // View > "Show insert toolbar" toggle (Settings.InsertToolbar).
     in property <bool> insert-toolbar-visible: true;
@@ -139,7 +139,7 @@ export component PaletteRail inherits Rectangle {
                        root.height - root.entries[root.open-index].menu-height * 1px));
         width: root.entries[root.open-index].menu-width * 1px;
         height: root.entries[root.open-index].menu-height * 1px;
-        background: white;
+        background: #f0f0f0;
         border-width: 1px;
         border-color: #a0a0a0;
 

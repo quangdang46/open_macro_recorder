@@ -4,11 +4,11 @@
 // (~11px), app icon, title "OpenMacroRecorder - <file|Untitled>" +
 // licence suffix (" (UNLICENSED)" / " (licensed to X)").
 //
-// Layout (WinForms docking order): MenuStrip top (24px runtime height, custom-drawn —
+// Layout (WinForms docking order): MenuStrip top (35px, custom-drawn —
 // see menu_strip.slint), ToolStrip "standard" toolbar (39px) below it,
 // ToolStrip palette rail (60px) docked left, ListView fills the rest.
 // `body` now spans the FULL client area (the old `MenuBar` used to lower
-// it), so the 24px `MenuStrip` is the first child of `col` and the
+// it), so the 35px `MenuStrip` is the first child of `col` and the
 // dropdown overlay covers body y=35..bottom.
 //
 // All menu/toolbar/palette activations are routed to Rust callbacks with
@@ -373,7 +373,7 @@ export component MainWindow inherits Window {
     // `context-menu-items`/`context-menu-height` come from
     // context_menu.rs (`to_slint_items` + `menu_height_px`); height is
     // precomputed because Slint can't sum a model (slint#407).
-    // `context-menu-x/y` are BODY coords (body now includes the 24px
+    // `context-menu-x/y` are BODY coords (body now includes the 35px
     // MenuStrip): the command list reports list-local coords and the
     // handler below adds the strip/rail/toolbar offsets.
     in property <[ContextMenuItem]> context-menu-items;
@@ -531,12 +531,12 @@ export component MainWindow inherits Window {
                 height: 39px;
                 width: 100%;
                 visible: root.standard-toolbar-visible;
-                // WinForms ToolStripProfessionalRenderer gradient, measured
-                // on the reference: ~252 top -> ~249 middle -> ~245 bottom.
-                background: #f9f9f9;
+                // WinForms ToolStripProfessionalRenderer vertical gradient
+                // (ToolStripGradientBegin/Middle/End ≈ #f5/#f0/#e8).
+                background: #f0f0f0;
 
-                Rectangle { y: 0px; width: 100%; height: 13px; background: #fcfcfc; }
-                Rectangle { y: 26px; width: 100%; height: 13px; background: #f5f5f5; }
+                Rectangle { y: 0px; width: 100%; height: 13px; background: #f5f5f5; }
+                Rectangle { y: 26px; width: 100%; height: 13px; background: #e8e8e8; }
 
                 // RECORD button. Designer Size=120x36 but ToolStripItem
                 // AutoSize re-measures to content: 32px image + "RECORD"
@@ -558,11 +558,11 @@ export component MainWindow inherits Window {
                     }
                     Text {
                         x: 37px;
-                        y: (parent.height - 16px) / 2;
+                        y: (parent.height - 14px) / 2;
                         text: "RECORD";
                         color: #202020;
                         font-family: "Segoe UI";
-                        font-size: 13px;
+                        font-size: 12px;
                         font-weight: 700;
                     }
                     rec-touch := TouchArea {
@@ -615,7 +615,7 @@ export component MainWindow inherits Window {
                 play-btn := Rectangle {
                     x: rec-caret.x + rec-caret.width + 7px; // 6px sep + ~1px margins
                     y: (parent.height - 36px) / 2;
-                    width: 69px;
+                    width: 73px;
                     height: 36px;
                     background: play-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
 
@@ -629,11 +629,11 @@ export component MainWindow inherits Window {
                     }
                     Text {
                         x: 37px;
-                        y: (parent.height - 16px) / 2;
+                        y: (parent.height - 14px) / 2;
                         text: "PLAY";
                         color: root.has-commands ? #202020 : #a0a0a0;
                         font-family: "Segoe UI";
-                        font-size: 13px;
+                        font-size: 12px;
                         font-weight: 700;
                     }
                     play-touch := TouchArea {
@@ -766,15 +766,15 @@ export component MainWindow inherits Window {
                 // listCommands ListView — 4-column details list with icons,
                 // per-command colors, IF/REPEAT indent, grid lines,
                 // multi-select and a vertical scrollbar (command_list.slint).
-                // WinForms `listCommands.Margin=(4,5,4,5)` is ignored for a
-                // Dock=Fill control — the list fills the mid row edge to
-                // edge (verified against the live reference).
+                // WinForms `listCommands.Margin=(4,5,4,5)` insets the
+                // Dock=Fill list inside the client area — the #f0f0f0 frame
+                // around the white list is a signature look of the original.
                 cmd-inset := Rectangle {
                     command-list := CommandList {
-                        x: 0px;
-                        y: 0px;
-                        width: parent.width;
-                        height: parent.height;
+                        x: 4px;
+                        y: 5px;
+                        width: parent.width - 8px;
+                        height: parent.height - 10px;
                         rows: root.command-rows;
                         current-index <=> root.command-current-index;
                         menu-modal: root.menu-open-index >= 0 || root.menu-kb;
@@ -795,13 +795,14 @@ export component MainWindow inherits Window {
                             }
                         }
                         context-menu-request(x, y) => {
-                            // List-local -> body coords: 24px MenuStrip +
-                            // palette rail 60px + toolbar 39px.
-                            root.context-menu-x = 60px + x;
+                            // List-local -> body coords: 35px MenuStrip +
+                            // palette rail 60px + the 4px/5px Margin inset
+                            // + toolbar 39px.
+                            root.context-menu-x = 64px + x;
                             root.context-menu-y =
-                                24px
+                                35px
                                 + (root.standard-toolbar-visible ? 39px : 0px)
-                                + y;
+                                + 5px + y;
                             root.context-menu-visible = true;
                         }
                         escape-request() => { root.context-menu-visible = false; }
@@ -811,7 +812,7 @@ export component MainWindow inherits Window {
         }
 
         // MenuStrip dropdown overlay (menuStrip1 popups): covers body
-        // below the strip (24px strip) so the titles
+        // below the strip (35px strip) so the titles
         // stay clickable for hover-switching; any outside press dismisses.
         if root.menu-open-index >= 0 : MenuDropOverlay {
             open-index <=> root.menu-open-index;
