@@ -603,6 +603,9 @@ pub struct AppState {
     undo: UndoEngine,
     file_path: Option<String>,
     dirty: bool,
+    /// `InitFileSystemWatcher` — armed on the last real `.mcr` path;
+    /// `New` leaves it running (C# quirk).
+    file_watch: Option<crate::file_watch::FileWatch>,
     /// Internal clipboard for cut/copy/paste — the C# uses the OS
     /// clipboard via `ClipboardHelper`; the app shell syncs this buffer
     /// with the real clipboard (engine clipboard fns need a host).
@@ -651,6 +654,7 @@ impl AppState {
             undo: UndoEngine::default(),
             file_path: None,
             dirty: false,
+            file_watch: None,
             clipboard_text: String::new(),
             recent_files: Vec::new(),
             persist_recent: false,
@@ -1509,7 +1513,8 @@ impl AppState {
                 // the engine collection's load path (eng-collection bead).
                 self.collection.add(cmd);
             }
-            self.file_path = Some(resolved);
+            self.file_path = Some(resolved.clone());
+            self.sync_file_watch(&resolved);
             self.dirty = false;
             self.undo.reset();
             self.clear_list_view_state();
@@ -1569,8 +1574,39 @@ impl AppState {
     pub fn save_file(&mut self, path: &str) -> io::Result<()> {
         std::fs::write(path, self.collection.to_lines())?;
         self.file_path = Some(path.to_string());
+        self.sync_file_watch(path);
+        // `EnableRaisingEvents = false` around the C# write — record the
+        // post-write mtime so the watcher drops its own save echo.
+        if let Some(w) = &self.file_watch {
+            w.note_self_write(std::path::Path::new(path));
+        }
         self.dirty = false;
         Ok(())
+    }
+
+    /// `InitFileSystemWatcher` — (re)arm on `path`; a watcher already on
+    /// the same file is kept. No-op for paths with no watchable parent.
+    fn sync_file_watch(&mut self, path: &str) {
+        let abs = std::fs::canonicalize(path)
+            .or_else(|_| std::path::absolute(path))
+            .unwrap_or_else(|_| std::path::PathBuf::from(path));
+        let current = self
+            .file_watch
+            .as_ref()
+            .map(|w| w.watched_path().to_path_buf());
+        if current.as_deref() == Some(abs.as_path()) {
+            return;
+        }
+        self.file_watch = crate::file_watch::FileWatch::watch(&abs);
+    }
+
+    /// Drain queued external-change events for the shell tick — each
+    /// becomes the C# `"Reload?"` prompt.
+    pub fn take_file_watch_events(&self) -> Vec<std::path::PathBuf> {
+        self.file_watch
+            .as_ref()
+            .map(|w| w.take_pending())
+            .unwrap_or_default()
     }
 
     /// Recent-files `AddRecent` — swap-to-front quirk via

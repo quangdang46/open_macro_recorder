@@ -608,6 +608,26 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 handle_show_me(req, &ctx, &win);
             }
 
+            // `.mcr` file watcher (`InitFileSystemWatcher`): each queued
+            // external change gets the C# "Reload?" Yes/No; Yes reloads
+            // the *current* file — "Untitled" after New no-ops like the
+            // C# `File.Exists("Untitled")` check.
+            for _changed in ctx.state.borrow().take_file_watch_events() {
+                let reload = rfd::MessageDialog::new()
+                    .set_title("Reload")
+                    .set_description("The macro was changed by another program. Reload?")
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    == rfd::MessageDialogResult::Yes;
+                if reload {
+                    let current = ctx.state.borrow().file_path().map(str::to_string);
+                    if let Some(path) = current {
+                        let _ = ctx.state.borrow_mut().open_file(&path);
+                    }
+                }
+                refresh.set(true);
+            }
+
             // Playback-host UI requests — real dialogs via dialog_shell.
             for req in recorder.take_ui_requests() {
                 dialog_shell::service_ui_request(&ctx, req);

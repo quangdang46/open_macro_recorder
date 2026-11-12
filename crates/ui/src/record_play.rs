@@ -44,8 +44,8 @@
 //!   belongs to the launcher bead; `host.unregister_hotkeys()` clears ALL
 //!   host hotkeys exactly like the C# `Host.UnregisterHotkeys`, so the
 //!   launcher must re-register on the next `state_listener` tick.
-//! - The `.mcr` file watcher (`InitFileSystemWatcher`) belongs to the
-//!   file-load bead.
+//! - The `.mcr` file watcher (`InitFileSystemWatcher`) lives in
+//!   `file_watch.rs` / `AppState::sync_file_watch`.
 //! - Recorded-command merge mutates the collection minimally (clear+add /
 //!   `insert_at`) instead of re-`add`ing existing commands, so PLAY MACRO
 //!   `#ext<N>` suffixes and the label map of untouched commands are not

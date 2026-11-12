@@ -114,6 +114,7 @@ pub mod dialogs_edit3;
 pub mod dialogs_edit4;
 pub mod dialogs_misc;
 pub mod edit_flow;
+pub mod file_watch;
 pub mod hotkey;
 pub mod insert_spec;
 pub mod launcher;
