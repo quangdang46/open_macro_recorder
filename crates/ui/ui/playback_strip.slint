@@ -1,15 +1,19 @@
 // PlaybackForm port — borderless topmost playback strip.
-// Source: reference-design/src/MacroRecorder.WinForms/PlaybackForm.cs (+ the
-// original reference PlaybackForm.InitializeComponent for designer values).
+// Source: reference MacroRecorder/MacroRecorder/PlaybackForm.cs
+// InitializeComponent + xplat PlaybackForm.cs.
 //
 // C# geometry: FormBorderStyle.None, TopMost, ShowInTaskbar=false,
-// ClientSize 547x44 -> Load sets Height = toolStrip1.Height (31), and
-// StatusText sets Width = toolStrip1.Width. toolStrip1 is a 345x31
-// non-docked ToolStrip at (0,0); its items (all 28px high, separators 6px):
+// WS_EX_NOACTIVATE (CreateParams), ClientSize 547x44 -> Load sets
+// Height = toolStrip1.Height (31) and every StatusText assignment sets
+// Width = toolStrip1.Width — the strip SHRINKS to the ToolStrip's
+// autosized content width (~345, GripStyle=Hidden so no grip column),
+// it is NOT the 547 designer client width. toolStrip1 items in order
+// (all 28px high, separators 6px, ~5px item margins):
 //   tbtnPlayPause 28x28 image-only (icon swaps pause/play), tbtnPlayStub
-//   28x28 HIDDEN, sep, tbtnAbort "Stop" 28x28, sep, tbtnExit "Close" 28x28,
-//   sep, playbackProgress 100x15 (Maximum=50), sep, lblStatus 55x28
-//   MiddleRight "Playing...", sep, lblPlayCount 12x28 "-" -> "N of M".
+//   28x28 HIDDEN (takes no space), sep, tbtnAbort "Stop" 28x28, sep,
+//   tbtnExit "Close" 28x28, sep, playbackProgress 100x15 (Maximum=50),
+//   sep, lblStatus 55x28 MiddleRight "Playing...", sep, lblPlayCount
+//   12x28 "-" -> "N of M".
 //
 // Position: Top = WorkingArea.Top, Left = WorkingArea.Left or
 // WorkingArea.Width - Width when Settings.PlayRecFormsOnTheRight —
@@ -18,12 +22,9 @@
 //
 // internal notes (Slint cannot express these):
 //  * No borderless/topmost/no-taskbar window flags — the runtime/winit
-//    layer decides window chrome; main.rs wiring may need platform code.
-//  * lblStatus is a fixed 55px label in C# (long status text clips or the
-//    bar auto-grows via Width = toolStrip1.Width). Here the status text is
-//    elastic and right-aligned so the full "Playing... X to abort, Y to
-//    pause" string stays readable; the right ~200px of the 547px window is
-//    the same empty chrome colour as the original.
+//    layer decides window chrome.
+//  * ToolStrip item margins are approximated by fixed gaps; the C#
+//    ToolStrip autosizes to content and the form tracks its width.
 //  * tbtnPlayStub (hidden placeholder that owns the "play" icon) is
 //    omitted — its image is used directly for the paused/finished state.
 //  * Tooltips carry the "(hotkey)" suffix the original appends to button
@@ -32,7 +33,7 @@
 //    green fill — close enough at 100x15.
 
 export component PlaybackStrip inherits Window {
-    width: 547px;
+    width: 345px;
     height: 31px;
     default-font-size: 11px;
     default-font-family: "Arial";
@@ -78,7 +79,7 @@ export component PlaybackStrip inherits Window {
     // (pause glyph) while running, play_tbtnPlayStub (play glyph) while
     // paused or finished — mirrors _pauseImg/_playImg swapping.
     btn-pause := Rectangle {
-        x: 3px;
+        x: 2px;
         y: (parent.height - 28px) / 2;
         width: 28px;
         height: 28px;
@@ -116,7 +117,7 @@ export component PlaybackStrip inherits Window {
 
     // toolStripSeparator1 — 6px slot, 1px centred line.
     sep-1 := Rectangle {
-        x: 31px;
+        x: 35px;
         width: 6px;
         height: parent.height;
         Rectangle {
@@ -129,7 +130,7 @@ export component PlaybackStrip inherits Window {
 
     // ---- tbtnAbort "Stop": 28x28 image-only ------------------------------
     btn-stop := Rectangle {
-        x: 37px;
+        x: 46px;
         y: (parent.height - 28px) / 2;
         width: 28px;
         height: 28px;
@@ -158,7 +159,7 @@ export component PlaybackStrip inherits Window {
 
     // toolStripSeparator5
     sep-2 := Rectangle {
-        x: 65px;
+        x: 79px;
         width: 6px;
         height: parent.height;
         Rectangle {
@@ -171,7 +172,7 @@ export component PlaybackStrip inherits Window {
 
     // ---- tbtnExit "Close": 28x28 image-only ------------------------------
     btn-exit := Rectangle {
-        x: 71px;
+        x: 90px;
         y: (parent.height - 28px) / 2;
         width: 28px;
         height: 28px;
@@ -200,7 +201,7 @@ export component PlaybackStrip inherits Window {
 
     // toolStripSeparator4
     sep-3 := Rectangle {
-        x: 99px;
+        x: 123px;
         width: 6px;
         height: parent.height;
         Rectangle {
@@ -213,7 +214,7 @@ export component PlaybackStrip inherits Window {
 
     // ---- playbackProgress: 100x15, Maximum=50 ----------------------------
     progress := Rectangle {
-        x: 105px;
+        x: 134px;
         y: (parent.height - 15px) / 2;
         width: 100px;
         height: 15px;
@@ -232,7 +233,7 @@ export component PlaybackStrip inherits Window {
 
     // toolStripSeparator6
     sep-4 := Rectangle {
-        x: 205px;
+        x: 239px;
         width: 6px;
         height: parent.height;
         Rectangle {
@@ -243,13 +244,11 @@ export component PlaybackStrip inherits Window {
         }
     }
 
-    // ---- lblStatus: MiddleRight aligned, elastic width -------------------
-    // (C# fixes it at 55px; we let it use the space up to the count
-    // separator so the full status/hotkey text is readable — see header).
+    // ---- lblStatus: 55x28 MiddleRight — clips long status text like C# ---
     status-label := Text {
-        x: 211px;
+        x: 250px;
         y: (parent.height - 12px) / 2;
-        width: sep-5.x - self.x - 4px;
+        width: 55px;
         text: root.status-text;
         color: #202020;
         horizontal-alignment: right;
@@ -258,7 +257,7 @@ export component PlaybackStrip inherits Window {
 
     // toolStripSeparator2
     sep-5 := Rectangle {
-        x: parent.width - 58px;
+        x: 310px;
         width: 6px;
         height: parent.height;
         Rectangle {
@@ -269,11 +268,11 @@ export component PlaybackStrip inherits Window {
         }
     }
 
-    // ---- lblPlayCount: "-" / "N" / "N of M" ------------------------------
+    // ---- lblPlayCount: 12x28 — "-" / "N" / "N of M" ----------------------
     count-label := Text {
-        x: parent.width - 48px;
+        x: 321px;
         y: (parent.height - 12px) / 2;
-        width: 44px;
+        width: 12px;
         text: root.play-count;
         color: #202020;
         overflow: elide;

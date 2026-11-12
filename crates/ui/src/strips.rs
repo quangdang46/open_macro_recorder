@@ -27,9 +27,10 @@ pub static CAPTION_MAXIMIZED: std::sync::atomic::AtomicBool =
 /// `playbackProgress.Maximum = 50` (PlaybackForm designer).
 pub const PLAYBACK_PROGRESS_MAX: i32 = 50;
 /// PlaybackForm: `ClientSize 547x44`, `Height = toolStrip1.Height` (31) on
-/// Load; `Width = toolStrip1.Width` on every StatusText set. The bead's
-/// verified effective size is 547x31.
-pub const PLAYBACK_STRIP_WIDTH: i32 = 547;
+/// Load; `Width = toolStrip1.Width` on every StatusText set — the strip
+/// tracks the ToolStrip's autosized content width (designer 345x31,
+/// GripStyle=Hidden), NOT the 547 designer client width.
+pub const PLAYBACK_STRIP_WIDTH: i32 = 345;
 pub const PLAYBACK_STRIP_HEIGHT: i32 = 31;
 /// RecordForm: `ClientSize 268x30`, then `Width = toolStrip1.Width` (282)
 /// and `Height = toolStrip1.Height` (31) on Load -> effective 282x31.
@@ -1110,8 +1111,8 @@ mod tests {
     fn playback_origin_left_and_right() {
         // wa: left=0, top=0, width=1920; not on right -> (0,0)
         assert_eq!(playback_strip_origin(0, 0, 1920, false), (0, 0));
-        // on right -> 1920 - 547 = 1373 (WorkingArea.Width basis)
-        assert_eq!(playback_strip_origin(0, 0, 1920, true), (1373, 0));
+        // on right -> 1920 - 345 = 1575 (WorkingArea.Width basis)
+        assert_eq!(playback_strip_origin(0, 0, 1920, true), (1575, 0));
         // non-zero working-area origin is preserved on the left side
         // (wa_left=30, wa_top=40 -> x=30, y=40)
         assert_eq!(playback_strip_origin(30, 40, 1880, false), (30, 40));
