@@ -746,6 +746,11 @@ fn refresh_window(window: &ui::MainWindow, state: &AppState) {
     window.set_is_admin(ms.is_admin);
     window.set_is_licensed(ms.is_licensed);
     window.set_file_path(ms.file_path.as_str().into());
+    // C# `MainForm` ctor: menu ShortcutKeys come from the configured
+    // Hotkey objects, so the labels track Tools > Bind hotkeys.
+    window.set_menu_hk_record(ms.hk_record.as_str().into());
+    window.set_menu_hk_play(ms.hk_play.as_str().into());
+    window.set_menu_hk_step(ms.hk_step.as_str().into());
     window.set_recent_files(slint::ModelRc::new(slint::VecModel::from(
         ms.recent_files
             .iter()

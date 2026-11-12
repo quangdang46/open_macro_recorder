@@ -48,6 +48,12 @@ export component MainWindow inherits Window {
     in property <bool> standard-toolbar-visible: true;
     in property <bool> insert-toolbar-visible: true;
     in property <bool> is-admin: false;      // hides "Restart as administrator"
+    // Actions menu hotkey labels — C# assigns ShortcutKeys from the
+    // configured Hotkey objects (_hkRecord/_hkPlay/_hkStepByStepPlay), so
+    // the text follows Tools > Bind hotkeys, not a fixed string.
+    in property <string> menu-hk-record: "";
+    in property <string> menu-hk-play: "";
+    in property <string> menu-hk-step: "";
     in property <bool> is-licensed: false;   // hides "Register..."
     // Recent files submenu (max 5, registry RecentFile1..5 order).
     in property <[string]> recent-files;
@@ -278,8 +284,8 @@ export component MainWindow inherits Window {
         ];
 
     in property <[MenuNode1]> menu-items-actions: [
-            { label: "RECORD", action: "actions.record", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/main_startRecordingToolStripMenuItem1.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
-            { label: "PLAY", action: "actions.play", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/main_platAllToolStripMenuItem.png"), enabled: root.has-commands, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
+            { label: "RECORD", action: "actions.record", shortcut: root.menu-hk-record, icon: @image-url("../../../assets/recorder/Icons/main_startRecordingToolStripMenuItem1.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
+            { label: "PLAY", action: "actions.play", shortcut: root.menu-hk-play, icon: @image-url("../../../assets/recorder/Icons/main_platAllToolStripMenuItem.png"), enabled: root.has-commands, checked: false, sep: false, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
             { label: "", action: "", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: true, kind: 0, visible: true, recent: false, children: [], sub-h: 0, sub-w: 0, },
             // EnableDisableButtons: recordSpecialToolStripMenuItem is
             // disabled together with the play specials on empty list.
@@ -293,7 +299,7 @@ export component MainWindow inherits Window {
                 { label: "Play selection", action: "actions.play.selection", shortcut: "Ctrl+F5", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "Play FROM cursor to the end", action: "actions.play.from-cursor", shortcut: "Shift+F5", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "Play TO cursor from the start", action: "actions.play.to-cursor", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
-                { label: "Play AT cursor and move to the next (step-by-step)", action: "actions.play.step", shortcut: "Ctrl+Alt+F10", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
+                { label: "Play AT cursor and move to the next (step-by-step)", action: "actions.play.step", shortcut: root.menu-hk-step, icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "Play all then start recording (append to existing)", action: "actions.play.play-then-record", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: root.has-commands, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
             ], sub-h: 182, sub-w: 614, },
         ];

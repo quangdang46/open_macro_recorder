@@ -742,6 +742,18 @@ impl AppState {
             is_licensed: self.is_licensed,
             recent_files: self.recent_files.clone(),
             file_path: self.file_path.clone().unwrap_or_default(),
+            hk_record: crate::hotkey::menu_label(
+                self.settings.record_key,
+                self.settings.record_key_mod.0,
+            ),
+            hk_play: crate::hotkey::menu_label(
+                self.settings.pause_play_key,
+                self.settings.pause_play_key_mod.0,
+            ),
+            hk_step: crate::hotkey::menu_label(
+                self.settings.step_by_step_play_key,
+                self.settings.step_by_step_play_key_mod.0,
+            ),
         }
     }
 
@@ -1991,6 +2003,11 @@ pub struct MenuState {
     pub recent_files: Vec<String>,
     /// `file-path` property — "" renders as "Untitled" in the title.
     pub file_path: String,
+    /// Actions menu shortcut labels — C# binds them to the configured
+    /// Hotkey objects (`_hkRecord`/`_hkPlay`/`_hkStepByStepPlay`).
+    pub hk_record: String,
+    pub hk_play: String,
+    pub hk_step: String,
 }
 
 /// Menu ids that pass through the `ConfirmDiscard` dirty gate — the C#

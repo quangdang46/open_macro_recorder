@@ -169,6 +169,16 @@ pub fn hotkey_string(vk_code: i32, modifiers: i32) -> String {
     format!("{}{}", prefix, key_name(vk_code))
 }
 
+/// Menu `ShortcutKeys` label: "" when the hotkey is empty (C# leaves
+/// `ShortcutKeys = Keys.None`, which renders no shortcut text).
+pub fn menu_label(vk_code: i32, modifiers: i32) -> String {
+    if is_empty(vk_code) {
+        String::new()
+    } else {
+        hotkey_string(vk_code, modifiers)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
