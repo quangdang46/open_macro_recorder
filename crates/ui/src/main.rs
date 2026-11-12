@@ -489,6 +489,127 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         });
     }
 
+    // Caption maximize/restore. `set_maximized(false)` on macOS zooms a
+    // borderless window back to a computed "standard" frame rather than
+    // the rect it had before maximizing, so the pre-maximize geometry is
+    // saved here and re-applied once the zoom settles.
+    {
+        let state = Rc::clone(&state);
+        let weak = window.as_weak();
+        let weak_restore = window.as_weak();
+        let restore_rect: Arc<Mutex<Option<(f32, f32, f32, f32)>>> =
+            Arc::new(Mutex::new(None));
+        let restore_rect_cb = Arc::clone(&restore_rect);
+        window.on_caption_maximize(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let w = win.window();
+            let apply_rect = |x: f32, y: f32, pw: f32, ph: f32, w: &slint::Window| {
+                let sf = w.scale_factor();
+                w.set_position(slint::PhysicalPosition::new(
+                    (x * sf) as i32,
+                    (y * sf) as i32,
+                ));
+                w.set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+                    pw, ph,
+                )));
+            };
+            if w.is_maximized() {
+                w.set_maximized(false);
+                // Prefer the rect saved at maximize time; when the window
+                // started maximized (StartMaximized/geometry restore)
+                // fall back to the persisted C# Window*/Width/Height.
+                let saved = restore_rect_cb
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .or_else(|| {
+                        let s = state.borrow().settings().clone();
+                        (s.window_width > 0 && s.window_height > 0).then(|| {
+                            (
+                                s.window_left as f32,
+                                s.window_top as f32,
+                                s.window_width as f32,
+                                s.window_height as f32,
+                            )
+                        })
+                    });
+                if let Some((x, y, pw, ph)) = saved {
+                    let weak_restore = weak_restore.clone();
+                    slint::Timer::single_shot(Duration::from_millis(300), move || {
+                        let Some(win) = weak_restore.upgrade() else { return };
+                        apply_rect(x, y, pw, ph, win.window());
+                    });
+                }
+            } else {
+                let pos = w.position();
+                let size = w.size();
+                let sf = w.scale_factor();
+                *restore_rect_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                    pos.x as f32 / sf,
+                    pos.y as f32 / sf,
+                    size.width as f32 / sf,
+                    size.height as f32 / sf,
+                ));
+                w.set_maximized(true);
+            }
+        });
+
+        // Caption drag — global cursor deltas drive `set_position`
+        // because the winit backend has no window-move primitive for
+        // undecorated windows. State: (cursor x, cursor y, win phys x,
+        // win phys y) captured on press; macOS cursor y grows upward
+        // so its delta is negated.
+        let drag_state: Arc<Mutex<Option<(f64, f64, i32, i32)>>> =
+            Arc::new(Mutex::new(None));
+        {
+            let drag_state = Arc::clone(&drag_state);
+            let weak_drag = window.as_weak();
+            window.on_caption_drag_down(move || {
+                let Some(win) = weak_drag.upgrade() else { return };
+                let w = win.window();
+                if w.is_maximized() {
+                    return;
+                }
+                let Some((mx, my)) = caption_cursor_pos() else { return };
+                let pos = w.position();
+                *drag_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((mx, my, pos.x, pos.y));
+            });
+        }
+        {
+            let drag_state = Arc::clone(&drag_state);
+            let weak_drag = window.as_weak();
+            window.on_caption_drag_tick(move || {
+                let guard = drag_state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some((mx0, my0, wx, wy)) = *guard else { return };
+                drop(guard);
+                let Some((mx, my)) = caption_cursor_pos() else { return };
+                let Some(win) = weak_drag.upgrade() else { return };
+                let w = win.window();
+                // macOS cursor coords are points (scale by sf); Windows
+                // GetCursorPos is already physical px.
+                #[cfg(target_os = "macos")]
+                let k = w.scale_factor() as f64;
+                #[cfg(not(target_os = "macos"))]
+                let k = 1.0;
+                #[cfg(target_os = "macos")]
+                let dy = -(my - my0);
+                #[cfg(not(target_os = "macos"))]
+                let dy = my - my0;
+                w.set_position(slint::PhysicalPosition::new(
+                    wx + ((mx - mx0) * k) as i32,
+                    wy + (dy * k) as i32,
+                ));
+            });
+        }
+        {
+            let drag_state = Arc::clone(&drag_state);
+            window.on_caption_drag_up(move || {
+                *drag_state.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            });
+        }
+    }
+
     // Right-click context menu — `"edit.*"` ids reuse the Edit-menu
     // handlers; insert_spec ids go through `insert-command`.
     {
@@ -990,18 +1111,42 @@ fn apply_startup_geometry(
     } else {
         700
     };
-    // C# Width/Height are the whole window; Slint `set_size` is the
-    // client area. Measured delta on macOS: outer = client + 32px tall.
-    const FRAME_HEIGHT: i32 = 32;
+    // With `no-frame` the Slint window IS the outer rect, so C#
+    // Width/Height map 1:1 onto `set_size` — no frame delta anymore.
     window.set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
         w as f32,
-        (h - FRAME_HEIGHT).max(100) as f32,
+        h as f32,
     )));
     let sf = window.scale_factor();
     window.set_position(slint::PhysicalPosition::new(
         (left as f32 * sf) as i32,
         (top as f32 * sf) as i32,
     ));
+}
+
+/// Global cursor position for caption dragging. macOS `NSEvent
+/// mouseLocation` is in Cocoa screen points (y grows upward);
+/// Windows `GetCursorPos` is in physical pixels (y grows downward) —
+/// callers normalize the y sign per platform.
+#[cfg(target_os = "macos")]
+fn caption_cursor_pos() -> Option<(f64, f64)> {
+    let p = objc2_app_kit::NSEvent::mouseLocation();
+    Some((p.x, p.y))
+}
+
+#[cfg(windows)]
+fn caption_cursor_pos() -> Option<(f64, f64)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT::default();
+    // SAFETY: `pt` is a valid out-pointer for the call's duration.
+    unsafe { GetCursorPos(&mut pt) };
+    Some((pt.x as f64, pt.y as f64))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn caption_cursor_pos() -> Option<(f64, f64)> {
+    None
 }
 
 /// `Settings.WindowTop`/`WindowLeft` getter: the stored value wins when

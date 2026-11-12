@@ -23,10 +23,16 @@ import { ContextMenu, ContextMenuItem } from "context_menu.slint";
 import { MenuStrip, MenuDropOverlay, MenuNode1 } from "menu_strip.slint";
 
 export component MainWindow inherits Window {
+    // C# MainForm uses the standard Windows caption (no custom chrome).
+    // `no-frame` + a drawn Win10-style titlebar is the closest 1:1 look
+    // available off Windows; `resize-border-width` keeps edge resize and
+    // `WindowMoveArea` keeps caption drag.
+    no-frame: true;
+    resize-border-width: 8px;
     preferred-width: 1476px;
-    preferred-height: 1172px;
+    preferred-height: 1172px + 32px; // + drawn caption height
     min-width: 1114px;
-    min-height: 816px;
+    min-height: 816px + 32px;
     default-font-size: 11px;
     // WinForms default face is Microsoft Sans Serif 8.25pt; Segoe UI only
     // on the two toolbar buttons (designer Font overrides).
@@ -406,6 +412,18 @@ export component MainWindow inherits Window {
     // (0=Up 1=Down 2=Left 3=Right 4=Enter 5=Esc 6=Alt 7=F10).
     callback menu-nav-key(int);
 
+    // Caption maximize/restore button — routed through Rust because
+    // winit's macOS zoom restores borderless windows to a wrong frame;
+    // Rust saves the pre-maximize rect and re-applies it on restore.
+    callback caption-maximize();
+
+    // Caption drag — the winit backend does not implement
+    // `WindowMoveArea`, so the caption TouchArea forwards press/move/up
+    // and Rust repositions the window from global cursor deltas.
+    callback caption-drag-down();
+    callback caption-drag-tick();
+    callback caption-drag-up();
+
     // Keyboard accelerators — the custom MenuStrip lost the native
     // MenuBar's ShortcutKeys handling, so menu shortcuts are rebound
     // here as KeyBindings. This FocusScope wraps the whole body so any
@@ -480,6 +498,142 @@ export component MainWindow inherits Window {
 
         col := VerticalLayout {
             spacing: 0px;
+
+            // ---------------- Windows caption (no-frame) --------------
+            // Win10-style titlebar: white bg, Segoe UI 12px title, 46x32
+            // min/max/close buttons (close hover #e81123). The C# form
+            // shows the OS caption, so this stands in for it off Windows.
+            caption := Rectangle {
+                height: 32px;
+                width: 100%;
+                background: #ffffff;
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    width: 100%;
+                    height: 1px;
+                    background: #e5e5e5;
+                }
+
+                cap-move := TouchArea {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width - 3 * 46px;
+                    height: 100%;
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            root.caption-drag-down();
+                        } else if (ev.kind == PointerEventKind.move) {
+                            root.caption-drag-tick();
+                        } else if (ev.kind == PointerEventKind.up
+                                   || ev.kind == PointerEventKind.cancel) {
+                            root.caption-drag-up();
+                        }
+                    }
+                }
+
+                Image {
+                    x: 8px;
+                    y: (parent.height - 16px) / 2;
+                    width: 16px;
+                    height: 16px;
+                    source: @image-url("../../../assets/recorder/Icons/app_icon.png");
+                }
+                cap-title := Text {
+                    x: 30px;
+                    y: (parent.height - 14px) / 2;
+                    width: parent.width - 30px - 3 * 46px - 8px;
+                    text: root.title;
+                    color: #1b1b1b;
+                    font-family: "Segoe UI";
+                    font-size: 12px;
+                    overflow: elide;
+                }
+
+                // Minimize — 46x32, 10x1 glyph.
+                cap-min := Rectangle {
+                    x: parent.width - 3 * 46px;
+                    width: 46px;
+                    height: 100%;
+                    background: min-touch.has-hover ? #e5e5e5 : transparent;
+                    Rectangle {
+                        x: (parent.width - 10px) / 2;
+                        y: (parent.height - 1px) / 2;
+                        width: 10px;
+                        height: 1px;
+                        background: #1b1b1b;
+                    }
+                    min-touch := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.minimized = true; }
+                    }
+                }
+
+                // Maximize / Restore — 46x32.
+                cap-max := Rectangle {
+                    x: parent.width - 2 * 46px;
+                    width: 46px;
+                    height: 100%;
+                    background: max-touch.has-hover ? #e5e5e5 : transparent;
+                    // Maximize glyph: 10x10 outline.
+                    if !root.maximized : Rectangle {
+                        x: (parent.width - 10px) / 2;
+                        y: (parent.height - 10px) / 2;
+                        width: 10px;
+                        height: 10px;
+                        border-width: 1px;
+                        border-color: #1b1b1b;
+                    }
+                    // Restore glyph: back square offset down-right, front
+                    // square filled white on top.
+                    if root.maximized : Rectangle {
+                        x: (parent.width - 10px) / 2 + 3px;
+                        y: (parent.height - 10px) / 2 + 3px;
+                        width: 10px;
+                        height: 10px;
+                        border-width: 1px;
+                        border-color: #1b1b1b;
+                    }
+                    if root.maximized : Rectangle {
+                        x: (parent.width - 10px) / 2;
+                        y: (parent.height - 10px) / 2;
+                        width: 10px;
+                        height: 10px;
+                        background: #ffffff;
+                        border-width: 1px;
+                        border-color: #1b1b1b;
+                    }
+                    max-touch := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.caption-maximize(); }
+                    }
+                }
+
+                // Close — 46x32, hover #e81123 + white glyph.
+                cap-close := Rectangle {
+                    x: parent.width - 46px;
+                    width: 46px;
+                    height: 100%;
+                    background: close-touch.has-hover ? #e81123 : transparent;
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "\u{2715}";
+                        color: close-touch.has-hover ? #ffffff : #1b1b1b;
+                        font-family: "Segoe UI";
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    close-touch := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        clicked => { root.close(); }
+                    }
+                }
+            }
 
             // ---------------- menu strip (menuStrip1, height 35) ------
             // Custom-drawn replacement for Slint's `MenuBar` — see
@@ -793,8 +947,8 @@ export component MainWindow inherits Window {
         }
 
         // MenuStrip dropdown overlay (menuStrip1 popups): covers body
-        // y=35..bottom so the strip titles stay clickable for
-        // hover-switching; any outside press dismisses the menu.
+        // below the strip (32px caption + 35px strip = 67) so the titles
+        // stay clickable for hover-switching; any outside press dismisses.
         if root.menu-open-index >= 0 : MenuDropOverlay {
             open-index <=> root.menu-open-index;
             menu-x: root.menu-open-x;

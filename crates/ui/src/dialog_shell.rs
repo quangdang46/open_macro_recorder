@@ -1901,12 +1901,10 @@ pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window) {
     let size = window.size();
     settings.window_left = (pos.x as f32 / sf) as i32;
     settings.window_top = (pos.y as f32 / sf) as i32;
-    // `size()`/`position()` are physical px including window chrome;
-    // C# `Width`/`Height` are the outer rect too, so the +32px frame
-    // delta used at apply time is added back for height.
-    const FRAME_HEIGHT: i32 = 32;
+    // With `no-frame` chrome `size()` is already the outer rect C#
+    // Width/Height describe — no frame delta to add back.
     settings.window_width = (size.width as f32 / sf) as i32;
-    settings.window_height = ((size.height as f32 / sf) as i32 + FRAME_HEIGHT).max(1);
+    settings.window_height = ((size.height as f32 / sf) as i32).max(1);
     settings.start_maximized = window.is_maximized();
     if let Err(e) = eng::save_settings(&settings) {
         eprintln!("openrecorder: cannot persist window geometry: {e}");
