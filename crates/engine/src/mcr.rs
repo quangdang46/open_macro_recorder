@@ -14,8 +14,9 @@
 //!   to [`parse_line`].
 //! * [`parse_multiline`] / [`parse_multiline_with`] — multiline-string port
 //!   (`ReadCommandsFromMultilineString`): `Split('\n')`, skip
-//!   `IsNullOrWhiteSpace`, `TrimEnd('\r')`, then [`parse_command_string`]
-//!   directly — **no delay-prefix handling** (verbatim C# behaviour).
+//!   `IsNullOrWhiteSpace`, raw segment into [`parse_command_string`]
+//!   directly — **no delay-prefix handling, no `TrimEnd('\r')`**
+//!   (verbatim C# behaviour).
 //! * [`parse_line`] — one raw line including the optional `<int> : ` delay
 //!   prefix; may produce 0, 1 or 2 commands (a synthesized `DELAY` plus the
 //!   real command).
@@ -447,6 +448,102 @@ pub fn parse_command_string_auto(
     .map(|p| p.command))
 }
 
+// ---------------------------------------------------------------------------
+// File decoding — C# `File.OpenText`/`StreamReader` semantics
+// ---------------------------------------------------------------------------
+
+/// Read a `.mcr` text file the way C# `File.OpenText` does: BOM sniffing
+/// (UTF-32 LE/BE, UTF-16 LE/BE, UTF-8 — UTF-32 first because `FF FE 00 00`
+/// prefixes the UTF-16LE BOM), then UTF-8 with U+FFFD replacement. Invalid
+/// bytes never fail the read; `Err` only on IO failure.
+pub fn read_text_csharp(path: &str) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(decode_stream_reader(&bytes))
+}
+
+fn decode_stream_reader(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+        return decode_utf32(&bytes[4..], true);
+    }
+    if bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+        return decode_utf32(&bytes[4..], false);
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return decode_utf16(&bytes[2..], true);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return decode_utf16(&bytes[2..], false);
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| {
+            if little_endian {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    let mut out = String::new();
+    for ch in char::decode_utf16(units) {
+        out.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    if bytes.len() % 2 == 1 {
+        out.push(char::REPLACEMENT_CHARACTER);
+    }
+    out
+}
+
+fn decode_utf32(bytes: &[u8], little_endian: bool) -> String {
+    let mut out = String::new();
+    for c in bytes.chunks_exact(4) {
+        let v = if little_endian {
+            u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+        } else {
+            u32::from_be_bytes([c[0], c[1], c[2], c[3]])
+        };
+        out.push(char::from_u32(v).unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    if bytes.len() % 4 != 0 {
+        out.push(char::REPLACEMENT_CHARACTER);
+    }
+    out
+}
+
+/// C# `StreamReader.ReadLine` line splitting: `\r\n`, lone `\r` and `\n`
+/// are all terminators (Rust `str::lines` only handles `\n`/`\r\n`).
+/// Empty segments between consecutive terminators are yielded so error
+/// line numbers match the physical line count.
+fn csharp_lines(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' || bytes[i] == b'\n' {
+            out.push(&text[start..i]);
+            if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 1;
+            }
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
+
 /// `ReadCommandsFromFile` port over in-memory text: skips `Trim() == ""`
 /// lines, applies the `<int> : ` delay prefix per line, and collects every
 /// parsed command. The first malformed line aborts with [`ParseError`]
@@ -485,7 +582,7 @@ pub fn parse_commands_detailed_with(
     factories: &[Box<dyn CommandParser>],
 ) -> Result<Vec<ParsedCommand>, ParseError> {
     let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
+    for (i, line) in csharp_lines(text).into_iter().enumerate() {
         let ctx = LineCtx {
             number: i + 1,
             raw: line,
@@ -513,7 +610,7 @@ pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
     crate::command_parsers::register_all();
     let factories = parsers().lock().expect("mcr parser registry poisoned");
     let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
+    for (i, line) in csharp_lines(text).into_iter().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
@@ -530,8 +627,10 @@ pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
 }
 
 /// `ReadCommandsFromMultilineString` port: `Split('\n')`, skip
-/// `IsNullOrWhiteSpace` segments, `TrimEnd('\r')`, then
-/// [`parse_command_string`] — **no `<int> : ` delay prefix** (verbatim C#).
+/// `IsNullOrWhiteSpace` segments, then
+/// [`parse_command_string`] — **no `<int> : ` delay prefix** and **no
+/// `TrimEnd('\r')`** (verbatim C#: the raw segment goes straight to
+/// `CreateFromCommandString`).
 /// Uses the global [`register_command_parser`] registry.
 pub fn parse_multiline(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
     crate::command_parsers::register_all();
@@ -550,12 +649,14 @@ pub fn parse_multiline_with(
 ) -> Result<Vec<ParsedCommand>, ParseError> {
     let mut out = Vec::new();
     for (i, segment) in text.split('\n').enumerate() {
-        // C# `IsNullOrWhiteSpace(text)` on the raw segment, then
-        // `TrimEnd('\r')` — the rest of the line stays untrimmed.
+        // C# `ReadCommandsFromMultilineString`: `IsNullOrWhiteSpace`
+        // segment check on the RAW segment — no `TrimEnd('\n')`/`'\r'`
+        // strip (a `\r` survives into `CreateFromCommandString` and fails
+        // the keyword switch, same as a garbage suffix).
         if segment.trim().is_empty() {
             continue;
         }
-        let line = segment.trim_end_matches('\r');
+        let line = segment;
         let ctx = LineCtx {
             number: i + 1,
             raw: line,
@@ -973,16 +1074,18 @@ mod tests {
     // -- multiline variant ----------------------------------------------------
 
     #[test]
-    fn multiline_has_no_delay_prefix_and_trims_cr() {
+    fn multiline_has_no_delay_prefix_and_keeps_cr() {
         let log = new_log();
         let f = std_factories(&log);
         // `100 : GOTO : x` stays a single unknown line (no prefix strip);
-        // `\r` is trimmed; `DELAY : 5` still parses as a field command.
+        // `\r` is NOT trimmed (C# `ReadCommandsFromMultilineString` passes
+        // the raw segment) — it survives into the last field; `DELAY : 5`
+        // still parses as a field command.
         let cmds = parse_multiline_with("100 : GOTO : x\nGOTO : y\r\nDELAY : 5\n", &f).unwrap();
         assert_eq!(cmds.len(), 2);
         assert_eq!(
             dump(&log),
-            vec!["fields:GOTO:GOTO|y", "fields:DELAY:DELAY|5"]
+            vec!["fields:GOTO:GOTO|y\r", "fields:DELAY:DELAY|5"]
         );
     }
 
@@ -990,7 +1093,8 @@ mod tests {
     fn multiline_skips_whitespace_segments() {
         let log = new_log();
         let f = std_factories(&log);
-        let cmds = parse_multiline_with("\n   \nENDIF\r\n", &f).unwrap();
+        // `\r` survives: `ENDIF\r` fails the bare-keyword switch like C#.
+        let cmds = parse_multiline_with("\n   \nENDIF\r\nENDIF\n", &f).unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(dump(&log), vec!["bare:ENDIF"]);
     }

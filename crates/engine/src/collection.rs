@@ -61,7 +61,9 @@ where
 {
     fn parse_file(&self, path: &str) -> Vec<SharedCommand> {
         // C# File.Exists gate + ReadLines; any IO error -> empty list.
-        match std::fs::read_to_string(path) {
+        // `read_text_csharp` mirrors `File.OpenText` BOM sniffing + UTF-8
+        // lossy decode — invalid bytes never fail the read.
+        match crate::mcr::read_text_csharp(path) {
             Ok(text) => (self.parse_commands)(&text),
             Err(_) => Vec::new(),
         }

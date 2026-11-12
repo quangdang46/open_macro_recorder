@@ -220,3 +220,73 @@ fn play_macro_marker_and_fixture_pair() {
     assert_eq!(pm.play_macro_file.as_deref(), Some("playmacro_child.mcr"));
     assert_eq!(names(&[pm.command.clone()]), vec!["PLAY MACRO".to_string()]);
 }
+
+// -- adversarial/edge-case parse fidelity (C# `ReadCommandsFromFile` quirks) --
+
+/// C# `StreamReader.ReadLine` treats lone `\r` as a line terminator —
+/// Rust `str::lines` does not. `DELAY : 1\rDELAY : 2` is TWO commands.
+#[test]
+fn lone_cr_splits_lines_like_readline() {
+    let cmds = mcr::parse_commands("DELAY : 1\rDELAY : 2\r\nDELAY : 3\n").unwrap();
+    assert_eq!(names(&cmds), vec!["DELAY".to_string(); 3]);
+}
+
+/// `File.OpenText` sniffs a UTF-16LE BOM and decodes accordingly.
+#[test]
+fn utf16le_bom_file_decodes() {
+    let dir = std::env::temp_dir().join(format!("mcr-u16-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("u16.mcr");
+    let mut bytes = vec![0xFF, 0xFE];
+    for u in "DELAY : 7\nTYPE TEXT : hi\n".encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    let text = mcr::read_text_csharp(path.to_str().unwrap()).unwrap();
+    assert_eq!(text, "DELAY : 7\nTYPE TEXT : hi\n");
+    let cmds = mcr::parse_commands(&text).unwrap();
+    assert_eq!(names(&cmds), vec!["DELAY".to_string(), "TYPE TEXT".to_string()]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Invalid UTF-8 bytes become U+FFFD (C# replacement fallback) instead of
+/// failing the whole read like `fs::read_to_string`.
+#[test]
+fn invalid_utf8_is_lossy_not_fatal() {
+    let dir = std::env::temp_dir().join(format!("mcr-bad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bad.mcr");
+    let mut bytes = b"DELAY : 7\nTYPE TEXT : a".to_vec();
+    bytes.push(0xE9); // Latin-1 é — invalid UTF-8 standalone
+    bytes.extend_from_slice(b"\nDELAY : 8\n");
+    std::fs::write(&path, &bytes).unwrap();
+    let text = mcr::read_text_csharp(path.to_str().unwrap()).unwrap();
+    let cmds = mcr::parse_commands(&text).unwrap();
+    assert_eq!(names(&cmds).len(), 3);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// C# `GetCodeByKey`: `IndexOf("KeyCode") > -1` → `int.Parse(Substring(7))`
+/// throws on malformed input — the whole file parse aborts.
+#[test]
+fn keyboard_keycode_malformed_aborts() {
+    assert!(mcr::parse_commands("Keyboard : KeyCodeX : KeyDown").is_err());
+    assert!(mcr::parse_commands("Keyboard : xKeyCode9 : KeyDown").is_err());
+    assert!(mcr::parse_commands("Keyboard : KeyCode99999999999 : KeyDown").is_err());
+    // `int.Parse` tolerates surrounding whitespace after Substring(7).
+    let ok = mcr::parse_commands("Keyboard : KeyCode 65 : KeyDown").unwrap();
+    assert_eq!(names(&ok), vec!["KEYBOARD".to_string()]);
+    // Unknown non-KeyCode names still fall back to the table (→ 0).
+    let unk = mcr::parse_commands("Keyboard : NoSuchKey : KeyDown").unwrap();
+    assert_eq!(names(&unk), vec!["KEYBOARD".to_string()]);
+}
+
+/// C# `FindImageCommand`/`IfImageCommand` ctors have no try/catch —
+/// `Convert.FromBase64String`/`Image.FromStream` throw, aborting the load.
+#[test]
+fn image_commands_reject_bad_payloads() {
+    assert!(mcr::parse_commands("FIND IMAGE : !!!not-base64!!! : 0").is_err());
+    // Valid base64, not an image.
+    assert!(mcr::parse_commands("FIND IMAGE : aGVsbG8gd29ybGQ= : 0").is_err());
+    assert!(mcr::parse_commands("IF IMAGE : aGVsbG8gd29ybGQ= : 0 : 0 : 0 : 0").is_err());
+}

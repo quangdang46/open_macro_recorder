@@ -42,6 +42,21 @@ fn fields<'a>(matched: MatchedLine<'a>) -> Result<(&'a str, Vec<&'a str>), Strin
     }
 }
 
+/// C# `KeyboardCommand.GetCodeByKey`: `key.IndexOf("KeyCode") > -1` →
+/// `int.Parse(key.Substring(7))` — contains-check anywhere, unconditional
+/// 7-char skip, `int.Parse` allows surrounding whitespace and throws on
+/// malformed/overflow input. Otherwise the key-name table, unknown → 0.
+fn key_code_strict(key: &str) -> Result<i32, String> {
+    if key.contains("KeyCode") {
+        let tail: String = key.chars().skip(7).collect();
+        return tail
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| format!("invalid key code `{key}`"));
+    }
+    Ok(vk_by_key_name(key))
+}
+
 /// `WAIT FOR`/`WAIT FOR PROCESS` shared tail: `<appear|disappear> : <ms> : <regex>`.
 ///
 /// C# (`MacroCommand.CreateFromCommandString`, reference
@@ -260,7 +275,7 @@ impl CommandParser for InputParser {
                 }
                 "Mouse" => mcr::shared_command(parse_mouse(&fields)?),
                 "Keyboard" => mcr::shared_command(KeyboardCommand {
-                    key_code: vk_by_key_name(field(&fields, 1)?),
+                    key_code: key_code_strict(field(&fields, 1)?)?,
                     key_event_type: KeyboardEventType::from_event_name(field(&fields, 2)?),
                 }),
                 "TYPE TEXT" => mcr::shared_command(TypeTextCommand {
@@ -536,7 +551,7 @@ impl CommandParser for IfParser {
             // `IF IMAGE : <b64> : <posMouse> : <similarity> : <notFound> :
             //  <L;T;W;H region>` — base64 payload passes through raw.
             "IF IMAGE" => {
-                let mut c = IfImageCommand::from_base64(field(&fields, 1)?);
+                let mut c = IfImageCommand::try_from_base64(field(&fields, 1)?)?;
                 c.position_mouse_to_img = flag_field(&fields, 2);
                 if let Some(s) = fields.get(3) {
                     c.similarity = parse_int(s)?;

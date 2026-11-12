@@ -610,7 +610,7 @@ impl Inner {
     /// the C# throw), then `add` each command so PLAY MACRO inlining and
     /// the LABEL map behave exactly like the collection ctor.
     fn load_collection(&self, path: &str) -> Result<MacroCommandsCollection, String> {
-        let text = std::fs::read_to_string(path)
+        let text = mcr::read_text_csharp(path)
             .map_err(|e| format!("cannot read macro '{path}': {e}"))?;
         let commands =
             mcr::parse_commands(&text).map_err(|e| format!("cannot parse macro '{path}': {e}"))?;

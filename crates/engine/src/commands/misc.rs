@@ -631,6 +631,23 @@ impl FindImageCommand {
             ..Self::default()
         }
     }
+
+    /// Parse-path variant: C# `FindImageCommand(string)` has **no**
+    /// try/catch — `Convert.FromBase64String` and `Image.FromStream` throw,
+    /// aborting the whole `.mcr` load. Surface that as `Err`.
+    pub fn try_from_base64(base64_image: &str) -> Result<Self, String> {
+        if base64_image.is_empty() {
+            return Ok(Self::default());
+        }
+        let bytes = crate::screen_match::decode_base64_payload(base64_image)
+            .ok_or_else(|| format!("invalid base64 image `{base64_image:.32}…`"))?;
+        image::load_from_memory(&bytes)
+            .map_err(|_| "image payload is not a decodable image".to_string())?;
+        Ok(Self {
+            image_bytes: Some(bytes),
+            ..Self::default()
+        })
+    }
 }
 
 impl MacroCommand for FindImageCommand {
@@ -884,7 +901,7 @@ impl CommandParser for MiscCommandParser {
                 })
             }
             "FIND IMAGE" => {
-                let mut c = FindImageCommand::from_base64(field(&fields, 1)?);
+                let mut c = FindImageCommand::try_from_base64(field(&fields, 1)?)?;
                 // Unguarded `array[2] == "1"` like FIND PIXEL.
                 c.foreground_window_only = field(&fields, 2)? == "1";
                 if fields.len() > 3 {

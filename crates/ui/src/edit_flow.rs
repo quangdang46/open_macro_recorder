@@ -1527,7 +1527,7 @@ impl AppState {
 
     fn load_file(&mut self, path: &str, insert: bool) -> FileOutcome {
         let resolved = resolve_path(path);
-        let Ok(text) = std::fs::read_to_string(&resolved) else {
+        let Ok(text) = mcr::read_text_csharp(&resolved) else {
             return FileOutcome::NotFound;
         };
         // C# AddRecent runs before parsing, right after the exists check.

@@ -635,6 +635,32 @@ impl IfImageCommand {
             search_region: None,
         }
     }
+
+    /// Parse-path variant: C# `IfImageCommand(string)` has **no** try/catch
+    /// — `Convert.FromBase64String`/`Image.FromStream` throw and abort the
+    /// `.mcr` load. Surface that as `Err`.
+    pub fn try_from_base64(base64_image: &str) -> Result<Self, String> {
+        if base64_image.is_empty() {
+            return Ok(Self {
+                image_bytes: None,
+                position_mouse_to_img: false,
+                similarity: 0,
+                not_found: false,
+                search_region: None,
+            });
+        }
+        let bytes = crate::screen_match::decode_base64_payload(base64_image)
+            .ok_or_else(|| format!("invalid base64 image `{base64_image:.32}…`"))?;
+        image::load_from_memory(&bytes)
+            .map_err(|_| "image payload is not a decodable image".to_string())?;
+        Ok(Self {
+            image_bytes: Some(bytes),
+            position_mouse_to_img: false,
+            similarity: 0,
+            not_found: false,
+            search_region: None,
+        })
+    }
 }
 
 impl MacroCommand for IfImageCommand {
