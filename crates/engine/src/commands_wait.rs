@@ -9,9 +9,9 @@ use std::sync::Arc;
 use rand::Rng;
 
 use crate::command::{
-    hotkey_string, is_integer, pause_execution, CommandContext, CommandKind, ItemColor,
-    MacroCommand, RepeatState,
+    is_integer, pause_execution, CommandContext, CommandKind, ItemColor, MacroCommand, RepeatState,
 };
+use crate::primitives::keys_representation;
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::HotkeyModifiers;
 
@@ -112,18 +112,10 @@ impl MacroCommand for RepeatCommand {
     }
 
     fn describe(&self) -> Vec<String> {
-        // C# shows RepeatCount; while a dynamic mode is active the count is
-        // resolved at runtime, so report the source instead.
-        let count = if self.prompt_number_repeats {
-            "prompt".to_string()
-        } else if self.clipboard_number_repeats {
-            "clipboard".to_string()
-        } else if self.random_number_repeats {
-            "random".to_string()
-        } else {
-            self.repeat_count.to_string()
-        };
-        vec!["REPEAT".to_string(), count]
+        // C# `FormatListItemInternal` always shows `RepeatCount`; the mode
+        // setters zero it, so dynamic modes display "0" until playback
+        // resolves the count (which mutates the same property).
+        vec!["REPEAT".to_string(), self.repeat_count.to_string()]
     }
 
     fn to_line(&self) -> String {
@@ -274,10 +266,12 @@ impl MacroCommand for WaitForUserCommand {
     }
 
     fn describe(&self) -> Vec<String> {
+        // C# calls `Hotkey.GetStringRepresentation` directly — no
+        // `Empty -> "(none)"` shortcut (unlike `Hotkey.ToString`).
         let hotkey = if self.wait_for_anything {
             "any".to_string()
         } else {
-            hotkey_string(self.key, self.modifiers)
+            keys_representation(self.key, self.modifiers)
         };
         vec![
             "WAIT FOR USER".to_string(),

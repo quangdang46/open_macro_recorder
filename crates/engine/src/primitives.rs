@@ -397,6 +397,186 @@ pub fn key_name_by_vk(vk: i32) -> String {
     name.to_string()
 }
 
+/// `Enum.GetName(typeof(Keys), vk)` — the `System.Windows.Forms.Keys`
+/// member name for a virtual-key code, used by `Hotkey.GetStringRepresentation`
+/// (WAIT FOR USER list column, playback-strip hotkey hints). This is a
+/// DIFFERENT table from `key_name_by_vk` (`GetKeyByCode`): e.g. VK 33 is
+/// `"Prior"` here but `"PageUP"` there, VK 91 is `"LWin"` vs `"LWindows"`,
+/// VK 16/17/18 are `"ShiftKey"`/`"ControlKey"`/`"Menu"`. `None` = no
+/// `Keys` member (C# `GetName` returns null).
+pub fn keys_enum_name(vk: i32) -> Option<&'static str> {
+    let name = match vk {
+        0 => "None",
+        1 => "LButton",
+        2 => "RButton",
+        3 => "Cancel",
+        4 => "MButton",
+        5 => "XButton1",
+        6 => "XButton2",
+        8 => "Back",
+        9 => "Tab",
+        10 => "LineFeed",
+        12 => "Clear",
+        13 => "Return",
+        16 => "ShiftKey",
+        17 => "ControlKey",
+        18 => "Menu",
+        19 => "Pause",
+        20 => "Capital",
+        21 => "Kana",
+        23 => "Junja",
+        24 => "Final",
+        25 => "Kanji",
+        27 => "Escape",
+        28 => "ImeConvert",
+        29 => "ImeNonconvert",
+        30 => "ImeAccept",
+        31 => "ImeModeChange",
+        32 => "Space",
+        33 => "Prior",
+        34 => "Next",
+        35 => "End",
+        36 => "Home",
+        37 => "Left",
+        38 => "Up",
+        39 => "Right",
+        40 => "Down",
+        41 => "Select",
+        42 => "Print",
+        43 => "Execute",
+        44 => "Snapshot",
+        45 => "Insert",
+        46 => "Delete",
+        47 => "Help",
+        48..=57 => return Some(match vk {
+            48 => "D0",
+            49 => "D1",
+            50 => "D2",
+            51 => "D3",
+            52 => "D4",
+            53 => "D5",
+            54 => "D6",
+            55 => "D7",
+            56 => "D8",
+            _ => "D9",
+        }),
+        65..=90 => {
+            // Keys.A..Keys.Z are the uppercase ASCII letters.
+            return Some(match vk {
+                65 => "A", 66 => "B", 67 => "C", 68 => "D", 69 => "E",
+                70 => "F", 71 => "G", 72 => "H", 73 => "I", 74 => "J",
+                75 => "K", 76 => "L", 77 => "M", 78 => "N", 79 => "O",
+                80 => "P", 81 => "Q", 82 => "R", 83 => "S", 84 => "T",
+                85 => "U", 86 => "V", 87 => "W", 88 => "X", 89 => "Y",
+                _ => "Z",
+            });
+        }
+        91 => "LWin",
+        92 => "RWin",
+        93 => "Apps",
+        95 => "Sleep",
+        96..=105 => {
+            return Some(match vk {
+                96 => "NumPad0", 97 => "NumPad1", 98 => "NumPad2",
+                99 => "NumPad3", 100 => "NumPad4", 101 => "NumPad5",
+                102 => "NumPad6", 103 => "NumPad7", 104 => "NumPad8",
+                _ => "NumPad9",
+            });
+        }
+        106 => "Multiply",
+        107 => "Add",
+        108 => "Separator",
+        109 => "Subtract",
+        110 => "Decimal",
+        111 => "Divide",
+        112..=135 => {
+            // F1..F24 contiguous.
+            return Some(match vk {
+                112 => "F1", 113 => "F2", 114 => "F3", 115 => "F4",
+                116 => "F5", 117 => "F6", 118 => "F7", 119 => "F8",
+                120 => "F9", 121 => "F10", 122 => "F11", 123 => "F12",
+                124 => "F13", 125 => "F14", 126 => "F15", 127 => "F16",
+                128 => "F17", 129 => "F18", 130 => "F19", 131 => "F20",
+                132 => "F21", 133 => "F22", 134 => "F23",
+                _ => "F24",
+            });
+        }
+        144 => "NumLock",
+        145 => "Scroll",
+        160 => "LShiftKey",
+        161 => "RShiftKey",
+        162 => "LControlKey",
+        163 => "RControlKey",
+        164 => "LMenu",
+        165 => "RMenu",
+        166 => "BrowserBack",
+        167 => "BrowserForward",
+        168 => "BrowserRefresh",
+        169 => "BrowserStop",
+        170 => "BrowserSearch",
+        171 => "BrowserFavorites",
+        172 => "BrowserHome",
+        173 => "VolumeMute",
+        174 => "VolumeDown",
+        175 => "VolumeUp",
+        176 => "MediaNextTrack",
+        177 => "MediaPreviousTrack",
+        178 => "MediaStop",
+        179 => "MediaPlayPause",
+        180 => "LaunchMail",
+        181 => "SelectMedia",
+        182 => "LaunchApplication1",
+        183 => "LaunchApplication2",
+        186 => "Oem1",
+        187 => "OemPlus",
+        188 => "OemComma",
+        189 => "OemMinus",
+        190 => "OemPeriod",
+        191 => "Oem2",
+        192 => "Oem3",
+        219 => "Oem4",
+        220 => "Oem5",
+        221 => "Oem6",
+        222 => "Oem7",
+        226 => "Oem102",
+        231 => "Packet",
+        246 => "Attn",
+        247 => "Crsel",
+        248 => "Exsel",
+        249 => "EraseEof",
+        250 => "Play",
+        251 => "Zoom",
+        _ => return None,
+    };
+    Some(name)
+}
+
+/// Port of `Hotkey.GetStringRepresentation(keyCode, modifiers)` —
+/// `Enum.GetName(Keys)` + `Substring(1)` for `keyCode <= Keys.D9` (57)
+/// + `Shift+`/`Ctrl+`/`Alt+`/`Windows+` prefixes in that order. Unlike
+/// [`hotkey_string`] there is NO `Empty -> "(none)"` shortcut: callers
+/// like `WaitForUserCommand.FormatListItemInternal` invoke this directly.
+pub fn keys_representation(vk: i32, mods: HotkeyModifiers) -> String {
+    let mut name = keys_enum_name(vk).unwrap_or("").to_string();
+    if vk <= 57 && !name.is_empty() {
+        name = name.chars().skip(1).collect();
+    }
+    let mut s = String::new();
+    if mods.contains(HotkeyModifiers::SHIFT) {
+        s += "Shift+";
+    }
+    if mods.contains(HotkeyModifiers::CONTROL) {
+        s += "Ctrl+";
+    }
+    if mods.contains(HotkeyModifiers::ALT) {
+        s += "Alt+";
+    }
+    if mods.contains(HotkeyModifiers::WIN) {
+        s += "Windows+";
+    }
+    s + &name
+}
+
 /// Port of `KeyboardCommand.GetCodeByKey` — inverse of `key_name_by_vk`,
 /// including the `"KeyCode<n>"` escape and the Return/Enter and
 /// Prior/PageUP / Next/PageDOWN aliases. Unknown names return 0.

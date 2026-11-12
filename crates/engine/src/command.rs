@@ -6,7 +6,7 @@ use rand::Rng;
 
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::{
-    key_name_by_vk, ClipboardCompareType, CoordinatesMode, HotkeyModifiers, KeyboardEventType,
+    keys_representation, ClipboardCompareType, CoordinatesMode, HotkeyModifiers, KeyboardEventType,
     MouseEventCodes, Rect,
 };
 use crate::settings::Settings;
@@ -598,32 +598,17 @@ pub fn send_control_v(ctx: &mut CommandContext) {
     ctx.host.send_key(mod_vk, KeyboardEventType::KeyUp);
 }
 
-/// Port of `MacroCommand.HotkeyString`: `"(none)"` or mods + key name.
+/// Port of `Hotkey.ToString()`/`GetStringRepresentation`: `"(none)"` when
+/// the hotkey is empty (keyCode == 0), else `keys_representation` — the
+/// `Enum.GetName(Keys)` table, NOT `key_name_by_vk` (`GetKeyByCode`).
 /// Original quirk kept verbatim: `vk <= 57` gets `Substring(1)` applied to
 /// the key name (so `D0` -> `"0"`, but also `Back` -> `"ack"`, `Menu` ->
-/// `"enue"` — faithful bug).
+/// `"enu"` — faithful bug).
 pub fn hotkey_string(vk: i32, mods: HotkeyModifiers) -> String {
     if vk == 0 {
         return "(none)".to_string();
     }
-    let mut name = key_name_by_vk(vk);
-    if vk <= 57 && !name.is_empty() {
-        name = name.chars().skip(1).collect();
-    }
-    let mut s = String::new();
-    if mods.contains(HotkeyModifiers::SHIFT) {
-        s += "Shift+";
-    }
-    if mods.contains(HotkeyModifiers::CONTROL) {
-        s += "Ctrl+";
-    }
-    if mods.contains(HotkeyModifiers::ALT) {
-        s += "Alt+";
-    }
-    if mods.contains(HotkeyModifiers::WIN) {
-        s += "Windows+";
-    }
-    s + &name
+    keys_representation(vk, mods)
 }
 
 /// Port of `Ext.Like` — unanchored, case-insensitive wildcard match where
@@ -725,6 +710,7 @@ pub fn pause_execution(milliseconds: i32, randomize_ms: i32, playback: Option<&d
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::primitives::key_name_by_vk;
     use crate::primitives::vk_by_key_name;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -772,15 +758,15 @@ mod tests {
             hotkey_string(88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL),
             "Ctrl+Alt+X"
         );
-        assert_eq!(hotkey_string(91, HotkeyModifiers::WIN), "Windows+LWindows");
+        assert_eq!(hotkey_string(91, HotkeyModifiers::WIN), "Windows+LWin");
         assert_eq!(hotkey_string(121, HotkeyModifiers::NONE), "F10");
     }
 
     #[test]
     fn hotkey_string_vk_le_57_strips_first_char() {
-        // Quirk: D0 -> "0", PageUP -> "ageUP", Menu -> "enu", Space -> "pace".
+        // Quirk: D0 -> "0", Prior -> "rior", Menu -> "enu", Space -> "pace".
         assert_eq!(hotkey_string(48, HotkeyModifiers::NONE), "0");
-        assert_eq!(hotkey_string(33, HotkeyModifiers::NONE), "ageUP");
+        assert_eq!(hotkey_string(33, HotkeyModifiers::NONE), "rior");
         assert_eq!(hotkey_string(18, HotkeyModifiers::NONE), "enu");
         assert_eq!(hotkey_string(32, HotkeyModifiers::NONE), "pace");
     }
