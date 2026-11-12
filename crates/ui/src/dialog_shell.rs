@@ -1034,8 +1034,8 @@ fn launch_hotkey_launcher(ctx: &ShellCtx) {
 
 /// `file.compile-exe` — C# `CompileToEXE` (`MainForm.cs:1128`):
 /// SaveFileDialog (DefaultExt `exe`, filter `"EXE files|*.exe"`),
-/// trial-cap reminder when unlicensed (>30 commands — always, the port
-/// has no licence check), then `"Build successful"`/`"Build complete"`.
+/// trial-cap reminder when unlicensed (>30 commands), then
+/// `"Build successful"`/`"Build complete"`.
 fn compile_to_exe(ctx: &ShellCtx) {
     let Some(output) = rfd::FileDialog::new()
         .add_filter("EXE files", &["exe"])
@@ -1043,17 +1043,31 @@ fn compile_to_exe(ctx: &ShellCtx) {
     else {
         return; // Cancel — C# `fileName == ""` returns silently.
     };
+    // `saveFileDialog1.DefaultExt = "exe"` — WinForms appends it when the
+    // typed name has no extension; rfd does not.
+    let output = if output.extension().is_none() {
+        let mut name = output
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new(""))
+            .to_os_string();
+        name.push(".exe");
+        output.with_file_name(name)
+    } else {
+        output
+    };
 
-    let (commands, compile_settings) = {
+    let (commands, compile_settings, licensed) = {
         let state = ctx.state.borrow();
         (
             state.collection().commands().to_vec(),
             eng::CompiledExeSettings::from(state.settings()),
+            state.is_licensed,
         )
     };
 
-    // C# shows the "Reminder" box before writing when the trial cap bites.
-    if commands.len() > app::TRIAL_COMMAND_LIMIT {
+    // C# `num > 30 && verifyResult != OK` — the reminder only shows for
+    // unlicensed builds over the cap.
+    if !licensed && commands.len() > app::TRIAL_COMMAND_LIMIT {
         rfd::MessageDialog::new()
             .set_title("Reminder")
             .set_description(app::TRIAL_LIMIT_MESSAGE)
@@ -1064,7 +1078,7 @@ fn compile_to_exe(ctx: &ShellCtx) {
         notify_user("cannot find `openrecorder-run` next to this executable");
         return;
     };
-    match app::compile_commands(&commands, &output, &runner, &compile_settings) {
+    match app::compile_commands(&commands, &output, &runner, &compile_settings, licensed) {
         Ok(_) => {
             rfd::MessageDialog::new()
                 .set_title("Build complete")

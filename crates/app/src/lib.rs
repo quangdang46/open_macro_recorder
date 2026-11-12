@@ -142,20 +142,25 @@ pub fn compile_macro(
     let text = std::fs::read_to_string(input)
         .with_context(|| format!("cannot read {}", input.display()))?;
     let commands = parse_commands_tolerant(&text);
-    compile_commands(&commands, output, runner_template, settings)
+    // Standalone CLI compile has no licence state — the trial cap applies.
+    compile_commands(&commands, output, runner_template, settings, false)
 }
 
 /// [`compile_macro`] for an already-parsed command list — the UI
 /// `file.compile-exe` path compiles the live document collection
 /// without round-tripping through a temp `.mcr`.
+///
+/// `licensed` mirrors the C# `verifyResult != VerifyResult.OK` gate:
+/// the 30-command cap and reminder only apply to unlicensed builds.
 pub fn compile_commands(
     commands: &[eng::SharedCommand],
     output: &Path,
     runner_template: &Path,
     settings: &eng::CompiledExeSettings,
+    licensed: bool,
 ) -> Result<CompileReport> {
     let total_commands = commands.len();
-    let truncated = total_commands > TRIAL_COMMAND_LIMIT;
+    let truncated = !licensed && total_commands > TRIAL_COMMAND_LIMIT;
     let compiled = if truncated {
         &commands[..TRIAL_COMMAND_LIMIT]
     } else {
