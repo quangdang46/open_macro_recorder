@@ -589,6 +589,19 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     };
     let _timers = (sched_timer, tick);
 
+    // `preferred-width/height` alone opens at min-width under winit —
+    // resize once the window is realised. MainForm `ClientSize =
+    // 1476x1172` (`MainForm.cs:4086`); `set_size` excludes the frame, so
+    // the outer bounds land on the original 1476x1204.
+    let win_weak = window.as_weak();
+    slint::Timer::single_shot(std::time::Duration::from_millis(120), move || {
+        if let Some(w) = win_weak.upgrade() {
+            w.window().set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+                1476.0, 1172.0,
+            )));
+        }
+    });
+
     match window.run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

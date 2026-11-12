@@ -2,10 +2,9 @@
 // (RECORD caret, PLAY caret). The WinForms `ToolStripDropDownButton` popups
 // are flat lists of `ToolStripMenuItem`s; `MenuRow` mirrors that.
 //
-// NOTE: the application `MenuBar` itself cannot live in this file — Slint
-// only allows `MenuBar` as a direct child of `Window`, so the seven menus
-// (File/Edit/View/Insert/Actions/Tools/Help) are declared inline in
-// `main_window.slint`.
+// NOTE: the application menu strip itself cannot live in this file — it
+// is a custom-drawn 35px `MenuStrip` + `MenuDropOverlay` in
+// `menu_strip.slint` (the Slint `MenuBar` it replaced rendered ~44px).
 
 // One dropdown row. `shortcut` is displayed right-aligned in grey, matching
 // the WinForms shortcut column (e.g. "Ctrl+Shift+F5").
