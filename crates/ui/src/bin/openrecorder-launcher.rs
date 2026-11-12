@@ -35,6 +35,7 @@ use openrecorder_ui::launcher_dialogs::{
     self, commit_edit, commit_settings, settings_draft_from_form,
 };
 use openrecorder_ui::launcher_runtime::LauncherRuntime;
+use openrecorder_ui::strips::{self, PlaybackStripState};
 #[cfg(any(windows, target_os = "macos"))]
 use openrecorder_ui::tray::TrayEvent;
 use openrecorder_ui::{LauncherEditHotkeyForm, LauncherRow, LauncherSettingsForm, LauncherWindow};
@@ -82,6 +83,11 @@ struct LauncherState {
     anchor: Option<usize>,
     /// Last seen `(entries.len(), playing_index)` for tick diffing.
     last_signature: (usize, Option<usize>),
+    /// `PlaybackStripState` last pushed to the strip (C# `PlaybackForm`
+    /// fields — updated from engine events each tick).
+    playback_state: PlaybackStripState,
+    /// Whether the strip window is currently shown.
+    playback_strip_shown: bool,
 }
 
 impl LauncherState {
@@ -96,6 +102,11 @@ impl LauncherState {
             selection: BTreeSet::new(),
             anchor: None,
             last_signature: (len, playing),
+            playback_state: PlaybackStripState {
+                visible: false,
+                ..PlaybackStripState::default()
+            },
+            playback_strip_shown: false,
         }
     }
 
@@ -219,6 +230,39 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     });
 
     let state = Rc::new(RefCell::new(LauncherState::new(runtime)));
+
+    // ---- playback strip (PlaybackForm port) -------------------------------
+    // The launcher's `Replay` shows the same borderless top-most strip the
+    // recorder uses; engine events are marshalled onto the tick below.
+    let playback_strip = match openrecorder_ui::PlaybackStrip::new() {
+        Ok(strip) => {
+            let s = state.borrow().runtime.engine_settings();
+            let (pause_tip, stop_tip) =
+                strips::playback_button_tips(&s);
+            strip.set_pause_tip(pause_tip.into());
+            strip.set_stop_tip(stop_tip.into());
+            {
+                let runtime = state.borrow().runtime.clone();
+                strip.on_pause_resume(move || runtime.play_pause_toggle());
+            }
+            {
+                let runtime = state.borrow().runtime.clone();
+                strip.on_stop(move || runtime.play_stop());
+            }
+            {
+                let runtime = state.borrow().runtime.clone();
+                strip.on_close_strip(move || runtime.playback_strip_close());
+            }
+            strips::install_strip_chrome(&strip);
+            let _ = strip.hide();
+            Some(strip)
+        }
+        Err(e) => {
+            eprintln!("openrecorder-launcher: cannot create playback strip: {e}");
+            None
+        }
+    };
+    let playback_strip_weak = playback_strip.as_ref().map(|s| s.as_weak());
 
     // ---- shared actions ------------------------------------------------------
     fn show_window(window: &LauncherWindow, tray: &TraySlot) {
@@ -428,6 +472,61 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             // Playing-state / entry-count diff -> row tint refresh.
             if state.borrow().needs_refresh() {
                 state.borrow_mut().refresh_rows(&win);
+            }
+
+            // PlaybackForm strip: drain engine events into
+            // `PlaybackStripState`, then show/hide + push on change —
+            // same 50 ms marshalling point as `main.rs`.
+            {
+                let mut st = state.borrow_mut();
+                for event in st.runtime.drain_playback_events() {
+                    let env = st.runtime.playback_env();
+                    st.playback_state.apply_event(&event, &env);
+                }
+                // `AutoCloseAfterPlayback = true` (MacroHotkey.cs:119) —
+                // `playback_strip_visible` already returns false once
+                // `playing` flips, so the strip hides on Finished.
+                let want = st.runtime.playback_strip_visible();
+                if want != st.playback_strip_shown {
+                    let starting = want && !st.playback_strip_shown;
+                    st.playback_strip_shown = want;
+                    if starting {
+                        // C# `PlaybackForm.NotifyStarted` on `Replay`.
+                        let env = st.runtime.playback_env();
+                        let play_status = st.runtime.play_status();
+                        st.playback_state
+                            .notify_started(&play_status, env.hide_play_wnd);
+                    }
+                    st.playback_state.visible = want;
+                    if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                        if want {
+                            let (x, y) = strips::playback_strip_origin(
+                                0,
+                                0,
+                                st.runtime.screen_width(),
+                                st.runtime.play_rec_forms_on_the_right(),
+                            );
+                            strip.window().set_position(slint::PhysicalPosition::new(x, y));
+                            let _ = strip.show();
+                            strips::install_strip_chrome(&strip);
+                        } else {
+                            let _ = strip.hide();
+                        }
+                    }
+                }
+                if want {
+                    if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                        let s = &st.playback_state;
+                        strip.set_status_text(s.status_text.as_str().into());
+                        strip.set_progress_value(s.progress_value);
+                        strip.set_play_count(s.play_count.as_str().into());
+                        strip.set_paused(s.paused);
+                        strip.set_finished(s.finished);
+                        strip.set_pause_enabled(s.pause_enabled);
+                        strip.set_abort_enabled(s.abort_enabled);
+                        strip.set_exit_enabled(s.exit_enabled);
+                    }
+                }
             }
         });
         // `run_event_loop` (not `ComponentHandle::run`) so the window can

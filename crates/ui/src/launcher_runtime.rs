@@ -21,7 +21,10 @@
 //! playback-form work), so this runtime uses
 //! [`backends::create_playback_host`] — `MacOsPlaybackHost` on macOS,
 //! `HeadlessHost` elsewhere — and loads commands straight into
-//! `PlaybackEngine` (no visible playback window until that bead lands).
+//! `PlaybackEngine` — the visible `PlaybackForm` strip is driven by the
+//! launcher binary from [`LauncherRuntime::drain_playback_events`] /
+//! [`playback_env`] / [`playback_strip_visible`] (same
+//! `PlaybackStripState` glue as the recorder's `main.rs`).
 //!
 //! Single instance: [`try_acquire_instance`] takes the launcher mutex
 //! equivalent (`InstanceKind::Launcher` -> `{41758B52-...}` lock file);
@@ -82,6 +85,9 @@ struct Inner {
     on_message: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     on_show: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     on_exit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Engine events queued for the UI thread (the PlaybackForm strip
+    /// consumes them like `RecorderApp::on_playback_event` does).
+    playback_events: Mutex<Vec<PlaybackEvent>>,
 }
 
 impl Inner {
@@ -144,6 +150,7 @@ impl LauncherRuntime {
             on_message: Mutex::new(None),
             on_show: Mutex::new(None),
             on_exit: Mutex::new(None),
+            playback_events: Mutex::new(Vec::new()),
         });
         *inner.me.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&inner);
 
@@ -155,6 +162,18 @@ impl LauncherRuntime {
                 if let Some(inner) = weak.upgrade() {
                     inner.playback_finished();
                 }
+            }
+        });
+        // Queue every event for the strip UI (Finished is consumed by the
+        // handler above AND forwarded so the strip can flip to "Stopped.").
+        let weak = Arc::downgrade(&inner);
+        inner.engine.add_event_handler(move |event| {
+            if let Some(inner) = weak.upgrade() {
+                inner
+                    .playback_events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(event);
             }
         });
         Self { inner }
@@ -320,6 +339,83 @@ impl LauncherRuntime {
 
     pub fn is_playing(&self) -> bool {
         self.inner.playing.load(Ordering::SeqCst)
+    }
+
+    // ---------------- playback strip (PlaybackForm port) -------------------
+
+    /// Drain queued engine events for the strip UI thread.
+    pub fn drain_playback_events(&self) -> Vec<PlaybackEvent> {
+        std::mem::take(
+            &mut *self
+                .inner
+                .playback_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// `PlaybackForm.NotifyStarted` status text (`engine.play_status()`).
+    pub fn play_status(&self) -> String {
+        self.inner.engine.play_status()
+    }
+
+    /// `tbtnPlayPause_Click` -> `PauseResumePlayback`.
+    pub fn play_pause_toggle(&self) {
+        self.inner.engine.pause_resume();
+    }
+
+    /// `tbtnAbort_Click` / abort hotkey -> `StopPlayback`.
+    pub fn play_stop(&self) {
+        self.inner.engine.stop();
+    }
+
+    /// `tbtnExit_Click` -> `Close()` — the C# form closing runs
+    /// `FormClosing` (hotkey unregister + PlaybackFinished ->
+    /// RegisterAllHotkeys). Stop first so a running playback ends the
+    /// same way; `playback_finished` re-arms the launcher hotkeys.
+    pub fn playback_strip_close(&self) {
+        self.inner.engine.stop();
+    }
+
+    /// [`crate::strips::StripEnv`] snapshot for `PlaybackStripState`.
+    pub fn playback_env(&self) -> crate::strips::StripEnv {
+        let s = self.inner.engine.settings();
+        crate::strips::StripEnv {
+            number_of_playbacks: s.number_of_playbacks,
+            playback_count: self.inner.engine.playback_count(),
+            is_paused: self.inner.engine.is_paused(),
+            is_stopped: self.inner.engine.is_stopped(),
+            hide_play_wnd: s.hide_play_wnd,
+        }
+    }
+
+    /// Whether the strip should be visible right now — the C#
+    /// `PlaybackForm.Visible` rules folded into one predicate:
+    /// hidden while running under `HidePlayWnd`, always visible when
+    /// paused/stopped (StopPlayback forces `Visible = true`).
+    pub fn playback_strip_visible(&self) -> bool {
+        if !self.inner.playing.load(Ordering::SeqCst) {
+            return false;
+        }
+        let env = self.playback_env();
+        env.is_paused || env.is_stopped || !env.hide_play_wnd
+    }
+
+    /// `Settings.PlayRecFormsOnTheRight` for strip positioning.
+    pub fn play_rec_forms_on_the_right(&self) -> bool {
+        self.inner.engine.settings().play_rec_forms_on_the_right
+    }
+
+    /// Engine `Settings` snapshot (strip tips, `PlayRecFormsOnTheRight`).
+    pub fn engine_settings(&self) -> Settings {
+        self.inner.engine.settings()
+    }
+
+    /// Full screen width — `playback_strip_origin`'s width basis
+    /// (`PlatformHost` exposes no working-area rect; same approximation
+    /// as the recorder's strip in `main.rs`).
+    pub fn screen_width(&self) -> i32 {
+        self.inner.host.screen_width()
     }
 
     pub fn playing_index(&self) -> Option<usize> {
