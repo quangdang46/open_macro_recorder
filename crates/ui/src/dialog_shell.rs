@@ -295,6 +295,7 @@ pub(crate) fn show_centered<T: ComponentHandle + 'static>(
     form.show()?;
     center_dialog(form);
     crate::strips::install_fixed_dialog_chrome(form);
+    register_dialog_caption_drag(form);
     Ok(())
 }
 
@@ -306,8 +307,254 @@ pub(crate) fn show_centered_resizable<T: ComponentHandle + 'static>(
     form.show()?;
     center_dialog(form);
     crate::strips::install_dialog_chrome(form);
+    register_dialog_caption_drag(form);
     Ok(())
 }
+
+// ---------- Borderless-dialog caption drag ----------
+//
+// `WindowMoveArea` routes to winit `drag_window()`, which is a no-op on
+// the macOS backend (`currentEvent` is nil by the time Slint sees the
+// move). Same workaround as the main caption: a ~12ms tick polls the
+// global mouse state and drags the OS window natively while the left
+// button is held inside a registered dialog's caption band (top 32px,
+// excluding the 46px close button — matching `WindowMoveArea`'s rect).
+
+struct CaptionDragWindow {
+    /// Re-resolves a fresh `WindowHandle` per tick — a handle captured
+    /// before the winit window is realized falls back to the adapter
+    /// variant, which cannot produce an `NSWindow`.
+    resolve: Box<dyn Fn() -> Option<slint::WindowHandle>>,
+    /// Physical-px scale — only the Windows hit-test needs it (macOS
+    /// works in points throughout).
+    #[allow(dead_code)]
+    scale: f32,
+}
+
+fn caption_window_resolver<T: ComponentHandle + 'static>(
+    form: &T,
+) -> Box<dyn Fn() -> Option<slint::WindowHandle>> {
+    let weak = form.as_weak();
+    Box::new(move || weak.upgrade().map(|c| c.window().window_handle()))
+}
+
+#[derive(Clone)]
+struct CaptionDrag {
+    handle: slint::WindowHandle,
+    /// Cursor position at press, in the platform's screen space.
+    grab_x: f64,
+    grab_y: f64,
+    /// Window origin at press, same space.
+    orig_x: f64,
+    orig_y: f64,
+}
+
+thread_local! {
+    static CAPTION_WINDOWS: RefCell<Vec<CaptionDragWindow>> = const { RefCell::new(Vec::new()) };
+    static CAPTION_DRAG: RefCell<Option<CaptionDrag>> = const { RefCell::new(None) };
+    static CAPTION_WAS_DOWN: Cell<bool> = const { Cell::new(false) };
+}
+
+static CAPTION_TIMER_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn register_dialog_caption_drag<T: ComponentHandle + 'static>(form: &T) {
+    CAPTION_WINDOWS.with(|ws| {
+        ws.borrow_mut().push(CaptionDragWindow {
+            resolve: caption_window_resolver(form),
+            scale: form.window().scale_factor(),
+        });
+    });
+    if !CAPTION_TIMER_STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(12),
+            caption_drag_tick,
+        );
+        // The timer must outlive the dialogs it serves — leak it.
+        Box::leak(Box::new(timer));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn caption_drag_tick() {
+    use objc2_app_kit::{NSEvent, NSView, NSWindow};
+    use objc2_foundation::NSPoint;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let down = NSEvent::pressedMouseButtons() & 1 != 0;
+    let was_down = CAPTION_WAS_DOWN.with(|c| c.replace(down));
+    let cursor = NSEvent::mouseLocation();
+    let (cx, cy) = (cursor.x, cursor.y);
+
+    // Resolve a WindowHandle to its NSWindow (borrowed; winit owns it).
+    let ns_window_of = |handle: &slint::WindowHandle| -> Option<*mut NSWindow> {
+        let rwh = handle.window_handle().ok()?;
+        let RawWindowHandle::AppKit(appkit) = rwh.as_raw() else {
+            return None;
+        };
+        // SAFETY: `ns_view` is a live NSView for the window's lifetime.
+        unsafe {
+            let view = &*(appkit.ns_view.as_ptr() as *const NSView);
+            view.window()
+                .map(|w| &*w as *const NSWindow as *mut NSWindow)
+        }
+    };
+
+    // Drag in progress: follow the cursor in Cocoa screen points.
+    if let Some(drag) = CAPTION_DRAG.with(|c| c.borrow().clone()) {
+        if !down {
+            CAPTION_DRAG.with(|c| *c.borrow_mut() = None);
+        } else if let Some(nswin) = ns_window_of(&drag.handle) {
+            // SAFETY: pointer came from a live NSWindow this tick.
+            unsafe {
+                (*nswin).setFrameOrigin(NSPoint::new(
+                    drag.orig_x + (cx - drag.grab_x),
+                    drag.orig_y + (cy - drag.grab_y),
+                ));
+            }
+        }
+        return;
+    }
+
+    // Rising edge: hit-test caption bands of visible dialogs.
+    if down && !was_down {
+        let mut hit: Option<CaptionDrag> = None;
+        CAPTION_WINDOWS.with(|ws| {
+            for w in ws.borrow().iter().rev() {
+                let Some(handle) = (w.resolve)() else { continue };
+                let Some(nswin) = ns_window_of(&handle) else {
+                    continue;
+                };
+                // SAFETY: live NSWindow.
+                let (visible, frame) = unsafe {
+                    let win = &*nswin;
+                    (win.isVisible(), win.frame())
+                };
+                if !visible {
+                    continue;
+                }
+                // Cocoa coords: y grows upward; caption = top 32pt,
+                // minus the 46pt close button on the right.
+                let top = frame.origin.y + frame.size.height;
+                let in_caption = cx >= frame.origin.x
+                    && cx <= frame.origin.x + frame.size.width - 46.0
+                    && cy >= top - 32.0
+                    && cy <= top;
+                if in_caption {
+                    hit = Some(CaptionDrag {
+                        handle,
+                        grab_x: cx,
+                        grab_y: cy,
+                        orig_x: frame.origin.x,
+                        orig_y: frame.origin.y,
+                    });
+                    break;
+                }
+            }
+        });
+        if let Some(d) = hit {
+            CAPTION_DRAG.with(|c| *c.borrow_mut() = Some(d));
+        }
+    }
+}
+
+#[cfg(windows)]
+fn caption_drag_tick() {
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetWindowRect, IsWindowVisible, SetWindowPos, SWP_NOACTIVATE,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    };
+
+    let down = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } < 0;
+    let was_down = CAPTION_WAS_DOWN.with(|c| c.replace(down));
+    let mut pt = POINT::default();
+    // SAFETY: `pt` is a valid out-pointer.
+    let (cx, cy) = unsafe {
+        if GetCursorPos(&mut pt) == 0 {
+            (0.0, 0.0)
+        } else {
+            (pt.x as f64, pt.y as f64)
+        }
+    };
+
+    let hwnd_of = |handle: &slint::WindowHandle| -> Option<HWND> {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let rwh = handle.window_handle().ok()?;
+        let RawWindowHandle::Win32(win) = rwh.as_raw() else {
+            return None;
+        };
+        Some(win.hwnd.get() as *mut core::ffi::c_void as HWND)
+    };
+
+    if let Some(drag) = CAPTION_DRAG.with(|c| c.borrow().clone()) {
+        if !down {
+            CAPTION_DRAG.with(|c| *c.borrow_mut() = None);
+        } else if let Some(hwnd) = hwnd_of(&drag.handle) {
+            // SAFETY: valid HWND while the dialog lives.
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    core::ptr::null_mut(),
+                    (drag.orig_x + (cx - drag.grab_x)) as i32,
+                    (drag.orig_y + (cy - drag.grab_y)) as i32,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
+        return;
+    }
+
+    if down && !was_down {
+        let mut hit: Option<CaptionDrag> = None;
+        CAPTION_WINDOWS.with(|ws| {
+            for w in ws.borrow().iter().rev() {
+                let Some(handle) = (w.resolve)() else { continue };
+                let Some(hwnd) = hwnd_of(&handle) else { continue };
+                // SAFETY: valid HWND.
+                let rect = unsafe {
+                    let mut r = RECT::default();
+                    let ok = GetWindowRect(hwnd, &mut r);
+                    if IsWindowVisible(hwnd) != 0 && ok != 0 {
+                        Some(r)
+                    } else {
+                        None
+                    }
+                };
+                let Some(rect) = rect else { continue };
+                // Screen coords are physical px, y down; caption band =
+                // top 32 * scale px, minus the 46 * scale px close button.
+                let cap_h = 32.0 * w.scale as f64;
+                let btn_w = 46.0 * w.scale as f64;
+                let in_caption = (cx as i32) >= rect.left
+                    && (cx as i32) <= rect.right - btn_w as i32
+                    && (cy as i32) >= rect.top
+                    && (cy as i32) <= rect.top + cap_h as i32;
+                if in_caption {
+                    hit = Some(CaptionDrag {
+                        handle,
+                        grab_x: cx,
+                        grab_y: cy,
+                        orig_x: rect.left as f64,
+                        orig_y: rect.top as f64,
+                    });
+                    break;
+                }
+            }
+        });
+        if let Some(d) = hit {
+            CAPTION_DRAG.with(|c| *c.borrow_mut() = Some(d));
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn caption_drag_tick() {}
 
 // ===========================================================================
 // Native dialogs (rfd)
@@ -1388,6 +1635,16 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
     }
 }
 
+/// `Program.Main` shows `TrialForm`/`WelcomeForm` BEFORE `MainForm` —
+/// the main window stays hidden until the gate resolves.
+fn release_main_window(ctx: &ShellCtx) {
+    ctx.recorder.set_main_window_visible(true);
+    ctx.refresh.set(true);
+    if let Some(win) = ctx.window.upgrade() {
+        let _ = win.window().show();
+    }
+}
+
 /// C# `Program.Main` startup gate (`Program.cs:52-67`): while
 /// `VerifySerialNumber() != OK` a modal `TrialForm` precedes `MainForm`
 /// — only `DialogResult.OK` ("Evaluate") continues into the normal
@@ -1398,13 +1655,23 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
 /// original gives unlicensed users.
 pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
     if ctx.state.borrow().is_licensed {
+        release_main_window(ctx);
         maybe_show_welcome(ctx);
         return;
+    }
+    // C# `Program.Main`: `TrialForm.ShowDialog()` precedes `MainForm` —
+    // only "Evaluate" continues, so the main window must not appear
+    // behind the trial dialog.
+    ctx.recorder.set_main_window_visible(false);
+    ctx.refresh.set(true);
+    if let Some(win) = ctx.window.upgrade() {
+        let _ = win.window().hide();
     }
     let form = match TrialForm::new() {
         Ok(f) => f,
         Err(e) => {
             eprintln!("openrecorder: cannot create trial dialog: {e}");
+            release_main_window(ctx);
             maybe_show_welcome(ctx);
             return;
         }
@@ -1453,23 +1720,26 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
             if let Some(f) = weak.upgrade() {
                 let _ = f.hide();
             }
+            // C# `MainForm` is created+shown now; Welcome overlays it.
+            release_main_window(&ctx2);
             maybe_show_welcome(&ctx2);
         });
     }
     {
-        // Any other close (X button) -> `ShowDialog() != OK` ->
+        // Any other close (caption X; the window is `no-frame` so the OS
+        // close path never fires) -> `ShowDialog() != OK` ->
         // `Application.Exit` before MainForm ever runs.
         let weak = form.as_weak();
-        form.window().on_close_requested(move || {
+        form.on_closed(move || {
             if let Some(f) = weak.upgrade() {
                 let _ = f.hide();
             }
             let _ = slint::quit_event_loop();
-            slint::CloseRequestResponse::HideWindow
         });
     }
     if let Err(e) = show_centered(&form) {
         eprintln!("openrecorder: cannot show trial dialog: {e}");
+        release_main_window(ctx);
         maybe_show_welcome(ctx);
     }
 }

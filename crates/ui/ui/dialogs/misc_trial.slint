@@ -3,10 +3,14 @@
 // expired-state captions.
 
 import { GroupBoxPanel, DlgButton, DlgEdit, DlgCheckBox } from "../edit_dialog_base.slint";
+import { DialogCaption } from "../dialog_caption.slint";
 
 export component TrialForm inherits Window {
+    // Borderless + drawn Windows caption (see dialog_caption.slint);
+    // height = 217 client + 32 caption.
+    no-frame: true;
     width: 305px;
-    height: 217px;
+    height: 249px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -27,11 +31,30 @@ export component TrialForm inherits Window {
     callback evaluate();
     callback purchase();
     callback register();
+    // Caption close X — C# `ShowDialog() != OK` -> `Application.Exit`.
+    callback closed();
+
+    caption := DialogCaption {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 32px;
+        title-text: root.title;
+        closed => { root.closed(); }
+    }
+    // Caption drag — WindowMoveArea covers backends where winit
+    // drag_window works; macOS uses the native poll in dialog_shell.
+    WindowMoveArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width - 46px;
+        height: 32px;
+    }
 
     // lblTitle (15,9) — hidden when an expired caption is shown.
     Text {
         x: 15px;
-        y: 9px;
+        y: 41px;
         width: 275px;
         visible: !root.show-serial-expired && !root.show-trial-expired;
         text: "Hi! Thanks for trying our product! We LOVE new users.\nPress \"evaluate\" to continue." + root.trial-note;
@@ -41,7 +64,7 @@ export component TrialForm inherits Window {
     // lblSerialExpired (15,9) red, 2 lines.
     Text {
         x: 15px;
-        y: 9px;
+        y: 41px;
         width: 280px;
         visible: root.show-serial-expired;
         text: "Gosh, sorry, your serial number is not valid for this version.\nPlease use an older version, or upgrade.";
@@ -51,7 +74,7 @@ export component TrialForm inherits Window {
     // lblTrialExpired (15,9), 3 lines.
     Text {
         x: 15px;
-        y: 9px;
+        y: 41px;
         width: 240px;
         visible: root.show-trial-expired;
         text: "TRIAL EXPIRED.\nWe hope we saved you some time with our tool.\nPlease consider buying it.";
@@ -62,7 +85,7 @@ export component TrialForm inherits Window {
     // btnEvaluate (18,62,124x23) bold in WinForms.
     DlgButton {
         x: 18px;
-        y: 62px;
+        y: 94px;
         width: 124px;
         height: 23px;
         text: "Evaluate";
@@ -72,7 +95,7 @@ export component TrialForm inherits Window {
     // btnPurchase (164,62,124x23) "See pricing && buy" (sic &&).
     DlgButton {
         x: 164px;
-        y: 62px;
+        y: 94px;
         width: 124px;
         height: 23px;
         text: "See pricing && buy";
@@ -82,7 +105,7 @@ export component TrialForm inherits Window {
     // groupBox1 "Register" (16,103,272x102); children in group coords.
     GroupBoxPanel {
         x: 16px;
-        y: 103px;
+        y: 135px;
         width: 272px;
         height: 102px;
         title: "Register";
