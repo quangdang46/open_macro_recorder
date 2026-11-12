@@ -1914,10 +1914,13 @@ impl AppState {
             // ---------------- View ----------------
             "view.toggle-standard-toolbar" => {
                 self.standard_toolbar_visible = !self.standard_toolbar_visible;
+                // C# writes Settings.StandartToolbar immediately.
+                self.settings.standart_toolbar = self.standard_toolbar_visible;
                 MenuOutcome::Handled
             }
             "view.toggle-insert-toolbar" => {
                 self.insert_toolbar_visible = !self.insert_toolbar_visible;
+                self.settings.insert_toolbar = self.insert_toolbar_visible;
                 MenuOutcome::Handled
             }
 
