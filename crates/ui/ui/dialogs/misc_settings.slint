@@ -107,12 +107,10 @@ export component SettingsForm inherits Window {
             root.auto-close-shell-open = false;
         }
     }
-    // cbBlockKeyboard_CheckedChanged: pause-on-mouse disabled while blocking.
-    changed block-keyboard => {
-        if (root.block-keyboard) {
-            root.pause-on-mouse = false;
-        }
-    }
+    // cbBlockKeyboard_CheckedChanged only toggles cbPauseOnMouse.Enabled —
+    // the checked state is preserved, so a checked-but-disabled box still
+    // saves PauseOnMouse=true on OK (verbatim C# quirk).
+    changed block-keyboard => { }
 
     // ---- TabControl frame + strip ----------------------------------------
     dlg-keys := DialogKeyScope {
