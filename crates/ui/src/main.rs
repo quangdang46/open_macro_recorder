@@ -222,6 +222,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     };
     let playback_strip_weak = playback_strip.as_ref().map(|s| s.as_weak());
 
+    // Permanent keepalive anchor — Slint quits the event loop when the
+    // last shown window hides; spy-mode recording hides every window.
+    // Must outlive `window.run()` like the strips.
+    let _anchor = ui::strips::spawn_keepalive_anchor();
+
     let window = match ui::MainWindow::new() {
         Ok(w) => w,
         Err(e) => {

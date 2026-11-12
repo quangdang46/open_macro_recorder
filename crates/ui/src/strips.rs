@@ -691,6 +691,115 @@ pub enum RecordPauseAction {
     PauseAndTrimClicks,
 }
 
+// ---------- Keepalive anchor ----------
+//
+// Slint quits the event loop when the last shown window hides:
+// `WindowInner::hide` -> `release_keepalive` -> `quit_event_loop` when
+// the keepalive count reaches zero. Legitimate flows hide EVERY window
+// at once — spy-mode recording (`record_strip_visible == false` while
+// `main_window_visible == false`) and the record/play window swap —
+// so a permanent 1x1 anchor holds one keepalive for the app's lifetime.
+// Its OS window is ordered out / hidden so nothing is visible; real
+// exits still go through `quit_event_loop` (`close_app`), never through
+// keepalive exhaustion.
+
+slint::slint! {
+    export component KeepAliveAnchor inherits Window {
+        width: 1px;
+        height: 1px;
+    }
+}
+
+/// Show [`KeepAliveAnchor`] and hide its OS window while keeping the
+/// Slint-side "shown" state (and therefore its keepalive). Returns the
+/// component handle — the caller must keep it alive for the event
+/// loop's lifetime. `None` when the window can't be created.
+pub fn spawn_keepalive_anchor() -> Option<KeepAliveAnchor> {
+    use slint::ComponentHandle;
+    let anchor = KeepAliveAnchor::new().ok()?;
+    anchor.show().ok()?;
+    schedule_chrome_attempt(
+        anchor.as_weak(),
+        hide_anchor_window,
+        std::rc::Rc::new(std::cell::Cell::new(0)),
+    );
+    Some(anchor)
+}
+
+/// Order the anchor's OS window out without touching Slint's
+/// `strong_component_ref` — `Window::hide()` would release the
+/// keepalive this window exists to hold.
+#[cfg(any(windows, target_os = "macos"))]
+fn hide_anchor_window(window: &slint::Window) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = window.window_handle();
+    let Ok(rwh) = handle.window_handle() else {
+        return false;
+    };
+    match rwh.as_raw() {
+        #[cfg(windows)]
+        RawWindowHandle::Win32(win) => hide_anchor_win32(win.hwnd.get() as *mut core::ffi::c_void),
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(appkit) => hide_anchor_appkit(appkit.ns_view.as_ptr()),
+        _ => false,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn hide_anchor_window(_window: &slint::Window) -> bool {
+    // No portable "hide OS window only" API — on Linux the anchor stays
+    // a 1x1 window (documented divergence; the keepalive still works).
+    false
+}
+
+#[cfg(windows)]
+fn hide_anchor_win32(hwnd: *mut core::ffi::c_void) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_FRAMECHANGED,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+    let hwnd = hwnd as HWND;
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+        let exstyle = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+        ) as u32;
+        SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            (exstyle | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize,
+        );
+        SetWindowPos(
+            hwnd,
+            core::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn hide_anchor_appkit(ns_view: *mut core::ffi::c_void) -> bool {
+    use objc2_app_kit::{NSView, NSWindowStyleMask};
+    unsafe {
+        let view = &*(ns_view as *const NSView);
+        let Some(window) = view.window() else {
+            return false;
+        };
+        window.setStyleMask(NSWindowStyleMask::Borderless);
+        window.setAlphaValue(0.0);
+        window.setIgnoresMouseEvents(true);
+        window.orderOut(None);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
