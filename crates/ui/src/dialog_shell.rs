@@ -943,6 +943,16 @@ fn open_settings_dialog(ctx: &ShellCtx) {
 /// `ScheduleForm.ShowDialog` -> `SchedulerDialog` OK.
 fn open_schedule_dialog(ctx: &ShellCtx) {
     let file_path = ctx.state.borrow().file_path().map(str::to_string);
+    // `shedulerToolStripMenuItem_Click`: non-admin relaunches elevated as
+    // `" <file>" /sched` and exits (`Environment.Exit(0)`) — the elevated
+    // instance then opens the scheduler itself. Windows-only in C#.
+    #[cfg(windows)]
+    if !ctx.state.borrow().is_admin {
+        if let Some(f) = &file_path {
+            restart_elevated(Some(&format!(" \"{f}\" /sched")));
+        }
+        return;
+    }
     let form = match crate::ScheduleForm::new() {
         Ok(f) => f,
         Err(e) => {
@@ -973,7 +983,6 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         });
     }
     {
-        let weak = form.as_weak();
         form.on_open_task_scheduler(move || {
             // C# `Process.Start("control.exe", "schedtasks")` /
             // xplat `open -a 'System Settings'` on macOS.
@@ -989,12 +998,12 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                     .arg("x-apple.systempreferences:com.apple.loginitems")
                     .spawn();
             }
+            // C# `linkLabel1_LinkClicked` only runs
+            // `Process.Start("control.exe", "schedtasks")` — it does NOT
+            // set DialogResult, so the form stays open.
             #[cfg(not(any(windows, target_os = "macos")))]
             {
                 eprintln!("openrecorder: no task scheduler on this platform");
-            }
-            if let Some(form) = weak.upgrade() {
-                let _ = form.hide();
             }
         });
     }
@@ -1764,7 +1773,7 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, action: &str) {
             // shell-out on every backend.
             ctx.recorder.host().open_file(&path, "", false);
         }
-        MenuOutcome::RestartAsAdmin => restart_as_admin(),
+        MenuOutcome::RestartAsAdmin => restart_as_admin(ctx),
         MenuOutcome::LaunchHotkeyLauncher => launch_hotkey_launcher(ctx),
         MenuOutcome::CompileExe => compile_to_exe(ctx),
         MenuOutcome::Exit => {
@@ -1951,9 +1960,33 @@ fn start_record(ctx: &ShellCtx, mode: eng::RecordMergeMode) {
     ctx.refresh.set(true);
 }
 
-/// `file.exit`/`ConfirmDiscard` share the dirty prompt; `RestartAsAdmin`
-/// relaunches the binary elevated on a best-effort basis.
-fn restart_as_admin() {
+/// `VistaSecurity.IsAdmin()` — Windows checks the elevated token. Other
+/// platforms return `false` so the "Restart as administrator" item stays
+/// visible (the original is Windows-only; the port keeps the item as a
+/// best-effort `osascript`/`pkexec` relaunch there).
+#[cfg(windows)]
+pub fn platform_is_admin() -> bool {
+    // `net session` only succeeds for an elevated token — the same
+    // Administrator-role check `WindowsPrincipal.IsInRole` performs.
+    std::process::Command::new("net")
+        .args(["session"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+pub fn platform_is_admin() -> bool {
+    false
+}
+
+/// `VistaSecurity.RestartElevated(arguments, exitOriginal: true)` —
+/// relaunch the binary elevated, then exit this instance like
+/// `Environment.Exit(0)` (no `FormClosing`, no dirty prompt, no geometry
+/// save — matching the original exactly).
+fn restart_elevated(arguments: Option<&str>) {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -1963,31 +1996,61 @@ fn restart_as_admin() {
     };
     #[cfg(windows)]
     {
+        let args = arguments.unwrap_or("");
+        let command = if args.is_empty() {
+            format!("Start-Process -FilePath '{}' -Verb RunAs", exe.display())
+        } else {
+            format!(
+                "Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs",
+                exe.display(),
+                args
+            )
+        };
         let _ = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("Start-Process -FilePath '{}' -Verb RunAs", exe.display()),
-            ])
+            .args(["-NoProfile", "-Command", &command])
             .spawn();
     }
     #[cfg(target_os = "macos")]
     {
         // `osascript ... with administrator privileges` is the macOS
         // equivalent of `runas`; it prompts for the user's password.
-        let script = format!(
-            "do shell script \"\\\"{}\\\"\" with administrator privileges",
-            exe.display()
-        );
+        let inner = match arguments {
+            Some(a) if !a.is_empty() => format!("\"{}\" {}", exe.display(), a),
+            _ => format!("\"{}\"", exe.display()),
+        };
+        let script = format!("do shell script \"{}\" with administrator privileges", inner.replace('"', "\\\""));
         let _ = std::process::Command::new("osascript")
             .args(["-e", &script])
             .spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("pkexec").arg(&exe).spawn();
+        let mut cmd = std::process::Command::new("pkexec");
+        cmd.arg(&exe);
+        if let Some(a) = arguments {
+            // pkexec takes a single command string — pass args through sh.
+            if !a.is_empty() {
+                cmd = std::process::Command::new("sh");
+                cmd.arg("-c").arg(format!("exec pkexec {} {}", exe.display(), a));
+            }
+        }
+        let _ = cmd.spawn();
     }
     let _ = slint::quit_event_loop();
+}
+
+/// `file.exit`/`ConfirmDiscard` share the dirty prompt;
+/// `restartAsAdministratorToolStripMenuItem_Click` restarts elevated —
+/// with `" \"<file>\""` when a file is saved (`_strCurrentFile !=
+/// "Untitled"`), bare otherwise.
+fn restart_as_admin(ctx: &ShellCtx) {
+    let file_arg = ctx
+        .state
+        .borrow()
+        .file_path()
+        .filter(|p| *p != "Untitled")
+        .map(|p| format!(" \"{p}\""));
+    restart_elevated(file_arg.as_deref());
 }
 
 // ===========================================================================

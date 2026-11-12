@@ -125,6 +125,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     let _ = app::scheduler::ScheduledMacros::load_and_apply_all();
 
     let mut state = AppState::load();
+    // `UpdateAdminMenu`/`IsAdmin` — drives "Restart as administrator"
+    // visibility (`Visible = !IsAdmin()`).
+    state.is_admin = dialog_shell::platform_is_admin();
     if let Some(file) = &launch.file {
         match state.open_file(file) {
             // C# `LoadFile` returns silently on a missing file.
