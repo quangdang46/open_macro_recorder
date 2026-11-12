@@ -565,6 +565,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let autoplay_pending = Cell::new(autoplay_launched);
         let mut last_handled_result: Option<(usize, usize, ui::record_play::PlayMode)> = None;
         let mut window_visible: Option<bool> = None;
+        let mut was_recording = false;
         let mut strip_shown = false;
         let mut strip_paused: Option<bool> = None;
         let mut playback_strip_shown = false;
@@ -676,6 +677,16 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     let _ = win.hide();
                 }
             }
+
+            // `RecordForm_FormClosing` (`RecordForm.cs:411-412`):
+            // `_mainForm.Show() + Focus()` — foreground the window on
+            // the recording-finished edge. Playback has its own
+            // BringToFront path in `on_playback_finished`.
+            let recording = recorder.is_recording();
+            if was_recording && !recording && visible {
+                ui::strips::foreground_window(win.window());
+            }
+            was_recording = recording;
 
             // Record strip (RecordForm): show while recording && !SpyMode,
             // hide on stop; the pause caption follows `RecordStripState`.
