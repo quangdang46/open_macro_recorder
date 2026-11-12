@@ -292,6 +292,14 @@ export component CommandList inherits Rectangle {
                     }
                     if (ev.kind == PointerEventKind.down
                         && ev.button == PointerEventButton.right) {
+                        // WinForms ListView default: right-click on an
+                        // unselected row selects it first (Ctrl toggles
+                        // it into the selection, Shift ranges); an
+                        // already-selected row keeps the multi-selection.
+                        if (!row.selected) {
+                            root.selection-changed(i, ev.modifiers.control,
+                                                   ev.modifiers.shift);
+                        }
                         // WinForms: right-click focuses the list and the
                         // ContextMenuStrip opens at the cursor.
                         fs.focus();
