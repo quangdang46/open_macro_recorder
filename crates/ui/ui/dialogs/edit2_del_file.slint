@@ -1,6 +1,6 @@
 // EditDelFileForm — port of EditDelFileForm.cs.
 // Delete File: single path + browse.
-import { EditDialogBase, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
 
 export component EditDelFileForm inherits EditDialogBase {
 
@@ -18,6 +18,11 @@ export component EditDelFileForm inherits EditDialogBase {
     callback browse-file();
 
     // label1 "File path:" @12,113 + txPath @12,129 399x20 + btnBrowse @417,127
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
         y: 113px;
@@ -37,4 +42,5 @@ export component EditDelFileForm inherits EditDialogBase {
         text: "browse...";
         clicked => { root.browse-file(); }
     }
+    } // dlg-keys
 }

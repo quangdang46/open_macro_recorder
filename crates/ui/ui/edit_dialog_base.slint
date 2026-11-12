@@ -85,6 +85,10 @@ export component DlgEdit inherits Rectangle {
     in property <bool> single-line: true;
     in property <InputType> input-type: InputType.text;
     in property <color> text-color: #000000;
+    // Mirrors the inner TextInput's has-focus so dialogs can tell whether
+    // a multiline editor currently owns the keyboard (Enter must insert a
+    // newline there instead of committing — see DialogKeyScope).
+    out property <bool> input-has-focus: ti.has-focus;
     height: 20px;
 
     background: root.enabled ? #ffffff : #f0f0f0;
@@ -372,11 +376,24 @@ export component EditDialogBase inherits Window {
     }
 
     // lblHelp (BaseEditIfForm): underlined HotTrack link in WinForms.
-    if root.show-if-chrome : lblHelp := Text {
+    // Slint Text has no text-decoration, so the underline is approximated
+    // by a 1px rule under the caption text.
+    if root.show-if-chrome : lblHelp := Rectangle {
         x: 343px;
         y: 9px;
-        text: "more help about IF statements";
-        color: #0000ee;
+        width: lblHelpTxt.preferred-width;
+        height: lblHelpTxt.preferred-height + 1px;
+
+        lblHelpTxt := Text {
+            text: "more help about IF statements";
+            color: #0000ee;
+        }
+        Rectangle {
+            y: parent.height - 1px;
+            width: 100%;
+            height: 1px;
+            background: #0000ee;
+        }
     }
     if root.show-if-chrome : TouchArea {
         x: 343px;
@@ -411,6 +428,54 @@ export component EditDialogBase inherits Window {
         height: 23px;
         text: "Test the IF statement...";
         clicked => { root.test(); }
+    }
+}
+
+/// WinForms AcceptButton/CancelButton keyboard semantics for dialogs:
+/// Enter commits (`ok`), Escape cancels (`cancel`).
+///
+/// Wrap a dialog's whole content in this scope (it must be an ancestor of
+/// the focused field for key events to reach it). `capture-key-pressed`
+/// runs before the focused item sees the key, so a focused single-line
+/// TextInput cannot swallow Return through its `accepted` callback and a
+/// multiline editor never sees Enter at all unless the dialog opts in.
+///
+/// `enter-commits` must be `false` (or bound to "no multiline editor is
+/// focused") on dialogs whose multiline text box should keep Enter for
+/// newlines — e.g. `enter-commits: !editor.input-has-focus`.
+///
+/// Escape is unconditional, matching WinForms `CancelButton` (Esc cancels
+/// even from a multiline TextBox).
+export component DialogKeyScope inherits FocusScope {
+    // No default size: percentages need a sized parent, which only exists
+    // at the use site inside a Window — set `width/height: 100%` there.
+    in property <bool> enter-commits: true;
+
+    callback ok();
+    callback cancel();
+
+    capture-key-pressed(event) => {
+        if (event.text == Key.Escape) {
+            root.cancel();
+            return accept;
+        }
+        if (event.text == Key.Return && root.enter-commits) {
+            root.ok();
+            return accept;
+        }
+        reject
+    }
+
+    // Grab focus when the dialog opens so Enter/Escape work before the
+    // first click or Tab (WinForms gives the AcceptButton the initial
+    // dialog-key processing regardless of focus).
+    focus-timer := Timer {
+        interval: 1ms;
+        running: true;
+        triggered => {
+            root.focus();
+            focus-timer.running = false;
+        }
     }
 }
 

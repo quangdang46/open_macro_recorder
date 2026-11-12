@@ -1,12 +1,13 @@
 // InputBox — port of MiscDialogs.cs (380x130): prompt label, text field,
 // OK/Cancel. OK/CANCEL order and default text match the original.
 
-import { DlgButton, DlgEdit } from "../edit_dialog_base.slint";
+import { DialogKeyScope, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
 
 export component InputBoxForm inherits Window {
     width: 380px;
     height: 130px;
     default-font-size: 11px;
+    default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Input";
 
@@ -20,6 +21,11 @@ export component InputBoxForm inherits Window {
     callback cancelled();
 
     // lblPrompt at (12,12).
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok(); }
+        cancel => { root.cancelled(); }
     Text {
         x: 12px;
         y: 12px;
@@ -53,4 +59,5 @@ export component InputBoxForm inherits Window {
         text: root.cancel-text;
         clicked => { root.cancelled(); }
     }
+    } // dlg-keys
 }

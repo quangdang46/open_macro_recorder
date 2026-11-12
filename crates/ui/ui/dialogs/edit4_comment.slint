@@ -1,7 +1,7 @@
 // EditCommentForm — port of EditForms/EditCommentForm.cs.
 // COMMENT command text editor.
 
-import { EditDialogBase, DlgEdit } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgEdit } from "../edit_dialog_base.slint";
 
 export component EditCommentForm inherits EditDialogBase {
 
@@ -17,6 +17,11 @@ export component EditCommentForm inherits EditDialogBase {
     in-out property <string> comment-text: "";
 
     // label1 "Comment text:" at (77,151); txCommentText at (157,148,255x20).
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 77px;
         y: 151px;
@@ -30,4 +35,5 @@ export component EditCommentForm inherits EditDialogBase {
         height: 20px;
         text <=> root.comment-text;
     }
+    } // dlg-keys
 }

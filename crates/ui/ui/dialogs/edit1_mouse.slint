@@ -15,7 +15,7 @@
 //   cursor-x/cursor-y       — lblX/lblY live cursor readouts (timer1_Tick).
 // F2 (VK113) captures cursor pos into X/Y, F3 (VK114) hides the recorder —
 // WinForms KeyPreview/KeyUp; left for the host to wire (no key plumbing yet).
-import { EditDialogBase, GroupBoxPanel, DlgEdit, DlgCheckBox, DlgRadioButton, EditableCombo, QuestionLink } from "../edit_dialog_base.slint";
+import { EditDialogBase, GroupBoxPanel, DlgEdit, DlgCheckBox, DlgRadioButton, EditableCombo, QuestionLink, DialogKeyScope } from "../edit_dialog_base.slint";
 
 export component EditMouseForm inherits EditDialogBase {
     title-text: "Mouse Command moves the mouse cursor to the specified coordinates";
@@ -59,12 +59,15 @@ export component EditMouseForm inherits EditDialogBase {
     private property <bool> is-wheel-event:
         root.event-text == "Wheel" || root.event-text == "HorizontalWheel";
 
-    // FocusScope wraps every control so unhandled keys (F2/F3 are not
+    // DialogKeyScope wraps every control so unhandled keys (F2/F3 are not
     // consumed by the text fields) bubble up from whichever field has
-    // focus — the WinForms KeyPreview equivalent.
-    key-scope := FocusScope {
+    // focus — the WinForms KeyPreview equivalent. Its capture-key-pressed
+    // also gives Enter=OK / Esc=Cancel (AcceptButton/CancelButton).
+    key-scope := DialogKeyScope {
         width: 100%;
         height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
         key-pressed(event) => {
             if (event.text == Key.F2) {
                 root.capture-position();

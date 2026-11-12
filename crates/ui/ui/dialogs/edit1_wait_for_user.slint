@@ -5,7 +5,7 @@
 // HotkeyControl exposes vk-code / modifier-flags (engine HotkeyModifiers
 // flags: Alt=1 Ctrl=2 Shift=4 Win=8) — mirrored here as hotkey-vk /
 // hotkey-mods. hkWait enabled only when the hotkey radio is selected.
-import { EditDialogBase, GroupBoxPanel, DlgEdit, DlgRadioButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgEdit, DlgRadioButton } from "../edit_dialog_base.slint";
 import { HotkeyControl } from "../../src/hotkey_control.slint";
 
 export component EditWaitForUserForm inherits EditDialogBase {
@@ -24,6 +24,11 @@ export component EditWaitForUserForm inherits EditDialogBase {
     cancel => { root.cancel-pressed(); }
 
     // groupBox1 "Wait type" @12,68 480x121
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     grp := GroupBoxPanel {
         x: 12px;
         y: 68px;
@@ -88,4 +93,5 @@ export component EditWaitForUserForm inherits EditDialogBase {
         y: 211px;
         text: "(milliseconds, 0 - infinite)";
     }
+    } // dlg-keys
 }

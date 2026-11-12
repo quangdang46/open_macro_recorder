@@ -5,7 +5,7 @@
 //
 // get-size-text mirrors btnGetWndPos.Text which C# rebuilds on
 // cmbWindows_SelectedIndexChanged ('Get current size from "<first 45 chars>"').
-import { EditDialogBase, GroupBoxPanel, DlgEdit, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgEdit, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
 
 export component EditMoveWndForm inherits EditDialogBase {
 
@@ -34,6 +34,11 @@ export component EditMoveWndForm inherits EditDialogBase {
     private property <bool> normal-state: root.window-state == 2;
 
     // label1 "Window title:" @12,69
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
         y: 69px;
@@ -177,4 +182,5 @@ export component EditMoveWndForm inherits EditDialogBase {
         values: root.window-titles;
         text <=> root.window-title-text;
     }
+    } // dlg-keys
 }

@@ -6,7 +6,7 @@
 // fields are exposed as strings and the Rust glue performs the sync when a
 // field changes (see ms-text/hh-text/mm-text/ss-text/mss-text).
 // cbRandomize enables tbRandomizeMS + lblRandomizeMilliseconds.
-import { EditDialogBase, DlgEdit, DlgCheckBox } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgEdit, DlgCheckBox } from "../edit_dialog_base.slint";
 
 export component EditDelayForm inherits EditDialogBase {
     title-text: "Delay command suspends the execution of the current\nmacro for a specified interval, expressed in milliseconds.";
@@ -31,12 +31,17 @@ export component EditDelayForm inherits EditDialogBase {
     // detect which field the user edited and rewrite the derived ones.
     callback poll();
 
+    private property <bool> rand-enabled: root.randomize;
+
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     poll-timer := Timer {
         interval: 50ms;
         triggered => { root.poll(); }
     }
-
-    private property <bool> rand-enabled: root.randomize;
 
     // label1 "Milliseconds:" @112,63 + tbMilliseconds @185,61 120x20
     Text {
@@ -132,4 +137,5 @@ export component EditDelayForm inherits EditDialogBase {
         input-type: InputType.decimal;
         enabled: root.rand-enabled;
     }
+    } // dlg-keys
 }

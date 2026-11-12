@@ -1,13 +1,14 @@
 // UpdateFailForm — port of EditForms/UpdateFailForm.cs (516x392 client).
 // "Updates expired": sad face, 3 radio choices, serial-entry group, OK.
 
-import { GroupBoxPanel, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
+import { DialogKeyScope, GroupBoxPanel, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
 import { WinRadioML } from "misc_widgets.slint";
 
 export component UpdateFailForm inherits Window {
     width: 516px;
     height: 392px;
     default-font-size: 11px;
+    default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Updates expired";
 
@@ -20,6 +21,10 @@ export component UpdateFailForm inherits Window {
     callback ok();
 
     // label1 ":(" — MS Sans Serif 72pt (~96px), autosize 104x108 @ (12,9).
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok(); }
     Text {
         x: 12px;
         y: 9px;
@@ -126,4 +131,5 @@ export component UpdateFailForm inherits Window {
         color: #808080;
         wrap: word-wrap;
     }
+    } // dlg-keys
 }

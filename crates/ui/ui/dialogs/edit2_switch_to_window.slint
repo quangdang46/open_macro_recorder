@@ -1,6 +1,6 @@
 // EditSwitchToWindowForm — port of EditSwitchToWindowForm.cs.
 // Switch to Window: window-title editable dropdown, wildcard NOTE, regex cb.
-import { EditDialogBase, DlgButton, DlgCheckBox, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgButton, DlgCheckBox, EditableCombo } from "../edit_dialog_base.slint";
 
 export component EditSwitchToWindowForm inherits EditDialogBase {
 
@@ -20,6 +20,11 @@ export component EditSwitchToWindowForm inherits EditDialogBase {
     callback refresh-list();
 
     // label1 "Window title:" @13,124
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 13px;
         y: 124px;
@@ -62,4 +67,5 @@ export component EditSwitchToWindowForm inherits EditDialogBase {
         values: root.window-titles;
         text <=> root.window-title-text;
     }
+    } // dlg-keys
 }

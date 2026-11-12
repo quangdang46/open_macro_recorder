@@ -4,7 +4,7 @@
 // (whole screen / specific region), IF chrome.
 //
 // preview-image / has-preview are set by the Rust side.
-import { EditDialogBase, DlgEdit, DlgButton, DlgCheckBox, DlgRadioButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgEdit, DlgButton, DlgCheckBox, DlgRadioButton } from "../edit_dialog_base.slint";
 
 export component EditIfImageForm inherits EditDialogBase {
 
@@ -39,6 +39,11 @@ export component EditIfImageForm inherits EditDialogBase {
     private property <bool> specific-region: root.region-index == 1;
 
     // label3 "Be careful..." @168,137 (ControlDarkDark, 2 lines, 112x30)
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 168px;
         y: 137px;
@@ -207,4 +212,5 @@ export component EditIfImageForm inherits EditDialogBase {
         enabled: root.specific-region;
         clicked => { root.capture-rect(); }
     }
+    } // dlg-keys
 }

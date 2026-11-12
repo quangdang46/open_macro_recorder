@@ -1,6 +1,6 @@
 // EditIfFileExistsForm — port of EditIfFileExistsForm.cs (BaseEditIfForm).
 // IF File Exists: path + browse, wildcard NOTE, help link + Test button.
-import { EditDialogBase, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
 
 export component EditIfFileExistsForm inherits EditDialogBase {
 
@@ -23,6 +23,11 @@ export component EditIfFileExistsForm inherits EditDialogBase {
     callback browse-file();
 
     // label1 "File path:" @13,133 + txPath @16,149 395x20 + btnBrowse @417,147
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 13px;
         y: 133px;
@@ -52,4 +57,5 @@ export component EditIfFileExistsForm inherits EditDialogBase {
         text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
         color: #404040;
     }
+    } // dlg-keys
 }

@@ -9,7 +9,7 @@
 // plus callbacks for the link labels; duplicate-hotkey validation stays on
 // the Rust side (ValidateHotkeys).
 
-import { GroupBoxPanel, DlgButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, GroupBoxPanel, DlgButton } from "../edit_dialog_base.slint";
 import { WinCheckBox, WinRadioML, WinSpinInt, WinLink } from "misc_widgets.slint";
 import { HotkeyControl } from "../../src/hotkey_control.slint";
 import { Slider } from "std-widgets.slint";
@@ -50,6 +50,7 @@ export component SettingsForm inherits Window {
     width: 499px;
     height: 377px;
     default-font-size: 11px;
+    default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Settings";
 
@@ -114,6 +115,11 @@ export component SettingsForm inherits Window {
     }
 
     // ---- TabControl frame + strip ----------------------------------------
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok(); }
+        cancel => { root.cancel(); }
     tab-frame := Rectangle {
         x: 12px;
         y: 12px;
@@ -555,4 +561,5 @@ export component SettingsForm inherits Window {
         text: "Cancel";
         clicked => { root.cancel(); }
     }
+    } // dlg-keys
 }

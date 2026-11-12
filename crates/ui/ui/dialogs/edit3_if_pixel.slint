@@ -3,7 +3,7 @@
 // ColorPickerForm (also returns X/Y — Rust side writes them back into the
 // x/y fields). relative-coords and NOT-equals checkboxes.
 // F2 picks color+coords under cursor — host wires keys.
-import { EditDialogBase, DlgEdit, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgEdit, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
 
 export component EditIfPixelForm inherits EditDialogBase {
 
@@ -32,6 +32,11 @@ export component EditIfPixelForm inherits EditDialogBase {
     callback pick-color();
 
     // label1 "Coordinates:" @12,85
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
         y: 85px;
@@ -103,4 +108,5 @@ export component EditIfPixelForm inherits EditDialogBase {
         text: "Test if pixel color NOT equals the one above";
         checked <=> root.not-equals;
     }
+    } // dlg-keys
 }

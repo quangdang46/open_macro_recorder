@@ -1125,7 +1125,7 @@ pub fn open_edit_mouse(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1176,7 +1176,7 @@ pub fn open_edit_keyboard(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1242,7 +1242,7 @@ pub fn open_edit_delay(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1306,7 +1306,7 @@ pub fn open_edit_wait_for_window(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1357,7 +1357,7 @@ pub fn open_edit_wait_for_user(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1420,7 +1420,7 @@ pub fn open_edit_wait_process(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 

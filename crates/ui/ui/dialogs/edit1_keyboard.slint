@@ -4,7 +4,7 @@
 // cmbEventType editable dropdown: KeyUp / KeyDown / KeyPress.
 // cmbKeys editable dropdown: 112 items, index 0 = "key by keycode..." which
 // enables the textKeyCode NumericUpDown (C# cmbKeys_SelectedIndexChanged).
-import { EditDialogBase, DlgEdit, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgEdit, EditableCombo } from "../edit_dialog_base.slint";
 
 export component EditKeyboardForm inherits EditDialogBase {
     title-text: "This command send keystrokes to the currently active window";
@@ -23,6 +23,11 @@ export component EditKeyboardForm inherits EditDialogBase {
     cancel => { root.cancel-pressed(); }
 
     // label1 "Keyboard event type:" @80,131
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 80px;
         y: 131px;
@@ -85,4 +90,5 @@ export component EditKeyboardForm inherits EditDialogBase {
         input-type: InputType.decimal;
         enabled: root.key-index == 0;
     }
+    } // dlg-keys
 }

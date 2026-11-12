@@ -1,13 +1,14 @@
 // BulkEditTimeoutsForm — port of EditForms/BulkEditTimeoutsForm.cs
 // (309x268 client). "Bulk Edit Timeouts".
 
-import { DlgButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, DlgButton } from "../edit_dialog_base.slint";
 import { WinRadioML, WinSpinInt } from "misc_widgets.slint";
 
 export component BulkEditTimeoutsForm inherits Window {
     width: 309px;
     height: 268px;
     default-font-size: 11px;
+    default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Bulk Edit Timeouts";
 
@@ -20,6 +21,11 @@ export component BulkEditTimeoutsForm inherits Window {
     callback cancel();
 
     // label1 at (12,9) — 2-line caption.
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok(); }
+        cancel => { root.cancel(); }
     Text {
         x: 12px;
         y: 9px;
@@ -89,4 +95,5 @@ export component BulkEditTimeoutsForm inherits Window {
         text: "Cancel";
         clicked => { root.cancel(); }
     }
+    } // dlg-keys
 }

@@ -100,6 +100,10 @@ impl ShellCtx {
         refresh: Rc<Cell<bool>>,
         window: &MainWindow,
     ) -> Self {
+        // Register the `CenterParent` anchor — idempotent, and the
+        // launcher binary never builds a ShellCtx so its dialogs keep
+        // the OS default placement.
+        PARENT_WINDOW.with(|p| *p.borrow_mut() = Some(window.as_weak()));
         Self {
             state,
             recorder,
@@ -169,6 +173,45 @@ fn post_dialog(ctx: &ShellCtx) {
     sync_recorder_collection(&ctx.state, &ctx.recorder);
     sync_settings(ctx);
     ctx.refresh.set(true);
+}
+
+thread_local! {
+    /// Main-window weak handle used as the `CenterParent` anchor for
+    /// dialog placement. Set once by [`ShellCtx::new`]; `None` in the
+    /// launcher binary (its dialogs then keep the OS default position).
+    static PARENT_WINDOW: RefCell<Option<slint::Weak<MainWindow>>> =
+        const { RefCell::new(None) };
+}
+
+/// `FormStartPosition.CenterParent` compatibility: move `form`'s window to the
+/// centre of the main window. No-op when no parent is registered or the
+/// geometry is degenerate. Call after `show()` — the OS window (and a
+/// real size) only exists then.
+pub(crate) fn center_dialog<T: ComponentHandle>(form: &T) {
+    let Some(parent) = PARENT_WINDOW.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    let Some(parent) = parent.upgrade() else {
+        return;
+    };
+    let child = form.window();
+    let child_size = child.size();
+    let parent_win = parent.window();
+    let parent_size = parent_win.size();
+    let parent_pos = parent_win.position();
+    let x = parent_pos.x + (parent_size.width as i32 - child_size.width as i32) / 2;
+    let y = parent_pos.y + (parent_size.height as i32 - child_size.height as i32) / 2;
+    child.set_position(slint::PhysicalPosition::new(x, y));
+}
+
+/// `show()` + [`center_dialog`] in one call so every dialog opener
+/// gets `CenterParent` placement without repeating the pair.
+pub(crate) fn show_centered<T: ComponentHandle>(
+    form: &T,
+) -> Result<(), slint::PlatformError> {
+    form.show()?;
+    center_dialog(form);
+    Ok(())
 }
 
 // ===========================================================================
@@ -806,7 +849,7 @@ fn open_settings_dialog(ctx: &ShellCtx) {
             }
         });
     }
-    if let Err(e) = form.show() {
+    if let Err(e) = show_centered(&form) {
         eprintln!("openrecorder: cannot show settings dialog: {e}");
     }
 }
@@ -872,7 +915,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         });
     }
 
-    if let Err(e) = form.show() {
+    if let Err(e) = show_centered(&form) {
         eprintln!("openrecorder: cannot show schedule dialog: {e}");
     }
 }
@@ -924,7 +967,7 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
             }
         });
     }
-    if let Err(e) = form.show() {
+    if let Err(e) = show_centered(&form) {
         eprintln!("openrecorder: cannot show hotkey-bind dialog: {e}");
     }
     let _ = ctx;
@@ -948,7 +991,7 @@ fn open_about_dialog() {
             }
         });
     }
-    if let Err(e) = form.show() {
+    if let Err(e) = show_centered(&form) {
         eprintln!("openrecorder: cannot show about dialog: {e}");
     }
 }
@@ -1002,7 +1045,7 @@ fn open_register_dialog(ctx: &ShellCtx) {
             let _ = weak.upgrade();
         });
     }
-    if let Err(e) = form.show() {
+    if let Err(e) = show_centered(&form) {
         eprintln!("openrecorder: cannot show register dialog: {e}");
     }
 }
@@ -1052,7 +1095,7 @@ fn open_check_updates_dialog(ctx: &ShellCtx) {
             ctx2.refresh.set(true);
         });
     }
-    if let Err(e) = form.show() {
+    if let Err(e) = show_centered(&form) {
         eprintln!("openrecorder: cannot show update dialog: {e}");
     }
 }
@@ -1124,7 +1167,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
             ctx2.refresh.set(true);
         });
     }
-    if let Err(e) = form.show() {
+    if let Err(e) = show_centered(&form) {
         eprintln!("openrecorder: cannot show welcome dialog: {e}");
     }
 }
@@ -1159,7 +1202,7 @@ fn show_prompt_form(
             on_ok(spec);
         });
     }
-    if let Err(e) = form.show() {
+    if let Err(e) = show_centered(&form) {
         eprintln!("openrecorder: cannot show prompt dialog: {e}");
     }
 }
@@ -1211,7 +1254,7 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
             }
         });
     }
-    if let Err(e) = form.show() {
+    if let Err(e) = show_centered(&form) {
         eprintln!("openrecorder: cannot show bulk-timeouts dialog: {e}");
     }
 }

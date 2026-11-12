@@ -1,7 +1,7 @@
 // EditLabelForm — port of EditForms/EditLabelForm.cs.
 // LABEL command name editor.
 
-import { EditDialogBase, DlgEdit } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgEdit } from "../edit_dialog_base.slint";
 
 export component EditLabelForm inherits EditDialogBase {
 
@@ -17,6 +17,11 @@ export component EditLabelForm inherits EditDialogBase {
     in-out property <string> label-name: "";
 
     // label1 "Label name:" at (85,150); txLabelName at (156,147,255x20).
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 85px;
         y: 150px;
@@ -30,4 +35,5 @@ export component EditLabelForm inherits EditDialogBase {
         height: 20px;
         text <=> root.label-name;
     }
+    } // dlg-keys
 }

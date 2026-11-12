@@ -4,7 +4,7 @@
 //
 // window-titles is fed by the Rust side (WinApi.GetDesktopWindowsTitles);
 // `refresh-list` asks for a refill (btnRefresh "refresh").
-import { EditDialogBase, GroupBoxPanel, DlgEdit, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgEdit, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
 
 export component EditWaitForWindowForm inherits EditDialogBase {
     title-text: "By adding a WAIT FOR WINDOW statement you instruct the macro engine to\nwait for a particular window to appear or disappear.";
@@ -25,6 +25,11 @@ export component EditWaitForWindowForm inherits EditDialogBase {
     cancel => { root.cancel-pressed(); }
 
     // groupBox1 "Wait type" @16,57 476x92
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     grp := GroupBoxPanel {
         x: 16px;
         y: 57px;
@@ -113,4 +118,5 @@ export component EditWaitForWindowForm inherits EditDialogBase {
         values: root.window-titles;
         text <=> root.window-title-text;
     }
+    } // dlg-keys
 }

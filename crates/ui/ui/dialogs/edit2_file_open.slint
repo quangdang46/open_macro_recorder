@@ -1,7 +1,7 @@
 // EditFileOpenForm — port of EditFileOpenForm.cs.
 // Executes a program / opens a file: path + browse, optional parameters,
 // run-as-admin checkbox, "Test launch" button (not the IF chrome).
-import { EditDialogBase, DlgEdit, DlgCheckBox, DlgButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgEdit, DlgCheckBox, DlgButton } from "../edit_dialog_base.slint";
 
 export component EditFileOpenForm inherits EditDialogBase {
 
@@ -23,6 +23,11 @@ export component EditFileOpenForm inherits EditDialogBase {
     callback test-launch();
 
     // label1 "File/Program path:" @12,81
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
         y: 81px;
@@ -81,4 +86,5 @@ export component EditFileOpenForm inherits EditDialogBase {
         text: "Test launch";
         clicked => { root.test-launch(); }
     }
+    } // dlg-keys
 }

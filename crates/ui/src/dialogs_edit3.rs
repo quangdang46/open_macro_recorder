@@ -1151,7 +1151,7 @@ fn open_color_picker(
             }
         });
     }
-    picker.show()
+    crate::dialog_shell::show_centered(&picker)
 }
 
 /// `SelectorUtils.CaptureRectangle`/`CaptureImage` — ImageOverlayForm
@@ -1273,7 +1273,7 @@ pub fn open_edit_find_pixel(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1390,7 +1390,7 @@ pub fn open_edit_if_pixel_found(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1483,7 +1483,7 @@ pub fn open_edit_if_pixel(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1587,7 +1587,7 @@ pub fn open_edit_find_image(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1713,7 +1713,7 @@ pub fn open_edit_if_image(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 

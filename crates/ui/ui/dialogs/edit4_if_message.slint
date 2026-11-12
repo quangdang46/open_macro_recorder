@@ -1,7 +1,7 @@
 // EditIfMessageForm — port of EditForms/EditIfMessageForm.cs.
 // BaseEditIfForm chrome (show-if-chrome); IF MESSAGE editor.
 
-import { EditDialogBase, DlgEdit } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgEdit } from "../edit_dialog_base.slint";
 
 export component EditIfMessageForm inherits EditDialogBase {
 
@@ -23,13 +23,19 @@ export component EditIfMessageForm inherits EditDialogBase {
     // label1 "Message:" at (13,98); txMessage multiline (16,114,476x104).
     in-out property <string> message-text: "";
 
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
+        enter-commits: !message-edit.input-has-focus;
     Text {
         x: 13px;
         y: 98px;
         text: "Message:";
         color: #000000;
     }
-    DlgEdit {
+    message-edit := DlgEdit {
         x: 16px;
         y: 114px;
         width: 476px;
@@ -37,4 +43,5 @@ export component EditIfMessageForm inherits EditDialogBase {
         single-line: false;
         text <=> root.message-text;
     }
+    } // dlg-keys
 }

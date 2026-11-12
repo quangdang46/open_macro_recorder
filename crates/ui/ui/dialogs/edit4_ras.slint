@@ -2,7 +2,7 @@
 // RAS/VPN/dial-up connection picker; `ras-values` is filled by Rust from the
 // RAS entries file (sorted, editable combo in WinForms).
 
-import { EditDialogBase, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, EditableCombo } from "../edit_dialog_base.slint";
 
 export component EditRasForm inherits EditDialogBase {
 
@@ -20,6 +20,11 @@ export component EditRasForm inherits EditDialogBase {
     in-out property <int> connection-index: -1;
 
     // label1 at (12,102); lstRASConnections at (15,118,311x21).
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
         y: 102px;
@@ -35,4 +40,5 @@ export component EditRasForm inherits EditDialogBase {
         text <=> root.connection-name;
         current-index <=> root.connection-index;
     }
+    } // dlg-keys
 }

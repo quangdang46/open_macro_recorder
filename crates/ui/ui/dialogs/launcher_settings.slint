@@ -23,13 +23,14 @@
 //   * The launcher HotkeyControl maps only Ctrl/Alt/Shift ->
 //     `allow-win-modifier: false` (HotkeyModifiersNative drops Win).
 
-import { DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
+import { DialogKeyScope, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
 import { HotkeyControl } from "../../src/hotkey_control.slint";
 
 export component LauncherSettingsForm inherits Window {
     width: 306px;
     height: 270px;
     default-font-size: 11px;
+    default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Settings";
 
@@ -45,6 +46,11 @@ export component LauncherSettingsForm inherits Window {
     callback cancel();  // btnCancel
 
     // cbAutoStart @12,35 — "Auto start Macro Launcher with Windows"
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok(); }
+        cancel => { root.cancel(); }
     DlgCheckBox {
         x: 12px;
         y: 35px;
@@ -104,4 +110,5 @@ export component LauncherSettingsForm inherits Window {
         text: "Cancel";
         clicked => { root.cancel(); }
     }
+    } // dlg-keys
 }

@@ -1,7 +1,7 @@
 // EditIfProcessForm — port of EditIfProcessForm.cs (BaseEditIfForm).
 // IF Process Exists: process-name dropdown, wildcard NOTE, regex cb,
 // help link + Test button.
-import { EditDialogBase, DlgButton, DlgCheckBox, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgButton, DlgCheckBox, EditableCombo } from "../edit_dialog_base.slint";
 
 export component EditIfProcessForm inherits EditDialogBase {
 
@@ -26,6 +26,11 @@ export component EditIfProcessForm inherits EditDialogBase {
     callback refresh-list();
 
     // label1 "Process name:" @12,146
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
         y: 146px;
@@ -68,4 +73,5 @@ export component EditIfProcessForm inherits EditDialogBase {
         values: root.process-names;
         text <=> root.process-name-text;
     }
+    } // dlg-keys
 }

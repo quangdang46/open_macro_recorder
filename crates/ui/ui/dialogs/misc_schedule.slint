@@ -1,13 +1,14 @@
 // ScheduleForm — port of EditForms/ScheduleForm.cs (425x248 client).
 // Creates a scheduled task; requires a saved macro file (MacroFilePath).
 
-import { GroupBoxPanel, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
+import { DialogKeyScope, GroupBoxPanel, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
 import { WinRadioML, WinSpinInt, WinLink } from "misc_widgets.slint";
 
 export component ScheduleForm inherits Window {
     width: 425px;
     height: 248px;
     default-font-size: 11px;
+    default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Schedule a macro";
 
@@ -25,6 +26,11 @@ export component ScheduleForm inherits Window {
     callback open-task-scheduler();
 
     // label2 at (12,9).
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok(); }
+        cancel => { root.cancel(); }
     Text {
         x: 12px;
         y: 9px;
@@ -157,4 +163,5 @@ export component ScheduleForm inherits Window {
         text: "Cancel";
         clicked => { root.cancel(); }
     }
+    } // dlg-keys
 }

@@ -1,7 +1,7 @@
 // HotkeyBindDialog — port of MiscDialogs.cs (520x400): grid listing macro
 // file / hotkey / modifiers rows fed by Rust + Close button.
 
-import { DlgButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, DlgButton } from "../edit_dialog_base.slint";
 
 // One row of the bind grid (mirrors the DataGridView rows).
 export struct HotkeyBindRow {
@@ -14,6 +14,7 @@ export component HotkeyBindDialog inherits Window {
     width: 520px;
     height: 400px;
     default-font-size: 11px;
+    default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Bind macros to hotkeys";
 
@@ -23,6 +24,11 @@ export component HotkeyBindDialog inherits Window {
     callback closed();
 
     // Column header strip (~20px), three columns over a 480px-wide area.
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.closed(); }
+        cancel => { root.closed(); }
     Rectangle {
         x: 12px;
         y: 12px;
@@ -113,4 +119,5 @@ export component HotkeyBindDialog inherits Window {
         text: "Close";
         clicked => { root.closed(); }
     }
+    } // dlg-keys
 }

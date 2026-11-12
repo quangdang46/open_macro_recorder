@@ -1,6 +1,6 @@
 // EditIfWndInFocusForm — port of EditIfWndInFocusForm.cs (BaseEditIfForm).
 // IF Window In Focus: title dropdown, wildcard NOTE, regex cb, help+Test.
-import { EditDialogBase, DlgButton, DlgCheckBox, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgButton, DlgCheckBox, EditableCombo } from "../edit_dialog_base.slint";
 
 export component EditIfWndInFocusForm inherits EditDialogBase {
 
@@ -25,6 +25,11 @@ export component EditIfWndInFocusForm inherits EditDialogBase {
     callback refresh-list();
 
     // label1 "Window title:" @13,132
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 13px;
         y: 132px;
@@ -67,4 +72,5 @@ export component EditIfWndInFocusForm inherits EditDialogBase {
         values: root.window-titles;
         text <=> root.window-title-text;
     }
+    } // dlg-keys
 }

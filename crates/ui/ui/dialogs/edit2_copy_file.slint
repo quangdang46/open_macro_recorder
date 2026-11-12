@@ -1,6 +1,6 @@
 // EditCopyFileForm — port of EditCopyFileForm.cs.
 // Copy File: From/To paths each with a browse... button (open/save dialogs).
-import { EditDialogBase, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
 
 export component EditCopyFileForm inherits EditDialogBase {
 
@@ -20,6 +20,11 @@ export component EditCopyFileForm inherits EditDialogBase {
     callback browse-to();
 
     // label1 "From:" @12,95 + txPath @12,111 399x20 + btnBrowse @417,109
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
         y: 95px;
@@ -60,4 +65,5 @@ export component EditCopyFileForm inherits EditDialogBase {
         text: "browse...";
         clicked => { root.browse-to(); }
     }
+    } // dlg-keys
 }

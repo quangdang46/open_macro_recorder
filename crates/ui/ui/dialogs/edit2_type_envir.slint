@@ -2,7 +2,7 @@
 // Type Environment Variable: editable sorted dropdown of env var names
 // (live-filled by the Rust side from the process environment).
 // Verbatim typos kept: "evironment" in title, "variale" in label.
-import { EditDialogBase, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, EditableCombo } from "../edit_dialog_base.slint";
 
 export component EditTypeEnvirForm inherits EditDialogBase {
 
@@ -19,6 +19,11 @@ export component EditTypeEnvirForm inherits EditDialogBase {
     in-out property <string> var-name-text;
 
     // label1 "Environment variale name" @12,105 (sic, no colon)
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
         y: 105px;
@@ -33,4 +38,5 @@ export component EditTypeEnvirForm inherits EditDialogBase {
         values: root.env-names;
         text <=> root.var-name-text;
     }
+    } // dlg-keys
 }

@@ -39,7 +39,7 @@ use openrecorder_ui as ui;
 use openrecorder_ui::dialog_shell::{self, ShellCtx};
 use openrecorder_ui::edit_flow::{AppState, FileOutcome};
 use openrecorder_ui::record_play::RecorderApp;
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model as _};
 
 /// How often the shell timer drains forwarded-instance requests, playback
 /// `UiRequest`s and the playback-finished edge. 50 ms keeps the
@@ -323,6 +323,110 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         });
     }
 
+    // MenuStrip keyboard navigation (MainForm.cs `menuStrip1`): Alt/F10
+    // toggles menu mode, arrows move the highlight skipping
+    // sep/invisible/disabled rows, Enter dispatches the selected item
+    // through the same `menu-action`/`insert-command` callbacks a click
+    // would, Esc closes innermost-first. The state machine is
+    // `ui::menu_nav`; this block only gathers the `menu-items-*` models,
+    // applies the resulting `menu-*` properties and fires activation.
+    {
+        let weak = window.as_weak();
+        window.on_menu_nav_key(move |code| {
+            let Some(win) = weak.upgrade() else { return };
+            let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
+                return;
+            };
+            let recent: Vec<String> = {
+                let m = win.get_recent_files();
+                (0..m.row_count())
+                    .filter_map(|i| m.row_data(i))
+                    .map(|s| s.to_string())
+                    .collect()
+            };
+            let st = ui::menu_nav::MenuNavState {
+                menu_kb: win.get_menu_kb(),
+                open_index: win.get_menu_open_index(),
+                sel_top: win.get_menu_sel_top(),
+                sel_drop: win.get_menu_sel_drop(),
+                sel_mid: win.get_menu_sel_mid(),
+                sel_leaf: win.get_menu_sel_leaf(),
+                sub1: win.get_menu_sub1(),
+                sub2: win.get_menu_sub2(),
+            };
+            // Drop-level row sets for all seven titles (menu cycling).
+            let models = [
+                win.get_menu_items_file(),
+                win.get_menu_items_edit(),
+                win.get_menu_items_view(),
+                win.get_menu_items_insert(),
+                win.get_menu_items_actions(),
+                win.get_menu_items_tools(),
+                win.get_menu_items_help(),
+            ];
+            let menus: Vec<Vec<ui::menu_nav::NavRow>> = models
+                .iter()
+                .map(|m| ui::menu_nav::drop_rows(m, &recent))
+                .collect();
+            // Mid/leaf rows for the currently open sub1/sub2 popups.
+            let drop_idx = if st.open_index >= 0 {
+                st.open_index
+            } else {
+                st.sel_top.max(0)
+            }
+            .clamp(0, ui::menu_nav::TITLES as i32 - 1) as usize;
+            let (mid, leaf): (Vec<ui::menu_nav::NavRow>, Vec<ui::menu_nav::NavRow>) =
+                if st.sub1 >= 0 {
+                    match models[drop_idx].row_data(st.sub1 as usize) {
+                        Some(node) if node.recent => {
+                            (ui::menu_nav::recent_rows(&recent), Vec::new())
+                        }
+                        Some(node) => {
+                            let mid_model = node.children;
+                            let mid_rows = ui::menu_nav::mid_rows(&mid_model);
+                            let leaf_rows = if st.sub2 >= 0 {
+                                mid_model
+                                    .row_data(st.sub2 as usize)
+                                    .map(|m| ui::menu_nav::leaf_rows(&m.children))
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            (mid_rows, leaf_rows)
+                        }
+                        None => (Vec::new(), Vec::new()),
+                    }
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+            let ctx = ui::menu_nav::NavCtx {
+                menus: &menus,
+                mid: &mid,
+                leaf: &leaf,
+            };
+            let res = ui::menu_nav::nav_key(&st, key, &ctx);
+            let ns = res.state;
+            win.set_menu_kb(ns.menu_kb);
+            win.set_menu_open_index(ns.open_index);
+            win.set_menu_sel_top(ns.sel_top);
+            win.set_menu_sel_drop(ns.sel_drop);
+            win.set_menu_sel_mid(ns.sel_mid);
+            win.set_menu_sel_leaf(ns.sel_leaf);
+            win.set_menu_sub1(ns.sub1);
+            win.set_menu_sub2(ns.sub2);
+            // Enter on a leaf fires the same callback a click would —
+            // `invoke_*` runs the `on_menu_action`/`on_insert_command`
+            // handlers registered above.
+            if let Some((action, kind)) = res.activate {
+                if kind == 0 {
+                    win.invoke_menu_action(action.into());
+                } else {
+                    win.invoke_insert_command(action.into());
+                }
+            }
+        });
+    }
+
     // Right-click context menu — `"edit.*"` ids reuse the Edit-menu
     // handlers; insert_spec ids go through `insert-command`.
     {
@@ -418,9 +522,23 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let mut strip_paused: Option<bool> = None;
         let mut playback_strip_shown = false;
         let mut playback_state_pushed: Option<ui::strips::PlaybackStripState> = None;
+        // `preferred-width/height` alone opens at min-width under winit —
+        // `set_size` must wait for the realised window, so retry across
+        // the first ticks (MainForm `ClientSize = 1476x1172`,
+        // `MainForm.cs:4086`; outer bounds land on 1476x1204).
+        let mut size_attempts = 0u8;
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, SHELL_TICK, move || {
             let Some(win) = weak.upgrade() else { return };
+            // ~2s of retries covers slow first realisation; repeated
+            // set_size to the same value is a no-op for the window manager.
+            if size_attempts < 40 {
+                size_attempts += 1;
+                win.window()
+                    .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+                        1476.0, 1172.0,
+                    )));
+            }
 
             // Second-instance requests (C# `ShowMe`).
             let reqs: Vec<eng::ShowMeRequest> = pending
@@ -503,6 +621,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                                 .window()
                                 .set_position(slint::PhysicalPosition::new(x, y));
                             let _ = strip.show();
+                            // The OS window only exists after show() — the
+                            // creation-time install_strip_chrome retries all
+                            // fired while hidden. Re-arm now that it's real.
+                            ui::strips::install_strip_chrome(strip.window());
                         } else {
                             let _ = strip.hide();
                         }
@@ -552,6 +674,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                                 .window()
                                 .set_position(slint::PhysicalPosition::new(x, y));
                             let _ = strip.show();
+                            // Same as the record strip: chrome must be
+                            // (re)applied after the window is realised.
+                            ui::strips::install_strip_chrome(strip.window());
                         } else {
                             let _ = strip.hide();
                         }
@@ -582,20 +707,6 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         tick
     };
     let _timers = (sched_timer, tick);
-
-    // `preferred-width/height` alone opens at min-width under winit —
-    // resize once the window is realised. MainForm `ClientSize =
-    // 1476x1172` (`MainForm.cs:4086`); `set_size` excludes the frame, so
-    // the outer bounds land on the original 1476x1204.
-    let win_weak = window.as_weak();
-    slint::Timer::single_shot(std::time::Duration::from_millis(120), move || {
-        if let Some(w) = win_weak.upgrade() {
-            w.window()
-                .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
-                    1476.0, 1172.0,
-                )));
-        }
-    });
 
     match window.run() {
         Ok(()) => ExitCode::SUCCESS,

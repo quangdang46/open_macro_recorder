@@ -1128,7 +1128,7 @@ pub fn open_edit_comment(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1174,7 +1174,7 @@ pub fn open_edit_csharp(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1229,7 +1229,7 @@ pub fn open_edit_goto(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1298,7 +1298,7 @@ pub fn open_edit_if_clip(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1364,7 +1364,7 @@ pub fn open_edit_if_cur_iter(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1433,7 +1433,7 @@ pub fn open_edit_if_message(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1478,7 +1478,7 @@ pub fn open_edit_label(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1523,7 +1523,7 @@ pub fn open_edit_message_box(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1585,7 +1585,7 @@ pub fn open_edit_play_macro(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1641,7 +1641,7 @@ pub fn open_edit_ras(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1686,7 +1686,7 @@ pub fn open_edit_repeat(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1731,7 +1731,7 @@ pub fn open_edit_shutdown(
             }
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 
@@ -1791,7 +1791,7 @@ pub fn open_edit_url(
             draft.test_launch(&cmd, &*host, &hooks);
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
 

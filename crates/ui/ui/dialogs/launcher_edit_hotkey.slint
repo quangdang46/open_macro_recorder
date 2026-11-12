@@ -26,13 +26,14 @@
 //   * OpenFileDialog ("Macro files|*.mcr") is a `browse()` callback; the
 //     host supplies the picker (rfd is not a ui dependency yet).
 
-import { DlgButton, DlgEdit } from "../edit_dialog_base.slint";
+import { DialogKeyScope, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
 import { HotkeyControl } from "../../src/hotkey_control.slint";
 
 export component LauncherEditHotkeyForm inherits Window {
     width: 363px;
     height: 136px;
     default-font-size: 11px;
+    default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Edit Hotkey";
 
@@ -52,6 +53,11 @@ export component LauncherEditHotkeyForm inherits Window {
     }
 
     // label1 "Macro file:" @12,17
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok(); }
+        cancel => { root.cancel(); }
     Text {
         x: 12px;
         y: 17px;
@@ -112,4 +118,5 @@ export component LauncherEditHotkeyForm inherits Window {
         text: "Cancel";
         clicked => { root.cancel(); }
     }
+    } // dlg-keys
 }

@@ -1,7 +1,7 @@
 // EditGotoForm — port of EditForms/EditGotoForm.cs.
 // GOTO label picker; `label-values` is filled by Rust with all LABEL commands.
 
-import { EditDialogBase, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, EditableCombo } from "../edit_dialog_base.slint";
 
 export component EditGotoForm inherits EditDialogBase {
 
@@ -20,6 +20,11 @@ export component EditGotoForm inherits EditDialogBase {
 
     // label1 "&Where to jump (label name):" at (32,137) — '&' is the WinForms
     // mnemonic marker, not displayed.
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 32px;
         y: 137px;
@@ -36,4 +41,5 @@ export component EditGotoForm inherits EditDialogBase {
         text <=> root.label-name;
         current-index <=> root.label-index;
     }
+    } // dlg-keys
 }

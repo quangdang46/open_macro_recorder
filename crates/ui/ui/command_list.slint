@@ -60,6 +60,11 @@ export component CommandList inherits Rectangle {
     /// Index of the row that receives Enter/keyboard actions — the last
     /// clicked row (WinForms focused item). Rust may overwrite it.
     in-out property <int> current-index: -1;
+    /// While a MenuStrip menu is open or in keyboard menu mode, the
+    /// list's Enter/Backspace/Escape bindings stand down so the menu's
+    /// own key handling (MainWindow `kb` FocusScope) sees the keys —
+    /// WinForms menus are modal-ish while open.
+    in property <bool> menu-modal: false;
 
     // Row click: parent recomputes the selection (ctrl toggles, shift
     // selects the range from the anchor) and rewrites `rows` selected flags.
@@ -290,17 +295,22 @@ export component CommandList inherits Rectangle {
 
         KeyBinding {
             keys: @keys(Return);
-            enabled: root.current-index >= 0 && root.current-index < root.rows.length;
+            enabled: !root.menu-modal
+                && root.current-index >= 0
+                && root.current-index < root.rows.length;
             activated => { root.activate(root.current-index); }
         }
         KeyBinding {
             keys: @keys(Backspace);
-            enabled: root.current-index >= 0 && root.current-index < root.rows.length;
+            enabled: !root.menu-modal
+                && root.current-index >= 0
+                && root.current-index < root.rows.length;
             activated => { root.delete-request(); }
         }
         // Escape dismisses an open context menu (handled by MainWindow).
         KeyBinding {
             keys: @keys(Escape);
+            enabled: !root.menu-modal;
             activated => { root.escape-request(); }
         }
     }

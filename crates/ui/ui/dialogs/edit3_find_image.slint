@@ -6,7 +6,7 @@
 //
 // preview-image / has-preview are set by the Rust side (the C# picImage
 // PictureBox shows a captured Bitmap or a blank placeholder).
-import { EditDialogBase, DlgEdit, DlgButton, DlgRadioButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgEdit, DlgButton, DlgRadioButton } from "../edit_dialog_base.slint";
 
 export component EditFindImageForm inherits EditDialogBase {
 
@@ -35,6 +35,11 @@ export component EditFindImageForm inherits EditDialogBase {
     private property <bool> specific-region: root.region-index == 2;
 
     // label1 "Image to search for:" @12,61
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
         y: 61px;
@@ -193,4 +198,5 @@ export component EditFindImageForm inherits EditDialogBase {
         text: "Be careful, selecting large images affects performance. Recommended size is 50x50 or less.";
         color: #404040;
     }
+    } // dlg-keys
 }

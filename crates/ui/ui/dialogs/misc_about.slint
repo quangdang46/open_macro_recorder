@@ -1,12 +1,13 @@
 // AboutForm — port of EditForms/AboutForm.cs (379x198 client).
 // "About Macro Recorder" — picture, version, copyright, registration line.
 
-import { DlgButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, DlgButton } from "../edit_dialog_base.slint";
 
 export component AboutForm inherits Window {
     width: 379px;
     height: 198px;
     default-font-size: 11px;
+    default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "About Macro Recorder";
 
@@ -19,6 +20,11 @@ export component AboutForm inherits Window {
     callback ok();
 
     // pictureBox1 128x128 @ (12,12), about_picture.png.
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok(); }
+        cancel => { root.ok(); }
     Image {
         source: @image-url("../../../../assets/recorder/Icons/about_picture.png");
         x: 12px;
@@ -75,4 +81,5 @@ export component AboutForm inherits Window {
         text: "OK";
         clicked => { root.ok(); }
     }
+    } // dlg-keys
 }

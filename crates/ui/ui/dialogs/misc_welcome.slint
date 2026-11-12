@@ -2,12 +2,13 @@
 // Startup screen: big RECORD button, recent-files list (max 5),
 // "Don't show this at startup" checkbox, Close button.
 
-import { DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
+import { DialogKeyScope, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
 
 export component WelcomeForm inherits Window {
     width: 386px;
     height: 137px;
     default-font-size: 11px;
+    default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Welcome to Macro Recorder!";
 
@@ -30,6 +31,10 @@ export component WelcomeForm inherits Window {
     // btnRecord — 175x72 @ (12,12), welcome_btnRecord image + text
     // (ContentAlignment MiddleLeft; designer text has 14 leading spaces for
     // the image gutter — reproduced via image + label offset instead).
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        cancel => { root.closed(); }
     rec-btn := Rectangle {
         x: 12px;
         y: 12px;
@@ -80,11 +85,13 @@ export component WelcomeForm inherits Window {
         border-color: #a0a0a0;
         clip: true;
 
+        // WinForms ListBox item height at 8.25pt ≈ 14px (56px box shows
+        // ~4 recent entries, not 3).
         for item[i] in root.shown-files : Rectangle {
             x: 0px;
-            y: i * 18px;
+            y: i * 14px;
             width: 100%;
-            height: 18px;
+            height: 14px;
             background: item-touch.has-hover && root.has-recent ? #dbe9f9 : transparent;
 
             Text {
@@ -120,4 +127,5 @@ export component WelcomeForm inherits Window {
         text: "Close";
         clicked => { root.closed(); }
     }
+    } // dlg-keys
 }

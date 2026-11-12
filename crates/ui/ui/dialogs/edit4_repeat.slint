@@ -2,6 +2,7 @@
 // REPEAT X TIMES editor: 4 modes (number / prompt / clipboard / random 0..N).
 
 import {
+    DialogKeyScope,
     EditDialogBase,
     DlgEdit,
     DlgRadioButton,
@@ -27,6 +28,11 @@ export component EditRepeatForm inherits EditDialogBase {
     in-out property <int> random-upper-limit: 10;
 
     // txtRepeatCount NumericUpDown (167,98,120x20), Maximum=100000.
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     WinSpinInt {
         x: 167px;
         y: 98px;
@@ -86,4 +92,5 @@ export component EditRepeatForm inherits EditDialogBase {
         max-value: 100;
         enabled: root.repeat-mode == 3;
     }
+    } // dlg-keys
 }

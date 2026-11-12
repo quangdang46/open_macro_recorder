@@ -1,12 +1,13 @@
 // ExceptionForm — port of EditForms/ExceptionForm.cs (643x333 client).
 // "Exception": read-only multiline error text + copy-details + close.
 
-import { DlgButton, DlgEdit } from "../edit_dialog_base.slint";
+import { DialogKeyScope, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
 
 export component ExceptionForm inherits Window {
     width: 643px;
     height: 333px;
     default-font-size: 11px;
+    default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Exception";
 
@@ -18,6 +19,11 @@ export component ExceptionForm inherits Window {
     callback closed();
 
     // label1 "Error!" at (12,9).
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.closed(); }
+        cancel => { root.closed(); }
     Text {
         x: 12px;
         y: 9px;
@@ -53,4 +59,5 @@ export component ExceptionForm inherits Window {
         text: "Close";
         clicked => { root.closed(); }
     }
+    } // dlg-keys
 }

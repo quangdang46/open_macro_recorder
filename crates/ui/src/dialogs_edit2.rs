@@ -1312,7 +1312,7 @@ pub fn open_edit_file_open(
             FileOpenDraft::from_form(&f).test_launch(&cmd, &*host, &hooks2);
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(Some(form))
 }
 
@@ -1345,7 +1345,7 @@ pub fn open_edit_copy_file(
             });
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(Some(form))
 }
 
@@ -1369,7 +1369,7 @@ pub fn open_edit_del_file(
             });
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(Some(form))
 }
 
@@ -1393,7 +1393,7 @@ pub fn open_edit_if_file_exists(
             });
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(Some(form))
 }
 
@@ -1426,7 +1426,7 @@ pub fn open_edit_close_window(
         });
     }
     let _ = hooks;
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(Some(form))
 }
 
@@ -1453,7 +1453,7 @@ pub fn open_edit_switch_to_window(
         });
     }
     let _ = hooks;
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(Some(form))
 }
 
@@ -1480,7 +1480,7 @@ pub fn open_edit_if_window_exists(
         });
     }
     let _ = hooks;
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(Some(form))
 }
 
@@ -1507,7 +1507,7 @@ pub fn open_edit_if_wnd_in_focus(
         });
     }
     let _ = hooks;
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(Some(form))
 }
 
@@ -1550,7 +1550,7 @@ pub fn open_edit_move_wnd(
             d.apply_to_form(&f);
         });
     }
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(Some(form))
 }
 
@@ -1577,7 +1577,7 @@ pub fn open_edit_if_process(
         });
     }
     let _ = hooks;
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(Some(form))
 }
 
@@ -1593,7 +1593,7 @@ pub fn open_edit_set_clip(
     let form = EditSetClipForm::new()?;
     draft.apply_to_form(&form);
     let _ = hooks;
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(Some(form))
 }
 
@@ -1609,7 +1609,7 @@ pub fn open_edit_incr_clip(
     let form = EditIncrClipForm::new()?;
     draft.apply_to_form(&form);
     let _ = hooks;
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(Some(form))
 }
 
@@ -1625,7 +1625,7 @@ pub fn open_edit_type_text(
     let form = EditTypeTextForm::new()?;
     draft.apply_to_form(&form);
     let _ = hooks;
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(Some(form))
 }
 
@@ -1641,7 +1641,7 @@ pub fn open_edit_type_date(
     let form = EditTypeDateForm::new()?;
     draft.apply_to_form(&form);
     let _ = hooks;
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(Some(form))
 }
 
@@ -1660,7 +1660,7 @@ pub fn open_edit_type_envir(
     draft.apply_to_form(&form);
     form.set_env_names(string_model(env_var_names()));
     let _ = hooks;
-    form.show()?;
+    crate::dialog_shell::show_centered(&form)?;
     Ok(Some(form))
 }
 

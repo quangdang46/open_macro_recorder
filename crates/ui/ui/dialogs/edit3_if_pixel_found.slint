@@ -1,7 +1,7 @@
 // EditIfPixelFoundForm — port of EditIfPixelFoundForm.cs (BaseEditIfForm).
 // IF Pixel Found: same layout as EditFindPixelForm plus IF chrome.
 // Title verbatim incl "if found" (sic grammar).
-import { EditDialogBase, GroupBoxPanel, DlgEdit, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgEdit, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
 
 export component EditIfPixelFoundForm inherits EditDialogBase {
 
@@ -32,6 +32,11 @@ export component EditIfPixelFoundForm inherits EditDialogBase {
     callback capture-rect();
 
     // label2 "RGB Color:" @12,60
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
         y: 60px;
@@ -153,4 +158,5 @@ export component EditIfPixelFoundForm inherits EditDialogBase {
             clicked => { root.capture-rect(); }
         }
     }
+    } // dlg-keys
 }

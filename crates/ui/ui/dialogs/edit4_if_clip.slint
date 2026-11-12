@@ -2,6 +2,7 @@
 // IF CLIPBOARD editor, IfClipboardCommand). BaseEditIfForm chrome.
 
 import {
+    DialogKeyScope,
     EditDialogBase,
     GroupBoxPanel,
     DlgEdit,
@@ -32,6 +33,12 @@ export component EditIfClipForm inherits EditDialogBase {
     in-out property <int> compare-mode: 0;
 
     // label1 at (12,86); txClipboardText at (15,102,477x53).
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
+        enter-commits: !tx-clip.input-has-focus;
     Text {
         x: 12px;
         y: 86px;
@@ -95,4 +102,5 @@ export component EditIfClipForm inherits EditDialogBase {
         text: "NOT equals/contains/greater";
         checked <=> root.not-equal;
     }
+    } // dlg-keys
 }

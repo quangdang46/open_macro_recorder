@@ -1,7 +1,7 @@
 // EditURLForm — port of EditForms/EditURLForm.cs.
 // URL command: web address + "Test launch" button.
 
-import { EditDialogBase, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
 
 export component EditURLForm inherits EditDialogBase {
 
@@ -17,6 +17,11 @@ export component EditURLForm inherits EditDialogBase {
     in-out property <string> url: "";
 
     // label1 "Web address:" at (13,125); txPath at (92,122,400x20).
+    dlg-keys := DialogKeyScope {
+        width: 100%;
+        height: 100%;
+        ok => { root.ok-pressed(); }
+        cancel => { root.cancel-pressed(); }
     Text {
         x: 13px;
         y: 125px;
@@ -40,6 +45,7 @@ export component EditURLForm inherits EditDialogBase {
         text: "Test launch";
         clicked => { root.test-launch(); }
     }
+    } // dlg-keys
 
     callback test-launch();
 }
