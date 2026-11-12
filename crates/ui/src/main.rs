@@ -114,7 +114,33 @@ fn main() -> ExitCode {
     .map_err(|e| eprintln!("openrecorder: instance server unavailable: {e}"))
     .ok();
 
+    // Bare binaries get the generic executable icon in the Dock /
+    // Cmd-Tab — the C# app shows `MainForm.ico` (`Icons.app_icon`).
+    #[cfg(target_os = "macos")]
+    set_dock_icon();
+
     run_ui(launch, pending)
+}
+
+/// `NSApplication.setApplicationIconImage` with the recorder icon —
+/// the same image the drawn caption shows (`app_icon.png`, derived
+/// from `assets/recorder/app.ico`).
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let bytes = include_bytes!("../../../assets/recorder/Icons/app_icon.png");
+    let data = NSData::with_bytes(bytes);
+    let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        return;
+    };
+    // SAFETY: main thread, NSApp exists by the time `main` runs.
+    unsafe {
+        NSApplication::sharedApplication(mtm)
+            .setApplicationIconImage(Some(&img));
+    }
 }
 
 /// Interactive path: build the document state, load the `.mcr` argument,
