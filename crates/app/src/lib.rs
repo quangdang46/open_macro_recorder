@@ -141,15 +141,28 @@ pub fn compile_macro(
 ) -> Result<CompileReport> {
     let text = std::fs::read_to_string(input)
         .with_context(|| format!("cannot read {}", input.display()))?;
-    let mut commands = parse_commands_tolerant(&text);
+    let commands = parse_commands_tolerant(&text);
+    compile_commands(&commands, output, runner_template, settings)
+}
 
+/// [`compile_macro`] for an already-parsed command list — the UI
+/// `file.compile-exe` path compiles the live document collection
+/// without round-tripping through a temp `.mcr`.
+pub fn compile_commands(
+    commands: &[eng::SharedCommand],
+    output: &Path,
+    runner_template: &Path,
+    settings: &eng::CompiledExeSettings,
+) -> Result<CompileReport> {
     let total_commands = commands.len();
     let truncated = total_commands > TRIAL_COMMAND_LIMIT;
-    if truncated {
-        commands.truncate(TRIAL_COMMAND_LIMIT);
-    }
+    let compiled = if truncated {
+        &commands[..TRIAL_COMMAND_LIMIT]
+    } else {
+        commands
+    };
 
-    let payload = eng::serialize_with_trailer(&commands, settings);
+    let payload = eng::serialize_with_trailer(compiled, settings);
     let template = std::fs::read(runner_template).with_context(|| {
         format!(
             "cannot read runner template {} — build the `openrecorder-run` binary first \
@@ -171,7 +184,7 @@ pub fn compile_macro(
 
     Ok(CompileReport {
         total_commands,
-        compiled_commands: commands.len(),
+        compiled_commands: compiled.len(),
         truncated,
     })
 }

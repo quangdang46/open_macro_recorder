@@ -43,7 +43,8 @@
 //! - `tools.check-updates` has no updater backend; it shows
 //!   `UpdateFailForm` directly (the "new version detected" sheet) with
 //!   the documented choice handling.
-//! - `file.compile-exe` remains a stderr note (compile-to-EXE bead).
+//! - `file.compile-exe` compiles the live collection via
+//!   [`app::compile_commands`] (trial cap + reminder/build dialogs).
 //! - `tools.restart-admin` is a best-effort OS relaunch; failure is
 //!   logged, not fatal.
 
@@ -971,6 +972,49 @@ fn launch_hotkey_launcher(ctx: &ShellCtx) {
     open_hotkey_bind_dialog(ctx);
 }
 
+/// `file.compile-exe` — C# `CompileToEXE` (`MainForm.cs:1128`):
+/// SaveFileDialog (DefaultExt `exe`, filter `"EXE files|*.exe"`),
+/// trial-cap reminder when unlicensed (>30 commands — always, the port
+/// has no licence check), then `"Build successful"`/`"Build complete"`.
+fn compile_to_exe(ctx: &ShellCtx) {
+    let Some(output) = rfd::FileDialog::new()
+        .add_filter("EXE files", &["exe"])
+        .save_file()
+    else {
+        return; // Cancel — C# `fileName == ""` returns silently.
+    };
+
+    let (commands, compile_settings) = {
+        let state = ctx.state.borrow();
+        (
+            state.collection().commands().to_vec(),
+            eng::CompiledExeSettings::from(state.settings()),
+        )
+    };
+
+    // C# shows the "Reminder" box before writing when the trial cap bites.
+    if commands.len() > app::TRIAL_COMMAND_LIMIT {
+        rfd::MessageDialog::new()
+            .set_title("Reminder")
+            .set_description(app::TRIAL_LIMIT_MESSAGE)
+            .show();
+    }
+
+    let Some(runner) = app::default_runner_template() else {
+        notify_user("cannot find `openrecorder-run` next to this executable");
+        return;
+    };
+    match app::compile_commands(&commands, &output, &runner, &compile_settings) {
+        Ok(_) => {
+            rfd::MessageDialog::new()
+                .set_title("Build complete")
+                .set_description("Build successful")
+                .show();
+        }
+        Err(e) => notify_user(&format!("{e:#}")),
+    }
+}
+
 /// `tools.bind-hotkeys` — xplat `HotkeyBindDialog` (display-only grid)
 /// fed from the persisted launcher hotkey store.
 fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
@@ -1367,7 +1411,8 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, action: &str) {
         MenuOutcome::Handled => ctx.refresh.set(true),
         MenuOutcome::Unhandled => {}
         MenuOutcome::Notify(text) => {
-            eprintln!("openrecorder: {text}");
+            // C# callers use `MessageBox.Show` — a modal box, not a log.
+            notify_user(&text);
             ctx.refresh.set(true);
         }
         MenuOutcome::ConfirmDiscard(payload) => {
@@ -1445,10 +1490,7 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, action: &str) {
         }
         MenuOutcome::RestartAsAdmin => restart_as_admin(),
         MenuOutcome::LaunchHotkeyLauncher => launch_hotkey_launcher(ctx),
-        MenuOutcome::CompileExe => {
-            // Compile-to-EXE bead owns this; keep it visible, not silent.
-            eprintln!("openrecorder: file.compile-exe is not implemented yet");
-        }
+        MenuOutcome::CompileExe => compile_to_exe(ctx),
         MenuOutcome::Exit => {
             // C# `file.exit` runs the dirty-close prompt itself; the
             // full Save/Don't-Save/Cancel tri-state isn't expressible
