@@ -695,7 +695,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             // the *current* file — "Untitled" after New no-ops like the
             // C# `File.Exists("Untitled")` check.
             for _changed in ctx.state.borrow().take_file_watch_events() {
-                let reload = rfd::MessageDialog::new()
+                let reload = dialog_shell::message_dialog()
                     .set_title("Reload")
                     .set_description("The macro was changed by another program. Reload?")
                     .set_buttons(rfd::MessageButtons::YesNo)

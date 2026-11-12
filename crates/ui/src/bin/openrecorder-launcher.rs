@@ -690,7 +690,7 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
         return;
     }
     // `MessageBox.Show("Are you sure?", "Confirm", YesNo, Question)`.
-    let confirmed = rfd::MessageDialog::new()
+    let confirmed = openrecorder_ui::dialog_shell::message_dialog()
         .set_title("Confirm")
         .set_description("Are you sure?")
         .set_level(rfd::MessageLevel::Warning)
@@ -782,7 +782,7 @@ fn open_edit_dialog(
                     runtime.store_entry(index, mutated);
                     // `MessageBox.Show("Please enter a valid path.")` +
                     // `_tbPath.Focus()` — dialog stays open.
-                    rfd::MessageDialog::new()
+                    openrecorder_ui::dialog_shell::message_dialog()
                         .set_title("Hotkey Macro Launcher utility")
                         .set_description(message)
                         .set_level(rfd::MessageLevel::Warning)

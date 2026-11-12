@@ -243,6 +243,31 @@ pub fn welcome_dialog_open() -> bool {
     WELCOME_OPEN.with(Cell::get)
 }
 
+/// `rfd::MessageDialog` parented to the app window. rfd's parentless
+/// macOS path falls back to a blocking `CFUserNotification` banner that
+/// can wait forever for a response (observed: RECORD-special confirm
+/// froze the whole UI); a real parent makes it a modal `NSAlert`,
+/// matching the C# `MessageBox` semantics.
+pub fn message_dialog() -> rfd::MessageDialog {
+    let dialog = rfd::MessageDialog::new();
+    let parent = PARENT_WINDOW.with(|p| {
+        let guard = p.borrow();
+        match guard.as_ref() {
+            Some(DialogParent::Main(w)) => {
+                w.upgrade().map(|c| c.window().window_handle())
+            }
+            Some(DialogParent::Launcher(w)) => {
+                w.upgrade().map(|c| c.window().window_handle())
+            }
+            None => None,
+        }
+    });
+    match parent {
+        Some(handle) => dialog.set_parent(&handle),
+        None => dialog,
+    }
+}
+
 fn set_welcome_open(open: bool) {
     WELCOME_OPEN.with(|f| f.set(open));
 }
@@ -343,7 +368,7 @@ pub(crate) fn show_centered_resizable<T: ComponentHandle + 'static>(
 
 /// `MessageBox.Show(text)` — modal info box (the C# default icon/button).
 fn notify_user(text: &str) {
-    rfd::MessageDialog::new()
+    message_dialog()
         .set_title("Macro Recorder")
         .set_description(text)
         .show();
@@ -356,7 +381,7 @@ fn confirm_yes_no(text: &str) -> bool {
 }
 
 fn confirm_yes_no_titled(text: &str, title: &str) -> bool {
-    rfd::MessageDialog::new()
+    message_dialog()
         .set_title(title)
         .set_description(text)
         .set_level(rfd::MessageLevel::Warning)
@@ -1170,7 +1195,7 @@ fn compile_to_exe(ctx: &ShellCtx) {
     // C# `num > 30 && verifyResult != OK` — the reminder only shows for
     // unlicensed builds over the cap.
     if !licensed && commands.len() > app::TRIAL_COMMAND_LIMIT {
-        rfd::MessageDialog::new()
+        message_dialog()
             .set_title("Reminder")
             .set_description(app::TRIAL_LIMIT_MESSAGE)
             .show();
@@ -1182,7 +1207,7 @@ fn compile_to_exe(ctx: &ShellCtx) {
     };
     match app::compile_commands(&commands, &output, &runner, &compile_settings, licensed) {
         Ok(_) => {
-            rfd::MessageDialog::new()
+            message_dialog()
                 .set_title("Build complete")
                 .set_description("Build successful")
                 .show();
@@ -1327,7 +1352,7 @@ pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
         UpdateCheck::LatestVersion => {
             // `MessageBox.Show("You are using the latest version!")` —
             // plain OK box, no icon.
-            rfd::MessageDialog::new()
+            message_dialog()
                 .set_description(licensing::UPDATE_LATEST_VERSION_MESSAGE)
                 .show();
         }
@@ -1336,7 +1361,7 @@ pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
             // `PromptAndInstallUpdates`: YesNoCancel; Yes would download
             // + launch the installer and `Environment.Exit(0)` — stubbed
             // (no network), documented in licensing.rs.
-            let choice = rfd::MessageDialog::new()
+            let choice = message_dialog()
                 .set_title(licensing::UPDATE_PROMPT_TITLE)
                 .set_description(licensing::UPDATE_PROMPT_MESSAGE)
                 .set_buttons(rfd::MessageButtons::YesNoCancel)
@@ -1870,7 +1895,7 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, action: &str) {
         MenuOutcome::Unhandled => {}
         MenuOutcome::Notify(msg) => {
             // C# callers use `MessageBox.Show` — a modal box, not a log.
-            let mut dialog = rfd::MessageDialog::new()
+            let mut dialog = message_dialog()
                 .set_title(msg.title.as_deref().unwrap_or("Macro Recorder"))
                 .set_description(&msg.text);
             if msg.warning {
@@ -1974,7 +1999,7 @@ pub fn confirm_app_close(ctx: &ShellCtx) -> bool {
     if !ctx.state.borrow().dirty() {
         return true;
     }
-    let choice = rfd::MessageDialog::new()
+    let choice = message_dialog()
         .set_title("Confirm")
         .set_description("Changes are not saved! Would you like to save your changes?")
         .set_level(rfd::MessageLevel::Warning)
