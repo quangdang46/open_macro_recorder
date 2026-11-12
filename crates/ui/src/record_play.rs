@@ -343,6 +343,11 @@ pub(crate) struct Inner {
     /// `AutoCloseAfterPlayback` for the first playback only; consumed in
     /// `finish_playback`.
     autoplay_playback_armed: AtomicBool,
+    /// `Environment.GetCommandLineArgs().Length > 1` — true when ANY
+    /// command-line argument was passed (`/sched`, `/c`, `/a`, a file).
+    /// Combined with the live `Settings.AutoCloseShellOpen` read in
+    /// `finish_playback` (C# `StopPlayback` evaluates both at stop time).
+    launched_with_args: AtomicBool,
     /// The strip's Close button was clicked — the C# `FormClosed` disposes
     /// the form, so it must stay hidden even though the `Finished` event
     /// re-asserts `PlaybackStripState::visible`. Reset by `start_playback`.
@@ -752,6 +757,10 @@ impl Inner {
             }
         }
 
+        // RecordForm_Load: `WinApi.TimeBeginPeriod(2)` — raised timer
+        // resolution for the recording session (no-op off Windows).
+        self.host.time_begin_period(2);
+
         // Original RecordForm_Load: playback hotkeys are suspended while
         // recording (RecordKey stays — it toggles pause/resume; AbortRecKey
         // is registered separately).
@@ -785,6 +794,10 @@ impl Inner {
                 None => return,
             }
         };
+        // RecordForm_FormClosing: `WinApi.TimeEndPeriod(2)` — only when a
+        // session actually ran (the early return above guards the
+        // begin/end pairing).
+        self.host.time_end_period(2);
         let recorded_len = recorded.len();
 
         self.unregister_recording_hotkeys();
@@ -1106,6 +1119,20 @@ impl Inner {
             self.close_playback_strip.store(true, Ordering::SeqCst);
         }
 
+        // C# `Replay()` arms `AutoCloseAfterPlayback` for
+        // `Settings.HidePlayWnd` too — the strip closes itself on finish
+        // instead of lingering in "Stopped." state. `StopPlayback` adds
+        // the independent `AutoCloseShellOpen && args.Length > 1` check.
+        let settings = self.settings();
+        if settings.hide_play_wnd
+            || (settings.auto_close_shell_open
+                && self
+                    .launched_with_args
+                    .load(Ordering::SeqCst))
+        {
+            self.close_playback_strip.store(true, Ordering::SeqCst);
+        }
+
         let mode = *lock(&self.play_mode);
         *lock(&self.play_mode) = PlayMode::All;
 
@@ -1214,6 +1241,7 @@ impl RecorderApp {
             main_window_visible: AtomicBool::new(true),
             close_playback_strip: AtomicBool::new(false),
             autoplay_playback_armed: AtomicBool::new(false),
+            launched_with_args: AtomicBool::new(false),
             playback_strip_dismissed: AtomicBool::new(false),
             last_record_merge: Mutex::new(None),
             last_playback_result: Mutex::new(None),
@@ -1323,6 +1351,17 @@ impl RecorderApp {
         self.inner
             .autoplay_playback_armed
             .store(true, Ordering::SeqCst);
+    }
+
+    /// `PlaybackForm.StopPlayback`: `(Settings.AutoCloseShellOpen &&
+    /// Environment.GetCommandLineArgs().Length > 1) ||
+    /// AutoCloseAfterPlayback` closes the strip. Only the args half is a
+    /// startup constant — `Length > 1` is true when ANY command-line
+    /// argument was passed; the setting is read live in `finish_playback`.
+    pub fn set_launched_with_args(&self, launched: bool) {
+        self.inner
+            .launched_with_args
+            .store(launched, Ordering::SeqCst);
     }
 
     /// Shell-side override for the `MainForm.Show()`/`Hide()` flag —
@@ -1832,7 +1871,9 @@ mod tests {
         assert_eq!(st.status_text, "Stopped.");
         assert!(st.finished && st.exit_enabled);
         assert!(!st.abort_enabled);
-        assert_eq!(st.play_count, "2"); // PlaybackCount counts COMPLETED iterations; label adds 1 (C# quirk, see strips::play_count_text)
+        // C# StopPlayback does NOT recompute lblPlayCount — it keeps the
+        // last IterationChanged text ("1" for a single playback pass).
+        assert_eq!(st.play_count, "1");
                                         // Progress: last in-range value was cur=1,total=3 -> 1*50/3+1 = 17;
                                         // cur=2 -> 34; cur=3 -> 51 > 50 -> unchanged.
         assert_eq!(st.progress_value, 34);
@@ -1961,9 +2002,9 @@ mod tests {
         app.play_selection(&[2, 0]); // sorted -> commands 0 and 2
         assert!(wait_for(|| app.playback_state().finished));
         let st = app.playback_state();
-        // Finished -> UpdatePlayCount(PlaybackCount=1 completed) -> "2"
-        // (the label's +1 quirk, see strips::play_count_text).
-        assert_eq!(st.play_count, "2");
+        // Finished keeps the last IterationChanged text — C#
+        // StopPlayback never recomputes lblPlayCount.
+        assert_eq!(st.play_count, "1");
     }
 
     #[test]

@@ -47,8 +47,9 @@ export component EditFindImageForm inherits EditDialogBase {
         text: "Image to search for:";
     }
 
-    // picImage @15,77 150x88 — image preview
-    if root.has-preview : Rectangle {
+    // picImage @15,77 150x88 — always visible (BorderStyle.FixedSingle);
+    // the Image child only renders when a bitmap was captured.
+    Rectangle {
         x: 15px;
         y: 77px;
         width: 150px;
@@ -57,7 +58,7 @@ export component EditFindImageForm inherits EditDialogBase {
         border-color: #a0a0a0;
         background: #ffffff;
 
-        Image {
+        if root.has-preview : Image {
             width: 100%;
             height: 100%;
             source: root.preview-image;
@@ -75,12 +76,12 @@ export component EditFindImageForm inherits EditDialogBase {
         clicked => { root.capture-image(); }
     }
 
-    // label2 @252,77 (ControlDarkDark, 2 lines, 112x30)
+    // label2 @252,77 (ControlDarkDark, AutoSize 224x26)
     Text {
         x: 252px;
         y: 77px;
-        width: 112px;
-        height: 30px;
+        width: 224px;
+        height: 26px;
         text: "Click \"capture\" then press and hold left\nmouse button to select an area on the screen.";
         color: #404040;
     }
@@ -124,33 +125,20 @@ export component EditFindImageForm inherits EditDialogBase {
         clicked => { root.region-index = 2; }
     }
 
-    // Specific-region fields (designer coords are absolute; all 39x20):
-    // label3 "Top:" @275,277; tbTop @296,275
-    // label6 "Left:" @351,277; tbLeft @387,275  (width 39 each)
-    // label7 "Width:" @275,302; tbWidth @315,300
-    // label8 "Height:" @351,302; tbHeight @394,300
-    // btnCaptureRect @358,272 75x23
+    // Specific-region fields — single row, verbatim designer coords
+    // (the original swaps the first label/textbox pair: lblTop "Top:"
+    // sits at x=12 but its neighbour box at x=44 is tbLeft, and
+    // lblLeft "Left:" at x=89 precedes tbTop at x=120):
+    // lblTop @12,277; tbLeft @44,275; lblLeft @89,277; tbTop @120,275;
+    // lblWidth @165,277; tbWidth @206,275; lblHeight @251,277;
+    // tbHeight @296,275; btnCaptureRect @358,272. All boxes 39x20.
     Text {
-        x: 275px;
+        x: 12px;
         y: 277px;
         text: "Top:";
     }
-    top-edit := WinSpinInt {
-        x: 296px;
-        y: 275px;
-        width: 39px;
-        text <=> root.top-text;
-        min-value: 0;
-        max-value: 10000;
-        enabled: root.specific-region;
-    }
-    Text {
-        x: 351px;
-        y: 277px;
-        text: "Left:";
-    }
     left-edit := WinSpinInt {
-        x: 387px;
+        x: 44px;
         y: 275px;
         width: 39px;
         text <=> root.left-text;
@@ -159,13 +147,27 @@ export component EditFindImageForm inherits EditDialogBase {
         enabled: root.specific-region;
     }
     Text {
-        x: 275px;
-        y: 302px;
+        x: 89px;
+        y: 277px;
+        text: "Left:";
+    }
+    top-edit := WinSpinInt {
+        x: 120px;
+        y: 275px;
+        width: 39px;
+        text <=> root.top-text;
+        min-value: 0;
+        max-value: 10000;
+        enabled: root.specific-region;
+    }
+    Text {
+        x: 165px;
+        y: 277px;
         text: "Width:";
     }
     w-edit := WinSpinInt {
-        x: 315px;
-        y: 300px;
+        x: 206px;
+        y: 275px;
         width: 39px;
         text <=> root.width-text;
         min-value: 0;
@@ -173,13 +175,13 @@ export component EditFindImageForm inherits EditDialogBase {
         enabled: root.specific-region;
     }
     Text {
-        x: 351px;
-        y: 302px;
+        x: 251px;
+        y: 277px;
         text: "Height:";
     }
     h-edit := WinSpinInt {
-        x: 394px;
-        y: 300px;
+        x: 296px;
+        y: 275px;
         width: 39px;
         text <=> root.height-text;
         min-value: 0;
@@ -196,12 +198,12 @@ export component EditFindImageForm inherits EditDialogBase {
         clicked => { root.capture-rect(); }
     }
 
-    // label3 "Be careful..." @168,139 (ControlDarkDark, 2 lines, 112x30)
+    // label3 "Be careful..." @168,139 (ControlDarkDark, AutoSize 265x26)
     Text {
         x: 168px;
         y: 139px;
-        width: 112px;
-        height: 30px;
+        width: 265px;
+        height: 26px;
         text: "Be careful, selecting large images affects performance. Recommended size is 50x50 or less.";
         color: #404040;
     }

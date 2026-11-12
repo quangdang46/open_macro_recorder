@@ -159,6 +159,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // Its collection mirrors the document so PLAY/RECORD hotkeys work.
     let recorder = RecorderApp::new();
     dialog_shell::sync_recorder_collection(&state, &recorder);
+    // `PlaybackForm.StopPlayback`: `Settings.AutoCloseShellOpen &&
+    // Environment.GetCommandLineArgs().Length > 1` — `Length > 1` counts
+    // argv[0], so any user argument (`/sched`, `/c`, `/a`, a file) arms it.
+    recorder.set_launched_with_args(std::env::args().len() > 1);
 
     // Record strip (RecordForm port): the borderless topmost strip shown
     // while `RecorderApp::record_strip_visible()` — pause/resume and
@@ -740,17 +744,17 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 strip_shown = true;
                 strip_paused = None;
                 if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                    // RecordForm placement: top-left of the working
-                    // area, or right edge of the full screen bounds
-                    // (the original Bounds.Width quirk) when
-                    // PlayRecFormsOnTheRight. `PlatformHost` exposes
-                    // no working-area rect, so screen size stands in
-                    // for both (documented approximation).
+                    // RecordForm placement: `Top = WorkingArea.Top`,
+                    // `Left = WorkingArea.Left`, and the right-edge
+                    // basis is `Bounds.Width` (the original quirk —
+                    // full screen width, NOT the working-area width).
                     let s = recorder.settings();
                     let w = recorder.host().screen_width();
+                    let (wa_left, wa_top, _) =
+                        ui::strips::working_area_origin_extent(w);
                     let (x, y) = ui::strips::record_strip_origin(
-                        0,
-                        0,
+                        wa_left,
+                        wa_top,
                         w,
                         s.play_rec_forms_on_the_right,
                     );
@@ -768,19 +772,18 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 playback_strip_shown = true;
                 playback_state_pushed = None;
                 if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                    // PlaybackForm placement: top of the working
-                    // area, or its right edge when
-                    // PlayRecFormsOnTheRight. `PlatformHost`
-                    // exposes no working-area rect, so the full
-                    // screen size stands in for both the origin
-                    // and the width basis (same documented
-                    // approximation as the record strip).
+                    // PlaybackForm placement: `Top = WorkingArea.Top`,
+                    // `Left = WorkingArea.Left`, right-edge basis is
+                    // `WorkingArea.Width` (unlike RecordForm's
+                    // Bounds.Width quirk).
                     let s = recorder.settings();
                     let w = recorder.host().screen_width();
+                    let (wa_left, wa_top, wa_w) =
+                        ui::strips::working_area_origin_extent(w);
                     let (x, y) = ui::strips::playback_strip_origin(
-                        0,
-                        0,
-                        w,
+                        wa_left,
+                        wa_top,
+                        wa_w,
                         s.play_rec_forms_on_the_right,
                     );
                     strip
@@ -858,6 +861,22 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         strip.set_pause_enabled(state.pause_enabled);
                         strip.set_abort_enabled(state.abort_enabled);
                         strip.set_exit_enabled(state.exit_enabled);
+                        // AutoToolTip = button Text: the pause button's
+                        // verb tracks Pause/Resume/Play, stop is static,
+                        // close has no hotkey suffix.
+                        let s = recorder.settings();
+                        strip.set_pause_tip(
+                            ui::strips::playback_pause_tip(
+                                state.paused,
+                                state.finished,
+                                &s,
+                            )
+                            .into(),
+                        );
+                        strip.set_stop_tip(
+                            ui::strips::playback_button_tips(&s).1.into(),
+                        );
+                        strip.set_close_tip(ui::strips::PLAYBACK_CLOSE_TIP.into());
                     }
                 }
             }

@@ -56,9 +56,11 @@ export component PlaybackStrip inherits Window {
     in property <bool> pause-enabled: true;
     in property <bool> abort-enabled: true;
     in property <bool> exit-enabled: true;
-    // ToolTipText incl. the "(Ctrl+Q)" hotkey suffix (strips.rs helpers).
+    // ToolTipText incl. the "(<hotkey>)" hotkey suffix (strips.rs helpers).
     in property <string> pause-tip: "";
     in property <string> stop-tip: "";
+    // tbtnExit AutoToolTip — the button Text is just "Close".
+    in property <string> close-tip: "";
 
     // tbtnPlayPause.Click -> PlaybackForm.PauseResume (engine.pause_resume,
     // which restarts when stopped — handled in Rust glue).
@@ -182,6 +184,10 @@ export component PlaybackStrip inherits Window {
             y: 2px;
             width: 24px;
             height: 24px;
+        }
+
+        if root.close-tip != "" : Tooltip {
+            text: @markdown("\{root.close-tip}");
         }
 
         exit-touch := TouchArea {

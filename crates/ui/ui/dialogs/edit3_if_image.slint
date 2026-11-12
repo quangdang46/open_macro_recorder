@@ -39,7 +39,7 @@ export component EditIfImageForm inherits EditDialogBase {
 
     private property <bool> specific-region: root.region-index == 1;
 
-    // label3 "Be careful..." @168,137 (ControlDarkDark, 2 lines, 112x30)
+    // label3 "Be careful..." @168,137 (ControlDarkDark, AutoSize 265x26)
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;
@@ -48,18 +48,18 @@ export component EditIfImageForm inherits EditDialogBase {
     Text {
         x: 168px;
         y: 137px;
-        width: 112px;
-        height: 30px;
+        width: 265px;
+        height: 26px;
         text: "Be careful, selecting large images affects performance. Recommended size is 50x50 or less.";
         color: #404040;
     }
 
-    // label2 @252,75 (ControlDarkDark, 2 lines, 112x30)
+    // label2 @252,75 (ControlDarkDark, AutoSize 224x26)
     Text {
         x: 252px;
         y: 75px;
-        width: 112px;
-        height: 30px;
+        width: 224px;
+        height: 26px;
         text: "Click \"capture\" then press and hold left\nmouse button to select an area on the screen.";
         color: #404040;
     }
@@ -71,8 +71,9 @@ export component EditIfImageForm inherits EditDialogBase {
         text: "Image to search for:";
     }
 
-    // picImage @15,75 150x88 — image preview
-    if root.has-preview : Rectangle {
+    // picImage @15,75 150x88 — always visible (BorderStyle.FixedSingle);
+    // the Image child only renders when a bitmap was captured.
+    Rectangle {
         x: 15px;
         y: 75px;
         width: 150px;
@@ -81,7 +82,7 @@ export component EditIfImageForm inherits EditDialogBase {
         border-color: #a0a0a0;
         background: #ffffff;
 
-        Image {
+        if root.has-preview : Image {
             width: 100%;
             height: 100%;
             source: root.preview-image;
@@ -148,33 +149,19 @@ export component EditIfImageForm inherits EditDialogBase {
         clicked => { root.region-index = 1; }
     }
 
-    // Specific-region fields (designer coords absolute, all 39x20):
-    // label5 "Top:" @275,288; tbTop @296,286
-    // label9 "Left:" @351,288; tbLeft @387,286
-    // label10 "Width:" @275,313; tbWidth @315,311
-    // label11 "Height:" @351,313; tbHeight @394,311
-    // btnCaptureRect @358,283 75x23
+    // Specific-region fields — single row, verbatim designer coords
+    // (same swapped first pair as EditFindImageForm: lblTop @12,288
+    // precedes tbLeft @44,286; lblLeft @89,288 precedes tbTop @120,286):
+    // lblTop @12,288; tbLeft @44,286; lblLeft @89,288; tbTop @120,286;
+    // lblWidth @165,288; tbWidth @206,286; lblHeight @251,288;
+    // tbHeight @296,286; btnCaptureRect @358,283. All boxes 39x20.
     Text {
-        x: 275px;
+        x: 12px;
         y: 288px;
         text: "Top:";
     }
-    top-edit := WinSpinInt {
-        x: 296px;
-        y: 286px;
-        width: 39px;
-        text <=> root.top-text;
-        min-value: 0;
-        max-value: 10000;
-        enabled: root.specific-region;
-    }
-    Text {
-        x: 351px;
-        y: 288px;
-        text: "Left:";
-    }
     left-edit := WinSpinInt {
-        x: 387px;
+        x: 44px;
         y: 286px;
         width: 39px;
         text <=> root.left-text;
@@ -183,13 +170,27 @@ export component EditIfImageForm inherits EditDialogBase {
         enabled: root.specific-region;
     }
     Text {
-        x: 275px;
-        y: 313px;
+        x: 89px;
+        y: 288px;
+        text: "Left:";
+    }
+    top-edit := WinSpinInt {
+        x: 120px;
+        y: 286px;
+        width: 39px;
+        text <=> root.top-text;
+        min-value: 0;
+        max-value: 10000;
+        enabled: root.specific-region;
+    }
+    Text {
+        x: 165px;
+        y: 288px;
         text: "Width:";
     }
     w-edit := WinSpinInt {
-        x: 315px;
-        y: 311px;
+        x: 206px;
+        y: 286px;
         width: 39px;
         text <=> root.width-text;
         min-value: 0;
@@ -197,13 +198,13 @@ export component EditIfImageForm inherits EditDialogBase {
         enabled: root.specific-region;
     }
     Text {
-        x: 351px;
-        y: 313px;
+        x: 251px;
+        y: 288px;
         text: "Height:";
     }
     h-edit := WinSpinInt {
-        x: 394px;
-        y: 311px;
+        x: 296px;
+        y: 286px;
         width: 39px;
         text <=> root.height-text;
         min-value: 0;

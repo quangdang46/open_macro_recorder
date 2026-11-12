@@ -1153,7 +1153,8 @@ fn open_color_picker(
             }
         });
     }
-    crate::dialog_shell::show_centered(&picker)
+    // ColorPickerForm is SizableToolWindow — the only resizable dialog.
+    crate::dialog_shell::show_centered_resizable(&picker)
 }
 
 /// `SelectorUtils.CaptureRectangle`/`CaptureImage` — ImageOverlayForm

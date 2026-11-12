@@ -544,10 +544,15 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     st.playback_state.visible = want;
                     if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
                         if want {
+                            // PlaybackForm ctor placement: WorkingArea
+                            // top/left, WorkingArea.Width right basis.
+                            let w = st.runtime.screen_width();
+                            let (wa_left, wa_top, wa_w) =
+                                strips::working_area_origin_extent(w);
                             let (x, y) = strips::playback_strip_origin(
-                                0,
-                                0,
-                                st.runtime.screen_width(),
+                                wa_left,
+                                wa_top,
+                                wa_w,
                                 st.runtime.play_rec_forms_on_the_right(),
                             );
                             strip.window().set_position(slint::PhysicalPosition::new(x, y));
@@ -569,6 +574,16 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                         strip.set_pause_enabled(s.pause_enabled);
                         strip.set_abort_enabled(s.abort_enabled);
                         strip.set_exit_enabled(s.exit_enabled);
+                        // AutoToolTip compatibility — same dynamic tips as the
+                        // recorder strip (Pause/Resume/Play verb).
+                        let settings = st.runtime.engine_settings();
+                        strip.set_pause_tip(
+                            strips::playback_pause_tip(s.paused, s.finished, &settings).into(),
+                        );
+                        strip.set_stop_tip(
+                            strips::playback_button_tips(&settings).1.into(),
+                        );
+                        strip.set_close_tip(strips::PLAYBACK_CLOSE_TIP.into());
                     }
                 }
             }
@@ -783,7 +798,7 @@ fn open_edit_dialog(
             // `ShowDialog` + `StartPosition.CenterParent` compatibility —
             // centre on the launcher window and raise to modal level.
             openrecorder_ui::dialog_shell::center_dialog(&form);
-            strips::install_dialog_chrome(&form);
+            strips::install_fixed_dialog_chrome(&form);
         }
         Err(e) => eprintln!("openrecorder-launcher: cannot show edit dialog: {e}"),
     }
@@ -846,7 +861,7 @@ fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
     match form.show() {
         Ok(()) => {
             openrecorder_ui::dialog_shell::center_dialog(&form);
-            strips::install_dialog_chrome(&form);
+            strips::install_fixed_dialog_chrome(&form);
         }
         Err(e) => eprintln!("openrecorder-launcher: cannot show settings dialog: {e}"),
     }

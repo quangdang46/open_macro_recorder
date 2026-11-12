@@ -26,6 +26,10 @@ pub const PLAYBACK_STRIP_HEIGHT: i32 = 31;
 /// and `Height = toolStrip1.Height` (31) on Load -> effective 282x31.
 pub const RECORD_STRIP_WIDTH: i32 = 282;
 pub const RECORD_STRIP_HEIGHT: i32 = 31;
+/// RecordForm ctor runs BEFORE Load: `Left = Bounds.Width - Width` still
+/// sees the designer `Width` (268), then Load grows the form to 282 —
+/// the strip's right edge lands 14px past `Bounds.Width` (quirk kept).
+pub const RECORD_STRIP_DESIGNER_WIDTH: i32 = 268;
 
 // ---------- PlaybackForm progress / count math ----------
 
@@ -103,6 +107,62 @@ pub fn playback_strip_origin(
     )
 }
 
+/// `Screen.PrimaryScreen.WorkingArea` — `(left, top, width, height)` in
+/// top-left-origin coordinates, the same units `screen_width()`
+/// returns. `None` on unsupported platforms; callers then fall back to
+/// the full screen rect (the previous approximation).
+#[cfg(target_os = "macos")]
+pub fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+    // `mainScreen` is main-thread-only; callers run on the UI thread.
+    let mtm = MainThreadMarker::new()?;
+    let screen = NSScreen::mainScreen(mtm)?;
+    let visible = screen.visibleFrame();
+    let frame = screen.frame();
+    // Cocoa screen coordinates are bottom-left origin; flip Y using the
+    // main screen's full height (primary display, like C#
+    // `Screen.PrimaryScreen`).
+    let top = frame.size.height - visible.origin.y - visible.size.height;
+    Some((
+        visible.origin.x as i32,
+        top as i32,
+        visible.size.width as i32,
+        visible.size.height as i32,
+    ))
+}
+
+/// `SystemParametersInfo(SPI_GETWORKAREA)` — primary-monitor work area
+/// (excludes the taskbar), top-left origin like `GetSystemMetrics`.
+#[cfg(windows)]
+pub fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETWORKAREA,
+    };
+    let mut rc = RECT::default();
+    // SAFETY: `rc` is a valid out-pointer; SPI_GETWORKAREA has no
+    // preconditions and cannot meaningfully fail.
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut _, 0)
+    };
+    (ok != 0).then_some((rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
+/// `(left, top, width)` for strip placement — `primary_working_area()`
+/// with the full screen width as fallback. `screen_w` is the
+/// `PlatformHost::screen_width()` value.
+pub fn working_area_origin_extent(screen_w: i32) -> (i32, i32, i32) {
+    primary_working_area()
+        .map(|(l, t, w, _)| (l, t, w))
+        .unwrap_or((0, 0, screen_w.max(0)))
+}
+
 /// RecordForm ctor — same shape but the right-edge basis is the quirk:
 /// `Screen.PrimaryScreen.Bounds.Width` (FULL screen width, not the
 /// working area). Preserved verbatim from the original.
@@ -116,28 +176,47 @@ pub fn record_strip_origin(
         wa_top,
         wa_left,
         screen_bounds_width,
-        RECORD_STRIP_WIDTH,
+        // The ctor reads `Width` before Load resizes the form to 282.
+        RECORD_STRIP_DESIGNER_WIDTH,
         on_the_right,
     )
 }
 
 // ---------- Tooltips ("Stop (Ctrl+Q)" style, xplat RecordForm/PlaybackForm) --
 
-/// PlaybackForm tooltips: `"Pause (<pause hotkey>)"` and
-/// `"Stop (<abort hotkey>)"` — the xplat port moved the original's
-/// button-Text suffix into `ToolTipText`.
+/// PlaybackForm tooltips: the C# `AutoToolTip` shows the button `Text`,
+/// which `PlaybackForm_Load` mutates to `"<verb>(<hotkey>)"` — NO space
+/// before the paren. The verb follows state: `"Pause"` while playing,
+/// `"Resume"` while paused, `"Play"` after StopPlayback's
+/// `Replace("Pause","Play")`.
 pub fn playback_button_tips(settings: &Settings) -> (String, String) {
     (
+        playback_pause_tip(false, false, settings),
         format!(
-            "Pause ({})",
-            hotkey_string(settings.pause_play_key, settings.pause_play_key_mod)
-        ),
-        format!(
-            "Stop ({})",
+            "Stop({})",
             hotkey_string(settings.abort_play_key, settings.abort_play_key_mod)
         ),
     )
 }
+
+/// The play/pause button's tooltip for a given strip state — see
+/// [`playback_button_tips`].
+pub fn playback_pause_tip(paused: bool, finished: bool, settings: &Settings) -> String {
+    let verb = if finished {
+        "Play"
+    } else if paused {
+        "Resume"
+    } else {
+        "Pause"
+    };
+    format!(
+        "{verb}({})",
+        hotkey_string(settings.pause_play_key, settings.pause_play_key_mod)
+    )
+}
+
+/// `tbtnExit.Text` = `"Close"` — its AutoToolTip is just `"Close"`.
+pub const PLAYBACK_CLOSE_TIP: &str = "Close";
 
 /// RecordForm tooltips: `"Pause recording (<record hotkey>)"` and
 /// `"Stop recording (<abort-rec hotkey>)"`.
@@ -277,6 +356,16 @@ impl PlaybackStripState {
             }
             PlaybackEvent::StatusChanged(status) => {
                 self.status_text = status.clone();
+                if self.finished {
+                    // C# PauseResumePlayback -> StartPlayback resets the
+                    // whole strip: progress bar, button enables and the
+                    // pause icon (play_count is NOT reset — lblPlayCount
+                    // only updates on the next iteration).
+                    self.progress_value = 0;
+                    self.pause_enabled = true;
+                    self.abort_enabled = true;
+                    self.exit_enabled = false;
+                }
                 // A live status means playback is running again — clears the
                 // finished "Play" state (C# NotifyStarted/PauseResume paths).
                 self.finished = false;
@@ -292,15 +381,15 @@ impl PlaybackStripState {
                 };
             }
             PlaybackEvent::Finished { .. } => {
-                // OnEngineStopped: abort off, "Stopped.", play icon, exit on,
-                // visible, UpdatePlayCount (PlaybackCount, not last_cmd).
+                // OnEngineStopped/StopPlayback: abort off, "Stopped.", play
+                // icon, exit on, visible. lblPlayCount is NOT recomputed —
+                // C# leaves the last iteration's text in place.
                 self.abort_enabled = false;
                 self.status_text = "Stopped.".to_string();
                 self.paused = false;
                 self.finished = true;
                 self.exit_enabled = true;
                 self.visible = true;
-                self.play_count = play_count_text(env.playback_count, env.number_of_playbacks);
             }
         }
     }
@@ -394,7 +483,11 @@ fn apply_strip_chrome_window(window: &slint::Window) -> bool {
 }
 
 fn apply_dialog_chrome_window(window: &slint::Window) -> bool {
-    apply_dialog_chrome_handle(&window.window_handle())
+    apply_dialog_chrome_handle(&window.window_handle(), false)
+}
+
+fn apply_fixed_dialog_chrome_window(window: &slint::Window) -> bool {
+    apply_dialog_chrome_handle(&window.window_handle(), true)
 }
 
 /// Core of [`apply_strip_chrome`], split out so [`install_strip_chrome`]
@@ -505,6 +598,17 @@ pub fn install_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
     );
 }
 
+/// [`install_dialog_chrome`] for the FixedDialog family — every C#
+/// dialog except `ColorPickerForm` (SizableToolWindow). See
+/// [`apply_fixed_dialog_chrome`].
+pub fn install_fixed_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
+    schedule_chrome_attempt(
+        form.as_weak(),
+        apply_fixed_dialog_chrome_window,
+        std::rc::Rc::new(std::cell::Cell::new(0)),
+    );
+}
+
 /// Apply modal-equivalent chrome to `window`'s native window. Returns
 /// `true` when applied, `false` when the handle/backend is unavailable.
 ///
@@ -516,35 +620,69 @@ pub fn install_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
 ///   (the closest cheap equivalent of a modal dialog's z-order/focus;
 ///   owner-disable is not replicated).
 /// - Other platforms: `false`.
+///
+/// This is the *resizable* variant — for the rare C# form whose
+/// `FormBorderStyle` is sizeable (`ColorPickerForm` = SizableToolWindow).
+/// Every other dialog is FixedDialog/FixedSingle/FixedToolWindow and
+/// must go through [`install_fixed_dialog_chrome`] instead.
 pub fn apply_dialog_chrome(window: &slint::Window) -> bool {
-    apply_dialog_chrome_handle(&window.window_handle())
+    apply_dialog_chrome_handle(&window.window_handle(), false)
+}
+
+/// Fixed-size variant of [`apply_dialog_chrome`] — the C#
+/// `FormBorderStyle.FixedDialog` equivalent (`FixedSingle` and
+/// `FixedToolWindow` behave the same for our purposes): the window
+/// loses its resize edge and min/max buttons, and `ShowInTaskbar=false`
+/// maps to `WS_EX_TOOLWINDOW` on Windows.
+///
+/// - Windows: `GWL_STYLE` loses `WS_THICKFRAME|WS_MAXIMIZEBOX|
+///   WS_MINIMIZEBOX`; `GWL_EXSTYLE` gains `WS_EX_TOOLWINDOW` (in
+///   addition to the TOPMOST/foreground raise).
+/// - macOS: `styleMask` loses `NSWindowStyleMaskResizable` and
+///   `NSWindowStyleMaskMiniaturizable` (no green/yellow buttons), then
+///   the same modal-level raise.
+pub fn apply_fixed_dialog_chrome(window: &slint::Window) -> bool {
+    apply_dialog_chrome_handle(&window.window_handle(), true)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn apply_dialog_chrome_handle(handle: &slint::WindowHandle) -> bool {
+fn apply_dialog_chrome_handle(handle: &slint::WindowHandle, fixed_size: bool) -> bool {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(rwh) = handle.window_handle() else {
         return false;
     };
     match rwh.as_raw() {
         #[cfg(windows)]
-        RawWindowHandle::Win32(win) => chrome_dialog_win32(win.hwnd.get() as *mut core::ffi::c_void),
+        RawWindowHandle::Win32(win) => {
+            chrome_dialog_win32(win.hwnd.get() as *mut core::ffi::c_void, fixed_size)
+        }
         #[cfg(target_os = "macos")]
         RawWindowHandle::AppKit(appkit) => {
-            chrome_dialog_appkit(appkit.ns_view.as_ptr())
+            chrome_dialog_appkit(appkit.ns_view.as_ptr(), fixed_size)
         }
         _ => false,
     }
 }
 
 #[cfg(windows)]
-fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void) -> bool {
+fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, fixed_size: bool) -> bool {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetForegroundWindow, SetWindowPos, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+        SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_TOOLWINDOW,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME, HWND_TOPMOST, SetForegroundWindow,
     };
     let hwnd = hwnd as HWND;
     unsafe {
+        if fixed_size {
+            // FixedDialog/FixedSingle/FixedToolWindow: no sizing frame,
+            // no min/max boxes. WS_CAPTION stays (the dialog still has a
+            // title bar and close button).
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let new_style =
+                style & !(WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
+        }
         // HWND_TOPMOST = -1 (windows_sys exposes it as a constant).
         SetWindowPos(
             hwnd,
@@ -556,18 +694,48 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void) -> bool {
             SWP_NOMOVE | SWP_NOSIZE,
         );
         let _ = SetForegroundWindow(hwnd);
+        if fixed_size {
+            // ShowInTaskbar=false -> tool window. Applied after the
+            // TOPMOST raise; FRAMECHANGED re-reads both style words.
+            let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            SetWindowLongPtrW(
+                hwnd,
+                GWL_EXSTYLE,
+                (exstyle | WS_EX_TOOLWINDOW) as isize,
+            );
+            SetWindowPos(
+                hwnd,
+                core::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        }
     }
     true
 }
 
 #[cfg(target_os = "macos")]
-fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void) -> bool {
-    use objc2_app_kit::{NSModalPanelWindowLevel, NSView};
+fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, fixed_size: bool) -> bool {
+    use objc2_app_kit::{
+        NSModalPanelWindowLevel, NSView, NSWindowStyleMask,
+    };
     unsafe {
         let view = &*(ns_view as *const NSView);
         let Some(window) = view.window() else {
             return false;
         };
+        if fixed_size {
+            // FixedDialog & friends: MinimizeBox/MaximizeBox=false and a
+            // non-sizable border. `styleMask` keeps Titled|Closable and
+            // drops Resizable (green zoom) + Miniaturizable (yellow
+            // minimize).
+            let mask = window.styleMask()
+                & !(NSWindowStyleMask::Resizable | NSWindowStyleMask::Miniaturizable);
+            window.setStyleMask(mask);
+        }
         window.setLevel(NSModalPanelWindowLevel);
         // `makeKeyAndOrderFront:` both raises and makes the dialog the
         // key window — required for key events (Esc/Enter) to reach the
@@ -578,7 +746,7 @@ fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void) -> bool {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn apply_dialog_chrome_handle(_handle: &slint::WindowHandle) -> bool {
+fn apply_dialog_chrome_handle(_handle: &slint::WindowHandle, _fixed_size: bool) -> bool {
     false
 }
 
@@ -897,8 +1065,10 @@ mod tests {
     #[test]
     fn record_origin_uses_screen_bounds_quirk() {
         // RecordForm basis is Bounds.Width (full screen), e.g. 1920 even
-        // though the working area is narrower (taskbar/dock).
-        assert_eq!(record_strip_origin(0, 0, 1920, true), (1920 - 282, 0));
+        // though the working area is narrower (taskbar/dock). The ctor
+        // subtracts the DESIGNER width (268) — Load later grows the form
+        // to 282, so the right edge lands 14px past the screen edge.
+        assert_eq!(record_strip_origin(0, 0, 1920, true), (1920 - 268, 0));
         assert_eq!(record_strip_origin(0, 0, 1920, false), (0, 0));
     }
 
@@ -908,8 +1078,9 @@ mod tests {
     fn playback_tips_include_hotkeys() {
         let s = settings(); // defaults: pause=Ctrl+P, abort=Ctrl+Q
         let (pause, stop) = playback_button_tips(&s);
-        assert_eq!(pause, "Pause (Ctrl+P)");
-        assert_eq!(stop, "Stop (Ctrl+Q)");
+        // C# `Text + "(" + hk + ")"` — no space before the paren.
+        assert_eq!(pause, "Pause(Ctrl+P)");
+        assert_eq!(stop, "Stop(Ctrl+Q)");
     }
 
     #[test]
@@ -1002,8 +1173,9 @@ mod tests {
         assert!(st.exit_enabled);
         assert!(st.finished && !st.paused); // -> play icon
         assert!(st.visible);
-        // UpdatePlayCount uses PlaybackCount+1 -> "3 of 5"
-        assert_eq!(st.play_count, "3 of 5");
+        // C# StopPlayback never calls UpdatePlayCount — the label keeps
+        // the last iteration's text ("-" here since none ran).
+        assert_eq!(st.play_count, "-");
     }
 
     #[test]

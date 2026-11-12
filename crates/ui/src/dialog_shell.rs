@@ -276,9 +276,23 @@ fn center_dialog_retry<T: ComponentHandle + 'static>(
     }
 }
 
-/// `show()` + [`center_dialog`] in one call so every dialog opener
-/// gets `CenterParent` placement without repeating the pair.
+/// `show()` + [`center_dialog`] + fixed-dialog chrome in one call so
+/// every FixedDialog-family opener gets `CenterParent` placement and
+/// the C# non-resizable/no-taskbar chrome without repeating the trio.
+/// (Every C# dialog except `ColorPickerForm` = SizableToolWindow goes
+/// through here; the picker uses [`show_centered_resizable`].)
 pub(crate) fn show_centered<T: ComponentHandle + 'static>(
+    form: &T,
+) -> Result<(), slint::PlatformError> {
+    form.show()?;
+    center_dialog(form);
+    crate::strips::install_fixed_dialog_chrome(form);
+    Ok(())
+}
+
+/// Resizable variant of [`show_centered`] — `ColorPickerForm` is the
+/// only C# `SizableToolWindow` in the app.
+pub(crate) fn show_centered_resizable<T: ComponentHandle + 'static>(
     form: &T,
 ) -> Result<(), slint::PlatformError> {
     form.show()?;
@@ -1288,7 +1302,10 @@ pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
                     &form,
                     dialogs_misc::UPDATE_PROGRESS_DEFAULT_STATUS,
                 );
+                // UpdateProgress is FixedSingle — fixed chrome, no
+                // taskbar entry (C# `ShowInTaskbar=false`).
                 let _ = form.show();
+                crate::strips::install_fixed_dialog_chrome(&form);
                 std::thread::sleep(std::time::Duration::from_millis(1200));
                 let _ = form.hide();
             } else {
