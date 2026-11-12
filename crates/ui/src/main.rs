@@ -128,6 +128,16 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // `UpdateAdminMenu`/`IsAdmin` — drives "Restart as administrator"
     // visibility (`Visible = !IsAdmin()`).
     state.is_admin = dialog_shell::platform_is_admin();
+    // macOS TCC prompts (platform addition — Windows needs none): the
+    // request_* helpers trigger the async system prompts; the app works
+    // without them but RECORD/PLAY/screen commands silently fail.
+    #[cfg(target_os = "macos")]
+    {
+        use eng::backends::macos::permissions;
+        permissions::request_accessibility();
+        permissions::request_input_monitoring();
+        permissions::request_screen_recording();
+    }
     if let Some(file) = &launch.file {
         match state.open_file(file) {
             // C# `LoadFile` returns silently on a missing file.

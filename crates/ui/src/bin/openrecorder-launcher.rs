@@ -175,6 +175,16 @@ fn main() -> ExitCode {
 }
 
 fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
+    // macOS TCC prompts — the launcher needs the same grants as the
+    // recorder (global hotkeys + playback injection are CGEventTap work).
+    #[cfg(target_os = "macos")]
+    {
+        use openrecorder_engine::backends::macos::permissions;
+        permissions::request_accessibility();
+        permissions::request_input_monitoring();
+        permissions::request_screen_recording();
+    }
+
     // `InstanceServer` — the WM_SHOWME2 receiver; routes to
     // `request_show`, which our handler marshals onto the UI thread.
     let _server = match LauncherRuntime::bind_instance_server(&runtime) {

@@ -42,6 +42,15 @@ fn payload_self() -> Result<String> {
 }
 
 fn run() -> Result<i32> {
+    // Compiled macros inject input — macOS needs the same TCC grants as
+    // the recorder (platform addition; prompts are async one-shots).
+    #[cfg(target_os = "macos")]
+    {
+        use openrecorder_engine::backends::macos::permissions;
+        permissions::request_accessibility();
+        permissions::request_input_monitoring();
+        permissions::request_screen_recording();
+    }
     match payload_arg()? {
         Some(payload) => Ok(app::play_payload(&payload)),
         None => match payload_self() {
