@@ -670,9 +670,9 @@ export component MenuStrip inherits Rectangle {
         Rectangle { width: 9px; height: 1px; }
 
         for t[i] in root.titles : btn := Rectangle {
-            // Item width = text + ~22px padding (WinForms auto-sizes
+            // Item width = text + ~21px padding (WinForms auto-sizes
             // ToolStripMenuItems to their text).
-            width: lbl.preferred-width + 22px;
+            width: lbl.preferred-width + 21px;
             height: 100%;
             // Keyboard highlight (menu mode) renders like hover/open.
             property <bool> lit: ta.has-hover || root.open-index == i
@@ -680,11 +680,11 @@ export component MenuStrip inherits Rectangle {
             background: lit ? #316ac5 : transparent;
 
             lbl := Text {
-                x: 11px;
-                y: (parent.height - 12px) / 2;
+                x: 6px;
+                y: (parent.height - 12px) / 2 - 1px;
                 text: t;
                 color: lit ? #ffffff : #202020;
-                font-size: 11px;
+                font-size: 10px;
             }
 
             ta := TouchArea {

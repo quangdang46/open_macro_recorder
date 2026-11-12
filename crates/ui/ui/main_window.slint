@@ -38,7 +38,7 @@ export component MainWindow inherits Window {
     default-font-size: 11px;
     // WinForms default face is Microsoft Sans Serif 8.25pt; Segoe UI only
     // on the two toolbar buttons (designer Font overrides).
-    default-font-family: "Microsoft Sans Serif";
+    default-font-family: "Arial";
     icon: @image-url("../../../assets/recorder/Icons/app_icon.png");
 
     // C# title lifecycle: designer text "Macro Recorder" + license suffix
@@ -538,28 +538,31 @@ export component MainWindow inherits Window {
                 Rectangle { y: 0px; width: 100%; height: 13px; background: #fcfcfc; }
                 Rectangle { y: 26px; width: 100%; height: 13px; background: #f5f5f5; }
 
-                // RECORD button: 120x36, image 32x32 then bold text.
+                // RECORD button. Designer Size=120x36 but ToolStripItem
+                // AutoSize re-measures to content: 32px image + "RECORD"
+                // + padding ≈ 96px (measured on the reference: PLAY icon
+                // starts x~126, which is impossible with a 120px button).
                 rec-btn := Rectangle {
                     x: 0px;
                     y: (parent.height - 36px) / 2;
-                    width: 120px;
+                    width: 96px;
                     height: 36px;
                     background: rec-touch.has-hover ? #d6d6d6 : transparent;
 
                     Image {
                         source: @image-url("../../../assets/recorder/Icons/main_btnStartRec.png");
-                        x: 4px;
+                        x: 2px;
                         y: (parent.height - 32px) / 2;
                         width: 32px;
                         height: 32px;
                     }
                     Text {
-                        x: 40px;
-                        y: (parent.height - 14px) / 2;
+                        x: 37px;
+                        y: (parent.height - 16px) / 2;
                         text: "RECORD";
                         color: #202020;
                         font-family: "Segoe UI";
-                        font-size: 12px;
+                        font-size: 13px;
                         font-weight: 700;
                     }
                     rec-touch := TouchArea {
@@ -578,7 +581,7 @@ export component MainWindow inherits Window {
                     background: caret-rec-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
 
                     Text {
-                        x: (parent.width - 8px) / 2;
+                        x: (parent.width - 8px) / 2 + 1px;
                         y: (parent.height - 10px) / 2;
                         text: "▼";
                         color: root.has-commands ? #404040 : #a0a0a0;
@@ -607,29 +610,30 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // PLAY button: 91x36, image 32x32 then bold text.
+                // PLAY button: AutoSize content width ≈ 69px (measured —
+                // designer Size=91 is the design-time preferred size).
                 play-btn := Rectangle {
-                    x: rec-caret.x + rec-caret.width + 8px; // 1px margin + 6px sep + 1px margin
+                    x: rec-caret.x + rec-caret.width + 7px; // 6px sep + ~1px margins
                     y: (parent.height - 36px) / 2;
-                    width: 91px;
+                    width: 69px;
                     height: 36px;
                     background: play-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
 
                     Image {
                         source: @image-url("../../../assets/recorder/Icons/main_playAllToolStripButton7.png");
-                        x: 4px;
+                        x: 2px;
                         y: (parent.height - 32px) / 2;
                         width: 32px;
                         height: 32px;
                         opacity: root.has-commands ? 1.0 : 0.45;
                     }
                     Text {
-                        x: 40px;
-                        y: (parent.height - 14px) / 2;
+                        x: 37px;
+                        y: (parent.height - 16px) / 2;
                         text: "PLAY";
                         color: root.has-commands ? #202020 : #a0a0a0;
                         font-family: "Segoe UI";
-                        font-size: 12px;
+                        font-size: 13px;
                         font-weight: 700;
                     }
                     play-touch := TouchArea {
@@ -648,7 +652,7 @@ export component MainWindow inherits Window {
                     background: caret-play-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
 
                     Text {
-                        x: (parent.width - 8px) / 2;
+                        x: (parent.width - 8px) / 2 + 1px;
                         y: (parent.height - 10px) / 2;
                         text: "▼";
                         color: root.has-commands ? #404040 : #a0a0a0;
@@ -677,23 +681,24 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // toolStripButton8 "Settings": 112x36, left-flowed after sep5.
+                // toolStripButton8 "Settings": AutoSize ≈ 79px (designer
+                // Size=112 is design-time only), left-flowed after sep5.
                 settings-btn := Rectangle {
-                    x: play-caret.x + play-caret.width + 8px; // 1px margin + 6px sep + 1px margin
+                    x: play-caret.x + play-caret.width + 7px; // 6px sep + ~1px margins
                     y: (parent.height - 36px) / 2;
-                    width: 112px;
+                    width: 79px;
                     height: 36px;
                     background: settings-touch.has-hover ? #d6d6d6 : transparent;
 
                     Image {
                         source: @image-url("../../../assets/recorder/Icons/main_toolStripButton8.png");
-                        x: 8px;
+                        x: 2px;
                         y: (parent.height - 32px) / 2;
                         width: 32px;
                         height: 32px;
                     }
                     Text {
-                        x: 46px;
+                        x: 37px;
                         y: (parent.height - 14px) / 2;
                         text: "Settings";
                         // toolStripButton8 has no Font override — the default
