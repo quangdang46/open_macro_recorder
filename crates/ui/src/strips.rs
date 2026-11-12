@@ -850,6 +850,54 @@ fn native_window_minimized_handle(_handle: &slint::WindowHandle) -> bool {
     false
 }
 
+/// Non-client chrome (titlebar + borders) of a window in *physical* px.
+/// `slint::Window::size()` reports the content size for natively-framed
+/// windows but the whole rect for `no-frame` ones, so CenterParent-style
+/// math must add this back or the dialog lands half a titlebar low.
+/// macOS reads `NSWindow.frame` (points × scale factor); borderless
+/// windows naturally measure 0. Other platforms return 0 until their
+/// frame metrics are wired.
+pub fn native_frame_extra(window: &slint::Window) -> (f32, f32) {
+    native_frame_extra_handle(&window.window_handle(), window.size(), window.scale_factor())
+}
+
+#[cfg(target_os = "macos")]
+fn native_frame_extra_handle(
+    handle: &slint::WindowHandle,
+    content: slint::PhysicalSize,
+    scale_factor: f32,
+) -> (f32, f32) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(rwh) = handle.window_handle() else {
+        return (0.0, 0.0);
+    };
+    let RawWindowHandle::AppKit(appkit) = rwh.as_raw() else {
+        return (0.0, 0.0);
+    };
+    // SAFETY: winit guarantees `ns_view` is a live NSView for the
+    // lifetime of the window handle.
+    unsafe {
+        let view = &*(appkit.ns_view.as_ptr() as *const objc2_app_kit::NSView);
+        let Some(nswin) = view.window() else {
+            return (0.0, 0.0);
+        };
+        let f = nswin.frame().size;
+        (
+            f.width as f32 * scale_factor - content.width as f32,
+            f.height as f32 * scale_factor - content.height as f32,
+        )
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn native_frame_extra_handle(
+    _handle: &slint::WindowHandle,
+    _content: slint::PhysicalSize,
+    _scale_factor: f32,
+) -> (f32, f32) {
+    (0.0, 0.0)
+}
+
 // ---------- RecordStripState ----------
 
 /// Dynamic `RecordStrip` state — the original has no status text, only the

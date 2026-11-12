@@ -256,7 +256,15 @@ fn center_dialog_retry<T: ComponentHandle + 'static>(
         return;
     };
     let child = form.window();
-    let child_size = child.size();
+    // `size()` is the *content* size for decorated windows — the
+    // CenterParent target is the outer frame, so add the native
+    // titlebar/border extras (0 for `no-frame` windows).
+    let inner = child.size();
+    let (ex, ey) = crate::strips::native_frame_extra(child);
+    let child_size = slint::PhysicalSize::new(
+        inner.width.saturating_add(ex.max(0.0).round() as u32),
+        inner.height.saturating_add(ey.max(0.0).round() as u32),
+    );
     let dims = (parent_size.width, parent_size.height);
     let ready = dims.0 != 0 && dims.1 != 0 && child_size.width != 0 && child_size.height != 0;
     if ready {
