@@ -717,15 +717,100 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             }
 
             // Window visibility follows `main_window_visible` (the C#
-            // `Hide()`/`Show()` around Replay).
+            // `Hide()`/`Show()` around Replay) — but Slint's
+            // `WindowInner::hide` calls `release_keepalive`, which posts
+            // `quit_event_loop` when the LAST keepalive window hides.
+            // Recording swaps main for RecordForm within one tick, so
+            // every SHOW must run before every HIDE or the app exits
+            // mid-transition (observed: RECORD click killed the process).
+            let want_record_strip =
+                record_strip_weak.is_some() && recorder.record_strip_visible();
+            let want_playback_strip =
+                playback_strip_weak.is_some() && recorder.playback_strip_visible();
             let visible = recorder.main_window_visible();
-            if window_visible != Some(visible) {
-                window_visible = Some(visible);
-                if visible {
-                    let _ = win.show();
-                } else {
-                    let _ = win.hide();
+
+            // Show phase — strips first so their keepalive exists before
+            // the main window can hide.
+            if want_record_strip && !strip_shown {
+                strip_shown = true;
+                strip_paused = None;
+                if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                    // RecordForm placement: top-left of the working
+                    // area, or right edge of the full screen bounds
+                    // (the original Bounds.Width quirk) when
+                    // PlayRecFormsOnTheRight. `PlatformHost` exposes
+                    // no working-area rect, so screen size stands in
+                    // for both (documented approximation).
+                    let s = recorder.settings();
+                    let w = recorder.host().screen_width();
+                    let (x, y) = ui::strips::record_strip_origin(
+                        0,
+                        0,
+                        w,
+                        s.play_rec_forms_on_the_right,
+                    );
+                    strip
+                        .window()
+                        .set_position(slint::PhysicalPosition::new(x, y));
+                    let _ = strip.show();
+                    // The OS window only exists after show() — the
+                    // creation-time install_strip_chrome retries all
+                    // fired while hidden. Re-arm now that it's real.
+                    ui::strips::install_strip_chrome(&strip);
                 }
+            }
+            if want_playback_strip && !playback_strip_shown {
+                playback_strip_shown = true;
+                playback_state_pushed = None;
+                if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                    // PlaybackForm placement: top of the working
+                    // area, or its right edge when
+                    // PlayRecFormsOnTheRight. `PlatformHost`
+                    // exposes no working-area rect, so the full
+                    // screen size stands in for both the origin
+                    // and the width basis (same documented
+                    // approximation as the record strip).
+                    let s = recorder.settings();
+                    let w = recorder.host().screen_width();
+                    let (x, y) = ui::strips::playback_strip_origin(
+                        0,
+                        0,
+                        w,
+                        s.play_rec_forms_on_the_right,
+                    );
+                    strip
+                        .window()
+                        .set_position(slint::PhysicalPosition::new(x, y));
+                    let _ = strip.show();
+                    // Same as the record strip: chrome must be
+                    // (re)applied after the window is realised.
+                    ui::strips::install_strip_chrome(&strip);
+                }
+            }
+            if visible && window_visible == Some(false) {
+                window_visible = Some(true);
+                let _ = win.show();
+            }
+
+            // Hide phase — runs after every show so the keepalive count
+            // never reaches zero mid-swap.
+            if !want_record_strip && strip_shown {
+                strip_shown = false;
+                strip_paused = None;
+                if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                    let _ = strip.hide();
+                }
+            }
+            if !want_playback_strip && playback_strip_shown {
+                playback_strip_shown = false;
+                playback_state_pushed = None;
+                if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                    let _ = strip.hide();
+                }
+            }
+            if !visible && window_visible.unwrap_or(true) {
+                window_visible = Some(false);
+                let _ = win.hide();
             }
 
             // `RecordForm_FormClosing` (`RecordForm.cs:411-412`):
@@ -738,108 +823,36 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             }
             was_recording = recording;
 
-            // Record strip (RecordForm): show while recording && !SpyMode,
-            // hide on stop; the pause caption follows `RecordStripState`.
-            if let Some(weak) = &record_strip_weak {
-                let want = recorder.record_strip_visible();
-                if want != strip_shown {
-                    strip_shown = want;
-                    strip_paused = None;
-                    if let Some(strip) = weak.upgrade() {
-                        if want {
-                            // RecordForm placement: top-left of the working
-                            // area, or right edge of the full screen bounds
-                            // (the original Bounds.Width quirk) when
-                            // PlayRecFormsOnTheRight. `PlatformHost` exposes
-                            // no working-area rect, so screen size stands in
-                            // for both (documented approximation).
-                            let s = recorder.settings();
-                            let w = recorder.host().screen_width();
-                            let (x, y) = ui::strips::record_strip_origin(
-                                0,
-                                0,
-                                w,
-                                s.play_rec_forms_on_the_right,
-                            );
-                            strip
-                                .window()
-                                .set_position(slint::PhysicalPosition::new(x, y));
-                            let _ = strip.show();
-                            // The OS window only exists after show() — the
-                            // creation-time install_strip_chrome retries all
-                            // fired while hidden. Re-arm now that it's real.
-                            ui::strips::install_strip_chrome(&strip);
-                        } else {
-                            let _ = strip.hide();
-                        }
-                    }
-                }
-                if want {
-                    let paused = recorder.record_state().paused;
-                    if strip_paused != Some(paused) {
-                        strip_paused = Some(paused);
-                        if let Some(strip) = weak.upgrade() {
-                            strip
-                                .set_pause_text(recorder.record_state().pause_button_text().into());
-                        }
+            // Record strip (RecordForm): the pause caption follows
+            // `RecordStripState`.
+            if want_record_strip {
+                let paused = recorder.record_state().paused;
+                if strip_paused != Some(paused) {
+                    strip_paused = Some(paused);
+                    if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                        strip
+                            .set_pause_text(recorder.record_state().pause_button_text().into());
                     }
                 }
             }
 
-            // Playback strip (PlaybackForm): show while
-            // `playback_strip_visible()` (engine state + HidePlayWnd +
-            // autoclose/dismissed gates); push the whole
+            // Playback strip (PlaybackForm): push the whole
             // `PlaybackStripState` only when it changed — engine events
             // arrive on the worker thread, so the 50 ms tick is the
             // marshalling point (same as the record strip).
-            if let Some(weak) = &playback_strip_weak {
-                let want = recorder.playback_strip_visible();
-                if want != playback_strip_shown {
-                    playback_strip_shown = want;
-                    playback_state_pushed = None;
-                    if let Some(strip) = weak.upgrade() {
-                        if want {
-                            // PlaybackForm placement: top of the working
-                            // area, or its right edge when
-                            // PlayRecFormsOnTheRight. `PlatformHost`
-                            // exposes no working-area rect, so the full
-                            // screen size stands in for both the origin
-                            // and the width basis (same documented
-                            // approximation as the record strip).
-                            let s = recorder.settings();
-                            let w = recorder.host().screen_width();
-                            let (x, y) = ui::strips::playback_strip_origin(
-                                0,
-                                0,
-                                w,
-                                s.play_rec_forms_on_the_right,
-                            );
-                            strip
-                                .window()
-                                .set_position(slint::PhysicalPosition::new(x, y));
-                            let _ = strip.show();
-                            // Same as the record strip: chrome must be
-                            // (re)applied after the window is realised.
-                            ui::strips::install_strip_chrome(&strip);
-                        } else {
-                            let _ = strip.hide();
-                        }
-                    }
-                }
-                if want {
-                    let state = recorder.playback_state();
-                    if playback_state_pushed.as_ref() != Some(&state) {
-                        playback_state_pushed = Some(state.clone());
-                        if let Some(strip) = weak.upgrade() {
-                            strip.set_status_text(state.status_text.as_str().into());
-                            strip.set_progress_value(state.progress_value);
-                            strip.set_play_count(state.play_count.as_str().into());
-                            strip.set_paused(state.paused);
-                            strip.set_finished(state.finished);
-                            strip.set_pause_enabled(state.pause_enabled);
-                            strip.set_abort_enabled(state.abort_enabled);
-                            strip.set_exit_enabled(state.exit_enabled);
-                        }
+            if want_playback_strip {
+                let state = recorder.playback_state();
+                if playback_state_pushed.as_ref() != Some(&state) {
+                    playback_state_pushed = Some(state.clone());
+                    if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                        strip.set_status_text(state.status_text.as_str().into());
+                        strip.set_progress_value(state.progress_value);
+                        strip.set_play_count(state.play_count.as_str().into());
+                        strip.set_paused(state.paused);
+                        strip.set_finished(state.finished);
+                        strip.set_pause_enabled(state.pause_enabled);
+                        strip.set_abort_enabled(state.abort_enabled);
+                        strip.set_exit_enabled(state.exit_enabled);
                     }
                 }
             }
