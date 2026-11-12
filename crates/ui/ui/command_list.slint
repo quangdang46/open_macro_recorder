@@ -162,7 +162,7 @@ export component CommandList inherits Rectangle {
             // FullRowSelect: highlight spans the whole client width.
             // WinForms ListView has no hover highlight (HotTracking is a
             // ListBox property) — only the selection paints.
-            background: row.selected ? #0078d7 : transparent;
+            background: row.selected ? #4c9efa : transparent;
 
             // Column separators + horizontal grid line.
             for k in [1, 2, 3] : Rectangle {
@@ -328,7 +328,7 @@ export component CommandList inherits Rectangle {
                 root.content-h - 2px);
             width: root.list-w;
             height: 2px;
-            background: #0078d7;
+            background: #4c9efa;
         }
     }
 

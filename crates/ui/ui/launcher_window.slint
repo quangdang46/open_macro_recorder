@@ -306,7 +306,7 @@ export component LauncherWindow inherits Window {
                     height: listview.row-h;
                     // FullRowSelect highlight; `playing` rows get the same
                     // selection tint (extension — C# has no playing state).
-                    background: row.selected ? #0078d7
+                    background: row.selected ? #4c9efa
                         : (row-ta.has-hover ? #e5f1fb : transparent);
 
                     // State-image checkbox (CheckBoxes = true). 13x13 box,
@@ -319,15 +319,15 @@ export component LauncherWindow inherits Window {
                         border-width: 1px;
                         border-color: row.selected ? white : #404040;
                         background: row.enabled
-                            ? (row.selected ? white : #0078d7)
-                            : (row.selected ? #0078d7 : white);
+                            ? (row.selected ? white : #4c9efa)
+                            : (row.selected ? #4c9efa : white);
 
                         if row.enabled : Path {
                             width: 9px;
                             height: 7px;
                             x: 2px;
                             y: 3px;
-                            stroke: row.selected ? #0078d7 : #ffffff;
+                            stroke: row.selected ? #4c9efa : #ffffff;
                             stroke-width: 1.6px;
                             MoveTo { x: 0; y: 3; }
                             LineTo { x: 3; y: 6; }
