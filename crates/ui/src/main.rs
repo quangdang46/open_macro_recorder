@@ -865,6 +865,7 @@ fn refresh_window(window: &ui::MainWindow, state: &AppState) {
     window.set_is_admin(ms.is_admin);
     window.set_is_licensed(ms.is_licensed);
     window.set_file_path(ms.file_path.as_str().into());
+    window.set_title_set(ms.title_set);
     // C# `MainForm` ctor: menu ShortcutKeys come from the configured
     // Hotkey objects, so the labels track Tools > Bind hotkeys.
     window.set_menu_hk_record(ms.hk_record.as_str().into());

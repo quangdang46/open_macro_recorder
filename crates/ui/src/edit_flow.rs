@@ -602,6 +602,10 @@ pub struct AppState {
     selection_anchor: Option<usize>,
     undo: UndoEngine,
     file_path: Option<String>,
+    /// Whether the window title was explicitly set — C# starts at the
+    /// designer text `"Macro Recorder"` and only `NewFile`/`LoadFile`/
+    /// `SaveAs` rewrite it to `"OpenMacroRecorder - …"`.
+    title_set: bool,
     dirty: bool,
     /// `InitFileSystemWatcher` — armed on the last real `.mcr` path;
     /// `New` leaves it running (C# quirk).
@@ -657,6 +661,7 @@ impl AppState {
             selection_anchor: None,
             undo: UndoEngine::default(),
             file_path: None,
+            title_set: false,
             dirty: false,
             file_watch: None,
             clipboard_text: String::new(),
@@ -784,6 +789,7 @@ impl AppState {
             is_licensed: self.is_licensed,
             recent_files: self.recent_files.clone(),
             file_path: self.file_path.clone().unwrap_or_default(),
+            title_set: self.title_set,
             hk_record: crate::hotkey::menu_label(
                 self.settings.record_key,
                 self.settings.record_key_mod.0,
@@ -1493,6 +1499,7 @@ impl AppState {
     pub fn new_macro(&mut self) {
         self.collection.clear();
         self.file_path = None;
+        self.title_set = true;
         self.dirty = false;
         self.undo.reset();
         self.clear_list_view_state();
@@ -1539,6 +1546,7 @@ impl AppState {
                 self.collection.add(cmd);
             }
             self.file_path = Some(resolved.clone());
+            self.title_set = true;
             self.sync_file_watch(&resolved);
             self.dirty = false;
             self.undo.reset();
@@ -1599,6 +1607,7 @@ impl AppState {
     pub fn save_file(&mut self, path: &str) -> io::Result<()> {
         std::fs::write(path, self.collection.to_lines())?;
         self.file_path = Some(path.to_string());
+        self.title_set = true;
         self.sync_file_watch(path);
         // `EnableRaisingEvents = false` around the C# write — record the
         // post-write mtime so the watcher drops its own save echo.
@@ -2167,6 +2176,9 @@ pub struct MenuState {
     pub recent_files: Vec<String>,
     /// `file-path` property — "" renders as "Untitled" in the title.
     pub file_path: String,
+    /// C# title was explicitly rewritten (`"OpenMacroRecorder - …"`);
+    /// `false` keeps the designer text `"Macro Recorder"`.
+    pub title_set: bool,
     /// Actions menu shortcut labels — C# binds them to the configured
     /// Hotkey objects (`_hkRecord`/`_hkPlay`/`_hkStepByStepPlay`).
     pub hk_record: String,
@@ -3006,6 +3018,17 @@ mod tests {
         // Undo removes the appended tail at the recorded index.
         state.undo();
         assert_eq!(names(&state), vec!["DELAY", "DELAY"]);
+    }
+
+    #[test]
+    fn title_set_tracks_csharp_title_rewrites() {
+        // C# starts at designer "Macro Recorder"; only New/Open/SaveAs
+        // rewrite it to "OpenMacroRecorder - …".
+        let mut state = AppState::new();
+        assert!(!state.menu_state().title_set);
+        state.new_macro();
+        assert!(state.menu_state().title_set);
+        assert_eq!(state.menu_state().file_path, "");
     }
 
     #[test]

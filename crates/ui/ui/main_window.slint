@@ -33,11 +33,14 @@ export component MainWindow inherits Window {
     default-font-family: "Microsoft Sans Serif";
     icon: @image-url("../../../assets/recorder/Icons/app_icon.png");
 
-    // "OpenMacroRecorder - Untitled (UNLICENSED)" pattern: parent sets
-    // `file-path` ("" => Untitled) and `title-suffix` once licensing is known.
+    // C# title lifecycle: designer text "Macro Recorder" + license suffix
+    // until New/Open/SaveAs rewrites it to "OpenMacroRecorder - …".
     in property <string> file-path: "";
     in property <string> title-suffix: " (UNLICENSED)";
-    title: "OpenMacroRecorder - " + (file-path == "" ? "Untitled" : file-path) + title-suffix;
+    in property <bool> title-set: false;
+    title: (title-set
+        ? "OpenMacroRecorder - " + (file-path == "" ? "Untitled" : file-path)
+        : "Macro Recorder") + title-suffix;
 
     // ---- dynamic menu/toolbar state (fed from settings + command list) ----
     in property <bool> undo-enabled: false;
