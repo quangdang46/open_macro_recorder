@@ -717,7 +717,7 @@ export component MainWindow inherits Window {
                         { label: "Play selection", shortcut: "Ctrl+F5", action: "play.selection", enabled: true, },
                         { label: "Play FROM cursor to the end", shortcut: "Shift+F5", action: "play.from-cursor", enabled: true, },
                         { label: "Play TO cursor from the start", shortcut: "", action: "play.to-cursor", enabled: true, },
-                        { label: "Play AT cursor and move to the next (step-by-step)", shortcut: "Ctrl+Alt+F10", action: "play.step", enabled: true, },
+                        { label: "Play AT cursor and move to the next (step-by-step)", shortcut: root.menu-hk-step, action: "play.step", enabled: true, },
                         { label: "Play all then start recording (append to existing)", shortcut: "", action: "play.play-then-record", enabled: root.has-commands, },
                     ];
                     item-activated(a) => { root.toolbar-menu-action(a); }
