@@ -649,7 +649,14 @@ impl AppState {
     pub fn new() -> Self {
         let mut collection = MacroCommandsCollection::new();
         // PLAY MACRO inlining on load (collection `add` path).
-        collection.set_parser(FileMacroParser::new(mcr::parse_commands_lossy));
+        // C# `PlayMacroCommand.GetCommandsCollection` ->
+        // `ReadCommandsFromFile` throws on the first bad child line and the
+        // whole child contributes NOTHING (the exception propagates out of
+        // `Add`). `parse_commands(..).unwrap_or_default()` mirrors that:
+        // strict all-or-nothing, empty on error — no partial child.
+        collection.set_parser(FileMacroParser::new(|text: &str| {
+            mcr::parse_commands(text).unwrap_or_default()
+        }));
         let settings = Settings::default();
         Self {
             collection,

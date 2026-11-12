@@ -306,8 +306,11 @@ impl PlatformHost for WindowsHost {
             cwd.as_deref(),
         );
     }
-    /// Original used `shutdown.exe`: `/r /f /t 0` reboot, `/l` logoff,
-    /// `/s /f /t 0` shutdown (ShutdownSystem codes 2/0/other).
+    /// C# `ShutdownCommand.DoExitWin` calls `ExitWindowsEx` directly
+    /// (LogOff=0, ShutDown=5=EWX_SHUTDOWN|EWX_FORCE, Reboot=6=EWX_REBOOT|
+    /// EWX_FORCE) after enabling `SeShutdownPrivilege`. `shutdown.exe`
+    /// is the documented equivalent: `/l` logoff, `/s /f /t 0` shutdown,
+    /// `/r /f /t 0` reboot (host codes 0/other/2).
     fn shutdown_system(&self, code: i32) {
         let args: &[&str] = match code {
             2 => &["/r", "/f", "/t", "0"],

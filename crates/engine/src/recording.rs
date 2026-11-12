@@ -374,9 +374,11 @@ impl Recorder {
         if event == KeyboardEventType::KeyPress {
             return;
         }
-        // Original: skip keyup when the command list is empty or just resumed.
+        // Original: skip keyup when the command list is empty or just
+        // resumed — and `_justResumed` is only cleared inside the add
+        // block, so a skipped keyup leaves it set (every keyup is dropped
+        // until the next keydown/accepted event).
         if event == KeyboardEventType::KeyUp && (self.just_resumed || self.commands.is_empty()) {
-            self.just_resumed = false;
             return;
         }
         self.just_resumed = false;
@@ -509,14 +511,16 @@ impl InputRecorder for Recorder {
 
     /// C# `Stop` / `RemoveLastDelays`: trims trailing DELAY commands and
     /// returns a copy of the recorded list (the internal list is kept, like
-    /// the C# `_commands`).
+    /// the C# `_commands`). The C# `num > 0` guard means index 0 is never
+    /// removed — a recording can legitimately end as a lone `DELAY`.
     fn stop(&mut self) -> Vec<SharedCommand> {
         self.recording = false;
-        while self
-            .commands
-            .last()
-            .map(|c| c.lock().map(|k| k.is_delay_command()).unwrap_or(false))
-            .unwrap_or(false)
+        while self.commands.len() > 1
+            && self
+                .commands
+                .last()
+                .map(|c| c.lock().map(|k| k.is_delay_command()).unwrap_or(false))
+                .unwrap_or(false)
         {
             self.commands.pop();
         }
@@ -814,6 +818,25 @@ mod tests {
     }
 
     #[test]
+    fn repeated_keyups_stay_suppressed_until_next_keydown() {
+        // C# `_justResumed` is only cleared inside the add block — a
+        // SKIPPED keyup leaves it set, so a second keyup before any
+        // keydown is dropped too.
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        rec.pause();
+        host.tick_ms = 20;
+        rec.resume(&host);
+        let before = rec.command_count();
+        host.tick_ms = 22;
+        rec.on_key_event(0x42, KeyboardEventType::KeyUp, &host, &settings);
+        host.tick_ms = 24;
+        rec.on_key_event(0x43, KeyboardEventType::KeyUp, &host, &settings);
+        assert_eq!(rec.command_count(), before);
+    }
+
+    #[test]
     fn pause_and_recording_gate_events() {
         let (mut rec, mut host, settings) = started_recorder(0);
         rec.pause();
@@ -905,6 +928,22 @@ mod tests {
                                   // commands were: [delay?, keydown, delay, delay] -> trimmed to first two
         assert_eq!(out[0].lock().unwrap().command_name(), "DELAY");
         assert_eq!(out[1].lock().unwrap().command_name(), "KEYBOARD");
+    }
+
+    #[test]
+    fn stop_keeps_index_zero_delay_like_csharp() {
+        // C# `RemoveLastDelays` stops at `num == 0` — a recording reduced
+        // to a lone leading DELAY keeps it (e.g. record -> wait -> click,
+        // then the stop click is trimmed leaving `[DELAY]`).
+        let (mut rec, _host, _settings) = started_recorder(0);
+        rec.commands.push(shared_cmd(DelayCommand {
+            pause_in_milliseconds: 500,
+            randomize: false,
+            randomize_milliseconds: 0,
+        }));
+        let out = rec.stop();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].lock().unwrap().command_name(), "DELAY");
     }
 
     #[test]

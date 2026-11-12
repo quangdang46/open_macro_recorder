@@ -615,10 +615,12 @@ impl Inner {
         let commands =
             mcr::parse_commands(&text).map_err(|e| format!("cannot parse macro '{path}': {e}"))?;
         let mut collection = MacroCommandsCollection::new();
-        // PLAY MACRO children parse leniently — FileMacroParser's
-        // `Fn(&str) -> Vec` contract can't surface errors (same choice as
-        // the engine's playback tests).
-        collection.set_parser(FileMacroParser::new(mcr::parse_commands_lossy));
+        // PLAY MACRO children parse strict-all-or-nothing like the C#
+        // `ReadCommandsFromFile` throw — a bad child line drops the whole
+        // child file rather than keeping the commands before the error.
+        collection.set_parser(FileMacroParser::new(|text: &str| {
+            mcr::parse_commands(text).unwrap_or_default()
+        }));
         // Route the duplicate-LABEL ShowMessage warning to our sink.
         let weak = self.weak();
         collection.set_message_handler(move |msg| {
