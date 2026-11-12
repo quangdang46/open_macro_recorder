@@ -84,21 +84,6 @@ const fn cmd_tip(
     }
 }
 
-const fn menu(
-    label: &'static str,
-    icon: &'static str,
-    children: &'static [PaletteEntry],
-) -> PaletteEntry {
-    PaletteEntry {
-        kind: EntryKind::Submenu,
-        label: Some(label),
-        icon: Some(icon),
-        tip: None,
-        action_id: None,
-        children,
-    }
-}
-
 const fn menu_tip(
     label: &'static str,
     icon: &'static str,

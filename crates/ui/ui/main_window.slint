@@ -28,6 +28,9 @@ export component MainWindow inherits Window {
     min-width: 1114px;
     min-height: 816px;
     default-font-size: 11px;
+    // WinForms default face is Microsoft Sans Serif 8.25pt; Segoe UI only
+    // on the two toolbar buttons (designer Font overrides).
+    default-font-family: "Microsoft Sans Serif";
     icon: @image-url("../../../assets/recorder/Icons/app_icon.png");
 
     // "OpenMacroRecorder - Untitled (UNLICENSED)" pattern: parent sets
@@ -181,6 +184,7 @@ export component MainWindow inherits Window {
                         y: (parent.height - 14px) / 2;
                         text: "RECORD";
                         color: #202020;
+                        font-family: "Segoe UI";
                         font-size: 12px;
                         font-weight: 700;
                     }
@@ -250,6 +254,7 @@ export component MainWindow inherits Window {
                         y: (parent.height - 14px) / 2;
                         text: "PLAY";
                         color: root.has-commands ? #202020 : #a0a0a0;
+                        font-family: "Segoe UI";
                         font-size: 12px;
                         font-weight: 700;
                     }
