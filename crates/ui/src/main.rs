@@ -833,25 +833,29 @@ fn refresh_window(window: &ui::MainWindow, state: &AppState) {
 // Menu / ShowMe / playback-finished dispatch
 // ---------------------------------------------------------------------------
 
-/// Second-instance `ShowMe` (C# `MainForm.ShowMe`): un-minimise/foreground
-/// approximation via `show()`, then `OpenFile(LastOpenFile)` when a path
-/// was forwarded. `autoplay`/`autoclose` are deliberately ignored —
-/// `ShowMe` never replays — while `scheduler` is honoured as a documented
-/// superset of the C# `LastOpenFile`-only payload.
+/// Second-instance `ShowMe` (C# `MainForm.ShowMe`, `MainForm.cs:512-528`):
+/// restore a minimised window (`WindowState = Normal`), pulse
+/// TopMost/foreground, then `OpenFile(LastOpenFile)`. It does NOT call
+/// `Show()` — a window hidden by playback/recording stays hidden — and
+/// it ignores the second instance's `/sched` flag entirely.
 fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWindow) {
-    let _ = window.show();
-    if let Some(path) = req.path {
-        if matches!(
-            ctx.state.borrow_mut().open_file(&path),
-            FileOutcome::Loaded { .. }
-        ) {
-            dialog_shell::sync_recorder_collection(&ctx.state, &ctx.recorder);
-            ctx.refresh.set(true);
-        }
+    let w = window.window();
+    if w.is_minimized() {
+        w.set_minimized(false);
     }
-    if req.scheduler {
-        let outcome = ctx.state.borrow_mut().menu_action("tools.schedule");
-        dialog_shell::handle_menu_outcome(ctx, outcome, "tools.schedule");
+    ui::strips::foreground_window(w);
+    if let Some(path) = req.path {
+        // `OpenFile(filepath)`: the same dirty "Changes are not saved!"
+        // Yes/No gate as the File>Open menu path.
+        let proceed =
+            !ctx.state.borrow().dirty() || dialog_shell::confirm_discard_open();
+        if proceed {
+            let outcome = ctx.state.borrow_mut().open_file(&path);
+            if matches!(outcome, FileOutcome::Loaded { .. }) {
+                dialog_shell::sync_recorder_collection(&ctx.state, &ctx.recorder);
+                ctx.refresh.set(true);
+            }
+        }
     }
 }
 

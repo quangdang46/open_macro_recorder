@@ -277,6 +277,14 @@ fn confirm_yes_no_titled(text: &str, title: &str) -> bool {
 
 /// The C# `ConfirmDiscard` text (`MainForm.ConfirmDiscard`).
 const DISCARD_MESSAGE: &str = "Are you sure? Changes are not saved!";
+
+/// The shared dirty-document Yes/No prompt — C# `OpenFile`/`LoadFile`
+/// guard (`MainForm.cs:1282,1298`): "Are you sure? Changes are not
+/// saved!", title "Confirmation". `true` = proceed.
+pub fn confirm_discard_open() -> bool {
+    confirm_yes_no_titled(DISCARD_MESSAGE, "Confirmation")
+}
+
 /// The C# record-overwrite text (`MainForm.Record`, `MainForm.cs:721`).
 const RECORD_OVERWRITE_MESSAGE: &str =
     "Are you sure? The recording will overwrite your existing macro!";
@@ -1540,7 +1548,7 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, action: &str) {
         MenuOutcome::ConfirmDiscard(payload) => {
             // C# `ConfirmDiscard` -> "Are you sure? Changes are not
             // saved!" Yes/No; Yes re-dispatches the original action.
-            if confirm_yes_no_titled(DISCARD_MESSAGE, "Confirmation") {
+            if confirm_discard_open() {
                 let next = ctx.state.borrow_mut().menu_action_confirmed(&payload);
                 handle_menu_outcome(ctx, next, &payload);
             }

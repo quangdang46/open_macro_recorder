@@ -38,3 +38,6 @@ windows-sys = "0.61"
 # macOS strip chrome: NSWindow styleMask/level via the AppKit bindings
 # (same objc2 generation tray-icon already pulls in).
 objc2-app-kit = "0.3"
+# MainThreadMarker for NSApplication activation in the ShowMe foreground
+# pulse (crates/ui/src/strips.rs).
+objc2 = "0.6"

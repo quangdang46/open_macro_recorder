@@ -578,6 +578,69 @@ fn apply_dialog_chrome_handle(_handle: &slint::WindowHandle) -> bool {
     false
 }
 
+/// C# `ShowMe`'s `TopMost` pulse (`MainForm.cs:520-522`): raise the
+/// window and activate the app so a second-instance launch visibly
+/// brings the recorder forward. Best-effort — returns `false` where no
+/// native handle is available.
+pub fn foreground_window(window: &slint::Window) -> bool {
+    foreground_window_handle(&window.window_handle())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn foreground_window_handle(handle: &slint::WindowHandle) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(rwh) = handle.window_handle() else {
+        return false;
+    };
+    match rwh.as_raw() {
+        #[cfg(windows)]
+        RawWindowHandle::Win32(win) => foreground_win32(win.hwnd.get() as *mut core::ffi::c_void),
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(appkit) => foreground_appkit(appkit.ns_view.as_ptr()),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn foreground_win32(hwnd: *mut core::ffi::c_void) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, SetForegroundWindow,
+    };
+    let hwnd = hwnd as HWND;
+    unsafe {
+        // ASFW_ANY = (uint)-1: permit the foreground grab — the C#
+        // TopMost pulse achieves the same via the z-order flicker.
+        AllowSetForegroundWindow(u32::MAX);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn foreground_appkit(ns_view: *mut core::ffi::c_void) -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSView};
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    unsafe {
+        let view = &*(ns_view as *const NSView);
+        if let Some(window) = view.window() {
+            window.makeKeyAndOrderFront(None);
+        }
+        // `activate` (the modern `activateIgnoringOtherApps: YES`
+        // equivalent) — the C# TopMost toggle activates the app.
+        NSApplication::sharedApplication(mtm).activate();
+    }
+    true
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn foreground_window_handle(_handle: &slint::WindowHandle) -> bool {
+    false
+}
+
 // ---------- RecordStripState ----------
 
 /// Dynamic `RecordStrip` state — the original has no status text, only the
