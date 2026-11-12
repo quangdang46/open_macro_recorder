@@ -339,8 +339,10 @@ const CHROME_MAX_ATTEMPTS: u8 = 10;
 ///   `WS_EX_TOOLWINDOW` is the `ShowInTaskbar=false` equivalent and
 ///   `WS_EX_NOACTIVATE` keeps the strip from stealing focus
 ///   (PlaybackForm/RecordForm never take activation).
-/// - macOS: `NSWindow.styleMask = NSWindowStyleMaskBorderless` and
-///   `NSWindow.level = NSFloatingWindowLevel` (the `TopMost`
+/// - macOS: `NSWindow.styleMask = NSWindowStyleMaskBorderless |
+///   NSWindowStyleMaskNonactivatingPanel` (the `CreateParams.ExStyle |=
+///   WS_EX_NOACTIVATE` equivalent — the strip never activates the app)
+///   and `NSWindow.level = NSFloatingWindowLevel` (the `TopMost`
 ///   equivalent; there is no taskbar concept). `ShowInTaskbar` is a
 ///   no-op.
 /// - Other platforms: no-op returning `false`.
@@ -460,7 +462,9 @@ fn chrome_appkit(ns_view: *mut core::ffi::c_void) -> bool {
         let Some(window) = view.window() else {
             return false;
         };
-        window.setStyleMask(NSWindowStyleMask::Borderless);
+        window.setStyleMask(
+            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+        );
         window.setLevel(NSFloatingWindowLevel);
     }
     true
