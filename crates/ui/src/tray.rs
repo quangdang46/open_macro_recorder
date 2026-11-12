@@ -52,7 +52,11 @@ pub enum TrayMenuItem {
 
 /// `_contextMenuStrip1.Items.AddRange(...)` order (MainForm.cs:307-310).
 pub fn tray_menu_items() -> [TrayMenuItem; 3] {
-    [TrayMenuItem::Show, TrayMenuItem::Separator, TrayMenuItem::Exit]
+    [
+        TrayMenuItem::Show,
+        TrayMenuItem::Separator,
+        TrayMenuItem::Exit,
+    ]
 }
 
 /// `ToolStripMenuItem.Text` for the non-separator items, verbatim.
@@ -84,8 +88,7 @@ pub enum TrayEvent {
 /// same file in C# (`MainForm.ico` embedded resource; the port keeps the
 /// extracted asset).
 pub fn default_icon_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../assets/launcher/app.ico")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/launcher/app.ico")
 }
 
 /// Decode an `.ico`/image file to the RGBA buffer `tray_icon::Icon`
@@ -101,7 +104,7 @@ pub fn icon_rgba(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
 
 #[cfg(any(windows, target_os = "macos"))]
 mod imp {
-    use super::{icon_rgba, default_icon_path, TrayEvent, TrayMenuItem, TRAY_TOOLTIP};
+    use super::{default_icon_path, icon_rgba, TrayEvent, TrayMenuItem, TRAY_TOOLTIP};
     use std::path::Path;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -218,7 +221,11 @@ mod tests {
     fn menu_model_is_verbatim() {
         assert_eq!(
             tray_menu_items(),
-            [TrayMenuItem::Show, TrayMenuItem::Separator, TrayMenuItem::Exit]
+            [
+                TrayMenuItem::Show,
+                TrayMenuItem::Separator,
+                TrayMenuItem::Exit
+            ]
         );
         assert_eq!(
             tray_menu_label(TrayMenuItem::Show),

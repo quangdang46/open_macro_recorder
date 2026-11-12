@@ -275,8 +275,7 @@ pub fn apply_settings_draft(
     auto_start.auto_start = draft.auto_start;
     store.start_minimized = draft.start_minimized;
     settings.abort_play_key = draft.abort_play_key;
-    settings.abort_play_key_mod =
-        HotkeyModifiers(draft.abort_play_key_mod & LAUNCHER_MOD_MASK);
+    settings.abort_play_key_mod = HotkeyModifiers(draft.abort_play_key_mod & LAUNCHER_MOD_MASK);
     settings.hide_play_wnd = draft.hide_play_wnd;
 }
 
@@ -299,8 +298,7 @@ pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft)
     runtime.save()?;
     let mut settings = settings_store::load_settings();
     settings.abort_play_key = draft.abort_play_key;
-    settings.abort_play_key_mod =
-        HotkeyModifiers(draft.abort_play_key_mod & LAUNCHER_MOD_MASK);
+    settings.abort_play_key_mod = HotkeyModifiers(draft.abort_play_key_mod & LAUNCHER_MOD_MASK);
     settings.hide_play_wnd = draft.hide_play_wnd;
     settings_store::save_settings(&settings)
 }

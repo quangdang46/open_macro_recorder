@@ -217,9 +217,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // in the C#), so populate it once alongside the palette rail.
     {
         let (items, height) = ui::context_menu::slint_menu();
-        window.set_context_menu_items(slint::ModelRc::new(slint::VecModel::from(
-            items,
-        )));
+        window.set_context_menu_items(slint::ModelRc::new(slint::VecModel::from(items)));
         window.set_context_menu_height(height as f32);
     }
 
@@ -231,9 +229,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         window.set_palette_entries(slint::ModelRc::new(slint::VecModel::from(
             ui::palette::palette_slint_entries(),
         )));
-        window.set_palette_entries_height(
-            ui::palette::rail_content_height(&rows) as f32,
-        );
+        window.set_palette_entries_height(ui::palette::rail_content_height(&rows) as f32);
     }
 
     // `IsAutoPlayFileOnStart` -> `ReplayAll`, once. `_bAutoPlayAlreadyLaunched`
@@ -355,9 +351,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         window.on_command_selection_changed(move |i, c, s| {
             let Some(_win) = weak.upgrade() else { return };
-            state
-                .borrow_mut()
-                .on_selection_changed(i as usize, c, s);
+            state.borrow_mut().on_selection_changed(i as usize, c, s);
             refresh.set(true);
         });
     }
@@ -596,9 +590,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     let win_weak = window.as_weak();
     slint::Timer::single_shot(std::time::Duration::from_millis(120), move || {
         if let Some(w) = win_weak.upgrade() {
-            w.window().set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
-                1476.0, 1172.0,
-            )));
+            w.window()
+                .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+                    1476.0, 1172.0,
+                )));
         }
     });
 
@@ -637,9 +632,7 @@ fn refresh_window(window: &ui::MainWindow, state: &AppState) {
     let mut rows = ui::command_list::rows_from_collection(state.collection());
     ui::command_list::apply_selection(&mut rows, state.selection());
     window.set_command_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
-    window.set_command_current_index(
-        state.current_index().map(|i| i as i32).unwrap_or(-1),
-    );
+    window.set_command_current_index(state.current_index().map(|i| i as i32).unwrap_or(-1));
 }
 
 // ---------------------------------------------------------------------------

@@ -1597,7 +1597,9 @@ mod tests {
         assert_eq!(find.window_title, "Find command");
         // Other prompts leave the title tracking PromptText (C# setter
         // writes both lblPrompt.Text and this.Text).
-        assert!(PromptSpec::for_bulk_coord_delta(true).window_title.is_empty());
+        assert!(PromptSpec::for_bulk_coord_delta(true)
+            .window_title
+            .is_empty());
         let bulk = PromptSpec::for_bulk_coord_delta(true);
         assert_eq!(bulk.mode, PromptMode::Integer);
         assert_eq!(bulk.min_value, -2000);

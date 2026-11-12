@@ -45,9 +45,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use openrecorder_engine::command::{
-    DelayDialogFields, EditDialogFields, KeyboardDialogFields, MacroCommand,
-    MouseDialogFields, SharedCommand, WaitForProcessDialogFields,
-    WaitForUserDialogFields, WaitForWindowDialogFields,
+    DelayDialogFields, EditDialogFields, KeyboardDialogFields, MacroCommand, MouseDialogFields,
+    SharedCommand, WaitForProcessDialogFields, WaitForUserDialogFields, WaitForWindowDialogFields,
 };
 use openrecorder_engine::primitives::{
     key_name_by_vk, vk_by_key_name, CoordinatesMode, HotkeyModifiers, KeyboardEventType,
@@ -57,8 +56,8 @@ use openrecorder_engine::PlatformHost;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{
-    EditDelayForm, EditKeyboardForm, EditMouseForm, EditWaitProcessForm, EditWaitForUserForm,
-    EditWaitForWindowForm,
+    EditDelayForm, EditKeyboardForm, EditMouseForm, EditWaitForUserForm, EditWaitForWindowForm,
+    EditWaitProcessForm,
 };
 
 // ===========================================================================

@@ -84,14 +84,7 @@ fn menu_width(children: &[PaletteEntry]) -> i32 {
     children
         .iter()
         .filter(|c| c.kind != EntryKind::Separator)
-        .map(|c| {
-            c.label
-                .unwrap_or_default()
-                .chars()
-                .count() as i32
-                * 7
-                + 52
-        })
+        .map(|c| c.label.unwrap_or_default().chars().count() as i32 * 7 + 52)
         .max()
         .unwrap_or(120)
         .clamp(120, 560)

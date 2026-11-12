@@ -355,7 +355,10 @@ pub fn apply_strip_chrome(window: &slint::Window) -> bool {
 /// guarantees. Single-shots delete themselves after firing, so nothing
 /// leaks or needs keeping alive.
 pub fn install_strip_chrome(window: &slint::Window) {
-    schedule_chrome_attempt(window.window_handle(), std::rc::Rc::new(std::cell::Cell::new(0)));
+    schedule_chrome_attempt(
+        window.window_handle(),
+        std::rc::Rc::new(std::cell::Cell::new(0)),
+    );
 }
 
 fn schedule_chrome_attempt(
@@ -397,9 +400,8 @@ fn chrome_win32(hwnd: *mut core::ffi::c_void) -> bool {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
-        SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-        WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+        SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
     };
     let hwnd = hwnd as HWND;
     unsafe {
@@ -407,8 +409,8 @@ fn chrome_win32(hwnd: *mut core::ffi::c_void) -> bool {
         // + the min/max/sysmenu buttons (a borderless WinForms form has
         // no non-client area at all).
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        let new_style = style
-            & !(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
+        let new_style =
+            style & !(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
         SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
         // TopMost + no-taskbar + no-activate.
         let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;

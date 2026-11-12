@@ -107,12 +107,12 @@ include!(concat!(env!("OUT_DIR"), "/launcher_settings.rs"));
 
 pub mod command_list;
 pub mod context_menu;
+pub mod dialog_shell;
 pub mod dialogs_edit1;
 pub mod dialogs_edit2;
 pub mod dialogs_edit3;
 pub mod dialogs_edit4;
 pub mod dialogs_misc;
-pub mod dialog_shell;
 pub mod edit_flow;
 pub mod hotkey;
 pub mod insert_spec;

@@ -84,10 +84,10 @@ use crate::dialogs_edit1::{
 /// (same C# base form).
 pub use crate::dialogs_edit3::{IF_TEST_ERROR_MESSAGE, IF_TEST_TITLE};
 use crate::{
-    EditCloseWindowForm, EditCopyFileForm, EditDelFileForm, EditFileOpenForm,
-    EditIfFileExistsForm, EditIfProcessForm, EditIfWindowExistsForm, EditIfWndInFocusForm,
-    EditIncrClipForm, EditMoveWndForm, EditSetClipForm, EditSwitchToWindowForm,
-    EditTypeDateForm, EditTypeEnvirForm, EditTypeTextForm,
+    EditCloseWindowForm, EditCopyFileForm, EditDelFileForm, EditFileOpenForm, EditIfFileExistsForm,
+    EditIfProcessForm, EditIfWindowExistsForm, EditIfWndInFocusForm, EditIncrClipForm,
+    EditMoveWndForm, EditSetClipForm, EditSwitchToWindowForm, EditTypeDateForm, EditTypeEnvirForm,
+    EditTypeTextForm,
 };
 
 // ===========================================================================
@@ -96,9 +96,7 @@ use crate::{
 
 /// Lock a `SharedCommand` for dialog load/apply — `None` on a poisoned
 /// mutex (treated like `DialogReject::WrongCommand` by callers).
-pub fn lock_command(
-    cmd: &SharedCommand,
-) -> Option<MutexGuard<'_, dyn MacroCommand + 'static>> {
+pub fn lock_command(cmd: &SharedCommand) -> Option<MutexGuard<'_, dyn MacroCommand + 'static>> {
     cmd.lock().ok()
 }
 
@@ -122,7 +120,10 @@ pub fn notify_reject(hooks: &EditDialogHooks, reject: &DialogReject) {
 /// `process-names` / `env-names` properties.
 pub fn string_model(items: Vec<String>) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(
-        items.into_iter().map(SharedString::from).collect::<Vec<_>>(),
+        items
+            .into_iter()
+            .map(SharedString::from)
+            .collect::<Vec<_>>(),
     ))
 }
 
@@ -205,7 +206,9 @@ fn parse_num(text: &str, field: &'static str) -> Result<f64, DialogReject> {
 /// `numX.Value` semantics: truncate to integer, clamp to the control's
 /// Minimum/Maximum.
 fn updown_i32(text: &str, min: i32, max: i32, field: &'static str) -> Result<i32, DialogReject> {
-    Ok(parse_num(text, field)?.trunc().clamp(min as f64, max as f64) as i32)
+    Ok(parse_num(text, field)?
+        .trunc()
+        .clamp(min as f64, max as f64) as i32)
 }
 
 /// EditMoveWndForm numX/numY/numWidth/numHeight designer range 0..=10000.
@@ -291,7 +294,10 @@ impl FileOpenDraft {
     /// `SaveCommand` — blank path is rejected; parameters trim-empty
     /// becomes `""` (the C# `null`, identical on disk and to the host).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::FileOpen(_))) {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::FileOpen(_))
+        ) {
             return Err(DialogReject::WrongCommand);
         }
         if self.path_text.trim().is_empty() {
@@ -377,7 +383,10 @@ impl CopyFileDraft {
 
     /// `SaveCommand` — From checked before To; both store verbatim.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::CopyFile(_))) {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::CopyFile(_))
+        ) {
             return Err(DialogReject::WrongCommand);
         }
         if self.from_text.trim().is_empty() {
@@ -433,7 +442,10 @@ impl DelFileDraft {
     }
 
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::FilePath(_))) {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::FilePath(_))
+        ) {
             return Err(DialogReject::WrongCommand);
         }
         if self.path_text.trim().is_empty() {
@@ -483,7 +495,10 @@ impl IfFileExistsDraft {
     }
 
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::FilePath(_))) {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::FilePath(_))
+        ) {
             return Err(DialogReject::WrongCommand);
         }
         if self.path_text.trim().is_empty() {
@@ -731,7 +746,10 @@ impl MoveWndDraft {
     /// width/height; numbers are truncated/clamped like the
     /// NumericUpDowns; `Rect.FromSize(x, y, w, h)` becomes edges.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::MoveWindow(_))) {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::MoveWindow(_))
+        ) {
             return Err(DialogReject::WrongCommand);
         }
         if self.window_title_text.trim().is_empty() {
@@ -826,7 +844,10 @@ impl IfProcessDraft {
 
     /// `SaveCommand` — blank name rejected; stored verbatim.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::ProcessName(_))) {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::ProcessName(_))
+        ) {
             return Err(DialogReject::WrongCommand);
         }
         if self.process_name_text.trim().is_empty() {
@@ -910,7 +931,10 @@ impl SetClipDraft {
     /// prompting; stored text/prompt are trimmed; the engine accessor
     /// reproduces the `PromptForValue`-clears-`Text` ordering.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::SetClipboard(_))) {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::SetClipboard(_))
+        ) {
             return Err(DialogReject::WrongCommand);
         }
         if self.clip_text.trim().is_empty() && !self.prompt_for_value {
@@ -1019,7 +1043,10 @@ impl TypeTextDraft {
 
     /// `SaveCommand` — blank rejected; text stored VERBATIM (no trim).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::PlainText(_))) {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::PlainText(_))
+        ) {
             return Err(DialogReject::WrongCommand);
         }
         if self.text_value.trim().is_empty() {
@@ -1071,7 +1098,10 @@ impl TypeDateDraft {
     /// `SaveCommand` — blank rejected; `FormatString` stored TRIMMED
     /// (the one text command that trims on save).
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::PlainText(_))) {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::PlainText(_))
+        ) {
             return Err(DialogReject::WrongCommand);
         }
         if self.format_text.trim().is_empty() {
@@ -1116,7 +1146,10 @@ impl TypeEnvirDraft {
     /// always opens with an empty field (the stored name is only
     /// re-saved if the user picks/types one again).
     pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::PlainText(_))) {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::PlainText(_))
+        ) {
             return None;
         }
         Some(Self::default())
@@ -1124,7 +1157,10 @@ impl TypeEnvirDraft {
 
     /// `SaveCommand` — blank rejected; `VarName` stored VERBATIM.
     pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
-        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::PlainText(_))) {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::PlainText(_))
+        ) {
             return Err(DialogReject::WrongCommand);
         }
         if self.var_name_text.trim().is_empty() {
@@ -1637,12 +1673,12 @@ mod tests {
     use super::*;
     use openrecorder_engine::backends::MockHost;
     use openrecorder_engine::commands::input::{
-        IncrementClipboardCommand, SetClipboardCommand, TypeDateCommand,
-        TypeEnvironmentCommand, TypeTextCommand,
+        IncrementClipboardCommand, SetClipboardCommand, TypeDateCommand, TypeEnvironmentCommand,
+        TypeTextCommand,
     };
     use openrecorder_engine::commands::misc::{
-        CloseWindowCommand, CopyFileCommand, DeleteFileCommand, FileOpenCommand,
-        MoveWindowCommand, SwitchToWindowCommand,
+        CloseWindowCommand, CopyFileCommand, DeleteFileCommand, FileOpenCommand, MoveWindowCommand,
+        SwitchToWindowCommand,
     };
     use openrecorder_engine::mcr;
     use std::sync::{Arc, Mutex};
@@ -1931,7 +1967,7 @@ mod tests {
         let cmd = shared(MoveWindowCommand {
             window_caption: "Notepad".into(),
             treat_as_regex: false,
-            state: 2, // stored maximized
+            state: 2,                          // stored maximized
             rect: Rect::new(10, 20, 110, 120), // l,t,r,b -> 100x100
         });
         let d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
@@ -1995,8 +2031,8 @@ mod tests {
         (MoveWndDraft {
             window_title_text: "w".into(),
             window_state: 2,
-            x_text: "-5".into(),    // clamps to 0
-            y_text: "99999".into(), // clamps to 10000
+            x_text: "-5".into(),       // clamps to 0
+            y_text: "99999".into(),    // clamps to 10000
             width_text: "10.9".into(), // truncates to 10
             height_text: "20".into(),
             ..Default::default()
@@ -2183,7 +2219,10 @@ mod tests {
         })
         .commit(&cmd)
         .unwrap();
-        assert_eq!(lock_command(&cmd).unwrap().to_line(), "TYPE DATE : yyyy-MM-dd");
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "TYPE DATE : yyyy-MM-dd"
+        );
     }
 
     #[test]
@@ -2237,9 +2276,7 @@ mod tests {
             Err(DialogReject::WrongCommand)
         );
         // And a window-title draft must not write into TYPE TEXT.
-        let text_cmd = shared(TypeTextCommand {
-            text: "t".into(),
-        });
+        let text_cmd = shared(TypeTextCommand { text: "t".into() });
         assert_eq!(
             WindowTitleDraft {
                 window_title_text: "t".into(),

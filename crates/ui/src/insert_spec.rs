@@ -391,96 +391,123 @@ static PAUSE_BREAK: &[PaletteEntry] = &[
 /// (22 non-separator entries) used by the palette rail and Insert menu.
 pub fn view_insert_spec() -> &'static [PaletteEntry] {
     static SPEC: &[PaletteEntry] = &[
-        cmd("Mouse command...", "MouseCommand", "main_toolStripButton9"),
-        cmd(
+        cmd_tip(
+            "Mouse command...",
+            "MouseCommand",
+            "main_toolStripButton9",
+            "Insert mouse command",
+        ),
+        cmd_tip(
             "Keyboard command...",
             "KeyboardCommand",
             "main_toolStripButton6",
+            "Insert keyboard command",
         ),
         sep(),
-        menu(
+        menu_tip(
             "Delay commands",
             "main_delayToolStripDropDownButton2",
+            "Delay commands...",
             DELAY_COMMANDS,
         ),
-        menu(
+        menu_tip(
             "File commands",
             "main_fileToolStripDropDownButton2",
+            "File commands...",
             FILE_COMMANDS,
         ),
-        menu(
+        menu_tip(
             "Window commands",
             "main_windowTtoolStripDropDownButton2",
+            "\"Windows' commands...",
             WINDOW_COMMANDS,
         ),
-        menu(
+        menu_tip(
             "Clipboard commands",
             "main_clipboardToolStripDropDownButton2",
+            "\"Clipboard\" command...",
             CLIPBOARD_COMMANDS,
         ),
-        menu(
+        menu_tip(
             "\"Type text\" commands",
             "main_typeTextToolStripDropDownButton2",
+            "\"Type text\" command...",
             TYPETEXT_COMMANDS,
         ),
-        menu(
+        menu_tip(
             "Pixel commands",
             "main_pixelCommandsToolStripButton1",
+            "\"Find pixel by color\" command...",
             PIXEL_COMMANDS,
         ),
-        menu(
+        menu_tip(
             "Image commands",
             "main_findImageToolStripButton",
+            "\"Find image on the screen\" command",
             IMAGE_COMMANDS,
         ),
         sep(),
-        cmd(
+        cmd_tip(
             "\"Shutdown/Reboot/Logoff\" command",
             "ShutdownCommand",
             "main_shutdownToolStripButton2",
+            "\"Shutdown\" command...",
         ),
-        cmd(
+        cmd_tip(
             "\"Connect to Dial-up/VPN\" command...",
             "RASCommand",
             "main_rasToolStripButton3",
+            "\"Connect to Dialup/VPN\" command...",
         ),
-        cmd(
+        cmd_tip(
             "\"Message box\" command...",
             "MessageBoxCommand",
             "main_messageBoxToolStripButton4",
+            "\"Message-box\" command",
         ),
-        cmd(
+        cmd_tip(
             "\"Launch website\" command...",
             "URLCommand",
             "main_openWebsiteToolStripButton5",
+            "\"Open Website\" command...",
         ),
-        cmd(
+        cmd_tip(
             "\"Play another macro\" command...",
             "PlayMacroCommand",
             "main_toolStripButton7",
+            "\"Play another macro\" command...",
         ),
-        cmd(
+        cmd_tip(
             "\"Run C# code\" command...",
             "RunCSharpCommand",
             "main_runCSharpToolStripButton",
+            "\"Run C# code\" command.",
         ),
         sep(),
-        menu(
+        menu_tip(
             "\"IF\" conditional statements",
             "main_ifToolStripDropDownButton2",
+            "\"IF\" command...",
             IF_STATEMENTS,
         ),
-        menu(
+        menu_tip(
             "\"REPEAT X TIMES\" statements",
             "main_repeatToolStripDropDownButton3",
+            "\"REPEAT X TIMES\" command...",
             REPEAT_STATEMENTS,
         ),
         sep(),
-        cmd("LABEL...", "LabelCommand", "main_labelToolStripButton1"),
-        cmd(
+        cmd_tip(
+            "LABEL...",
+            "LabelCommand",
+            "main_labelToolStripButton1",
+            "\"Label\" command...",
+        ),
+        cmd_tip(
             "GOTO statement...",
             "GotoCommand",
             "main_gotoToolStripButton3",
+            "\"Goto\" command...",
         ),
         menu_tip(
             "Pause/Break",
@@ -488,16 +515,18 @@ pub fn view_insert_spec() -> &'static [PaletteEntry] {
             "PAUSE/BREAK commands",
             PAUSE_BREAK,
         ),
-        cmd(
+        cmd_tip(
             "COMMENT...",
             "CommentCommand",
             "main_commantToolStripButton4",
+            "Insert a \"Comment\"...",
         ),
         sep(),
-        cmd(
+        cmd_tip(
             "Import a saved macro...",
             "ImportMacro",
             "main_importMacroToolStripButton5",
+            "Import a saved macro...",
         ),
     ];
     SPEC

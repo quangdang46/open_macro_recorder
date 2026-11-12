@@ -88,9 +88,11 @@ use crate::dialogs_edit1::{DialogOutcome, DialogReject, EditDialogHooks};
 use crate::dialogs_edit2::{
     lock_command, notify_reject, string_model, INVALID_PATH_MESSAGE, INVALID_TEXT_MESSAGE,
 };
-use crate::dialogs_edit3::{if_test_result_text, IF_HELP_MESSAGE, IF_TEST_ERROR_MESSAGE, IF_TEST_TITLE};
+use crate::dialogs_edit3::{
+    if_test_result_text, IF_HELP_MESSAGE, IF_TEST_ERROR_MESSAGE, IF_TEST_TITLE,
+};
 use crate::{
-    EditCommentForm, EditCSharpForm, EditGotoForm, EditIfClipForm, EditIfCurIterForm,
+    EditCSharpForm, EditCommentForm, EditGotoForm, EditIfClipForm, EditIfCurIterForm,
     EditIfMessageForm, EditLabelForm, EditMessageBoxForm, EditPlayMacroForm, EditRasForm,
     EditRepeatForm, EditShutdownForm, EditURLForm,
 };
@@ -190,10 +192,7 @@ fn notify_if_result(hooks: &EditDialogHooks, result: Option<bool>) {
         return;
     };
     if let Some(notify) = &hooks.notify {
-        notify(format!(
-            "{IF_TEST_TITLE}: {}",
-            if_test_result_text(ok)
-        ));
+        notify(format!("{IF_TEST_TITLE}: {}", if_test_result_text(ok)));
     }
 }
 
@@ -726,11 +725,9 @@ impl MessageBoxDraft {
         if text.is_empty() {
             return Err(DialogReject::Message(INVALID_TEXT_MESSAGE));
         }
-        cmd.apply_edit_dialog_fields(&EditDialogFields::MessageBox(
-            MessageBoxDialogFields {
-                message_text: text.to_string(),
-            },
-        ));
+        cmd.apply_edit_dialog_fields(&EditDialogFields::MessageBox(MessageBoxDialogFields {
+            message_text: text.to_string(),
+        }));
         Ok(())
     }
 
@@ -2161,10 +2158,7 @@ mod tests {
         ));
 
         assert_eq!(
-            PlayMacroDraft {
-                path: "   ".into()
-            }
-            .commit(&cmd),
+            PlayMacroDraft { path: "   ".into() }.commit(&cmd),
             Err(DialogReject::Message(INVALID_PATH_MESSAGE))
         );
         let long = format!("{}{}", "a".repeat(250), "b".repeat(10));
@@ -2346,10 +2340,7 @@ mod tests {
 
         for bad in ["", "   ", "ftp://x", "example.com"] {
             assert_eq!(
-                UrlDraft {
-                    url: bad.into()
-                }
-                .commit(&cmd),
+                UrlDraft { url: bad.into() }.commit(&cmd),
                 Err(DialogReject::Message(INVALID_URL_MESSAGE)),
                 "url {bad:?} should be rejected"
             );

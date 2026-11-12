@@ -29,14 +29,14 @@ use std::rc::Rc;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
-#[cfg(any(windows, target_os = "macos"))]
-use openrecorder_ui::tray::TrayEvent;
 use openrecorder_engine::single_instance::AcquireError;
 use openrecorder_ui::launcher::{entry_order_for_sort, next_sort, HotkeyEntry, MAX_HOTKEYS};
 use openrecorder_ui::launcher_dialogs::{
     self, commit_edit, commit_settings, settings_draft_from_form,
 };
 use openrecorder_ui::launcher_runtime::LauncherRuntime;
+#[cfg(any(windows, target_os = "macos"))]
+use openrecorder_ui::tray::TrayEvent;
 use openrecorder_ui::{LauncherEditHotkeyForm, LauncherRow, LauncherSettingsForm, LauncherWindow};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
@@ -157,9 +157,7 @@ fn main() -> ExitCode {
         }
         Err(AcquireError::Io(e)) => {
             // Same degraded-mode choice as the recorder's main.rs.
-            eprintln!(
-                "openrecorder-launcher: instance lock unavailable ({e}); continuing anyway"
-            );
+            eprintln!("openrecorder-launcher: instance lock unavailable ({e}); continuing anyway");
             run_launcher(runtime, args)
         }
     }
@@ -309,9 +307,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     state.borrow_mut().refresh_rows(&win);
                     open_edit_dialog(&state, index);
                 }
-                None => eprintln!(
-                    "openrecorder-launcher: hotkey limit ({MAX_HOTKEYS}) reached"
-                ),
+                None => eprintln!("openrecorder-launcher: hotkey limit ({MAX_HOTKEYS}) reached"),
             }
         });
     }
@@ -329,10 +325,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             // btnPlay_Click -> SelectedItems[0].Replay — first selected
             // row in VIEW order.
             let st = state.borrow();
-            let Some(&entry_idx) = st
-                .view_order
-                .iter()
-                .find(|idx| st.selection.contains(idx))
+            let Some(&entry_idx) = st.view_order.iter().find(|idx| st.selection.contains(idx))
             else {
                 return;
             };
@@ -463,7 +456,11 @@ fn selection_changed(
     };
     if shift {
         if let Some(anchor) = st.anchor {
-            let (lo, hi) = if anchor <= idx { (anchor, idx) } else { (idx, anchor) };
+            let (lo, hi) = if anchor <= idx {
+                (anchor, idx)
+            } else {
+                (idx, anchor)
+            };
             st.selection = (lo..=hi).collect();
         } else {
             st.selection = BTreeSet::from([idx]);
