@@ -472,6 +472,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // are no-ops until the winit window is realised, so both are
         // retried every tick (see main.rs `record_strip_pos`).
         let mut playback_strip_pos: Option<(i32, i32)> = None;
+        let mut playback_hide_ticks = 0u32;
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, TICK, move || {
             let Some(win) = weak.upgrade() else { return };
@@ -583,15 +584,22 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     }
                 } else {
                     // `hide()` before the winit window exists is a
-                    // no-op — retry every tick or the strip stays
-                    // visible forever (observed: both strips rendered
-                    // centred on screen from launch).
+                    // no-op — retry while unwanted, but throttled:
+                    // every-tick `hide()` round-trips the window
+                    // server and starved the tick during playback
+                    // (same fix as `main.rs`'s shell tick).
                     playback_strip_pos = None;
-                    if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                        let _ = strip.hide();
+                    playback_hide_ticks += 1;
+                    if playback_hide_ticks == 1 || playback_hide_ticks % 40 == 0 {
+                        if let Some(strip) =
+                            playback_strip_weak.as_ref().and_then(|w| w.upgrade())
+                        {
+                            let _ = strip.hide();
+                        }
                     }
                 }
                 if want {
+                    playback_hide_ticks = 0;
                     if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
                         let s = &st.playback_state;
                         strip.set_status_text(s.status_text.as_str().into());

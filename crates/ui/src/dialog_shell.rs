@@ -93,6 +93,11 @@ pub struct ShellCtx {
     window: slint::Weak<MainWindow>,
     /// `IPlaybackHost` for the IF MESSAGE test button (rfd Yes/No).
     playback: Arc<dyn PlaybackHost>,
+    /// `IsAutoPlayFileOnStart` armed at startup but not yet fired —
+    /// C# `Program.Main` runs `Replay` from `MainForm_Shown`, i.e.
+    /// strictly AFTER the trial gate resolves. Set by `run_ui`,
+    /// consumed once by [`launch_pending_autoplay`].
+    pub pending_autoplay: Rc<Cell<bool>>,
 }
 
 impl ShellCtx {
@@ -110,7 +115,30 @@ impl ShellCtx {
             refresh,
             window: window.as_weak(),
             playback: Arc::new(ShellPlaybackHost),
+            pending_autoplay: Rc::new(Cell::new(false)),
         }
+    }
+}
+
+/// `MainForm_Shown` autoplay tail (`MainForm.cs` Shown handler +
+/// `Program.Main` ordering): fires `Replay` and hides the main window
+/// exactly once, only after the startup gate has resolved — the C#
+/// `TrialForm.ShowDialog()` precedes `MainForm` creation entirely, so
+/// nothing may play while the trial dialog is up. One-shot: the flag
+/// is consumed even when the collection turned out empty (the caller
+/// only arms it for a non-empty `.mcr`).
+pub fn launch_pending_autoplay(ctx: &ShellCtx) {
+    if !ctx.pending_autoplay.take() {
+        return;
+    }
+    ctx.recorder.arm_autoplay_playback();
+    ctx.recorder.play_all();
+    // `MainForm_Shown`: `if (_bAutoPlayAlreadyLaunched) Hide()` — the
+    // flag must drop too or the tick re-shows the window mid-play.
+    ctx.recorder.set_main_window_visible(false);
+    ctx.refresh.set(true);
+    if let Some(win) = ctx.window.upgrade() {
+        let _ = win.window().hide();
     }
 }
 
@@ -1444,6 +1472,7 @@ fn release_main_window(ctx: &ShellCtx) {
 pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
     if ctx.state.borrow().is_licensed {
         release_main_window(ctx);
+        launch_pending_autoplay(ctx);
         maybe_show_welcome(ctx);
         return;
     }
@@ -1460,6 +1489,7 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
         Err(e) => {
             eprintln!("openrecorder: cannot create trial dialog: {e}");
             release_main_window(ctx);
+            launch_pending_autoplay(ctx);
             maybe_show_welcome(ctx);
             return;
         }
@@ -1508,8 +1538,10 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
             if let Some(f) = weak.upgrade() {
                 let _ = f.hide();
             }
-            // C# `MainForm` is created+shown now; Welcome overlays it.
+            // C# `MainForm` is created+shown now; `MainForm_Shown`
+            // fires the pending autoplay, then Welcome overlays it.
             release_main_window(&ctx2);
+            launch_pending_autoplay(&ctx2);
             maybe_show_welcome(&ctx2);
         });
     }
@@ -1539,6 +1571,7 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
     if let Err(e) = show_centered(&form) {
         eprintln!("openrecorder: cannot show trial dialog: {e}");
         release_main_window(ctx);
+        launch_pending_autoplay(ctx);
         maybe_show_welcome(ctx);
     }
 }

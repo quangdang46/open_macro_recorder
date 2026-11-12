@@ -284,24 +284,16 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         window.set_palette_entries_height(ui::palette::rail_content_height(&rows) as f32);
     }
 
-    // `IsAutoPlayFileOnStart` -> `ReplayAll`, once. `_bAutoPlayAlreadyLaunched`
-    // is a one-shot flag: forwarded opens and later UI opens never
-    // re-autoplay (C# `ShowMe` only calls `OpenFile`). An empty `.mcr`
-    // skips the launch — C#'s `Replay` no-ops on an empty list but still
-    // hides the window, which would strand the app; we keep the window.
+    // `IsAutoPlayFileOnStart` -> `ReplayAll`, once — but NOT here: C#
+    // `Program.Main` runs it from `MainForm_Shown`, strictly after the
+    // trial gate resolves. Arm the flag on `ShellCtx`; the gate's
+    // continuation (`dialog_shell::launch_pending_autoplay`) fires it.
+    // `_bAutoPlayAlreadyLaunched` is a one-shot flag: forwarded opens
+    // and later UI opens never re-autoplay (C# `ShowMe` only calls
+    // `OpenFile`). An empty `.mcr` skips the launch — C#'s `Replay`
+    // no-ops on an empty list but still hides the window, which would
+    // strand the app; we keep the window.
     let autoplay_launched = launch.autoplay && !state.borrow().collection().is_empty();
-    if autoplay_launched {
-        // `Replay()` sees `_bAutoPlayAlreadyLaunched` -> the strip gets
-        // `AutoCloseAfterPlayback` for this run only.
-        recorder.arm_autoplay_playback();
-        recorder.play_all();
-    }
-    // C# `MainForm_Shown`: the main window hides while the autoplay runs
-    // (`if (_bAutoPlayAlreadyLaunched) Hide()`); the tick re-shows it on
-    // finish when `_bAutoClose` is false.
-    if autoplay_launched {
-        let _ = window.hide();
-    }
 
     let refresh = Rc::new(Cell::new(true));
 
@@ -313,6 +305,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         Rc::clone(&refresh),
         &window,
     );
+    ctx.pending_autoplay.set(autoplay_launched);
 
     // C# `MainForm_FormClosing` — the OS close paths (red button,
     // Cmd+Q, Alt+F4, WM_CLOSE) all funnel through winit's
@@ -635,6 +628,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let autoplay_pending = Cell::new(autoplay_launched);
         let mut last_handled_result: Option<(usize, usize, ui::record_play::PlayMode)> = None;
         let mut window_visible: Option<bool> = None;
+        let mut hide_ticks = 0u32;
+        let mut strip_hide_ticks = 0u32;
+        let mut playback_hide_ticks = 0u32;
         let mut was_recording = false;
         let mut strip_shown = false;
         let mut strip_paused: Option<bool> = None;
@@ -839,28 +835,40 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
 
             // Hide phase — runs after every show so the keepalive count
             // never reaches zero mid-swap. `hide()` before the winit
-            // window exists is a no-op, so it is retried EVERY tick
-            // while unwanted — same pattern as the `!visible` main
-            // window below (otherwise the strip stays visible forever).
+            // window exists is a no-op, so it is retried while unwanted
+            // — but throttled: `hide()` on the transition plus every
+            // 40 ticks. Calling it every 50 ms tick round-trips the
+            // window server and starved the shell tick to ~1 Hz during
+            // playback (the PlaybackForm strip never appeared).
             if !want_record_strip {
+                strip_hide_ticks += 1;
                 if strip_shown {
                     strip_shown = false;
                     strip_paused = None;
                     record_strip_pos = None;
                 }
                 if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                    let _ = strip.hide();
+                    if strip_hide_ticks == 1 || strip_hide_ticks % 40 == 0 {
+                        let _ = strip.hide();
+                    }
                 }
+            } else {
+                strip_hide_ticks = 0;
             }
             if !want_playback_strip {
+                playback_hide_ticks += 1;
                 if playback_strip_shown {
                     playback_strip_shown = false;
                     playback_state_pushed = None;
                     playback_strip_pos = None;
                 }
                 if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                    let _ = strip.hide();
+                    if playback_hide_ticks == 1 || playback_hide_ticks % 40 == 0 {
+                        let _ = strip.hide();
+                    }
                 }
+            } else {
+                playback_hide_ticks = 0;
             }
             // Re-apply strip origins while shown: `set_position` is a
             // no-op until the winit window is realised, and the origin
@@ -887,12 +895,21 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     (y as f32 * sf) as i32,
                 ));
             }
-            // Hide is retried every tick while `!visible`: the startup
-            // gate's `hide()` can land before the winit window exists
-            // (a no-op), and a transition-only hide would never recover.
+            // Hide runs on the visible->hidden transition plus a slow
+            // retry: the startup gate's `hide()` can land before the
+            // winit window exists (a no-op), and a transition-only hide
+            // would never recover. Calling `hide()` every 50 ms tick
+            // round-trips the window server each time and starved the
+            // tick to ~1 Hz during playback (PlaybackForm never
+            // appeared) — once per 2 s is plenty for the race.
             if !visible {
-                window_visible = Some(false);
-                let _ = win.hide();
+                hide_ticks += 1;
+                if window_visible != Some(false) || hide_ticks % 40 == 0 {
+                    window_visible = Some(false);
+                    let _ = win.hide();
+                }
+            } else {
+                hide_ticks = 0;
             }
 
             // `RecordForm_FormClosing` (`RecordForm.cs:411-412`):

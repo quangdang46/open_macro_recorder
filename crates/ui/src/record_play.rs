@@ -1127,6 +1127,12 @@ impl Inner {
             || (settings.auto_close_shell_open
                 && self.launched_with_args.load(Ordering::SeqCst));
         if autoclose || self.playback_strip_dismissed.load(Ordering::SeqCst) {
+            // C# `AutoCloseAfterPlayback`/shell-autoclose -> the form's
+            // own `Close()`: `close_playback_strip` is what
+            // `playback_strip_visible()` gates on, so the shell tick
+            // hides the window. Without this the strip lingered in
+            // "Stopped." state after autoplay finished — observed live.
+            self.close_playback_strip.store(true, Ordering::SeqCst);
             self.finish_playback(engine);
             return;
         }

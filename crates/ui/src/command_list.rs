@@ -111,19 +111,26 @@ pub fn rows_from_collection(collection: &MacroCommandsCollection) -> Vec<Command
         // A poisoned mutex means the command is being edited elsewhere; the
         // C# has no equivalent (single-threaded UI). Skip the row's dynamic
         // fields but keep a placeholder so indices stay aligned.
-        let Ok(command) = shared.lock() else {
-            rows.push(CommandRow {
-                name: SharedString::default(),
-                col2: SharedString::default(),
-                col3: SharedString::default(),
-                col4: SharedString::default(),
-                icon: slint::Image::default(),
-                color: item_color_slint(ItemColor::Red),
-                detail_color: DETAIL_BLACK,
-                indent,
-                selected: false,
-            });
-            continue;
+        // `try_lock`, not `lock`: the playback worker holds the CURRENT
+        // command's mutex for the whole `process()` call — including
+        // DELAY/WAIT sleeps — so a blocking `lock()` here froze the UI
+        // tick for the entire delay (PlaybackForm never appeared).
+        let command = match shared.try_lock() {
+            Ok(command) => command,
+            Err(_) => {
+                rows.push(CommandRow {
+                    name: SharedString::default(),
+                    col2: SharedString::default(),
+                    col3: SharedString::default(),
+                    col4: SharedString::default(),
+                    icon: slint::Image::default(),
+                    color: item_color_slint(ItemColor::Red),
+                    detail_color: DETAIL_BLACK,
+                    indent,
+                    selected: false,
+                });
+                continue;
+            }
         };
 
         let kind = command.kind();
