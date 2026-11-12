@@ -60,13 +60,13 @@ export component PaletteRail inherits Rectangle {
             spacing: 0px;
 
             for entry[i] in root.entries : palette-row := Rectangle {
-                height: entry.kind == 1 ? 8px : 28px;
+                height: entry.kind == 1 ? 6px : 28px;
                 width: 100%;
 
                 // ToolStripSeparator: 1px line centred in the row.
                 if entry.kind == 1 : Rectangle {
                     x: 4px;
-                    y: 3px;
+                    y: (parent.height - 1px) / 2;
                     width: parent.width - 8px;
                     height: 1px;
                     background: #a0a0a0;
@@ -87,12 +87,13 @@ export component PaletteRail inherits Rectangle {
                         height: 24px;
                     }
 
-                    // Dropdown caret (ToolStripDropDownButton arrow).
+                    // Dropdown caret (ToolStripDropDownButton arrow) —
+                    // white on the #316ac5 hover like the WinForms renderer.
                     if entry.kind == 2 : Text {
                         x: parent.width - 12px;
                         y: (parent.height - 8px) / 2;
                         text: "▼";
-                        color: #404040;
+                        color: touch.has-hover ? #ffffff : #404040;
                         font-size: 7px;
                     }
 
@@ -161,7 +162,8 @@ export component PaletteRail inherits Rectangle {
                         x: 8px;
                         y: (parent.height - 12px) / 2;
                         text: child.label;
-                        color: #202020;
+                        // WinForms dropdown highlight: white on #316ac5.
+                        color: menu-touch.has-hover ? #ffffff : #202020;
                         font-size: 11px;
                         overflow: elide;
                         width: parent.width - 16px;

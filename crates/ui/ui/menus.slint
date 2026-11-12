@@ -44,7 +44,8 @@ export component DropDownMenu inherits Rectangle {
             x: 8px;
             y: (parent.height - 12px) / 2;
             text: row.label;
-            color: #202020;
+            // WinForms ToolStripDropDown highlight: white text on #316ac5.
+            color: touch.has-hover ? #ffffff : #202020;
             font-size: 11px;
             overflow: elide;
             width: parent.width - 16px - (row.shortcut != "" ? 60px : 0px);
@@ -54,7 +55,7 @@ export component DropDownMenu inherits Rectangle {
             x: parent.width - 8px - self.width;
             y: (parent.height - 12px) / 2;
             text: row.shortcut;
-            color: #606060;
+            color: touch.has-hover ? #ffffff : #606060;
             font-size: 11px;
         }
 

@@ -213,6 +213,19 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         }
     };
 
+    // Palette rail (toolStrip2): the entry tree is static — it mirrors
+    // `GetViewInsertSpec` and never changes at runtime, so populate it once
+    // here instead of inside `refresh_window`.
+    {
+        let rows = ui::palette::palette_rows();
+        window.set_palette_entries(slint::ModelRc::new(slint::VecModel::from(
+            ui::palette::palette_slint_entries(),
+        )));
+        window.set_palette_entries_height(
+            ui::palette::rail_content_height(&rows) as f32,
+        );
+    }
+
     // `IsAutoPlayFileOnStart` -> `ReplayAll`, once. `_bAutoPlayAlreadyLaunched`
     // is a one-shot flag: forwarded opens and later UI opens never
     // re-autoplay (C# `ShowMe` only calls `OpenFile`). An empty `.mcr`

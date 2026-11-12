@@ -18,8 +18,9 @@ pub const KIND_SEPARATOR: i32 = 1;
 pub const KIND_SUBMENU: i32 = 2;
 
 // Row heights in px — keep in sync with palette_rail.slint.
+// Separators are `ToolStripSeparator.Size = (57, 6)` in toolStrip2.
 pub const RAIL_ROW_HEIGHT: i32 = 28;
-pub const RAIL_SEPARATOR_HEIGHT: i32 = 8;
+pub const RAIL_SEPARATOR_HEIGHT: i32 = 6;
 pub const MENU_ITEM_HEIGHT: i32 = 24;
 pub const MENU_SEPARATOR_HEIGHT: i32 = 6;
 
@@ -131,6 +132,40 @@ pub fn icon_path(icon_name: &str) -> PathBuf {
         .join(format!("{icon_name}.png"))
 }
 
+/// `MainWindow.palette-entries` model — the generated Slint `PaletteEntry`
+/// structs with `main_*` icons decoded from `assets/recorder/Icons`. The
+/// 24x24 `ImageScalingSize` equivalent happens in `palette_rail.slint`.
+/// Icons are loaded once per call; callers should build this model once
+/// and reuse the `ModelRc` rather than rebuilding per refresh.
+pub fn palette_slint_entries() -> Vec<crate::PaletteEntry> {
+    palette_rows()
+        .iter()
+        .map(|r| crate::PaletteEntry {
+            kind: r.kind,
+            label: r.label.as_str().into(),
+            icon: if r.icon_name.is_empty() {
+                slint::Image::default()
+            } else {
+                slint::Image::load_from_path(&icon_path(&r.icon_name)).unwrap_or_default()
+            },
+            tip: r.tip.as_str().into(),
+            action: r.action.as_str().into(),
+            menu_height: r.menu_height,
+            children: slint::ModelRc::new(slint::VecModel::from(
+                r.children
+                    .iter()
+                    .map(|c| crate::PaletteChild {
+                        kind: c.kind,
+                        label: c.label.as_str().into(),
+                        tip: c.tip.as_str().into(),
+                        action: c.action.as_str().into(),
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,8 +180,9 @@ mod tests {
             .iter()
             .filter(|r| r.kind == KIND_SUBMENU)
             .all(|r| r.menu_height > 0));
-        // rail_content_height: 22*28 + 5*8 = 656px.
-        assert_eq!(rail_content_height(&rows), 656);
+        // rail_content_height: 22*28 + 5*6 = 646px (separators are 6px —
+        // ToolStripSeparator.Size = (57, 6) in toolStrip2).
+        assert_eq!(rail_content_height(&rows), 646);
         // Clone drops Image group + following sep, Run C# code, Pause/Break.
         assert_eq!(clone_rows().len(), 23);
     }

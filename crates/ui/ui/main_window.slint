@@ -164,24 +164,26 @@ export component MainWindow inherits Window {
                         clicked => { root.toolbar-action("record"); }
                     }
                 }
-                // recordSpecialToolStripDropDownButton: 18x36 arrow-only item.
+                // recordSpecialToolStripDropDownButton: 18x36 arrow-only
+                // item — EnableDisableButtons disables it on an empty list.
                 rec-caret := Rectangle {
                     x: rec-btn.x + rec-btn.width + 1px;
                     y: rec-btn.y;
                     width: 18px;
                     height: 36px;
-                    background: caret-rec-touch.has-hover ? #d6d6d6 : transparent;
+                    background: caret-rec-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
 
                     Text {
                         x: (parent.width - 8px) / 2;
                         y: (parent.height - 10px) / 2;
                         text: "▼";
-                        color: #404040;
+                        color: root.has-commands ? #404040 : #a0a0a0;
                         font-size: 8px;
                     }
                     caret-rec-touch := TouchArea {
                         width: 100%;
                         height: 100%;
+                        enabled: root.has-commands;
                         clicked => {
                             root.open-menu = root.open-menu == 0 ? -1 : 0;
                         }
@@ -289,8 +291,10 @@ export component MainWindow inherits Window {
                         x: 46px;
                         y: (parent.height - 14px) / 2;
                         text: "Settings";
+                        // toolStripButton8 has no Font override — the default
+                        // ToolStrip font (~MS Sans Serif 8.25pt ≈ 11px).
                         color: #202020;
-                        font-size: 12px;
+                        font-size: 11px;
                     }
                     settings-touch := TouchArea {
                         width: 100%;
@@ -350,31 +354,40 @@ export component MainWindow inherits Window {
                 // listCommands ListView — 4-column details list with icons,
                 // per-command colors, IF/REPEAT indent, grid lines,
                 // multi-select and a vertical scrollbar (command_list.slint).
-                command-list := CommandList {
-                    rows: root.command-rows;
-                    current-index <=> root.command-current-index;
-                    selection-changed(i, c, s) => {
-                        root.command-selection-changed(i, c, s);
+                // WinForms Margin = (4,5,4,5) (`MainForm.cs:4011`) insets the
+                // docked list inside the client area — the #f0f0f0 frame
+                // around the white list is a signature look of the original.
+                cmd-inset := Rectangle {
+                    command-list := CommandList {
+                        x: 4px;
+                        y: 5px;
+                        width: parent.width - 8px;
+                        height: parent.height - 10px;
+                        rows: root.command-rows;
+                        current-index <=> root.command-current-index;
+                        selection-changed(i, c, s) => {
+                            root.command-selection-changed(i, c, s);
+                        }
+                        activate(i) => {
+                            // An open context menu is modal-ish in WinForms —
+                            // don't let Enter/double-click fire through it.
+                            if (!root.context-menu-visible) { root.command-activate(i); }
+                        }
+                        delete-request() => {
+                            if (!root.context-menu-visible) { root.command-delete-request(); }
+                        }
+                        drag-request(i) => { root.command-drag-request(i); }
+                        context-menu-request(x, y) => {
+                            // List-local -> body coords: palette rail 60px +
+                            // the 4px/5px Margin inset + toolbar 39px.
+                            root.context-menu-x = 64px + x;
+                            root.context-menu-y =
+                                (root.standard-toolbar-visible ? 39px : 0px)
+                                + 5px + y;
+                            root.context-menu-visible = true;
+                        }
+                        escape-request() => { root.context-menu-visible = false; }
                     }
-                    activate(i) => {
-                        // An open context menu is modal-ish in WinForms —
-                        // don't let Enter/double-click fire through it.
-                        if (!root.context-menu-visible) { root.command-activate(i); }
-                    }
-                    delete-request() => {
-                        if (!root.context-menu-visible) { root.command-delete-request(); }
-                    }
-                    drag-request(i) => { root.command-drag-request(i); }
-                    context-menu-request(x, y) => {
-                        // List-local -> body coords: the palette rail is
-                        // 60px wide (palette_rail.slint `width`) and the
-                        // toolbar is 39px when visible (toolStrip1 height).
-                        root.context-menu-x = 60px + x;
-                        root.context-menu-y =
-                            (root.standard-toolbar-visible ? 39px : 0px) + y;
-                        root.context-menu-visible = true;
-                    }
-                    escape-request() => { root.context-menu-visible = false; }
                 }
             }
         }
@@ -776,6 +789,9 @@ export component MainWindow inherits Window {
             MenuSeparator {}
             Menu {
                 title: "Record special";
+                // EnableDisableButtons: recordSpecialToolStripMenuItem is
+                // disabled together with the play specials on empty list.
+                enabled: root.has-commands;
                 MenuItem {
                     title: "Record at cursor (insert)";
                     shortcut: @keys(Control + F4);
