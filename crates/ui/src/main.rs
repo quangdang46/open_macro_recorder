@@ -640,6 +640,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let mut strip_paused: Option<bool> = None;
         let mut playback_strip_shown = false;
         let mut playback_state_pushed: Option<ui::strips::PlaybackStripState> = None;
+        // Strip origins persist while the strip is shown: `set_position`
+        // on a not-yet-realised winit window is dropped (the OS centres
+        // it instead), so re-apply every tick until the window exists.
+        // The strips are non-movable (no WindowMoveArea), so this cannot
+        // fight a user drag — it only pins the C# ctor position.
+        let mut record_strip_pos: Option<(i32, i32)> = None;
+        let mut playback_strip_pos: Option<(i32, i32)> = None;
         // `preferred-width/height` alone opens at min-width under winit —
         // geometry must wait for the realised window. `MainForm_Load`
         // (`MainForm.cs:907-919`) applies StartMaximized or the saved
@@ -787,10 +794,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         w,
                         s.play_rec_forms_on_the_right,
                     );
-                    strip
-                        .window()
-                        .set_position(slint::PhysicalPosition::new(x, y));
                     let _ = strip.show();
+                    // Position is re-applied every tick while shown —
+                    // set_position before the winit window exists is
+                    // dropped and the OS centres the strip instead.
+                    record_strip_pos = Some((x, y));
                     // The OS window only exists after show() — the
                     // creation-time install_strip_chrome retries all
                     // fired while hidden. Re-arm now that it's real.
@@ -815,10 +823,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         wa_w,
                         s.play_rec_forms_on_the_right,
                     );
-                    strip
-                        .window()
-                        .set_position(slint::PhysicalPosition::new(x, y));
                     let _ = strip.show();
+                    // Same deferred-position pattern as the record
+                    // strip — see `record_strip_pos` above.
+                    playback_strip_pos = Some((x, y));
                     // Same as the record strip: chrome must be
                     // (re)applied after the window is realised.
                     ui::strips::install_strip_chrome(&strip);
@@ -830,20 +838,54 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             }
 
             // Hide phase — runs after every show so the keepalive count
-            // never reaches zero mid-swap.
-            if !want_record_strip && strip_shown {
-                strip_shown = false;
-                strip_paused = None;
+            // never reaches zero mid-swap. `hide()` before the winit
+            // window exists is a no-op, so it is retried EVERY tick
+            // while unwanted — same pattern as the `!visible` main
+            // window below (otherwise the strip stays visible forever).
+            if !want_record_strip {
+                if strip_shown {
+                    strip_shown = false;
+                    strip_paused = None;
+                    record_strip_pos = None;
+                }
                 if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
                     let _ = strip.hide();
                 }
             }
-            if !want_playback_strip && playback_strip_shown {
-                playback_strip_shown = false;
-                playback_state_pushed = None;
+            if !want_playback_strip {
+                if playback_strip_shown {
+                    playback_strip_shown = false;
+                    playback_state_pushed = None;
+                    playback_strip_pos = None;
+                }
                 if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
                     let _ = strip.hide();
                 }
+            }
+            // Re-apply strip origins while shown: `set_position` is a
+            // no-op until the winit window is realised, and the origin
+            // is in logical points while `PhysicalPosition` wants
+            // physical pixels (same `* scale_factor` as the main
+            // window's geometry path).
+            if let (Some((x, y)), Some(strip)) = (
+                record_strip_pos,
+                record_strip_weak.as_ref().and_then(|w| w.upgrade()),
+            ) {
+                let sf = strip.window().scale_factor();
+                strip.window().set_position(slint::PhysicalPosition::new(
+                    (x as f32 * sf) as i32,
+                    (y as f32 * sf) as i32,
+                ));
+            }
+            if let (Some((x, y)), Some(strip)) = (
+                playback_strip_pos,
+                playback_strip_weak.as_ref().and_then(|w| w.upgrade()),
+            ) {
+                let sf = strip.window().scale_factor();
+                strip.window().set_position(slint::PhysicalPosition::new(
+                    (x as f32 * sf) as i32,
+                    (y as f32 * sf) as i32,
+                ));
             }
             // Hide is retried every tick while `!visible`: the startup
             // gate's `hide()` can land before the winit window exists

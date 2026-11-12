@@ -468,6 +468,10 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let weak = window.as_weak();
         let state = Rc::clone(&state);
         let tray = Rc::clone(&tray);
+        // Strip origin persisted while shown — `set_position`/`hide`
+        // are no-ops until the winit window is realised, so both are
+        // retried every tick (see main.rs `record_strip_pos`).
+        let mut playback_strip_pos: Option<(i32, i32)> = None;
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, TICK, move || {
             let Some(win) = weak.upgrade() else { return };
@@ -546,6 +550,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                         if want {
                             // PlaybackForm ctor placement: WorkingArea
                             // top/left, WorkingArea.Width right basis.
+                            // `set_position` before the winit window is
+                            // realised is dropped — the origin is stored
+                            // and re-applied every tick while shown.
                             let w = st.runtime.screen_width();
                             let (wa_left, wa_top, wa_w) =
                                 strips::working_area_origin_extent(w);
@@ -555,12 +562,33 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                                 wa_w,
                                 st.runtime.play_rec_forms_on_the_right(),
                             );
-                            strip.window().set_position(slint::PhysicalPosition::new(x, y));
+                            playback_strip_pos = Some((x, y));
                             let _ = strip.show();
                             strips::install_strip_chrome(&strip);
-                        } else {
-                            let _ = strip.hide();
                         }
+                    }
+                }
+                if want {
+                    // Re-apply the strip origin — see `record_strip_pos`
+                    // in main.rs for why this runs every tick.
+                    if let (Some((x, y)), Some(strip)) = (
+                        playback_strip_pos,
+                        playback_strip_weak.as_ref().and_then(|w| w.upgrade()),
+                    ) {
+                        let sf = strip.window().scale_factor();
+                        strip.window().set_position(slint::PhysicalPosition::new(
+                            (x as f32 * sf) as i32,
+                            (y as f32 * sf) as i32,
+                        ));
+                    }
+                } else {
+                    // `hide()` before the winit window exists is a
+                    // no-op — retry every tick or the strip stays
+                    // visible forever (observed: both strips rendered
+                    // centred on screen from launch).
+                    playback_strip_pos = None;
+                    if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                        let _ = strip.hide();
                     }
                 }
                 if want {
