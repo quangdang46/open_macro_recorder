@@ -296,6 +296,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // which is the C# `MainForm_Shown` branch.
     dialog_shell::maybe_show_startup_gate(&ctx);
 
+    // `Program.Main`: `if (!IsAutoPlayFileOnStart)
+    // new Updater().UpdateApplicationAsync()` — the startup update
+    // probe runs after the trial gate, before the main loop. The C#
+    // starts it on a thread before `Application.Run`; the stub probe
+    // resolves instantly so ordering vs Welcome is unobservable.
+    dialog_shell::maybe_run_startup_update_check(&ctx, launch.autoplay);
+
     // `menu-action` — the shell's single dispatch point; every
     // `MenuOutcome` is handled by `dialog_shell`.
     {

@@ -74,7 +74,7 @@ use crate::edit_flow::{
 use crate::record_play::{PlayMode, RecorderApp, UiRequest};
 use crate::{
     AboutForm, BulkEditTimeoutsForm, HotkeyBindDialog, MainWindow, PromptForm, SettingsForm,
-    TrialForm, UpdateFailForm, WelcomeForm,
+    TrialForm, UpdateFailForm, UpdateProgressForm, WelcomeForm,
 };
 
 // ===========================================================================
@@ -1147,22 +1147,96 @@ fn open_register_dialog(ctx: &ShellCtx) {
     }
 }
 
-/// `help.check-updates` — no updater backend exists; show the
-/// "new version detected" sheet (`UpdateFailForm`) directly with the
-/// documented choice handling (Dismiss persists
-/// `CheckForUpdates=false`, CheckPricing opens the purchase URL,
-/// EnterSerial opens the register dialog).
+/// `Updater.UpdateApplication` + `PromptAndInstallUpdates` reduced to
+/// its UI steps (`licensing::check_for_updates`). `show_latest_ver_msg`
+/// is `Updater.ShowLatestVerMsg` — `true` only for the manual
+/// Help > Check for updates path.
+pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
+    use crate::licensing::{self, LicenseState, UpdateCheck, UpdatePromptChoice};
+    let check_for_updates = ctx.state.borrow().settings().check_for_updates;
+    // `Updater` ctor reads `LastUpdateCheck` — never written in the C#,
+    // so days-since is always 0 and the <5-day gate only engages when
+    // updates are disabled.
+    if licensing::update_check_skipped(check_for_updates, 0) {
+        return;
+    }
+    match licensing::check_for_updates(&LicenseState::STUB, show_latest_ver_msg) {
+        UpdateCheck::Silent => {}
+        UpdateCheck::LatestVersion => {
+            // `MessageBox.Show("You are using the latest version!")` —
+            // plain OK box, no icon.
+            rfd::MessageDialog::new()
+                .set_description(licensing::UPDATE_LATEST_VERSION_MESSAGE)
+                .show();
+        }
+        UpdateCheck::ExpiredLicense => open_update_fail_dialog(ctx),
+        UpdateCheck::NewVersionPrompt => {
+            // `PromptAndInstallUpdates`: YesNoCancel; Yes would download
+            // + launch the installer and `Environment.Exit(0)` — stubbed
+            // (no network), documented in licensing.rs.
+            let choice = rfd::MessageDialog::new()
+                .set_title(licensing::UPDATE_PROMPT_TITLE)
+                .set_description(licensing::UPDATE_PROMPT_MESSAGE)
+                .set_buttons(rfd::MessageButtons::YesNoCancel)
+                .show();
+            let mapped = match choice {
+                rfd::MessageDialogResult::Yes => UpdatePromptChoice::Yes,
+                rfd::MessageDialogResult::No => UpdatePromptChoice::No,
+                _ => UpdatePromptChoice::Cancel,
+            };
+            let mut state = ctx.state.borrow_mut();
+            if licensing::apply_update_prompt(mapped, state.settings_mut()) {
+                drop(state);
+                // `UpdateProgressForm` is shown while the (stubbed)
+                // download "runs"; the C# then exits the app — the port
+                // must not.
+                let form = match UpdateProgressForm::new() {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("openrecorder: cannot create update progress: {e}");
+                        return;
+                    }
+                };
+                dialogs_misc::apply_update_progress_status(
+                    &form,
+                    dialogs_misc::UPDATE_PROGRESS_DEFAULT_STATUS,
+                );
+                let _ = form.show();
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                let _ = form.hide();
+            } else {
+                state.persist_settings_now();
+            }
+        }
+    }
+}
+
+/// `Program.Main`: `if (!IsAutoPlayFileOnStart) new Updater().UpdateApplicationAsync()`
+/// — the startup probe. Under the licensing stub this always resolves
+/// to `Silent` (probe=false, `ShowLatestVerMsg=false`), but the gate,
+/// skip logic and prompt paths are wired for a real backend.
+pub fn maybe_run_startup_update_check(ctx: &ShellCtx, autoplay: bool) {
+    if !autoplay {
+        run_update_check(ctx, false);
+    }
+}
+
+/// `help.check-updates` — `Settings.CheckForUpdates = true` then
+/// `Updater{ShowLatestVerMsg=true}.UpdateApplication()`.
 fn open_check_updates_dialog(ctx: &ShellCtx) {
-    // The C# path first flips `Settings.CheckForUpdates = true`.
     {
         let mut state = ctx.state.borrow_mut();
         state.settings_mut().check_for_updates = true;
         state.persist_settings_now();
     }
+    run_update_check(ctx, true);
+}
 
-    // No updater backend exists, so the C# "checking for updates"
-    // progress sheet (`UpdateProgressForm`) is skipped — the check
-    // resolves instantly to the fail sheet below.
+/// The `UpdateFailForm` sheet — shown for `UpdateCheck::ExpiredLicense`
+/// and reachable through the licensing stub's fail paths. Choice
+/// handling: Dismiss persists `CheckForUpdates=false`, CheckPricing
+/// opens the purchase URL, EnterSerial opens the register dialog.
+fn open_update_fail_dialog(ctx: &ShellCtx) {
     let form = match UpdateFailForm::new() {
         Ok(f) => f,
         Err(e) => {
