@@ -386,13 +386,14 @@ export component EditDialogBase inherits Window {
 
         lblHelpTxt := Text {
             text: "more help about IF statements";
-            color: #0000ee;
+            // SystemColors.HotTrack (#0066CC), FontStyle.Underline.
+            color: #0066cc;
         }
         Rectangle {
             y: parent.height - 1px;
             width: 100%;
             height: 1px;
-            background: #0000ee;
+            background: #0066cc;
         }
     }
     if root.show-if-chrome : TouchArea {
