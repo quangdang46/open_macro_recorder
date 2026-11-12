@@ -182,6 +182,19 @@ thread_local! {
     /// launcher binary (its dialogs then keep the OS default position).
     static PARENT_WINDOW: RefCell<Option<slint::Weak<MainWindow>>> =
         const { RefCell::new(None) };
+    /// `WelcomeForm.ShowDialog` blocks `MainForm_Shown` — `/sched` must
+    /// wait for the dialog to close. Modeless Slint can't block, so the
+    /// scheduler timer polls this flag instead.
+    static WELCOME_OPEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the startup Welcome dialog is currently open.
+pub fn welcome_dialog_open() -> bool {
+    WELCOME_OPEN.with(Cell::get)
+}
+
+fn set_welcome_open(open: bool) {
+    WELCOME_OPEN.with(|f| f.set(open));
 }
 
 /// `FormStartPosition.CenterParent` compatibility: move `form`'s window to the
@@ -1386,6 +1399,21 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
     }
 }
 
+/// `WelcomeForm_FormClosed` tail shared by the Close button, Esc and the
+/// window chrome: persist `DisableStartupScreen`, hide, sync, refresh.
+fn finish_welcome(ctx: &ShellCtx, form: &WelcomeForm) {
+    let draft = dialogs_misc::welcome_draft_from_form(form);
+    {
+        let mut state = ctx.state.borrow_mut();
+        draft.commit_disable_startup(state.settings_mut());
+    }
+    let _ = form.hide();
+    set_welcome_open(false);
+    sync_settings(ctx);
+    ctx.recorder.save_settings();
+    ctx.refresh.set(true);
+}
+
 /// Welcome screen — shown once at startup while
 /// `Settings.DisableStartupScreen` is false (the C# `MainForm_Shown`
 /// welcome branch). `record` starts a Replace recording, `recent-picked`
@@ -1410,11 +1438,24 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
     let draft = dialogs_misc::WelcomeDraft::from_recent_files(&recent);
     dialogs_misc::apply_welcome_draft_to_form(&draft, &form);
 
+    // C# `WelcomeForm_FormClosed` writes `DisableStartupScreen` on EVERY
+    // close path — record, recent-pick and Close alike.
+    let commit_disable = |ctx: &ShellCtx, form: &WelcomeForm| {
+        let disable = form.get_disable_startup();
+        ctx.state
+            .borrow_mut()
+            .settings_mut()
+            .disable_startup_screen = disable;
+        sync_settings(ctx);
+        ctx.recorder.save_settings();
+    };
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
         form.on_record(move || {
             if let Some(f) = weak.upgrade() {
+                commit_disable(&ctx2, &f);
+                set_welcome_open(false);
                 let _ = f.hide();
             }
             handle_menu_outcome(
@@ -1429,6 +1470,8 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
         let ctx2 = ctx.clone();
         form.on_recent_picked(move |path| {
             if let Some(f) = weak.upgrade() {
+                commit_disable(&ctx2, &f);
+                set_welcome_open(false);
                 let _ = f.hide();
             }
             let path = path.to_string();
@@ -1447,18 +1490,23 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
             let Some(f) = weak.upgrade() else {
                 return;
             };
-            let draft = dialogs_misc::welcome_draft_from_form(&f);
-            {
-                let mut state = ctx2.state.borrow_mut();
-                draft.commit_disable_startup(state.settings_mut());
-            }
-            let _ = f.hide();
-            sync_settings(&ctx2);
-            ctx2.recorder.save_settings();
-            ctx2.refresh.set(true);
+            finish_welcome(&ctx2, &f);
         });
     }
+    {
+        // Window chrome close (X) — C# `FormClosed` fires identically.
+        let weak = form.as_weak();
+        let ctx2 = ctx.clone();
+        form.window().on_close_requested(move || {
+            if let Some(f) = weak.upgrade() {
+                finish_welcome(&ctx2, &f);
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+    set_welcome_open(true);
     if let Err(e) = show_centered(&form) {
+        set_welcome_open(false);
         eprintln!("openrecorder: cannot show welcome dialog: {e}");
     }
 }

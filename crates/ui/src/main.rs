@@ -549,11 +549,26 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         let ctx = ctx.clone();
         let timer = slint::Timer::default();
-        timer.start(slint::TimerMode::SingleShot, SHELL_TICK * 4, move || {
-            let Some(_win) = weak.upgrade() else { return };
-            let outcome = state.borrow_mut().menu_action("tools.schedule");
-            dialog_shell::handle_menu_outcome(&ctx, outcome, "tools.schedule");
-        });
+        // C# `MainForm_Shown`: the modal `WelcomeForm.ShowDialog` returns
+        // BEFORE `shedulerToolStripMenuItem_Click` runs — a repeated
+        // timer waits for the (modeless) Welcome dialog to close, then
+        // fires exactly once.
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        timer.start(
+            slint::TimerMode::Repeated,
+            SHELL_TICK * 4,
+            move || {
+                if fired.load(std::sync::atomic::Ordering::SeqCst)
+                    || dialog_shell::welcome_dialog_open()
+                {
+                    return;
+                }
+                fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                let Some(_win) = weak.upgrade() else { return };
+                let outcome = state.borrow_mut().menu_action("tools.schedule");
+                dialog_shell::handle_menu_outcome(&ctx, outcome, "tools.schedule");
+            },
+        );
         timer
     });
 
