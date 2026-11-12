@@ -232,6 +232,10 @@ impl PlaybackHost for AppPlaybackHost {
     fn pause_play_wait_for_user(&mut self) {
         if let Some(inner) = self.upgrade() {
             inner.host.unregister_hotkeys();
+            // C# also uninstalls the PauseOnMouse hook while waiting.
+            if let Some(engine) = inner.engine() {
+                engine.stop_mouse_pause_polling();
+            }
             lock(&inner.playback_state).pause_play_wait_for_user();
             inner.notify();
         }
@@ -243,6 +247,7 @@ impl PlaybackHost for AppPlaybackHost {
         if let Some(inner) = self.upgrade() {
             if let Some(engine) = inner.engine() {
                 engine.register_playback_hotkeys();
+                engine.restart_mouse_pause_polling();
                 let status = engine.play_status();
                 lock(&inner.playback_state).resume_play_wait_for_user(&status);
             }
@@ -352,6 +357,11 @@ pub(crate) struct Inner {
     /// the form, so it must stay hidden even though the `Finished` event
     /// re-asserts `PlaybackStripState::visible`. Reset by `start_playback`.
     playback_strip_dismissed: AtomicBool,
+    /// `Finished` arrived while the strip stays open in "Stopped." — the
+    /// `frmPlay_PlaybackFinished` tail (main hotkeys, plays restore,
+    /// window re-show) is deferred to `FormClosed`, i.e. the strip's
+    /// Close button. Cleared by `start_playback`/`finish_playback`.
+    pending_playback_finish: AtomicBool,
     last_record_merge: Mutex<Option<RecordMergeInfo>>,
     last_playback_result: Mutex<Option<PlaybackResult>>,
     /// Last hotkey-registration failure (`RegisterHotkeyWarn`).
@@ -1032,6 +1042,7 @@ impl Inner {
         *lock(&self.last_playback_result) = None;
         self.close_playback_strip.store(false, Ordering::SeqCst);
         self.playback_strip_dismissed.store(false, Ordering::SeqCst);
+        self.pending_playback_finish.store(false, Ordering::SeqCst);
 
         // Original Replay(): unregisters ALL main hotkeys; the engine
         // registers its own abort/pause inside Start().
@@ -1091,7 +1102,53 @@ impl Inner {
         let finished = matches!(event, PlaybackEvent::Finished { .. });
         self.notify();
         if finished {
+            self.playback_finished(engine);
+        }
+    }
+
+    /// `PlaybackForm.StopPlayback` — runs on every `Finished`. The strip
+    /// shows "Stopped." and STAYS OPEN (main window stays hidden, playback
+    /// hotkeys stay registered for restart) unless `AutoCloseAfterPlayback`
+    /// or the shell-autoclose check fires `Close()`; only `FormClosed`
+    /// (`playback_strip_close` / the autoclose paths) runs the
+    /// `frmPlay_PlaybackFinished` tail.
+    fn playback_finished(&self, engine: &PlaybackEngine) {
+        let settings = self.settings();
+        let mode = *lock(&self.play_mode);
+        // `Replay()` arms AutoCloseAfterPlayback for Current / HidePlayWnd /
+        // autoplay / PlayAllThenRecord; `StopPlayback` adds the independent
+        // `AutoCloseShellOpen && args.Length > 1` check.
+        let autoclose = self
+            .autoplay_playback_armed
+            .swap(false, Ordering::SeqCst)
+            || settings.hide_play_wnd
+            || mode == PlayMode::Current
+            || mode == PlayMode::PlayAllThenRecord
+            || (settings.auto_close_shell_open
+                && self.launched_with_args.load(Ordering::SeqCst));
+        if autoclose || self.playback_strip_dismissed.load(Ordering::SeqCst) {
             self.finish_playback(engine);
+            return;
+        }
+        // Stopped strip stays open: keep the playback abort/pause hotkeys
+        // registered (C# `PlaybackForm._hkAbort`/`_hkPause` survive
+        // `StopPlayback`; `PauseResumePlayback` restarts via
+        // `StartPlayback`). The finished tail defers to FormClosed.
+        self.pending_playback_finish.store(true, Ordering::SeqCst);
+        engine.register_playback_hotkeys();
+    }
+
+    /// Run the deferred `frmPlay_PlaybackFinished` tail when the stopped
+    /// strip is closed — C# `FormClosing` unregisters the playback
+    /// hotkeys, then `PlaybackFinished` fires the tail.
+    fn run_pending_playback_finish(&self) {
+        if self
+            .pending_playback_finish
+            .swap(false, Ordering::SeqCst)
+        {
+            if let Some(engine) = self.engine() {
+                self.finish_playback(&engine);
+            }
         }
     }
 
@@ -1105,8 +1162,11 @@ impl Inner {
         }
         engine.set_settings(self.settings());
 
-        // C# order: re-register the main hotkeys FIRST (Finish() cleared
-        // all of them), restore plays, then branch on the play mode.
+        // C# order: FormClosing unregisters the playback hotkeys, then
+        // PlaybackFinished re-registers the MAIN hotkeys. The deferred
+        // path re-registered playback hotkeys for the stopped strip, so
+        // clear everything first (no-op when engine.finish already did).
+        self.host.unregister_hotkeys();
         self.register_main_hotkeys();
         self.set_status("Playback finished");
 
@@ -1243,6 +1303,7 @@ impl RecorderApp {
             autoplay_playback_armed: AtomicBool::new(false),
             launched_with_args: AtomicBool::new(false),
             playback_strip_dismissed: AtomicBool::new(false),
+            pending_playback_finish: AtomicBool::new(false),
             last_record_merge: Mutex::new(None),
             last_playback_result: Mutex::new(None),
             hotkey_warning: Mutex::new(None),
@@ -1597,16 +1658,17 @@ impl RecorderApp {
         self.inner.play_stop_inner();
     }
 
-    /// Playback strip Close button — `tbtnExit_Click` -> `Close()`. The
-    /// C# `FormClosed` handler unregisters the playback hotkeys and calls
-    /// `_engine.Stop()`; here `play_stop` covers both (the `Finished`
-    /// event runs `finish_playback`, which restores the main hotkeys) and
-    /// the dismissed flag keeps the strip hidden afterwards — the form is
-    /// gone until the next playback, like the disposed C# form.
+    /// Playback strip Close button — `tbtnExit_Click` -> `Owner.
+    /// BringToFront()` + `Close()`. `PlaybackForm_FormClosing`
+    /// unregisters the playback hotkeys and fires `PlaybackFinished`
+    /// (the deferred tail when playback already finished); `play_stop`
+    /// covers a still-running engine (its `Finished` event then sees
+    /// `playback_strip_dismissed` and runs the tail immediately).
     pub fn playback_strip_close(&self) {
         self.inner
             .playback_strip_dismissed
             .store(true, Ordering::SeqCst);
+        self.inner.run_pending_playback_finish();
         self.play_stop();
     }
 }
@@ -1877,6 +1939,12 @@ mod tests {
                                         // Progress: last in-range value was cur=1,total=3 -> 1*50/3+1 = 17;
                                         // cur=2 -> 34; cur=3 -> 51 > 50 -> unchanged.
         assert_eq!(st.progress_value, 34);
+        // C# keeps the stopped strip open: the frmPlay_PlaybackFinished
+        // tail (window re-show, hotkey restore, last-played snapshot) is
+        // deferred to FormClosed — i.e. the strip's Close button.
+        assert!(app.last_playback_result().is_none());
+        assert!(!app.main_window_visible());
+        app.playback_strip_close();
         assert!(app.last_playback_result().is_some());
         assert!(app.main_window_visible());
         assert_eq!(app.status_text(), "Playback finished");
@@ -1985,6 +2053,8 @@ mod tests {
         });
         app.play_from_cursor(&[]);
         assert!(wait_for(|| app.playback_state().finished));
+        // The finished tail defers to the strip's Close (FormClosed).
+        app.playback_strip_close();
         assert_eq!(
             app.last_playback_result().unwrap().mode,
             PlayMode::FromPosition
@@ -2018,6 +2088,10 @@ mod tests {
         app.set_settings(s);
         app.play_x_times(1);
         assert!(wait_for(|| app.playback_state().finished));
+        // C# restores Settings.NumberOfPlaybacks in frmPlay_PlaybackFinished
+        // — which runs on FormClosed, not on StopPlayback.
+        assert_eq!(app.settings().number_of_playbacks, 1);
+        app.playback_strip_close();
         assert_eq!(app.settings().number_of_playbacks, 3);
     }
 
