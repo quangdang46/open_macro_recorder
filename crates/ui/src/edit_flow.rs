@@ -614,6 +614,10 @@ pub struct AppState {
     /// Whether recent-file changes are written through to
     /// `settings_store::save_recent_files` (off in tests).
     persist_recent: bool,
+    /// Whether `Settings` mutations are written through to
+    /// `settings_store::save_settings` — the C# static setters hit the
+    /// registry on every assignment (off in tests).
+    persist_settings: bool,
     // ---- main_window.slint in-properties ---------------------------------
     standard_toolbar_visible: bool,
     insert_toolbar_visible: bool,
@@ -658,6 +662,7 @@ impl AppState {
             clipboard_text: String::new(),
             recent_files: Vec::new(),
             persist_recent: false,
+            persist_settings: false,
             is_admin: false,
             is_licensed: false,
             pending_dialog: None,
@@ -676,6 +681,7 @@ impl AppState {
         state.insert_toolbar_visible = state.settings.insert_toolbar;
         state.recent_files = settings_store::load_recent_files();
         state.persist_recent = true;
+        state.persist_settings = true;
         state
     }
 
@@ -1609,6 +1615,15 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    /// C# `Settings` property setters write the registry on every
+    /// assignment — mirror that for the fields mutated outside the
+    /// Settings dialog (off in tests via `persist_settings`).
+    fn persist_settings_now(&self) {
+        if self.persist_settings {
+            let _ = settings_store::save_settings(&self.settings);
+        }
+    }
+
     /// Recent-files `AddRecent` — swap-to-front quirk via
     /// `settings_store::add_recent_file`, persisted when `AppState::load`
     /// was used.
@@ -1729,6 +1744,7 @@ impl AppState {
     pub fn play_x_times(&mut self, times: i32) -> MenuOutcome {
         self.x_times_restore = Some(self.settings.number_of_playbacks);
         self.settings.number_of_playbacks = times;
+        self.persist_settings_now();
         self.play_then_record = false;
         self.play_all_request()
     }
@@ -1750,6 +1766,7 @@ impl AppState {
     ) -> PlaybackFinished {
         if let Some(restore) = self.x_times_restore.take() {
             self.settings.number_of_playbacks = restore;
+            self.persist_settings_now();
         }
         let mut record_mode = None;
         if self.play_then_record {
@@ -2011,11 +2028,13 @@ impl AppState {
                 self.standard_toolbar_visible = !self.standard_toolbar_visible;
                 // C# writes Settings.StandartToolbar immediately.
                 self.settings.standart_toolbar = self.standard_toolbar_visible;
+                self.persist_settings_now();
                 MenuOutcome::Handled
             }
             "view.toggle-insert-toolbar" => {
                 self.insert_toolbar_visible = !self.insert_toolbar_visible;
                 self.settings.insert_toolbar = self.insert_toolbar_visible;
+                self.persist_settings_now();
                 MenuOutcome::Handled
             }
 
@@ -2073,6 +2092,7 @@ impl AppState {
             "help.check-updates" => {
                 // C# CheckUpdates sets Settings.CheckForUpdates = true.
                 self.settings.check_for_updates = true;
+                self.persist_settings_now();
                 MenuOutcome::ShowMiscDialog(MiscDialog::CheckUpdates)
             }
 

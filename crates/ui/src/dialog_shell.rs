@@ -1419,7 +1419,14 @@ pub fn service_ui_request(_ctx: &ShellCtx, req: UiRequest) {
 /// scheduler auto-open. Recurses for chained outcomes.
 pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, action: &str) {
     match outcome {
-        MenuOutcome::Handled => ctx.refresh.set(true),
+        MenuOutcome::Handled => {
+            // Keep the recorder's settings clone in step — it persists
+            // its own copy via `recorder.save_settings()`, so a stale
+            // clone would clobber direct `Settings` writes (toolbar
+            // toggles, X-times, CheckForUpdates).
+            sync_settings(ctx);
+            ctx.refresh.set(true);
+        }
         MenuOutcome::Unhandled => {}
         MenuOutcome::Notify(msg) => {
             // C# callers use `MessageBox.Show` — a modal box, not a log.
