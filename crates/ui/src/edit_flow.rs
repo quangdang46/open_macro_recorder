@@ -1344,18 +1344,19 @@ impl AppState {
         self.delete_selected(false);
     }
 
-    /// `OnPaste` — parses each trimmed clipboard line via
-    /// `CreateFromCommandString` (== `mcr::parse_multiline` on one line),
-    /// inserts after the first selected row (or appends), replaces a
-    /// multi-selection first, and logs `AddCommands` even for an empty
-    /// parse like the C#. A parse error aborts the whole paste (C#'s
-    /// silent `catch`).
+    /// `OnPaste` — the C# loop splits on `"\n"`, trims each segment and
+    /// runs `CreateFromCommandString`: `null` (unknown command) skips the
+    /// line, a parse exception aborts the whole paste via the outer
+    /// `catch`. Inserts after the first selected row (or appends),
+    /// replaces a multi-selection first, and logs `AddCommands` even for
+    /// an empty parse like the C#.
     pub fn paste(&mut self) -> MenuOutcome {
         if self.clipboard_text.is_empty() {
             return MenuOutcome::Handled;
         }
         let mut parsed: Vec<SharedCommand> = Vec::new();
         for line in self.clipboard_text.split('\n') {
+            // C# `Split("\n", RemoveEmptyEntries)` drops only "" entries.
             if line.is_empty() {
                 continue;
             }
@@ -1363,13 +1364,11 @@ impl AppState {
             if trimmed.is_empty() {
                 continue;
             }
-            let Ok(mut cmds) = mcr::parse_multiline(trimmed) else {
-                return MenuOutcome::Handled; // C# catch-all abort
-            };
-            if cmds.len() != 1 {
-                continue; // CreateFromCommandString returns a single cmd
+            match mcr::parse_command_string_auto(trimmed) {
+                Ok(Some(cmd)) => parsed.push(cmd),
+                Ok(None) => {}                    // C# `return null` -> skip
+                Err(_) => return MenuOutcome::Handled, // C# catch-all abort
             }
-            parsed.push(cmds.remove(0));
         }
 
         let sel = self.selection.clone();
@@ -2642,6 +2641,22 @@ mod tests {
         // Undo the delete.
         assert!(state.undo());
         assert_eq!(names(&state), vec!["DELAY", "COMMENT"]);
+    }
+
+    #[test]
+    fn paste_skips_unknown_lines_and_aborts_on_throw() {
+        // C# `CreateFromCommandString` returns null for unknown commands
+        // (line skipped) but throws for malformed known ones (whole paste
+        // aborted by the outer catch).
+        let mut state = AppState::new();
+        state.set_clipboard_text("DELAY : 100\nBOGUS LINE\nCOMMENT : ok");
+        state.paste();
+        assert_eq!(names(&state), vec!["DELAY", "COMMENT"]);
+
+        let mut bad = AppState::new();
+        bad.set_clipboard_text("DELAY : 100\nLABEL\nCOMMENT : x");
+        bad.paste();
+        assert!(names(&bad).is_empty());
     }
 
     #[test]

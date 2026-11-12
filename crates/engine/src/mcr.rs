@@ -428,6 +428,25 @@ pub fn parse_command_string(
     )
 }
 
+/// [`parse_command_string`] against the global registry — for callers
+/// that parse line-by-line the way the C# `Clipboard.GetText` paste loop
+/// does (unknown -> skip, parse failure -> abort the whole paste).
+pub fn parse_command_string_auto(
+    text: &str,
+) -> Result<Option<SharedCommand>, ParseError> {
+    crate::command_parsers::register_all();
+    let factories = parsers().lock().expect("mcr parser registry poisoned");
+    Ok(command_from_string(
+        text,
+        &factories,
+        &LineCtx {
+            number: 1,
+            raw: text,
+        },
+    )?
+    .map(|p| p.command))
+}
+
 /// `ReadCommandsFromFile` port over in-memory text: skips `Trim() == ""`
 /// lines, applies the `<int> : ` delay prefix per line, and collects every
 /// parsed command. The first malformed line aborts with [`ParseError`]
