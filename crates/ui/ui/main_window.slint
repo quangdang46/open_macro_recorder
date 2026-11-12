@@ -469,9 +469,8 @@ export component MainWindow inherits Window {
         KeyBinding { keys: @keys(Control + X); activated => { root.menu-action("edit.cut"); } }
         KeyBinding { keys: @keys(Control + C); activated => { root.menu-action("edit.copy"); } }
         KeyBinding { keys: @keys(Control + V); activated => { root.menu-action("edit.paste"); } }
-        // Ctrl+Up/Ctrl+Down (edit.move-up/move-down) can't be expressed —
-        // @keys needs single-grapheme literals and arrow names aren't in
-        // the Keys namespace. Remaining accelerator gap.
+        KeyBinding { keys: @keys(Control + UpArrow); activated => { root.menu-action("edit.move-up"); } }
+        KeyBinding { keys: @keys(Control + DownArrow); activated => { root.menu-action("edit.move-down"); } }
         KeyBinding { keys: @keys(Control + F); activated => { root.menu-action("edit.find"); } }
         KeyBinding { keys: @keys(Control + A); activated => { root.menu-action("edit.select-all"); } }
         KeyBinding { keys: @keys(Delete); activated => { root.menu-action("edit.delete-selected"); } }
