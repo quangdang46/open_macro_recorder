@@ -243,6 +243,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // hides the window, which would strand the app; we keep the window.
     let autoplay_launched = launch.autoplay && !state.borrow().collection().is_empty();
     if autoplay_launched {
+        // `Replay()` sees `_bAutoPlayAlreadyLaunched` -> the strip gets
+        // `AutoCloseAfterPlayback` for this run only.
+        recorder.arm_autoplay_playback();
         recorder.play_all();
     }
     // C# `MainForm_Shown`: the main window hides while the autoplay runs

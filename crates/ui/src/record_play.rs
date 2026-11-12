@@ -333,8 +333,12 @@ pub(crate) struct Inner {
     /// C# `IsVisible` — the main window hides during record/play.
     main_window_visible: AtomicBool,
     /// `AutoCloseAfterPlayback` for `PlayMode::Current` /
-    /// `PlayAllThenRecord`.
+    /// `PlayAllThenRecord` / the startup autoplay.
     close_playback_strip: AtomicBool,
+    /// `_bAutoPlayAlreadyLaunched` seen by `Replay()` — arms
+    /// `AutoCloseAfterPlayback` for the first playback only; consumed in
+    /// `finish_playback`.
+    autoplay_playback_armed: AtomicBool,
     /// The strip's Close button was clicked — the C# `FormClosed` disposes
     /// the form, so it must stay hidden even though the `Finished` event
     /// re-asserts `PlaybackStripState::visible`. Reset by `start_playback`.
@@ -1081,6 +1085,15 @@ impl Inner {
         self.register_main_hotkeys();
         self.set_status("Playback finished");
 
+        // `_bAutoPlayAlreadyLaunched` -> `AutoCloseAfterPlayback`: the
+        // strip closes itself when the startup autoplay finishes.
+        if self
+            .autoplay_playback_armed
+            .swap(false, Ordering::SeqCst)
+        {
+            self.close_playback_strip.store(true, Ordering::SeqCst);
+        }
+
         let mode = *lock(&self.play_mode);
         *lock(&self.play_mode) = PlayMode::All;
 
@@ -1188,6 +1201,7 @@ impl RecorderApp {
             plays_before_playback: Mutex::new(None),
             main_window_visible: AtomicBool::new(true),
             close_playback_strip: AtomicBool::new(false),
+            autoplay_playback_armed: AtomicBool::new(false),
             playback_strip_dismissed: AtomicBool::new(false),
             last_record_merge: Mutex::new(None),
             last_playback_result: Mutex::new(None),
@@ -1275,6 +1289,15 @@ impl RecorderApp {
     /// C# `IsVisible` — false while recording or playing.
     pub fn main_window_visible(&self) -> bool {
         self.inner.main_window_visible.load(Ordering::SeqCst)
+    }
+
+    /// Arm `AutoCloseAfterPlayback` for the startup autoplay
+    /// (`_bAutoPlayAlreadyLaunched` seen by `Replay()`). One-shot —
+    /// consumed by `finish_playback`.
+    pub fn arm_autoplay_playback(&self) {
+        self.inner
+            .autoplay_playback_armed
+            .store(true, Ordering::SeqCst);
     }
 
     /// Shell-side override for the `MainForm.Show()`/`Hide()` flag —
