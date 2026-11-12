@@ -1925,11 +1925,32 @@ pub fn on_playback_finished(
     }
     ctx.refresh.set(true);
 
+    // `frmPlay_PlaybackFinished` tail (`MainForm.cs:596-638`). `autoplay`
+    // is the one-shot `_bAutoPlayAlreadyLaunched` (consumed by the caller
+    // on the first finish), `autoclose` is `_bAutoClose`.
+    if done.record_mode.is_some() {
+        // `Record(count); return;` — BeginRecording keeps the main
+        // window hidden behind the RecordForm; no Show/BringToFront.
+        return;
+    }
     if autoplay && autoclose {
-        // C# `PostMessage(WM_CLOSE)` — runs `FormClosing`: the dirty
-        // prompt, geometry save and exit all apply.
-        close_app(ctx, window.window(), autoclose);
-    } else {
-        let _ = window.show();
+        // `PostMessage(WM_CLOSE)` — runs `FormClosing`: the dirty
+        // prompt, geometry save and exit all apply. A cancelled close
+        // leaves the window hidden (`Show()` is gated on `!_bAutoClose`).
+        if !close_app(ctx, window.window(), autoclose) {
+            ctx.recorder.set_main_window_visible(false);
+        }
+        return;
+    }
+    if autoclose {
+        // `if (!_bAutoClose) Show()` skipped — a manual play under `/c`
+        // leaves the main window hidden (C# quirk).
+        ctx.recorder.set_main_window_visible(false);
+        return;
+    }
+    // `Show()` then `if (!HidePlayWnd) BringToFront + SetForegroundWindow`.
+    let _ = window.show();
+    if !ctx.state.borrow().settings().hide_play_wnd {
+        crate::strips::foreground_window(window.window());
     }
 }

@@ -1277,6 +1277,16 @@ impl RecorderApp {
         self.inner.main_window_visible.load(Ordering::SeqCst)
     }
 
+    /// Shell-side override for the `MainForm.Show()`/`Hide()` flag —
+    /// the playback-finished tail needs it for the C#
+    /// `if (!_bAutoClose) Show()` quirk where a manual play under `/c`
+    /// leaves the main window hidden even though playback ended.
+    pub fn set_main_window_visible(&self, visible: bool) {
+        self.inner
+            .main_window_visible
+            .store(visible, Ordering::SeqCst);
+    }
+
     /// Whether the record strip should be shown: recording && !SpyMode.
     pub fn record_strip_visible(&self) -> bool {
         self.inner.is_recording() && !self.inner.settings().spy_mode

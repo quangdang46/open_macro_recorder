@@ -1774,6 +1774,15 @@ impl AppState {
             // C# converts PlayThenRecord -> Append when playback finishes.
             record_mode = Some(RecordMergeMode::Append);
         }
+        // C# `frmPlay_PlaybackFinished` returns early for
+        // PlayAllThenRecord — BEFORE the selection restore — so the
+        // selection is left untouched in that mode.
+        if record_mode.is_some() {
+            return PlaybackFinished {
+                selected: None,
+                record_mode,
+            };
+        }
         // C# int math: idx = startIdx + lastPlayed - 1 (+1 for current).
         let idx = start_index as i64 + last_played as i64 - 1 + i64::from(is_current);
         let selected = if idx >= 0 && (idx as usize) < self.collection.len() {

@@ -557,7 +557,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         let ctx = ctx.clone();
         let autoclose = launch.autoclose;
-        let autoplay = autoplay_launched;
+        // `_bAutoPlayAlreadyLaunched` is one-shot: `frmPlay_PlaybackFinished`
+        // resets it, so only the FIRST finished playback can autoclose.
+        let autoplay_pending = Cell::new(autoplay_launched);
         let mut last_handled_result: Option<(usize, usize, ui::record_play::PlayMode)> = None;
         let mut window_visible: Option<bool> = None;
         let mut strip_shown = false;
@@ -649,7 +651,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 if let Some(r) = result {
                     dialog_shell::on_playback_finished(
                         &ctx,
-                        autoplay,
+                        autoplay_pending.replace(false),
                         autoclose,
                         r.last_cmd_played,
                         r.start_index,
