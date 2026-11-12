@@ -1669,6 +1669,46 @@ fn save_for_close(ctx: &ShellCtx) {
     }
 }
 
+/// `MainForm_FormClosing` tail (`MainForm.cs:1103-1112`): `StartMaximized`
+/// reflects `WindowState == Maximized`; otherwise `Top`/`Left`/`Width`/
+/// `Height` are written back. C# stores them in the registry — the port
+/// persists through the JSON settings store like every other setting.
+pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window) {
+    let mut settings = ctx.state.borrow().settings().clone();
+    let sf = window.scale_factor();
+    let pos = window.position();
+    let size = window.size();
+    settings.window_left = (pos.x as f32 / sf) as i32;
+    settings.window_top = (pos.y as f32 / sf) as i32;
+    // `size()`/`position()` are physical px including window chrome;
+    // C# `Width`/`Height` are the outer rect too, so the +32px frame
+    // delta used at apply time is added back for height.
+    const FRAME_HEIGHT: i32 = 32;
+    settings.window_width = (size.width as f32 / sf) as i32;
+    settings.window_height = ((size.height as f32 / sf) as i32 + FRAME_HEIGHT).max(1);
+    settings.start_maximized = window.is_maximized();
+    if let Err(e) = eng::save_settings(&settings) {
+        eprintln!("openrecorder: cannot persist window geometry: {e}");
+    }
+}
+
+/// The accepted-close tail shared by `file.exit`, the OS
+/// `on_close_requested` paths and the playback-finished autoclose
+/// `WM_CLOSE` (`frmPlay_PlaybackFinished` posts message 16, which runs
+/// `FormClosing` — dirty prompt + geometry save + exit). `autoclose`
+/// is `_bAutoClose`: geometry persists only for `args==1 || !_bAutoClose`.
+/// Returns `true` when the app may exit.
+pub fn close_app(ctx: &ShellCtx, window: &slint::Window, autoclose: bool) -> bool {
+    if !confirm_app_close(ctx) {
+        return false;
+    }
+    if std::env::args().count() == 1 || !autoclose {
+        save_window_geometry(ctx, window);
+    }
+    let _ = slint::quit_event_loop();
+    true
+}
+
 /// `MenuOutcome::Play` -> the matching `RecorderApp::play_*` entry.
 /// `PlayRequest` carries only the sliced command list, so the variant
 /// is recovered by comparing `Arc` identities against the document
@@ -1878,7 +1918,9 @@ pub fn on_playback_finished(
     ctx.refresh.set(true);
 
     if autoplay && autoclose {
-        let _ = slint::quit_event_loop();
+        // C# `PostMessage(WM_CLOSE)` — runs `FormClosing`: the dirty
+        // prompt, geometry save and exit all apply.
+        close_app(ctx, window.window(), autoclose);
     } else {
         let _ = window.show();
     }

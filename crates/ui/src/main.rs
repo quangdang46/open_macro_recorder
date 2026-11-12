@@ -271,21 +271,19 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // `window.run()` alone does not exit when the last window hides.
     {
         let ctx = ctx.clone();
-        // C# `MainForm_FormClosing` tail (`MainForm.cs:1103`): geometry
-        // is only persisted when there is no file+autoclose launch.
-        let persist_geometry = std::env::args().count() == 1 || !launch.autoclose;
         let weak_win = window.as_weak();
+        // `_bAutoClose` gates the FormClosing geometry write.
+        let autoclose = launch.autoclose;
         window.window().on_close_requested(move || {
-            if !dialog_shell::confirm_app_close(&ctx) {
+            let Some(win) = weak_win.upgrade() else {
                 return slint::CloseRequestResponse::KeepWindowShown;
+            };
+            let win_window = win.window();
+            if dialog_shell::close_app(&ctx, &win_window, autoclose) {
+                slint::CloseRequestResponse::HideWindow
+            } else {
+                slint::CloseRequestResponse::KeepWindowShown
             }
-            if persist_geometry {
-                if let Some(win) = weak_win.upgrade() {
-                    save_window_geometry(&ctx, &win.window());
-                }
-            }
-            let _ = slint::quit_event_loop();
-            slint::CloseRequestResponse::HideWindow
         });
     }
 
@@ -915,25 +913,4 @@ fn csharp_window_origin(stored: i32, screen: i32, default_size: i32) -> i32 {
     }
 }
 
-/// `MainForm_FormClosing` tail (`MainForm.cs:1103-1112`): `StartMaximized`
-/// reflects `WindowState == Maximized`; otherwise `Top`/`Left`/`Width`/
-/// `Height` are written back. C# stores them in the registry — the port
-/// persists through the JSON settings store like every other setting.
-fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window) {
-    let mut settings = ctx.state.borrow().settings().clone();
-    let sf = window.scale_factor();
-    let pos = window.position();
-    let size = window.size();
-    settings.window_left = (pos.x as f32 / sf) as i32;
-    settings.window_top = (pos.y as f32 / sf) as i32;
-    // `size()`/`position()` are physical px including window chrome;
-    // C# `Width`/`Height` are the outer rect too, so the +32px frame
-    // delta used at apply time is added back for height.
-    const FRAME_HEIGHT: i32 = 32;
-    settings.window_width = (size.width as f32 / sf) as i32;
-    settings.window_height = ((size.height as f32 / sf) as i32 + FRAME_HEIGHT).max(1);
-    settings.start_maximized = window.is_maximized();
-    if let Err(e) = eng::save_settings(&settings) {
-        eprintln!("openrecorder: cannot persist window geometry: {e}");
-    }
-}
+
