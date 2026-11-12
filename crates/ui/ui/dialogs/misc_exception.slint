@@ -44,7 +44,8 @@ export component ExceptionForm inherits Window {
         width: 100%;
         height: parent.height - 32px;
         ok => { root.closed(); }
-        cancel => { root.closed(); }
+        // No `cancel` binding: C# sets only AcceptButton=btnClose with
+        // no CancelButton, so Esc is a no-op in WinForms.
     Text {
         x: 12px;
         y: 9px;

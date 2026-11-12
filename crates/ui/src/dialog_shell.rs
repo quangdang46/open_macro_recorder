@@ -1660,6 +1660,16 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
     };
     dialogs_misc::apply_update_fail_to_form(&form, UpdateFailChoice::CheckPricing, "", "");
     {
+        // Caption X — C# `Updater` ignores `ShowDialog()`'s result, so
+        // dismissing must not apply `choice` (no CancelButton either).
+        let weak = form.as_weak();
+        form.on_dismissed(move || {
+            if let Some(f) = weak.upgrade() {
+                let _ = f.hide();
+            }
+        });
+    }
+    {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
         form.on_ok(move || {
@@ -1930,6 +1940,17 @@ fn show_prompt_form(
         }
     };
     dialogs_misc::apply_prompt_spec_to_form(spec, &form);
+    {
+        // Caption X — C# PromptForm has AcceptButton=btnOK and NO
+        // CancelButton: X yields DialogResult.Cancel and callers
+        // discard the value, so dismiss must not fire `on_ok`.
+        let weak = form.as_weak();
+        form.on_dismissed(move || {
+            if let Some(f) = weak.upgrade() {
+                let _ = f.hide();
+            }
+        });
+    }
     {
         let weak = form.as_weak();
         form.on_ok(move || {

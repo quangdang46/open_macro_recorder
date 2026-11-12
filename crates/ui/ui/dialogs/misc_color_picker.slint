@@ -1,7 +1,7 @@
 // ColorPickerForm — port of EditForms/ColorPickerForm.cs (284x122 client,
 // FixedToolWindow=5, TopMost). Live "color under mouse" readout: the WinForms
-// 50ms timer samples GetCursorPos/GetPixel; here Rust owns sampling and
-// writes the properties, `poll` fires every 50ms as the tick.
+// 100ms timer samples GetCursorPos/GetPixel; here Rust owns sampling and
+// writes the properties, `poll` fires every 100ms as the tick.
 
 import { DialogCaption } from "../dialog_caption.slint";
 
@@ -23,7 +23,7 @@ export component ColorPickerForm inherits Window {
     in-out property <int> last-y: 0;
     in-out property <int> last-rgb: 0;
 
-    // 50ms poll tick — Rust samples cursor pixel and writes the props above.
+    // 100ms poll tick — Rust samples cursor pixel and writes the props above.
     callback poll();
     // F2 pressed (or Rust-driven confirm).
     callback confirm();
@@ -46,7 +46,9 @@ export component ColorPickerForm inherits Window {
     }
 
     poll-timer := Timer {
-        interval: 50ms;
+        // C# `timer1 = new Timer(components)` never sets Interval —
+        // WinForms Timer default is 100ms.
+        interval: 100ms;
         triggered => { root.poll(); }
     }
 

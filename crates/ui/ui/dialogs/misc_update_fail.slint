@@ -23,6 +23,10 @@ export component UpdateFailForm inherits Window {
     in-out property <string> serial: "";
 
     callback ok();
+    // Caption X — C# `Updater` ignores `ShowDialog()`'s result entirely
+    // and there is no CancelButton, so X just closes the sheet without
+    // applying `choice`.
+    callback dismissed();
 
     caption := DialogCaption {
         x: 0px;
@@ -30,7 +34,7 @@ export component UpdateFailForm inherits Window {
         width: 100%;
         height: 32px;
         title-text: root.title;
-        closed => { root.ok(); }
+        closed => { root.dismissed(); }
     }
     WindowMoveArea {
         x: 0px;

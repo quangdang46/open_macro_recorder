@@ -12,11 +12,12 @@ export struct HotkeyBindRow {
 }
 
 export component HotkeyBindDialog inherits Window {
-    // Borderless + drawn Windows caption (see dialog_caption.slint);
-    // height = 400 client + 32 caption.
+    // Borderless + drawn Windows caption (see dialog_caption.slint).
+    // C# sets outer Width=520/Height=400 (default Sizable border) —
+    // the borderless window is the outer-equivalent rect.
     no-frame: true;
     width: 520px;
-    height: 432px;
+    height: 400px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -49,7 +50,8 @@ export component HotkeyBindDialog inherits Window {
         width: 100%;
         height: parent.height - 32px;
         ok => { root.closed(); }
-        cancel => { root.closed(); }
+        // No `cancel` binding: C# sets only AcceptButton=close with no
+        // CancelButton, so Esc is a no-op.
     Rectangle {
         x: 12px;
         y: 12px;

@@ -31,6 +31,10 @@ export component PromptForm inherits Window {
     in-out property <string> string-value: "";
 
     callback ok();
+    // Caption X — C# has AcceptButton=btnOK but NO CancelButton, so the
+    // titlebar X yields DialogResult.Cancel and callers discard the
+    // value. `dismissed` hides only; it must NOT fire `ok`.
+    callback dismissed();
 
     caption := DialogCaption {
         x: 0px;
@@ -38,7 +42,7 @@ export component PromptForm inherits Window {
         width: 100%;
         height: 32px;
         title-text: root.title;
-        closed => { root.ok(); }
+        closed => { root.dismissed(); }
     }
     WindowMoveArea {
         x: 0px;
