@@ -11,9 +11,10 @@ export component AboutForm inherits Window {
     background: #f0f0f0;
     title: "About Macro Recorder";
 
-    // lblVersion — designer "2.2.2.2", ctor overwrites with assembly
-    // version; kept hardcoded per spec.
-    in property <string> version-text: "2.2.2.2";
+    // lblVersion — designer placeholder "2.2.2.2"; the C# ctor shows the
+    // assembly version "0.1.0.0" (AssemblyInfo.cs), which is what the
+    // original runtime displays.
+    in property <string> version-text: "0.1.0.0";
     // lblDescription — "Registered to: \n<user>" or "UNREGISTERED".
     in property <string> description-text: "UNREGISTERED";
 

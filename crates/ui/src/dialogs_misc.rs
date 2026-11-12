@@ -946,9 +946,11 @@ pub fn apply_welcome_draft_to_form(draft: &WelcomeDraft, form: &WelcomeForm) {
 // AboutForm (379x198) — licensing stub compatibility
 // ===========================================================================
 
-/// Designer `lblVersion` text — the ctor overwrites it with the assembly
-/// version in C#; we keep the designer value per spec.
-pub const ABOUT_VERSION_TEXT: &str = "2.2.2.2";
+/// `lblVersion` — the designer placeholder is `"2.2.2.2"` but the C#
+/// ctor overwrites it with `Assembly.GetExecutingAssembly().GetName()
+/// .Version` = `"0.1.0.0"` (`Properties/AssemblyInfo.cs:16`), so the
+/// runtime text is the assembly version, not the designer value.
+pub const ABOUT_VERSION_TEXT: &str = "0.1.0.0";
 /// `lblDescription` when `VerifySerialNumber() != OK` (always, under the
 /// stub).
 pub const ABOUT_UNREGISTERED_TEXT: &str = "UNREGISTERED";
@@ -1769,7 +1771,8 @@ mod tests {
             about_description_text(Some("Jane")),
             "Registered to: \nJane"
         );
-        assert_eq!(ABOUT_VERSION_TEXT, "2.2.2.2");
+        // C# ctor shows the assembly version, not the designer "2.2.2.2".
+        assert_eq!(ABOUT_VERSION_TEXT, "0.1.0.0");
         // Stub: verify is never OK, register never succeeds.
         assert_eq!(
             license_verify_serial(Some("x")),
