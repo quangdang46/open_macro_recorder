@@ -713,38 +713,6 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // RECORD specials dropdown (ToolStripDropDownButton menu).
-                rec-menu := DropDownMenu {
-                    visible: root.open-menu == 0;
-                    popup-width: 627px; // recordSpecial dropdown designer width
-                    x: rec-caret.x;
-                    y: toolbar.height;
-                    items: [
-                        { label: "Record at cursor (insert)", shortcut: "Ctrl+F4", action: "record.at-cursor", enabled: true, },
-                        { label: "Record at the end (append to existing)", shortcut: "Ctrl+Shift+F4", action: "record.append", enabled: true, },
-                        { label: "Play all then start recording (append to existing)", shortcut: "Ctrl+Alt+Shift+F4", action: "record.play-then-record", enabled: root.has-commands, },
-                    ];
-                    item-activated(a) => { root.toolbar-menu-action(a); }
-                    dismissed => { root.open-menu = -1; }
-                }
-
-                // PLAY specials dropdown.
-                play-menu := DropDownMenu {
-                    visible: root.open-menu == 1;
-                    popup-width: 614px; // playPartial dropdown designer width
-                    x: play-caret.x;
-                    y: toolbar.height;
-                    items: [
-                        { label: "Play X times...", shortcut: "Ctrl+Shift+F5", action: "play.x-times", enabled: true, },
-                        { label: "Play selection", shortcut: "Ctrl+F5", action: "play.selection", enabled: true, },
-                        { label: "Play FROM cursor to the end", shortcut: "Shift+F5", action: "play.from-cursor", enabled: true, },
-                        { label: "Play TO cursor from the start", shortcut: "", action: "play.to-cursor", enabled: true, },
-                        { label: "Play AT cursor and move to the next (step-by-step)", shortcut: root.menu-hk-step, action: "play.step", enabled: true, },
-                        { label: "Play all then start recording (append to existing)", shortcut: "", action: "play.play-then-record", enabled: root.has-commands, },
-                    ];
-                    item-activated(a) => { root.toolbar-menu-action(a); }
-                    dismissed => { root.open-menu = -1; }
-                }
             }
 
             // ---------------- middle row: palette rail + command list ------
@@ -809,6 +777,43 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+        }
+
+        // Toolbar caret dropdowns (RECORD/PLAY specials): hoisted to body
+        // level like PalettePopup — as toolbar children they extended into
+        // the mid row but were painted over by the CommandList sibling.
+        // x tracks the caret buttons; y = menu strip + toolbar height.
+        if root.open-menu >= 0 : TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.open-menu = -1; }
+        }
+        if root.open-menu == 0 : DropDownMenu {
+            popup-width: 627px; // recordSpecial dropdown designer width
+            x: rec-caret.x;
+            y: 35px + (root.standard-toolbar-visible ? 39px : 0px);
+            items: [
+                { label: "Record at cursor (insert)", shortcut: "Ctrl+F4", action: "record.at-cursor", enabled: true, },
+                { label: "Record at the end (append to existing)", shortcut: "Ctrl+Shift+F4", action: "record.append", enabled: true, },
+                { label: "Play all then start recording (append to existing)", shortcut: "Ctrl+Alt+Shift+F4", action: "record.play-then-record", enabled: root.has-commands, },
+            ];
+            item-activated(a) => { root.toolbar-menu-action(a); }
+            dismissed => { root.open-menu = -1; }
+        }
+        if root.open-menu == 1 : DropDownMenu {
+            popup-width: 614px; // playPartial dropdown designer width
+            x: play-caret.x;
+            y: 35px + (root.standard-toolbar-visible ? 39px : 0px);
+            items: [
+                { label: "Play X times...", shortcut: "Ctrl+Shift+F5", action: "play.x-times", enabled: true, },
+                { label: "Play selection", shortcut: "Ctrl+F5", action: "play.selection", enabled: true, },
+                { label: "Play FROM cursor to the end", shortcut: "Shift+F5", action: "play.from-cursor", enabled: true, },
+                { label: "Play TO cursor from the start", shortcut: "", action: "play.to-cursor", enabled: true, },
+                { label: "Play AT cursor and move to the next (step-by-step)", shortcut: root.menu-hk-step, action: "play.step", enabled: true, },
+                { label: "Play all then start recording (append to existing)", shortcut: "", action: "play.play-then-record", enabled: root.has-commands, },
+            ];
+            item-activated(a) => { root.toolbar-menu-action(a); }
+            dismissed => { root.open-menu = -1; }
         }
 
         // Click-catcher while a rail dropdown is open: any press outside
