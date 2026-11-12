@@ -1879,7 +1879,14 @@ fn dispatch_play(ctx: &ShellCtx, request: &PlayRequest) {
 /// `MenuOutcome::Record` — start the input recorder; a pending
 /// overwrite confirm gets the C# Yes/No dialog.
 fn start_record(ctx: &ShellCtx, mode: eng::RecordMergeMode) {
-    if ctx.recorder.record_start(mode, None)
+    // C# `recordAtCursorinsert` anchors `RecordAt` at
+    // `SelectedItems[0].Index` at click time; the merge adds +1 itself.
+    let at_index = if mode == eng::RecordMergeMode::InsertAtCursor {
+        ctx.state.borrow().selection().iter().min().copied()
+    } else {
+        None
+    };
+    if ctx.recorder.record_start(mode, at_index)
         == crate::record_play::RecordStartOutcome::AwaitingConfirmation
     {
         if confirm_yes_no_titled(RECORD_OVERWRITE_MESSAGE, "Confirmation") {

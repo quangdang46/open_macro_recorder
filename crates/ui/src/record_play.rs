@@ -138,6 +138,10 @@ pub struct RecordMergeInfo {
     pub undo_index: usize,
     pub undo_description: String,
     pub recorded_count: usize,
+    /// Serialized recorded commands — the C# `LogAction` payload
+    /// (`item.ToString() + "\n"` per command), adopted by the document
+    /// state for undo/redo.
+    pub undo_payload: String,
 }
 
 /// Snapshot of a finished playback for the UI's "select last played"
@@ -793,14 +797,22 @@ impl Inner {
         *lock(&self.pending_record_at) = None;
 
         // Undo payload (C# UndoEngine.LogAction) — computed on clones so
-        // the collection mutation below stays minimal.
+        // the collection mutation below stays minimal. The payload is
+        // the RECORDED commands only (`item.ToString() + "\n"` each),
+        // matching `BulkAddCommands`'s `commandCollection` loop.
         let existing: Vec<SharedCommand> = self.with_collection(|c| c.commands().to_vec());
         let selected: Vec<usize> = at.into_iter().collect();
         let outcome = merge_recorded(&existing, recorded.clone(), mode, &selected);
+        let undo_payload = recorded
+            .iter()
+            .filter_map(|cmd| cmd.lock().ok().map(|c| c.to_line()))
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
         *lock(&self.last_record_merge) = Some(RecordMergeInfo {
             undo_index: outcome.undo_index,
             undo_description: outcome.undo_description,
             recorded_count: recorded_len,
+            undo_payload,
         });
 
         // Merge into the live collection — mirrors the C# switch:
@@ -1343,6 +1355,12 @@ impl RecorderApp {
 
     pub fn last_record_merge(&self) -> Option<RecordMergeInfo> {
         lock(&self.inner.last_record_merge).clone()
+    }
+
+    /// Take-and-clear — the UI polls this once per finished recording to
+    /// adopt the merge into the document state exactly once.
+    pub fn take_last_record_merge(&self) -> Option<RecordMergeInfo> {
+        lock(&self.inner.last_record_merge).take()
     }
 
     pub fn last_playback_result(&self) -> Option<PlaybackResult> {

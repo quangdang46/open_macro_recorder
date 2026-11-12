@@ -673,6 +673,21 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 refresh.set(true);
             }
 
+            // Recording-finished edge: `RecorderApp` merged into its own
+            // collection (C# `BulkAddCommands` inside `RecordForm`);
+            // adopt the result into the document state — dirty flag and
+            // the `AddCommands` undo entry, verbatim. Take-and-clear so
+            // each finished recording applies exactly once.
+            if let Some(info) = recorder.take_last_record_merge() {
+                let merged = recorder.with_collection(|c| c.commands().to_vec());
+                state.borrow_mut().adopt_recording(
+                    merged,
+                    info.undo_index,
+                    info.undo_payload,
+                );
+                refresh.set(true);
+            }
+
             // Window visibility follows `main_window_visible` (the C#
             // `Hide()`/`Show()` around Replay).
             let visible = recorder.main_window_visible();

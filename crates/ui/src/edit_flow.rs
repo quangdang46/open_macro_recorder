@@ -1902,6 +1902,29 @@ impl AppState {
         MenuOutcome::Handled
     }
 
+    /// Recording-finished edge — the [`RecorderApp`] already merged the
+    /// recorded commands into its own collection (the C# `BulkAddCommands`
+    /// ran inside `RecordForm`); adopt the result verbatim: replace the
+    /// document collection, mark dirty unconditionally (C# `WasChanged =
+    /// true` even for an empty recording) and log `AddCommands` with the
+    /// recorded-only payload.
+    pub fn adopt_recording(
+        &mut self,
+        merged: Vec<SharedCommand>,
+        undo_index: usize,
+        undo_payload: String,
+    ) {
+        self.collection.clear();
+        for cmd in merged {
+            self.collection.add(cmd);
+        }
+        self.undo
+            .log(UndoActionKind::AddCommands, undo_index, undo_payload);
+        self.dirty = true;
+        self.pending_record_mode = None;
+        self.clear_list_view_state();
+    }
+
     // ---------- menu / toolbar dispatch ----------------------------------------------
 
     /// `menu-action` / `toolbar-action` / `toolbar-menu-action` entry —
@@ -2964,6 +2987,33 @@ mod tests {
         let _ = state.finish_recording(recorded);
         assert_eq!(names(&state), vec!["DELAY"]);
         assert!(state.dirty());
+    }
+
+    #[test]
+    fn adopt_recording_replaces_document_and_logs_undo() {
+        // The runtime path: RecorderApp merges into its own collection,
+        // then the UI adopts the result — dirty even for an empty merge
+        // (C# `WasChanged = true` unconditionally) and one AddCommands
+        // undo entry carrying the recorded-only payload.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
+        // RecorderApp's Append merge result: existing + recorded tail.
+        let mut merged = state.collection().commands().to_vec();
+        merged.extend(mcr::parse_multiline("COMMENT : a\nCOMMENT : b").unwrap());
+        state.adopt_recording(merged, 2, "COMMENT : a\nCOMMENT : b\n".to_string());
+        assert_eq!(names(&state), vec!["DELAY", "DELAY", "COMMENT", "COMMENT"]);
+        assert!(state.dirty());
+        assert!(state.undo_engine().undo_enabled());
+        // Undo removes the appended tail at the recorded index.
+        state.undo();
+        assert_eq!(names(&state), vec!["DELAY", "DELAY"]);
+    }
+
+    #[test]
+    fn adopt_recording_empty_still_marks_dirty() {
+        let mut state = AppState::new();
+        state.adopt_recording(Vec::new(), 0, String::new());
+        assert!(state.dirty());
+        assert!(state.collection().is_empty());
     }
 
     #[test]
