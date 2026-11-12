@@ -117,13 +117,25 @@ export component MainWindow inherits Window {
             spacing: 0px;
 
             // ---------------- top toolbar (toolStrip1, height 39) --------
+            // Designer-exact (MainForm.cs InitializeComponent):
+            //   GripStyle=None, ImageScalingSize=32x32, Padding=(0,0,2,0),
+            //   left-flow items: btnStartRec 120x36 "RECORD" (Segoe UI 9 bold),
+            //   recordSpecialToolStripDropDownButton 18x36 (arrow only,
+            //   ToolTipText "Record special..."), toolStripSeparator4 6x39,
+            //   playAllToolStripButton7 91x36 "PLAY" (Segoe UI 9 bold),
+            //   playPartialToolStripDropDownButton2 18x36 (arrow only,
+            //   ToolTipText "Play special..."), toolStripSeparator5 6x39,
+            //   toolStripButton8 112x36 "Settings". No Alignment => Settings
+            //   flows left right after the second separator (x~265), NOT
+            //   docked right. Dropdown items carry no Image/Text — WinForms
+            //   renders only the drop-down arrow glyph.
             toolbar := Rectangle {
                 height: 39px;
                 width: 100%;
                 visible: root.standard-toolbar-visible;
                 background: #f0f0f0;
 
-                // RECORD split button: 120x36 bold + 18x36 caret.
+                // RECORD button: 120x36, image 32x32 then bold text.
                 rec-btn := Rectangle {
                     x: 0px;
                     y: (parent.height - 36px) / 2;
@@ -133,13 +145,13 @@ export component MainWindow inherits Window {
 
                     Image {
                         source: @image-url("../../../assets/recorder/Icons/main_btnStartRec.png");
-                        x: 6px;
+                        x: 4px;
                         y: (parent.height - 32px) / 2;
                         width: 32px;
                         height: 32px;
                     }
                     Text {
-                        x: 44px;
+                        x: 40px;
                         y: (parent.height - 14px) / 2;
                         text: "RECORD";
                         color: #202020;
@@ -152,8 +164,9 @@ export component MainWindow inherits Window {
                         clicked => { root.toolbar-action("record"); }
                     }
                 }
+                // recordSpecialToolStripDropDownButton: 18x36 arrow-only item.
                 rec-caret := Rectangle {
-                    x: rec-btn.x + rec-btn.width;
+                    x: rec-btn.x + rec-btn.width + 1px;
                     y: rec-btn.y;
                     width: 18px;
                     height: 36px;
@@ -174,15 +187,27 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                // toolStripSeparator4: 6x39, 1px vertical rule centred.
+                Rectangle {
+                    x: rec-caret.x + rec-caret.width + 1px;
+                    y: 0px;
+                    width: 6px;
+                    height: 39px;
+                    Rectangle {
+                        x: (parent.width - 1px) / 2;
+                        width: 1px;
+                        height: parent.height;
+                        background: #a0a0a0;
+                    }
+                }
 
-                // PLAY split button: 91x36 bold + 18x36 caret.
+                // PLAY button: 91x36, image 32x32 then bold text.
                 play-btn := Rectangle {
-                    x: rec-caret.x + rec-caret.width + 10px; // ToolStripSeparator
+                    x: rec-caret.x + rec-caret.width + 8px; // 1px margin + 6px sep + 1px margin
                     y: (parent.height - 36px) / 2;
                     width: 91px;
                     height: 36px;
-                    background: play-touch.has-hover ? #d6d6d6 : transparent;
-                    opacity: root.has-commands ? 1.0 : 0.4;
+                    background: play-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
 
                     Image {
                         source: @image-url("../../../assets/recorder/Icons/main_playAllToolStripButton7.png");
@@ -190,12 +215,13 @@ export component MainWindow inherits Window {
                         y: (parent.height - 32px) / 2;
                         width: 32px;
                         height: 32px;
+                        opacity: root.has-commands ? 1.0 : 0.45;
                     }
                     Text {
                         x: 40px;
                         y: (parent.height - 14px) / 2;
                         text: "PLAY";
-                        color: #202020;
+                        color: root.has-commands ? #202020 : #a0a0a0;
                         font-size: 12px;
                         font-weight: 600;
                     }
@@ -206,19 +232,19 @@ export component MainWindow inherits Window {
                         clicked => { root.toolbar-action("play"); }
                     }
                 }
+                // playPartialToolStripDropDownButton2: 18x36 arrow-only item.
                 play-caret := Rectangle {
-                    x: play-btn.x + play-btn.width;
+                    x: play-btn.x + play-btn.width + 1px;
                     y: play-btn.y;
                     width: 18px;
                     height: 36px;
-                    background: caret-play-touch.has-hover ? #d6d6d6 : transparent;
-                    opacity: root.has-commands ? 1.0 : 0.4;
+                    background: caret-play-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
 
                     Text {
                         x: (parent.width - 8px) / 2;
                         y: (parent.height - 10px) / 2;
                         text: "▼";
-                        color: #404040;
+                        color: root.has-commands ? #404040 : #a0a0a0;
                         font-size: 8px;
                     }
                     caret-play-touch := TouchArea {
@@ -230,13 +256,12 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-
-                // Separator before Settings.
+                // toolStripSeparator5: 6x39, 1px vertical rule centred.
                 Rectangle {
-                    x: play-caret.x + play-caret.width + 10px;
-                    y: 6px;
-                    width: 8px;
-                    height: parent.height - 12px;
+                    x: play-caret.x + play-caret.width + 1px;
+                    y: 0px;
+                    width: 6px;
+                    height: 39px;
                     Rectangle {
                         x: (parent.width - 1px) / 2;
                         width: 1px;
@@ -245,9 +270,9 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // Settings button: 112x36, normal weight.
+                // toolStripButton8 "Settings": 112x36, left-flowed after sep5.
                 settings-btn := Rectangle {
-                    x: parent.width - 112px - 4px;
+                    x: play-caret.x + play-caret.width + 8px; // 1px margin + 6px sep + 1px margin
                     y: (parent.height - 36px) / 2;
                     width: 112px;
                     height: 36px;
@@ -277,7 +302,7 @@ export component MainWindow inherits Window {
                 // RECORD specials dropdown (ToolStripDropDownButton menu).
                 rec-menu := DropDownMenu {
                     visible: root.open-menu == 0;
-                    x: rec-caret.x + rec-caret.width - 200px;
+                    x: rec-caret.x;
                     y: toolbar.height;
                     items: [
                         { label: "Record at cursor (insert)", shortcut: "Ctrl+F4", action: "record.at-cursor", enabled: true, },
@@ -291,14 +316,14 @@ export component MainWindow inherits Window {
                 // PLAY specials dropdown.
                 play-menu := DropDownMenu {
                     visible: root.open-menu == 1;
-                    x: play-caret.x + play-caret.width - 200px;
+                    x: play-caret.x;
                     y: toolbar.height;
                     items: [
                         { label: "Play X times...", shortcut: "Ctrl+Shift+F5", action: "play.x-times", enabled: true, },
                         { label: "Play selection", shortcut: "Ctrl+F5", action: "play.selection", enabled: true, },
                         { label: "Play FROM cursor to the end", shortcut: "Shift+F5", action: "play.from-cursor", enabled: true, },
                         { label: "Play TO cursor from the start", shortcut: "", action: "play.to-cursor", enabled: true, },
-                        { label: "Play AT cursor and move to the next (step-by-step)", shortcut: "", action: "play.step", enabled: true, },
+                        { label: "Play AT cursor and move to the next (step-by-step)", shortcut: "Ctrl+Alt+F10", action: "play.step", enabled: true, },
                         { label: "Play all then start recording (append to existing)", shortcut: "", action: "play.play-then-record", enabled: root.has-commands, },
                     ];
                     item-activated(a) => { root.toolbar-menu-action(a); }
@@ -792,6 +817,7 @@ export component MainWindow inherits Window {
                 }
                 MenuItem {
                     title: "Play AT cursor and move to the next (step-by-step)";
+                    shortcut: @keys(Control + Alt + F10);
                     activated => { root.menu-action("actions.play.step"); }
                 }
                 MenuItem {
