@@ -8,6 +8,7 @@
 // (Slint can't parse "#RRGGBB" strings). grpRect children are enabled only
 // when search-rect is checked (cbRectangle_CheckedChanged).
 import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgEdit, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
+import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditFindPixelForm inherits EditDialogBase {
 
@@ -109,12 +110,13 @@ export component EditFindPixelForm inherits EditDialogBase {
             y: 16px;
             text: "Top:";
         }
-        top-edit := DlgEdit {
+        top-edit := WinSpinInt {
             x: 55px;
             y: 14px;
             width: 46px;
             text <=> root.top-text;
-            input-type: InputType.decimal;
+            min-value: 0;
+            max-value: 10000;
             enabled: root.search-rect;
         }
         Text {
@@ -122,12 +124,13 @@ export component EditFindPixelForm inherits EditDialogBase {
             y: 16px;
             text: "Left:";
         }
-        left-edit := DlgEdit {
+        left-edit := WinSpinInt {
             x: 154px;
             y: 14px;
             width: 46px;
             text <=> root.left-text;
-            input-type: InputType.decimal;
+            min-value: 0;
+            max-value: 10000;
             enabled: root.search-rect;
         }
         Text {
@@ -135,12 +138,13 @@ export component EditFindPixelForm inherits EditDialogBase {
             y: 42px;
             text: "Bottom:";
         }
-        bottom-edit := DlgEdit {
+        bottom-edit := WinSpinInt {
             x: 55px;
             y: 40px;
             width: 46px;
             text <=> root.bottom-text;
-            input-type: InputType.decimal;
+            min-value: 0;
+            max-value: 10000;
             enabled: root.search-rect;
         }
         Text {
@@ -148,12 +152,13 @@ export component EditFindPixelForm inherits EditDialogBase {
             y: 42px;
             text: "Right:";
         }
-        right-edit := DlgEdit {
+        right-edit := WinSpinInt {
             x: 154px;
             y: 40px;
             width: 46px;
             text <=> root.right-text;
-            input-type: InputType.decimal;
+            min-value: 0;
+            max-value: 10000;
             enabled: root.search-rect;
         }
         DlgButton {

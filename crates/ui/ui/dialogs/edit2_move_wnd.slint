@@ -5,7 +5,8 @@
 //
 // get-size-text mirrors btnGetWndPos.Text which C# rebuilds on
 // cmbWindows_SelectedIndexChanged ('Get current size from "<first 45 chars>"').
-import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgEdit, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
+import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditMoveWndForm inherits EditDialogBase {
 
@@ -82,12 +83,15 @@ export component EditMoveWndForm inherits EditDialogBase {
             y: 21px;
             text: "X:";
         }
-        x-edit := DlgEdit {
+        // numX/numY/numWidth/numHeight Maximum = 10000, Minimum = 0
+        // (designer defaults; negative coords are rejected like the C#).
+        x-edit := WinSpinInt {
             x: 29px;
             y: 19px;
             width: 50px;
             text <=> root.x-text;
-            input-type: InputType.decimal;
+            min-value: 0;
+            max-value: 10000;
             enabled: root.normal-state;
         }
         Text {
@@ -95,12 +99,13 @@ export component EditMoveWndForm inherits EditDialogBase {
             y: 47px;
             text: "Y:";
         }
-        y-edit := DlgEdit {
+        y-edit := WinSpinInt {
             x: 29px;
             y: 45px;
             width: 50px;
             text <=> root.y-text;
-            input-type: InputType.decimal;
+            min-value: 0;
+            max-value: 10000;
             enabled: root.normal-state;
         }
         Text {
@@ -108,12 +113,13 @@ export component EditMoveWndForm inherits EditDialogBase {
             y: 21px;
             text: "Width:";
         }
-        w-edit := DlgEdit {
+        w-edit := WinSpinInt {
             x: 161px;
             y: 19px;
             width: 50px;
             text <=> root.width-text;
-            input-type: InputType.decimal;
+            min-value: 0;
+            max-value: 10000;
             enabled: root.normal-state;
         }
         Text {
@@ -121,12 +127,13 @@ export component EditMoveWndForm inherits EditDialogBase {
             y: 47px;
             text: "Height:";
         }
-        h-edit := DlgEdit {
+        h-edit := WinSpinInt {
             x: 161px;
             y: 45px;
             width: 50px;
             text <=> root.height-text;
-            input-type: InputType.decimal;
+            min-value: 0;
+            max-value: 10000;
             enabled: root.normal-state;
         }
 

@@ -4,7 +4,8 @@
 //
 // window-titles is fed by the Rust side (WinApi.GetDesktopWindowsTitles);
 // `refresh-list` asks for a refill (btnRefresh "refresh").
-import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgEdit, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
+import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditWaitForWindowForm inherits EditDialogBase {
     title-text: "By adding a WAIT FOR WINDOW statement you instruct the macro engine to\nwait for a particular window to appear or disappear.";
@@ -87,12 +88,13 @@ export component EditWaitForWindowForm inherits EditDialogBase {
         y: 288px;
         text: "Wait timeout:";
     }
-    timeout-edit := DlgEdit {
+    timeout-edit := WinSpinInt {
         x: 87px;
         y: 286px;
         width: 120px;
         text <=> root.timeout-text;
-        input-type: InputType.decimal;
+        min-value: 0;
+        max-value: 1000000;
     }
     Text {
         x: 213px;

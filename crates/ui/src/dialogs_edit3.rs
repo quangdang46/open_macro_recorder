@@ -145,7 +145,9 @@ fn updown_value(text: &str, min: i32, max: i32) -> i32 {
 const COORD_MAX: i32 = 10_000;
 /// `numSimilarity` default NumericUpDown range 0..=100.
 const SIMILARITY_MAX: i32 = 100;
-/// `tbX`/`tbY` on EditIfPixelForm: `Minimum = int.MinValue`, `Maximum = 10000`.
+/// `tbX`/`tbY` on EditIfPixelForm: `Minimum = -10000`, `Maximum = 10000`
+/// (the designer decimal `{10000, 0, 0, int.MinValue}` is -10000, not
+/// `int.MinValue` — the sign flag applies to the whole 96-bit value).
 const PIXEL_XY_MAX: i32 = 10_000;
 
 // ---------------------------------------------------------------------------
@@ -557,8 +559,8 @@ impl IfPixelColorDraft {
     /// written when the colour parses).
     pub fn apply_to(&self, cmd: &mut IfPixelColorCommand) -> Result<(), &'static str> {
         cmd.color = parse_color_hex(&self.rgb_text).ok_or(INVALID_COLOR_MESSAGE)?;
-        cmd.x = updown_value(&self.x_text, i32::MIN, PIXEL_XY_MAX);
-        cmd.y = updown_value(&self.y_text, i32::MIN, PIXEL_XY_MAX);
+        cmd.x = updown_value(&self.x_text, -PIXEL_XY_MAX, PIXEL_XY_MAX);
+        cmd.y = updown_value(&self.y_text, -PIXEL_XY_MAX, PIXEL_XY_MAX);
         cmd.relative_coordinates = self.relative_coords;
         cmd.not_equals = self.not_equals;
         Ok(())

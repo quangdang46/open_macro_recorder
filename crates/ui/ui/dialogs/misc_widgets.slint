@@ -23,6 +23,14 @@ export component WinSpinInt inherits Rectangle {
         root.value = min(max(root.value, root.min-value), root.max-value);
         root.text = root.value.to-string-unlocalized();
     }
+    // Keep `value` in sync whenever `text` changes — including programmatic
+    // writes from the Rust glue — so the spinner buttons step from the
+    // displayed number like a real NumericUpDown.
+    changed text => {
+        if (root.text.is-float()) {
+            root.value = root.text.to-float();
+        }
+    }
 
     field := TextInput {
         x: 3px;
@@ -35,12 +43,6 @@ export component WinSpinInt inherits Rectangle {
         font-size: 11px;
         horizontal-alignment: left;
         vertical-alignment: center;
-        // Best-effort parse of typed input back into `value`.
-        edited => {
-            if (root.text.is-float()) {
-                root.value = root.text.to-float();
-            }
-        }
     }
 
     spin := Rectangle {

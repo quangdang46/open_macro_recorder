@@ -6,7 +6,8 @@
 // fields are exposed as strings and the Rust glue performs the sync when a
 // field changes (see ms-text/hh-text/mm-text/ss-text/mss-text).
 // cbRandomize enables tbRandomizeMS + lblRandomizeMilliseconds.
-import { DialogKeyScope, EditDialogBase, DlgEdit, DlgCheckBox } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgCheckBox } from "../edit_dialog_base.slint";
+import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditDelayForm inherits EditDialogBase {
     title-text: "Delay command suspends the execution of the current\nmacro for a specified interval, expressed in milliseconds.";
@@ -49,12 +50,13 @@ export component EditDelayForm inherits EditDialogBase {
         y: 63px;
         text: "Milliseconds:";
     }
-    ms-edit := DlgEdit {
+    ms-edit := WinSpinInt {
         x: 185px;
         y: 61px;
         width: 120px;
         text <=> root.ms-text;
-        input-type: InputType.decimal;
+        min-value: 0;
+        max-value: 1000000000;
     }
 
     // "Which is:" row — label2 @128,122, tbHH @185,120 + "hours" @311,122,
@@ -65,48 +67,53 @@ export component EditDelayForm inherits EditDialogBase {
         y: 122px;
         text: "Which is:";
     }
-    hh-edit := DlgEdit {
+    hh-edit := WinSpinInt {
         x: 185px;
         y: 120px;
         width: 120px;
         text <=> root.hh-text;
-        input-type: InputType.decimal;
+        // tbHH has no designer Maximum — NumericUpDown default 100.
+        min-value: 0;
+        max-value: 100;
     }
     Text {
         x: 311px;
         y: 122px;
         text: "hours";
     }
-    mm-edit := DlgEdit {
+    mm-edit := WinSpinInt {
         x: 185px;
         y: 146px;
         width: 120px;
         text <=> root.mm-text;
-        input-type: InputType.decimal;
+        min-value: 0;
+        max-value: 60;
     }
     Text {
         x: 311px;
         y: 148px;
         text: "minutes";
     }
-    ss-edit := DlgEdit {
+    ss-edit := WinSpinInt {
         x: 185px;
         y: 173px;
         width: 120px;
         text <=> root.ss-text;
-        input-type: InputType.decimal;
+        min-value: 0;
+        max-value: 60;
     }
     Text {
         x: 311px;
         y: 175px;
         text: "seconds";
     }
-    mss-edit := DlgEdit {
+    mss-edit := WinSpinInt {
         x: 185px;
         y: 199px;
         width: 120px;
         text <=> root.mss-text;
-        input-type: InputType.decimal;
+        min-value: 0;
+        max-value: 1000;
     }
     Text {
         x: 311px;
@@ -129,12 +136,13 @@ export component EditDelayForm inherits EditDialogBase {
         text: "Add random milliseconds between 0 and:";
         color: root.rand-enabled ? #000000 : #808080;
     }
-    rand-ms-edit := DlgEdit {
+    rand-ms-edit := WinSpinInt {
         x: 334px;
         y: 277px;
         width: 110px;
         text <=> root.randomize-ms-text;
-        input-type: InputType.decimal;
+        min-value: 0;
+        max-value: 100000000;
         enabled: root.rand-enabled;
     }
     } // dlg-keys

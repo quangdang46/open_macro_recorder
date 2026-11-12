@@ -5,7 +5,8 @@
 // HotkeyControl exposes vk-code / modifier-flags (engine HotkeyModifiers
 // flags: Alt=1 Ctrl=2 Shift=4 Win=8) — mirrored here as hotkey-vk /
 // hotkey-mods. hkWait enabled only when the hotkey radio is selected.
-import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgEdit, DlgRadioButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgRadioButton } from "../edit_dialog_base.slint";
+import { WinSpinInt } from "misc_widgets.slint";
 import { HotkeyControl } from "../../src/hotkey_control.slint";
 
 export component EditWaitForUserForm inherits EditDialogBase {
@@ -81,12 +82,14 @@ export component EditWaitForUserForm inherits EditDialogBase {
         y: 211px;
         text: "Wait timeout:";
     }
-    timeout-edit := DlgEdit {
+    timeout-edit := WinSpinInt {
         x: 86px;
         y: 209px;
         width: 120px;
         text <=> root.timeout-text;
-        input-type: InputType.decimal;
+        // ntxPause Maximum = 1000000, Minimum = 0 (0 = infinite).
+        min-value: 0;
+        max-value: 1000000;
     }
     Text {
         x: 212px;

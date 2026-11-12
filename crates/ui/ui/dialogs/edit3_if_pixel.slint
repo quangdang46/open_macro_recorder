@@ -4,6 +4,7 @@
 // x/y fields). relative-coords and NOT-equals checkboxes.
 // F2 picks color+coords under cursor — host wires keys.
 import { DialogKeyScope, EditDialogBase, DlgEdit, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
+import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditIfPixelForm inherits EditDialogBase {
 
@@ -44,19 +45,22 @@ export component EditIfPixelForm inherits EditDialogBase {
     }
 
     // tbX @84,83 55x20 / tbY @145,83 55x20
-    x-edit := DlgEdit {
+    // tbX/tbY Maximum = 10000, Minimum = -10000.
+    x-edit := WinSpinInt {
         x: 84px;
         y: 83px;
         width: 55px;
         text <=> root.x-text;
-        input-type: InputType.decimal;
+        min-value: -10000;
+        max-value: 10000;
     }
-    y-edit := DlgEdit {
+    y-edit := WinSpinInt {
         x: 145px;
         y: 83px;
         width: 55px;
         text <=> root.y-text;
-        input-type: InputType.decimal;
+        min-value: -10000;
+        max-value: 10000;
     }
 
     // label2 "RGB Color:" @12,118

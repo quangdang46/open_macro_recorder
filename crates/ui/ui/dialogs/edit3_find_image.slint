@@ -6,7 +6,8 @@
 //
 // preview-image / has-preview are set by the Rust side (the C# picImage
 // PictureBox shows a captured Bitmap or a blank placeholder).
-import { DialogKeyScope, EditDialogBase, DlgEdit, DlgButton, DlgRadioButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgButton, DlgRadioButton } from "../edit_dialog_base.slint";
+import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditFindImageForm inherits EditDialogBase {
 
@@ -85,12 +86,14 @@ export component EditFindImageForm inherits EditDialogBase {
     }
 
     // numSimilarity @15,181 39x20 + label4 @60,183
-    sim-edit := DlgEdit {
+    sim-edit := WinSpinInt {
         x: 15px;
         y: 181px;
         width: 39px;
         text <=> root.similarity-text;
-        input-type: InputType.decimal;
+        // numSimilarity leaves Maximum at the NumericUpDown default (100).
+        min-value: 0;
+        max-value: 100;
     }
     Text {
         x: 60px;
@@ -132,12 +135,13 @@ export component EditFindImageForm inherits EditDialogBase {
         y: 277px;
         text: "Top:";
     }
-    top-edit := DlgEdit {
+    top-edit := WinSpinInt {
         x: 296px;
         y: 275px;
         width: 39px;
         text <=> root.top-text;
-        input-type: InputType.decimal;
+        min-value: 0;
+        max-value: 10000;
         enabled: root.specific-region;
     }
     Text {
@@ -145,12 +149,13 @@ export component EditFindImageForm inherits EditDialogBase {
         y: 277px;
         text: "Left:";
     }
-    left-edit := DlgEdit {
+    left-edit := WinSpinInt {
         x: 387px;
         y: 275px;
         width: 39px;
         text <=> root.left-text;
-        input-type: InputType.decimal;
+        min-value: 0;
+        max-value: 10000;
         enabled: root.specific-region;
     }
     Text {
@@ -158,12 +163,13 @@ export component EditFindImageForm inherits EditDialogBase {
         y: 302px;
         text: "Width:";
     }
-    w-edit := DlgEdit {
+    w-edit := WinSpinInt {
         x: 315px;
         y: 300px;
         width: 39px;
         text <=> root.width-text;
-        input-type: InputType.decimal;
+        min-value: 0;
+        max-value: 10000;
         enabled: root.specific-region;
     }
     Text {
@@ -171,12 +177,13 @@ export component EditFindImageForm inherits EditDialogBase {
         y: 302px;
         text: "Height:";
     }
-    h-edit := DlgEdit {
+    h-edit := WinSpinInt {
         x: 394px;
         y: 300px;
         width: 39px;
         text <=> root.height-text;
-        input-type: InputType.decimal;
+        min-value: 0;
+        max-value: 10000;
         enabled: root.specific-region;
     }
     DlgButton {

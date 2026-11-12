@@ -15,7 +15,8 @@
 //   cursor-x/cursor-y       — lblX/lblY live cursor readouts (timer1_Tick).
 // F2 (VK113) captures cursor pos into X/Y, F3 (VK114) hides the recorder —
 // WinForms KeyPreview/KeyUp; left for the host to wire (no key plumbing yet).
-import { EditDialogBase, GroupBoxPanel, DlgEdit, DlgCheckBox, DlgRadioButton, EditableCombo, QuestionLink, DialogKeyScope } from "../edit_dialog_base.slint";
+import { EditDialogBase, GroupBoxPanel, DlgCheckBox, DlgRadioButton, EditableCombo, QuestionLink, DialogKeyScope } from "../edit_dialog_base.slint";
+import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditMouseForm inherits EditDialogBase {
     title-text: "Mouse Command moves the mouse cursor to the specified coordinates";
@@ -96,20 +97,23 @@ export component EditMouseForm inherits EditDialogBase {
         title: "Coordinates";
 
         // textX @9,19 80x20 / textY @95,19 80x20
-        x-edit := DlgEdit {
+        x-edit := WinSpinInt {
             x: 9px;
             y: 19px;
             width: 80px;
             text <=> root.x-text;
-            input-type: InputType.decimal;
+            // textX Maximum = 10000, Minimum = -10000.
+            min-value: -10000;
+            max-value: 10000;
             enabled: !root.use-current-coords;
         }
-        y-edit := DlgEdit {
+        y-edit := WinSpinInt {
             x: 95px;
             y: 19px;
             width: 80px;
             text <=> root.y-text;
-            input-type: InputType.decimal;
+            min-value: -10000;
+            max-value: 10000;
             enabled: !root.use-current-coords;
         }
 
@@ -186,12 +190,14 @@ export component EditMouseForm inherits EditDialogBase {
             y: 179px;
             text: "Randomize coordinates by ";
         }
-        rand-edit := DlgEdit {
+        rand-edit := WinSpinInt {
             x: 147px;
             y: 177px;
             width: 35px;
             text <=> root.randomize-text;
-            input-type: InputType.decimal;
+            // numRandomize leaves Maximum at the NumericUpDown default (100).
+            min-value: 0;
+            max-value: 100;
         }
         Text {
             x: 188px;
@@ -228,12 +234,14 @@ export component EditMouseForm inherits EditDialogBase {
         text: "Wheel:";
         color: root.is-wheel-event ? #000000 : #808080;
     }
-    wheel-edit := DlgEdit {
+    wheel-edit := WinSpinInt {
         x: 79px;
         y: 303px;
         width: 206px;
         text <=> root.wheel-delta-text;
-        input-type: InputType.decimal;
+        // txWheelDelta Maximum = 1000, Minimum = -1000.
+        min-value: -1000;
+        max-value: 1000;
         enabled: root.is-wheel-event;
     }
     } // key-scope

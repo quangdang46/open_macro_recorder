@@ -1,6 +1,7 @@
 // EditIncrClipForm — port of EditIncrClipForm.cs.
 // Increment Clipboard: single numeric field (may be negative).
-import { DialogKeyScope, EditDialogBase, DlgEdit } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase } from "../edit_dialog_base.slint";
+import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditIncrClipForm inherits EditDialogBase {
 
@@ -26,12 +27,14 @@ export component EditIncrClipForm inherits EditDialogBase {
         y: 96px;
         text: "Increment by (can be negative):";
     }
-    value-edit := DlgEdit {
+    value-edit := WinSpinInt {
         x: 175px;
         y: 94px;
         width: 120px;
         text <=> root.value-text;
-        input-type: InputType.decimal;
+        // nValue Maximum = 100000, Minimum = -100000.
+        min-value: -100000;
+        max-value: 100000;
     }
     } // dlg-keys
 }

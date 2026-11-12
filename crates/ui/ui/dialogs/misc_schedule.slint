@@ -96,6 +96,7 @@ export component ScheduleForm inherits Window {
             y: 110px;
             width: 36px;
             value <=> root.hours;
+            min-value: 0;
             max-value: 23;
             enabled: root.frequency == 4;
         }

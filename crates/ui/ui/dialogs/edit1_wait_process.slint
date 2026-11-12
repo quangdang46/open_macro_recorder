@@ -4,7 +4,8 @@
 // checkbox, timeout (0 = infinite).
 //
 // process-names is fed by the Rust side; `refresh-list` refills it.
-import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgEdit, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
+import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditWaitProcessForm inherits EditDialogBase {
     title-text: "By adding a WAIT FOR PROCESS statement you instruct the macro engine\nto wait for a particular process to appear or disappear.";
@@ -87,12 +88,13 @@ export component EditWaitProcessForm inherits EditDialogBase {
         y: 277px;
         text: "Wait timeout:";
     }
-    timeout-edit := DlgEdit {
+    timeout-edit := WinSpinInt {
         x: 95px;
         y: 275px;
         width: 120px;
         text <=> root.timeout-text;
-        input-type: InputType.decimal;
+        min-value: 0;
+        max-value: 1000000;
     }
     Text {
         x: 221px;
