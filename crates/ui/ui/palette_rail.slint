@@ -131,63 +131,78 @@ export component PaletteRail inherits Rectangle {
         clicked => { root.open-index = -1; }
     }
 
-    // Dropdown popup — children of the open submenu, anchored to the rail's
-    // right edge at the clicked button's y, clamped inside the window.
-    if root.open-index >= 0 : Rectangle {
-        x: root.width;
-        y: max(0px, min(root.open-y + flick.content-y,
-                       root.height - root.entries[root.open-index].menu-height * 1px));
-        width: root.entries[root.open-index].menu-width * 1px;
-        height: root.entries[root.open-index].menu-height * 1px;
-        background: #f0f0f0;
-        border-width: 1px;
-        border-color: #a0a0a0;
+    // Popup geometry for the hoisted `PalettePopup` in main_window.slint.
+    // The box itself cannot live here: PaletteRail is only 60px wide and
+    // the sibling CommandList (declared after it) would paint over a
+    // rail-local popup. The parent places the popup at body level instead.
+    out property <length> popup-y: max(0px, min(
+        root.open-y + flick.content-y,
+        root.height - root.entries[max(0, root.open-index)].menu-height * 1px));
+}
 
-        vbox-menu := VerticalLayout {
-            spacing: 0px;
+// Dropdown popup — children of the open rail submenu, anchored to the
+// rail's right edge. Rendered at MainWindow body level (above the command
+// list) so it is not covered by the list sibling.
+export component PalettePopup inherits Rectangle {
+    in property <PaletteEntry> entry;
+    // rail-local y of the popup's top edge (PaletteRail.popup-y).
+    in property <length> rail-y;
 
-            for child in root.entries[root.open-index].children : Rectangle {
-                // ToolStripMenuItem rows are 30px tall (24px image margin
-                // + padding); separators keep their 6px designer height.
-                height: child.kind == 1 ? 6px : 30px;
-                width: 100%;
+    callback insert-command(string);
+    callback dismiss();
 
-                if child.kind == 1 : Rectangle {
-                    x: 8px;
-                    y: (parent.height - 1px) / 2;
-                    width: parent.width - 16px;
-                    height: 1px;
-                    background: #a0a0a0;
+    x: 60px;
+    y: rail-y;
+    width: entry.menu-width * 1px;
+    height: entry.menu-height * 1px;
+    background: #f0f0f0;
+    border-width: 1px;
+    border-color: #a0a0a0;
+
+    vbox-menu := VerticalLayout {
+        spacing: 0px;
+
+        for child in entry.children : Rectangle {
+            // ToolStripMenuItem rows are 30px tall (24px image margin
+            // + padding); separators keep their 6px designer height.
+            height: child.kind == 1 ? 6px : 30px;
+            width: 100%;
+
+            if child.kind == 1 : Rectangle {
+                x: 8px;
+                y: (parent.height - 1px) / 2;
+                width: parent.width - 16px;
+                height: 1px;
+                background: #a0a0a0;
+            }
+
+            if child.kind != 1 : menu-btn := Rectangle {
+                background: menu-touch.has-hover ? #316ac5 : transparent;
+
+                // Dropdowns cloned from the menu items keep the
+                // ~34px image/check margin even though rail popups
+                // draw no icons.
+                Text {
+                    x: 34px;
+                    y: (parent.height - 12px) / 2;
+                    text: child.label;
+                    // WinForms dropdown highlight: white on #316ac5.
+                    color: menu-touch.has-hover ? #ffffff : #202020;
+                    font-size: 11px;
+                    overflow: elide;
+                    width: parent.width - 34px - 14px;
                 }
 
-                if child.kind != 1 : menu-btn := Rectangle {
-                    background: menu-touch.has-hover ? #316ac5 : transparent;
+                if child.tip != "" : Tooltip {
+                    text: @markdown("\{child.tip}");
+                }
 
-                    // Dropdowns cloned from the menu items keep the
-                    // ~34px image/check margin even though rail popups
-                    // draw no icons.
-                    Text {
-                        x: 34px;
-                        y: (parent.height - 12px) / 2;
-                        text: child.label;
-                        // WinForms dropdown highlight: white on #316ac5.
-                        color: menu-touch.has-hover ? #ffffff : #202020;
-                        font-size: 11px;
-                        overflow: elide;
-                        width: parent.width - 34px - 14px;
-                    }
-
-                    if child.tip != "" : Tooltip {
-                        text: @markdown("\{child.tip}");
-                    }
-
-                    menu-touch := TouchArea {
-                        width: 100%;
-                        height: 100%;
-                        clicked => {
-                            root.insert-command(child.action);
-                            root.open-index = -1;
-                        }
+                menu-touch := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => {
+                        root.insert-command(child.action);
+                        root.dismiss();
                     }
                 }
             }

@@ -16,7 +16,7 @@
 // the SAME action ids as `insert_spec.rs` (via `insert-command`), matching
 // the palette rail's dispatch keys.
 
-import { PaletteRail, PaletteEntry } from "palette_rail.slint";
+import { PaletteRail, PaletteEntry, PalettePopup } from "palette_rail.slint";
 import { DropDownMenu } from "menus.slint";
 import { CommandList, CommandRow } from "command_list.slint";
 import { ContextMenu, ContextMenuItem } from "context_menu.slint";
@@ -809,6 +809,28 @@ export component MainWindow inherits Window {
                     }
                 }
             }
+        }
+
+        // Click-catcher while a rail dropdown is open: any press outside
+        // the popup dismisses it (the press is consumed, like WinForms).
+        // Declared before PalettePopup so popup items still receive input.
+        if root.palette-open-index >= 0 : TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.palette-open-index = -1; }
+        }
+
+        // Palette rail dropdown popup: hoisted to body level (declared
+        // after `col`) so it paints above the CommandList — a rail-local
+        // child would be covered by the list sibling. x=60 is handled
+        // inside PalettePopup; y = menu+toolbar offset + rail-local popup-y.
+        if root.palette-open-index >= 0 : PalettePopup {
+            entry: root.palette-entries[root.palette-open-index];
+            rail-y: 35px
+                + (root.standard-toolbar-visible ? 39px : 0px)
+                + palette.popup-y;
+            insert-command(cmd) => { root.insert-command(cmd); }
+            dismiss => { root.palette-open-index = -1; }
         }
 
         // MenuStrip dropdown overlay (menuStrip1 popups): covers body
