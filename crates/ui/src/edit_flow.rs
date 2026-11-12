@@ -869,12 +869,14 @@ impl AppState {
         };
         match action.kind {
             // Undo of an add = UndoDeleteAt: remove the added commands.
-            // C# does NOT mark dirty here.
+            // C# `DeleteAt` no-ops unless `length <= Items.Count - index`
+            // (a shrunk list is left untouched, not truncated) and does
+            // NOT mark dirty.
             UndoActionKind::AddCommands => {
                 let count = Self::serialized_count(&action.commands_str);
-                if action.index < self.collection.len() && count > 0 {
-                    let end = (action.index + count).min(self.collection.len());
-                    self.collection.remove_range(action.index, end);
+                if count > 0 && action.index + count <= self.collection.len() {
+                    self.collection
+                        .remove_range(action.index, action.index + count);
                 }
             }
             // Undo of a delete = UndoBulkAdd: re-parse + insert at index.
@@ -901,9 +903,9 @@ impl AppState {
         match action.kind {
             UndoActionKind::DeleteCommands => {
                 let count = Self::serialized_count(&action.commands_str);
-                if action.index < self.collection.len() && count > 0 {
-                    let end = (action.index + count).min(self.collection.len());
-                    self.collection.remove_range(action.index, end);
+                if count > 0 && action.index + count <= self.collection.len() {
+                    self.collection
+                        .remove_range(action.index, action.index + count);
                 }
             }
             UndoActionKind::AddCommands => {
