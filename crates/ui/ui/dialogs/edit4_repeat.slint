@@ -35,7 +35,7 @@ export component EditRepeatForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     WinSpinInt {
         x: 167px;
-        y: 130px;
+        y: 98px;
         width: 120px;
         value <=> root.repeat-count;
         min-value: 0;
@@ -46,14 +46,14 @@ export component EditRepeatForm inherits EditDialogBase {
     // rbNumber (12,98), rbPrompt (12,125), rbClipboard (12,152), rbRandom (12,179).
     DlgRadioButton {
         x: 12px;
-        y: 130px;
+        y: 98px;
         text: "Number of times to repeat:";
         checked: root.repeat-mode == 0;
         clicked => { root.repeat-mode = 0; }
     }
     DlgRadioButton {
         x: 12px;
-        y: 157px;
+        y: 125px;
         text: "Prompt the user for how many times to repeat";
         checked: root.repeat-mode == 1;
         clicked => { root.repeat-mode = 1; }
@@ -61,7 +61,7 @@ export component EditRepeatForm inherits EditDialogBase {
     // tbPromptText (255,124,187x20) — enabled only in prompt mode.
     DlgEdit {
         x: 255px;
-        y: 156px;
+        y: 124px;
         width: 187px;
         height: 20px;
         text <=> root.prompt-text;
@@ -69,14 +69,14 @@ export component EditRepeatForm inherits EditDialogBase {
     }
     DlgRadioButton {
         x: 12px;
-        y: 184px;
+        y: 152px;
         text: "Use the number from clipboard (should be numeric)";
         checked: root.repeat-mode == 2;
         clicked => { root.repeat-mode = 2; }
     }
     DlgRadioButton {
         x: 12px;
-        y: 211px;
+        y: 179px;
         text: "Repeat random number of times between 0 and ";
         checked: root.repeat-mode == 3;
         clicked => { root.repeat-mode = 3; }
@@ -85,7 +85,7 @@ export component EditRepeatForm inherits EditDialogBase {
     // designer leaves Maximum at the NumericUpDown default (100).
     WinSpinInt {
         x: 270px;
-        y: 211px;
+        y: 179px;
         width: 43px;
         value <=> root.random-upper-limit;
         min-value: 0;

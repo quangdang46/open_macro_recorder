@@ -28,14 +28,14 @@ export component EditCloseWindowForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
-        y: 150px;
+        y: 118px;
         text: "Window title:";
     }
 
     // label2 wildcard NOTE @83,139 (ControlDarkDark, 2 lines)
     Text {
         x: 83px;
-        y: 171px;
+        y: 139px;
         width: 326px;
         height: 26px;
         text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
@@ -45,7 +45,7 @@ export component EditCloseWindowForm inherits EditDialogBase {
     // cbTreatAsRegex @86,238
     regex-cb := DlgCheckBox {
         x: 86px;
-        y: 270px;
+        y: 238px;
         text: "Treat the above as a Regular Expression (for advanced users)";
         checked <=> root.treat-as-regex;
     }
@@ -53,7 +53,7 @@ export component EditCloseWindowForm inherits EditDialogBase {
     // btnRefresh "refresh" @417,113 75x23
     DlgButton {
         x: 417px;
-        y: 145px;
+        y: 113px;
         width: 75px;
         height: 23px;
         text: "refresh";
@@ -63,7 +63,7 @@ export component EditCloseWindowForm inherits EditDialogBase {
     // cmbWindows @86,115 324x21 — declared last so the dropdown overlays.
     windows-combo := EditableCombo {
         x: 86px;
-        y: 147px;
+        y: 115px;
         width: 324px;
         values: root.window-titles;
         text <=> root.window-title-text;

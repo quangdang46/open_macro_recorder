@@ -1125,6 +1125,19 @@ pub fn open_edit_mouse(
             }
         });
     }
+    {
+        // Native window close (traffic-light X / WM_CLOSE) — C#'s
+        // non-client close yielded DialogResult.Cancel; route it
+        // through the same finish path.
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.window().on_close_requested(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
     crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
@@ -1174,6 +1187,19 @@ pub fn open_edit_keyboard(
             if weak.upgrade().is_some() {
                 finish_dialog(&weak, &session, DialogOutcome::Cancelled);
             }
+        });
+    }
+    {
+        // Native window close (traffic-light X / WM_CLOSE) — C#'s
+        // non-client close yielded DialogResult.Cancel; route it
+        // through the same finish path.
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.window().on_close_requested(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+            slint::CloseRequestResponse::HideWindow
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1242,6 +1268,19 @@ pub fn open_edit_delay(
             }
         });
     }
+    {
+        // Native window close (traffic-light X / WM_CLOSE) — C#'s
+        // non-client close yielded DialogResult.Cancel; route it
+        // through the same finish path.
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.window().on_close_requested(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
     crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
@@ -1306,6 +1345,19 @@ pub fn open_edit_wait_for_window(
             }
         });
     }
+    {
+        // Native window close (traffic-light X / WM_CLOSE) — C#'s
+        // non-client close yielded DialogResult.Cancel; route it
+        // through the same finish path.
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.window().on_close_requested(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
     crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
@@ -1355,6 +1407,19 @@ pub fn open_edit_wait_for_user(
             if weak.upgrade().is_some() {
                 finish_dialog(&weak, &session, DialogOutcome::Cancelled);
             }
+        });
+    }
+    {
+        // Native window close (traffic-light X / WM_CLOSE) — C#'s
+        // non-client close yielded DialogResult.Cancel; route it
+        // through the same finish path.
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.window().on_close_requested(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+            slint::CloseRequestResponse::HideWindow
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1418,6 +1483,19 @@ pub fn open_edit_wait_process(
             if weak.upgrade().is_some() {
                 finish_dialog(&weak, &session, DialogOutcome::Cancelled);
             }
+        });
+    }
+    {
+        // Native window close (traffic-light X / WM_CLOSE) — C#'s
+        // non-client close yielded DialogResult.Cancel; route it
+        // through the same finish path.
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.window().on_close_requested(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+            }
+            slint::CloseRequestResponse::HideWindow
         });
     }
     crate::dialog_shell::show_centered(&form)?;

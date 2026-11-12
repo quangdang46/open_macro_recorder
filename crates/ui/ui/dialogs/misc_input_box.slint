@@ -2,14 +2,15 @@
 // OK/Cancel. OK/CANCEL order and default text match the original.
 
 import { DialogKeyScope, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
-import { DialogCaption } from "../dialog_caption.slint";
 
 export component InputBoxForm inherits Window {
-    // Borderless + drawn Windows caption (see dialog_caption.slint);
-    // height = 130 client + 32 caption.
-    no-frame: true;
-    width: 380px;
-    height: 162px;
+    // Native OS window chrome; size = C# ClientSize 380x130.
+    preferred-width: 380px;
+    preferred-height: 130px;
+    min-width: 380px;
+    max-width: 380px;
+    min-height: 130px;
+    max-height: 130px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -24,27 +25,12 @@ export component InputBoxForm inherits Window {
     callback ok();
     callback cancelled();
 
-    caption := DialogCaption {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 32px;
-        title-text: root.title;
-        closed => { root.cancelled(); }
-    }
-    WindowMoveArea {
-        x: 0px;
-        y: 0px;
-        width: parent.width - 46px;
-        height: 32px;
-    }
-
     // lblPrompt at (12,12).
     dlg-keys := DialogKeyScope {
         x: 0px;
-        y: 32px;
+        y: 0px;
         width: 100%;
-        height: parent.height - 32px;
+        height: parent.height;
         ok => { root.ok(); }
         cancel => { root.cancelled(); }
     Text {

@@ -47,7 +47,7 @@ export component EditIfImageForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 168px;
-        y: 169px;
+        y: 137px;
         width: 265px;
         height: 26px;
         text: "Be careful, selecting large images affects performance. Recommended size is 50x50 or less.";
@@ -57,7 +57,7 @@ export component EditIfImageForm inherits EditDialogBase {
     // label2 @252,75 (ControlDarkDark, AutoSize 224x26)
     Text {
         x: 252px;
-        y: 107px;
+        y: 75px;
         width: 224px;
         height: 26px;
         text: "Click \"capture\" then press and hold left\nmouse button to select an area on the screen.";
@@ -67,7 +67,7 @@ export component EditIfImageForm inherits EditDialogBase {
     // label1 "Image to search for:" @12,59
     Text {
         x: 12px;
-        y: 91px;
+        y: 59px;
         text: "Image to search for:";
     }
 
@@ -75,7 +75,7 @@ export component EditIfImageForm inherits EditDialogBase {
     // the Image child only renders when a bitmap was captured.
     Rectangle {
         x: 15px;
-        y: 107px;
+        y: 75px;
         width: 150px;
         height: 88px;
         border-width: 1px;
@@ -93,7 +93,7 @@ export component EditIfImageForm inherits EditDialogBase {
     // btnCapture "Capture..." @171,75 75x23
     DlgButton {
         x: 171px;
-        y: 107px;
+        y: 75px;
         width: 75px;
         height: 23px;
         text: "Capture...";
@@ -103,7 +103,7 @@ export component EditIfImageForm inherits EditDialogBase {
     // numSimilarity @15,169 39x20 + label4 @60,171
     sim-edit := WinSpinInt {
         x: 15px;
-        y: 201px;
+        y: 169px;
         width: 39px;
         text <=> root.similarity-text;
         // numSimilarity leaves Maximum at the NumericUpDown default (100).
@@ -112,14 +112,14 @@ export component EditIfImageForm inherits EditDialogBase {
     }
     Text {
         x: 60px;
-        y: 203px;
+        y: 171px;
         text: "Similarity coefficient (\"0\" means \"identical\", and is recommended)";
     }
 
     // cbPositionMouseOnImg @15,195 "Position mouse on the image if image is found"
     pos-cb := DlgCheckBox {
         x: 15px;
-        y: 227px;
+        y: 195px;
         text: "Position mouse on the image if image is found";
         checked <=> root.position-mouse;
     }
@@ -127,7 +127,7 @@ export component EditIfImageForm inherits EditDialogBase {
     // cbNOTFound @15,218 "Test if image is NOT found on the screen"
     not-cb := DlgCheckBox {
         x: 15px;
-        y: 250px;
+        y: 218px;
         text: "Test if image is NOT found on the screen";
         checked <=> root.not-found;
     }
@@ -136,14 +136,14 @@ export component EditIfImageForm inherits EditDialogBase {
     // rbSpecific @15,264 "Search specific region:"
     rb-all := DlgRadioButton {
         x: 15px;
-        y: 273px;
+        y: 241px;
         text: "Search the whole screen";
         checked: root.region-index == 0;
         clicked => { root.region-index = 0; }
     }
     rb-specific := DlgRadioButton {
         x: 15px;
-        y: 296px;
+        y: 264px;
         text: "Search specific region:";
         checked: root.region-index == 1;
         clicked => { root.region-index = 1; }
@@ -157,12 +157,12 @@ export component EditIfImageForm inherits EditDialogBase {
     // tbHeight @296,286; btnCaptureRect @358,283. All boxes 39x20.
     Text {
         x: 12px;
-        y: 320px;
+        y: 288px;
         text: "Top:";
     }
     left-edit := WinSpinInt {
         x: 44px;
-        y: 318px;
+        y: 286px;
         width: 39px;
         text <=> root.left-text;
         min-value: 0;
@@ -171,12 +171,12 @@ export component EditIfImageForm inherits EditDialogBase {
     }
     Text {
         x: 89px;
-        y: 320px;
+        y: 288px;
         text: "Left:";
     }
     top-edit := WinSpinInt {
         x: 120px;
-        y: 318px;
+        y: 286px;
         width: 39px;
         text <=> root.top-text;
         min-value: 0;
@@ -185,12 +185,12 @@ export component EditIfImageForm inherits EditDialogBase {
     }
     Text {
         x: 165px;
-        y: 320px;
+        y: 288px;
         text: "Width:";
     }
     w-edit := WinSpinInt {
         x: 206px;
-        y: 318px;
+        y: 286px;
         width: 39px;
         text <=> root.width-text;
         min-value: 0;
@@ -199,12 +199,12 @@ export component EditIfImageForm inherits EditDialogBase {
     }
     Text {
         x: 251px;
-        y: 320px;
+        y: 288px;
         text: "Height:";
     }
     h-edit := WinSpinInt {
         x: 296px;
-        y: 318px;
+        y: 286px;
         width: 39px;
         text <=> root.height-text;
         min-value: 0;
@@ -213,7 +213,7 @@ export component EditIfImageForm inherits EditDialogBase {
     }
     DlgButton {
         x: 358px;
-        y: 315px;
+        y: 283px;
         width: 75px;
         height: 23px;
         text: "Capture...";

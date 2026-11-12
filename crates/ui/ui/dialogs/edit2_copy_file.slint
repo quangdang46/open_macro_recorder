@@ -27,18 +27,18 @@ export component EditCopyFileForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
-        y: 127px;
+        y: 95px;
         text: "From:";
     }
     from-edit := DlgEdit {
         x: 12px;
-        y: 143px;
+        y: 111px;
         width: 399px;
         text <=> root.from-text;
     }
     DlgButton {
         x: 417px;
-        y: 141px;
+        y: 109px;
         width: 75px;
         height: 23px;
         text: "browse...";
@@ -48,18 +48,18 @@ export component EditCopyFileForm inherits EditDialogBase {
     // label2 "To:" @12,158 + txPathTo @12,174 399x20 + btnBrowseTo @417,172
     Text {
         x: 12px;
-        y: 190px;
+        y: 158px;
         text: "To:";
     }
     to-edit := DlgEdit {
         x: 12px;
-        y: 206px;
+        y: 174px;
         width: 399px;
         text <=> root.to-text;
     }
     DlgButton {
         x: 417px;
-        y: 204px;
+        y: 172px;
         width: 75px;
         height: 23px;
         text: "browse...";

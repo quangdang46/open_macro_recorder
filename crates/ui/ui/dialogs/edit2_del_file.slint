@@ -25,18 +25,18 @@ export component EditDelFileForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
-        y: 145px;
+        y: 113px;
         text: "File path:";
     }
     path-edit := DlgEdit {
         x: 12px;
-        y: 161px;
+        y: 129px;
         width: 399px;
         text <=> root.path-text;
     }
     DlgButton {
         x: 417px;
-        y: 159px;
+        y: 127px;
         width: 75px;
         height: 23px;
         text: "browse...";

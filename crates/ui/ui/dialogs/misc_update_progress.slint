@@ -1,13 +1,17 @@
 // UpdateProgress — port of EditForms/UpdateProgress.cs (284x101 client).
 // Modeless progress caption while the updater downloads.
-// C# `ControlBox = false` + `FormBorderStyle = FixedSingle`: a caption
-// with the title text but NO min/max/close buttons — drawn here as a
-// plain white bar (no DialogCaption, which always renders a close X).
+// C# `ControlBox = false` + `FormBorderStyle = FixedSingle`: no caption
+// buttons in the original; native macOS chrome still shows traffic
+// lights (closest available).
 
 export component UpdateProgressForm inherits Window {
-    no-frame: true;
-    width: 284px;
-    height: 133px;
+    // Native OS window chrome; size = C# ClientSize 284x101.
+    preferred-width: 284px;
+    preferred-height: 101px;
+    min-width: 284px;
+    max-width: 284px;
+    min-height: 101px;
+    max-height: 101px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -17,39 +21,9 @@ export component UpdateProgressForm inherits Window {
     // expressible here).
     in-out property <string> status-text: "Downloading, please wait...";
 
-    // ControlBox=false caption: white 32px bar, title text only.
-    Rectangle {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 32px;
-        background: #ffffff;
-        Text {
-            x: 8px;
-            y: (parent.height - 14px) / 2;
-            text: root.title;
-            color: #1b1b1b;
-            font-family: "Segoe UI";
-            font-size: 12px;
-        }
-        Rectangle {
-            y: parent.height - 1px;
-            width: 100%;
-            height: 1px;
-            background: #e5e5e5;
-        }
-    }
-    // Caption drag — same native poll as DialogCaption dialogs.
-    WindowMoveArea {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 32px;
-    }
-
     Text {
         x: 73px;
-        y: 73px;
+        y: 41px;
         text: root.status-text;
         color: #000000;
     }

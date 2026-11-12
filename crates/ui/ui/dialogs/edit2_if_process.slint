@@ -33,14 +33,14 @@ export component EditIfProcessForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
-        y: 178px;
+        y: 146px;
         text: "Process name:";
     }
 
     // label2 wildcard NOTE @92,167 (ControlDarkDark, 2 lines)
     Text {
         x: 92px;
-        y: 199px;
+        y: 167px;
         width: 326px;
         height: 26px;
         text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
@@ -50,7 +50,7 @@ export component EditIfProcessForm inherits EditDialogBase {
     // cbTreatAsRegex @95,218
     regex-cb := DlgCheckBox {
         x: 95px;
-        y: 250px;
+        y: 218px;
         text: "Treat the above as a Regular Expression (for advanced users)";
         checked <=> root.treat-as-regex;
     }
@@ -58,7 +58,7 @@ export component EditIfProcessForm inherits EditDialogBase {
     // btnRefresh "refresh" @417,141 75x23
     DlgButton {
         x: 417px;
-        y: 173px;
+        y: 141px;
         width: 75px;
         height: 23px;
         text: "refresh";
@@ -68,7 +68,7 @@ export component EditIfProcessForm inherits EditDialogBase {
     // cmbProcesses @95,143 316x21 — declared last so the dropdown overlays.
     processes-combo := EditableCombo {
         x: 95px;
-        y: 175px;
+        y: 143px;
         width: 316px;
         values: root.process-names;
         text <=> root.process-name-text;

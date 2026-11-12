@@ -32,14 +32,14 @@ export component EditIfWindowExistsForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 13px;
-        y: 169px;
+        y: 137px;
         text: "Window title:";
     }
 
     // label2 wildcard NOTE @84,158 (ControlDarkDark, 2 lines)
     Text {
         x: 84px;
-        y: 190px;
+        y: 158px;
         width: 326px;
         height: 26px;
         text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
@@ -49,7 +49,7 @@ export component EditIfWindowExistsForm inherits EditDialogBase {
     // cbTreatAsRegex @87,222
     regex-cb := DlgCheckBox {
         x: 87px;
-        y: 254px;
+        y: 222px;
         text: "Treat the above as a Regular Expression (for advanced users)";
         checked <=> root.treat-as-regex;
     }
@@ -57,7 +57,7 @@ export component EditIfWindowExistsForm inherits EditDialogBase {
     // btnRefresh "refresh" @417,132 75x22 (C# height 22)
     DlgButton {
         x: 417px;
-        y: 164px;
+        y: 132px;
         width: 75px;
         height: 22px;
         text: "refresh";
@@ -67,7 +67,7 @@ export component EditIfWindowExistsForm inherits EditDialogBase {
     // cmbWindows @87,134 324x21 — declared last so the dropdown overlays.
     windows-combo := EditableCombo {
         x: 87px;
-        y: 166px;
+        y: 134px;
         width: 324px;
         values: root.window-titles;
         text <=> root.window-title-text;

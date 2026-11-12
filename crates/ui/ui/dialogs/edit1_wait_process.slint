@@ -33,7 +33,7 @@ export component EditWaitProcessForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     grp := GroupBoxPanel {
         x: 16px;
-        y: 87px;
+        y: 55px;
         width: 476px;
         height: 92px;
         title: "Wait type";
@@ -59,14 +59,14 @@ export component EditWaitProcessForm inherits EditDialogBase {
     // label1 "Process name:" @12,169
     Text {
         x: 12px;
-        y: 201px;
+        y: 169px;
         text: "Process name:";
     }
 
     // label2 wildcard NOTE @92,190 (ControlDarkDark, 2 lines)
     Text {
         x: 92px;
-        y: 222px;
+        y: 190px;
         width: 326px;
         height: 26px;
         text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
@@ -76,7 +76,7 @@ export component EditWaitProcessForm inherits EditDialogBase {
     // cbTreatAsRegex @95,235
     regex-cb := DlgCheckBox {
         x: 95px;
-        y: 267px;
+        y: 235px;
         text: "Treat the above as a Regular Expression (for advanced users)";
         checked <=> root.treat-as-regex;
     }
@@ -85,12 +85,12 @@ export component EditWaitProcessForm inherits EditDialogBase {
     // + label4 "(milliseconds, 0 - infinite)" @221,277
     Text {
         x: 13px;
-        y: 309px;
+        y: 277px;
         text: "Wait timeout:";
     }
     timeout-edit := WinSpinInt {
         x: 95px;
-        y: 307px;
+        y: 275px;
         width: 120px;
         text <=> root.timeout-text;
         min-value: 0;
@@ -98,14 +98,14 @@ export component EditWaitProcessForm inherits EditDialogBase {
     }
     Text {
         x: 221px;
-        y: 309px;
+        y: 277px;
         text: "(milliseconds, 0 - infinite)";
     }
 
     // btnRefresh "refresh" @417,164 75x23
     DlgButton {
         x: 417px;
-        y: 196px;
+        y: 164px;
         width: 75px;
         height: 23px;
         text: "refresh";
@@ -115,7 +115,7 @@ export component EditWaitProcessForm inherits EditDialogBase {
     // cmbProcesses @95,166 316x21 — declared last so the dropdown overlays.
     processes-combo := EditableCombo {
         x: 95px;
-        y: 198px;
+        y: 166px;
         width: 316px;
         values: root.process-names;
         text <=> root.process-name-text;

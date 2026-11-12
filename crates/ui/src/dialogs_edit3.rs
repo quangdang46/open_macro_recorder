@@ -1286,6 +1286,19 @@ pub fn open_edit_find_pixel(
             }
         });
     }
+    {
+        // Native window close (traffic-light X / WM_CLOSE) — C#'s
+        // non-client close yielded DialogResult.Cancel; route it
+        // through the same finish path.
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.window().on_close_requested(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
     crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
@@ -1403,6 +1416,19 @@ pub fn open_edit_if_pixel_found(
             }
         });
     }
+    {
+        // Native window close (traffic-light X / WM_CLOSE) — C#'s
+        // non-client close yielded DialogResult.Cancel; route it
+        // through the same finish path.
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.window().on_close_requested(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
     crate::dialog_shell::show_centered(&form)?;
     Ok(())
 }
@@ -1494,6 +1520,19 @@ pub fn open_edit_if_pixel(
             }) {
                 eprintln!("openrecorder: cannot open color picker: {e}");
             }
+        });
+    }
+    {
+        // Native window close (traffic-light X / WM_CLOSE) — C#'s
+        // non-client close yielded DialogResult.Cancel; route it
+        // through the same finish path.
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.window().on_close_requested(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+            }
+            slint::CloseRequestResponse::HideWindow
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1598,6 +1637,19 @@ pub fn open_edit_find_image(
             }) {
                 eprintln!("openrecorder: cannot open region capture: {e}");
             }
+        });
+    }
+    {
+        // Native window close (traffic-light X / WM_CLOSE) — C#'s
+        // non-client close yielded DialogResult.Cancel; route it
+        // through the same finish path.
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.window().on_close_requested(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+            }
+            slint::CloseRequestResponse::HideWindow
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1724,6 +1776,19 @@ pub fn open_edit_if_image(
             }) {
                 eprintln!("openrecorder: cannot open region capture: {e}");
             }
+        });
+    }
+    {
+        // Native window close (traffic-light X / WM_CLOSE) — C#'s
+        // non-client close yielded DialogResult.Cancel; route it
+        // through the same finish path.
+        let weak = form.as_weak();
+        let session = session.clone();
+        form.window().on_close_requested(move || {
+            if weak.upgrade().is_some() {
+                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+            }
+            slint::CloseRequestResponse::HideWindow
         });
     }
     crate::dialog_shell::show_centered(&form)?;

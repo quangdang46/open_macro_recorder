@@ -729,22 +729,20 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, fixed_size: bool) -> bool {
 #[cfg(target_os = "macos")]
 fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, fixed_size: bool) -> bool {
     use objc2_app_kit::{
-        NSModalPanelWindowLevel, NSView, NSWindowStyleMask,
+        NSModalPanelWindowLevel, NSView,
     };
     unsafe {
         let view = &*(ns_view as *const NSView);
         let Some(window) = view.window() else {
             return false;
         };
-        if fixed_size {
-            // FixedDialog & friends: MinimizeBox/MaximizeBox=false and a
-            // non-sizable border. `styleMask` keeps Titled|Closable and
-            // drops Resizable (green zoom) + Miniaturizable (yellow
-            // minimize).
-            let mask = window.styleMask()
-                & !(NSWindowStyleMask::Resizable | NSWindowStyleMask::Miniaturizable);
-            window.setStyleMask(mask);
-        }
+        // macOS keeps the full traffic-light set even for FixedDialog
+        // forms: the reference app under Wine-on-macOS renders all
+        // three buttons on every window, and the .slint min==max size
+        // locks make zoom/resize no-ops anyway. (`fixed_size` still
+        // strips the buttons on Windows where C# FixedDialog truly has
+        // no min/max chrome.)
+        let _ = fixed_size;
         window.setLevel(NSModalPanelWindowLevel);
         // `makeKeyAndOrderFront:` both raises and makes the dialog the
         // key window — required for key events (Esc/Enter) to reach the
@@ -1051,132 +1049,6 @@ fn hide_anchor_appkit(ns_view: *mut core::ffi::c_void) -> bool {
         window.orderOut(None);
     }
     true
-}
-
-// ---------- Caption maximize geometry (shared main window + sizable dialogs) ----------
-
-/// Apply the manual-maximize work-area rect. On macOS we go through
-/// `NSWindow.setFrame` directly: `slint::Window::set_size` lost the
-/// request for this borderless window and AppKit move/resize
-/// notifications keep winit/Slint bookkeeping in sync. Elsewhere the
-/// normal position/size calls are enough.
-#[cfg(target_os = "macos")]
-pub fn apply_max_rect(w: &slint::Window, x: f32, y: f32, pw: f32, ph: f32) {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::NSScreen;
-    let Some(nswin) = ns_window_of(w) else { return };
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    let screens = NSScreen::screens(mtm);
-    if screens.count() == 0 {
-        return;
-    }
-    // `x/y/w/h` are logical points in top-left-origin space; AppKit
-    // frames are bottom-left origin relative to the primary screen.
-    let primary_h = screens.objectAtIndex(0).frame().size.height as f32;
-    let cocoa_y = primary_h as f64 - (y as f64 + ph as f64);
-    let frame = objc2_foundation::NSRect::new(
-        objc2_foundation::NSPoint::new(x as f64, cocoa_y),
-        objc2_foundation::NSSize::new(pw as f64, ph as f64),
-    );
-    nswin.setFrame_display(frame, true);
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn apply_max_rect(w: &slint::Window, x: f32, y: f32, pw: f32, ph: f32) {
-    let sf = w.scale_factor();
-    w.set_position(slint::PhysicalPosition::new(
-        (x * sf) as i32,
-        (y * sf) as i32,
-    ));
-    w.set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
-        pw, ph,
-    )));
-}
-
-/// Resolve the backing `NSWindow` for native frame control.
-#[cfg(target_os = "macos")]
-fn ns_window_of(
-    w: &slint::Window,
-) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let handle = w.window_handle();
-    let Ok(h) = handle.window_handle() else {
-        return None;
-    };
-    if let RawWindowHandle::AppKit(a) = h.as_raw() {
-        // SAFETY: winit guarantees `ns_view` is a live NSView for the
-        // lifetime of the window handle.
-        let view = unsafe { &*(a.ns_view.as_ptr() as *const objc2_app_kit::NSView) };
-        view.window()
-    } else {
-        None
-    }
-}
-
-/// `NSScreen.visibleFrame` (menu bar / dock excluded) of the display
-/// containing the window center, in logical top-left-origin coords —
-/// the target rect for a Windows-style maximize. Returns `None` off
-/// macOS or when AppKit is unavailable.
-#[cfg(target_os = "macos")]
-fn work_area_logical(w: &slint::Window) -> Option<(f32, f32, f32, f32)> {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::NSScreen;
-    let mtm = MainThreadMarker::new()?;
-    let pos = w.position();
-    let size = w.size();
-    let sf = w.scale_factor();
-    let cx = pos.x as f32 / sf + size.width as f32 / sf / 2.0;
-    let cy = pos.y as f32 / sf + size.height as f32 / sf / 2.0;
-    let screens = NSScreen::screens(mtm);
-    let n = screens.count();
-    if n == 0 {
-        return None;
-    }
-    // Cocoa y is bottom-left origin relative to the primary display;
-    // index 0 of `NSScreen.screens` is the primary (menu bar) screen.
-    let primary_h = screens.objectAtIndex(0).frame().size.height;
-    for i in 0..n {
-        let s = screens.objectAtIndex(i);
-        let vf = s.visibleFrame();
-        let top = primary_h - vf.origin.y - vf.size.height;
-        let (x0, y0) = (vf.origin.x, top);
-        let (x1, y1) = (x0 + vf.size.width, y0 + vf.size.height);
-        if cx >= x0 as f32 && cx < x1 as f32 && cy >= y0 as f32 && cy < y1 as f32
-        {
-            return Some((
-                x0 as f32,
-                y0 as f32,
-                vf.size.width as f32,
-                vf.size.height as f32,
-            ));
-        }
-    }
-    None
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn work_area_logical(_w: &slint::Window) -> Option<(f32, f32, f32, f32)> {
-    None
-}
-
-/// Work-area rect `(x, y, w, h)` in logical top-left-origin coords for
-/// the caption maximize target — the display containing the window
-/// center on macOS, the primary-monitor work area on Windows.
-pub fn caption_work_area(w: &slint::Window) -> Option<(f32, f32, f32, f32)> {
-    #[cfg(target_os = "macos")]
-    {
-        work_area_logical(w)
-    }
-    #[cfg(windows)]
-    {
-        let _ = w;
-        primary_working_area().map(|(l, t, ww, hh)| (l as f32, t as f32, ww as f32, hh as f32))
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let _ = w;
-        None
-    }
 }
 
 #[cfg(test)]

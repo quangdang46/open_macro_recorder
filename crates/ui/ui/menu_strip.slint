@@ -720,11 +720,11 @@ export component MenuStrip inherits Rectangle {
 /// whole menu on any outside press; each `if` instantiates the open
 /// menu's `MenuDropPanel` anchored under its title.
 export component MenuDropOverlay inherits Rectangle {
-    // Covers body below the menu strip (32px caption + 35px strip = 67px
-    // in main_window.slint) — the strip itself stays interactive.
-    // `height: 100%` overflows the parent's bottom by the same amount;
-    // that region is outside the window and never receives events.
-    y: 67px;
+    // Covers body below the 35px menu strip — the strip itself stays
+    // interactive. `height: 100%` overflows the parent's bottom by the
+    // same amount; that region is outside the window and never
+    // receives events.
+    y: 35px;
     height: 100%;
     width: 100%;
 

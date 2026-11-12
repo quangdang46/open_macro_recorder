@@ -25,14 +25,15 @@
 
 import { DialogKeyScope, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
 import { HotkeyControl } from "../../src/hotkey_control.slint";
-import { DialogCaption } from "../dialog_caption.slint";
 
 export component LauncherSettingsForm inherits Window {
-    // Borderless + drawn Windows caption (see dialog_caption.slint);
-    // height = 270 client + 32 caption.
-    no-frame: true;
-    width: 306px;
-    height: 302px;
+    // Native OS window chrome; size = C# ClientSize 306x270.
+    preferred-width: 306px;
+    preferred-height: 270px;
+    min-width: 306px;
+    max-width: 306px;
+    min-height: 270px;
+    max-height: 270px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -49,27 +50,12 @@ export component LauncherSettingsForm inherits Window {
     callback ok();      // btnOk -> Rust persists all five values
     callback cancel();  // btnCancel
 
-    caption := DialogCaption {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 32px;
-        title-text: root.title;
-        closed => { root.cancel(); }
-    }
-    WindowMoveArea {
-        x: 0px;
-        y: 0px;
-        width: parent.width - 46px;
-        height: 32px;
-    }
-
     // cbAutoStart @12,35 — "Auto start Macro Launcher with Windows"
     dlg-keys := DialogKeyScope {
         x: 0px;
-        y: 32px;
+        y: 0px;
         width: 100%;
-        height: parent.height - 32px;
+        height: parent.height;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
     DlgCheckBox {

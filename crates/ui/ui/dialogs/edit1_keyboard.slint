@@ -31,14 +31,14 @@ export component EditKeyboardForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 80px;
-        y: 163px;
+        y: 131px;
         text: "Keyboard event type:";
     }
 
     // cmbEventType @194,128 173x21
     event-combo := EditableCombo {
         x: 194px;
-        y: 160px;
+        y: 128px;
         width: 173px;
         values: ["KeyUp", "KeyDown", "KeyPress"];
         text <=> root.event-text;
@@ -48,14 +48,14 @@ export component EditKeyboardForm inherits EditDialogBase {
     // label2 "Key:" @160,159
     Text {
         x: 160px;
-        y: 191px;
+        y: 159px;
         text: "Key:";
     }
 
     // cmbKeys @194,156 121x21 — 112 items verbatim (index 0 = keycode entry)
     keys-combo := EditableCombo {
         x: 194px;
-        y: 188px;
+        y: 156px;
         width: 121px;
         values: [
             "key by keycode...", "Back", "Tab", "Clear", "Enter",
@@ -85,7 +85,7 @@ export component EditKeyboardForm inherits EditDialogBase {
     // textKeyCode @322,157 45x20 — enabled only for "key by keycode..." (idx 0)
     keycode-edit := WinSpinInt {
         x: 322px;
-        y: 189px;
+        y: 157px;
         width: 45px;
         text <=> root.keycode-text;
         // textKeyCode Maximum = 1000, Minimum = 0 (defaults otherwise).

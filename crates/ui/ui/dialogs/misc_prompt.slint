@@ -4,14 +4,15 @@
 
 import { DialogKeyScope, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
 import { WinSpinInt } from "misc_widgets.slint";
-import { DialogCaption } from "../dialog_caption.slint";
 
 export component PromptForm inherits Window {
-    // Borderless + drawn Windows caption (see dialog_caption.slint);
-    // height = 120 client + 32 caption.
-    no-frame: true;
-    width: 292px;
-    height: 152px;
+    // Native OS window chrome; size = C# ClientSize 292x120.
+    preferred-width: 292px;
+    preferred-height: 120px;
+    min-width: 292px;
+    max-width: 292px;
+    min-height: 120px;
+    max-height: 120px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -36,27 +37,12 @@ export component PromptForm inherits Window {
     // value. `dismissed` hides only; it must NOT fire `ok`.
     callback dismissed();
 
-    caption := DialogCaption {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 32px;
-        title-text: root.title;
-        closed => { root.dismissed(); }
-    }
-    WindowMoveArea {
-        x: 0px;
-        y: 0px;
-        width: parent.width - 46px;
-        height: 32px;
-    }
-
     // lblPrompt at (12,14).
     dlg-keys := DialogKeyScope {
         x: 0px;
-        y: 32px;
+        y: 0px;
         width: 100%;
-        height: parent.height - 32px;
+        height: parent.height;
         ok => { root.ok(); }
         enter-commits: !(root.mode == 2 && text-edit.input-has-focus);
     Text {

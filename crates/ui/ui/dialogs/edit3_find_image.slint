@@ -43,7 +43,7 @@ export component EditFindImageForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     Text {
         x: 12px;
-        y: 93px;
+        y: 61px;
         text: "Image to search for:";
     }
 
@@ -51,7 +51,7 @@ export component EditFindImageForm inherits EditDialogBase {
     // the Image child only renders when a bitmap was captured.
     Rectangle {
         x: 15px;
-        y: 109px;
+        y: 77px;
         width: 150px;
         height: 88px;
         border-width: 1px;
@@ -69,7 +69,7 @@ export component EditFindImageForm inherits EditDialogBase {
     // btnCapture "Capture..." @171,77 75x23
     DlgButton {
         x: 171px;
-        y: 109px;
+        y: 77px;
         width: 75px;
         height: 23px;
         text: "Capture...";
@@ -79,7 +79,7 @@ export component EditFindImageForm inherits EditDialogBase {
     // label2 @252,77 (ControlDarkDark, AutoSize 224x26)
     Text {
         x: 252px;
-        y: 109px;
+        y: 77px;
         width: 224px;
         height: 26px;
         text: "Click \"capture\" then press and hold left\nmouse button to select an area on the screen.";
@@ -89,7 +89,7 @@ export component EditFindImageForm inherits EditDialogBase {
     // numSimilarity @15,181 39x20 + label4 @60,183
     sim-edit := WinSpinInt {
         x: 15px;
-        y: 213px;
+        y: 181px;
         width: 39px;
         text <=> root.similarity-text;
         // numSimilarity leaves Maximum at the NumericUpDown default (100).
@@ -98,28 +98,28 @@ export component EditFindImageForm inherits EditDialogBase {
     }
     Text {
         x: 60px;
-        y: 215px;
+        y: 183px;
         text: "Similarity coefficient (\"0\" means \"identical\", and is recommended)";
     }
 
     // rbAllScreen @15,207 / rbForegroundWindow @15,230 / rbSpecific @15,253
     rb-all := DlgRadioButton {
         x: 15px;
-        y: 239px;
+        y: 207px;
         text: "Search the whole screen";
         checked: root.region-index == 0;
         clicked => { root.region-index = 0; }
     }
     rb-fg := DlgRadioButton {
         x: 15px;
-        y: 262px;
+        y: 230px;
         text: "Search in foreground window only";
         checked: root.region-index == 1;
         clicked => { root.region-index = 1; }
     }
     rb-specific := DlgRadioButton {
         x: 15px;
-        y: 285px;
+        y: 253px;
         text: "Search specific region:";
         checked: root.region-index == 2;
         clicked => { root.region-index = 2; }
@@ -134,12 +134,12 @@ export component EditFindImageForm inherits EditDialogBase {
     // tbHeight @296,275; btnCaptureRect @358,272. All boxes 39x20.
     Text {
         x: 12px;
-        y: 309px;
+        y: 277px;
         text: "Top:";
     }
     left-edit := WinSpinInt {
         x: 44px;
-        y: 307px;
+        y: 275px;
         width: 39px;
         text <=> root.left-text;
         min-value: 0;
@@ -148,12 +148,12 @@ export component EditFindImageForm inherits EditDialogBase {
     }
     Text {
         x: 89px;
-        y: 309px;
+        y: 277px;
         text: "Left:";
     }
     top-edit := WinSpinInt {
         x: 120px;
-        y: 307px;
+        y: 275px;
         width: 39px;
         text <=> root.top-text;
         min-value: 0;
@@ -162,12 +162,12 @@ export component EditFindImageForm inherits EditDialogBase {
     }
     Text {
         x: 165px;
-        y: 309px;
+        y: 277px;
         text: "Width:";
     }
     w-edit := WinSpinInt {
         x: 206px;
-        y: 307px;
+        y: 275px;
         width: 39px;
         text <=> root.width-text;
         min-value: 0;
@@ -176,12 +176,12 @@ export component EditFindImageForm inherits EditDialogBase {
     }
     Text {
         x: 251px;
-        y: 309px;
+        y: 277px;
         text: "Height:";
     }
     h-edit := WinSpinInt {
         x: 296px;
-        y: 307px;
+        y: 275px;
         width: 39px;
         text <=> root.height-text;
         min-value: 0;
@@ -190,7 +190,7 @@ export component EditFindImageForm inherits EditDialogBase {
     }
     DlgButton {
         x: 358px;
-        y: 304px;
+        y: 272px;
         width: 75px;
         height: 23px;
         text: "Capture...";
@@ -201,7 +201,7 @@ export component EditFindImageForm inherits EditDialogBase {
     // label3 "Be careful..." @168,139 (ControlDarkDark, AutoSize 265x26)
     Text {
         x: 168px;
-        y: 171px;
+        y: 139px;
         width: 265px;
         height: 26px;
         text: "Be careful, selecting large images affects performance. Recommended size is 50x50 or less.";
