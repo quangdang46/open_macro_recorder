@@ -190,7 +190,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         permissions::request_screen_recording();
     }
     if let Some(file) = &launch.file {
-        match state.open_file(file) {
+        match state.open_file_startup(file) {
             // C# `LoadFile` returns silently on a missing file.
             FileOutcome::Loaded { .. } | FileOutcome::NotFound => {}
             FileOutcome::ParseError(e) => {
@@ -1116,6 +1116,7 @@ fn refresh_window(
     window.set_is_licensed(ms.is_licensed);
     window.set_file_path(ms.file_path.as_str().into());
     window.set_title_set(ms.title_set);
+    window.set_title_license_suffix(ms.title_license_suffix);
     // C# `MainForm` ctor: menu ShortcutKeys come from the configured
     // Hotkey objects, so the labels track Tools > Bind hotkeys.
     window.set_menu_hk_record(ms.hk_record.as_str().into());

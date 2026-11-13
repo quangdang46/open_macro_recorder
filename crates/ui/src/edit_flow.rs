@@ -613,6 +613,11 @@ pub struct AppState {
     /// designer text `"Macro Recorder"` and only `NewFile`/`LoadFile`/
     /// `SaveAs` rewrite it to `"OpenMacroRecorder - …"`.
     title_set: bool,
+    /// C# `Text += _titleSuffix` runs ONCE in `MainForm` Load, AFTER the
+    /// argv `LoadFile` — so the startup file title keeps the suffix, and
+    /// every later `NewFile`/`LoadFile`/`SaveAs` `Text =` rewrite drops
+    /// it permanently (`MainForm.cs:945-968,1063,1256,1285`).
+    title_license_suffix: bool,
     dirty: bool,
     /// `InitFileSystemWatcher` — armed on the last real `.mcr` path;
     /// `New` leaves it running (C# quirk).
@@ -696,6 +701,7 @@ impl AppState {
             undo: UndoEngine::default(),
             file_path: None,
             title_set: false,
+            title_license_suffix: true,
             dirty: false,
             file_watch: None,
             clipboard_text: String::new(),
@@ -887,6 +893,7 @@ impl AppState {
             recent_files: self.recent_files.clone(),
             file_path: self.file_path.clone().unwrap_or_default(),
             title_set: self.title_set,
+            title_license_suffix: self.title_license_suffix,
             hk_record: crate::hotkey::menu_label(
                 self.settings.record_key,
                 self.settings.record_key_mod.0,
@@ -1610,6 +1617,7 @@ impl AppState {
         self.collection.clear();
         self.file_path = None;
         self.title_set = true;
+        self.title_license_suffix = false;
         self.dirty = false;
         self.undo.reset();
         self.clear_list_view_state();
@@ -1635,6 +1643,16 @@ impl AppState {
         self.load_file(path, true)
     }
 
+    /// Startup argv load — C# `LoadFile(CmdArgsList[1])` runs BEFORE the
+    /// license check's `Text += _titleSuffix` (`MainForm.cs:945-968`), so
+    /// this title KEEPS the license suffix. Every later `NewFile`/
+    /// `LoadFile`/`SaveAs` drops it permanently.
+    pub fn open_file_startup(&mut self, path: &str) -> FileOutcome {
+        let outcome = self.open_file(path);
+        self.title_license_suffix = true;
+        outcome
+    }
+
     fn load_file(&mut self, path: &str, insert: bool) -> FileOutcome {
         let resolved = resolve_path(path);
         let Ok(text) = mcr::read_text_csharp(&resolved) else {
@@ -1657,6 +1675,7 @@ impl AppState {
             }
             self.file_path = Some(resolved.clone());
             self.title_set = true;
+            self.title_license_suffix = false;
             self.sync_file_watch(&resolved);
             self.dirty = false;
             self.undo.reset();
@@ -1723,6 +1742,7 @@ impl AppState {
         std::fs::write(path, text)?;
         self.file_path = Some(path.to_string());
         self.title_set = true;
+        self.title_license_suffix = false;
         self.sync_file_watch(path);
         // `EnableRaisingEvents = false` around the C# write — record the
         // post-write mtime so the watcher drops its own save echo.
@@ -2339,6 +2359,10 @@ pub struct MenuState {
     /// C# title was explicitly rewritten (`"OpenMacroRecorder - …"`);
     /// `false` keeps the designer text `"Macro Recorder"`.
     pub title_set: bool,
+    /// License suffix still on the title — true until the first post-
+    /// startup `NewFile`/`LoadFile`/`SaveAs` rewrite (C# appends it once
+    /// in Load, after the argv file load).
+    pub title_license_suffix: bool,
     /// Actions menu shortcut labels — C# binds them to the configured
     /// Hotkey objects (`_hkRecord`/`_hkPlay`/`_hkStepByStepPlay`).
     pub hk_record: String,
@@ -3211,6 +3235,44 @@ mod tests {
         state.new_macro();
         assert!(state.menu_state().title_set);
         assert_eq!(state.menu_state().file_path, "");
+    }
+
+    #[test]
+    fn title_license_suffix_lifecycle() {
+        // C# appends `_titleSuffix` once in Load AFTER the argv
+        // LoadFile — the startup file title keeps it; the first later
+        // New/Open/SaveAs `Text =` rewrite drops it for good.
+        let dir = std::env::temp_dir().join(format!("mrsuffix{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+
+        let mut state = AppState::new();
+        assert!(state.menu_state().title_license_suffix);
+        assert!(!state.menu_state().title_set);
+
+        // Startup argv load keeps the suffix.
+        assert!(matches!(
+            state.open_file_startup(file.to_str().unwrap()),
+            FileOutcome::Loaded { .. }
+        ));
+        let ms = state.menu_state();
+        assert!(ms.title_set && ms.title_license_suffix);
+
+        // A later Open drops it permanently.
+        let file2 = dir.join("b.mcr");
+        std::fs::write(&file2, "DELAY : 2\n").unwrap();
+        state.open_file(file2.to_str().unwrap());
+        assert!(!state.menu_state().title_license_suffix);
+
+        // New also drops it (and stays dropped).
+        state.open_file_startup(file.to_str().unwrap());
+        assert!(state.menu_state().title_license_suffix);
+        state.new_macro();
+        let ms = state.menu_state();
+        assert!(ms.title_set && !ms.title_license_suffix && ms.file_path.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

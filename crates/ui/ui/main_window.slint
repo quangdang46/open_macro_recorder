@@ -47,9 +47,13 @@ export component MainWindow inherits Window {
     in property <string> file-path: "";
     in property <string> title-suffix: " (UNLICENSED)";
     in property <bool> title-set: false;
-    title: title-set
+    // C# `Text += _titleSuffix` happens once in Load, after the argv
+    // file load — the suffix survives only until the first post-startup
+    // New/Open/SaveAs rewrite (`MainForm.cs:945-968`).
+    in property <bool> title-license-suffix: true;
+    title: (title-set
         ? "OpenMacroRecorder - " + (file-path == "" ? "Untitled" : file-path)
-        : "Macro Recorder" + title-suffix;
+        : "Macro Recorder") + (title-license-suffix ? title-suffix : "");
 
     // ---- dynamic menu/toolbar state (fed from settings + command list) ----
     in property <bool> undo-enabled: false;
