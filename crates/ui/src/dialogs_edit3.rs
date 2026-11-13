@@ -1162,9 +1162,14 @@ fn open_color_picker(
             }
         });
     }
-    // ColorPickerForm is FixedToolWindow (FormBorderStyle=5) — fixed
-    // size, close-only caption like every other FixedDialog.
-    crate::dialog_shell::show_centered(&picker)
+    // ColorPickerForm is FixedToolWindow (FormBorderStyle=5) +
+    // StartPosition=CenterScreen + TopMost — fixed size, toolwindow
+    // chrome, centred on the screen (not the parent).
+    crate::dialog_shell::show_placed(
+        &picker,
+        true,
+        crate::dialog_shell::DialogChromePick::ToolWindow,
+    )
 }
 
 /// `SelectorUtils.CaptureRectangle`/`CaptureImage` — ImageOverlayForm
@@ -1197,7 +1202,11 @@ fn open_region_overlay(
             }
         });
     }
-    overlay.show()
+    overlay.show()?;
+    // C# `ImageOverlayForm` is `ShowDialog` — modal raise while keeping
+    // its borderless fullscreen look and taskbar entry.
+    crate::strips::install_raised_dialog_chrome(&overlay);
+    Ok(())
 }
 
 /// `FIND PIXEL` — `EditFindPixelForm`.

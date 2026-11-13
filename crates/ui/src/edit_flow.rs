@@ -535,6 +535,11 @@ pub enum MenuOutcome {
     Notify(NotifyMsg),
     /// Load `commands` into a `PlaybackEngine` and start it.
     Play(PlayRequest),
+    /// Step-by-step (`ReplayCurrent`) — plays ONLY the first selected
+    /// command; empty selection plays nothing (C# `SelectedItems.Count==0`
+    /// leaves the playback collection empty). Routed through
+    /// `RecorderApp::play_at_cursor` like the hotkey path.
+    PlayStep,
     /// Start the input recorder with this merge mode (recorder wiring is
     /// the record/play bead); on stop call `finish_recording`.
     Record(RecordMergeMode),
@@ -1763,18 +1768,17 @@ impl AppState {
         })
     }
 
-    /// `PlayAtCursorStep` — one command at the cursor, `isCurrent`.
+    /// `PlayAtCursorStep` / `ReplayCurrent` — plays ONLY the first
+    /// selected command (`PlaybackModes.Current`). C# adds nothing to the
+    /// playback collection when `SelectedItems` is empty, so an empty
+    /// selection plays nothing — routed via `PlayStep` to share the
+    /// hotkey path (`play_at_cursor` -> "No cursor position").
     pub fn play_step(&mut self) -> MenuOutcome {
         self.play_then_record = false;
         if self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
-        let start_index = self.selection.first().copied().unwrap_or(0);
-        MenuOutcome::Play(PlayRequest {
-            commands: self.collection.at_cursor(start_index),
-            start_index,
-            is_current: true,
-        })
+        MenuOutcome::PlayStep
     }
 
     /// `PlayNTimes` apply step — the prompt already ran; stores the
@@ -2930,11 +2934,8 @@ mod tests {
             _ => panic!("expected Play"),
         }
         match state.play_step() {
-            MenuOutcome::Play(req) => {
-                assert_eq!(req.commands.len(), 1);
-                assert!(req.is_current);
-            }
-            _ => panic!("expected Play"),
+            MenuOutcome::PlayStep => {}
+            _ => panic!("expected PlayStep"),
         }
         match state.play_all() {
             MenuOutcome::Play(req) => assert_eq!(req.commands.len(), 4),

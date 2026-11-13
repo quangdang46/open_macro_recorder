@@ -551,6 +551,29 @@ fn apply_fixed_dialog_chrome_window(window: &slint::Window) -> bool {
     apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::Fixed)
 }
 
+fn apply_fixed_taskbar_dialog_chrome_window(window: &slint::Window) -> bool {
+    apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::FixedTaskbar)
+}
+
+fn apply_fixed_taskbar_plain_dialog_chrome_window(window: &slint::Window) -> bool {
+    apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::FixedTaskbarPlain)
+}
+
+/// Modal-equivalent raise with NO style change and a kept taskbar
+/// entry — `ImageOverlayForm` (`FormBorderStyle.None`,
+/// `ShowInTaskbar` unset → true, `ShowDialog`).
+pub fn install_raised_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
+    schedule_chrome_attempt(
+        form.as_weak(),
+        apply_raised_dialog_chrome_window,
+        std::rc::Rc::new(std::cell::Cell::new(0)),
+    );
+}
+
+fn apply_raised_dialog_chrome_window(window: &slint::Window) -> bool {
+    apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::Raised)
+}
+
 /// Core of [`apply_strip_chrome`], split out so [`install_strip_chrome`]
 /// can retry against a captured [`slint::WindowHandle`] (which is
 /// `Clone` and does not borrow the window).
@@ -670,6 +693,29 @@ pub fn install_fixed_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T
     );
 }
 
+/// [`install_fixed_dialog_chrome`] for `ShowInTaskbar=true` C# forms —
+/// same fixed sizing chrome but the window keeps its taskbar entry
+/// (no `WS_EX_TOOLWINDOW`).
+pub fn install_fixed_taskbar_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
+    schedule_chrome_attempt(
+        form.as_weak(),
+        apply_fixed_taskbar_dialog_chrome_window,
+        std::rc::Rc::new(std::cell::Cell::new(0)),
+    );
+}
+
+/// [`install_fixed_taskbar_dialog_chrome`] without the topmost/modal
+/// raise — `UpdateProgressForm` is `TopMost=false` and modeless.
+pub fn install_fixed_taskbar_plain_dialog_chrome<T: slint::ComponentHandle + 'static>(
+    form: &T,
+) {
+    schedule_chrome_attempt(
+        form.as_weak(),
+        apply_fixed_taskbar_plain_dialog_chrome_window,
+        std::rc::Rc::new(std::cell::Cell::new(0)),
+    );
+}
+
 /// Apply modal-equivalent chrome to `window`'s native window. Returns
 /// `true` when applied, `false` when the handle/backend is unavailable.
 ///
@@ -687,7 +733,7 @@ pub fn install_fixed_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T
 /// dialog is FixedDialog/FixedSingle/FixedToolWindow and must go
 /// through [`install_fixed_dialog_chrome`] instead.
 pub fn apply_dialog_chrome(window: &slint::Window) -> bool {
-    apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::Resizable)
+    apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::SizableToolWindow)
 }
 
 /// Fixed-size variant of [`apply_dialog_chrome`] — the C#
@@ -725,11 +771,30 @@ fn apply_welcome_dialog_chrome_window(window: &slint::Window) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DialogChrome {
     /// `FormBorderStyle.FixedDialog` family — no sizing frame, no min/max.
+    /// Also the `ShowInTaskbar=false` forms (all `BaseEditForm`
+    /// descendants): `WS_EX_TOOLWINDOW` on Windows.
     Fixed,
+    /// FixedDialog chrome but `ShowInTaskbar` stays true (AboutForm,
+    /// TrialForm, SettingsForm, ScheduleForm, PromptForm,
+    /// BulkEditTimeoutsForm, UpdateFailForm, ExceptionForm): no
+    /// `WS_EX_TOOLWINDOW`, still raised topmost like a modal.
+    FixedTaskbar,
+    /// `UpdateProgressForm` — `FixedSingle`, `ShowInTaskbar` true,
+    /// `TopMost` false, shown modeless: fixed chrome, taskbar entry,
+    /// and NO topmost/foreground raise.
+    FixedTaskbarPlain,
     /// `FormBorderStyle.Sizable` — resizable with min/max buttons.
+    /// Kept for generic resizable dialogs.
     Resizable,
+    /// `EditCSharpForm` — `FormBorderStyle.SizableToolWindow`:
+    /// resizable + maximize, `MinimizeBox=false`, `ShowInTaskbar=false`.
+    SizableToolWindow,
     /// `WelcomeForm` — `Sizable` but `MaximizeBox = MinimizeBox = false`.
     Welcome,
+    /// Modal raise only — no style change, keeps taskbar
+    /// (`ImageOverlayForm`: borderless fullscreen, `ShowInTaskbar`
+    /// default true, shown via `ShowDialog`).
+    Raised,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -764,32 +829,51 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool
     };
     let hwnd = hwnd as HWND;
     unsafe {
-        if mode != DialogChrome::Resizable {
-            // FixedDialog/FixedSingle/FixedToolWindow lose the sizing
-            // frame; WelcomeForm keeps WS_THICKFRAME (Sizable) but loses
-            // only the min/max boxes (MaximizeBox = MinimizeBox = false).
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            let drop = if mode == DialogChrome::Fixed {
+        // Style drops per C# FormBorderStyle/box flags:
+        //  - Fixed*/FixedDialog family: no sizing frame, no min/max.
+        //  - WelcomeForm (Sizable, Max/MinBox=false): keeps thickframe,
+        //    loses both boxes.
+        //  - SizableToolWindow (EditCSharpForm): keeps thickframe AND
+        //    maximize, loses only the minimize box.
+        //  - Resizable: untouched.
+        let drop = match mode {
+            DialogChrome::Fixed
+            | DialogChrome::FixedTaskbar
+            | DialogChrome::FixedTaskbarPlain => {
                 WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX
-            } else {
-                WS_MAXIMIZEBOX | WS_MINIMIZEBOX
-            };
+            }
+            DialogChrome::Welcome => WS_MAXIMIZEBOX | WS_MINIMIZEBOX,
+            DialogChrome::SizableToolWindow => WS_MINIMIZEBOX,
+            DialogChrome::Resizable | DialogChrome::Raised => 0,
+        };
+        if drop != 0 {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
             SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !drop) as isize);
         }
-        // HWND_TOPMOST = -1 (windows_sys exposes it as a constant).
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST as HWND,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE,
+        // Modal-equivalent raise — skipped only for the modeless,
+        // non-topmost UpdateProgressForm.
+        if mode != DialogChrome::FixedTaskbarPlain {
+            // HWND_TOPMOST = -1 (windows_sys exposes it as a constant).
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST as HWND,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+            let _ = SetForegroundWindow(hwnd);
+        }
+        // ShowInTaskbar=false -> tool window (Fixed family + Welcome +
+        // SizableToolWindow). The taskbar variants keep their entry.
+        let toolwindow = matches!(
+            mode,
+            DialogChrome::Fixed
+                | DialogChrome::Welcome
+                | DialogChrome::SizableToolWindow
         );
-        let _ = SetForegroundWindow(hwnd);
-        if mode != DialogChrome::Resizable {
-            // ShowInTaskbar=false -> tool window. Applied after the
-            // TOPMOST raise; FRAMECHANGED re-reads both style words.
+        if toolwindow {
             let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             SetWindowLongPtrW(
                 hwnd,
@@ -826,6 +910,10 @@ fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, mode: DialogChrome) -> 
         // locks make zoom/resize no-ops anyway. (Windows strips the
         // buttons per `mode`; macOS keeps them as the documented
         // approximation.)
+        if mode == DialogChrome::FixedTaskbarPlain {
+            // UpdateProgressForm: modeless, TopMost=false — no raise.
+            return true;
+        }
         let _ = mode;
         window.setLevel(NSModalPanelWindowLevel);
         // `makeKeyAndOrderFront:` both raises and makes the dialog the

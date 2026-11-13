@@ -374,6 +374,86 @@ pub(crate) fn show_centered_resizable<T: ComponentHandle + 'static>(
     Ok(())
 }
 
+/// Which native-chrome path [`show_placed`] installs.
+#[derive(Clone, Copy)]
+pub(crate) enum DialogChromePick {
+    /// `ShowInTaskbar=false` fixed dialog (all `BaseEditForm` forms).
+    ToolWindow,
+    /// `ShowInTaskbar=true` fixed dialog, still raised like a modal.
+    Taskbar,
+    /// Fixed dialog, taskbar entry, no topmost raise (UpdateProgress).
+    TaskbarPlain,
+    /// `SizableToolWindow` (EditCSharpForm).
+    SizableToolWindow,
+}
+
+/// `show()` + placement + chrome in one call. `center_screen` selects
+/// C# `FormStartPosition.CenterScreen` (1) over the default
+/// `CenterParent` (4); `chrome` picks the taskbar/toolwindow variant —
+/// see [`DialogChromePick`].
+pub(crate) fn show_placed<T: ComponentHandle + 'static>(
+    form: &T,
+    center_screen: bool,
+    chrome: DialogChromePick,
+) -> Result<(), slint::PlatformError> {
+    form.show()?;
+    if center_screen {
+        center_dialog_screen(form);
+    } else {
+        center_dialog(form);
+    }
+    match chrome {
+        DialogChromePick::ToolWindow => crate::strips::install_fixed_dialog_chrome(form),
+        DialogChromePick::Taskbar => crate::strips::install_fixed_taskbar_dialog_chrome(form),
+        DialogChromePick::TaskbarPlain => {
+            crate::strips::install_fixed_taskbar_plain_dialog_chrome(form)
+        }
+        DialogChromePick::SizableToolWindow => crate::strips::install_dialog_chrome(form),
+    }
+    Ok(())
+}
+
+/// `FormStartPosition.CenterScreen` compatibility: move `form`'s window to the
+/// centre of the primary working area. Unlike [`center_dialog`] this
+/// does not need the parent window, so it also works while the main
+/// window is hidden (the TrialForm startup gate).
+fn center_dialog_screen<T: ComponentHandle + 'static>(form: &T) {
+    center_dialog_screen_retry(form.as_weak(), 0);
+}
+
+fn center_dialog_screen_retry<T: ComponentHandle + 'static>(
+    weak: slint::Weak<T>,
+    attempt: u8,
+) {
+    const MAX_ATTEMPTS: u8 = 60;
+    const RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+    let Some(form) = weak.upgrade() else {
+        return;
+    };
+    let child = form.window();
+    let inner = child.size();
+    let (ex, ey) = crate::strips::native_frame_extra(child);
+    let child_size = slint::PhysicalSize::new(
+        inner.width.saturating_add(ex.max(0.0).round() as u32),
+        inner.height.saturating_add(ey.max(0.0).round() as u32),
+    );
+    if child_size.width == 0 || child_size.height == 0 {
+        if attempt < MAX_ATTEMPTS {
+            let weak = weak.clone();
+            slint::Timer::single_shot(RETRY, move || {
+                center_dialog_screen_retry(weak, attempt + 1);
+            });
+        }
+        return;
+    }
+    let Some((wx, wy, ww, wh)) = crate::strips::primary_working_area() else {
+        return;
+    };
+    let x = wx + (ww - child_size.width as i32) / 2;
+    let y = wy + (wh - child_size.height as i32) / 2;
+    child.set_position(slint::PhysicalPosition::new(x, y));
+}
+
 // ===========================================================================
 // Native dialogs (rfd)
 // ===========================================================================
@@ -1082,7 +1162,7 @@ fn open_settings_dialog(ctx: &ShellCtx) {
             slint::CloseRequestResponse::HideWindow
         });
     }
-    if let Err(e) = show_centered(&form) {
+    if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show settings dialog: {e}");
         ctx.recorder.register_main_hotkeys_pub();
     }
@@ -1165,7 +1245,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         });
     }
 
-    if let Err(e) = show_centered(&form) {
+    if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show schedule dialog: {e}");
     }
 }
@@ -1298,7 +1378,7 @@ fn open_about_dialog() {
             }
         });
     }
-    if let Err(e) = show_centered(&form) {
+    if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show about dialog: {e}");
     }
 }
@@ -1359,7 +1439,7 @@ fn open_register_dialog(ctx: &ShellCtx) {
             let _ = weak.upgrade();
         });
     }
-    if let Err(e) = show_centered(&form) {
+    if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show register dialog: {e}");
     }
 }
@@ -1418,10 +1498,10 @@ pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
                     &form,
                     dialogs_misc::UPDATE_PROGRESS_DEFAULT_STATUS,
                 );
-                // UpdateProgress is FixedSingle — fixed chrome, no
-                // taskbar entry (C# `ShowInTaskbar=false`).
-                let _ = form.show();
-                crate::strips::install_fixed_dialog_chrome(&form);
+                // UpdateProgressForm: FixedSingle, ShowInTaskbar=true,
+                // TopMost=false, modeless .Show() — CenterScreen +
+                // taskbar-kept chrome with NO topmost raise.
+                let _ = show_placed(&form, true, DialogChromePick::TaskbarPlain);
                 std::thread::sleep(std::time::Duration::from_millis(1200));
                 let _ = form.hide();
             } else {
@@ -1501,7 +1581,7 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
             ctx2.refresh.set(true);
         });
     }
-    if let Err(e) = show_centered(&form) {
+    if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show update dialog: {e}");
     }
 }
@@ -1626,7 +1706,7 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
         });
     }
     set_trial_open(true);
-    if let Err(e) = show_centered(&form) {
+    if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
         set_trial_open(false);
         eprintln!("openrecorder: cannot show trial dialog: {e}");
         release_main_window(ctx);
@@ -1767,7 +1847,8 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
 fn show_prompt_form(
     spec: &dialogs_misc::PromptSpec,
     respond_on_close: bool,
-    on_result: impl Fn(dialogs_misc::PromptSpec) + 'static,
+    center_screen: bool,
+    on_result: impl Fn(dialogs_misc::PromptSpec, bool) + 'static,
 ) {
     let form = match PromptForm::new() {
         Ok(f) => f,
@@ -1791,7 +1872,7 @@ fn show_prompt_form(
             if respond_on_close {
                 let spec = dialogs_misc::prompt_spec_from_form(&f);
                 let _ = f.hide();
-                on_result(spec);
+                on_result(spec, false);
             }
             slint::CloseRequestResponse::HideWindow
         });
@@ -1805,10 +1886,12 @@ fn show_prompt_form(
             };
             let spec = dialogs_misc::prompt_spec_from_form(&f);
             let _ = f.hide();
-            on_result(spec);
+            on_result(spec, true);
         });
     }
-    if let Err(e) = show_centered(&form) {
+    // C# PromptForm defaults to CenterScreen + TopMost + taskbar entry;
+    // only `MainForm.Find` overrides StartPosition to CenterParent.
+    if let Err(e) = show_placed(&form, center_screen, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show prompt dialog: {e}");
     }
 }
@@ -1816,9 +1899,11 @@ fn show_prompt_form(
 /// `edit.find` — `FindCommand` string prompt -> `AppState::find`.
 fn open_find_prompt(ctx: &ShellCtx) {
     let ctx = ctx.clone();
-    show_prompt_form(&dialogs_misc::PromptSpec::for_find(), false, move |spec| {
-        ctx.state.borrow_mut().find(&spec.string_result());
-        ctx.refresh.set(true);
+    show_prompt_form(&dialogs_misc::PromptSpec::for_find(), false, false, move |spec, ok| {
+        if ok {
+            ctx.state.borrow_mut().find(&spec.string_result());
+            ctx.refresh.set(true);
+        }
     });
 }
 
@@ -1860,7 +1945,7 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
             }
         });
     }
-    if let Err(e) = show_centered(&form) {
+    if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show bulk-timeouts dialog: {e}");
     }
 }
@@ -1871,18 +1956,28 @@ fn open_integer_prompt(ctx: &ShellCtx, prompt: IntegerPrompt) {
         IntegerPrompt::BulkCoordDelta { is_x } => {
             let spec = dialogs_misc::PromptSpec::for_bulk_coord_delta(is_x);
             let ctx = ctx.clone();
-            show_prompt_form(&spec, false, move |spec| {
-                ctx.state
-                    .borrow_mut()
-                    .bulk_shift_coords(is_x, spec.int_result());
-                ctx.refresh.set(true);
+            show_prompt_form(&spec, false, true, move |spec, ok| {
+                if ok {
+                    ctx.state
+                        .borrow_mut()
+                        .bulk_shift_coords(is_x, spec.int_result());
+                    ctx.refresh.set(true);
+                }
             });
         }
         IntegerPrompt::PlayCount => {
+            // C# playXTimesToolStripMenuItem_Click calls ReplayAll()
+            // unconditionally: cancelling the prompt still plays with the
+            // previous NumberOfPlaybacks (only OK stores _tmpXTimesPlayback
+            // + the new count).
             let spec = dialogs_misc::PromptSpec::for_play_count();
             let ctx2 = ctx.clone();
-            show_prompt_form(&spec, false, move |spec| {
-                let outcome = ctx2.state.borrow_mut().play_x_times(spec.int_result());
+            show_prompt_form(&spec, true, true, move |spec, ok| {
+                let outcome = if ok {
+                    ctx2.state.borrow_mut().play_x_times(spec.int_result())
+                } else {
+                    ctx2.state.borrow_mut().play_all()
+                };
                 handle_menu_outcome(&ctx2, outcome, "play.x-times");
             });
         }
@@ -1925,7 +2020,7 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
             reply,
         } => {
             let spec = dialogs_misc::PromptSpec::for_playback_string(&text, multiline);
-            show_prompt_form(&spec, true, move |spec| {
+            show_prompt_form(&spec, true, true, move |spec, _ok| {
                 let _ = reply.send(spec.string_result());
             });
         }
@@ -1935,7 +2030,7 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
             reply,
         } => {
             let spec = dialogs_misc::PromptSpec::for_playback_int(&text, default_value);
-            show_prompt_form(&spec, true, move |spec| {
+            show_prompt_form(&spec, true, true, move |spec, _ok| {
                 let _ = reply.send(spec.int_result());
             });
         }
@@ -2020,6 +2115,13 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, action: &str) {
         MenuOutcome::ShowBulkTimeouts => open_bulk_timeouts_dialog(ctx),
         MenuOutcome::PromptInteger(prompt) => open_integer_prompt(ctx, prompt),
         MenuOutcome::Play(request) => dispatch_play(ctx, &request),
+        // Same path as `UiRequest::StepPlayback` — C# `ReplayCurrent`
+        // uses `SelectedItems[0]`; `play_at_cursor` takes the first
+        // (lowest) selected index and plays that one command.
+        MenuOutcome::PlayStep => {
+            let sel = ctx.state.borrow().selection().to_vec();
+            ctx.recorder.play_at_cursor(&sel);
+        }
         MenuOutcome::Record(mode) => start_record(ctx, mode),
         MenuOutcome::ConfirmRecordOverwrite(mode) => {
             // C# "recording will overwrite your existing macro!" —
