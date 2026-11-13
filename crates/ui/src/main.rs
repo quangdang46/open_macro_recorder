@@ -1061,6 +1061,14 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     };
     let _timers = (sched_timer, tick);
 
+    // C# `CloneDropDownItems` (`MainForm.cs:926-939`) copies the toolbar
+    // dropdown items once at Load, freezing their shortcut text — only
+    // the three real menu items track later rebinds.
+    {
+        let ms = state.borrow().menu_state();
+        window.set_menu_hk_step_frozen(ms.hk_step.as_str().into());
+    }
+
     // macOS dark mode would otherwise give every window a dark
     // titlebar/traffic lights — the original is a light-theme app.
     // Fires once the run loop (and NSApplication) exists.

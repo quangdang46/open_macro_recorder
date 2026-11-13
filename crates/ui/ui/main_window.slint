@@ -66,6 +66,11 @@ export component MainWindow inherits Window {
     in property <string> menu-hk-record: "";
     in property <string> menu-hk-play: "";
     in property <string> menu-hk-step: "";
+    // Frozen clone label: C# `CloneDropDownItems` copies the dropdown
+    // items once at MainForm_Load, so toolbar-caret/context clones keep
+    // the STARTUP shortcut text even after Tools > Settings rebinds
+    // (only the three real menu items track live `menu-hk-*`).
+    in property <string> menu-hk-step-frozen: "";
     in property <bool> is-licensed: false;   // hides "Register..."
     // Recent files submenu (max 5, registry RecentFile1..5 order).
     in property <[string]> recent-files;
@@ -837,7 +842,7 @@ export component MainWindow inherits Window {
                 { label: "Play selection", shortcut: "Ctrl+F5", action: "play.selection", enabled: true, },
                 { label: "Play FROM cursor to the end", shortcut: "Shift+F5", action: "play.from-cursor", enabled: true, },
                 { label: "Play TO cursor from the start", shortcut: "", action: "play.to-cursor", enabled: true, },
-                { label: "Play AT cursor and move to the next (step-by-step)", shortcut: root.menu-hk-step, action: "play.step", enabled: true, },
+                { label: "Play AT cursor and move to the next (step-by-step)", shortcut: root.menu-hk-step-frozen, action: "play.step", enabled: true, },
                 { label: "Play all then start recording (append to existing)", shortcut: "", action: "play.play-then-record", enabled: root.has-commands, },
             ];
             item-activated(a) => { root.toolbar-menu-action(a); }
