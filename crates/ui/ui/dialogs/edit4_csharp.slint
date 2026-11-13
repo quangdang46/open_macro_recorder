@@ -61,12 +61,11 @@ export component EditCSharpForm inherits Window {
         wrap: word-wrap;
     }
 
-    // btnOk / btnCancel anchored Bottom|Right (AnchorStyles 10):
-    // reference 504x375 positions (336,340)/(417,340) 75x23 -> recomputed
-    // for the 756x577 client: OK (588,542), Cancel (669,542). Bound to
-    // parent.height so they follow window resizes like the C# anchors.
+    // btnOk / btnCancel anchored Bottom|Right (AnchorStyles 10): the
+    // C# right margins are 93px (OK) and 12px (Cancel) measured from
+    // the 756-wide client, so both x AND y follow resizes.
     DlgButton {
-        x: 588px;
+        x: parent.width - 168px;
         y: parent.height - 35px;
         width: 75px;
         height: 23px;
@@ -74,7 +73,7 @@ export component EditCSharpForm inherits Window {
         clicked => { root.ok(); }
     }
     DlgButton {
-        x: 669px;
+        x: parent.width - 87px;
         y: parent.height - 35px;
         width: 75px;
         height: 23px;
