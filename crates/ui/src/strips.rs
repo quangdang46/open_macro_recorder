@@ -889,7 +889,8 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
         SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_TOOLWINDOW,
-        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME, HWND_TOPMOST, SetForegroundWindow,
+        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME, HWND_TOPMOST,
+        SetForegroundWindow,
     };
     let hwnd = hwnd as HWND;
     unsafe {
@@ -901,9 +902,12 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool
         //    maximize, loses only the minimize box.
         //  - Resizable: untouched.
         let drop = match mode {
-            DialogChrome::Fixed
-            | DialogChrome::FixedTaskbar
-            | DialogChrome::FixedTaskbarPlain => {
+            // UpdateProgressForm has `ControlBox=false`: no caption
+            // buttons at all — WS_SYSMENU goes too (it owns the X).
+            DialogChrome::FixedTaskbarPlain => {
+                WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU
+            }
+            DialogChrome::Fixed | DialogChrome::FixedTaskbar => {
                 WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX
             }
             DialogChrome::Welcome => WS_MAXIMIZEBOX | WS_MINIMIZEBOX,
@@ -976,6 +980,17 @@ fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, mode: DialogChrome) -> 
         // approximation.)
         if mode == DialogChrome::FixedTaskbarPlain {
             // UpdateProgressForm: modeless, TopMost=false — no raise.
+            // `ControlBox=false` maps to hiding every standard button;
+            // the titled bar itself stays (C# keeps the caption text).
+            for b in [
+                objc2_app_kit::NSWindowButton::CloseButton,
+                objc2_app_kit::NSWindowButton::MiniaturizeButton,
+                objc2_app_kit::NSWindowButton::ZoomButton,
+            ] {
+                if let Some(btn) = window.standardWindowButton(b) {
+                    btn.setHidden(true);
+                }
+            }
             return true;
         }
         let _ = mode;
