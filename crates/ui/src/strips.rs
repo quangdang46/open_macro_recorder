@@ -94,10 +94,10 @@ pub fn iteration_count_text(iteration: usize, total_playbacks: i32) -> String {
 /// right. Returns the strip width in px for a given status/count text.
 ///
 /// Width estimate: the strip labels render in the component's
-/// `default-font-family: "Arial"` at 11px, so measure with the real
-/// Arial advance widths (same trick the C# AutoSize ToolStrip uses with
-/// its own font metrics). Falls back to a per-class heuristic when no
-/// Arial file is readable.
+/// `default-font-family: "Microsoft Sans Serif"` at 11px, so measure
+/// with the real advance widths of that face when available (same
+/// trick the C# AutoSize ToolStrip uses with its own font metrics).
+/// Falls back to Arial metrics, then a per-class heuristic.
 fn est_text_width(text: &str) -> f32 {
     font_text_width(text).unwrap_or_else(|| {
         text.chars()
@@ -114,28 +114,36 @@ fn est_text_width(text: &str) -> f32 {
     })
 }
 
-fn arial_font() -> Option<&'static ab_glyph::FontVec> {
+fn ui_font() -> Option<&'static ab_glyph::FontVec> {
     static FONT: std::sync::OnceLock<Option<ab_glyph::FontVec>> =
         std::sync::OnceLock::new();
     FONT
         .get_or_init(|| {
-            let path = if cfg!(windows) {
-                r"C:\Windows\Fonts\arial.ttf"
+            // WinForms `Control.DefaultFont` = Microsoft Sans Serif
+            // 8.25pt (micross.ttf); Arial is the closest shipped
+            // fallback for metric estimates.
+            let candidates: &[&str] = if cfg!(windows) {
+                &[r"C:\Windows\Fonts\micross.ttf", r"C:\Windows\Fonts\arial.ttf"]
             } else if cfg!(target_os = "macos") {
-                "/System/Library/Fonts/Supplemental/Arial.ttf"
+                &["/System/Library/Fonts/Supplemental/Arial.ttf"]
             } else {
-                "/usr/share/fonts/truetype/msttcorefonts/Arial.ttf"
+                &["/usr/share/fonts/truetype/msttcorefonts/arial.ttf",
+                  "/usr/share/fonts/truetype/msttcorefonts/Arial.ttf"]
             };
-            std::fs::read(path)
-                .ok()
-                .and_then(|b| ab_glyph::FontVec::try_from_vec(b).ok())
+            candidates
+                .iter()
+                .find_map(|p| {
+                    std::fs::read(p)
+                        .ok()
+                        .and_then(|b| ab_glyph::FontVec::try_from_vec(b).ok())
+                })
         })
         .as_ref()
 }
 
 fn font_text_width(text: &str) -> Option<f32> {
     use ab_glyph::{Font, ScaleFont};
-    let font = arial_font()?;
+    let font = ui_font()?;
     // Slint `default-font-size: 11px` = 11px em; `pt_to_px_scale` works
     // in points at 96dpi, so 8.25pt lands exactly on 11px/em.
     let scaled = font.as_scaled(font.pt_to_px_scale(8.25)?);
