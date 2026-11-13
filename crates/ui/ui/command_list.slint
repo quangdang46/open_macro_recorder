@@ -121,6 +121,24 @@ export component CommandList inherits Rectangle {
     private property <int> drop-row: -1;
     private property <bool> drop-after: false;
 
+    // Empty-area right-click: the C# `ContextMenuStrip` is assigned to
+    // the whole ListView, so it opens below the last row and on the
+    // header too — not only on rows. Declared before `header`/`flick`
+    // so row TouchAreas still win; only right-button-down is handled.
+    empty-ta := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: root.list-w;
+        height: 100%;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down
+                && ev.button == PointerEventButton.right) {
+                fs.focus();
+                root.context-menu-request(empty-ta.mouse-x, empty-ta.mouse-y);
+            }
+        }
+    }
+
     // ------------------------- header ----------------------------------
     header := Rectangle {
         y: 0px;
