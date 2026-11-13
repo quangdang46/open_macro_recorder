@@ -38,7 +38,8 @@ export component EditIfClipForm inherits EditDialogBase {
         height: 100%;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
-        enter-commits: !tx-clip.input-has-focus;
+        // C# never sets AcceptsReturn on txClipboardText (default false),
+        // so Enter commits OK even while the multiline field has focus.
     Text {
         x: 12px;
         y: 86px;

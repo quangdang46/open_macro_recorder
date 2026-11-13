@@ -1047,24 +1047,15 @@ impl UrlDraft {
         self.apply(&mut *guard)
     }
 
-    /// `btnTest_Click` "Test launch": `SaveCommand()` then
-    /// `ProcessCommand()` — which only calls `host.open_url`. A failed
-    /// save leaves the command untouched and the STORED url launches,
-    /// exactly like the C#.
-    pub fn test_launch(
-        &self,
-        cmd: &SharedCommand,
-        host: &dyn PlatformHost,
-        hooks: &EditDialogHooks,
-    ) -> Option<()> {
-        let mut guard = lock_command(cmd)?;
-        if let Err(reject) = self.apply(&mut *guard) {
-            notify_reject(hooks, &reject);
-        }
-        let EditDialogFields::Url(f) = guard.edit_dialog_fields()? else {
+    /// `btnTest_Click` "Test launch": C# only blank-checks the textbox
+    /// and calls `Process.Start(txPath.Text)` — the draft is NOT applied
+    /// to the command and no `http` validation runs, so edits made in
+    /// the dialog never leak into the command on Test or Cancel.
+    pub fn test_launch(&self, _cmd: &SharedCommand, host: &dyn PlatformHost, _hooks: &EditDialogHooks) -> Option<()> {
+        if self.url.trim().is_empty() {
             return None;
-        };
-        host.open_url(&f.url);
+        }
+        host.open_url(&self.url);
         Some(())
     }
 
@@ -2525,22 +2516,22 @@ mod tests {
     }
 
     #[test]
-    fn url_test_launch_uses_stored_on_invalid() {
+    fn url_test_launch_uses_draft_text_without_saving() {
         let cmd = shared(UrlCommand {
             url: "https://stored.example".into(),
         });
         let host = MockHost::new();
         let hooks = EditDialogHooks::default();
-        // Invalid draft -> save fails -> STORED url launches.
+        // C# btnTest_Click: blank-check only, Process.Start(raw text) —
+        // no SaveCommand, no http validation, command untouched.
         UrlDraft {
             url: "not a url".into(),
         }
         .test_launch(&cmd, &host, &hooks);
         let calls = host.calls_named("open_url");
         assert_eq!(calls.len(), 1);
-        assert!(calls[0].args.contains("stored.example"));
+        assert!(calls[0].args.contains("not a url"));
 
-        // Valid draft commits then launches the NEW url.
         UrlDraft {
             url: "http://new.example".into(),
         }
@@ -2548,6 +2539,21 @@ mod tests {
         let calls = host.calls_named("open_url");
         assert_eq!(calls.len(), 2);
         assert!(calls[1].args.contains("new.example"));
+
+        // Blank draft launches nothing.
+        UrlDraft { url: "   ".into() }
+            .test_launch(&cmd, &host, &hooks);
+        assert_eq!(host.calls_named("open_url").len(), 2);
+
+        // The command was never mutated by Test launch.
+        let stored_url = {
+            let guard = lock_command(&cmd).unwrap();
+            match guard.edit_dialog_fields() {
+                Some(EditDialogFields::Url(f)) => f.url.clone(),
+                other => panic!("unexpected fields: {other:?}"),
+            }
+        };
+        assert_eq!(stored_url, "https://stored.example");
     }
 
     // -- wrong-command guards -------------------------------------------------
