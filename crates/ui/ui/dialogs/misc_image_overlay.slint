@@ -35,8 +35,10 @@ export component ImageOverlayForm inherits Window {
         opacity: 0.3;
     }
 
-    // lblTitle — 36px bold, centered horizontally, mid-height.
+    // lblTitle — 36px bold MS Sans Serif, centered horizontally,
+    // mid-height. C# hides it on MouseDown (Visible=false + Invalidate).
     Text {
+        visible: !root.dragging;
         x: 0px;
         y: (parent.height - 55px) / 2;
         width: 100%;
