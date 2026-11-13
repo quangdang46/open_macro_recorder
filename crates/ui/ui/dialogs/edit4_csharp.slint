@@ -94,6 +94,8 @@ export component EditCSharpForm inherits Window {
     /// `EditCSharpForm_Load` focuses `txCSharpCode` and
     /// `BaseEditForm.ActiveControl` selects its whole text.
     public function select-all-code() {
+        dlg-keys.field-focus-claimed = true;
+        code-edit.focus-input();
         code-edit.select-all-input();
     }
 

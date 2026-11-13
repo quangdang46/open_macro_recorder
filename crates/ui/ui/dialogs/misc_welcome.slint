@@ -78,15 +78,16 @@ export component WelcomeForm inherits Window {
         x: 197px;
         y: 12px;
         text: "Or open a recent macro:";
-        color: root.has-recent ? #000000 : #808080;
+        color: root.has-recent ? #000000 : #6D6D6D;
     }
 
-    // listRecent ListBox at (200,28,174x56), anchored all sides.
+    // listRecent ListBox at (200,28,174x56), Anchor=15 (all sides):
+    // right/bottom margins 12/53 from the 386x137 designer client.
     list-box := Rectangle {
         x: 200px;
         y: 28px;
-        width: 174px;
-        height: 56px;
+        width: root.width - 212px;
+        height: root.height - 81px;
         background: #ffffff;
         border-width: 1px;
         border-color: #a0a0a0;
@@ -106,7 +107,7 @@ export component WelcomeForm inherits Window {
                 y: (parent.height - self.height) / 2;
                 width: parent.width - 8px;
                 text: item;
-                color: root.has-recent ? #000000 : #808080;
+                color: root.has-recent ? #000000 : #6D6D6D;
                 font-size: 11px;
                 overflow: elide;
             }
@@ -117,18 +118,19 @@ export component WelcomeForm inherits Window {
         }
     }
 
-    // cbDisable at (12,106).
+    // cbDisable at (12,106), Anchor=6 (Bottom|Left): 31px from bottom.
     DlgCheckBox {
         x: 12px;
-        y: 106px;
+        y: root.height - 31px;
         text: "Don't show this at startup";
         checked <=> root.disable-startup;
     }
 
-    // btnClose at (299,102,75x23), CancelButton.
+    // btnClose at (299,102,75x23), Anchor=10 (Bottom|Right): 87px from
+    // right, 35px from bottom. CancelButton.
     DlgButton {
-        x: 299px;
-        y: 102px;
+        x: root.width - 87px;
+        y: root.height - 35px;
         width: 75px;
         height: 23px;
         text: "Close";
