@@ -91,7 +91,8 @@ export component CommandList inherits Rectangle {
     private property <length> scroll-w: 17px;   // SystemInformation.VerticalScrollBarWidth
     private property <length> list-w: max(root.width - root.scroll-w, 0px);
     // MainForm.LayoutColumns: (Width - VerticalScrollBarWidth - 5) / 4, min 20.
-    private property <length> col-w: max((root.list-w - 5px) / 4, 20px);
+    // C# integer division truncates; list-w already excludes the scrollbar.
+    private property <length> col-w: max(floor((root.list-w - 5px) / 4px) * 1px, 20px);
     private property <length> content-h: root.rows.length * root.row-h;
     private property <length> view-h: flick.height;
     private property <length> max-scroll: max(root.content-h - root.view-h, 0px);

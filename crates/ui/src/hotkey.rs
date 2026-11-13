@@ -171,12 +171,174 @@ pub fn hotkey_string(vk_code: i32, modifiers: i32) -> String {
 
 /// Menu `ShortcutKeys` label: "" when the hotkey is empty (C# leaves
 /// `ShortcutKeys = Keys.None`, which renders no shortcut text).
+///
+/// The reference assigns `Hotkey.GetKeyWithModifiers()` to
+/// `ToolStripMenuItem.ShortcutKeys`, whose text is rendered through
+/// `System.Windows.Forms.KeysConverter` — NOT `Hotkey.GetStringRepresentation`
+/// (that format is only for the hotkey editor). Verified against the real
+/// .NET Framework 4.x `KeysConverter` in the Wine reference prefix: modifiers
+/// emit in display-table order Ctrl, Alt, Shift; key names come from the
+/// converter's table with `Enum.GetName` fallback; a Win-modified chord
+/// collapses degenerately because `Keys.LWin` (0x5B) is OR'd into the
+/// low 16 bits (e.g. Win+X -> "LWin", Win+F1 -> "F12").
 pub fn menu_label(vk_code: i32, modifiers: i32) -> String {
     if is_empty(vk_code) {
-        String::new()
-    } else {
-        hotkey_string(vk_code, modifiers)
+        return String::new();
     }
+    // GetKeyWithModifiers: keyCode | Keys.Shift/Control/Alt/LWin.
+    let mut key: i32 = vk_code & 0xFFFF;
+    if modifiers & MOD_WIN != 0 {
+        key |= vk::LWIN;
+    }
+    if modifiers & MOD_SHIFT != 0 {
+        key |= 0x0001_0000; // Keys.Shift
+    }
+    if modifiers & MOD_CTRL != 0 {
+        key |= 0x0002_0000; // Keys.Control
+    }
+    if modifiers & MOD_ALT != 0 {
+        key |= 0x0004_0000; // Keys.Alt
+    }
+
+    let mut out = String::new();
+    for (flag, name) in [(0x0002_0000, "Ctrl"), (0x0004_0000, "Alt"), (0x0001_0000, "Shift")] {
+        if key & flag != 0 {
+            out.push_str(name);
+            out.push('+');
+        }
+    }
+    push_keys_converter_name(&mut out, key & 0xFFFF);
+    out
+}
+
+/// `KeysConverter.ConvertToString` key-term lookup for the low 16 bits of a
+/// `Keys` value, probed verbatim from .NET Framework 4.x (`Framework64
+/// v4.0.30319\System.Windows.Forms.dll` in the reference Wine prefix).
+/// VKs with no `Keys` member append nothing (leaving e.g. a trailing "Ctrl+").
+fn push_keys_converter_name(out: &mut String, key_only: i32) {
+    let name = match key_only {
+        0x01 => "LButton",
+        0x02 => "RButton",
+        0x03 => "Cancel",
+        0x04 => "MButton",
+        0x05 => "XButton1",
+        0x06 => "XButton2",
+        0x08 => "Back",
+        0x09 => "Tab",
+        0x0A => "LineFeed",
+        0x0C => "Clear",
+        0x0D => "Enter",
+        0x10 => "ShiftKey",
+        0x11 => "ControlKey",
+        0x12 => "Menu",
+        0x13 => "Pause",
+        0x14 => "Capital",
+        0x15 => "KanaMode",
+        0x17 => "JunjaMode",
+        0x18 => "FinalMode",
+        0x19 => "HanjaMode",
+        0x1B => "Escape",
+        0x1C => "IMEConvert",
+        0x1D => "IMENonconvert",
+        0x1E => "IMEAceept",
+        0x1F => "IMEModeChange",
+        0x20 => "Space",
+        0x21 => "PgUp",
+        0x22 => "PgDn",
+        0x23 => "End",
+        0x24 => "Home",
+        0x25 => "Left",
+        0x26 => "Up",
+        0x27 => "Right",
+        0x28 => "Down",
+        0x29 => "Select",
+        0x2A => "Print",
+        0x2B => "Execute",
+        0x2C => "PrintScreen",
+        0x2D => "Ins",
+        0x2E => "Del",
+        0x2F => "Help",
+        0x30..=0x39 => {
+            out.push((b'0' + (key_only - 0x30) as u8) as char);
+            return;
+        }
+        0x41..=0x5A => {
+            out.push((b'A' + (key_only - 0x41) as u8) as char);
+            return;
+        }
+        0x5B => "LWin",
+        0x5C => "RWin",
+        0x5D => "Apps",
+        0x5F => "Sleep",
+        0x60..=0x69 => {
+            out.push_str("NumPad");
+            out.push((b'0' + (key_only - 0x60) as u8) as char);
+            return;
+        }
+        0x6A => "Multiply",
+        0x6B => "Add",
+        0x6C => "Separator",
+        0x6D => "Subtract",
+        0x6E => "Decimal",
+        0x6F => "Divide",
+        0x70..=0x87 => {
+            out.push('F');
+            out.push_str(&(key_only - 0x6F).to_string());
+            return;
+        }
+        0x90 => "NumLock",
+        0x91 => "Scroll",
+        0xA0 => "LShiftKey",
+        0xA1 => "RShiftKey",
+        0xA2 => "LControlKey",
+        0xA3 => "RControlKey",
+        0xA4 => "LMenu",
+        0xA5 => "RMenu",
+        0xA6 => "BrowserBack",
+        0xA7 => "BrowserForward",
+        0xA8 => "BrowserRefresh",
+        0xA9 => "BrowserStop",
+        0xAA => "BrowserSearch",
+        0xAB => "BrowserFavorites",
+        0xAC => "BrowserHome",
+        0xAD => "VolumeMute",
+        0xAE => "VolumeDown",
+        0xAF => "VolumeUp",
+        0xB0 => "MediaNextTrack",
+        0xB1 => "MediaPreviousTrack",
+        0xB2 => "MediaStop",
+        0xB3 => "MediaPlayPause",
+        0xB4 => "LaunchMail",
+        0xB5 => "SelectMedia",
+        0xB6 => "LaunchApplication1",
+        0xB7 => "LaunchApplication2",
+        0xBA => "Oem1",
+        0xBB => "Oemplus",
+        0xBC => "Oemcomma",
+        0xBD => "OemMinus",
+        0xBE => "OemPeriod",
+        0xBF => "OemQuestion",
+        0xC0 => "Oemtilde",
+        0xDB => "OemOpenBrackets",
+        0xDC => "Oem5",
+        0xDD => "Oem6",
+        0xDE => "Oem7",
+        0xDF => "Oem8",
+        0xE2 => "OemBackslash",
+        0xE5 => "ProcessKey",
+        0xE7 => "Packet",
+        0xF6 => "Attn",
+        0xF7 => "Crsel",
+        0xF8 => "Exsel",
+        0xF9 => "EraseEof",
+        0xFA => "Play",
+        0xFB => "Zoom",
+        0xFC => "NoName",
+        0xFD => "Pa1",
+        0xFE => "OemClear",
+        _ => return,
+    };
+    out.push_str(name);
 }
 
 #[cfg(test)]
@@ -194,5 +356,41 @@ mod tests {
         );
         assert_eq!(hotkey_string(0x70, MOD_CTRL), "Ctrl+F1");
         assert_eq!(hotkey_string(0x35, 0), "5");
+    }
+
+    // menu_label mirrors KeysConverter.ConvertToString, probed from the
+    // reference's .NET Framework 4.x System.Windows.Forms.dll.
+    #[test]
+    fn menu_label_matches_keysconverter() {
+        assert_eq!(menu_label(0, 0), "");
+        assert_eq!(menu_label(0x58, MOD_CTRL), "Ctrl+X");
+        // Modifier order is Ctrl, Alt, Shift — not Shift, Ctrl, Alt.
+        assert_eq!(
+            menu_label(0x58, MOD_SHIFT | MOD_CTRL | MOD_ALT),
+            "Ctrl+Alt+Shift+X"
+        );
+        assert_eq!(menu_label(0x0D, MOD_CTRL | MOD_ALT), "Ctrl+Alt+Enter");
+        assert_eq!(menu_label(0x70, MOD_SHIFT), "Shift+F1");
+        // Converter key names differ from the editor's GetStringRepresentation.
+        assert_eq!(menu_label(0x0D, 0), "Enter");
+        assert_eq!(menu_label(0x2D, 0), "Ins");
+        assert_eq!(menu_label(0x2E, 0), "Del");
+        assert_eq!(menu_label(0x21, 0), "PgUp");
+        assert_eq!(menu_label(0x22, 0), "PgDn");
+        assert_eq!(menu_label(0x14, 0), "Capital");
+        assert_eq!(menu_label(0x2C, 0), "PrintScreen");
+        assert_eq!(menu_label(0xBA, 0), "Oem1");
+        assert_eq!(menu_label(0xDB, 0), "OemOpenBrackets");
+        assert_eq!(menu_label(0xDC, 0), "Oem5");
+        assert_eq!(menu_label(0x6A, 0), "Multiply");
+        assert_eq!(menu_label(0x6E, 0), "Decimal");
+        assert_eq!(menu_label(0xA0, 0), "LShiftKey");
+        assert_eq!(menu_label(0xB5, 0), "SelectMedia");
+        // Win modifier ORs Keys.LWin (0x5B) into the low bits — degenerate.
+        assert_eq!(menu_label(0x58, MOD_WIN), "LWin");
+        assert_eq!(menu_label(0x70, MOD_WIN), "F12"); // 0x5B|0x70 = 0x7B
+        assert_eq!(menu_label(0x58, MOD_WIN | MOD_CTRL), "Ctrl+LWin");
+        // VKs with no Keys member leave a trailing '+' after modifiers.
+        assert_eq!(menu_label(0x07, MOD_CTRL), "Ctrl+");
     }
 }
