@@ -1860,12 +1860,19 @@ fn open_integer_prompt(ctx: &ShellCtx, prompt: IntegerPrompt) {
 /// Drain `PlaybackHost` requests with real dialogs where a Slint form
 /// exists: `ConfirmYesNo` -> rfd Yes/No, `PromptString`/`PromptInt` ->
 /// `PromptForm` in string/integer mode (the C# `PlaybackForm.Prompt*`
-/// helpers both show `PromptForm`). `ShowMessage` prints,
-/// `RunOnUiThread` runs inline (the drain already runs on the UI
-/// thread).
+/// helpers both show `PromptForm`). `ShowMessage` -> the C#
+/// `TopMostMessageBox` modal (caption `"Message"`, OK, Information icon,
+/// blocks playback until dismissed), `RunOnUiThread` runs inline (the
+/// drain already runs on the UI thread).
 pub fn service_ui_request(_ctx: &ShellCtx, req: UiRequest) {
     match req {
-        UiRequest::ShowMessage(text) => println!("{text}"),
+        UiRequest::ShowMessage(text) => {
+            message_dialog()
+                .set_title("Message")
+                .set_description(&text)
+                .set_level(rfd::MessageLevel::Info)
+                .show();
+        }
         UiRequest::RunOnUiThread(action) => action(),
         UiRequest::ConfirmYesNo { text, reply } => {
             let _ = reply.send(confirm_yes_no(&text));
