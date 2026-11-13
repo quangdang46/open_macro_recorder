@@ -246,7 +246,10 @@ pub fn settings_draft_for_runtime(runtime: &LauncherRuntime) -> LauncherSettings
     settings_draft(
         &runtime.store(),
         &settings_store::load_settings(),
-        load_launcher_settings().auto_start,
+        // C# `Settings` static ctor probes the Run key once at startup
+        // (`GetValue(...) != ""`); the JSON store is only a fallback for
+        // platforms with no login-item mechanism.
+        auto_start_probe().unwrap_or_else(|| load_launcher_settings().auto_start),
     )
 }
 
@@ -436,6 +439,67 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
 fn apply_auto_start_platform(_enabled: bool) -> io::Result<()> {
     // No login-item mechanism wired for other platforms (documented).
     Ok(())
+}
+
+/// C# `Settings` static ctor: `_autoStart = RunKey.GetValue(
+/// "OpenMacroRecorder Hotkey Macro Launcher", "") != ""` — the checkbox reflects
+/// the actual OS registration, probed once. `None` on platforms with
+/// no equivalent so callers can fall back to the JSON store.
+#[cfg(windows)]
+fn auto_start_probe() -> Option<bool> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+    };
+    const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const VALUE_NAME: &str = "OpenMacroRecorder Hotkey Macro Launcher";
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let sub_key = wide(RUN_KEY);
+    let value_name = wide(VALUE_NAME);
+    let mut hk: HKEY = std::ptr::null_mut();
+    // SAFETY: standard registry calls; buffers are NUL-terminated UTF-16.
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            sub_key.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hk,
+        )
+    };
+    if rc != 0 || hk.is_null() {
+        return Some(false);
+    }
+    let mut buf = [0u8; 1024];
+    let mut len = buf.len() as u32;
+    let mut ty = 0u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hk,
+            value_name.as_ptr(),
+            std::ptr::null(),
+            &mut ty,
+            buf.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    unsafe {
+        RegCloseKey(hk);
+    }
+    // GetValue(name, "") != "" — missing value or empty string -> false.
+    Some(rc == 0 && len > 2)
+}
+
+#[cfg(target_os = "macos")]
+fn auto_start_probe() -> Option<bool> {
+    let plist = directories::BaseDirs::new()
+        .map(|b| b.home_dir().join("Library/LaunchAgents/com.OpenMacroRecorder.hotkeymacrolauncher.plist"))?;
+    Some(plist.exists())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn auto_start_probe() -> Option<bool> {
+    None
 }
 
 // ---------------- launcher-only settings store -------------------------------
