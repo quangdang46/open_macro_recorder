@@ -1420,6 +1420,8 @@ pub fn open_edit_find_pixel(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditFindPixelForm_Load`: `ActiveControl = tbRGBColor`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
@@ -1571,6 +1573,8 @@ pub fn open_edit_if_pixel_found(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditIfPixelFoundForm_Load`: `ActiveControl = tbRGBColor`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
@@ -1696,6 +1700,8 @@ pub fn open_edit_if_pixel(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditIfPixelForm_Load`: `ActiveControl = tbX`.
+    form.invoke_focus_primary();
     Ok(())
 }
 

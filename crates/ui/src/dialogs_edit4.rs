@@ -1136,6 +1136,8 @@ pub fn open_edit_comment(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditCommentForm_Load`: `ActiveControl = txCommentText`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
@@ -1335,6 +1337,8 @@ pub fn open_edit_goto(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditGotoForm_Load`: `ActiveControl = cmbLabelName`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
@@ -1420,6 +1424,8 @@ pub fn open_edit_if_clip(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditIfClipForm_Load`: `ActiveControl = txClipboardText`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
@@ -1502,6 +1508,8 @@ pub fn open_edit_if_cur_iter(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditIfCurIterForm_Load`: `ActiveControl = numericUpDown1`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
@@ -1587,6 +1595,8 @@ pub fn open_edit_if_message(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditIfMessageForm_Load`: `ActiveControl = txMessage`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
@@ -1648,6 +1658,8 @@ pub fn open_edit_label(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditLabelForm_Load`: `ActiveControl = txLabelName`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
@@ -1709,6 +1721,8 @@ pub fn open_edit_message_box(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditMessageBoxForm_Load`: `ActiveControl = txMessage`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
@@ -1787,6 +1801,8 @@ pub fn open_edit_play_macro(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditPlayMacroForm_Load`: `ActiveControl = txPath`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
@@ -1859,6 +1875,8 @@ pub fn open_edit_ras(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditRasForm_Load`: `ActiveControl = lstRASConnections`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
@@ -1920,6 +1938,8 @@ pub fn open_edit_repeat(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditRepeatForm_Load`: `ActiveControl = txtRepeatCount`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
