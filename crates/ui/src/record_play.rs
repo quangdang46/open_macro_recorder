@@ -60,7 +60,7 @@ use openrecorder_engine::backends::RecordedInput;
 #[cfg(windows)]
 use openrecorder_engine::WINDOWS_WHEEL_DELTA;
 use openrecorder_engine::{
-    create_host, hotkey_string, merge_recorded, HotkeyModifiers, InputRecorder, KeyboardEventType,
+    create_host, merge_recorded, HotkeyModifiers, InputRecorder, KeyboardEventType,
     MacroCommandsCollection, MouseEventCodes, PlatformHost, PlaybackEngine, PlaybackEvent,
     PlaybackHost, RecordMergeMode, Recorder, Settings, SharedCommand, WheelScroll,
 };
@@ -417,6 +417,11 @@ impl Inner {
     /// register; a failed `try_register_hotkey` is recorded in
     /// `hotkey_warning` (the C# shows a message box).
     fn register_hotkey(&self, vk: i32, mods: HotkeyModifiers, name: &str, action: HotkeyAction) {
+        // C# `MainForm.RegisterHotKeys` skips `KeyCode == 0` outright —
+        // an empty hotkey is "not bound", not a registration failure.
+        if vk <= 0 {
+            return;
+        }
         self.host.unregister_hotkey(vk, mods);
         let weak = self.weak();
         let ok = self.host.try_register_hotkey(
@@ -429,10 +434,19 @@ impl Inner {
             }),
         );
         if !ok {
-            *lock(&self.hotkey_warning) = Some(format!(
-                "Could not register the {name} hotkey ({})",
-                hotkey_string(vk, mods)
-            ));
+            // C# `MainForm.cs:828-850` warns only for the three main
+            // hotkeys (PLAY/RECORD/STEP PLAYBACK); recording/playback
+            // hotkey failures are silent.
+            if matches!(
+                action,
+                HotkeyAction::PlayAll | HotkeyAction::RecordToggle | HotkeyAction::StepPlayback
+            ) {
+                let warning = format!(
+                    "Warning: Failed to register {name} hotkey. Might be taken by another app.\nPlease consider assigning a different key in 'Settings'."
+                );
+                *lock(&self.hotkey_warning) = Some(warning.clone());
+                lock(&self.ui_requests).push(UiRequest::ShowMessage(warning));
+            }
             self.notify();
         }
     }
@@ -697,10 +711,6 @@ impl Inner {
 
     fn record_pause_toggle_hotkey_pub(&self) {
         self.record_pause_toggle(true);
-    }
-
-    fn play_at_cursor_pub(&self, selected: &[usize]) {
-        self.play_at_cursor_inner(selected);
     }
 
     fn play_all_pub(&self) {

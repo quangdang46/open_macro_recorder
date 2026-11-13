@@ -226,18 +226,20 @@ impl MacroCommand for WaitForUserCommand {
                 // unregister + PauseExecution(100) + ResumePlayWaitForUser
                 // tail — it does not return early.
                 return_flow.store(true, Ordering::SeqCst);
-            } else {
-                let abort_flag = abort_macro.clone();
-                let resume_flag = return_flow.clone();
-                ctx.host.try_register_hotkey(
-                    ctx.settings.abort_play_key,
-                    ctx.settings.abort_play_key_mod,
-                    Box::new(move || {
-                        abort_flag.store(true, Ordering::SeqCst);
-                        resume_flag.store(true, Ordering::SeqCst);
-                    }),
-                );
             }
+            // C# registers the abort hotkey unconditionally in the
+            // non-WaitForAnything branch — even when the resume chord
+            // failed to register.
+            let abort_flag = abort_macro.clone();
+            let resume_flag = return_flow.clone();
+            ctx.host.try_register_hotkey(
+                ctx.settings.abort_play_key,
+                ctx.settings.abort_play_key_mod,
+                Box::new(move || {
+                    abort_flag.store(true, Ordering::SeqCst);
+                    resume_flag.store(true, Ordering::SeqCst);
+                }),
+            );
         }
 
         let timeout = self.pause_in_milliseconds.abs();
@@ -884,8 +886,9 @@ mod tests {
         let start = Instant::now();
         cmd.process(&mut f.ctx());
         assert!(start.elapsed() < Duration::from_millis(500));
-        // Only the failed own-hotkey attempt; abort hotkey never registered.
-        assert_eq!(f.host.registered.lock().unwrap().len(), 1);
+        // C# still attempts the abort hotkey even when the resume chord
+        // fails — two registration attempts total.
+        assert_eq!(f.host.registered.lock().unwrap().len(), 2);
         // C# falls through to the unregister tail even on registration
         // failure — both unregistrations still happen (no-ops on the
         // host side for keys that were never registered).

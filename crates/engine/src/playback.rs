@@ -458,7 +458,9 @@ impl Shared {
         };
         // `me` is the weak self-ref installed by `PlaybackEngine::new`.
         let weak: Weak<Shared> = self.me.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        {
+        // C# `PlaybackForm_Shown` only registers non-empty hotkeys
+        // (`KeyCode != Hotkey.Empty`); an unbound chord is skipped.
+        if abort_vk > 0 {
             let weak = weak.clone();
             self.host.try_register_hotkey(
                 abort_vk,
@@ -470,15 +472,17 @@ impl Shared {
                 }),
             );
         }
-        self.host.try_register_hotkey(
-            pause_vk,
-            pause_mods,
-            Box::new(move || {
-                if let Some(shared) = weak.upgrade() {
-                    Shared::pause_resume(&shared);
-                }
-            }),
-        );
+        if pause_vk > 0 {
+            self.host.try_register_hotkey(
+                pause_vk,
+                pause_mods,
+                Box::new(move || {
+                    if let Some(shared) = weak.upgrade() {
+                        Shared::pause_resume(&shared);
+                    }
+                }),
+            );
+        }
     }
 
     /// Port of `PlaybackEngine.PausePlayWaitForUser`'s engine side —
