@@ -38,9 +38,9 @@ pub use command::{
 };
 pub use host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
 pub use mcr_write::{
-    extract_compiled_exe_trailer, parse_compiled_exe_trailer, serialize_commands,
-    serialize_commands_with_delay_prefixes, serialize_with_trailer, write_commands_to_file,
-    CompiledExeSettings,
+    apply_compiled_exe_trailer, compiled_exe_trailer_line, extract_compiled_exe_trailer,
+    parse_compiled_exe_trailer, serialize_commands, serialize_commands_with_delay_prefixes,
+    serialize_with_trailer, write_commands_to_file, CompiledExeSettings,
 };
 pub use playback::{PlaybackEngine, PlaybackEvent};
 pub use primitives::{

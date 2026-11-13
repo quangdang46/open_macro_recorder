@@ -111,17 +111,21 @@ pub fn payload_from_bytes(bytes: &[u8]) -> Result<String> {
 }
 
 /// Tolerant per-line parse — the `MacroRunner/Program.cs` contract
-/// (`CreateFromCommandString` per line, `null` results skipped). Malformed
-/// lines are dropped instead of aborting the whole macro.
+/// (`CreateFromCommandString(line.Trim())` per line, `null` results
+/// skipped). Unlike [`eng::mcr::parse_commands`] this does NOT apply the
+/// `<int> : ` delay prefix and DOES trim each line — matching the
+/// runner, not `ReadCommandsFromFile`. Malformed lines are dropped
+/// instead of aborting the whole macro.
 pub fn parse_commands_tolerant(text: &str) -> Vec<eng::SharedCommand> {
     let mut out = Vec::new();
     // `StreamReader.ReadLine` splits on `\r\n`, lone `\r` and `\n`.
     for line in eng::mcr::csharp_lines(text) {
-        if line.trim().is_empty() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        if let Ok(cmds) = eng::mcr::parse_commands(line) {
-            out.extend(cmds);
+        if let Ok(Some(parsed)) = eng::mcr::parse_command_string_default(trimmed) {
+            out.push(parsed.command);
         }
     }
     out
@@ -145,7 +149,11 @@ pub fn compile_macro(
     // `read_to_string` would reject UTF-16 .mcr files outright.
     let text = eng::mcr::read_text_csharp(&input.to_string_lossy())
         .with_context(|| format!("cannot read {}", input.display()))?;
-    let commands = parse_commands_tolerant(&text);
+    // `ReadCommandsFromFile` semantics (delay prefix honoured, first bad
+    // line aborts) — the compile input is a `.mcr` document, not a
+    // runner payload.
+    let commands = eng::mcr::parse_commands(&text)
+        .with_context(|| format!("cannot parse {}", input.display()))?;
     // Standalone CLI compile has no licence state — the trial cap applies.
     compile_commands(&commands, output, runner_template, settings, false)
 }
@@ -198,18 +206,6 @@ pub fn compile_commands(
     })
 }
 
-/// Apply a parsed trailer to persisted [`eng::Settings`] — the
-/// `MacroRunner/Program.cs` `ApplySettings` port (the `*mod` keys are
-/// handled by [`eng::parse_compiled_exe_trailer`] itself).
-fn apply_trailer(settings: &mut eng::Settings, trailer: &eng::CompiledExeSettings) {
-    settings.abort_play_key = trailer.abort_play_key;
-    settings.abort_play_key_mod = trailer.abort_play_key_mod;
-    settings.pause_play_key = trailer.pause_play_key;
-    settings.pause_play_key_mod = trailer.pause_play_key_mod;
-    settings.hide_play_wnd = trailer.hide_play_wnd;
-    settings.block_input_on_playback = trailer.block_input_on_playback;
-}
-
 /// `MacroRunner/Program.cs` port: split the settings trailer, parse the
 /// command lines, play via `PlaybackEngine`, and block until
 /// `PlaybackEvent::Finished`. Returns the process exit code
@@ -224,12 +220,16 @@ pub fn play_payload(payload: &str) -> i32 {
 }
 
 fn play_payload_with(payload: &str, platform_host: Box<dyn eng::PlatformHost>) -> i32 {
-    let (macro_text, trailer) = eng::extract_compiled_exe_trailer(payload);
+    let (macro_text, trailer_line) = {
+        let (text, _) = eng::extract_compiled_exe_trailer(payload);
+        (text, eng::compiled_exe_trailer_line(payload))
+    };
 
-    // C# `Settings.Load()` then `ApplySettings(trailer)`.
+    // C# `Settings.Load()` then `ApplySettings(trailer)` — only keys
+    // present in the trailer overwrite the loaded settings.
     let mut settings = eng::load_settings();
-    if let Some(t) = &trailer {
-        apply_trailer(&mut settings, t);
+    if let Some(line) = &trailer_line {
+        eng::apply_compiled_exe_trailer(&mut settings, line);
     }
 
     let commands = parse_commands_tolerant(&macro_text);

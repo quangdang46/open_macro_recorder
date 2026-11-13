@@ -199,6 +199,45 @@ pub fn parse_compiled_exe_trailer(line: &str) -> Option<CompiledExeSettings> {
     Some(s)
 }
 
+/// The raw trailer line of a compiled-EXE payload — the last `'\n'`-split
+/// line starting with `"abortkey="` — or `None` (same gate as
+/// [`extract_compiled_exe_trailer`]).
+pub fn compiled_exe_trailer_line(payload: &str) -> Option<String> {
+    payload
+        .split('\n')
+        .rfind(|l| l.starts_with("abortkey="))
+        .map(str::to_string)
+}
+
+/// Apply a raw trailer line to persisted [`Settings`] — the
+/// `MacroRunner/Program.cs` `ApplySettings` contract: only keys actually
+/// present in the line are overwritten; absent keys keep the user's
+/// loaded settings (unlike [`CompiledExeSettings`] which defaults the
+/// missing ones).
+pub fn apply_compiled_exe_trailer(settings: &mut Settings, line: &str) {
+    let line = line.trim();
+    if !line.starts_with("abortkey=") {
+        return;
+    }
+    for part in line.split(';').filter(|p| !p.is_empty()) {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let Ok(v) = value.trim().parse::<i32>() else {
+            continue;
+        };
+        match key {
+            "abortkey" => settings.abort_play_key = v,
+            "pausekey" => settings.pause_play_key = v,
+            "hideplaybox" => settings.hide_play_wnd = v != 0,
+            "blockinput" => settings.block_input_on_playback = v != 0,
+            "abortkeymod" => settings.abort_play_key_mod = HotkeyModifiers(v),
+            "pausekeymod" => settings.pause_play_key_mod = HotkeyModifiers(v),
+            _ => {}
+        }
+    }
+}
+
 /// Split a compiled-EXE payload into `(macro_text, settings)` — the
 /// `MacroRunner/Program.cs` trailer split: the LAST `'\n'`-separated line
 /// starting with `"abortkey="` is the trailer; everything before it is macro

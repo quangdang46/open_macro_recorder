@@ -410,6 +410,17 @@ pub fn parse_line(
     )
 }
 
+/// [`parse_command_string`] using the global [`register_command_parser`]
+/// registry — the `MacroRunner`-style entry point for callers that parse
+/// one command per already-split line.
+pub fn parse_command_string_default(
+    text: &str,
+) -> Result<Option<ParsedCommand>, ParseError> {
+    crate::command_parsers::register_all();
+    let factories = parsers().lock().expect("mcr parser registry poisoned");
+    parse_command_string(text, &factories)
+}
+
 /// Port of `CreateFromCommandString` for a single already-delay-stripped
 /// line — bare keywords, `LABEL`/`COMMENT` prefixes, trailing-`" :"` strip,
 /// `" : "` split, `fields[0]` dispatch. `Ok(None)` = C# `return null`.
