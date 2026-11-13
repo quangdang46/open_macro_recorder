@@ -57,11 +57,19 @@ export component DlgButton inherits Rectangle {
     in property <bool> bold: false;
     height: 23px;
 
-    background: ta.pressed
-        ? #d0d0d0
-        : (ta.has-hover && root.enabled ? #e5f1fb : #e1e1e1);
+    // Win7-themed push button: rounded corners, vertical face gradient,
+    // subtle state shifts (hover lightens, press darkens). Disabled is
+    // the flat grey plate WinForms draws.
+    border-radius: 3px;
     border-width: 1px;
-    border-color: #a0a0a0;
+    border-color: root.enabled ? #a6a6a6 : #c8c8c8;
+    background: !root.enabled
+        ? #e1e1e1
+        : (ta.pressed
+            ? @linear-gradient(180deg, #d6d6d6 0%, #c4c4c4 100%)
+            : (ta.has-hover
+                ? @linear-gradient(180deg, #f4f9ff 0%, #dce9f7 100%)
+                : @linear-gradient(180deg, #ffffff 0%, #f2f2f2 55%, #e6e6e6 100%)));
 
     Text {
         width: 100%;
