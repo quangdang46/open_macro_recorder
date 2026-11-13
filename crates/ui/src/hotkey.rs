@@ -70,9 +70,9 @@ pub mod vk {
 }
 
 /// `true` when the chord carries no key (vk_code == 0), matching
-/// `Hotkey.Empty` in the C# code.
+/// `Hotkey.Empty` in the C# code (`(int)KeyCode == 0`).
 pub fn is_empty(vk_code: i32) -> bool {
-    vk_code <= 0
+    vk_code == 0
 }
 
 /// Display name for a VK code, mirroring `key-name` in `hotkey_control.slint`
@@ -217,28 +217,6 @@ pub fn vk_for_text(t: &str) -> i32 {
         }
     };
     vk
-}
-
-/// Formats `(vk_code, modifiers)` like `Hotkey.GetStringRepresentation`:
-/// "None" when empty, otherwise e.g. "Ctrl+Alt+X".
-pub fn hotkey_string(vk_code: i32, modifiers: i32) -> String {
-    if is_empty(vk_code) {
-        return "None".to_string();
-    }
-    let mut prefix = String::new();
-    if modifiers & MOD_SHIFT != 0 {
-        prefix.push_str("Shift+");
-    }
-    if modifiers & MOD_CTRL != 0 {
-        prefix.push_str("Ctrl+");
-    }
-    if modifiers & MOD_ALT != 0 {
-        prefix.push_str("Alt+");
-    }
-    if modifiers & MOD_WIN != 0 {
-        prefix.push_str("Windows+");
-    }
-    format!("{}{}", prefix, key_name(vk_code))
 }
 
 /// Menu `ShortcutKeys` label: "" when the hotkey is empty (C# leaves
@@ -416,19 +394,6 @@ fn push_keys_converter_name(out: &mut String, key_only: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn formats_chords() {
-        assert_eq!(hotkey_string(0, 0), "None");
-        assert_eq!(hotkey_string(0x58, 0), "X");
-        assert_eq!(hotkey_string(0x58, MOD_CTRL | MOD_ALT), "Ctrl+Alt+X");
-        assert_eq!(
-            hotkey_string(0x5A, MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_WIN),
-            "Shift+Ctrl+Alt+Windows+Z"
-        );
-        assert_eq!(hotkey_string(0x70, MOD_CTRL), "Ctrl+F1");
-        assert_eq!(hotkey_string(0x35, 0), "5");
-    }
 
     // menu_label mirrors KeysConverter.ConvertToString, probed from the
     // reference's .NET Framework 4.x System.Windows.Forms.dll.

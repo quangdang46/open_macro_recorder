@@ -30,10 +30,10 @@ export component HotkeyControl inherits TextInput {
         if (root.override-active) {
             root.override-label
         } else {
-            root.chord-text(root.vk-code, root.modifier-flags)
+            root.display-chord()
         }
     }
-    out property <string> hotkey-string: root.chord-text(root.vk-code, root.modifier-flags);
+    out property <string> hotkey-string: root.display-chord();
 
     // Internal state -------------------------------------------------------
     // override-label shows a transient capture-time message ("... + Invalid key"
@@ -42,13 +42,38 @@ export component HotkeyControl inherits TextInput {
     // public properties automatically fall back to the normal chord display.
     // (The C# control leaves its literal Text untouched until the next key;
     // this binding reproduces that persistence for the captured state.)
+    // `_modifiers` — the raw Keys-space value, faithfully reproducing the
+    // C# type confusion in `HotkeyModifiersNative`:
+    //   * programmatic load (the property SETTER) stores LOW VK bits
+    //     (ShiftKey=16, ControlKey=17, Menu=18 OR-ed together);
+    //   * user capture stores `e.Modifiers` HIGH flag bits
+    //     (Shift=65536, Control=131072, Alt=262144).
+    // `mods-keys-valid` distinguishes the two; -1 means "derive from the
+    // bound modifier-flags" (the load path).
+    private property <int> mods-keys: 0;
+    private property <bool> mods-keys-valid: false;
+
     private property <string> override-label: "";
     private property <int> override-vk: -1;
-    private property <int> override-mods: -1;
+    private property <int> override-emods: -1;
     private property <bool> override-active:
         root.override-label != ""
         && root.vk-code == root.override-vk
-        && root.modifier-flags == root.override-mods;
+        && root.effective-mods-keys() == root.override-emods;
+
+    // `HotkeyModifiersNative` GETTER semantics on the bound property:
+    // `modifier-flags` always carries the DECODED committed value. An
+    // external write (programmatic load) is re-encoded through the low
+    // Keys bits and written back decoded — C#'s getter corrupts loaded
+    // chords exactly this way (Ctrl -> Ctrl+Shift etc.). Internal
+    // capture writes already store the decoded value so this settles
+    // immediately (decode(low-encode(x)) is a fixed point for every x).
+    changed modifier-flags => {
+        let want = root.decode-mods(root.effective-mods-keys());
+        if (root.modifier-flags != want) {
+            root.modifier-flags = want;
+        }
+    }
 
     // Public API -----------------------------------------------------------
 
@@ -58,7 +83,11 @@ export component HotkeyControl inherits TextInput {
     /// Programmatically set the chord without validation (like C#'s setter).
     public function set-hotkey(vk: int, mods: int) {
         root.vk-code = vk;
-        root.modifier-flags = mods;
+        // Programmatic writes take the C# `HotkeyModifiersNative` SETTER
+        // path (low Keys bits) — `mods-keys-valid` stays false so the
+        // display derives the low-bit encoding from modifier-flags.
+        root.mods-keys-valid = false;
+        root.modifier-flags = Math.mod(mods, 8);
         root.override-label = "";
     }
 
@@ -99,6 +128,7 @@ export component HotkeyControl inherits TextInput {
             // Delete here lands on the same reset.)
             root.vk-code = 0;
             root.modifier-flags = 0;
+            root.mods-keys-valid = false;
             root.override-label = "";
             root.chord-changed(0, 0);
             return accept;
@@ -108,21 +138,33 @@ export component HotkeyControl inherits TextInput {
             return accept;
         }
 
-        root.modifier-flags = root.mods-flags(event.modifiers, root.allow-win-modifier);
+        // `_modifiers = e.Modifiers` — the Keys HIGH flag bits. Win is
+        // never part of `KeyData & Keys.Modifiers`, so meta is dropped
+        // even when `allow-win-modifier` is set (the C# control has no
+        // Win path at all).
+        root.mods-keys = (event.modifiers.shift ? 65536 : 0)
+            + (event.modifiers.control ? 131072 : 0)
+            + (event.modifiers.alt ? 262144 : 0);
+        root.mods-keys-valid = true;
+        // `HotkeyModifiersNative` getter bug: it masks `_modifiers` with
+        // the LOW VKs (16/17/18), which never match high flag bits —
+        // every user-captured chord commits Modifiers=None.
+        root.modifier-flags = 0;
         root.vk-code = vk;
 
-        // Port of HotkeyControl.Redraw() capture-time validation.
+        // Port of HotkeyControl.Redraw() capture-time validation — the
+        // comparisons run against the Keys-space `_modifiers` value.
+        let emods = root.mods-keys;
         if (vk == 91 || vk == 92) {
             // LWin/RWin: `_hotkey` keeps 91/92 (the Hotkey property returns
             // and persists them) while Redraw shows "None".
         } else {
-            if ((root.modifier-flags == 4 || root.modifier-flags == 0)
-                && root.need-non-shift(vk)) {
-                if (root.modifier-flags != 0) {
+            if ((emods == 65536 || emods == 0) && root.need-non-shift(vk)) {
+                if (emods != 0) {
                     // Shift + a key that needs a non-shift modifier: invalid.
                     root.vk-code = 0;
                     root.set-override(
-                        root.mods-display(root.modifier-flags) + " + Invalid key");
+                        root.mods-keys-name(emods) + " + Invalid key");
                 } else {
                     // Bare special key: assign default modifiers like the
                     // original. C# Redraw: keys NOT in needNonAltGrModifier
@@ -130,18 +172,18 @@ export component HotkeyControl inherits TextInput {
                     // get 327680 = Shift+Alt. (Both the recorder and the
                     // launcher HotkeyControl share this identical code.)
                     if (root.need-non-altgr(vk)) {
-                        root.modifier-flags = 5;   // Shift+Alt
+                        root.mods-keys = 327680;   // Shift+Alt (327680)
                     } else {
-                        root.modifier-flags = 3;   // Alt+Ctrl
+                        root.mods-keys = 393216;   // Ctrl+Alt  (393216)
                     }
                 }
             }
-            if (root.modifier-flags == 3 && root.need-non-altgr(vk)) {
+            if (root.mods-keys == 393216 && root.need-non-altgr(vk)) {
                 // AltGr (Ctrl+Alt) + digit is invalid on layouts that use
                 // AltGr for character input.
                 root.vk-code = 0;
                 root.set-override(
-                    root.mods-display(root.modifier-flags) + " + Invalid key");
+                    root.mods-keys-name(root.mods-keys) + " + Invalid key");
             }
             if (root.vk-code == 16 || root.vk-code == 17 || root.vk-code == 18) {
                 // Pressing a modifier key alone: drop it from the chord but
@@ -149,7 +191,7 @@ export component HotkeyControl inherits TextInput {
                 // (`_hotkey = 0`, then Text = mods + " + " + "None").
                 root.vk-code = 0;
                 root.set-override(
-                    root.mods-display(root.modifier-flags) + " + None");
+                    root.mods-keys-name(root.mods-keys) + " + None");
             }
         }
 
@@ -165,6 +207,7 @@ export component HotkeyControl inherits TextInput {
             && !event.modifiers.control && !event.modifiers.alt
             && !event.modifiers.shift) {
             root.modifier-flags = 0;
+            root.mods-keys-valid = false;
             root.override-label = "";
         }
         return reject;
@@ -178,48 +221,80 @@ export component HotkeyControl inherits TextInput {
     function set-override(label: string) {
         root.override-label = label;
         root.override-vk = root.vk-code;
-        root.override-mods = root.modifier-flags;
+        root.override-emods = root.effective-mods-keys();
     }
 
-    /// `Keys.ToString()` chord text — the exact string the C# TextBox shows:
-    /// "None" for empty/LWin/RWin, bare key name without modifiers, else
-    /// `"<Shift, Control, Alt> + <Key>"`.
-    function chord-text(vk: int, mods: int) -> string {
+    /// The `_modifiers` value the display/commit paths should use:
+    /// the captured Keys-space value when the user pressed a key, else
+    /// the low-bit encoding of the bound `modifier-flags` (the C#
+    /// `HotkeyModifiersNative` setter path).
+    function effective-mods-keys() -> int {
+        return root.mods-keys-valid
+            ? root.mods-keys
+            : root.low-encode(root.modifier-flags);
+    }
+
+    /// Engine flags (Alt=1 Ctrl=2 Shift=4, Win masked out) -> the LOW
+    /// Keys values the C# `HotkeyModifiersNative` setter OR-s together:
+    /// ShiftKey=16, ControlKey=17, Menu=18. Because the values
+    /// overlap as bits the OR collapses: any Ctrl+Alt combo -> 19.
+    function low-encode(f: int) -> int {
+        let f7 = Math.mod(f, 8);
+        let has2 = f7 == 2 || f7 == 3 || f7 == 6 || f7 == 7;
+        let has1 = f7 == 1 || f7 == 3 || f7 == 5 || f7 == 7;
+        let has4 = f7 == 4 || f7 == 5 || f7 == 6 || f7 == 7;
+        if (has2 && has1) { return 19; }   // 17|18
+        if (has2) { return 17; }           // ControlKey
+        if (has1) { return 18; }           // Menu
+        if (has4) { return 16; }           // ShiftKey
+        return 0;
+    }
+
+    /// `HotkeyModifiersNative` GETTER — masks `_modifiers` with the LOW
+    /// VKs and maps hits to engine flags. The overlapping masks make
+    /// loaded chords commit corrupted modifiers: Ctrl -> Ctrl+Shift,
+    /// Alt -> Alt+Shift, any Ctrl+Alt combo -> all three; captured
+    /// (high-flag) chords always commit None.
+    function decode-mods(v: int) -> int {
+        // C# `(_modifiers & Keys.X) == Keys.X` with overlapping low VKs:
+        // ControlKey=17(0b10001) contains ShiftKey's 0b10000 bit, so
+        // ControlKey also satisfies the Shift test, Menu(18) does too.
+        let ctrl = v == 17 || v == 19;
+        let alt = v == 18 || v == 19;
+        let shift = v == 16 || v == 17 || v == 18 || v == 19;
+        return (alt ? 1 : 0) + (ctrl ? 2 : 0) + (shift ? 4 : 0);
+    }
+
+    /// `_modifiers.ToString()` for the Keys-space value — flag-enum
+    /// names joined ", " for the high capture bits, exact member names
+    /// for the low setter bits (19 is Keys.Pause, not a combo).
+    function mods-keys-name(v: int) -> string {
+        if (v == 0) { return ""; }
+        if (v >= 65536) {
+            let a = v == 65536 || v == 196608 || v == 327680 || v == 458752;
+            let b = v == 131072 || v == 196608 || v == 393216 || v == 458752;
+            let c = v == 262144 || v == 327680 || v == 393216 || v == 458752;
+            return (a ? "Shift" : "")
+                + ((a && (b || c)) ? ", " : "")
+                + (b ? "Control" : "")
+                + ((b && c) ? ", " : "")
+                + (c ? "Alt" : "");
+        }
+        if (v == 16) { return "ShiftKey"; }
+        if (v == 17) { return "ControlKey"; }
+        if (v == 18) { return "Menu"; }
+        if (v == 19) { return "Pause"; }
+        return "";
+    }
+
+    /// `Redraw`'s final Text: `"None"` for empty/LWin/RWin, bare key
+    /// name when `_modifiers == 0`, else `mods + " + " + key`.
+    function display-chord() -> string {
+        let vk = root.vk-code;
         if (vk <= 0 || vk == 91 || vk == 92) { return "None"; }
-        if (mods == 0) { return root.keys-name(vk); }
-        return root.mods-display(mods) + " + " + root.keys-name(vk);
-    }
-
-    /// `_modifiers.ToString()` — flag-enum names joined ", " in ascending
-    /// flag order (Shift, Control, Alt). `(Keys)0` prints "None".
-    function mods-display(mods: int) -> string {
-        if (mods == 0) { return "None"; }
-        let a = has-shift(mods);
-        let b = has-ctrl(mods);
-        let c = has-alt(mods);
-        return (a ? "Shift" : "")
-            + ((a && (b || c)) ? ", " : "")
-            + (b ? "Control" : "")
-            + ((b && c) ? ", " : "")
-            + (c ? "Alt" : "");
-    }
-
-    /// Packs Slint's KeyboardModifiers into engine flags (Alt=1 Ctrl=2 Shift=4 Win=8).
-    function mods-flags(m: KeyboardModifiers, allow-win: bool) -> int {
-        (m.shift ? 4 : 0)
-        + (m.control ? 2 : 0)
-        + (m.alt ? 1 : 0)
-        + (m.meta && allow-win ? 8 : 0)
-    }
-
-    function has-shift(m: int) -> bool {
-        return m == 4 || m == 5 || m == 6 || m == 7 || m == 12 || m == 13 || m == 14 || m == 15;
-    }
-    function has-ctrl(m: int) -> bool {
-        return m == 2 || m == 3 || m == 6 || m == 7 || m == 10 || m == 11 || m == 14 || m == 15;
-    }
-    function has-alt(m: int) -> bool {
-        return m == 1 || m == 3 || m == 5 || m == 7 || m == 9 || m == 11 || m == 13 || m == 15;
+        let mk = root.effective-mods-keys();
+        if (mk == 0) { return root.keys-name(vk); }
+        return root.mods-keys-name(mk) + " + " + root.keys-name(vk);
     }
 
     /// Keys that cannot be used with Shift only (ported from

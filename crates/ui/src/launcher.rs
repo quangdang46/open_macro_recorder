@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use openrecorder_engine::settings_store::config_dir;
 
-use crate::hotkey::hotkey_string;
+use openrecorder_engine::{keys_representation, HotkeyModifiers};
 use crate::LauncherRow;
 
 /// C# `SaveHotkeysToRegistry` deletes stale `Hotkey1`..`Hotkey255`
@@ -76,6 +76,12 @@ pub struct HotkeyEntry {
     /// `Hotkey{n}enabled` — the list checkbox; toggling registers or
     /// unregisters the OS hotkey (`MacroHotkey.IsEnabled` setter).
     pub enabled: bool,
+    /// Runtime-only `Hotkey.Registered` flag — whether THIS entry's
+    /// chord currently holds an OS registration. Not persisted (the
+    /// C# flag is likewise runtime state rebuilt by `RegisterAllHotkeys`
+    /// at startup).
+    #[serde(skip)]
+    pub registered: bool,
 }
 
 impl Default for HotkeyEntry {
@@ -87,19 +93,22 @@ impl Default for HotkeyEntry {
             modifier: 0,
             path: String::new(),
             enabled: true,
+            registered: false,
         }
     }
 }
 
 impl HotkeyEntry {
-    /// `MacroHotkey.TextRepresentation` / `Hotkey.ToString()`.
+    /// `MacroHotkey.TextRepresentation` -> `Hotkey.GetStringRepresentation`
+    /// (NOT `Hotkey.ToString`): no `"(none)"` shortcut, and `keyCode <= 57`
+    /// loses its first char — an empty chord displays as `"one"`.
     pub fn hotkey_display(&self) -> String {
-        hotkey_string(self.vk, self.modifier)
+        keys_representation(self.vk, HotkeyModifiers(self.modifier))
     }
 
     /// `Hotkey.Empty` (`(int)KeyCode == 0`).
     pub fn is_empty(&self) -> bool {
-        self.vk <= 0
+        self.vk == 0
     }
 
     /// `MacroHotkey.Replay`'s `File.Exists(Macropath)` gate.
@@ -281,7 +290,8 @@ pub fn entry_order_for_sort(entries: &[HotkeyEntry], column: i32, ascending: boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hotkey::{hotkey_string, MOD_ALT, MOD_CTRL, MOD_SHIFT};
+    use openrecorder_engine::{keys_representation, HotkeyModifiers};
+    use crate::hotkey::{MOD_ALT, MOD_CTRL, MOD_SHIFT};
 
     fn entry() -> HotkeyEntry {
         HotkeyEntry {
@@ -289,18 +299,21 @@ mod tests {
             modifier: MOD_CTRL | MOD_ALT,
             path: "C:\\macros\\test.mcr".into(),
             enabled: true,
+            registered: false,
         }
     }
 
     #[test]
-    fn entry_display_matches_hotkey_string() {
+    fn entry_display_matches_get_string_representation() {
         assert_eq!(
             entry().hotkey_display(),
-            hotkey_string(0x58, MOD_CTRL | MOD_ALT)
+            keys_representation(0x58, HotkeyModifiers(MOD_CTRL | MOD_ALT))
         );
         assert_eq!(entry().hotkey_display(), "Ctrl+Alt+X");
-        assert!(entry().is_empty() == false);
-        assert!(HotkeyEntry::default().is_empty());
+        // `GetStringRepresentation` has no "(none)" shortcut: Keys.None
+        // ("None") loses its first char via Substring(1) -> "one".
+        assert_eq!(HotkeyEntry::default().hotkey_display(), "one");
+        assert_eq!(HotkeyEntry::default().is_empty(), true);
         assert_eq!(HotkeyEntry::default().enabled, true);
     }
 
@@ -315,6 +328,7 @@ mod tests {
             modifier: MOD_SHIFT,
             path: "rel/path.mcr".into(),
             enabled: false,
+            registered: false,
         });
         store.save_to(&path).unwrap();
 
@@ -369,18 +383,21 @@ mod tests {
                 modifier: 0,
                 path: "b.mcr".into(),
                 enabled: true,
+            registered: false,
             },
             HotkeyEntry {
                 vk: 0x59,
                 modifier: 0,
                 path: "A.mcr".into(),
                 enabled: true,
+            registered: false,
             },
             HotkeyEntry {
                 vk: 0x5A,
                 modifier: MOD_CTRL,
                 path: "c.mcr".into(),
                 enabled: true,
+            registered: false,
             },
         ];
         // display: "X", "Y", "Ctrl+Z" -> ascending hotkey sort: Ctrl+Z, X, Y
