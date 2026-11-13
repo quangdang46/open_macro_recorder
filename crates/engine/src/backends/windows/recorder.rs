@@ -184,25 +184,24 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput) {
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 // Signed high word of mouseData — `(short)(mouseData >> 16)`.
+                // C# records the command even when the delta is zero.
                 let raw = (mouse_data >> 16) as u16 as i16 as i32;
-                if raw != 0 {
-                    rec.on_mouse_wheel(
-                        x,
-                        y,
-                        WheelScroll {
-                            code: if msg == WM_MOUSEWHEEL {
-                                MouseEventCodes::Wheel
-                            } else {
-                                MouseEventCodes::HorizontalWheel
-                            },
-                            raw_delta: raw,
-                            units_per_notch: WINDOWS_WHEEL_DELTA,
-                            use_current_position: false,
+                rec.on_mouse_wheel(
+                    x,
+                    y,
+                    WheelScroll {
+                        code: if msg == WM_MOUSEWHEEL {
+                            MouseEventCodes::Wheel
+                        } else {
+                            MouseEventCodes::HorizontalWheel
                         },
-                        host,
-                        &settings,
-                    );
-                }
+                        raw_delta: raw,
+                        units_per_notch: WINDOWS_WHEEL_DELTA,
+                        use_current_position: false,
+                    },
+                    host,
+                    &settings,
+                );
             }
             // C# `SysHook_MouseEvent` records EVERY message verbatim —
             // `(MouseEventCodes)mouseEventCode` preserves unknown ids

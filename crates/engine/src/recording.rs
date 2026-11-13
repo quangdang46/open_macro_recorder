@@ -452,9 +452,9 @@ impl Recorder {
         self.add(shared(cmd));
     }
 
-    /// Mouse wheel / horizontal wheel. Zero `raw_delta`s are dropped like the
-    /// original `(short)(mouseData >> 16) != 0` / `delta == 0` checks; the
-    /// stored `WheelDelta` is `raw_delta / units_per_notch` (see
+    /// Mouse wheel / horizontal wheel. `SysHook_MouseEvent` adds the
+    /// command unconditionally — even a zero `WheelDelta` is recorded.
+    /// The stored `WheelDelta` is `raw_delta / units_per_notch` (see
     /// [`wheel_delta_units`]). See [`WheelScroll`] for the platform split on
     /// coordinate recording.
     pub fn on_mouse_wheel(
@@ -465,7 +465,7 @@ impl Recorder {
         host: &dyn PlatformHost,
         settings: &Settings,
     ) {
-        if !self.accepts_events() || !settings.enable_mouse_recording || scroll.raw_delta == 0 {
+        if !self.accepts_events() || !settings.enable_mouse_recording {
             return;
         }
         let wheel_delta = wheel_delta_units(scroll.raw_delta, scroll.units_per_notch);
@@ -915,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_wheel_zero_delta_dropped_and_units_normalized() {
+    fn mouse_wheel_zero_delta_recorded_and_units_normalized() {
         let (mut rec, mut host, settings) = started_recorder(0);
         let scroll = |raw| WheelScroll {
             code: MouseEventCodes::Wheel,
@@ -924,12 +924,14 @@ mod tests {
             use_current_position: false,
         };
         host.tick_ms = 5;
+        // C# `SysHook_MouseEvent` adds the command unconditionally —
+        // even a zero WheelDelta is recorded.
         rec.on_mouse_wheel(1, 2, scroll(0), &host, &settings);
-        assert_eq!(rec.command_count(), 0);
+        assert_eq!(rec.command_count(), 2); // delay(5ms) + wheel-zero
         host.tick_ms = 10;
         rec.on_mouse_wheel(1, 2, scroll(240), &host, &settings);
-        assert_eq!(rec.command_count(), 2); // delay + wheel (delta 5ms)
-        let m = rec.commands()[1].lock().unwrap();
+        assert_eq!(rec.command_count(), 4); // delay + wheel-zero + delay + wheel
+        let m = rec.commands()[3].lock().unwrap();
         assert_eq!(m.mouse_event_code(), Some(MouseEventCodes::Wheel));
         // Wheel describe column is "Wheel: <delta>".
         assert_eq!(m.describe()[2], "Wheel: 2");
