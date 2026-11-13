@@ -1878,7 +1878,7 @@ fn open_integer_prompt(ctx: &ShellCtx, prompt: IntegerPrompt) {
 /// `TopMostMessageBox` modal (caption `"Message"`, OK, Information icon,
 /// blocks playback until dismissed), `RunOnUiThread` runs inline (the
 /// drain already runs on the UI thread).
-pub fn service_ui_request(_ctx: &ShellCtx, req: UiRequest) {
+pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
     match req {
         UiRequest::ShowMessage(text) => {
             message_dialog()
@@ -1888,6 +1888,12 @@ pub fn service_ui_request(_ctx: &ShellCtx, req: UiRequest) {
                 .show();
         }
         UiRequest::RunOnUiThread(action) => action(),
+        // C# `ReplayCurrent()`: `Skip(SelectedItems[0].Index)` then play
+        // that one command (`PlaybackModes.Current`).
+        UiRequest::StepPlayback => {
+            let sel = ctx.state.borrow().selection().to_vec();
+            ctx.recorder.play_at_cursor(&sel);
+        }
         UiRequest::ConfirmYesNo { text, reply } => {
             let _ = reply.send(confirm_yes_no(&text));
         }

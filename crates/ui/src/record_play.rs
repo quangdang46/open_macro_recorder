@@ -98,6 +98,9 @@ pub enum UiRequest {
     },
     /// `IPlaybackHost.RunOnUiThread` — execute on the UI thread.
     RunOnUiThread(Box<dyn FnOnce() + Send>),
+    /// Step-by-step hotkey — needs the UI-side list selection, so it is
+    /// routed through the request queue like the other UI-touching work.
+    StepPlayback,
 }
 
 // ---------- public enums ----------
@@ -438,7 +441,13 @@ impl Inner {
         match action {
             HotkeyAction::PlayAll => self.play_hotkey(),
             HotkeyAction::RecordToggle => self.record_hotkey(),
-            HotkeyAction::StepPlayback => self.play_at_cursor_pub(&[]),
+            // C# `_hkStepByStepPlay_Pressed` -> `ReplayCurrent()` plays
+            // `listCommands.SelectedItems[0]` — the selection lives in
+            // AppState, so route through the UI request queue.
+            HotkeyAction::StepPlayback => {
+                lock(&self.ui_requests).push(UiRequest::StepPlayback);
+                self.notify();
+            }
             HotkeyAction::AbortRecording => {
                 self.trim_last_key_event();
                 self.finish_recording_pub();
