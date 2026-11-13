@@ -3,8 +3,8 @@
 //! internal notes.md E1: JSON store on all platforms at
 //! `<config dir>/OpenMacroRecorder/` (`settings.json` + `recent.json`),
 //! keeping the C# `SettingsData` key names. On Windows a one-time
-//! `HKCU\Software\OpenMacroRecorder\Macro Recorder` import should run before the first
-//! JSON load — see [`import_windows_registry_settings`].
+//! `HKCU\Software\OpenMacroRecorder\Macro Recorder` import runs when the JSON files
+//! do not exist yet (see the "Windows registry import" section).
 //!
 //! C# compatibility notes (`Settings.Load`/`Save`, `MainForm.AddRecent`):
 //! - Missing or corrupt files fall back to defaults / an empty list; the
@@ -53,7 +53,20 @@ pub fn recent_path() -> Option<PathBuf> {
 /// everything and keeps defaults; no backup is kept).
 pub fn load_settings() -> Settings {
     match settings_path() {
-        Some(path) => load_settings_from(&path),
+        Some(path) => {
+            // E1 one-time import: a missing JSON store on Windows means
+            // first run of the port — pull `HKCU\Software\OpenMacroRecorder\Macro
+            // Recorder` once and persist it so later loads stay JSON.
+            #[cfg(windows)]
+            if !path.exists() {
+                if let Some(mut imported) = import_windows_registry_settings() {
+                    apply_pause_play_key_migration(&mut imported);
+                    let _ = save_settings_to(&path, &imported);
+                    return imported;
+                }
+            }
+            load_settings_from(&path)
+        }
         None => Settings::default(),
     }
 }
@@ -108,7 +121,17 @@ fn apply_pause_play_key_migration(settings: &mut Settings) {
 /// dropped.
 pub fn load_recent_files() -> Vec<String> {
     match recent_path() {
-        Some(path) => load_recent_files_from(&path),
+        Some(path) => {
+            #[cfg(windows)]
+            if !path.exists() {
+                let files = import_windows_registry_recent_files();
+                if !files.is_empty() {
+                    let _ = save_recent_files_to(&path, &files);
+                    return files;
+                }
+            }
+            load_recent_files_from(&path)
+        }
         None => Vec::new(),
     }
 }
@@ -169,13 +192,133 @@ pub fn record_recent_file(path: &str) {
     let _ = save_recent_files(&files);
 }
 
-/// E1 one-time import: on Windows, copy `HKCU\Software\OpenMacroRecorder\Macro
-/// Recorder` values into the JSON store before first load. Implemented by
-/// the Windows backend bead (needs `winreg`); until then Windows uses the
-/// JSON path like every other platform.
+// ---------------- Windows registry import (E1) ----------------
+
+/// `HKCU\Software\OpenMacroRecorder\Macro Recorder` — the original's only store.
 #[cfg(windows)]
-pub fn import_windows_registry_settings(_settings: &mut Settings) {
-    // TODO(windows-backend): read HKCU values once, mark imported.
+const REGISTRY_SUBKEY: &str = r"Software\OpenMacroRecorder\Macro Recorder";
+
+#[cfg(windows)]
+fn registry_key() -> Option<winreg::RegKey> {
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(REGISTRY_SUBKEY)
+        .ok()
+}
+
+/// `RegistryKey.GetValue(name, default)` + `(int)` cast — .NET stores
+/// ints as REG_DWORD; REG_SZ numerals are accepted for foreign writers.
+#[cfg(windows)]
+fn reg_i32(key: &winreg::RegKey, name: &str, default: i32) -> i32 {
+    reg_i32_opt(key, name).unwrap_or(default)
+}
+
+#[cfg(windows)]
+fn reg_i32_opt(key: &winreg::RegKey, name: &str) -> Option<i32> {
+    if let Ok(v) = key.get_value::<u32, _>(name) {
+        return Some(v as i32);
+    }
+    if let Ok(v) = key.get_value::<u64, _>(name) {
+        return i32::try_from(v).ok();
+    }
+    key.get_value::<String, _>(name)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+}
+
+/// `Convert.ToBoolean(GetValue(name, default))` — bools land as
+/// REG_DWORD 0/1 via `SetValue`; REG_SZ "true"/"false" also parses.
+#[cfg(windows)]
+fn reg_bool(key: &winreg::RegKey, name: &str, default: bool) -> bool {
+    if let Some(v) = reg_i32_opt(key, name) {
+        return v != 0;
+    }
+    if let Ok(s) = key.get_value::<String, _>(name) {
+        return matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes"
+        );
+    }
+    default
+}
+
+/// Read `Settings.Load`'s registry table verbatim — every `GetValue`
+/// default mirrored, including the `HideRecordingConfimation` typo and
+/// the `PausePlayKey == 19` migration. Window geometry uses `-1` (unset)
+/// for missing values: the C# screen-relative defaults are computed at
+/// apply time, which our `-1` sentinel already reproduces.
+#[cfg(windows)]
+fn import_windows_registry_settings() -> Option<Settings> {
+    let key = registry_key()?;
+    let ctrl = HotkeyModifiers::CONTROL.0;
+    let alt_ctrl = HotkeyModifiers::ALT.0 | HotkeyModifiers::CONTROL.0;
+    let mut s = Settings {
+        playback_speed: reg_i32(&key, "PlaybackSpeed", 5),
+        record_mouse_moves: reg_bool(&key, "RecordMouseMoves", true),
+        number_of_playbacks: reg_i32(&key, "NumberOfPlaybacks", 1),
+        auto_play_shell_open: reg_bool(&key, "AutoPlayShellOpen", false),
+        enable_keyboard_recording: reg_bool(&key, "EnableKeyboardRecording", true),
+        enable_mouse_recording: reg_bool(&key, "EnableMouseRecording", true),
+        auto_close_shell_open: reg_bool(&key, "AutoCloseShellOpen", false),
+        start_maximized: reg_bool(&key, "StartMaximized", false),
+        abort_play_key: reg_i32(&key, "AbortPlayKey", 81),
+        abort_play_key_mod: HotkeyModifiers(reg_i32(&key, "AbortPlayKeyMod", ctrl)),
+        abort_rec_key: reg_i32(&key, "AbortRecKey", 81),
+        abort_rec_key_mod: HotkeyModifiers(reg_i32(&key, "AbortRecKeyMod", ctrl)),
+        pause_play_key: reg_i32(&key, "PausePlayKey", 80),
+        pause_play_key_mod: HotkeyModifiers(reg_i32(&key, "PausePlayKeyMod", ctrl)),
+        record_key: reg_i32(&key, "RecordKey", 82),
+        record_key_mod: HotkeyModifiers(reg_i32(&key, "RecordKeyMod", ctrl)),
+        step_by_step_play_key: reg_i32(&key, "StepByStepPlayKey", 121),
+        step_by_step_play_key_mod: HotkeyModifiers(reg_i32(
+            &key,
+            "StepByStepPlayKeyMod",
+            alt_ctrl,
+        )),
+        spy_mode: reg_bool(&key, "SpyMode", false),
+        standart_toolbar: reg_bool(&key, "StandartToolbar", true),
+        insert_toolbar: reg_bool(&key, "InsertToolbar", true),
+        playback_ignore_timeouts: reg_bool(&key, "PlaybackIgnoreTimeouts", false),
+        hide_play_wnd: reg_bool(&key, "HidePlayWnd", false),
+        dont_restore_mouse_position_after_playback: reg_bool(
+            &key,
+            "DontRestoreMousePositionAfterPlayback",
+            false,
+        ),
+        record_relative_mouse_coords: reg_bool(&key, "RecordRelativeMouseCoords", false),
+        record_mouse_offsets: reg_bool(&key, "RecordMouseOffsets", false),
+        invert_mouse_buttons: reg_bool(&key, "InvertMouseButtons", false),
+        pause_on_mouse: reg_bool(&key, "PauseOnMouse", false),
+        block_input_on_playback: reg_bool(&key, "BlockInputOnPlayback", false),
+        disable_startup_screen: reg_bool(&key, "DisableStartupScreen", false),
+        check_for_updates: reg_bool(&key, "CheckForUpdates", true),
+        play_rec_forms_on_the_right: reg_bool(&key, "PlayRecFormsOnTheRight", false),
+        // Registry keeps the original "Confimation" typo; JSON does not.
+        hide_recording_confirmation: reg_bool(&key, "HideRecordingConfimation", false),
+        window_top: reg_i32_opt(&key, "WindowTop").unwrap_or(-1),
+        window_left: reg_i32_opt(&key, "WindowLeft").unwrap_or(-1),
+        window_width: reg_i32_opt(&key, "WindowWidth").unwrap_or(-1),
+        window_height: reg_i32_opt(&key, "WindowHeight").unwrap_or(-1),
+        ..Settings::default()
+    };
+    // `Settings.Load` migrates PausePlayKey==19 right after reading.
+    apply_pause_play_key_migration(&mut s);
+    Some(s)
+}
+
+/// `RecentFiles.LoadFromRegistry` — `RecentFile1..5` in order, empties
+/// skipped, cap [`MAX_RECENT_FILES`].
+#[cfg(windows)]
+fn import_windows_registry_recent_files() -> Vec<String> {
+    let Some(key) = registry_key() else {
+        return Vec::new();
+    };
+    (1..=MAX_RECENT_FILES as u32)
+        .filter_map(|i| {
+            key.get_value::<String, _>(&format!("RecentFile{i}"))
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .collect()
 }
 
 #[cfg(test)]
