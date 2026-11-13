@@ -1,15 +1,19 @@
 // HotkeyControl — port of MacroRecorder's HotkeyControl (EditForms/HotkeyControl.cs).
 //
 // A read-only, single-line capture field: while focused it records the next
-// key chord (modifiers + key) and displays it as "Ctrl+Alt+X" style text, or
-// "None" when empty. Backspace/Delete resets the chord. All keystrokes are
-// swallowed so no text can ever be typed.
+// key chord (modifiers + key) and displays it with `Keys.ToString()` semantics
+// ("Control, Alt + X", "Shift + LShiftKey", "None"), exactly like the C#
+// `Redraw()` which formats `_modifiers.ToString() + " + " + _hotkey.ToString()`.
+// Backspace/Delete resets the chord; Shift+Insert is swallowed untouched
+// (ProcessCmdKey keyData 65581). All keystrokes are swallowed so no text can
+// ever be typed.
 //
 // Value API (compatible with the engine's HotkeyModifiers flags):
-//   vk-code        - Windows virtual-key code, 0 = none, -1 = unmapped key
+//   vk-code        - Windows virtual-key code, 0 = none (91/92 = LWin/RWin,
+//                    displayed as "None" but kept, like C# `_hotkey`)
 //   modifier-flags - Alt=1, Ctrl=2, Shift=4, Win=8
-//   display-text   - what the box shows ("None", "Ctrl+Alt+X", "Shift+Invalid key")
-//   hotkey-string  - formatted chord ("None" or "Ctrl+Alt+X"), "None" when invalid/empty
+//   display-text   - what the box shows ("None", "Control, Alt + X", ...)
+//   hotkey-string  - same chord text without the transient override label
 //
 // `allow-win-modifier`: the C# `HotkeyControl.HotkeyModifiersNative` maps
 // only Control/Menu/ShiftKey — `Control.ModifierKeys` has no Win bit and
@@ -25,25 +29,19 @@ export component HotkeyControl inherits TextInput {
     out property <string> display-text: {
         if (root.override-active) {
             root.override-label
-        } else if (root.vk-code <= 0) {
-            "None"
         } else {
-            root.format-chord(root.vk-code, root.modifier-flags)
+            root.chord-text(root.vk-code, root.modifier-flags)
         }
     }
-    out property <string> hotkey-string: {
-        if (root.override-active || root.vk-code <= 0) {
-            "None"
-        } else {
-            root.format-chord(root.vk-code, root.modifier-flags)
-        }
-    }
+    out property <string> hotkey-string: root.chord-text(root.vk-code, root.modifier-flags);
 
     // Internal state -------------------------------------------------------
     // override-label shows a transient capture-time message ("... + Invalid key"
     // or "... + None") and only applies while (vk-code, modifier-flags) still
     // equals the state it was captured with, so programmatic sets of the
     // public properties automatically fall back to the normal chord display.
+    // (The C# control leaves its literal Text untouched until the next key;
+    // this binding reproduces that persistence for the captured state.)
     private property <string> override-label: "";
     private property <int> override-vk: -1;
     private property <int> override-mods: -1;
@@ -85,8 +83,20 @@ export component HotkeyControl inherits TextInput {
             // Tab / Shift+Tab: let focus traversal happen (WinForms moves focus too).
             return reject;
         }
+        if (vk == 45
+            && event.modifiers.shift
+            && !event.modifiers.control
+            && !event.modifiers.alt
+            && !event.modifiers.meta) {
+            // ProcessCmdKey swallows Shift+Insert (keyData 65581) before
+            // KeyDown: the chord state is left completely unchanged.
+            return accept;
+        }
         if (vk == 8 || vk == 46) {
             // Backspace (VK 8) / Delete (VK 46): reset the chord.
+            // (ProcessCmdKey also resets on bare Delete and Ctrl+Delete;
+            // KeyDown resets on KeyCode 46 regardless of modifiers, so any
+            // Delete here lands on the same reset.)
             root.vk-code = 0;
             root.modifier-flags = 0;
             root.override-label = "";
@@ -103,15 +113,16 @@ export component HotkeyControl inherits TextInput {
 
         // Port of HotkeyControl.Redraw() capture-time validation.
         if (vk == 91 || vk == 92) {
-            // LWin/RWin themselves display as "None".
-            root.vk-code = 0;
+            // LWin/RWin: `_hotkey` keeps 91/92 (the Hotkey property returns
+            // and persists them) while Redraw shows "None".
         } else {
             if ((root.modifier-flags == 4 || root.modifier-flags == 0)
                 && root.need-non-shift(vk)) {
                 if (root.modifier-flags != 0) {
                     // Shift + a key that needs a non-shift modifier: invalid.
                     root.vk-code = 0;
-                    root.set-override(root.mods-prefix(root.modifier-flags) + "Invalid key");
+                    root.set-override(
+                        root.mods-display(root.modifier-flags) + " + Invalid key");
                 } else {
                     // Bare special key: assign default modifiers like the
                     // original. C# Redraw: keys NOT in needNonAltGrModifier
@@ -129,13 +140,16 @@ export component HotkeyControl inherits TextInput {
                 // AltGr (Ctrl+Alt) + digit is invalid on layouts that use
                 // AltGr for character input.
                 root.vk-code = 0;
-                root.set-override(root.mods-prefix(root.modifier-flags) + "Invalid key");
+                root.set-override(
+                    root.mods-display(root.modifier-flags) + " + Invalid key");
             }
             if (root.vk-code == 16 || root.vk-code == 17 || root.vk-code == 18) {
                 // Pressing a modifier key alone: drop it from the chord but
-                // keep showing the held modifiers like the original.
+                // keep showing the held modifiers like the original
+                // (`_hotkey = 0`, then Text = mods + " + " + "None").
                 root.vk-code = 0;
-                root.set-override(root.mods-prefix(root.modifier-flags) + "None");
+                root.set-override(
+                    root.mods-display(root.modifier-flags) + " + None");
             }
         }
 
@@ -145,10 +159,11 @@ export component HotkeyControl inherits TextInput {
 
     key-released(event) => {
         // Port of HotkeyControl_KeyUp: once nothing is held and no chord was
-        // captured, go back to "None".
+        // captured, go back to "None". `Control.ModifierKeys` only covers
+        // Shift/Control/Alt — Win is not part of the mask.
         if (root.vk-code == 0
             && !event.modifiers.control && !event.modifiers.alt
-            && !event.modifiers.shift && !event.modifiers.meta) {
+            && !event.modifiers.shift) {
             root.modifier-flags = 0;
             root.override-label = "";
         }
@@ -164,6 +179,29 @@ export component HotkeyControl inherits TextInput {
         root.override-label = label;
         root.override-vk = root.vk-code;
         root.override-mods = root.modifier-flags;
+    }
+
+    /// `Keys.ToString()` chord text — the exact string the C# TextBox shows:
+    /// "None" for empty/LWin/RWin, bare key name without modifiers, else
+    /// `"<Shift, Control, Alt> + <Key>"`.
+    function chord-text(vk: int, mods: int) -> string {
+        if (vk <= 0 || vk == 91 || vk == 92) { return "None"; }
+        if (mods == 0) { return root.keys-name(vk); }
+        return root.mods-display(mods) + " + " + root.keys-name(vk);
+    }
+
+    /// `_modifiers.ToString()` — flag-enum names joined ", " in ascending
+    /// flag order (Shift, Control, Alt). `(Keys)0` prints "None".
+    function mods-display(mods: int) -> string {
+        if (mods == 0) { return "None"; }
+        let a = has-shift(mods);
+        let b = has-ctrl(mods);
+        let c = has-alt(mods);
+        return (a ? "Shift" : "")
+            + ((a && (b || c)) ? ", " : "")
+            + (b ? "Control" : "")
+            + ((b && c) ? ", " : "")
+            + (c ? "Alt" : "");
     }
 
     /// Packs Slint's KeyboardModifiers into engine flags (Alt=1 Ctrl=2 Shift=4 Win=8).
@@ -183,30 +221,6 @@ export component HotkeyControl inherits TextInput {
     function has-alt(m: int) -> bool {
         return m == 1 || m == 3 || m == 5 || m == 7 || m == 9 || m == 11 || m == 13 || m == 15;
     }
-    function has-win(m: int) -> bool {
-        return m >= 8;
-    }
-
-    /// "Shift+Ctrl+Alt+Windows+" style prefix, empty when no modifiers.
-    function mods-prefix(mods: int) -> string {
-        return (has-shift(mods) ? "Shift+" : "")
-            + (has-ctrl(mods) ? "Ctrl+" : "")
-            + (has-alt(mods) ? "Alt+" : "")
-            + (has-win(mods) ? "Windows+" : "");
-    }
-
-    /// Formats a chord like Hotkey.GetStringRepresentation: "Ctrl+Alt+X".
-    function format-chord(vk: int, mods: int) -> string {
-        if (vk <= 0) { return "None"; }
-        let name = root.key-name(vk);
-        let prefix = root.mods-prefix(mods);
-        if (prefix == "") { return name; }
-        return prefix + name;
-    }
-
-    // ------------------------------------------------------------------
-    // VK tables
-    // ------------------------------------------------------------------
 
     /// Keys that cannot be used with Shift only (ported from
     /// HotkeyControl.PopulateModifierLists / needNonShiftModifier).
@@ -234,6 +248,12 @@ export component HotkeyControl inherits TextInput {
     /// The winit backend reports the layout-mapped, unshifted character, so
     /// 'a'..'z', '0'..'9' and US punctuation cover the printable keys; shifted
     /// variants are also accepted as a fallback for other backends.
+    ///
+    /// Generic modifier keys map to the LEFT virtual-key codes (VK_LSHIFT
+    /// 160, VK_LCONTROL 162, VK_LMENU 164): WinForms KeyEventArgs.KeyCode
+    /// reports the side-specific VK, and Slint's generic Key.Shift/Control/Alt
+    /// is what the left side produces on the winit backend. The dedicated
+    /// Key.ShiftR/ControlR/AltGr map to the right-side VKs 161/163/165.
     function vk-for-text(t: string) -> int {
         // Control characters / private-use codes for non-printable keys.
         if (t == Key.Backspace) { return 8; }
@@ -241,13 +261,13 @@ export component HotkeyControl inherits TextInput {
         if (t == Key.Return) { return 13; }
         if (t == Key.Escape) { return 27; }
         if (t == Key.Delete) { return 46; }
-        if (t == Key.Shift) { return 16; }
-        if (t == Key.Control) { return 17; }
-        if (t == Key.Alt) { return 18; }
-        if (t == Key.AltGr) { return 165; }   // VK_RMENU
+        if (t == Key.Shift) { return 160; }   // VK_LSHIFT -> Keys.LShiftKey
+        if (t == Key.Control) { return 162; } // VK_LCONTROL -> Keys.LControlKey
+        if (t == Key.Alt) { return 164; }     // VK_LMENU -> Keys.LMenu
+        if (t == Key.AltGr) { return 165; }   // VK_RMENU -> Keys.RMenu
         if (t == Key.CapsLock) { return 20; }
-        if (t == Key.ShiftR) { return 161; }  // VK_RSHIFT
-        if (t == Key.ControlR) { return 163; } // VK_RCONTROL
+        if (t == Key.ShiftR) { return 161; }  // VK_RSHIFT -> Keys.RShiftKey
+        if (t == Key.ControlR) { return 163; } // VK_RCONTROL -> Keys.RControlKey
         if (t == Key.Meta) { return 91; }     // VK_LWIN
         if (t == Key.MetaR) { return 92; }    // VK_RWIN
         if (t == Key.Space) { return 32; }
@@ -345,66 +365,288 @@ export component HotkeyControl inherits TextInput {
         return -1;
     }
 
-    /// VK code -> display name (WinForms Keys-style names, digits as "0"-"9").
-    function key-name(vk: int) -> string {
+    /// `Keys.ToString()` for the hotkey VK — verbatim .NET Framework 4.x
+    /// output probed via csc.exe under Wine (see docs/UI-PARITY.md §16).
+    /// Undefined values fall back to the decimal rendering like
+    /// `Enum.ToString()` ("64", "300", ...).
+    function keys-name(vk: int) -> string {
+        if (vk == 0) { return "None"; }
+        if (vk == 1) { return "LButton"; }
+        if (vk == 2) { return "RButton"; }
+        if (vk == 3) { return "Cancel"; }
+        if (vk == 4) { return "MButton"; }
+        if (vk == 5) { return "XButton1"; }
+        if (vk == 6) { return "XButton2"; }
+        if (vk == 7) { return "LButton, XButton2"; }
         if (vk == 8) { return "Back"; }
         if (vk == 9) { return "Tab"; }
+        if (vk == 10) { return "LineFeed"; }
+        if (vk == 11) { return "LButton, LineFeed"; }
+        if (vk == 12) { return "Clear"; }
         if (vk == 13) { return "Return"; }
+        if (vk == 14) { return "RButton, Clear"; }
+        if (vk == 15) { return "RButton, Return"; }
+        if (vk == 16) { return "ShiftKey"; }
+        if (vk == 17) { return "ControlKey"; }
+        if (vk == 18) { return "Menu"; }
+        if (vk == 19) { return "Pause"; }
+        if (vk == 20) { return "Capital"; }
+        if (vk == 21) { return "KanaMode"; }
+        if (vk == 22) { return "RButton, Capital"; }
+        if (vk == 23) { return "JunjaMode"; }
+        if (vk == 24) { return "FinalMode"; }
+        if (vk == 25) { return "HanjaMode"; }
+        if (vk == 26) { return "RButton, FinalMode"; }
         if (vk == 27) { return "Escape"; }
+        if (vk == 28) { return "IMEConvert"; }
+        if (vk == 29) { return "IMENonconvert"; }
+        if (vk == 30) { return "IMEAceept"; }
+        if (vk == 31) { return "IMEModeChange"; }
         if (vk == 32) { return "Space"; }
-        if (vk == 44) { return "PrintScreen"; }
-        if (vk == 45) { return "Insert"; }
-        if (vk == 46) { return "Delete"; }
         if (vk == 33) { return "PageUp"; }
-        if (vk == 34) { return "PageDown"; }
+        if (vk == 34) { return "Next"; }
         if (vk == 35) { return "End"; }
         if (vk == 36) { return "Home"; }
         if (vk == 37) { return "Left"; }
         if (vk == 38) { return "Up"; }
         if (vk == 39) { return "Right"; }
         if (vk == 40) { return "Down"; }
-        if (vk == 19) { return "Pause"; }
-        if (vk == 20) { return "CapsLock"; }
-        if (vk == 144) { return "NumLock"; }
-        if (vk == 145) { return "Scroll"; }
+        if (vk == 41) { return "Select"; }
+        if (vk == 42) { return "Print"; }
+        if (vk == 43) { return "Execute"; }
+        if (vk == 44) { return "PrintScreen"; }
+        if (vk == 45) { return "Insert"; }
+        if (vk == 46) { return "Delete"; }
+        if (vk == 47) { return "Help"; }
+        if (vk == 48) { return "D0"; }
+        if (vk == 49) { return "D1"; }
+        if (vk == 50) { return "D2"; }
+        if (vk == 51) { return "D3"; }
+        if (vk == 52) { return "D4"; }
+        if (vk == 53) { return "D5"; }
+        if (vk == 54) { return "D6"; }
+        if (vk == 55) { return "D7"; }
+        if (vk == 56) { return "D8"; }
+        if (vk == 57) { return "D9"; }
+        if (vk == 58) { return "RButton, D8"; }
+        if (vk == 59) { return "RButton, D9"; }
+        if (vk == 60) { return "MButton, D8"; }
+        if (vk == 61) { return "MButton, D9"; }
+        if (vk == 62) { return "XButton2, D8"; }
+        if (vk == 63) { return "XButton2, D9"; }
+        if (vk == 64) { return "64"; }
+        if (vk == 65) { return "A"; }
+        if (vk == 66) { return "B"; }
+        if (vk == 67) { return "C"; }
+        if (vk == 68) { return "D"; }
+        if (vk == 69) { return "E"; }
+        if (vk == 70) { return "F"; }
+        if (vk == 71) { return "G"; }
+        if (vk == 72) { return "H"; }
+        if (vk == 73) { return "I"; }
+        if (vk == 74) { return "J"; }
+        if (vk == 75) { return "K"; }
+        if (vk == 76) { return "L"; }
+        if (vk == 77) { return "M"; }
+        if (vk == 78) { return "N"; }
+        if (vk == 79) { return "O"; }
+        if (vk == 80) { return "P"; }
+        if (vk == 81) { return "Q"; }
+        if (vk == 82) { return "R"; }
+        if (vk == 83) { return "S"; }
+        if (vk == 84) { return "T"; }
+        if (vk == 85) { return "U"; }
+        if (vk == 86) { return "V"; }
+        if (vk == 87) { return "W"; }
+        if (vk == 88) { return "X"; }
+        if (vk == 89) { return "Y"; }
+        if (vk == 90) { return "Z"; }
         if (vk == 91) { return "LWin"; }
         if (vk == 92) { return "RWin"; }
         if (vk == 93) { return "Apps"; }
-        if (vk == 16) { return "Shift"; }
-        if (vk == 17) { return "Control"; }
-        if (vk == 18) { return "Menu"; }
-        if (vk == 160) { return "LShift"; }
-        if (vk == 161) { return "RShift"; }
-        if (vk == 162) { return "LCtrl"; }
-        if (vk == 163) { return "RCtrl"; }
-        if (vk == 164) { return "LAlt"; }
-        if (vk == 165) { return "RAlt"; }
+        if (vk == 94) { return "RButton, RWin"; }
+        if (vk == 95) { return "Sleep"; }
+        if (vk == 96) { return "NumPad0"; }
+        if (vk == 97) { return "NumPad1"; }
+        if (vk == 98) { return "NumPad2"; }
+        if (vk == 99) { return "NumPad3"; }
+        if (vk == 100) { return "NumPad4"; }
+        if (vk == 101) { return "NumPad5"; }
+        if (vk == 102) { return "NumPad6"; }
+        if (vk == 103) { return "NumPad7"; }
+        if (vk == 104) { return "NumPad8"; }
+        if (vk == 105) { return "NumPad9"; }
+        if (vk == 106) { return "Multiply"; }
+        if (vk == 107) { return "Add"; }
+        if (vk == 108) { return "Separator"; }
+        if (vk == 109) { return "Subtract"; }
+        if (vk == 110) { return "Decimal"; }
+        if (vk == 111) { return "Divide"; }
+        if (vk == 112) { return "F1"; }
+        if (vk == 113) { return "F2"; }
+        if (vk == 114) { return "F3"; }
+        if (vk == 115) { return "F4"; }
+        if (vk == 116) { return "F5"; }
+        if (vk == 117) { return "F6"; }
+        if (vk == 118) { return "F7"; }
+        if (vk == 119) { return "F8"; }
+        if (vk == 120) { return "F9"; }
+        if (vk == 121) { return "F10"; }
+        if (vk == 122) { return "F11"; }
+        if (vk == 123) { return "F12"; }
+        if (vk == 124) { return "F13"; }
+        if (vk == 125) { return "F14"; }
+        if (vk == 126) { return "F15"; }
+        if (vk == 127) { return "F16"; }
+        if (vk == 128) { return "F17"; }
+        if (vk == 129) { return "F18"; }
+        if (vk == 130) { return "F19"; }
+        if (vk == 131) { return "F20"; }
+        if (vk == 132) { return "F21"; }
+        if (vk == 133) { return "F22"; }
+        if (vk == 134) { return "F23"; }
+        if (vk == 135) { return "F24"; }
+        if (vk == 136) { return "Back, F17"; }
+        if (vk == 137) { return "Back, F18"; }
+        if (vk == 138) { return "Back, F19"; }
+        if (vk == 139) { return "Back, F20"; }
+        if (vk == 140) { return "Back, F21"; }
+        if (vk == 141) { return "Back, F22"; }
+        if (vk == 142) { return "Back, F23"; }
+        if (vk == 143) { return "Back, F24"; }
+        if (vk == 144) { return "NumLock"; }
+        if (vk == 145) { return "Scroll"; }
+        if (vk == 146) { return "RButton, NumLock"; }
+        if (vk == 147) { return "RButton, Scroll"; }
+        if (vk == 148) { return "MButton, NumLock"; }
+        if (vk == 149) { return "MButton, Scroll"; }
+        if (vk == 150) { return "XButton2, NumLock"; }
+        if (vk == 151) { return "XButton2, Scroll"; }
+        if (vk == 152) { return "Back, NumLock"; }
+        if (vk == 153) { return "Back, Scroll"; }
+        if (vk == 154) { return "LineFeed, NumLock"; }
+        if (vk == 155) { return "LineFeed, Scroll"; }
+        if (vk == 156) { return "Clear, NumLock"; }
+        if (vk == 157) { return "Clear, Scroll"; }
+        if (vk == 158) { return "RButton, Clear, NumLock"; }
+        if (vk == 159) { return "RButton, Clear, Scroll"; }
+        if (vk == 160) { return "LShiftKey"; }
+        if (vk == 161) { return "RShiftKey"; }
+        if (vk == 162) { return "LControlKey"; }
+        if (vk == 163) { return "RControlKey"; }
+        if (vk == 164) { return "LMenu"; }
+        if (vk == 165) { return "RMenu"; }
         if (vk == 166) { return "BrowserBack"; }
+        if (vk == 167) { return "BrowserForward"; }
+        if (vk == 168) { return "BrowserRefresh"; }
+        if (vk == 169) { return "BrowserStop"; }
+        if (vk == 170) { return "BrowserSearch"; }
+        if (vk == 171) { return "BrowserFavorites"; }
+        if (vk == 172) { return "BrowserHome"; }
+        if (vk == 173) { return "VolumeMute"; }
+        if (vk == 174) { return "VolumeDown"; }
+        if (vk == 175) { return "VolumeUp"; }
+        if (vk == 176) { return "MediaNextTrack"; }
+        if (vk == 177) { return "MediaPreviousTrack"; }
+        if (vk == 178) { return "MediaStop"; }
+        if (vk == 179) { return "MediaPlayPause"; }
+        if (vk == 180) { return "LaunchMail"; }
+        if (vk == 181) { return "SelectMedia"; }
+        if (vk == 182) { return "LaunchApplication1"; }
+        if (vk == 183) { return "LaunchApplication2"; }
+        if (vk == 184) { return "Back, MediaNextTrack"; }
+        if (vk == 185) { return "Back, MediaPreviousTrack"; }
+        if (vk == 186) { return "Oem1"; }
+        if (vk == 187) { return "Oemplus"; }
+        if (vk == 188) { return "Oemcomma"; }
+        if (vk == 189) { return "OemMinus"; }
+        if (vk == 190) { return "OemPeriod"; }
+        if (vk == 191) { return "OemQuestion"; }
+        if (vk == 192) { return "Oemtilde"; }
+        if (vk == 193) { return "LButton, Oemtilde"; }
+        if (vk == 194) { return "RButton, Oemtilde"; }
+        if (vk == 195) { return "Cancel, Oemtilde"; }
+        if (vk == 196) { return "MButton, Oemtilde"; }
+        if (vk == 197) { return "XButton1, Oemtilde"; }
+        if (vk == 198) { return "XButton2, Oemtilde"; }
+        if (vk == 199) { return "LButton, XButton2, Oemtilde"; }
+        if (vk == 200) { return "Back, Oemtilde"; }
+        if (vk == 201) { return "Tab, Oemtilde"; }
+        if (vk == 202) { return "LineFeed, Oemtilde"; }
+        if (vk == 203) { return "LButton, LineFeed, Oemtilde"; }
+        if (vk == 204) { return "Clear, Oemtilde"; }
+        if (vk == 205) { return "Return, Oemtilde"; }
+        if (vk == 206) { return "RButton, Clear, Oemtilde"; }
+        if (vk == 207) { return "RButton, Return, Oemtilde"; }
+        if (vk == 208) { return "ShiftKey, Oemtilde"; }
+        if (vk == 209) { return "ControlKey, Oemtilde"; }
+        if (vk == 210) { return "Menu, Oemtilde"; }
+        if (vk == 211) { return "Pause, Oemtilde"; }
+        if (vk == 212) { return "Capital, Oemtilde"; }
+        if (vk == 213) { return "KanaMode, Oemtilde"; }
+        if (vk == 214) { return "RButton, Capital, Oemtilde"; }
+        if (vk == 215) { return "JunjaMode, Oemtilde"; }
+        if (vk == 216) { return "FinalMode, Oemtilde"; }
+        if (vk == 217) { return "HanjaMode, Oemtilde"; }
+        if (vk == 218) { return "RButton, FinalMode, Oemtilde"; }
+        if (vk == 219) { return "OemOpenBrackets"; }
+        if (vk == 220) { return "Oem5"; }
+        if (vk == 221) { return "Oem6"; }
+        if (vk == 222) { return "Oem7"; }
+        if (vk == 223) { return "Oem8"; }
+        if (vk == 224) { return "Space, Oemtilde"; }
+        if (vk == 225) { return "PageUp, Oemtilde"; }
+        if (vk == 226) { return "OemBackslash"; }
+        if (vk == 227) { return "LButton, OemBackslash"; }
+        if (vk == 228) { return "Home, Oemtilde"; }
+        if (vk == 229) { return "ProcessKey"; }
+        if (vk == 230) { return "MButton, OemBackslash"; }
+        if (vk == 231) { return "Packet"; }
+        if (vk == 232) { return "Down, Oemtilde"; }
+        if (vk == 233) { return "Select, Oemtilde"; }
+        if (vk == 234) { return "Back, OemBackslash"; }
+        if (vk == 235) { return "Tab, OemBackslash"; }
+        if (vk == 236) { return "PrintScreen, Oemtilde"; }
+        if (vk == 237) { return "Back, ProcessKey"; }
+        if (vk == 238) { return "Clear, OemBackslash"; }
+        if (vk == 239) { return "Back, Packet"; }
+        if (vk == 240) { return "D0, Oemtilde"; }
+        if (vk == 241) { return "D1, Oemtilde"; }
+        if (vk == 242) { return "ShiftKey, OemBackslash"; }
+        if (vk == 243) { return "ControlKey, OemBackslash"; }
+        if (vk == 244) { return "D4, Oemtilde"; }
+        if (vk == 245) { return "ShiftKey, ProcessKey"; }
+        if (vk == 246) { return "Attn"; }
+        if (vk == 247) { return "Crsel"; }
+        if (vk == 248) { return "Exsel"; }
+        if (vk == 249) { return "EraseEof"; }
+        if (vk == 250) { return "Play"; }
+        if (vk == 251) { return "Zoom"; }
+        if (vk == 252) { return "NoName"; }
+        if (vk == 253) { return "Pa1"; }
+        if (vk == 254) { return "OemClear"; }
+        if (vk == 255) { return "LButton, OemClear"; }
+        return root.num-to-str(vk);
+    }
 
-        if (vk >= 48 && vk <= 57) { return digit-name(vk - 48); }
-        if (vk >= 65 && vk <= 90) { return letter-name(vk - 65); }
-        if (vk >= 96 && vk <= 105) { return "NumPad" + digit-name(vk - 96); }
-        if (vk == 106) { return "NumPad*"; }
-        if (vk == 107) { return "NumPad+"; }
-        if (vk == 109) { return "NumPad-"; }
-        if (vk == 110) { return "NumPad."; }
-        if (vk == 111) { return "NumPad/"; }
-
-        if (vk == 186) { return ";"; }
-        if (vk == 187) { return "="; }
-        if (vk == 188) { return ","; }
-        if (vk == 189) { return "-"; }
-        if (vk == 190) { return "."; }
-        if (vk == 191) { return "/"; }
-        if (vk == 192) { return "`"; }
-        if (vk == 219) { return "["; }
-        if (vk == 220) { return "\\"; }
-        if (vk == 221) { return "]"; }
-        if (vk == 222) { return "'"; }
-
-        if (vk >= 112 && vk <= 135) { return "F" + int-name(vk - 111); }
-
-        return "Unknown";
+    function num-to-str(n: int) -> string {
+        if (n < 0) { return "?"; }
+        if (n < 10) { return root.digit-name(n); }
+        if (n < 100) {
+            return root.digit-name(n / 10) + root.digit-name(Math.mod(n, 10));
+        }
+        if (n < 1000) {
+            return root.digit-name(n / 100)
+                + root.digit-name(Math.mod(n / 10, 10))
+                + root.digit-name(Math.mod(n, 10));
+        }
+        if (n < 10000) {
+            return root.digit-name(n / 1000)
+                + root.digit-name(Math.mod(n / 100, 10))
+                + root.digit-name(Math.mod(n / 10, 10))
+                + root.digit-name(Math.mod(n, 10));
+        }
+        return "?";
     }
 
     function digit-name(d: int) -> string {
@@ -418,64 +660,6 @@ export component HotkeyControl inherits TextInput {
         if (d == 7) { return "7"; }
         if (d == 8) { return "8"; }
         if (d == 9) { return "9"; }
-        return "?";
-    }
-
-    function letter-name(i: int) -> string {
-        if (i == 0) { return "A"; }
-        if (i == 1) { return "B"; }
-        if (i == 2) { return "C"; }
-        if (i == 3) { return "D"; }
-        if (i == 4) { return "E"; }
-        if (i == 5) { return "F"; }
-        if (i == 6) { return "G"; }
-        if (i == 7) { return "H"; }
-        if (i == 8) { return "I"; }
-        if (i == 9) { return "J"; }
-        if (i == 10) { return "K"; }
-        if (i == 11) { return "L"; }
-        if (i == 12) { return "M"; }
-        if (i == 13) { return "N"; }
-        if (i == 14) { return "O"; }
-        if (i == 15) { return "P"; }
-        if (i == 16) { return "Q"; }
-        if (i == 17) { return "R"; }
-        if (i == 18) { return "S"; }
-        if (i == 19) { return "T"; }
-        if (i == 20) { return "U"; }
-        if (i == 21) { return "V"; }
-        if (i == 22) { return "W"; }
-        if (i == 23) { return "X"; }
-        if (i == 24) { return "Y"; }
-        if (i == 25) { return "Z"; }
-        return "?";
-    }
-
-    function int-name(n: int) -> string {
-        if (n == 1) { return "1"; }
-        if (n == 2) { return "2"; }
-        if (n == 3) { return "3"; }
-        if (n == 4) { return "4"; }
-        if (n == 5) { return "5"; }
-        if (n == 6) { return "6"; }
-        if (n == 7) { return "7"; }
-        if (n == 8) { return "8"; }
-        if (n == 9) { return "9"; }
-        if (n == 10) { return "10"; }
-        if (n == 11) { return "11"; }
-        if (n == 12) { return "12"; }
-        if (n == 13) { return "13"; }
-        if (n == 14) { return "14"; }
-        if (n == 15) { return "15"; }
-        if (n == 16) { return "16"; }
-        if (n == 17) { return "17"; }
-        if (n == 18) { return "18"; }
-        if (n == 19) { return "19"; }
-        if (n == 20) { return "20"; }
-        if (n == 21) { return "21"; }
-        if (n == 22) { return "22"; }
-        if (n == 23) { return "23"; }
-        if (n == 24) { return "24"; }
         return "?";
     }
 }
