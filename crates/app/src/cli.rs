@@ -214,7 +214,8 @@ pub fn play_text_headless(text: &str) -> i32 {
 /// Unreadable files exit `1` like an empty macro (C# `ReadCommandsFromFile`
 /// returns an empty list for a missing file -> `cmds.Count == 0` -> 1).
 pub fn play_file_headless(path: &Path) -> i32 {
-    match std::fs::read_to_string(path) {
+    // `File.OpenText` semantics (BOM sniff + lone-\r line splitting).
+    match eng::mcr::read_text_csharp(&path.to_string_lossy()) {
         Ok(text) => play_text_headless(&text),
         Err(e) => {
             eprintln!("openrecorder: cannot read {}: {e}", path.display());

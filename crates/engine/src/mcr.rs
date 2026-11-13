@@ -521,7 +521,7 @@ fn decode_utf32(bytes: &[u8], little_endian: bool) -> String {
 /// are all terminators (Rust `str::lines` only handles `\n`/`\r\n`).
 /// Empty segments between consecutive terminators are yielded so error
 /// line numbers match the physical line count.
-fn csharp_lines(text: &str) -> Vec<&str> {
+pub fn csharp_lines(text: &str) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;

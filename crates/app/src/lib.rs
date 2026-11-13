@@ -114,7 +114,8 @@ pub fn payload_from_bytes(bytes: &[u8]) -> Result<String> {
 /// lines are dropped instead of aborting the whole macro.
 pub fn parse_commands_tolerant(text: &str) -> Vec<eng::SharedCommand> {
     let mut out = Vec::new();
-    for line in text.lines() {
+    // `StreamReader.ReadLine` splits on `\r\n`, lone `\r` and `\n`.
+    for line in eng::mcr::csharp_lines(text) {
         if line.trim().is_empty() {
             continue;
         }
@@ -139,7 +140,9 @@ pub fn compile_macro(
     runner_template: &Path,
     settings: &eng::CompiledExeSettings,
 ) -> Result<CompileReport> {
-    let text = std::fs::read_to_string(input)
+    // `File.OpenText` semantics: BOM sniff (UTF-32/16/8) + lossy UTF-8 —
+    // `read_to_string` would reject UTF-16 .mcr files outright.
+    let text = eng::mcr::read_text_csharp(&input.to_string_lossy())
         .with_context(|| format!("cannot read {}", input.display()))?;
     let commands = parse_commands_tolerant(&text);
     // Standalone CLI compile has no licence state — the trial cap applies.
