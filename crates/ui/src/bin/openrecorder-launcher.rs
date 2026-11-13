@@ -603,6 +603,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
                         let s = &st.playback_state;
                         strip.set_status_text(s.status_text.as_str().into());
+                        strip.set_count_tail_visible(
+                            strips::playback_tail_visible(&s.status_text),
+                        );
                         strip.set_progress_value(s.progress_value);
                         strip.set_play_count(s.play_count.as_str().into());
                         strip.set_paused(s.paused);

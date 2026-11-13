@@ -79,6 +79,57 @@ pub fn iteration_count_text(iteration: usize, total_playbacks: i32) -> String {
     text
 }
 
+/// C# `lblStatus` is an autosized `ToolStripLabel` (`MiddleLeft`): the
+/// status text grows rightward from x=250 and pushes `toolStripSeparator2`
+/// + `lblPlayCount` with it. The strip is fixed at 345px, so once the
+/// measured label is wider than ~59px the tail items land past the right
+/// edge and WinForms clips them away entirely. Returns whether the tail
+/// (separator + play count) is still inside the strip.
+///
+/// Width estimate: MS Sans Serif 8.25 averages ~6px/lowercase, ~8px for
+/// capitals/digits — close enough for the binary fits/doesn't-fit
+/// decision on the handful of real status strings.
+pub fn playback_tail_visible(status_text: &str) -> bool {
+    let width: usize = status_text
+        .chars()
+        .map(|c| {
+            if c.is_ascii_uppercase() || c.is_ascii_digit() {
+                8
+            } else if c == ' ' {
+                4
+            } else {
+                6
+            }
+        })
+        .sum();
+    // 250 (label x) + label width + sep margins ~8 + sep 6 + count
+    // margins ~8 + count 12 + right padding 2 must stay <= 345.
+    width + 34 <= 93
+}
+
+#[cfg(test)]
+mod tail_visible_tests {
+    use super::playback_tail_visible;
+
+    #[test]
+    fn long_hotkey_status_hides_tail() {
+        // "Playing... Ctrl+Q to abort, Ctrl+P to pause" — the C# label
+        // autosizes far past the strip edge; sep + count clip away.
+        assert!(!playback_tail_visible(
+            "Playing... Ctrl+Q to abort, Ctrl+P to pause"
+        ));
+        assert!(!playback_tail_visible(
+            "Paused. Ctrl+P to resume, Ctrl+Q to abort"
+        ));
+        assert!(!playback_tail_visible("Waiting for user..."));
+    }
+
+    #[test]
+    fn short_status_keeps_tail() {
+        assert!(playback_tail_visible("Stopped."));
+    }
+}
+
 // ---------- Strip placement (both forms share the ctor pattern) ----------
 
 /// Shared strip origin: `Top = wa.Top`,
