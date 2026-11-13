@@ -83,6 +83,11 @@ struct Inner {
     /// Weak self-ref for hotkey/Finished callbacks (installed post-`Arc`).
     me: Mutex<Weak<Inner>>,
     on_message: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// Fatal-error sink — C# `Program.Main`'s catch shows `ExceptionForm`
+    /// (`ex.ToString()`) then the process exits. Fired for `.mcr` parse
+    /// failures inside `Replay`, which propagate out of the hotkey/UI
+    /// callback in the original.
+    on_fatal: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
     on_show: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     on_exit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Engine events queued for the UI thread (the PlaybackForm strip
@@ -103,6 +108,17 @@ impl Inner {
     /// Clone of the self weak-ref for `'static` callbacks.
     fn weak(&self) -> Weak<Inner> {
         self.me.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn emit_fatal(&self, text: String) {
+        if let Some(f) = self
+            .on_fatal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            f(text);
+        }
     }
 
     fn emit_message(&self, text: &str) {
@@ -153,6 +169,7 @@ impl LauncherRuntime {
             playing_index: AtomicI32::new(-1),
             me: Mutex::new(Weak::new()),
             on_message: Mutex::new(None),
+            on_fatal: Mutex::new(None),
             on_show: Mutex::new(None),
             on_exit: Mutex::new(None),
             playback_events: Mutex::new(Vec::new()),
@@ -435,6 +452,15 @@ impl LauncherRuntime {
     /// Message sink for parse warnings/errors (duplicate LABEL warning,
     /// unreadable `.mcr`). Defaults to `eprintln!`-free no-op; wire to a
     /// UI dialog when the PlaybackForm bead lands.
+    /// Fatal-error sink — see the `on_fatal` field docs.
+    pub fn set_on_fatal(&self, f: impl Fn(String) + Send + Sync + 'static) {
+        *self
+            .inner
+            .on_fatal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+    }
+
     pub fn set_on_message(&self, f: impl Fn(&str) + Send + Sync + 'static) {
         *self
             .inner
@@ -670,11 +696,13 @@ impl Inner {
                 true
             }
             Err(message) => {
-                // C# would propagate the parse exception; degrade to a
-                // message + re-arm instead of wedging the launcher.
+                // C# `ReadCommandsFromFile` throws out of `Replay` into
+                // `Program.Main`'s catch -> modal `ExceptionForm` ->
+                // process exit. Hotkeys stay unregistered (the C#
+                // `RegisterAllHotkeys` only runs from
+                // `PlaybackFinished`, which never fires).
                 self.playing.store(false, Ordering::SeqCst);
-                self.register_all();
-                self.emit_message(&message);
+                self.emit_fatal(format!("System.Exception: {message}"));
                 false
             }
         }
@@ -855,22 +883,32 @@ mod tests {
     }
 
     #[test]
-    fn parse_error_aborts_and_rearms() {
+    fn parse_error_is_fatal_like_csharp() {
         let dir = std::env::temp_dir().join(format!("launcher-rt-bad-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bad = dir.join("bad.mcr");
         // First malformed line aborts the parse (C# throw port).
         std::fs::write(&bad, "DELAY : abc\n").unwrap();
 
-        let messages = Arc::new(AtomicUsize::new(0));
-        let (rt, _host) = runtime_with(vec![entry(0x58, 0, &bad.to_string_lossy(), true)]);
-        let m = Arc::clone(&messages);
-        rt.set_on_message(move |_| {
-            m.fetch_add(1, Ordering::SeqCst);
+        // C# `ReadCommandsFromFile` throws out of `Replay` into
+        // `Program.Main`'s catch -> `ExceptionForm` -> process exit.
+        // The port surfaces the same fatal sink and does NOT re-arm
+        // (RegisterAllHotkeys only runs from PlaybackFinished).
+        let fatals = Arc::new(Mutex::new(Vec::new()));
+        let (rt, host) = runtime_with(vec![entry(0x58, 0, &bad.to_string_lossy(), true)]);
+        let f = Arc::clone(&fatals);
+        rt.set_on_fatal(move |text| {
+            f.lock().unwrap().push(text);
         });
         assert!(!rt.replay_index(0));
         assert!(!rt.is_playing());
-        assert_eq!(messages.load(Ordering::SeqCst), 1);
+        let fatals = fatals.lock().unwrap();
+        assert_eq!(fatals.len(), 1);
+        assert!(fatals[0].starts_with("System.Exception:"));
+        drop(fatals);
+        // Hotkeys stay unregistered like the dying C# process.
+        assert!(host.calls_named("unregister_hotkeys").len() >= 1
+            || host.calls_named("try_register_hotkey").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

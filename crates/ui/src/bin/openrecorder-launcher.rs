@@ -211,8 +211,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     // still goes through `quit_event_loop`/`on_close_requested`.
     let _anchor = strips::spawn_keepalive_anchor();
 
-    // Parse warnings/errors (`MacroHotkey.Replay` exceptions degrade to
-    // messages — same policy as the recorder's UiRequest handling).
+    // Parse warnings (`duplicate LABEL` ShowMessage) stay non-fatal.
     runtime.set_on_message(|text| eprintln!("openrecorder-launcher: {text}"));
 
     let window = match LauncherWindow::new() {
@@ -222,6 +221,22 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // `.mcr` parse failure inside `Replay` -> C# `Program.Main` catch ->
+    // modal `ExceptionForm` -> process exit. Replay can fire on the
+    // hotkey input thread, so marshal the dialog onto the UI loop; its
+    // close handler quits the event loop like the recorder path.
+    {
+        let weak = window.as_weak();
+        runtime.set_on_fatal(move |text| {
+            if weak.upgrade().is_none() {
+                return;
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                openrecorder_ui::dialog_shell::show_exception_dialog(&text);
+            });
+        });
+    }
     // `FormStartPosition.CenterParent` anchor for the launcher dialogs
     // (EditHotkeyForm/SettingsForm) — same mechanism the recorder uses.
     openrecorder_ui::dialog_shell::set_launcher_dialog_parent(&window);
