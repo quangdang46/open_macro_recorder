@@ -63,7 +63,11 @@ impl FileWatch {
         let mut watcher = notify::recommended_watcher(
             move |res: notify::Result<notify::Event>| {
                 let Ok(event) = res else { return };
-                if !matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
+                // C# `MainForm.InitFileSystemWatcher` subscribes ONLY
+                // `Changed` — Created/Deleted/Renamed produce no prompt,
+                // so an atomic delete+recreate or rename-over is silently
+                // missed there too. Match that exactly.
+                if !matches!(event.kind, EventKind::Modify(_)) {
                     return;
                 }
                 for p in event.paths {

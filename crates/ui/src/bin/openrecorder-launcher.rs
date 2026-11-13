@@ -822,7 +822,7 @@ fn open_edit_dialog(
             let Some(form) = weak.upgrade() else { return };
             let dir = launcher_dialogs::browse_initial_dir(&form.get_path_text().to_string());
             let mut dialog = rfd::FileDialog::new()
-                .add_filter(launcher_dialogs::MACRO_FILE_FILTER, &["mcr"])
+                .add_filter("Macro files", &["mcr"])
                 .set_file_name(launcher_dialogs::MACRO_FILE_DEFAULT_EXT);
             if let Some(dir) = dir {
                 dialog = dialog.set_directory(dir);

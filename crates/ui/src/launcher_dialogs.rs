@@ -61,9 +61,8 @@ use crate::{LauncherEditHotkeyForm, LauncherSettingsForm};
 /// Verbatim `MessageBox.Show` text from `EditHotkeyForm.btnOK_Click`.
 pub const INVALID_PATH_MESSAGE: &str = "Please enter a valid path.";
 
-/// `OpenFileDialog.Filter` — kept for the host's file picker.
-pub const MACRO_FILE_FILTER: &str = "Macro files|*.mcr";
-/// `OpenFileDialog.DefaultExt`.
+/// `OpenFileDialog.DefaultExt` — a no-op on OpenFileDialog in C#; kept as
+/// the pre-filled file name for the rfd picker.
 pub const MACRO_FILE_DEFAULT_EXT: &str = "*.mcr";
 
 /// The three fields `EditHotkeyForm` edits, as plain Rust state. Mirrors

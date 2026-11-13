@@ -405,15 +405,26 @@ const RECORD_OVERWRITE_MESSAGE: &str =
     "Are you sure? The recording will overwrite your existing macro!";
 
 fn pick_open_file() -> Option<PathBuf> {
+    // C# `openFileDialog1.Filter` = "Macro files (*.mcr)|*.mcr|All files
+    // (*.*)|*.*" — the second entry is implicit in the native picker.
     rfd::FileDialog::new()
-        .add_filter("Macro files", &["mcr"])
+        .add_filter("Macro files (*.mcr)", &["mcr"])
         .pick_file()
 }
 
 fn pick_save_file() -> Option<PathBuf> {
-    rfd::FileDialog::new()
+    let path = rfd::FileDialog::new()
         .add_filter("Macro files", &["mcr"])
-        .save_file()
+        .save_file()?;
+    // C# `saveMacroDialog.DefaultExt = "mcr"` appends the extension when
+    // the typed name has none (same emulation as compile_to_exe/.exe).
+    if path.extension().is_none() {
+        let mut s = path.into_os_string();
+        s.push(".mcr");
+        Some(PathBuf::from(s))
+    } else {
+        Some(path)
+    }
 }
 
 fn pick_browse_file(target: BrowseTarget) -> Option<String> {
