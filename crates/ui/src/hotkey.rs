@@ -147,6 +147,78 @@ pub fn key_name(vk_code: i32) -> String {
     "Unknown".to_string()
 }
 
+/// `event.text` (a Slint `Key` name or printable char) -> Windows VK.
+/// Mirrors `vk-for-text` in `hotkey_control.slint` — the two must stay in
+/// sync; -1 means unmapped (IME, media keys, ...).
+pub fn vk_for_text(t: &str) -> i32 {
+    let vk = match t {
+        "Backspace" => 8,
+        "Tab" | "Backtab" => 9,
+        "Return" => 13,
+        "Escape" => 27,
+        "Delete" => 46,
+        "Shift" => 160,   // VK_LSHIFT -> Keys.LShiftKey
+        "Control" => 162, // VK_LCONTROL -> Keys.LControlKey
+        "Alt" => 164,     // VK_LMENU -> Keys.LMenu
+        "AltGr" => 165,   // VK_RMENU -> Keys.RMenu
+        "CapsLock" => 20,
+        "ShiftR" => 161,    // VK_RSHIFT -> Keys.RShiftKey
+        "ControlR" => 163,  // VK_RCONTROL -> Keys.RControlKey
+        "Meta" => 91,       // VK_LWIN
+        "MetaR" => 92,      // VK_RWIN
+        "Space" => 32,
+        "UpArrow" => 38,
+        "DownArrow" => 40,
+        "LeftArrow" => 37,
+        "RightArrow" => 39,
+        "F1" => 112, "F2" => 113, "F3" => 114, "F4" => 115, "F5" => 116,
+        "F6" => 117, "F7" => 118, "F8" => 119, "F9" => 120, "F10" => 121,
+        "F11" => 122, "F12" => 123, "F13" => 124, "F14" => 125, "F15" => 126,
+        "F16" => 127, "F17" => 128, "F18" => 129, "F19" => 130, "F20" => 131,
+        "F21" => 132, "F22" => 133, "F23" => 134, "F24" => 135,
+        "Insert" => 45,
+        "Home" => 36,
+        "End" => 35,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        "ScrollLock" => 145,
+        "Pause" => 19,
+        "SysReq" => 44, // PrintScreen
+        "Menu" => 93,   // Apps / ContextMenu
+        "Back" => 166,  // BrowserBack
+        _ => {
+            // Printable keys -> VK (US layout, shifted variants too).
+            let b = t.as_bytes();
+            if b.len() == 1 {
+                let c = b[0];
+                match c {
+                    b'a' | b'A' => 65, b'b' | b'B' => 66, b'c' | b'C' => 67,
+                    b'd' | b'D' => 68, b'e' | b'E' => 69, b'f' | b'F' => 70,
+                    b'g' | b'G' => 71, b'h' | b'H' => 72, b'i' | b'I' => 73,
+                    b'j' | b'J' => 74, b'k' | b'K' => 75, b'l' | b'L' => 76,
+                    b'm' | b'M' => 77, b'n' | b'N' => 78, b'o' | b'O' => 79,
+                    b'p' | b'P' => 80, b'q' | b'Q' => 81, b'r' | b'R' => 82,
+                    b's' | b'S' => 83, b't' | b'T' => 84, b'u' | b'U' => 85,
+                    b'v' | b'V' => 86, b'w' | b'W' => 87, b'x' | b'X' => 88,
+                    b'y' | b'Y' => 89, b'z' | b'Z' => 90,
+                    b'0' | b')' => 48, b'1' | b'!' => 49, b'2' | b'@' => 50,
+                    b'3' | b'#' => 51, b'4' | b'$' => 52, b'5' | b'%' => 53,
+                    b'6' | b'^' => 54, b'7' | b'&' => 55, b'8' | b'*' => 56,
+                    b'9' | b'(' => 57,
+                    b'`' | b'~' => 192, b'-' | b'_' => 189, b'=' | b'+' => 187,
+                    b'[' | b'{' => 219, b']' | b'}' => 221, b'\\' | b'|' => 220,
+                    b';' | b':' => 186, b'\'' | b'"' => 222, b',' | b'<' => 188,
+                    b'.' | b'>' => 190, b'/' | b'?' => 191,
+                    _ => -1,
+                }
+            } else {
+                -1
+            }
+        }
+    };
+    vk
+}
+
 /// Formats `(vk_code, modifiers)` like `Hotkey.GetStringRepresentation`:
 /// "None" when empty, otherwise e.g. "Ctrl+Alt+X".
 pub fn hotkey_string(vk_code: i32, modifiers: i32) -> String {

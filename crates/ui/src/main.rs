@@ -386,6 +386,20 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         });
     }
 
+    // C# `ShortcutKeys` fallback — the configured app hotkeys keep
+    // firing as menu shortcuts while the window is focused even when
+    // global registration failed (MainForm.cs RegisterAllHotkeys).
+    {
+        let state = Rc::clone(&state);
+        window.on_chord_action(move |text, control, alt, shift, meta| {
+            state
+                .borrow()
+                .chord_action(&text, control, alt, shift, meta)
+                .unwrap_or("")
+                .into()
+        });
+    }
+
     // Toolbar buttons + caret dropdowns — same MenuOutcome dispatch as the
     // menus (`AppState::toolbar_action`/`toolbar_menu_action`).
     {

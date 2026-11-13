@@ -34,6 +34,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use openrecorder_engine::collection::{FileMacroParser, MacroCommandsCollection};
+use openrecorder_engine::HotkeyModifiers;
 use openrecorder_engine::command::{MacroCommand, SharedCommand};
 use openrecorder_engine::commands::flow::{
     CommentCommand, GotoCommand, LabelCommand, PlayMacroCommand,
@@ -1730,6 +1731,42 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    /// C# `ToolStripMenuItem.ShortcutKeys` fallback — `RegisterAllHotkeys`
+    /// assigns the configured chords to the Record/Play/Step menu items
+    /// unconditionally, so they keep firing while the main window is
+    /// focused even when global `RegisterHotKey` failed. Returns the
+    /// menu action id on an exact `(vk, modifiers)` match.
+    pub fn chord_action(
+        &self,
+        text: &str,
+        control: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+    ) -> Option<&'static str> {
+        let vk = crate::hotkey::vk_for_text(text);
+        // Unmapped keys and modifier-only presses can't be ShortcutKeys.
+        if vk < 0 || (91..=92).contains(&vk) || (160..=165).contains(&vk) {
+            return None;
+        }
+        // Slint modifiers -> HotkeyModifiers flags (Alt=1 Ctrl=2 Shift=4 Win=8).
+        let mods = alt as i32
+            | ((control as i32) << 1)
+            | ((shift as i32) << 2)
+            | ((meta as i32) << 3);
+        let s = &self.settings;
+        let hit = |key: i32, m: HotkeyModifiers| key == vk && m.0 == mods;
+        if hit(s.record_key, s.record_key_mod) {
+            Some("actions.record")
+        } else if hit(s.pause_play_key, s.pause_play_key_mod) {
+            Some("actions.play")
+        } else if hit(s.step_by_step_play_key, s.step_by_step_play_key_mod) {
+            Some("actions.play.step")
+        } else {
+            None
+        }
+    }
+
     /// Drain queued `MacroCommandsCollection.ShowMessage` texts — each
     /// becomes `MessageBox.Show(text, "Warning", OK, Information)`.
     pub fn take_pending_messages(&self) -> Vec<String> {
@@ -3267,5 +3304,31 @@ mod tests {
             assert!(matches!(state.insert_command(id), MenuOutcome::Handled));
             assert_eq!(state.collection().len(), 1);
         }
+    }
+
+    #[test]
+    fn chord_action_matches_configured_hotkeys() {
+        let mut state = AppState::new();
+        // Defaults: Record=Ctrl+R(82), Play/Pause=Ctrl+P(80), Step=Ctrl+Alt+F10(121).
+        assert_eq!(
+            state.chord_action("r", true, false, false, false),
+            Some("actions.record")
+        );
+        assert_eq!(
+            state.chord_action("p", true, false, false, false),
+            Some("actions.play")
+        );
+        assert_eq!(
+            state.chord_action("F10", true, true, false, false),
+            Some("actions.play.step")
+        );
+        // Wrong modifiers / unmapped / modifier-only -> no match.
+        assert_eq!(state.chord_action("r", false, false, false, false), None);
+        assert_eq!(state.chord_action("r", true, true, false, false), None);
+        assert_eq!(state.chord_action("Shift", false, false, true, false), None);
+        assert_eq!(state.chord_action("UnmappedKey", true, false, false, false), None);
+        // vk=0 (unassigned) never matches.
+        state.settings.record_key = 0;
+        assert_eq!(state.chord_action("r", true, false, false, false), None);
     }
 }

@@ -415,6 +415,11 @@ export component MainWindow inherits Window {
     // (0=Up 1=Down 2=Left 3=Right 4=Enter 5=Esc 6=Alt 7=F10).
     callback menu-nav-key(int);
 
+    // C# `ShortcutKeys` fallback for the three configured app hotkeys —
+    // returns the menu action id ("" = no match). Args: key text +
+    // Ctrl/Alt/Shift/Meta modifier flags.
+    callback chord-action(string, bool, bool, bool, bool) -> string;
+
     // Keyboard accelerators — the custom MenuStrip lost the native
     // MenuBar's ShortcutKeys handling, so menu shortcuts are rebound
     // here as KeyBindings. This FocusScope wraps the whole body so any
@@ -434,6 +439,22 @@ export component MainWindow inherits Window {
         // Modified keys (Ctrl+Arrow shortcuts etc.) fall through to the
         // KeyBindings below.
         key-pressed(event) => {
+            // C# `ShortcutKeys` on the Record/Play/Step menu items — the
+            // configured hotkeys fire as menu shortcuts whenever the
+            // main window is focused, even when global registration
+            // failed (MainForm.cs RegisterAllHotkeys assigns them
+            // unconditionally).
+            let chord = root.chord-action(
+                event.text,
+                event.modifiers.control,
+                event.modifiers.alt,
+                event.modifiers.shift,
+                event.modifiers.meta,
+            );
+            if (chord != "") {
+                root.menu-action(chord);
+                return accept;
+            }
             if (event.text == Key.Alt) {
                 root.menu-nav-key(6);
                 return accept;
