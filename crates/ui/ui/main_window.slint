@@ -317,7 +317,7 @@ export component MainWindow inherits Window {
                 { label: "Play FROM cursor to the end", action: "actions.play.from-cursor", shortcut: "Shift+F5", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "Play TO cursor from the start", action: "actions.play.to-cursor", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
                 { label: "Play AT cursor and move to the next (step-by-step)", action: "actions.play.step", shortcut: root.menu-hk-step, icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
-                { label: "Play all then start recording (append to existing)", action: "actions.play.play-then-record", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: root.has-commands, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
+                { label: "Play all then start recording (append to existing)", action: "actions.play.play-then-record", shortcut: "", icon: @image-url("../../../assets/recorder/Icons/_none.png"), enabled: true, checked: false, sep: false, kind: 0, visible: true, children: [], sub-h: 0, sub-w: 0, },
             ], sub-h: 182, sub-w: 614, },
         ];
 
@@ -843,7 +843,7 @@ export component MainWindow inherits Window {
                 { label: "Play FROM cursor to the end", shortcut: "Shift+F5", action: "play.from-cursor", enabled: true, },
                 { label: "Play TO cursor from the start", shortcut: "", action: "play.to-cursor", enabled: true, },
                 { label: "Play AT cursor and move to the next (step-by-step)", shortcut: root.menu-hk-step-frozen, action: "play.step", enabled: true, },
-                { label: "Play all then start recording (append to existing)", shortcut: "", action: "play.play-then-record", enabled: root.has-commands, },
+                { label: "Play all then start recording (append to existing)", shortcut: "", action: "play.play-then-record", enabled: true, },
             ];
             item-activated(a) => { root.toolbar-menu-action(a); }
             dismissed => { root.open-menu = -1; }

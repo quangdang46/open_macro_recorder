@@ -1,8 +1,8 @@
 // EditKeyboardForm — port of EditKeyboardForm.cs.
 // "This command send keystrokes to the currently active window" (sic).
 //
-// cmbEventType editable dropdown: KeyUp / KeyDown / KeyPress.
-// cmbKeys editable dropdown: 112 items, index 0 = "key by keycode..." which
+// cmbEventType DropDownList (DropDownStyle=2): KeyUp / KeyDown / KeyPress.
+// cmbKeys DropDownList: 112 items, index 0 = "key by keycode..." which
 // enables the textKeyCode NumericUpDown (C# cmbKeys_SelectedIndexChanged).
 import { DialogKeyScope, EditDialogBase, EditableCombo } from "../edit_dialog_base.slint";
 import { WinSpinInt } from "misc_widgets.slint";
@@ -41,6 +41,7 @@ export component EditKeyboardForm inherits EditDialogBase {
         y: 128px;
         width: 173px;
         values: ["KeyUp", "KeyDown", "KeyPress"];
+        read-only: true;
         text <=> root.event-text;
         current-index <=> root.event-index;
     }
@@ -57,6 +58,7 @@ export component EditKeyboardForm inherits EditDialogBase {
         x: 194px;
         y: 156px;
         width: 121px;
+        read-only: true;
         values: [
             "key by keycode...", "Back", "Tab", "Clear", "Enter",
             "ShiftLeft", "ControlLeft", "ShiftRight", "ControlRight",

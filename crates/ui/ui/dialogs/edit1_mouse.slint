@@ -213,7 +213,7 @@ export component EditMouseForm inherits EditDialogBase {
 
     // label2 "Event type:" already declared above; combo declared LAST so its
     // dropdown overlays the group box like the WinForms popup.
-    // cmbEventType @79,35 206x21 (editable, 11 items incl HorizontalWheel)
+    // cmbEventType @79,35 206x21 (DropDownList=2, 11 items incl HorizontalWheel)
     event-combo := EditableCombo {
         x: 79px;
         y: 35px;
@@ -223,6 +223,7 @@ export component EditMouseForm inherits EditDialogBase {
             "RightButtonDown", "RightButtonUp", "MiddleButtonDown",
             "MiddleButtonUp", "Wheel", "HorizontalWheel"
         ];
+        read-only: true;
         text <=> root.event-text;
         current-index <=> root.event-index;
     }

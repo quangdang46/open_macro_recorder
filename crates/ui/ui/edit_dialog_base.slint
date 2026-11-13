@@ -237,6 +237,8 @@ export component EditableCombo inherits Rectangle {
     in-out property <string> text: "";
     in-out property <int> current-index: -1;
     in property <bool> enabled: true;
+    // C# `DropDownStyle=DropDownList` (2) — display-only, no typing.
+    in property <bool> read-only: false;
     // WinForms dropdown shows ~8-10 items; cap keeps it inside the dialog.
     in property <length> dropdown-max-height: 200px;
     height: 21px;
@@ -256,6 +258,7 @@ export component EditableCombo inherits Rectangle {
         height: parent.height;
         text <=> root.text;
         enabled <=> root.enabled;
+        read-only <=> root.read-only;
         single-line: true;
         font-size: 11px;
         color: #000000;
