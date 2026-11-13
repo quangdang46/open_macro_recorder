@@ -74,15 +74,18 @@ export component TrialForm inherits Window {
         height: 23px;
         text: "Evaluate";
         enabled: root.evaluate-enabled;
+        bold: true;
         clicked => { root.evaluate(); }
     }
-    // btnPurchase (164,62,124x23) "See pricing && buy" (sic &&).
+    // btnPurchase (164,62,124x23): C# Text "See pricing && buy" renders
+    // as "See pricing & buy" (WinForms && escape); bold on trial-expired.
     DlgButton {
         x: 164px;
         y: 62px;
         width: 124px;
         height: 23px;
-        text: "See pricing && buy";
+        text: "See pricing & buy";
+        bold: root.show-trial-expired;
         clicked => { root.purchase(); }
     }
 
