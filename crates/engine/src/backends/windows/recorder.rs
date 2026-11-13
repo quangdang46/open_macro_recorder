@@ -204,10 +204,18 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput) {
                     );
                 }
             }
-            // Unknown messages: dropped (see module docs — the C# recorded
-            // them as verbatim dead codes; MouseEventCodes can't express
-            // arbitrary message ids).
-            _ => {}
+            // C# `SysHook_MouseEvent` records EVERY message verbatim —
+            // `(MouseEventCodes)mouseEventCode` preserves unknown ids
+            // (XBUTTON 523-525, etc.) with WheelDelta = 0.
+            other => {
+                rec.on_mouse_button(
+                    x,
+                    y,
+                    MouseEventCodes::Other(other as i32),
+                    host,
+                    &settings,
+                )
+            }
         },
     }
 }

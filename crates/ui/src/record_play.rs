@@ -715,8 +715,8 @@ impl Inner {
                         );
                     }
                 }
-                // Unknown messages dropped, like `WinInputRecorder`.
-                _ => {}
+                // C# records every message verbatim, unknown ids included.
+                other => self.record_mouse_button(x, y, MouseEventCodes::Other(other as i32)),
             },
         }
     }
