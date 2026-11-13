@@ -143,17 +143,19 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput) {
     let host: &dyn PlatformHost = &shared.host;
     let mut rec = lock(&shared.recorder);
     match ev {
-        RecordedInput::Key { vk, up, .. } => {
-            rec.on_key_event(
-                vk as i32,
-                if up {
-                    crate::primitives::KeyboardEventType::KeyUp
-                } else {
-                    crate::primitives::KeyboardEventType::KeyDown
-                },
-                host,
-                &settings,
-            );
+        RecordedInput::Key { vk, up, sys, .. } => {
+            let ty = if up {
+                crate::primitives::KeyboardEventType::KeyUp
+            } else {
+                crate::primitives::KeyboardEventType::KeyDown
+            };
+            // C# `SysHook_KeyboardEvent`: WM_SYSKEYUP bypasses the
+            // empty-list/just-resumed skip that WM_KEYUP gets.
+            if sys {
+                rec.on_sys_key_event(vk as i32, ty, host, &settings);
+            } else {
+                rec.on_key_event(vk as i32, ty, host, &settings);
+            }
         }
         RecordedInput::Mouse {
             msg,

@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
 };
 
 use crate::backends::windows_pure as pure;
@@ -404,11 +404,15 @@ fn hotkey_pump(ops: Arc<Mutex<VecDeque<HotkeyOp>>>, thread_id: Arc<AtomicU32>, r
 #[derive(Debug, Clone)]
 pub enum RecordedInput {
     /// `flags` is the raw KBDLLHOOKSTRUCT.flags (injected/up bits included).
+    /// `sys` is true for WM_SYSKEYDOWN/WM_SYSKEYUP — C#
+    /// `SysHook_KeyboardEvent` treats keyEventCode 261 differently from
+    /// 257 (the empty-list/just-resumed skip only applies to 257).
     Key {
         vk: u32,
         scan: u32,
         flags: u32,
         up: bool,
+        sys: bool,
     },
     /// `msg` is the raw WM_* mouse message; `mouse_data` the raw
     /// MSLLHOOKSTRUCT.mouseData (wheel delta in the signed high word).
@@ -421,13 +425,6 @@ pub enum RecordedInput {
 }
 
 impl RecordedInput {
-    /// True for key events injected by SendInput/keybd_event — the
-    /// `LLKHF_INJECTED` (0x10) skip in `KbdProc` so playback isn't
-    /// self-recorded.
-    pub fn key_is_injected(&self) -> bool {
-        matches!(self, Self::Key { flags, .. } if flags & pure::LLKHF_INJECTED != 0)
-    }
-
     /// `KeyboardEventType` for a key event (up flag -> KeyUp else KeyDown).
     pub fn key_event_type(&self) -> Option<KeyboardEventType> {
         match self {
@@ -671,19 +668,19 @@ unsafe extern "system" fn kbd_hook_proc(n_code: i32, w_param: WPARAM, l_param: L
     // duration of the callback (guaranteed by Win32 for LL hooks).
     if n_code == HC_ACTION as i32 {
         let s = unsafe { *(l_param.0 as *const KBDLLHOOKSTRUCT) };
-        // Skip injected events (LLKHF_INJECTED = 0x10) so our own playback
-        // isn't self-recorded — same as KbdProc.
+        // C# `KeyboardCallback` forwards EVERY key event — no injected
+        // check — so playback input recorded mid-session lands in the
+        // macro exactly like the original.
         let flags = s.flags.0;
-        if flags & pure::LLKHF_INJECTED == 0 {
-            let ev = RecordedInput::Key {
-                vk: s.vkCode,
-                scan: s.scanCode,
-                flags,
-                up: flags & pure::LLKHF_UP != 0,
-            };
-            if let Some(tx) = RECORDER_TX.lock().unwrap().as_ref() {
-                let _ = tx.send(ev);
-            }
+        let ev = RecordedInput::Key {
+            vk: s.vkCode,
+            scan: s.scanCode,
+            flags,
+            up: flags & pure::LLKHF_UP != 0,
+            sys: matches!(w_param.0 as u32, WM_SYSKEYDOWN | WM_SYSKEYUP),
+        };
+        if let Some(tx) = RECORDER_TX.lock().unwrap().as_ref() {
+            let _ = tx.send(ev);
         }
     }
     // Always pass through: recording observes, never suppresses

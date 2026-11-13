@@ -368,6 +368,30 @@ impl Recorder {
         host: &dyn PlatformHost,
         settings: &Settings,
     ) {
+        self.on_key_event_inner(vk, event, false, host, settings);
+    }
+
+    /// `SysHook_KeyboardEvent` keyEventCode 260/261 path — C# only applies
+    /// the empty-list/`justResumed` skip to WM_KEYUP (257); a WM_SYSKEYUP
+    /// is always recorded.
+    pub fn on_sys_key_event(
+        &mut self,
+        vk: i32,
+        event: KeyboardEventType,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        self.on_key_event_inner(vk, event, true, host, settings);
+    }
+
+    fn on_key_event_inner(
+        &mut self,
+        vk: i32,
+        event: KeyboardEventType,
+        is_sys: bool,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
         if !self.accepts_events() || !settings.enable_keyboard_recording {
             return;
         }
@@ -377,8 +401,12 @@ impl Recorder {
         // Original: skip keyup when the command list is empty or just
         // resumed — and `_justResumed` is only cleared inside the add
         // block, so a skipped keyup leaves it set (every keyup is dropped
-        // until the next keydown/accepted event).
-        if event == KeyboardEventType::KeyUp && (self.just_resumed || self.commands.is_empty()) {
+        // until the next keydown/accepted event). The skip is gated on
+        // `keyEventCode == 257`, so syskey-ups bypass it.
+        if event == KeyboardEventType::KeyUp
+            && !is_sys
+            && (self.just_resumed || self.commands.is_empty())
+        {
             return;
         }
         self.just_resumed = false;

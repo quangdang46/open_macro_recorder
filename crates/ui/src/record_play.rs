@@ -572,9 +572,25 @@ impl Inner {
     /// `Recorder::on_key_event` with the live settings/host snapshot.
     /// Called by [`RecorderApp::record_key_event`] and the platform taps.
     pub(crate) fn record_key_event(&self, vk: i32, event: KeyboardEventType) {
+        self.record_key_event_inner(vk, event, false);
+    }
+
+    /// `Recorder::on_sys_key_event` — WM_SYSKEY* path; see
+    /// [`RecorderApp::record_key_event`].
+    pub(crate) fn record_sys_key_event(&self, vk: i32, event: KeyboardEventType) {
+        self.record_key_event_inner(vk, event, true);
+    }
+
+    fn record_key_event_inner(&self, vk: i32, event: KeyboardEventType, is_sys: bool) {
         let settings = self.settings();
         let host = self.host.clone();
-        let _ = self.with_recorder(|rec| rec.on_key_event(vk, event, &*host, &settings));
+        let _ = self.with_recorder(|rec| {
+            if is_sys {
+                rec.on_sys_key_event(vk, event, &*host, &settings)
+            } else {
+                rec.on_key_event(vk, event, &*host, &settings)
+            }
+        });
     }
 
     /// `Recorder::on_mouse_move` — see [`Self::record_key_event`].
@@ -654,14 +670,18 @@ impl Inner {
         };
 
         match ev {
-            RecordedInput::Key { vk, up, .. } => self.record_key_event(
-                vk as i32,
-                if up {
+            RecordedInput::Key { vk, up, sys, .. } => {
+                let ty = if up {
                     KeyboardEventType::KeyUp
                 } else {
                     KeyboardEventType::KeyDown
-                },
-            ),
+                };
+                if sys {
+                    self.record_sys_key_event(vk as i32, ty);
+                } else {
+                    self.record_key_event(vk as i32, ty);
+                }
+            }
             RecordedInput::Mouse {
                 msg,
                 x,
