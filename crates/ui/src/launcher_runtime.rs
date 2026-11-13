@@ -88,6 +88,11 @@ struct Inner {
     /// Engine events queued for the UI thread (the PlaybackForm strip
     /// consumes them like `RecorderApp::on_playback_event` does).
     playback_events: Mutex<Vec<PlaybackEvent>>,
+    /// Entries deleted while their hotkey was still registered. C#
+    /// `HotkeyCollection.RemoveAt` never calls `UnregisterHotkey`, so
+    /// the OS hotkey keeps firing the removed `MacroHotkey` (and
+    /// squats the chord against re-registration) until process exit.
+    ghosts: Mutex<Vec<crate::launcher::HotkeyEntry>>,
 }
 
 impl Inner {
@@ -151,6 +156,7 @@ impl LauncherRuntime {
             on_show: Mutex::new(None),
             on_exit: Mutex::new(None),
             playback_events: Mutex::new(Vec::new()),
+            ghosts: Mutex::new(Vec::new()),
         });
         *inner.me.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&inner);
 
@@ -208,39 +214,37 @@ impl LauncherRuntime {
         Some(index)
     }
 
-    /// `btnDelete_Click` — removes the entry and unregisters its hotkey.
+    /// `btnDelete_Click` — removes the entry. C#
+    /// `HotkeyCollection.RemoveAt` does NOT unregister the OS hotkey:
+    /// the removed `MacroHotkey` stays live (and keeps replaying) until
+    /// process exit, so a registered entry moves to the ghost list.
     pub fn remove_entry(&self, index: usize) -> Option<crate::launcher::HotkeyEntry> {
         let entry = {
             let mut store = self.inner.store_lock();
             if index >= store.entries.len() {
                 return None;
             }
-            let entry = store.entries.remove(index);
-            self.inner
-                .host
-                .unregister_hotkey(entry.vk, HotkeyModifiers(entry.modifier & 0x0F));
-            entry
+            store.entries.remove(index)
         };
+        if entry.registered {
+            self.inner
+                .ghosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(entry.clone());
+        }
         Some(entry)
     }
 
-    /// `EditHotkeyForm` OK path (`OpenForEditing` wraps the edit in
-    /// UnregisterAll/RegisterAll — we unregister just the old chord,
-    /// which is equivalent since only that entry changed).
+    /// `EditHotkeyForm` OK path. C# `OpenForEditing` wraps the whole
+    /// dialog in `UnregisterAllHotkeys`/`RegisterAllHotkeys` (the caller
+    /// does that), so this only writes the entry — `registered` resets
+    /// and the surrounding `register_all` re-arms it.
     pub fn update_entry(&self, index: usize, entry: crate::launcher::HotkeyEntry) {
-        let old = {
-            let mut store = self.inner.store_lock();
-            let Some(slot) = store.entries.get_mut(index) else {
-                return;
-            };
-            let old = std::mem::replace(slot, entry);
-            self.inner
-                .host
-                .unregister_hotkey(old.vk, HotkeyModifiers(old.modifier & 0x0F));
-            old
-        };
-        let _ = old;
-        self.inner.register_entry_at(index);
+        let mut store = self.inner.store_lock();
+        if let Some(slot) = store.entries.get_mut(index) {
+            *slot = entry;
+        }
     }
 
     /// Store-only write — no hotkey (un)registration. Used by the
@@ -256,22 +260,22 @@ impl LauncherRuntime {
     }
 
     /// `lstHotKeys_ItemChecked` -> `MacroHotkey.IsEnabled` setter:
-    /// enabled registers the OS hotkey, disabled unregisters it.
+    /// enabled registers the OS hotkey (`RegisterHotkey` ->
+    /// `GetCanRegister` probe + `Register`), disabled unregisters it —
+    /// but ONLY when `Hotkey.Registered` is set, so disabling a
+    /// duplicate-chord entry that never registered is a no-op like C#.
     pub fn set_enabled(&self, index: usize, enabled: bool) {
-        let entry = {
+        {
             let mut store = self.inner.store_lock();
             let Some(e) = store.entries.get_mut(index) else {
                 return;
             };
             e.enabled = enabled;
-            e.clone()
-        };
+        }
         if enabled {
-            self.inner.register_entry(&entry);
+            self.inner.register_entry_at(index);
         } else {
-            self.inner
-                .host
-                .unregister_hotkey(entry.vk, HotkeyModifiers(entry.modifier & 0x0F));
+            self.inner.unregister_entry_at(index);
         }
     }
 
@@ -302,12 +306,11 @@ impl LauncherRuntime {
     }
 
     /// `MacroHotkeyCollection.UnregisterAllHotkeys` — around edit and
-    /// playback. NOTE: `unregister_hotkeys` clears every hotkey on the
-    /// shared host, including playback's pause/stop hotkeys — matching
-    /// the C# effect since playback hotkeys are (re)registered by
-    /// `PlaybackEngine::start` afterwards anyway.
+    /// playback. Only entries whose `Hotkey.Registered` flag is set are
+    /// unregistered; ghost hotkeys (deleted entries) keep their OS
+    /// registration exactly like C#.
     pub fn unregister_all(&self) {
-        self.inner.host.unregister_hotkeys();
+        self.inner.unregister_all_registered();
     }
 
     // ---------------- replay ----------------------------------------------
@@ -510,47 +513,114 @@ impl LauncherRuntime {
 impl Inner {
     // ---------------- hotkey plumbing ------------------------------------
 
-    /// `Hotkey.Register` wrapper — registers `entry`'s chord if it is
-    /// non-empty and enabled. The press callback captures `(vk, mods)`
-    /// and re-resolves the entry at press time (C# binds the
-    /// `MacroHotkey` object; resolving by chord is equivalent because the
-    /// collection is append/remove only while registered entries are
-    /// stable — edits go through unregister-first paths).
-    fn register_entry(&self, entry: &crate::launcher::HotkeyEntry) {
-        if entry.is_empty() || !entry.enabled {
+    /// Whether `vk`/`mods` is already held — by a live entry whose
+    /// `Hotkey.Registered` flag is set, or by a ghost (deleted entries
+    /// keep their OS registration in C#). `Hotkey.Register` fails with
+    /// ERROR_HOTKEY_ALREADY_REGISTERED (1409) in that case.
+    fn chord_held(&self, vk: i32, mods: i32) -> bool {
+        let live = {
+            let store = self.store_lock();
+            store
+                .entries
+                .iter()
+                .any(|e| e.registered && e.vk == vk && (e.modifier & 0x0F) == mods)
+        };
+        live
+            || self
+                .ghosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|e| e.vk == vk && (e.modifier & 0x0F) == mods)
+    }
+
+    /// `Hotkey.Register` for the entry at `index` — skips empty chords,
+    /// disabled entries and entries already registered; a chord held by
+    /// another entry fails silently like C#'s `GetCanRegister` probe
+    /// (`Register()` returns false on 1409). On success the entry's
+    /// `registered` flag is set — the `Hotkey.Registered` equivalent.
+    fn register_entry_at(&self, index: usize) {
+        let entry = self.store_lock().entries.get(index).cloned();
+        let Some(entry) = entry else {
+            return;
+        };
+        if entry.is_empty() || !entry.enabled || entry.registered {
             return;
         }
         // Only the four HotkeyModifiers flag bits exist (Alt/Control/
         // Shift/Win); mask so stray high bits can't reach the backend.
         let (vk, mods) = (entry.vk, entry.modifier & 0x0F);
+        if self.chord_held(vk, mods) {
+            return;
+        }
         let weak = self.weak();
         let on_press = move || {
             if let Some(inner) = weak.upgrade() {
                 inner.hotkey_pressed(vk, mods);
             }
         };
-        self.host
-            .try_register_hotkey(vk, HotkeyModifiers(mods & 0x0F), Box::new(on_press));
-    }
-
-    fn register_entry_at(&self, index: usize) {
-        let entry = self.store_lock().entries.get(index).cloned();
-        if let Some(entry) = entry {
-            self.register_entry(&entry);
-        }
-    }
-
-    fn register_all(&self) {
-        let entries = self.store_lock().entries.clone();
-        for entry in &entries {
-            // C# RegisterAllHotkeys: KeyCode != 0 && IsEnabled.
-            if !entry.is_empty() && entry.enabled {
-                self.register_entry(entry);
+        if self
+            .host
+            .try_register_hotkey(vk, HotkeyModifiers(mods), Box::new(on_press))
+        {
+            if let Some(slot) = self.store_lock().entries.get_mut(index) {
+                slot.registered = true;
             }
         }
     }
 
+    /// `Hotkey.Unregister` guarded by `Hotkey.Registered` — clears the
+    /// flag and unregisters the OS hotkey only when it was registered.
+    fn unregister_entry_at(&self, index: usize) {
+        let (vk, mods) = {
+            let mut store = self.store_lock();
+            match store.entries.get_mut(index) {
+                Some(e) if e.registered => {
+                    e.registered = false;
+                    (e.vk, e.modifier & 0x0F)
+                }
+                _ => return,
+            }
+        };
+        self.host.unregister_hotkey(vk, HotkeyModifiers(mods));
+    }
+
+    /// `MacroHotkeyCollection.UnregisterAllHotkeys` — every live entry
+    /// whose `Registered` flag is set. Ghosts are not in the collection
+    /// and keep their registration, exactly like C#.
+    fn unregister_all_registered(&self) {
+        let chords: Vec<(i32, i32)> = {
+            let mut store = self.store_lock();
+            let mut out = Vec::new();
+            for e in store.entries.iter_mut() {
+                if e.registered {
+                    e.registered = false;
+                    out.push((e.vk, e.modifier & 0x0F));
+                }
+            }
+            out
+        };
+        for (vk, mods) in chords {
+            self.host.unregister_hotkey(vk, HotkeyModifiers(mods));
+        }
+    }
+
+    fn register_all(&self) {
+        let n = self.store_lock().entries.len();
+        // C# RegisterAllHotkeys iterates the collection in order;
+        // `register_entry_at` applies the KeyCode!=0 && IsEnabled gate
+        // plus the already-registered/chord-held checks.
+        for i in 0..n {
+            self.register_entry_at(i);
+        }
+    }
+
     /// `Hotkey.Pressed` -> `MacroHotkey._hotkey_Pressed` -> `Replay`.
+    /// C# dispatches by unique hotkey id to the `MacroHotkey` that
+    /// actually registered; with chord-keyed dispatch the owner is the
+    /// entry whose `registered` flag is set (at most one per chord —
+    /// `register_entry_at` enforces the 1409 failure). A deleted entry
+    /// keeps its registration as a ghost and still replays.
     fn hotkey_pressed(&self, vk: i32, mods: i32) {
         let found = {
             let store = self.store_lock();
@@ -558,16 +628,26 @@ impl Inner {
                 .entries
                 .iter()
                 .enumerate()
-                .find(|(_, e)| e.vk == vk && (e.modifier & 0x0F) == mods)
+                .find(|(_, e)| {
+                    e.registered && e.vk == vk && (e.modifier & 0x0F) == mods
+                })
                 .map(|(i, e)| (i, e.clone()))
         };
-        let Some((index, entry)) = found else {
+        if let Some((index, entry)) = found {
+            self.replay(index, &entry);
             return;
-        };
-        if !entry.enabled {
-            return; // MacroHotkey._hotkey_Pressed IsEnabled check
         }
-        self.replay(index, &entry);
+        let ghost = self
+            .ghosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|e| e.vk == vk && (e.modifier & 0x0F) == mods)
+            .cloned();
+        if let Some(entry) = ghost {
+            // No list index — `playing_index` stays -1 like an unknown row.
+            self.replay(usize::MAX, &entry);
+        }
     }
 
     /// `MacroHotkey.Replay`: File.Exists gate -> UnregisterAllHotkeys ->
@@ -581,7 +661,7 @@ impl Inner {
         if self.playing.swap(true, Ordering::SeqCst) {
             return false; // re-entrancy guard (see `playing` field docs)
         }
-        self.host.unregister_hotkeys();
+        self.unregister_all_registered();
         match self.load_collection(&entry.path) {
             Ok(collection) => {
                 self.engine.load_collection(&collection);
@@ -651,6 +731,7 @@ mod tests {
             modifier,
             path: path.to_string(),
             enabled,
+            registered: false,
         }
     }
 
@@ -791,6 +872,54 @@ mod tests {
         assert!(!rt.is_playing());
         assert_eq!(messages.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_entry_keeps_registered_hotkey_as_ghost() {
+        // C# `HotkeyCollection.RemoveAt` never unregisters: the deleted
+        // macro's hotkey keeps replaying (and squats the chord) until
+        // process exit.
+        let dir = std::env::temp_dir().join(format!("launcher-ghost-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "Keyboard : A : KeyDown\n").unwrap();
+
+        let (rt, host) = runtime_with(vec![entry(0x58, 0, &mcr.to_string_lossy(), true)]);
+        rt.register_all();
+        assert!(rt.remove_entry(0).is_some());
+        assert!(rt.entries().is_empty());
+        // No unregister call — the ghost keeps its OS registration.
+        assert!(host.calls_named("unregister_hotkey").is_empty());
+        // The chord still fires and replays the removed macro.
+        assert!(host.press_registered_hotkey(0x58));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_chord_only_first_registers() {
+        // C# `Hotkey.Register` fails with ERROR_HOTKEY_ALREADY_REGISTERED
+        // for the second entry sharing a chord; the press dispatches to
+        // the one that actually registered.
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, "a.mcr", true),
+            entry(0x58, 0, "b.mcr", true),
+        ]);
+        rt.register_all();
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 1);
+
+        // Disabling the unregistered duplicate is a no-op unregister.
+        rt.set_enabled(1, false);
+        assert!(host.calls_named("unregister_hotkey").is_empty());
+
+        // Disabling the owner unregisters the shared chord.
+        rt.set_enabled(0, false);
+        assert_eq!(host.calls_named("unregister_hotkey").len(), 1);
+
+        // Re-enabling the duplicate now succeeds (chord is free).
+        rt.set_enabled(1, true);
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 2);
     }
 
     #[test]

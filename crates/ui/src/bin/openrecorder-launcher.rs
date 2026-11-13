@@ -706,14 +706,24 @@ fn selection_changed(
 }
 
 /// `btnDelete_Click`: one "Are you sure?" confirm for the whole
-/// selection, then remove entries in descending index order (C#
-/// iterates `SelectedItems` backwards so indices stay valid).
+/// selection, then `HotkeyCollection.RemoveAt(val.Index)` per selected
+/// `ListViewItem` iterated BACKWARDS. `val.Index` is the position in
+/// the (possibly sorted) ListView — NOT the entry index — so under a
+/// non-default sort C# deletes whichever entries sit at those INSERTION
+/// positions. Replicated bug-for-bug: descending view positions keep
+/// the insertion indices valid as rows are removed.
 fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
-    let indices: Vec<usize> = {
+    let positions: Vec<usize> = {
         let st = state.borrow();
-        st.selection.iter().copied().collect()
+        let mut v: Vec<usize> = st
+            .selection
+            .iter()
+            .filter_map(|e| st.view_order.iter().position(|x| x == e))
+            .collect();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v
     };
-    if indices.is_empty() {
+    if positions.is_empty() {
         return;
     }
     // `MessageBox.Show("Are you sure?", "Confirm", YesNo, Question)`.
@@ -727,8 +737,8 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
         return;
     }
     let mut st = state.borrow_mut();
-    for idx in indices.iter().rev() {
-        st.runtime.remove_entry(*idx);
+    for pos in positions {
+        st.runtime.remove_entry(pos);
     }
     st.selection.clear();
     st.anchor = None;

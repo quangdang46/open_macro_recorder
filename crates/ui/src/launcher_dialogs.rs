@@ -523,6 +523,7 @@ mod tests {
             modifier: MOD_CTRL | MOD_ALT,
             path: String::new(),
             enabled: true,
+            registered: false,
         }
     }
 
