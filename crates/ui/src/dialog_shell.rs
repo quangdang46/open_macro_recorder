@@ -1098,7 +1098,14 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
             return;
         }
     };
-    form.set_macro_file_path(file_path.unwrap_or_default().as_str().into());
+    // C# `DateTimePicker.Value` defaults to now and the radio defaults
+    // to One time — without this the empty `first-run-text` makes every
+    // OK click fail `to_spec` validation.
+    let draft = dialogs_misc::ScheduleDraft::from_spec(
+        &dialogs_misc::ScheduleSpec::new(),
+        &file_path.clone().unwrap_or_default(),
+    );
+    dialogs_misc::apply_schedule_draft_to_form(&draft, &form);
 
     {
         let weak = form.as_weak();

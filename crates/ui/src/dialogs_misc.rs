@@ -31,6 +31,7 @@
 //!   launcher-absent path (the original always launched
 //!   `MacroLauncher.exe` and exited); its grid is a display-only model.
 
+use chrono::{Datelike, Timelike};
 use openrecorder_engine::host::PlatformHost;
 use openrecorder_engine::primitives::HotkeyModifiers;
 use openrecorder_engine::settings::Settings;
@@ -645,22 +646,14 @@ impl FirstRunDateTime {
 
     /// `DateTimePicker` default — current local date/time.
     pub fn now() -> Self {
-        // Civil-from-days (Howard Hinnant's algorithm) on the UTC date;
-        // the original uses local time but the difference is immaterial
-        // for a "first run" default the user can edit.
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let days = (secs / 86_400) as i64;
-        let sod = secs % 86_400;
-        let (y, m, d) = civil_from_days(days);
+        // C# `DateTimePicker.Value` defaults to local `DateTime.Now`.
+        let now = chrono::Local::now().naive_local();
         Self {
-            year: y,
-            month: m,
-            day: d,
-            hour: (sod / 3600) as u32,
-            minute: ((sod % 3600) / 60) as u32,
+            year: now.year(),
+            month: now.month(),
+            day: now.day(),
+            hour: now.hour(),
+            minute: now.minute(),
         }
     }
 
@@ -695,20 +688,6 @@ fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     let doy = (153 * mp + 2) / 5 + d as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + doe - 719468
-}
-
-/// Inverse of [`days_from_civil`] → (year, month, day).
-fn civil_from_days(z: i64) -> (i32, u32, u32) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    ((if m <= 2 { y + 1 } else { y }) as i32, m, d)
 }
 
 /// `ScheduleForm`'s editable state — the five frequency choices plus the
