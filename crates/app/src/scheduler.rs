@@ -14,10 +14,11 @@
 //! - **macOS**: a launchd agent plist under `~/Library/LaunchAgents/`
 //!   (`StartCalendarInterval` for Daily/Weekly/Monthly/OneTime,
 //!   `StartInterval` seconds for Hourly), then `launchctl unload; load`.
-//! - **Windows**: `schtasks /create /tn "<file> - Macro" /tr ... /f` with
-//!   the xplat argument strings (lowercase `/sc`, `/sd yyyy/MM/dd`, no
-//!   `/rl HIGHEST` — the original's `RunLevel.Highest`/elevation is a
-//!   documented divergence, same as xplat).
+//! - **Windows**: `schtasks /create /tn "<file> - Macro" /tr ... /f
+//!   /rl HIGHEST` — the xplat argument strings (lowercase `/sc`,
+//!   `/sd yyyy/MM/dd`) plus `/rl HIGHEST`, matching the original WinForms
+//!   `RunLevel.Highest` (xplat itself drops elevation; we follow the
+//!   original reference).
 //! - **other platforms**: [`ApplyOutcome::UnsupportedPlatform`]; the C#
 //!   `OperatingSystem.IsMacOS()/IsWindows()` chain silently no-ops there,
 //!   we surface the outcome so callers can report it.
@@ -205,9 +206,47 @@ pub trait CommandRunner {
     /// Run `program` with the verbatim `args` string (shell syntax allowed,
     /// e.g. the launchctl `unload ...; load ...` compound command).
     fn run(&self, program: &str, args: &str);
+
+    /// C# `ProcessStartInfo(file, args)` argv form — no shell, so values
+    /// containing spaces/metacharacters are passed verbatim. The default
+    /// falls back to [`CommandRunner::run`] with naive quoting; real
+    /// runners should override.
+    fn run_argv(&self, program: &str, args: &[String]) {
+        let quoted = args
+            .iter()
+            .map(|a| {
+                if a.contains(char::is_whitespace) || a.contains('"') {
+                    format!("\"{}\"", a.replace('"', "\\\""))
+                } else {
+                    a.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.run(program, &quoted);
+    }
 }
 
-/// Real runner: `cmd /c` on Windows, `sh -c` elsewhere, then wait for exit.
+/// `ProcessStartInfo.WaitForExit(10000)` — wait up to 10s, then kill so a
+/// hung OS tool cannot block `ApplyAll` forever (the C# leaves the child
+/// running after the timeout; killing is the deliberate hardening).
+fn wait_exit_timeout(child: &mut std::process::Child) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+}
+
+/// Real runner: `cmd /c` on Windows, `sh -c` elsewhere for [`run`];
+/// [`run_argv`] spawns the program directly like C# `ProcessStartInfo`.
 /// Errors are swallowed exactly like the C# `catch { }`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProcessRunner;
@@ -228,7 +267,13 @@ impl CommandRunner for ProcessRunner {
             c
         };
         if let Ok(mut child) = cmd.spawn() {
-            let _ = child.wait();
+            wait_exit_timeout(&mut child);
+        }
+    }
+
+    fn run_argv(&self, program: &str, args: &[String]) {
+        if let Ok(mut child) = std::process::Command::new(program).args(args).spawn() {
+            wait_exit_timeout(&mut child);
         }
     }
 }
@@ -374,9 +419,14 @@ impl ScheduledMacros {
         if cfg!(target_os = "macos") {
             self.remove_launchd(m, env);
         } else if cfg!(windows) {
-            env.runner.run(
+            env.runner.run_argv(
                 "schtasks",
-                &format!("/delete /tn \"{}\" /f", task_name(m)),
+                &[
+                    "/delete".to_string(),
+                    "/tn".to_string(),
+                    task_name(m),
+                    "/f".to_string(),
+                ],
             );
         }
     }
@@ -418,13 +468,14 @@ impl ScheduledMacros {
 
     // ---------------- Windows: schtasks ----------------
 
-    /// C# `WriteSchtasks`: `/create /tn "<name>" /tr "<exe>" "<file>" /a /c <freq args> /f`.
-    /// The original `ScheduleForm` used TaskService COM with
-    /// `RunLevel.Highest`; the xplat port drops elevation (no `/rl`),
-    /// matching our reference.
+    /// C# `WriteSchtasks`: `/create /tn "<name>" /tr "<exe>" "<file>" /a /c
+    /// <freq args> /f /rl HIGHEST` — argv form via [`CommandRunner::run_argv`]
+    /// like C# `ProcessStartInfo(file, args)` (no shell re-parsing of the
+    /// `.mcr` path). The original `ScheduleForm` used TaskService COM with
+    /// `RunLevel.Highest`; `/rl HIGHEST` is the schtasks equivalent.
     fn write_schtasks(&self, m: &ScheduledMacro, hh: i32, mm: i32, env: &SchedulerEnv) {
-        let args = schtasks_create_args(m, &env.exe, hh, mm);
-        env.runner.run("schtasks", &args);
+        let args = schtasks_create_argv(m, &env.exe, hh, mm);
+        env.runner.run_argv("schtasks", &args);
     }
 }
 
@@ -570,10 +621,14 @@ pub fn launchd_plist(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String 
 
 // ---------------- schtasks args ----------------
 
-/// C# `WriteSchtasks` argument string (everything after `schtasks`).
-/// Ported verbatim: lowercase `/sc`, `/d SUN|MON|...`, `/sd yyyy/MM/dd`,
-/// `/f`, no `/rl`. `hh`/`mm` come from [`parse_time`].
-pub fn schtasks_create_args(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String {
+/// C# `WriteSchtasks` argument tokens (everything after `schtasks`),
+/// argv form for [`CommandRunner::run_argv`]. Same schedule dialect as
+/// [`schtasks_create_args`] — lowercase `/sc`, `/d SUN|MON|...`,
+/// `/sd yyyy/MM/dd`, `/f`, plus `/rl HIGHEST` for the original's
+/// `RunLevel.Highest`. `hh`/`mm` come from [`parse_time`].
+pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> Vec<String> {
+    // The `/tr` VALUE keeps the inner quotes verbatim — C# `tr` is
+    // `"exe" "file" /a /c` and schtasks re-parses it as the action line.
     let tr = format!("\"{exe}\" \"{}\" /a /c", m.file);
     let first = first_run_date(m);
     let sd = format!(
@@ -583,26 +638,100 @@ pub fn schtasks_create_args(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
         first.day()
     );
     let st = format!("{hh:02}:{mm:02}");
-    let schedule = match m.frequency {
-        Frequency::Weekly => format!(
-            "/sc weekly /d {} /st {st} /sd {sd}",
-            day_name(m.day_of_week)[..3].to_uppercase()
-        ),
-        Frequency::Monthly => format!("/sc monthly /d {} /st {st} /sd {sd}", m.day_of_month),
-        Frequency::OneTime => format!("/sc once /st {st} /sd {sd}"),
-        Frequency::Hourly if m.interval_hours > 0 && m.interval_minutes == 0 => {
-            format!("/sc hourly /mo {}", m.interval_hours)
+    let mut args = vec![
+        "/create".to_string(),
+        "/tn".to_string(),
+        task_name(m),
+        "/tr".to_string(),
+        tr,
+    ];
+    match m.frequency {
+        Frequency::Weekly => args.extend([
+            "/sc".into(),
+            "weekly".into(),
+            "/d".into(),
+            day_name(m.day_of_week)[..3].to_uppercase(),
+            "/st".into(),
+            st,
+            "/sd".into(),
+            sd,
+        ]),
+        Frequency::Monthly => args.extend([
+            "/sc".into(),
+            "monthly".into(),
+            "/d".into(),
+            m.day_of_month.to_string(),
+            "/st".into(),
+            st,
+            "/sd".into(),
+            sd,
+        ]),
+        Frequency::OneTime => args.extend([
+            "/sc".into(),
+            "once".into(),
+            "/st".into(),
+            st,
+            "/sd".into(),
+            sd,
+        ]),
+        Frequency::Hourly if m.interval_hours > 0 && m.interval_minutes == 0 => args.extend([
+            "/sc".into(),
+            "hourly".into(),
+            "/mo".into(),
+            m.interval_hours.to_string(),
+        ]),
+        Frequency::Hourly => args.extend([
+            "/sc".into(),
+            "minute".into(),
+            "/mo".into(),
+            (m.interval_hours * 60 + m.interval_minutes).max(1).to_string(),
+        ]),
+        Frequency::Daily => args.extend([
+            "/sc".into(),
+            "daily".into(),
+            "/st".into(),
+            st,
+            "/sd".into(),
+            sd,
+        ]),
+    }
+    args.extend(["/f".to_string(), "/rl".to_string(), "HIGHEST".to_string()]);
+    args
+}
+
+/// C# `WriteSchtasks` argument string (everything after `schtasks`) —
+/// the quoted-command-line rendering of [`schtasks_create_argv`], kept
+/// for tests and any shell-based caller. `/tn`/`/tr` values are wrapped
+/// in quotes verbatim exactly like the C# interpolated string (inner
+/// quotes are NOT escaped — `/tr ""exe" "file" /a /c"`). `/rl HIGHEST`
+/// matches the original `RunLevel.Highest`.
+pub fn schtasks_create_args(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String {
+    let argv = schtasks_create_argv(m, exe, hh, mm);
+    let mut out = String::new();
+    let mut i = 0;
+    while i < argv.len() {
+        if i > 0 {
+            out.push(' ');
         }
-        Frequency::Hourly => format!(
-            "/sc minute /mo {}",
-            (m.interval_hours * 60 + m.interval_minutes).max(1)
-        ),
-        Frequency::Daily => format!("/sc daily /st {st} /sd {sd}"),
-    };
-    format!(
-        "/create /tn \"{}\" /tr \"{tr}\" {schedule} /f",
-        task_name(m)
-    )
+        let a = &argv[i];
+        if (a == "/tn" || a == "/tr") && i + 1 < argv.len() {
+            out.push_str(a);
+            out.push_str(" \"");
+            out.push_str(&argv[i + 1]);
+            out.push('"');
+            i += 2;
+            continue;
+        }
+        if a.contains(char::is_whitespace) {
+            out.push('"');
+            out.push_str(a);
+            out.push('"');
+        } else {
+            out.push_str(a);
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Delete args — C# `Remove` Windows branch.
@@ -891,7 +1020,7 @@ mod tests {
         assert_eq!(
             schtasks_create_args(&m, "/opt/openrecorder", 14, 30),
             "/create /tn \"test.mcr - Macro\" /tr \"\"/opt/openrecorder\" \"/tmp/macros/test.mcr\" /a /c\" \
-             /sc daily /st 14:30 /sd 2025/06/10 /f"
+             /sc daily /st 14:30 /sd 2025/06/10 /f /rl HIGHEST"
         );
 
         let m = entry(Frequency::Weekly); // Wednesday -> WED
