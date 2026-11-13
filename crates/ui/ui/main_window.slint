@@ -361,6 +361,7 @@ export component MainWindow inherits Window {
     in-out property <int> command-current-index: -1;
     // Row click — parent recomputes selection via command_list::click_selection.
     callback command-selection-changed(int, bool, bool);
+    callback command-navigate-request(int, int, float);
     // Enter or double-click — open the edit dialog (EditSelected).
     callback command-activate(int);
     // Backspace — delete the selection (DeleteSelected).
@@ -760,6 +761,11 @@ export component MainWindow inherits Window {
                         drag-drop(row, after) => {
                             if (!root.context-menu-visible) {
                                 root.command-drag-drop(row, after);
+                            }
+                        }
+                        navigate-request(k, m, p) => {
+                            if (!root.context-menu-visible) {
+                                root.command-navigate-request(k, m, p);
                             }
                         }
                         context-menu-request(x, y) => {

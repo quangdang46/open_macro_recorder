@@ -94,6 +94,9 @@ pub struct ShellCtx {
     window: slint::Weak<MainWindow>,
     /// `IPlaybackHost` for the IF MESSAGE test button (rfd Yes/No).
     playback: Arc<dyn PlaybackHost>,
+    /// `_bAutoClose` launch flag — gates the `FormClosing` geometry
+    /// write-back in [`close_app`] (C# `MainForm.cs:1103-1112`).
+    pub autoclose: bool,
     /// `IsAutoPlayFileOnStart` armed at startup but not yet fired —
     /// C# `Program.Main` runs `Replay` from `MainForm_Shown`, i.e.
     /// strictly AFTER the trial gate resolves. Set by `run_ui`,
@@ -107,6 +110,7 @@ impl ShellCtx {
         recorder: RecorderApp,
         refresh: Rc<Cell<bool>>,
         window: &MainWindow,
+        autoclose: bool,
     ) -> Self {
         // Register the `CenterParent` anchor — idempotent.
         set_main_dialog_parent(window);
@@ -117,6 +121,7 @@ impl ShellCtx {
             window: window.as_weak(),
             playback: Arc::new(ShellPlaybackHost),
             pending_autoplay: Rc::new(Cell::new(false)),
+            autoclose,
         }
     }
 }
@@ -2216,8 +2221,18 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, action: &str) {
         MenuOutcome::LaunchHotkeyLauncher => launch_hotkey_launcher(ctx),
         MenuOutcome::CompileExe => compile_to_exe(ctx),
         MenuOutcome::Exit => {
-            if confirm_app_close(ctx) {
-                let _ = slint::quit_event_loop();
+            // `exitToolStripMenuItem1_Click` -> `Application.Exit()` runs
+            // `MainForm_FormClosing`: dirty prompt AND the geometry
+            // write-back, same as the OS close path.
+            match ctx.window.upgrade() {
+                Some(w) => {
+                    let _ = close_app(ctx, w.window(), ctx.autoclose);
+                }
+                None => {
+                    if confirm_app_close(ctx) {
+                        let _ = slint::quit_event_loop();
+                    }
+                }
             }
         }
     }

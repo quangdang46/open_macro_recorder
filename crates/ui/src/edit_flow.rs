@@ -758,6 +758,55 @@ impl AppState {
         self.selection.dedup();
     }
 
+    /// Native `ListView` keyboard navigation (`listCommands` Details
+    /// view): Up/Down/PageUp/PageDown/Home/End move the focused item.
+    /// `key` codes match `command_list.slint` (0=Up 1=Down 2=PageUp
+    /// 3=PageDown 4=Home 5=End), `mods` bits 1=Ctrl 2=Shift, `page` is
+    /// the visible row count. Plain arrows collapse the selection to the
+    /// target (WinForms moves focus and selection follows), Ctrl moves
+    /// focus only, Shift extends the range from `selection_anchor`.
+    pub fn navigate_key(&mut self, key: i32, mods: i32, page: f32) {
+        let len = self.collection.len();
+        if len == 0 {
+            return;
+        }
+        let page = (page.max(1.0)) as i64;
+        // Nothing focused yet: WinForms picks an edge item — Down-ish
+        // keys land on the first row, Up-ish on the last.
+        let cur = match self.current.or_else(|| self.selection.first().copied()) {
+            Some(c) => c as i64,
+            None => match key {
+                0 | 2 => len as i64,
+                _ => -1,
+            },
+        };
+        let target = match key {
+            0 => cur - 1,                    // Up
+            1 => cur + 1,                    // Down
+            2 => cur - page,                 // PageUp
+            3 => cur + page,                 // PageDown
+            4 => 0,                          // Home
+            _ => len as i64 - 1,             // End
+        }
+        .clamp(0, len as i64 - 1) as usize;
+        if mods & 1 != 0 {
+            // Ctrl: focus moves, selection untouched.
+            self.current = Some(target);
+            return;
+        }
+        if mods & 2 != 0 {
+            // Shift: extend from the anchor through the target.
+            let anchor = self.selection_anchor.unwrap_or(target) as i64;
+            let (lo, hi) = (anchor.min(target as i64), anchor.max(target as i64));
+            self.selection = (lo..=hi).map(|i| i as usize).collect();
+            self.current = Some(target);
+            return;
+        }
+        self.selection = vec![target];
+        self.selection_anchor = Some(target);
+        self.current = Some(target);
+    }
+
     /// `command-current-index` — the focused row (Enter/Backspace target).
     pub fn current_index(&self) -> Option<usize> {
         self.current
@@ -1348,7 +1397,11 @@ impl AppState {
         sel.dedup();
         self.selection = sel;
         self.selection_anchor = self.selection.first().copied();
-        self.current = None;
+        // C# `listCommands_DragDrop` sets `Focused = true` on the first
+        // moved item's clone (`j == 0`) — Enter/Backspace target it.
+        self.current = moved
+            .first()
+            .and_then(|c| self.collection.position_of(c));
     }
 
     // ---------- clipboard (cut/copy/paste) -------------------------------------
@@ -3082,6 +3135,43 @@ mod tests {
         state.undo();
         let ms = state.menu_state();
         assert!(ms.redo_enabled);
+    }
+
+    #[test]
+    fn navigate_key_matches_listview_semantics() {
+        let mut state = state_with_commands(&[
+            "DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4", "DELAY : 5",
+        ]);
+        // Plain Down from nothing -> first row, selection collapses.
+        state.navigate_key(1, 0, 3.0);
+        assert_eq!(state.current_index(), Some(0));
+        assert_eq!(state.selection(), &[0]);
+        // Plain Down again -> next row only.
+        state.navigate_key(1, 0, 3.0);
+        assert_eq!(state.current_index(), Some(1));
+        assert_eq!(state.selection(), &[1]);
+        // PageDown jumps a page and clamps at the last row.
+        state.navigate_key(3, 0, 3.0);
+        assert_eq!(state.current_index(), Some(4));
+        // Up clamps at 0.
+        state.navigate_key(0, 0, 3.0);
+        assert_eq!(state.current_index(), Some(3));
+        // Ctrl+Home moves focus only — selection stays.
+        state.navigate_key(4, 1, 3.0);
+        assert_eq!(state.current_index(), Some(0));
+        assert_eq!(state.selection(), &[3]);
+        // Shift+End extends the range from the anchor (row 3) to the end.
+        state.navigate_key(5, 2, 3.0);
+        assert_eq!(state.current_index(), Some(4));
+        assert_eq!(state.selection(), &[3, 4]);
+        // Shift+Home shrinks back to anchor..0.
+        state.navigate_key(4, 2, 3.0);
+        assert_eq!(state.current_index(), Some(0));
+        assert_eq!(state.selection(), &[0, 1, 2, 3]);
+        // Empty list is a no-op.
+        let mut empty = AppState::new();
+        empty.navigate_key(1, 0, 3.0);
+        assert_eq!(empty.current_index(), None);
     }
 
     // ---------- misc outcomes ----------

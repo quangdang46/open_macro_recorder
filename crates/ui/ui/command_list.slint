@@ -35,9 +35,9 @@
 // list and reports `context-menu-request(x, y)` in LIST-LOCAL coordinates
 // (origin = top-left of the list client area, below the header). The
 // parent (MainWindow) turns that into body coords and shows the
-// context_menu.slint overlay. NOTE: like WinForms, right-click does NOT
-// itself move the selection — the C# relies on ListView's built-in
-// select-under-cursor, which is not replicated here (follow-up if needed).
+// context_menu.slint overlay. Right-click on an UNSELECTED row selects it
+// (the ListView select-under-cursor behaviour) via `selection-changed`;
+// right-click on an already-selected row keeps the multi-selection.
 // Escape reports `escape-request` so the parent can dismiss an open menu.
 
 export struct CommandRow {
@@ -84,6 +84,12 @@ export component CommandList inherits Rectangle {
     callback context-menu-request(length, length);
     // Escape — the parent dismisses an open context menu with it.
     callback escape-request();
+    // Native ListView arrow/Page/Home/End navigation (details view has
+    // no Left/Right action). Args: key code (0=Up 1=Down 2=PageUp
+    // 3=PageDown 4=Home 5=End), modifier flags (1=Ctrl 2=Shift), and
+    // the page size in rows (view height / row height). Rust owns the
+    // selection semantics like `selection-changed`.
+    callback navigate-request(int, int, float);
 
     // ---- metrics (keep in sync with command_list.rs / MainForm.cs) ------
     private property <length> row-h: 17px;      // WinForms item height (16px image + 1px gridline, measured)
@@ -386,6 +392,9 @@ export component CommandList inherits Rectangle {
         }
     }
 
+    private property <bool> nav-on: !root.menu-modal && root.rows.length > 0;
+    private property <float> page-rows: max(root.view-h / root.row-h, 1);
+
     // --------------------- keyboard (listCommands_KeyPress) -------------
     // Sits below the rows in z-order; rows call fs.focus() on click.
     fs := FocusScope {
@@ -413,5 +422,29 @@ export component CommandList inherits Rectangle {
             enabled: !root.menu-modal;
             activated => { root.escape-request(); }
         }
+
+        // ---- ListView keyboard navigation -------------------------------
+        // WinForms Details view: Up/Down/PageUp/PageDown/Home/End move the
+        // focused item; plain = collapse selection to it, Ctrl = move
+        // focus only, Shift = extend the range from the anchor. Key codes:
+        // 0=Up 1=Down 2=PageUp 3=PageDown 4=Home 5=End; mods 1=Ctrl 2=Shift.
+        KeyBinding { keys: @keys(UpArrow); enabled: nav-on; activated => { root.navigate-request(0, 0, root.page-rows); } }
+        KeyBinding { keys: @keys(DownArrow); enabled: nav-on; activated => { root.navigate-request(1, 0, root.page-rows); } }
+        KeyBinding { keys: @keys(PageUp); enabled: nav-on; activated => { root.navigate-request(2, 0, root.page-rows); } }
+        KeyBinding { keys: @keys(PageDown); enabled: nav-on; activated => { root.navigate-request(3, 0, root.page-rows); } }
+        KeyBinding { keys: @keys(Home); enabled: nav-on; activated => { root.navigate-request(4, 0, root.page-rows); } }
+        KeyBinding { keys: @keys(End); enabled: nav-on; activated => { root.navigate-request(5, 0, root.page-rows); } }
+        KeyBinding { keys: @keys(Control+UpArrow); enabled: nav-on; activated => { root.navigate-request(0, 1, root.page-rows); } }
+        KeyBinding { keys: @keys(Control+DownArrow); enabled: nav-on; activated => { root.navigate-request(1, 1, root.page-rows); } }
+        KeyBinding { keys: @keys(Control+PageUp); enabled: nav-on; activated => { root.navigate-request(2, 1, root.page-rows); } }
+        KeyBinding { keys: @keys(Control+PageDown); enabled: nav-on; activated => { root.navigate-request(3, 1, root.page-rows); } }
+        KeyBinding { keys: @keys(Control+Home); enabled: nav-on; activated => { root.navigate-request(4, 1, root.page-rows); } }
+        KeyBinding { keys: @keys(Control+End); enabled: nav-on; activated => { root.navigate-request(5, 1, root.page-rows); } }
+        KeyBinding { keys: @keys(Shift+UpArrow); enabled: nav-on; activated => { root.navigate-request(0, 2, root.page-rows); } }
+        KeyBinding { keys: @keys(Shift+DownArrow); enabled: nav-on; activated => { root.navigate-request(1, 2, root.page-rows); } }
+        KeyBinding { keys: @keys(Shift+PageUp); enabled: nav-on; activated => { root.navigate-request(2, 2, root.page-rows); } }
+        KeyBinding { keys: @keys(Shift+PageDown); enabled: nav-on; activated => { root.navigate-request(3, 2, root.page-rows); } }
+        KeyBinding { keys: @keys(Shift+Home); enabled: nav-on; activated => { root.navigate-request(4, 2, root.page-rows); } }
+        KeyBinding { keys: @keys(Shift+End); enabled: nav-on; activated => { root.navigate-request(5, 2, root.page-rows); } }
     }
 }

@@ -329,6 +329,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         recorder.clone(),
         Rc::clone(&refresh),
         &window,
+        launch.autoclose,
     );
     ctx.pending_autoplay.set(autoplay_launched);
 
@@ -576,6 +577,18 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             let outcome = state.borrow_mut().edit_command(i as usize);
             dialog_shell::sync_recorder_collection(&state, &recorder);
             dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+        });
+    }
+    // `command-navigate-request` — native ListView arrow/Page/Home/End
+    // navigation (WinForms moves focus+selection; Ctrl/Shift modify).
+    {
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh);
+        let weak = window.as_weak();
+        window.on_command_navigate_request(move |key, mods, page| {
+            let Some(_win) = weak.upgrade() else { return };
+            state.borrow_mut().navigate_key(key, mods, page);
+            refresh.set(true);
         });
     }
     {
