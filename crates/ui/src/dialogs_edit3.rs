@@ -1264,6 +1264,23 @@ pub fn open_edit_find_pixel(
         });
     }
     {
+        // `EditFindPixelForm_KeyUp` VK113: sample the pixel under the
+        // cursor into the RGB field + swatch (colour only, no X/Y).
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_f2_pick(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            if let Some(pick) = sample_cursor_pixel(&*host) {
+                let mut d = PixelSearchDraft::from_find_pixel_form(&f);
+                d.apply_f2_pick(pick);
+                f.set_rgb_text(d.rgb_text.as_str().into());
+                PixelSearchDraft::sync_find_pixel_swatch_text(&f);
+            }
+        });
+    }
+    {
         let weak = form.as_weak();
         let host = host.clone();
         form.on_capture_rect(move || {
@@ -1394,6 +1411,22 @@ pub fn open_edit_if_pixel_found(
         });
     }
     {
+        // `EditIfPixelFoundForm_KeyUp` VK113: colour only (no X/Y fields).
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_f2_pick(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            if let Some(pick) = sample_cursor_pixel(&*host) {
+                let mut d = PixelSearchDraft::from_if_pixel_found_form(&f);
+                d.apply_f2_pick(pick);
+                f.set_rgb_text(d.rgb_text.as_str().into());
+                PixelSearchDraft::sync_if_pixel_found_swatch_text(&f);
+            }
+        });
+    }
+    {
         let weak = form.as_weak();
         let host = host.clone();
         form.on_capture_rect(move || {
@@ -1519,6 +1552,21 @@ pub fn open_edit_if_pixel(
                 }
             }) {
                 eprintln!("openrecorder: cannot open color picker: {e}");
+            }
+        });
+    }
+    {
+        // `EditIfPixelForm_KeyUp` VK113: writes X, Y AND the colour.
+        let weak = form.as_weak();
+        let host = host.clone();
+        form.on_f2_pick(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            if let Some(pick) = sample_cursor_pixel(&*host) {
+                let mut d = IfPixelColorDraft::from_form(&f);
+                d.apply_f2_pick(pick);
+                d.apply_to_form(&f);
             }
         });
     }

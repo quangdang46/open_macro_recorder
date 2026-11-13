@@ -33,6 +33,8 @@ export component EditFindPixelForm inherits EditDialogBase {
     // btnCaptureColor -> ColorPickerForm; btnCaptureRect -> ImageOverlayForm.
     callback pick-color();
     callback capture-rect();
+    // Form KeyUp VK113 (F2): sample cursor pixel into the RGB field.
+    callback f2-pick();
 
     // label2 "RGB Color:" @12,60
     dlg-keys := DialogKeyScope {
@@ -40,6 +42,13 @@ export component EditFindPixelForm inherits EditDialogBase {
         height: 100%;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
+        key-pressed(event) => {
+            if (event.text == Key.F2) {
+                root.f2-pick();
+                return accept;
+            }
+            reject
+        }
     Text {
         x: 12px;
         y: 60px;

@@ -31,6 +31,8 @@ export component EditIfPixelForm inherits EditDialogBase {
 
     // btnCaptureColor -> ColorPickerForm (returns X, Y and RGB color).
     callback pick-color();
+    // Form KeyUp VK113 (F2): sample cursor pos + pixel into X/Y/RGB.
+    callback f2-pick();
 
     // label1 "Coordinates:" @12,85
     dlg-keys := DialogKeyScope {
@@ -38,6 +40,13 @@ export component EditIfPixelForm inherits EditDialogBase {
         height: 100%;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
+        key-pressed(event) => {
+            if (event.text == Key.F2) {
+                root.f2-pick();
+                return accept;
+            }
+            reject
+        }
     Text {
         x: 12px;
         y: 85px;
