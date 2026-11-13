@@ -41,7 +41,11 @@ export component RecordStrip inherits Window {
     height: 31px;
     default-font-size: 11px;
     default-font-family: "Tahoma";
-    background: #f0f0f0;
+    // ToolStripProfessionalRenderer gradient — reference_recordform.png
+    // measures ~252 top -> ~245 bottom across the 31px strip.
+    background: #f9f9f9;
+    Rectangle { y: 0px; width: 100%; height: 10px; background: #fcfcfc; }
+    Rectangle { y: 21px; width: 100%; height: 10px; background: #f5f5f5; }
     title: "RecordForm";
     icon: @image-url("../../../assets/recorder/Icons/app_icon.png");
 

@@ -32,7 +32,11 @@ export component PaletteRail inherits Rectangle {
     // Matches ToolStrip Size.Width = 60 (incl. 2px right padding).
     width: 60px;
     // height is set by the parent layout (rail fills the window height).
-    background: #f0f0f0;
+    // ToolStripProfessionalRenderer gradient on a vertical strip runs
+    // left-to-right — same ~252 -> ~245 stops as the horizontal strips.
+    background: #f9f9f9;
+    Rectangle { x: 0px; width: 20px; height: 100%; background: #fcfcfc; }
+    Rectangle { x: 40px; width: 20px; height: 100%; background: #f5f5f5; }
 
     // View > "Show insert toolbar" toggle (Settings.InsertToolbar).
     in property <bool> insert-toolbar-visible: true;
@@ -155,7 +159,9 @@ export component PalettePopup inherits Rectangle {
     y: rail-y;
     width: entry.menu-width * 1px;
     height: entry.menu-height * 1px;
-    background: #f0f0f0;
+    // ToolStripDropDownMenu renders on a white surface like every other
+    // WinForms dropdown (context menus use `white` too).
+    background: white;
     border-width: 1px;
     border-color: #a0a0a0;
 
