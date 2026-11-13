@@ -25,8 +25,8 @@
 //
 // internal notes (Slint cannot express these):
 //  * No borderless/topmost/no-taskbar/WS_EX_NOACTIVATE window flags.
-//  * The visible ToolStrip grip is approximated by left padding — no drag
-//    affordance is drawn.
+//  * The visible ToolStrip grip is drawn as the measured dot glyph but is
+//    not draggable (Slint has no window-drag affordance here).
 //  * tbtnStop fires on MouseUp in C#; Slint TouchArea only has `clicked`
 //    (down+up) — functionally identical for a button.
 //  * "Stop recording" trims trailing clicks then stops AND saves via the
@@ -60,12 +60,22 @@ export component RecordStrip inherits Window {
     // (trim + stop + save — Rust glue).
     callback stop();
 
-    // Grip column approximation: the C# ToolStrip grip (~14px) is just
-    // padding here; documented in the header.
+    // Grip column: RecordForm leaves GripStyle at its default (Auto), so
+    // the strip shows the WinForms grip glyph. reference_recordform.png
+    // measures it as a single column of five 2x2 black dots at x3-4,
+    // y4+4i — the classic ToolStrip grip dot grid rendered sparse.
     grip := Rectangle {
         x: 0px;
-        width: 4px;
+        width: 14px;
         height: parent.height;
+
+        for i in 5 : Rectangle {
+            x: 3px;
+            y: 4px + i * 4px;
+            width: 2px;
+            height: 2px;
+            background: #000000;
+        }
     }
 
     // ---- tbtnPause: 120x28, image + text ---------------------------------
