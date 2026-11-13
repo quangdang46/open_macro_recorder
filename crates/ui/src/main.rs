@@ -1073,8 +1073,13 @@ fn apply_startup_geometry(
     if settings.start_maximized {
         return;
     }
-    let top = csharp_window_origin(settings.window_top, screen_h, 700);
-    let left = csharp_window_origin(settings.window_left, screen_w, 900);
+    // C# asymmetry: the unset default centres on `Screen.Bounds`, but the
+    // validity clamp uses `Screen.WorkingArea` (`Settings.cs:117-149`).
+    let wa = openrecorder_ui::strips::primary_working_area()
+        .map(|(_, _, w, h)| (w, h))
+        .unwrap_or((screen_w, screen_h));
+    let top = csharp_window_origin(settings.window_top, screen_h, wa.1, 700);
+    let left = csharp_window_origin(settings.window_left, screen_w, wa.0, 900);
     let w = if settings.window_width > 0 {
         settings.window_width
     } else {
@@ -1103,15 +1108,17 @@ fn apply_startup_geometry(
 
 /// `Settings.WindowTop`/`WindowLeft` getter: the stored value wins when
 /// it lies inside `[0, working_area - 50]`; the registry `GetValue`
-/// default `(screen - default_size) / 2` applies when unset (-1); anything
-/// else clamps to 0.
-fn csharp_window_origin(stored: i32, screen: i32, default_size: i32) -> i32 {
+/// default `(screen_bounds - default_size) / 2` applies when unset (-1);
+/// anything else clamps to 0. `bounds` is `Screen.Bounds` (default
+/// centre), `working` is `Screen.WorkingArea` (clamp) — the C# uses
+/// different rectangles for each (`Settings.cs:121,138,673-674`).
+fn csharp_window_origin(stored: i32, bounds: i32, working: i32, default_size: i32) -> i32 {
     let raw = if stored >= 0 {
         stored
     } else {
-        (screen - default_size) / 2
+        (bounds - default_size) / 2
     };
-    if raw >= 0 && raw <= screen - 50 {
+    if raw >= 0 && raw <= working - 50 {
         raw
     } else {
         0
