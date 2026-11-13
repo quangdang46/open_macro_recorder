@@ -2397,7 +2397,10 @@ mod tests {
             search_region: None,
         };
         assert!(nf.eval_condition(&host));
-        // no image -> not_found passthrough.
+        // no image -> C# `EvaluateCondition` dereferences `ImageToFind`
+        // unconditionally: NRE -> `btnTest_Click` catch -> "Error. Could
+        // not test the IF command." Our `eval_condition` panics the same
+        // way (callers that need the C# message box catch it).
         let none_img = IfImageCommand {
             image_bytes: None,
             position_mouse_to_img: false,
@@ -2405,11 +2408,6 @@ mod tests {
             not_found: true,
             search_region: None,
         };
-        assert!(none_img.eval_condition(&host));
-        let none_img2 = IfImageCommand {
-            not_found: false,
-            ..none_img
-        };
-        assert!(!none_img2.eval_condition(&host));
+        assert!(std::panic::catch_unwind(|| none_img.eval_condition(&host)).is_err());
     }
 }
