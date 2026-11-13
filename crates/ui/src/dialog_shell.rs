@@ -40,9 +40,10 @@
 //!   button is a no-op until the engine grows a window-rect query).
 //! - `EditRasForm`'s connection list is Windows-only
 //!   (`RASHelper.GetRASConnectionsFromFile`); `ras_values` is empty.
-//! - `tools.check-updates` has no updater backend; it shows
-//!   `UpdateFailForm` directly (the "new version detected" sheet) with
-//!   the documented choice handling.
+//! - `help.check-updates` has no updater backend (`is_new_version_available`
+//!   is stubbed false); the check resolves `Silent`/`LatestVersion`/
+//!   `NewVersionPrompt` via the licensing stub with the documented
+//!   choice handling.
 //! - `file.compile-exe` compiles the live collection via
 //!   [`app::compile_commands`] (trial cap + reminder/build dialogs).
 //! - `tools.restart-admin` is a best-effort OS relaunch; failure is
@@ -1595,7 +1596,9 @@ fn open_check_updates_dialog(ctx: &ShellCtx) {
 /// The `UpdateFailForm` sheet — shown for `UpdateCheck::ExpiredLicense`
 /// and reachable through the licensing stub's fail paths. Choice
 /// handling: Dismiss persists `CheckForUpdates=false`, CheckPricing
-/// opens the purchase URL, EnterSerial opens the register dialog.
+/// opens the purchase URL (dialog stays up 4s like the C#
+/// `Thread.Sleep(4000)`), EnterSerial calls `license_register` inline
+/// and discards the result.
 fn open_update_fail_dialog(ctx: &ShellCtx) {
     let form = match UpdateFailForm::new() {
         Ok(f) => f,
@@ -1623,7 +1626,6 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
                 return;
             };
             let (choice, username, serial) = dialogs_misc::update_fail_draft_from_form(&f);
-            let _ = f.hide();
             {
                 let mut state = ctx2.state.borrow_mut();
                 dialogs_misc::update_fail_apply_choice(choice, state.settings_mut());
@@ -1631,17 +1633,31 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
             }
             match choice {
                 UpdateFailChoice::CheckPricing => {
+                    // `btnOK_Click`: `Process.Start(url)` then
+                    // `Thread.Sleep(4000)` — the dialog stays open
+                    // (frozen) for 4s before `AcceptButton` closes it.
                     ctx2.recorder
                         .host()
                         .open_url(dialogs_misc::TRIAL_PURCHASE_URL);
+                    let weak2 = f.as_weak();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(4));
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(f) = weak2.upgrade() {
+                                let _ = f.hide();
+                            }
+                        });
+                    });
                 }
-                // C# `btnOK_Click` calls `LicenseChecker.Register(username,
-                // serial)` inline and discards the result — no follow-up
-                // dialog, the form just closes.
-                UpdateFailChoice::EnterSerial => {
-                    let _ = dialogs_misc::license_register(&username, &serial);
+                _ => {
+                    let _ = f.hide();
+                    // C# `btnOK_Click` calls `LicenseChecker.Register(username,
+                    // serial)` inline and discards the result — no follow-up
+                    // dialog, the form just closes.
+                    if choice == UpdateFailChoice::EnterSerial {
+                        let _ = dialogs_misc::license_register(&username, &serial);
+                    }
                 }
-                UpdateFailChoice::Dismiss => {}
             }
             ctx2.refresh.set(true);
         });
@@ -1671,6 +1687,9 @@ fn release_main_window(ctx: &ShellCtx) {
 /// original gives unlicensed users.
 pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
     if ctx.state.borrow().is_licensed {
+        // C# licensed path: `UpdateApplicationAsync` thread starts
+        // before `Application.Run(new MainForm())`.
+        maybe_run_startup_update_check(ctx, ctx.pending_autoplay.get());
         release_main_window(ctx);
         launch_pending_autoplay(ctx);
         maybe_show_welcome(ctx);
@@ -1739,8 +1758,10 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
                 let _ = f.hide();
             }
             set_trial_open(false);
-            // C# `MainForm` is created+shown now; `MainForm_Shown`
+            // C# `TrialForm.ShowDialog()` returns -> `UpdateApplicationAsync`
+            // starts -> `MainForm` is created+shown; `MainForm_Shown`
             // fires the pending autoplay, then Welcome overlays it.
+            maybe_run_startup_update_check(&ctx2, ctx2.pending_autoplay.get());
             release_main_window(&ctx2);
             launch_pending_autoplay(&ctx2);
             maybe_show_welcome(&ctx2);
@@ -2095,7 +2116,7 @@ pub fn show_exception_dialog(text: &str) {
         eprintln!("openrecorder: cannot show exception dialog: {e}");
         return;
     }
-    slint::run_event_loop();
+    let _ = slint::run_event_loop();
 }
 
 // ===========================================================================

@@ -360,15 +360,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // Startup gate — C# `Program.Main` shows `TrialForm` before
     // `MainForm` while unlicensed (only "Evaluate" continues; any other
     // close exits). Licensed builds fall through to the Welcome screen,
-    // which is the C# `MainForm_Shown` branch.
+    // which is the C# `MainForm_Shown` branch. The startup update probe
+    // (`Program.Main`: `if (!IsAutoPlayFileOnStart)
+    // new Updater().UpdateApplicationAsync()`) fires inside the gate's
+    // resolve paths — after TrialForm closes, before MainForm runs.
     dialog_shell::maybe_show_startup_gate(&ctx);
-
-    // `Program.Main`: `if (!IsAutoPlayFileOnStart)
-    // new Updater().UpdateApplicationAsync()` — the startup update
-    // probe runs after the trial gate, before the main loop. The C#
-    // starts it on a thread before `Application.Run`; the stub probe
-    // resolves instantly so ordering vs Welcome is unobservable.
-    dialog_shell::maybe_run_startup_update_check(&ctx, launch.autoplay);
 
     // `menu-action` — the shell's single dispatch point; every
     // `MenuOutcome` is handled by `dialog_shell`.
