@@ -1103,6 +1103,9 @@ pub fn open_edit_comment(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = CommentDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
@@ -1219,6 +1222,9 @@ pub fn open_edit_csharp(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = CSharpDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => {
@@ -1254,6 +1260,10 @@ pub fn open_edit_csharp(
         });
     }
     crate::dialog_shell::show_centered_resizable(&form)?;
+    // `EditCSharpForm_Load`: `ActiveControl = txCSharpCode` — focus the
+    // editor and select the whole text (BaseEditForm.ActiveControl
+    // selects TextBox contents).
+    form.invoke_select_all_code();
     Ok(())
 }
 
@@ -1292,6 +1302,9 @@ pub fn open_edit_goto(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = GotoDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
@@ -1352,6 +1365,9 @@ pub fn open_edit_if_clip(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = IfClipDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
@@ -1432,6 +1448,9 @@ pub fn open_edit_if_cur_iter(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = IfCurIterDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
@@ -1513,6 +1532,9 @@ pub fn open_edit_if_message(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = IfMessageDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
@@ -1593,6 +1615,9 @@ pub fn open_edit_label(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = LabelDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
@@ -1651,6 +1676,9 @@ pub fn open_edit_message_box(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = MessageBoxDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
@@ -1714,6 +1742,9 @@ pub fn open_edit_play_macro(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = PlayMacroDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
@@ -1795,6 +1826,9 @@ pub fn open_edit_ras(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = RasDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
@@ -1853,6 +1887,9 @@ pub fn open_edit_repeat(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = RepeatDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
@@ -1911,6 +1948,9 @@ pub fn open_edit_shutdown(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = ShutdownDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
@@ -1971,6 +2011,9 @@ pub fn open_edit_url(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = UrlDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),

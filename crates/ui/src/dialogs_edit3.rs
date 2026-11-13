@@ -1323,6 +1323,9 @@ pub fn open_edit_find_pixel(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             match PixelSearchDraft::from_find_pixel_form(&f).build_find_pixel_shared() {
                 Ok(new_cmd) => {
                     finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd))
@@ -1446,6 +1449,9 @@ pub fn open_edit_if_pixel_found(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             match PixelSearchDraft::from_if_pixel_found_form(&f).build_if_pixel_found_shared() {
                 Ok(new_cmd) => {
                     finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd))
@@ -1594,6 +1600,9 @@ pub fn open_edit_if_pixel(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             match IfPixelColorDraft::from_form(&f).build() {
                 Ok(cmd) => finish_dialog(
                     &weak,
@@ -1719,6 +1728,9 @@ pub fn open_edit_find_image(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let mut d = FindImageDraft::from_form(&f);
             d.image_bytes = image_bytes.borrow().clone();
             match d.build() {
@@ -1837,6 +1849,9 @@ pub fn open_edit_if_image(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let mut d = IfImageDraft::from_form(&f);
             d.image_bytes = image_bytes.borrow().clone();
             match d.build() {

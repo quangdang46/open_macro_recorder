@@ -134,6 +134,10 @@ pub struct EditDialogHooks {
     /// `SelectorUtils` capture pickers — `true` while the picker is
     /// open, `false` on every close path.
     pub set_main_hidden: Option<Rc<dyn Fn(bool)>>,
+    /// `BaseEditForm.btnOk_Click` sets `WasChanged` before validation —
+    /// invoked at the top of every OK handler so rejected OKs still
+    /// dirty the document (test/help buttons must NOT call it).
+    pub mark_dirty: Option<Rc<dyn Fn()>>,
 }
 
 /// WinForms NumericUpDown can never hold invalid text; the free-text
@@ -1142,6 +1146,9 @@ pub fn open_edit_mouse(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = MouseDraft::from_form(&f);
             let Ok(mut guard) = cmd.lock() else {
                 return;
@@ -1206,6 +1213,9 @@ pub fn open_edit_keyboard(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = KeyboardDraft::from_form(&f);
             let Ok(mut guard) = cmd.lock() else {
                 return;
@@ -1283,6 +1293,9 @@ pub fn open_edit_delay(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             // Final sync so an edit inside the last poll interval isn't lost.
             delay_poll_sync(&f, &baseline);
             let draft = DelayDraft::from_form(&f);
@@ -1362,6 +1375,9 @@ pub fn open_edit_wait_for_window(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = WaitForWindowDraft::from_form(&f);
             let Ok(mut guard) = cmd.lock() else {
                 return;
@@ -1426,6 +1442,9 @@ pub fn open_edit_wait_for_user(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = WaitForUserDraft::from_form(&f);
             let Ok(mut guard) = cmd.lock() else {
                 return;
@@ -1502,6 +1521,9 @@ pub fn open_edit_wait_process(
             let Some(f) = weak.upgrade() else {
                 return;
             };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
+            }
             let draft = WaitForProcessDraft::from_form(&f);
             let Ok(mut guard) = cmd.lock() else {
                 return;

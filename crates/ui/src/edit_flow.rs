@@ -743,6 +743,19 @@ impl AppState {
         self.dirty = true;
     }
 
+    /// C# `BaseEditForm.btnOk_Click` sets `mainForm.WasChanged = true`
+    /// BEFORE `SaveCommand()` runs — so a rejected validation still
+    /// dirties the document, and the flag survives a later Cancel.
+    /// For the insert flow the pending row's `was_dirty` snapshot is
+    /// advanced too, so insert-Cancel's restore keeps the dirty flag
+    /// exactly like the C# (which never resets `WasChanged`).
+    pub fn note_dialog_ok_attempt(&mut self) {
+        self.dirty = true;
+        if let Some(PendingDialog::Insert { was_dirty, .. }) = &mut self.pending_dialog {
+            *was_dirty = true;
+        }
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
     }

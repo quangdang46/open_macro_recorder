@@ -1243,6 +1243,9 @@ pub struct Edit2DialogHooks {
     /// `GetWindowState` + `GetWndPosition` chain, which has no
     /// `PlatformHost` equivalent yet). `None` leaves the fields alone.
     pub window_probe: Option<Rc<dyn Fn(&str) -> Option<MoveWndProbe>>>,
+    /// See [`EditDialogHooks::mark_dirty`] — same `WasChanged`-before-
+    /// validation quirk, forwarded through [`Self::as_edit1_hooks`].
+    pub mark_dirty: Option<Rc<dyn Fn()>>,
 }
 
 impl Edit2DialogHooks {
@@ -1253,6 +1256,7 @@ impl Edit2DialogHooks {
             notify: self.notify.clone(),
             hide_recorder: None,
             set_main_hidden: None,
+            mark_dirty: self.mark_dirty.clone(),
         }
     }
 }

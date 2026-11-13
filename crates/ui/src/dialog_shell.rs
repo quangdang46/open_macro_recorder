@@ -594,17 +594,26 @@ fn edit1_hooks(ctx: &ShellCtx) -> EditDialogHooks {
             let recorder = ctx.recorder.clone();
             Some(Rc::new(move |hidden| recorder.set_dialog_main_hidden(hidden)))
         },
+        mark_dirty: Some(dirty_mark(ctx)),
     }
 }
 
 /// Batch-2 hooks: notify + the browse file picker. `window_probe` stays
 /// `None` — no `PlatformHost` window-rect query exists yet.
-fn edit2_hooks(_ctx: &ShellCtx) -> Edit2DialogHooks {
+fn edit2_hooks(ctx: &ShellCtx) -> Edit2DialogHooks {
     Edit2DialogHooks {
         notify: Some(Rc::new(|req| notify_request(&req))),
         pick_file: Some(Rc::new(|target| pick_browse_file(target))),
         window_probe: None,
+        mark_dirty: Some(dirty_mark(ctx)),
     }
+}
+
+/// `BaseEditForm.btnOk_Click`'s `WasChanged = true` — fired at the top of
+/// every edit-dialog OK handler via [`EditDialogHooks::mark_dirty`].
+fn dirty_mark(ctx: &ShellCtx) -> Rc<dyn Fn()> {
+    let ctx = ctx.clone();
+    Rc::new(move || ctx.state.borrow_mut().note_dialog_ok_attempt())
 }
 
 /// `on_closed` for the batch-1/4 openers — `DialogResult.OK` runs
@@ -740,6 +749,7 @@ impl_edit2_if_chrome!(
 fn attach_ok_cancel<C>(
     form: &C,
     notify: Option<Rc<dyn Fn(NotifyRequest)>>,
+    mark_dirty: Option<Rc<dyn Fn()>>,
     closed: &Rc<dyn Fn(DialogOutcome)>,
     commit: impl Fn(&C) -> Result<(), DialogReject> + 'static,
 ) where
@@ -751,11 +761,15 @@ fn attach_ok_cancel<C>(
         notify: notify.clone(),
         hide_recorder: None,
         set_main_hidden: None,
+        mark_dirty: mark_dirty.clone(),
     };
     form.on_ok_cb(move || {
         let Some(f) = weak.upgrade() else {
             return;
         };
+        if let Some(md) = &hooks.mark_dirty {
+            md();
+        }
         match commit(&f) {
             Ok(()) => {
                 let _ = f.hide();
@@ -867,7 +881,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
                 Ok(Some(form)) => {
                     let cmd2 = cmd.clone();
                     let commit = $commit;
-                    attach_ok_cancel(&form, notify.clone(), &closed, move |f| commit(f, &cmd2));
+                    attach_ok_cancel(&form, notify.clone(), Some(dirty_mark(ctx)), &closed, move |f| commit(f, &cmd2));
                 }
                 Ok(None) => finish_edit(ctx, DialogOutcome::Cancelled),
                 Err(e) => eprintln!("openrecorder: cannot open edit dialog: {e}"),
@@ -921,7 +935,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
                     let cmd2 = cmd.clone();
                     let host2 = host.clone();
                     let hooks3 = hooks2.clone();
-                    attach_ok_cancel(&form, notify.clone(), &closed, move |f| {
+                    attach_ok_cancel(&form, notify.clone(), Some(dirty_mark(ctx)), &closed, move |f| {
                         IfFileExistsDraft::from_form(f).commit(&cmd2)
                     });
                     let cmd3 = cmd.clone();
@@ -956,7 +970,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
             match dialogs_edit2::open_edit_if_window_exists(&cmd, &host, hooks2.clone()) {
                 Ok(Some(form)) => {
                     let cmd2 = cmd.clone();
-                    attach_ok_cancel(&form, notify.clone(), &closed, move |f| {
+                    attach_ok_cancel(&form, notify.clone(), Some(dirty_mark(ctx)), &closed, move |f| {
                         WindowTitleDraft::from_if_window_exists_form(f).commit(&cmd2)
                     });
                     let cmd3 = cmd.clone();
@@ -976,7 +990,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
             match dialogs_edit2::open_edit_if_wnd_in_focus(&cmd, &host, hooks2.clone()) {
                 Ok(Some(form)) => {
                     let cmd2 = cmd.clone();
-                    attach_ok_cancel(&form, notify.clone(), &closed, move |f| {
+                    attach_ok_cancel(&form, notify.clone(), Some(dirty_mark(ctx)), &closed, move |f| {
                         WindowTitleDraft::from_if_wnd_in_focus_form(f).commit(&cmd2)
                     });
                     let cmd3 = cmd.clone();
@@ -996,7 +1010,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
             match dialogs_edit2::open_edit_if_process(&cmd, &host, hooks2.clone()) {
                 Ok(Some(form)) => {
                     let cmd2 = cmd.clone();
-                    attach_ok_cancel(&form, notify.clone(), &closed, move |f| {
+                    attach_ok_cancel(&form, notify.clone(), Some(dirty_mark(ctx)), &closed, move |f| {
                         IfProcessDraft::from_form(f).commit(&cmd2)
                     });
                     let cmd3 = cmd.clone();
@@ -1197,15 +1211,11 @@ fn open_settings_dialog(ctx: &ShellCtx) {
         });
     }
     {
-        // Native window close takes the Cancel path — the main hotkeys
-        // were unregistered for the modal, so they must come back.
-        let weak = form.as_weak();
-        let ctx4 = ctx.clone();
+        // C# `SettingsForm_FormClosing` cancels the close whenever
+        // `DialogResult == None` — the title-bar X and Alt+F4 are dead;
+        // only OK/Cancel (which set DialogResult) can dismiss the form.
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                ctx4.recorder.register_main_hotkeys_pub();
-            }
-            slint::CloseRequestResponse::HideWindow
+            slint::CloseRequestResponse::KeepWindowShown
         });
     }
     if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {

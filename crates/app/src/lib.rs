@@ -17,7 +17,8 @@
 //! included — the Rust port has no licence check, so the cap always applies,
 //! matching the C# unlicensed/stub path). [`play_payload`] is the
 //! `MacroRunner/Program.cs` port: split the trailer, parse the commands,
-//! play headless through [`PlaybackEngine`] + [`HeadlessHost`].
+//! play through [`PlaybackEngine`] on the real OS backend (only the
+//! playback-prompt role is headless).
 
 use std::path::Path;
 
@@ -210,10 +211,19 @@ fn apply_trailer(settings: &mut eng::Settings, trailer: &eng::CompiledExeSetting
 }
 
 /// `MacroRunner/Program.cs` port: split the settings trailer, parse the
-/// command lines, play headless via `PlaybackEngine` + `HeadlessHost`, and
-/// block until `PlaybackEvent::Finished`. Returns the process exit code
+/// command lines, play via `PlaybackEngine`, and block until
+/// `PlaybackEvent::Finished`. Returns the process exit code
 /// (0 on completion, 1 on an empty/unusable macro — same as the C#).
+///
+/// The platform host is the REAL OS backend (`create_host`) — a compiled
+/// exe must inject input, register the abort/pause hotkeys, capture the
+/// screen and read the clipboard exactly like the recorder does. Only
+/// the playback-prompt role stays headless (the runner has no UI).
 pub fn play_payload(payload: &str) -> i32 {
+    play_payload_with(payload, eng::backends::create_host())
+}
+
+fn play_payload_with(payload: &str, platform_host: Box<dyn eng::PlatformHost>) -> i32 {
     let (macro_text, trailer) = eng::extract_compiled_exe_trailer(payload);
 
     // C# `Settings.Load()` then `ApplySettings(trailer)`.
@@ -237,7 +247,7 @@ pub fn play_payload(payload: &str) -> i32 {
     // Same PLAY MACRO inlining as the UI playback path — see cli.rs.
     let collection = eng::collection::playback_collection(commands);
     let engine = eng::PlaybackEngine::new(
-        Box::new(eng::HeadlessHost::new()),
+        platform_host,
         Box::new(playback_host),
         settings,
     );
@@ -369,8 +379,23 @@ mod tests {
         // MacroRunner path (trailer split, tolerant parse, engine finish).
         let payload = "DELAY : 5\nCOMMENT : hi\nDELAY : 5\n\
                        abortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
-        assert_eq!(play_payload(payload), 0);
-        assert_eq!(play_payload(""), 1);
-        assert_eq!(play_payload("   \n  "), 1);
+        // Hermetic variant — the public `play_payload` uses the real OS
+        // backend; tests inject `HeadlessHost` so no permissions/input
+        // side effects leak into `cargo test`.
+        assert_eq!(
+            play_payload_with(
+                payload,
+                Box::new(eng::HeadlessHost::new())
+            ),
+            0
+        );
+        assert_eq!(
+            play_payload_with("", Box::new(eng::HeadlessHost::new())),
+            1
+        );
+        assert_eq!(
+            play_payload_with("   \n  ", Box::new(eng::HeadlessHost::new())),
+            1
+        );
     }
 }

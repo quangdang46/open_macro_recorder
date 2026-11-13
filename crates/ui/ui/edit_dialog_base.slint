@@ -124,6 +124,12 @@ export component DlgEdit inherits Rectangle {
     public function focus-input() {
         ti.focus();
     }
+
+    /// `TextBox.SelectAll()` — C# `BaseEditForm` selects the whole
+    /// contents when the dialog opens (`ActiveControl` + select).
+    public function select-all-input() {
+        ti.select-all();
+    }
 }
 
 /// WinForms CheckBox approximation: 13px box + label, 17px row height.

@@ -42,13 +42,14 @@ export component MainWindow inherits Window {
     icon: @image-url("../../../assets/recorder/Icons/app_icon.png");
 
     // C# title lifecycle: designer text "Macro Recorder" + license suffix
-    // until New/Open/SaveAs rewrites it to "OpenMacroRecorder - …".
+    // appended ONCE at Load; New/Open/SaveAs then assign `Text` outright,
+    // which DROPS the suffix (MainForm.cs:959-967 vs :1063/:1256/:1285).
     in property <string> file-path: "";
     in property <string> title-suffix: " (UNLICENSED)";
     in property <bool> title-set: false;
-    title: (title-set
+    title: title-set
         ? "OpenMacroRecorder - " + (file-path == "" ? "Untitled" : file-path)
-        : "Macro Recorder") + title-suffix;
+        : "Macro Recorder" + title-suffix;
 
     // ---- dynamic menu/toolbar state (fed from settings + command list) ----
     in property <bool> undo-enabled: false;
