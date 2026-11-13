@@ -162,8 +162,11 @@ mod imp {
                 .map_err(|e| e.to_string())?;
             menu.append(&exit_item).map_err(|e| e.to_string())?;
 
+            // WinForms NotifyIcon shows its ContextMenuStrip on right-click
+            // only; tray-icon's default also opens it on left-click.
             let mut builder = TrayIconBuilder::new()
                 .with_tooltip(TRAY_TOOLTIP)
+                .with_menu_on_left_click(false)
                 .with_menu(Box::new(menu));
             if let Some(icon) = icon {
                 builder = builder.with_icon(icon);
