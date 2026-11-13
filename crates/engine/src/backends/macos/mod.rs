@@ -535,13 +535,19 @@ fn has_title(w: &Window) -> bool {
     w.title().map(|t| !t.is_empty()).unwrap_or(false)
 }
 
+/// xplat `WindowTitleExists`/`FindWindow` shared matcher: regex is
+/// `RegexOptions.IgnoreCase` (invalid pattern -> no match, the C#
+/// `catch {}`), otherwise `Equals(OrdinalIgnoreCase) || Like` — no
+/// `Trim()` on either side (unlike the Windows `WindowExists` path).
 fn window_title_matches(title: &str, candidate: &str, treat_as_regex: bool) -> bool {
     if treat_as_regex {
-        regex::Regex::new(title)
+        regex::RegexBuilder::new(title)
+            .case_insensitive(true)
+            .build()
             .map(|re| re.is_match(candidate))
             .unwrap_or(false)
     } else {
-        candidate.eq_ignore_ascii_case(title) || like(candidate, title)
+        candidate.to_lowercase() == title.to_lowercase() || like(candidate, title)
     }
 }
 
@@ -809,5 +815,30 @@ impl PlaybackHost for MacOsPlaybackHost {
             Some(d) => d(action),
             None => action(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_title_matches;
+
+    #[test]
+    fn window_title_regex_is_case_insensitive() {
+        // xplat `RegexOptions.IgnoreCase` — a lowercase pattern must match
+        // an uppercase title (the pre-fix port used a case-sensitive regex).
+        assert!(window_title_matches("note.*", "My NOTEpad", true));
+        assert!(!window_title_matches("note.*", "Other", true));
+        // Invalid regex -> no match (C# `catch {}`).
+        assert!(!window_title_matches("([", "anything", true));
+    }
+
+    #[test]
+    fn window_title_plain_is_ordinal_ignore_case_or_like() {
+        // `Equals(OrdinalIgnoreCase)` — no Trim on either side.
+        assert!(window_title_matches("Notepad", "notepad", false));
+        assert!(!window_title_matches("Notepad ", "Notepad", false));
+        // `Like` wildcard fallback, unanchored + case-insensitive.
+        assert!(window_title_matches("*notepad", "Untitled - NOTEPAD", false));
+        assert!(!window_title_matches("Other", "Notepad", false));
     }
 }

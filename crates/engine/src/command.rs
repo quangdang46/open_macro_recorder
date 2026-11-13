@@ -625,6 +625,23 @@ pub fn like(text: &str, pattern: &str) -> bool {
     (0..=text.len()).any(|start| glob_matches_prefix(&pattern, &text[start..]))
 }
 
+/// One-title predicate of C# `WinApi.WindowExists` (IF WINDOW EXISTS /
+/// WAIT FOR WINDOW): with a compiled regex (already `IgnoreCase`, `None`
+/// when the pattern was invalid — C# `catch { match = false }`) it is a
+/// plain `IsMatch`; otherwise `item.Trim() == caption.Trim()` — ordinal,
+/// CASE-SENSITIVE — or the `Ext.Like` wildcard (itself case-insensitive).
+/// Distinct from `GetHWndByCaption` matching, which does NOT trim.
+pub fn window_exists_item_match(
+    item: &str,
+    title: &str,
+    regex: Option<&regex::Regex>,
+) -> bool {
+    match regex {
+        Some(re) => re.is_match(item),
+        None => item.trim() == title.trim() || like(item, title),
+    }
+}
+
 /// Whether `pattern` matches a prefix of `text` (pattern fully consumed;
 /// trailing text allowed). Iterative wildcard match with star backtracking.
 fn glob_matches_prefix(pattern: &[char], text: &[char]) -> bool {
@@ -822,6 +839,33 @@ mod tests {
         assert!(like(" foo", "?foo"));
         assert!(like("  abc  ", "abc"));
         assert!(!like("foo", " foo"));
+    }
+
+    #[test]
+    fn window_exists_item_match_trims_but_stays_case_sensitive() {
+        // C# `item.Trim() == caption.Trim()` — ordinal, case-SENSITIVE;
+        // Like is the case-insensitive fallback.
+        assert!(window_exists_item_match("  Notepad  ", "Notepad", None));
+        assert!(window_exists_item_match("Notepad", "  Notepad  ", None));
+        // Case-different exact match: trim-equality is ordinal
+        // (case-sensitive) but the Like fallback is case-insensitive, so
+        // it still matches — the C# `||` covers both.
+        assert!(window_exists_item_match("notepad", "Notepad", None));
+        // Wildcard still works through the same predicate.
+        assert!(window_exists_item_match("Untitled - Notepad", "*notepad*", None));
+        assert!(!window_exists_item_match("Other", "Notepad", None));
+    }
+
+    #[test]
+    fn window_exists_item_match_regex_is_ignore_case() {
+        let re = regex::RegexBuilder::new("note.*")
+            .case_insensitive(true)
+            .build()
+            .unwrap();
+        assert!(window_exists_item_match("My NOTEpad", "note.*", Some(&re)));
+        assert!(!window_exists_item_match("Other", "note.*", Some(&re)));
+        // No regex -> wildcard path even for regex-looking patterns.
+        assert!(window_exists_item_match("axbxc", "a*b*c", None));
     }
 
     #[test]
