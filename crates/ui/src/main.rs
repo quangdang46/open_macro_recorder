@@ -601,6 +601,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             move || {
                 if fired.load(std::sync::atomic::Ordering::SeqCst)
                     || dialog_shell::welcome_dialog_open()
+                    || dialog_shell::trial_dialog_open()
                 {
                     return;
                 }

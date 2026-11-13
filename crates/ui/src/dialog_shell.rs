@@ -221,6 +221,9 @@ thread_local! {
     /// wait for the dialog to close. Modeless Slint can't block, so the
     /// scheduler timer polls this flag instead.
     static WELCOME_OPEN: Cell<bool> = const { Cell::new(false) };
+    /// The startup `TrialForm.ShowDialog` precedes `MainForm` entirely —
+    /// `MainForm_Shown` (and thus `/sched`) cannot fire while it is up.
+    static TRIAL_OPEN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Register the recorder main window as the `CenterParent` anchor —
@@ -241,6 +244,11 @@ pub fn set_launcher_dialog_parent(window: &LauncherWindow) {
 /// Whether the startup Welcome dialog is currently open.
 pub fn welcome_dialog_open() -> bool {
     WELCOME_OPEN.with(Cell::get)
+}
+
+/// Whether the startup TrialForm gate is currently open.
+pub fn trial_dialog_open() -> bool {
+    TRIAL_OPEN.with(Cell::get)
 }
 
 /// `rfd::MessageDialog` parented to the app window. rfd's parentless
@@ -270,6 +278,10 @@ pub fn message_dialog() -> rfd::MessageDialog {
 
 fn set_welcome_open(open: bool) {
     WELCOME_OPEN.with(|f| f.set(open));
+}
+
+fn set_trial_open(open: bool) {
+    TRIAL_OPEN.with(|f| f.set(open));
 }
 
 /// `FormStartPosition.CenterParent` compatibility: move `form`'s window to the
@@ -1581,6 +1593,7 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
             if let Some(f) = weak.upgrade() {
                 let _ = f.hide();
             }
+            set_trial_open(false);
             // C# `MainForm` is created+shown now; `MainForm_Shown`
             // fires the pending autoplay, then Welcome overlays it.
             release_main_window(&ctx2);
@@ -1594,6 +1607,7 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
         // ever runs.
         let weak = form.as_weak();
         form.on_closed(move || {
+            set_trial_open(false);
             if let Some(f) = weak.upgrade() {
                 let _ = f.hide();
             }
@@ -1611,7 +1625,9 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
             slint::CloseRequestResponse::HideWindow
         });
     }
+    set_trial_open(true);
     if let Err(e) = show_centered(&form) {
+        set_trial_open(false);
         eprintln!("openrecorder: cannot show trial dialog: {e}");
         release_main_window(ctx);
         launch_pending_autoplay(ctx);
