@@ -198,6 +198,12 @@ pub trait PlaybackHost: Send {
     fn pause_play_wait_for_user(&mut self);
     fn resume_play_wait_for_user(&mut self);
     fn show_message(&self, _text: &str) {}
+    /// `MessageBox.Show(text, caption)` — `show_message` with an explicit
+    /// C# caption. Defaults to `show_message` (caption dropped) so mock
+    /// hosts keep recording the text.
+    fn show_message_captioned(&self, text: &str, _caption: &str) {
+        self.show_message(text);
+    }
     /// Yes/No dialog; returns true on Yes.
     fn confirm_yes_no(&self, _text: &str) -> bool {
         false

@@ -163,10 +163,24 @@ impl PlaybackHost for ShellPlaybackHost {
     fn pause_play_wait_for_user(&mut self) {}
     fn resume_play_wait_for_user(&mut self) {}
     fn show_message(&self, text: &str) {
-        notify_user(text);
+        // C# `MessageBoxCommand` -> `TopMostMessageBox(text, form,
+        // "Message", OK, Information)`.
+        message_dialog()
+            .set_title("Message")
+            .set_description(text)
+            .set_level(rfd::MessageLevel::Info)
+            .show();
     }
     fn confirm_yes_no(&self, text: &str) -> bool {
-        confirm_yes_no(text)
+        // C# `IfMessageCommand` -> `TopMostMessageBox(text, form,
+        // "Question", YesNo, Question)` — rfd has no question level.
+        message_dialog()
+            .set_title("Question")
+            .set_description(text)
+            .set_level(rfd::MessageLevel::Info)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            == rfd::MessageDialogResult::Yes
     }
     fn prompt_string(&self, _text: &str, _multiline: bool) -> String {
         String::new()
@@ -2090,6 +2104,13 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
                 .set_level(rfd::MessageLevel::Info)
                 .show();
         }
+        UiRequest::ShowMessageTitled { text, title } => {
+            message_dialog()
+                .set_title(&title)
+                .set_description(&text)
+                .set_level(rfd::MessageLevel::Info)
+                .show();
+        }
         UiRequest::RunOnUiThread(action) => action(),
         // C# `ReplayCurrent()`: `Skip(SelectedItems[0].Index)` then play
         // that one command (`PlaybackModes.Current`).
@@ -2098,7 +2119,18 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
             ctx.recorder.play_at_cursor(&sel);
         }
         UiRequest::ConfirmYesNo { text, reply } => {
-            let _ = reply.send(confirm_yes_no(&text));
+            // C# `IfMessageCommand` -> `TopMostMessageBox(text, form,
+            // "Question", YesNo, Question)` — rfd has no question level;
+            // Info is the closest and the topmost flag is not exposed.
+            let _ = reply.send(
+                message_dialog()
+                    .set_title("Question")
+                    .set_description(&text)
+                    .set_level(rfd::MessageLevel::Info)
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    == rfd::MessageDialogResult::Yes,
+            );
         }
         UiRequest::PromptString {
             text,

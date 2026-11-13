@@ -724,7 +724,9 @@ impl Default for RunCSharpCommand {
 
 impl MacroCommand for RunCSharpCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        ctx.playback.show_message(RUN_CSHARP_UNSUPPORTED_MESSAGE);
+        // C# `MessageBox.Show(text)` — single-arg overload, app caption.
+        ctx.playback
+            .show_message_captioned(RUN_CSHARP_UNSUPPORTED_MESSAGE, "Macro Recorder");
         None
     }
     fn command_name(&self) -> &'static str {

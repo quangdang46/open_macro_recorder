@@ -81,6 +81,8 @@ use crate::strips::{PlaybackStripState, RecordStripState, StripEnv};
 pub enum UiRequest {
     /// `IPlaybackHost.ShowMessage` / `Host.ShowMessage`.
     ShowMessage(String),
+    /// `MessageBox.Show(text, caption)` variant — explicit C# caption.
+    ShowMessageTitled { text: String, title: String },
     /// `IPlaybackHost.ConfirmYesNo` — reply `true` = Yes.
     ConfirmYesNo {
         text: String,
@@ -280,6 +282,13 @@ impl PlaybackHost for AppPlaybackHost {
         self.push(UiRequest::ShowMessage(text.to_string()));
     }
 
+    fn show_message_captioned(&self, text: &str, caption: &str) {
+        self.push(UiRequest::ShowMessageTitled {
+            text: text.to_string(),
+            title: caption.to_string(),
+        });
+    }
+
     /// `ConfirmRequested` — modal Yes/No; `false` when the UI never answers
     /// (disconnected channel), like the C# `?? false`.
     fn confirm_yes_no(&self, text: &str) -> bool {
@@ -463,7 +472,11 @@ impl Inner {
                     "Warning: Failed to register {name} hotkey. Might be taken by another app.\nPlease consider assigning a different key in 'Settings'."
                 );
                 *lock(&self.hotkey_warning) = Some(warning.clone());
-                lock(&self.ui_requests).push(UiRequest::ShowMessage(warning));
+                // C# `MessageBox.Show(text)` single-arg -> app caption.
+                lock(&self.ui_requests).push(UiRequest::ShowMessageTitled {
+                    text: warning,
+                    title: "Macro Recorder".to_string(),
+                });
             }
             self.notify();
         }
