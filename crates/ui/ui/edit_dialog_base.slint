@@ -244,26 +244,93 @@ export component EditableCombo inherits Rectangle {
     height: 21px;
 
     in-out property <bool> open: false;
+    // Keyboard-highlighted dropdown row (WinForms tracks a separate
+    // "current" item while the list is open).
+    in-out property <int> highlighted-index: -1;
     private property <length> dd-height:
         min(root.dropdown-max-height, max(0, root.values.length) * 22px);
+
+    // Opening always highlights the currently selected item, like
+    // WinForms resetting the dropdown's current position on show.
+    changed open => {
+        if (root.open) {
+            root.highlighted-index = root.current-index;
+        }
+    }
 
     background: #ffffff;
     border-width: 1px;
     border-color: #a0a0a0;
 
-    ti := TextInput {
-        x: 0px;
-        y: 0px;
+    // FocusScope wraps the text field so its capture-key-pressed runs
+    // BEFORE the dialog's DialogKeyScope (capture order is innermost
+    // first): an open dropdown owns Esc/Enter/arrows, matching WinForms
+    // where the ComboBox consumes them before the form's
+    // ProcessDialogKey/AcceptButton logic.
+    kb-scope := FocusScope {
         width: parent.width - 20px;
         height: parent.height;
-        text <=> root.text;
-        enabled <=> root.enabled;
-        read-only <=> root.read-only;
-        single-line: true;
-        font-size: 11px;
-        color: #000000;
-        horizontal-alignment: left;
-        vertical-alignment: center;
+
+        // WinForms closes the dropdown when focus leaves the ComboBox
+        // (clicking another field). TouchAreas don't take focus, so this
+        // only fires on real focus moves.
+        changed has-focus => {
+            if (!self.has-focus && root.open) {
+                root.open = false;
+            }
+        }
+
+        capture-key-pressed(event) => {
+            if (root.open) {
+                if (event.text == Key.Escape) {
+                    root.open = false;
+                    return accept;
+                }
+                if (event.text == Key.Return) {
+                    if (root.highlighted-index >= 0
+                        && root.highlighted-index < root.values.length) {
+                        root.text = root.values[root.highlighted-index];
+                        root.current-index = root.highlighted-index;
+                        root.activated(root.text);
+                    }
+                    root.open = false;
+                    return accept;
+                }
+                if (event.text == Key.UpArrow || event.text == Key.DownArrow) {
+                    if (root.values.length > 0) {
+                        let n = root.values.length;
+                        let delta = event.text == Key.DownArrow ? 1 : -1;
+                        let h = root.highlighted-index;
+                        root.highlighted-index =
+                            h < 0 ? (delta > 0 ? 0 : n - 1)
+                                  : Math.mod(h + delta + n, n);
+                    }
+                    return accept;
+                }
+                return reject;
+            }
+            // Closed: Down / Alt+Down / F4 open the dropdown (WinForms).
+            if (event.text == Key.DownArrow || event.text == Key.F4) {
+                if (root.values.length > 0) {
+                    root.open = true;
+                    return accept;
+                }
+            }
+            reject
+        }
+
+        ti := TextInput {
+            width: parent.width;
+            height: parent.height;
+            text <=> root.text;
+            enabled <=> root.enabled;
+            read-only <=> root.read-only;
+            single-line: true;
+            font-size: 11px;
+            color: #000000;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+        }
     }
 
     /// `ComboBox.Focus()` — C# `BaseEditForm.ActiveControl` focuses a
@@ -294,7 +361,14 @@ export component EditableCombo inherits Rectangle {
 
         caret-touch := TouchArea {
             enabled <=> root.enabled;
-            clicked => { root.open = !root.open; }
+            clicked => {
+                root.open = !root.open;
+                // WinForms keeps logical focus in the ComboBox; focus() is
+                // also what arms the has-focus -> close-on-defocus path.
+                if (root.open) {
+                    ti.focus();
+                }
+            }
         }
     }
 
@@ -317,19 +391,28 @@ export component EditableCombo inherits Rectangle {
                 y: i * 22px;
                 width: 100%;
                 height: 22px;
-                background: item-touch.has-hover ? #316ac5 : transparent;
+                background: (item-touch.has-hover || i == root.highlighted-index)
+                    ? #316ac5 : transparent;
 
                 Text {
                     x: 6px;
                     y: (parent.height - self.height) / 2;
                     width: parent.width - 12px;
                     text: item;
-                    color: item-touch.has-hover ? #ffffff : #000000;
+                    color: (item-touch.has-hover || i == root.highlighted-index)
+                        ? #ffffff : #000000;
                     font-size: 11px;
                     overflow: elide;
                 }
 
                 item-touch := TouchArea {
+                    // WinForms moves the keyboard highlight under the
+                    // pointer so Enter commits the hovered row.
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.move) {
+                            root.highlighted-index = i;
+                        }
+                    }
                     clicked => {
                         root.text = item;
                         root.current-index = i;
