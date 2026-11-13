@@ -94,8 +94,15 @@ export struct LauncherRow {
 export component LauncherWindow inherits Window {
     preferred-width: 417px;
     preferred-height: 262px;
-    min-width: 423px;
-    min-height: 290px;
+    // C# MinimumSize is an OUTER 423x290; Slint min-* applies to the
+    // client area, so the equivalents are ~423x258 (32px titlebar).
+    // Slint clamps preferred UP to min, but WinForms does NOT enforce
+    // MinimumSize on the initial show — the reference opens at 417x294
+    // outer despite min 423x290. Keep min <= preferred so the open
+    // size stays faithful; the ~6px width slack only affects manual
+    // resize, not launch.
+    min-width: 417px;
+    min-height: 258px;
     // Same slint-backend-winit min->max propagation guard as
     // main_window.slint.
     max-width: 100000px;
