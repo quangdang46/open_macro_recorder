@@ -89,12 +89,12 @@ export component PaletteRail inherits Rectangle {
                         height: 24px;
                     }
 
-                    // Dropdown caret — vertical ToolStripDropDownButton
-                    // renders a small down-arrow at the bottom-centre of
-                    // the button, not mid-right.
+                    // Dropdown caret — Wine reference shows a small down-arrow
+                    // at the right edge of the button, vertically centred
+                    // (WinForms vertical ToolStripDropDownButton arrow slot).
                     if entry.kind == 2 : Text {
-                        x: (parent.width - 8px) / 2;
-                        y: parent.height - 10px;
+                        x: parent.width - 9px;
+                        y: (parent.height - 7px) / 2;
                         text: "▼";
                         color: touch.has-hover ? #ffffff : #404040;
                         font-size: 6px;
