@@ -19,9 +19,10 @@
 //!   `Repeat` indent AFTER theirs (so END IF aligns with its IF).
 //! - colors: Delay -> GrayText (WaitForCursor stays Red — it is not a
 //!   DelayCommand), Mouse -> RGB(0,128,0),
-//!   Keyboard -> Blue, everything else -> Red. Detail columns take the same
-//!   color EXCEPT red rows keep black details (the C# only recolours
-//!   subitems inside Mouse/Keyboard/Delay FormatListItemInternal).
+//!   Keyboard -> Blue, everything else -> Red. Detail columns inherit the
+//!   same color — reference pixels show red commands render ALL columns red
+//!   (WinForms subitems take the item's ForeColor unless overridden, and
+//!   the C# only overrides them to the same colour).
 //! - icons: `iconNN.png` (16x16) per the `FormatListItemInternal` type switch,
 //!   matched here by `command_name()` since trait objects can't downcast.
 
@@ -148,14 +149,11 @@ pub fn rows_from_collection(collection: &MacroCommandsCollection) -> Vec<Command
         let describe = command.describe();
         let item_color = command.item_color();
         let name_color = item_color_slint(item_color);
-        // Only Mouse/Keyboard/Delay recolour their subitems in the C#; every
-        // other command leaves them at the default (black) — red rows
-        // therefore keep black details.
-        let detail_color = if item_color == ItemColor::Red {
-            DETAIL_BLACK
-        } else {
-            name_color
-        };
+        // Reference-verified: WinForms ListView subitems inherit the item's
+        // ForeColor — red commands show ALL columns red, not just the
+        // name (the Mouse/Keyboard/Delay explicit SubItems[x].ForeColor
+        // sets use the same colour as the item, so they change nothing).
+        let detail_color = name_color;
 
         rows.push(CommandRow {
             name: SharedString::from(command.command_name()),
@@ -315,18 +313,18 @@ mod tests {
     }
 
     #[test]
-    fn detail_columns_black_only_for_red_rows() {
+    fn detail_columns_inherit_row_color() {
         let mut coll = MacroCommandsCollection::new();
         add(&mut coll, delay(5));
         add(&mut coll, KeyboardCommand::default());
         add(&mut coll, CommentCommand { text: "x".into() });
 
         let rows = rows_from_collection(&coll);
-        // Gray/Blue rows: details take the row color.
+        // Reference-verified: WinForms subitems inherit item ForeColor, so
+        // every detail column takes the row color — including red rows.
         assert_eq!(rows[0].detail_color, GRAY_TEXT);
         assert_eq!(rows[1].detail_color, Color::from_rgb_u8(0, 0, 255));
-        // Red row: details stay black (C# never recolours subitems there).
-        assert_eq!(rows[2].detail_color, DETAIL_BLACK);
+        assert_eq!(rows[2].detail_color, Color::from_rgb_u8(255, 0, 0));
     }
 
     #[test]
