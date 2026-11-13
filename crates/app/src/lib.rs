@@ -234,12 +234,14 @@ pub fn play_payload(payload: &str) -> i32 {
     let mut playback_host = eng::HeadlessHost::new();
     playback_host.set_is_stopped_func(|| false);
 
+    // Same PLAY MACRO inlining as the UI playback path — see cli.rs.
+    let collection = eng::collection::playback_collection(commands);
     let engine = eng::PlaybackEngine::new(
         Box::new(eng::HeadlessHost::new()),
         Box::new(playback_host),
         settings,
     );
-    engine.load_commands(commands);
+    engine.load_collection(&collection);
 
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     engine.add_event_handler(move |event| {

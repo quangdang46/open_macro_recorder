@@ -157,8 +157,12 @@ pub fn run_headless_playback(
     platform: Box<dyn eng::PlatformHost>,
     playback: Box<dyn eng::PlaybackHost>,
 ) -> HeadlessOutcome {
+    // C# playback always goes through `MacroCommandsCollection.Add`, which
+    // inlines PLAY MACRO children — `load_commands` on the raw slice would
+    // skip expansion entirely.
+    let collection = eng::collection::playback_collection(commands);
     let engine = eng::PlaybackEngine::new(platform, playback, settings);
-    engine.load_commands(commands);
+    engine.load_collection(&collection);
 
     let (tx, rx) = mpsc::channel::<usize>();
     engine.add_event_handler(move |event| {

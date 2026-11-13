@@ -648,7 +648,11 @@ impl AppState {
     /// the test-friendly constructor. Use [`AppState::load`] in the app.
     pub fn new() -> Self {
         let mut collection = MacroCommandsCollection::new();
-        // PLAY MACRO inlining on load (collection `add` path).
+        // Document model = C# `listCommands.Items`: PLAY MACRO stays a
+        // single row; inlining only happens in the per-play collection
+        // (`playback_collection`). The parser is still installed so the
+        // playback view can expand children.
+        collection.set_inline_play_macro(false);
         // C# `PlayMacroCommand.GetCommandsCollection` ->
         // `ReadCommandsFromFile` throws on the first bad child line and the
         // whole child contributes NOTHING (the exception propagates out of

@@ -59,6 +59,8 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use openrecorder_engine::backends::RecordedInput;
 #[cfg(windows)]
 use openrecorder_engine::WINDOWS_WHEEL_DELTA;
+use openrecorder_engine::collection::FileMacroParser;
+use openrecorder_engine::mcr;
 use openrecorder_engine::{
     create_host, merge_recorded, HotkeyModifiers, InputRecorder, KeyboardEventType,
     MacroCommandsCollection, MouseEventCodes, PlatformHost, PlaybackEngine, PlaybackEvent,
@@ -1088,7 +1090,12 @@ impl Inner {
         // Original Replay(): DontRestoreMousePosition when mode == Current
         // OR Settings.HidePlayWnd.
         engine.set_dont_restore_mouse_position(mode == PlayMode::Current || settings.hide_play_wnd);
-        engine.load_commands(commands);
+        // C# `PrepareCollectionForPlayback` + `MacroCommandsCollection(cmds)`:
+        // a fresh collection that `Add`s each sliced command, inlining PLAY
+        // MACRO children with `#ext` suffixes. The document collection keeps
+        // PLAY MACRO as one row — expansion happens here, per play.
+        let playback = self.with_collection(|c| c.playback_collection(&commands));
+        engine.load_collection(&playback);
 
         // Event handler — fires on the engine worker thread. Captures a
         // Weak<PlaybackEngine> so a replaced engine's stale events are
@@ -1347,7 +1354,19 @@ impl RecorderApp {
             host,
             me: Mutex::new(Weak::new()),
             settings: Mutex::new(settings),
-            collection: Mutex::new(MacroCommandsCollection::new()),
+            // This collection mirrors the document (C# `listCommands`),
+            // so PLAY MACRO stays a single row — `playback_collection`
+            // builds the inlining playback view per play. The parser is
+            // required for that expansion (strict all-or-nothing like the
+            // C# `ReadCommandsFromFile` throw).
+            collection: Mutex::new({
+                let mut c = MacroCommandsCollection::new();
+                c.set_inline_play_macro(false);
+                c.set_parser(FileMacroParser::new(|text: &str| {
+                    mcr::parse_commands(text).unwrap_or_default()
+                }));
+                c
+            }),
             engine: Mutex::new(None),
             recorder: Mutex::new(None),
             input_tap: Mutex::new(None),

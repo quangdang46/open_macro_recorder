@@ -36,7 +36,7 @@ pub const DUP_LABEL_WARNING: &str = "Warning!\nMultiple LABELS with the same nam
 /// TODO(eng-mcr-parser): the .mcr parser bead owns the real implementation.
 /// Wire it up with `FileMacroParser::new(mcr::parse_commands)` (the expected
 /// signature is `fn(&str) -> Vec<SharedCommand>`) once `mcr` lands.
-pub trait MacroFileParser: Send {
+pub trait MacroFileParser: Send + Sync {
     fn parse_file(&self, path: &str) -> Vec<SharedCommand>;
 }
 
@@ -57,7 +57,7 @@ impl<F> FileMacroParser<F> {
 
 impl<F> MacroFileParser for FileMacroParser<F>
 where
-    F: Fn(&str) -> Vec<SharedCommand> + Send,
+    F: Fn(&str) -> Vec<SharedCommand> + Send + Sync,
 {
     fn parse_file(&self, path: &str) -> Vec<SharedCommand> {
         // C# File.Exists gate + ReadLines; any IO error -> empty list.
@@ -68,6 +68,20 @@ where
             Err(_) => Vec::new(),
         }
     }
+}
+
+/// Build a playback collection (PLAY MACRO inlining enabled) over
+/// `commands` using the standard strict `.mcr` parser — the headless/CLI
+/// equivalent of `PrepareCollectionForPlayback` + the collection ctor.
+pub fn playback_collection(commands: Vec<SharedCommand>) -> MacroCommandsCollection {
+    let mut c = MacroCommandsCollection::new();
+    c.set_parser(FileMacroParser::new(|text: &str| {
+        crate::mcr::parse_commands(text).unwrap_or_default()
+    }));
+    for command in commands {
+        c.add(command);
+    }
+    c
 }
 
 /// Ordered store of commands — port of `MacroCommandsCollection : CollectionBase`.
@@ -84,10 +98,16 @@ pub struct MacroCommandsCollection {
     imported_commands_counter: usize,
     /// C# `_nestedPlayMacroCounter` — `#ext<N>` suffix serial number.
     nested_play_macro_counter: usize,
-    parser: Option<Box<dyn MacroFileParser>>,
+    parser: Option<Arc<dyn MacroFileParser>>,
     /// Replaces C# `Host?.ShowMessage` for the duplicate-LABEL warning.
     /// Wire e.g. `move |msg| playback_host.show_message(msg)`.
     message_handler: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    /// Whether `add` inlines PLAY MACRO children. `true` matches the C#
+    /// `MacroCommandsCollection` — which only ever exists as the per-play
+    /// playback collection built by `PrepareCollectionForPlayback`. The
+    /// document model (C# `listCommands.Items`, one row per command) must
+    /// keep PLAY MACRO as a single row, so the app sets this `false`.
+    inline_play_macro: bool,
 }
 
 impl Default for MacroCommandsCollection {
@@ -105,6 +125,7 @@ impl MacroCommandsCollection {
             nested_play_macro_counter: 0,
             parser: None,
             message_handler: None,
+            inline_play_macro: true,
         }
     }
 
@@ -112,7 +133,30 @@ impl MacroCommandsCollection {
     /// a PLAY MACRO behaves like a missing file (command kept, nothing
     /// inlined) — matching the C# `File.Exists == false` path.
     pub fn set_parser(&mut self, parser: impl MacroFileParser + 'static) {
-        self.parser = Some(Box::new(parser));
+        self.parser = Some(Arc::new(parser));
+    }
+
+    /// Document-model mode: `add` keeps PLAY MACRO as a single command —
+    /// the C# `listCommands` ListView never inlines; only the playback
+    /// collection built per play does. Defaults to `true` (C# collection
+    /// semantics); the app document sets `false`.
+    pub fn set_inline_play_macro(&mut self, inline: bool) {
+        self.inline_play_macro = inline;
+    }
+
+    /// C# `new MacroCommandsCollection(playbackForm, cmds)` —
+    /// `PrepareCollectionForPlayback` + the `IEnumerable<MacroCommand>`
+    /// ctor: a FRESH collection (inlining enabled, own `#ext` counter)
+    /// that `Add`s each command, recursively expanding PLAY MACRO files.
+    /// Shares this collection's file parser and message handler.
+    pub fn playback_collection(&self, commands: &[SharedCommand]) -> MacroCommandsCollection {
+        let mut c = MacroCommandsCollection::new();
+        c.parser = self.parser.clone();
+        c.message_handler = self.message_handler.clone();
+        for command in commands {
+            c.add(command.clone());
+        }
+        c
     }
 
     /// Handler for user-facing warnings (duplicate LABEL names). C# calls
@@ -147,23 +191,25 @@ impl MacroCommandsCollection {
 
         self.commands.push(command);
 
-        if let Some(path) = play_macro_path {
-            // C#: GetCommandsCollection() (empty list when the file is
-            // missing), then _nestedPlayMacroCounter++ unconditionally, then
-            // suffix + Add each item + ImportedCommandsCounter++.
-            let imported = self
-                .parser
-                .as_ref()
-                .map(|p| p.parse_file(&path))
-                .unwrap_or_default();
-            self.nested_play_macro_counter += 1;
-            let suffix = format!("#ext{}", self.nested_play_macro_counter);
-            for item in imported {
-                if let Ok(mut c) = item.lock() {
-                    c.apply_import_suffix(&suffix);
+        if self.inline_play_macro {
+            if let Some(path) = play_macro_path {
+                // C#: GetCommandsCollection() (empty list when the file is
+                // missing), then _nestedPlayMacroCounter++ unconditionally,
+                // then suffix + Add each item + ImportedCommandsCounter++.
+                let imported = self
+                    .parser
+                    .as_ref()
+                    .map(|p| p.parse_file(&path))
+                    .unwrap_or_default();
+                self.nested_play_macro_counter += 1;
+                let suffix = format!("#ext{}", self.nested_play_macro_counter);
+                for item in imported {
+                    if let Ok(mut c) = item.lock() {
+                        c.apply_import_suffix(&suffix);
+                    }
+                    self.add(item);
+                    self.imported_commands_counter += 1;
                 }
-                self.add(item);
-                self.imported_commands_counter += 1;
             }
         }
     }
@@ -450,6 +496,52 @@ mod tests {
         assert_eq!(c.imported_commands_counter(), 3);
         // Parent's own label is untouched.
         assert_eq!(c.label_index("top"), Some(0));
+    }
+
+    #[test]
+    fn document_mode_keeps_play_macro_single_row() {
+        // C# `listCommands.Items`: the document stores one row per command;
+        // PLAY MACRO is never expanded in place (only the playback
+        // collection inlines).
+        let mut c = MacroCommandsCollection::new();
+        c.set_inline_play_macro(false);
+        c.set_parser(parser(&[("child.mcr", vec![label("inner"), goto("inner")])]));
+        c.add(label("top"));
+        c.add(play("child.mcr"));
+        c.add(stub());
+
+        assert_eq!(c.len(), 3);
+        assert_eq!(c.label_index("inner"), None);
+        assert_eq!(c.label_index("inner#ext1"), None);
+        assert_eq!(c.label_index("top"), Some(0));
+        assert_eq!(c.imported_commands_counter(), 0);
+        // Save/to_lines sees the PLAY MACRO row, not flattened children.
+        assert!(c.to_lines().contains("PLAY MACRO"));
+        assert!(!c.to_lines().contains("inner#ext1"));
+    }
+
+    #[test]
+    fn playback_collection_inlines_from_document_commands() {
+        // C# `PrepareCollectionForPlayback` + collection ctor: slicing the
+        // document and building a playback collection expands PLAY MACRO
+        // children fresh, with #ext suffixes and ImportedCommandsCounter.
+        let mut doc = MacroCommandsCollection::new();
+        doc.set_inline_play_macro(false);
+        doc.set_parser(parser(&[("child.mcr", vec![label("inner"), goto("inner")])]));
+        doc.add(label("top"));
+        doc.add(play("child.mcr"));
+        doc.add(stub());
+
+        let slice: Vec<SharedCommand> = doc.commands().to_vec();
+        let playback = doc.playback_collection(&slice);
+
+        // 0 LABEL top, 1 PLAY MACRO, 2 LABEL inner#ext1, 3 GOTO inner#ext1,
+        // 4 STUB (children inline immediately after their PLAY MACRO row).
+        assert_eq!(playback.len(), 5);
+        assert_eq!(playback.label_index("inner#ext1"), Some(2));
+        assert_eq!(playback.imported_commands_counter(), 2);
+        // The document is untouched — still 3 rows.
+        assert_eq!(doc.len(), 3);
     }
 
     #[test]
