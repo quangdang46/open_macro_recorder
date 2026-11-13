@@ -740,51 +740,6 @@ impl ScheduleSpec {
         format!("{file_name} - Macro")
     }
 
-    /// Port of `btnOK_Click`'s `schtasks.exe` argument string. Windows-only
-    /// in C#; returned verbatim so a Windows backend can spawn it. Returns
-    /// `None` when `validate` would fail.
-    pub fn schtasks_args(
-        &self,
-        macro_file_path: &str,
-        exe_path: &str,
-    ) -> Result<String, ScheduleError> {
-        self.validate(macro_file_path)?;
-        let time = format!("{:02}:{:02}", self.first_run.hour, self.first_run.minute);
-        let date = format!(
-            "{:04}/{:02}/{:02}",
-            self.first_run.year, self.first_run.month, self.first_run.day
-        );
-        let task = Self::task_name(macro_file_path);
-        // /tr "\"exe\" \"macro\" /a /c"
-        let run = format!("/tr \"\\\"{exe_path}\\\" \\\"{macro_file_path}\\\" /a /c\"");
-        let schedule = match self.frequency {
-            ScheduleFrequency::Daily => format!("/sc DAILY /st {time}"),
-            ScheduleFrequency::Weekly => {
-                const DAY_NAMES: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
-                format!(
-                    "/sc WEEKLY /d {} /st {time}",
-                    DAY_NAMES[self.first_run.day_of_week() as usize]
-                )
-            }
-            ScheduleFrequency::Monthly => {
-                format!("/sc MONTHLY /d {} /m * /st {time}", self.first_run.day)
-            }
-            ScheduleFrequency::OneTime => format!("/sc ONCE /st {time} /sd {date}"),
-            ScheduleFrequency::Every => {
-                let h = self.hours.max(0);
-                let m = self.minutes.max(0);
-                if m > 0 {
-                    format!("/sc MINUTE /mo {} /st {time}", h * 60 + m)
-                } else {
-                    format!("/sc HOURLY /mo {} /st {time}", h.max(1))
-                }
-            }
-        };
-        // C# appends " /f" + runLevel (" /rl HIGHEST").
-        Ok(format!(
-            "/create /tn \"{task}\" {run} {schedule} /f /rl HIGHEST"
-        ))
-    }
 }
 
 impl Default for ScheduleSpec {
@@ -835,7 +790,7 @@ impl ScheduleDraft {
         Ok(ScheduleSpec {
             frequency: self.frequency,
             hours: self.hours.clamp(0, 23),
-            minutes: self.minutes.clamp(0, 59),
+            minutes: self.minutes.clamp(1, 59),
             first_run,
         })
     }
@@ -1663,46 +1618,6 @@ mod tests {
                 minute: 5,
             },
         }
-    }
-
-    #[test]
-    fn schtasks_args_match_csharp_format() {
-        let path = "/tmp/demo.mcr";
-        let exe = "/opt/openrecorder";
-        // Daily: /sc DAILY /st HH:mm.
-        let args = spec_for(ScheduleFrequency::Daily)
-            .schtasks_args(path, exe)
-            .unwrap();
-        assert_eq!(
-            args,
-            "/create /tn \"demo.mcr - Macro\" /tr \"\\\"/opt/openrecorder\\\" \\\"/tmp/demo.mcr\\\" /a /c\" /sc DAILY /st 09:05 /f /rl HIGHEST"
-        );
-        // Weekly: day-of-week of 2024-03-15 = FRI.
-        let args = spec_for(ScheduleFrequency::Weekly)
-            .schtasks_args(path, exe)
-            .unwrap();
-        assert!(args.contains("/sc WEEKLY /d FRI /st 09:05"), "{args}");
-        // Monthly: /d <day> /m *.
-        let args = spec_for(ScheduleFrequency::Monthly)
-            .schtasks_args(path, exe)
-            .unwrap();
-        assert!(args.contains("/sc MONTHLY /d 15 /m * /st 09:05"), "{args}");
-        // One time: /sc ONCE /st .. /sd yyyy/MM/dd.
-        let args = spec_for(ScheduleFrequency::OneTime)
-            .schtasks_args(path, exe)
-            .unwrap();
-        assert!(args.contains("/sc ONCE /st 09:05 /sd 2024/03/15"), "{args}");
-        // Every with minutes>0 -> MINUTE /mo h*60+m.
-        let args = spec_for(ScheduleFrequency::Every)
-            .schtasks_args(path, exe)
-            .unwrap();
-        assert!(args.contains("/sc MINUTE /mo 150 /st 09:05"), "{args}");
-        // Every with minutes==0 -> HOURLY /mo max(1,h).
-        let mut spec = spec_for(ScheduleFrequency::Every);
-        spec.minutes = 0;
-        spec.hours = 0;
-        let args = spec.schtasks_args(path, exe).unwrap();
-        assert!(args.contains("/sc HOURLY /mo 1 /st 09:05"), "{args}");
     }
 
     #[test]

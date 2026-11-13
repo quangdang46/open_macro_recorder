@@ -1212,11 +1212,15 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         form.on_ok(move || {
             let Some(form) = weak.upgrade() else { return };
             let draft = dialogs_misc::schedule_draft_from_form(&form);
+            // C#'s DateTimePicker can't emit an invalid date so OK never
+            // fails; our text field can — keep the dialog open on error.
             match draft.to_spec() {
-                Ok(spec) => create_scheduled_task(&spec, &form.get_macro_file_path().to_string()),
+                Ok(spec) => {
+                    create_scheduled_task(&spec, &form.get_macro_file_path().to_string());
+                    let _ = form.hide();
+                }
                 Err(e) => eprintln!("openrecorder: cannot schedule macro: {e:?}"),
             }
-            let _ = form.hide();
         });
     }
     {
@@ -1570,7 +1574,7 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
             let Some(f) = weak.upgrade() else {
                 return;
             };
-            let (choice, _username, _serial) = dialogs_misc::update_fail_draft_from_form(&f);
+            let (choice, username, serial) = dialogs_misc::update_fail_draft_from_form(&f);
             let _ = f.hide();
             {
                 let mut state = ctx2.state.borrow_mut();
@@ -1583,7 +1587,12 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
                         .host()
                         .open_url(dialogs_misc::TRIAL_PURCHASE_URL);
                 }
-                UpdateFailChoice::EnterSerial => open_register_dialog(&ctx2),
+                // C# `btnOK_Click` calls `LicenseChecker.Register(username,
+                // serial)` inline and discards the result — no follow-up
+                // dialog, the form just closes.
+                UpdateFailChoice::EnterSerial => {
+                    let _ = dialogs_misc::license_register(&username, &serial);
+                }
                 UpdateFailChoice::Dismiss => {}
             }
             ctx2.refresh.set(true);
