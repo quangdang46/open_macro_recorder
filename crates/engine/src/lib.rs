@@ -64,9 +64,8 @@ pub use settings_store::{
     save_settings, save_settings_to, settings_path, MAX_RECENT_FILES,
 };
 pub use single_instance::{
-    forward_to_instance, is_autoclose_after_playback, is_autoplay_file_on_start, parse_launch_args,
-    request_for_second_instance, send_request, AcquireError, InstanceKind, InstanceServer,
-    LaunchArgs, ShowMeRequest, SingleInstanceGuard, LAUNCHER_MUTEX_NAME, RECORDER_MUTEX_NAME,
+    forward_to_instance, send_request, AcquireError, InstanceKind, InstanceServer, ShowMeRequest,
+    SingleInstanceGuard, LAUNCHER_MUTEX_NAME, RECORDER_MUTEX_NAME,
 };
 
 /// Register every command module's `.mcr` parser with the `mcr` registry —

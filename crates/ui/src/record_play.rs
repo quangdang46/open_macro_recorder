@@ -576,7 +576,9 @@ impl Inner {
     }
 
     /// `Recorder::on_sys_key_event` — WM_SYSKEY* path; see
-    /// [`RecorderApp::record_key_event`].
+    /// [`RecorderApp::record_key_event`]. Only the Windows tap feed calls
+    /// this; other platforms never see SYSKEY messages.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn record_sys_key_event(&self, vk: i32, event: KeyboardEventType) {
         self.record_key_event_inner(vk, event, true);
     }
