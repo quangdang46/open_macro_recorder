@@ -88,14 +88,44 @@ pub enum DialogReject {
     WrongCommand,
 }
 
+/// A `MessageBox.Show` request — the C# caption and icon kind that the
+/// single-string notify used to flatten away.
+#[derive(Debug, Clone)]
+pub struct NotifyRequest {
+    pub text: String,
+    /// `MessageBox.Show(text, title)` caption; `None` for the
+    /// single-argument form.
+    pub title: Option<&'static str>,
+    /// `MessageBoxIcon.Warning` (48) — the "Error" validation boxes —
+    /// vs the default no-icon.
+    pub warning: bool,
+}
+
+impl NotifyRequest {
+    /// `MessageBox.Show(text, "Error", OK, Warning)` — the
+    /// `SaveCommand` validation rejections.
+    pub fn error(text: impl Into<String>) -> Self {
+        Self { text: text.into(), title: Some("Error"), warning: true }
+    }
+    /// `MessageBox.Show(text, title)` — titled boxes ("Testing the
+    /// IF-command", "IF statements tip", "Help").
+    pub fn titled(text: impl Into<String>, title: &'static str) -> Self {
+        Self { text: text.into(), title: Some(title), warning: false }
+    }
+    /// `MessageBox.Show(text)` — default caption, no icon.
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self { text: text.into(), title: None, warning: false }
+    }
+}
+
 /// Side-effects the shell supplies for the C# `MessageBox.Show` and
 /// `WinApi.HideMacroRecorder` calls, which have no `PlatformHost`
 /// equivalent. `None` fields are no-ops.
 #[derive(Clone, Default)]
 pub struct EditDialogHooks {
-    /// `MessageBox.Show(text)` — validation errors and the mouse `?`
-    /// help link texts.
-    pub notify: Option<Rc<dyn Fn(String)>>,
+    /// `MessageBox.Show` — validation errors and the mouse `?` help
+    /// link texts, with their C# captions/icons.
+    pub notify: Option<Rc<dyn Fn(NotifyRequest)>>,
     /// `WinApi.HideMacroRecorder(owner.Handle)` — the mouse dialog's F3.
     pub hide_recorder: Option<Rc<dyn Fn()>>,
 }
@@ -128,7 +158,7 @@ fn notify_reject(hooks: &EditDialogHooks, reject: &DialogReject) {
         }
         DialogReject::WrongCommand => "This command can't be edited.".to_string(),
     };
-    notify(msg);
+    notify(NotifyRequest::error(msg));
 }
 
 struct DialogSession {
@@ -1093,7 +1123,7 @@ pub fn open_edit_mouse(
         let notify = hooks.notify.clone();
         form.on_field_help(move |key: SharedString| {
             if let Some(n) = &notify {
-                n(mouse_help_text(key.as_str()).to_string());
+                n(NotifyRequest::titled(mouse_help_text(key.as_str()), "Help"));
             }
         });
     }

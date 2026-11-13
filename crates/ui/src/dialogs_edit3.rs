@@ -61,7 +61,7 @@ use openrecorder_engine::screen_match::{self, Rgb24Image};
 use openrecorder_engine::SharedCommand;
 use slint::ComponentHandle;
 
-use crate::dialogs_edit1::{DialogOutcome, EditDialogHooks};
+use crate::dialogs_edit1::{DialogOutcome, EditDialogHooks, NotifyRequest};
 use crate::{
     ColorPickerForm, EditFindImageForm, EditFindPixelForm, EditIfImageForm, EditIfPixelForm,
     EditIfPixelFoundForm, ImageOverlayForm,
@@ -1089,20 +1089,20 @@ fn new_session(
     }))
 }
 
-/// `MessageBox.Show(text)` for the `SaveCommand` rejection paths — the
+/// `MessageBox.Show` for the `SaveCommand` rejection paths — the
 /// C# keeps the dialog open, so callers only notify.
-fn notify_message(hooks: &EditDialogHooks, message: &str) {
+fn notify_request(hooks: &EditDialogHooks, request: NotifyRequest) {
     if let Some(notify) = &hooks.notify {
-        notify(message.to_string());
+        notify(request);
     }
 }
 
 /// `btnTest_Click` result box — the C# `MessageBox.Show(ok.ToString(),
 /// "Testing the IF-command")` collapsed into the single-string notify.
 fn notify_test_result(hooks: &EditDialogHooks, ok: bool) {
-    notify_message(
+    notify_request(
         hooks,
-        &format!("{IF_TEST_TITLE}: {}", if_test_result_text(ok)),
+        NotifyRequest::titled(if_test_result_text(ok), IF_TEST_TITLE),
     );
 }
 
@@ -1238,7 +1238,7 @@ pub fn open_edit_find_pixel(
                 Ok(new_cmd) => {
                     finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd))
                 }
-                Err(message) => notify_message(&hooks, message),
+                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
             }
         });
     }
@@ -1359,7 +1359,7 @@ pub fn open_edit_if_pixel_found(
                 Ok(new_cmd) => {
                     finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd))
                 }
-                Err(message) => notify_message(&hooks, message),
+                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
             }
         });
     }
@@ -1385,7 +1385,7 @@ pub fn open_edit_if_pixel_found(
             // C# still evaluates the OLD command — documented divergence).
             match PixelSearchDraft::from_if_pixel_found_form(&f).build_if_pixel_found() {
                 Ok(cmd) => notify_test_result(&hooks, cmd.eval_condition(&*host)),
-                Err(message) => notify_message(&hooks, message),
+                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
             }
         });
     }
@@ -1394,7 +1394,7 @@ pub fn open_edit_if_pixel_found(
         let hooks = hooks.clone();
         form.on_help_pressed(move || {
             if weak.upgrade().is_some() {
-                notify_message(&hooks, IF_HELP_MESSAGE);
+                notify_request(&hooks, NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
             }
         });
     }
@@ -1508,7 +1508,7 @@ pub fn open_edit_if_pixel(
                     DialogOutcome::Confirmed,
                     Some(mcr::shared_command(cmd)),
                 ),
-                Err(message) => notify_message(&hooks, message),
+                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
             }
         });
     }
@@ -1531,7 +1531,7 @@ pub fn open_edit_if_pixel(
             };
             match IfPixelColorDraft::from_form(&f).test(&*host) {
                 Ok(ok) => notify_test_result(&hooks, ok),
-                Err(message) => notify_message(&hooks, message),
+                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
             }
         });
     }
@@ -1540,7 +1540,7 @@ pub fn open_edit_if_pixel(
         let hooks = hooks.clone();
         form.on_help_pressed(move || {
             if weak.upgrade().is_some() {
-                notify_message(&hooks, IF_HELP_MESSAGE);
+                notify_request(&hooks, NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
             }
         });
     }
@@ -1634,7 +1634,7 @@ pub fn open_edit_find_image(
                     DialogOutcome::Confirmed,
                     Some(mcr::shared_command(cmd)),
                 ),
-                Err(message) => notify_message(&hooks, message),
+                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
             }
         });
     }
@@ -1750,7 +1750,7 @@ pub fn open_edit_if_image(
                     DialogOutcome::Confirmed,
                     Some(mcr::shared_command(cmd)),
                 ),
-                Err(message) => notify_message(&hooks, message),
+                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
             }
         });
     }
@@ -1776,7 +1776,7 @@ pub fn open_edit_if_image(
             d.image_bytes = image_bytes.borrow().clone();
             match d.test(&*host) {
                 Ok(ok) => notify_test_result(&hooks, ok),
-                Err(message) => notify_message(&hooks, message),
+                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
             }
         });
     }
@@ -1785,7 +1785,7 @@ pub fn open_edit_if_image(
         let hooks = hooks.clone();
         form.on_help_pressed(move || {
             if weak.upgrade().is_some() {
-                notify_message(&hooks, IF_HELP_MESSAGE);
+                notify_request(&hooks, NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
             }
         });
     }

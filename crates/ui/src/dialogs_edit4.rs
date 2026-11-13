@@ -84,7 +84,7 @@ use openrecorder_engine::primitives::ClipboardCompareType;
 use openrecorder_engine::{MacroCommandsCollection, PlatformHost, PlaybackHost};
 use slint::ComponentHandle;
 
-use crate::dialogs_edit1::{DialogOutcome, DialogReject, EditDialogHooks};
+use crate::dialogs_edit1::{DialogOutcome, DialogReject, EditDialogHooks, NotifyRequest};
 use crate::dialogs_edit2::{
     lock_command, notify_reject, string_model, INVALID_PATH_MESSAGE, INVALID_TEXT_MESSAGE,
 };
@@ -192,7 +192,7 @@ fn notify_if_result(hooks: &EditDialogHooks, result: Option<bool>) {
         return;
     };
     if let Some(notify) = &hooks.notify {
-        notify(format!("{IF_TEST_TITLE}: {}", if_test_result_text(ok)));
+        notify(NotifyRequest::titled(if_test_result_text(ok), IF_TEST_TITLE));
     }
 }
 
@@ -539,7 +539,7 @@ impl IfCurIterDraft {
             Some(ok) => Some(ok),
             None => {
                 if let Some(notify) = &hooks.notify {
-                    notify(IF_TEST_ERROR_MESSAGE.to_string());
+                    notify(NotifyRequest::plain(IF_TEST_ERROR_MESSAGE));
                 }
                 None
             }
@@ -1386,7 +1386,7 @@ pub fn open_edit_if_clip(
         let notify = hooks.notify.clone();
         form.on_help_pressed(move || {
             if let Some(n) = &notify {
-                n(IF_HELP_MESSAGE.to_string());
+                n(NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
             }
         });
     }
@@ -1465,7 +1465,7 @@ pub fn open_edit_if_cur_iter(
         let notify = hooks.notify.clone();
         form.on_help_pressed(move || {
             if let Some(n) = &notify {
-                n(IF_HELP_MESSAGE.to_string());
+                n(NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
             }
         });
     }
@@ -1547,7 +1547,7 @@ pub fn open_edit_if_message(
         let notify = hooks.notify.clone();
         form.on_help_pressed(move || {
             if let Some(n) = &notify {
-                n(IF_HELP_MESSAGE.to_string());
+                n(NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
             }
         });
     }

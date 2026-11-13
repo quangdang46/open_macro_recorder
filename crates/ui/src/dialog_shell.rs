@@ -59,7 +59,7 @@ use openrecorder_engine::command::SharedCommand;
 use openrecorder_engine::host::PlaybackHost;
 use slint::ComponentHandle;
 
-use crate::dialogs_edit1::{self, DialogOutcome, DialogReject, EditDialogHooks};
+use crate::dialogs_edit1::{self, DialogOutcome, DialogReject, EditDialogHooks, NotifyRequest};
 use crate::dialogs_edit2::{
     self, BrowseTarget, CopyFileDraft, DelFileDraft, Edit2DialogHooks, FileOpenDraft,
     IfFileExistsDraft, IfProcessDraft, IncrClipDraft, MoveWndDraft, SetClipDraft, TypeDateDraft,
@@ -479,6 +479,21 @@ fn notify_user_titled(text: &str, title: &str) {
         .show();
 }
 
+/// Edit-dialog `MessageBox.Show` — caption and icon kind come from the
+/// C# call site (`"Error"`+Warning for validation, titled info boxes
+/// for IF-test/help).
+fn notify_request(request: &NotifyRequest) {
+    message_dialog()
+        .set_title(request.title.unwrap_or("Macro Recorder"))
+        .set_description(&request.text)
+        .set_level(if request.warning {
+            rfd::MessageLevel::Warning
+        } else {
+            rfd::MessageLevel::Info
+        })
+        .show();
+}
+
 /// Yes/No `MessageBox` — `true` on Yes. `title` is the C# caption
 /// (`"Confirmation"` for the dirty/record prompts, app name elsewhere).
 fn confirm_yes_no(text: &str) -> bool {
@@ -553,7 +568,7 @@ fn command_at(ctx: &ShellCtx, index: usize) -> Option<SharedCommand> {
 /// `EditDialogBase` hooks for the batch-1/4 openers.
 fn edit1_hooks(ctx: &ShellCtx) -> EditDialogHooks {
     EditDialogHooks {
-        notify: Some(Rc::new(|msg| notify_user(&msg))),
+        notify: Some(Rc::new(|req| notify_request(&req))),
         hide_recorder: {
             let weak = ctx.window.clone();
             Some(Rc::new(move || {
@@ -569,7 +584,7 @@ fn edit1_hooks(ctx: &ShellCtx) -> EditDialogHooks {
 /// `None` — no `PlatformHost` window-rect query exists yet.
 fn edit2_hooks(_ctx: &ShellCtx) -> Edit2DialogHooks {
     Edit2DialogHooks {
-        notify: Some(Rc::new(|msg| notify_user(&msg))),
+        notify: Some(Rc::new(|req| notify_request(&req))),
         pick_file: Some(Rc::new(|target| pick_browse_file(target))),
         window_probe: None,
     }
@@ -707,7 +722,7 @@ impl_edit2_if_chrome!(
 /// `from_form(..).commit(&cmd)` pair captured per kind.
 fn attach_ok_cancel<C>(
     form: &C,
-    notify: Option<Rc<dyn Fn(String)>>,
+    notify: Option<Rc<dyn Fn(NotifyRequest)>>,
     closed: &Rc<dyn Fn(DialogOutcome)>,
     commit: impl Fn(&C) -> Result<(), DialogReject> + 'static,
 ) where
@@ -777,7 +792,7 @@ fn attach_if_chrome<C>(
     form.on_help_cb(move || {
         if weak.upgrade().is_some() {
             if let Some(n) = &notify {
-                n(dialogs_edit3::IF_HELP_MESSAGE.to_string());
+                n(NotifyRequest::titled(dialogs_edit3::IF_HELP_MESSAGE, "IF statements tip"));
             }
         }
     });

@@ -78,6 +78,7 @@ use openrecorder_engine::primitives::Rect;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::dialogs_edit1::{
+    NotifyRequest,
     process_names_for_dialog, window_titles_for_dialog, DialogReject, EditDialogHooks,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
@@ -113,7 +114,7 @@ pub fn notify_reject(hooks: &EditDialogHooks, reject: &DialogReject) {
         }
         DialogReject::WrongCommand => "This command can't be edited.".to_string(),
     };
-    notify(msg);
+    notify(NotifyRequest::error(msg));
 }
 
 /// `ComboBox`/`ListBox` item model for the `in`-only `window-titles` /
@@ -176,8 +177,8 @@ pub fn notify_if_test(hooks: &Edit2DialogHooks, result: Option<bool>) {
         return;
     };
     match result {
-        Some(ok) => notify(if_test_result_text(ok).to_string()),
-        None => notify(IF_TEST_ERROR_MESSAGE.to_string()),
+        Some(ok) => notify(NotifyRequest::titled(if_test_result_text(ok), IF_TEST_TITLE)),
+        None => notify(NotifyRequest::plain(IF_TEST_ERROR_MESSAGE)),
     }
 }
 
@@ -1229,10 +1230,10 @@ pub enum BrowseTarget {
 /// `PlatformHost`/`EditDialogHooks` equivalent. `None` fields are no-ops.
 #[derive(Clone, Default)]
 pub struct Edit2DialogHooks {
-    /// `MessageBox.Show(text)` — validation errors surfaced through the
+    /// `MessageBox.Show` — validation errors surfaced through the
     /// `test_*`/`test_launch` helpers (same role as
     /// [`EditDialogHooks::notify`]).
-    pub notify: Option<Rc<dyn Fn(String)>>,
+    pub notify: Option<Rc<dyn Fn(NotifyRequest)>>,
     /// The browse-button file picker (`OpenFileDialog`/`SaveFileDialog`
     /// in C#). `Some(path)` fills the matching text field; `None` leaves
     /// it untouched (picker cancelled).
