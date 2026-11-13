@@ -33,7 +33,11 @@
 //    owner — that orchestration lives in the Rust glue, not the strip.
 
 export component RecordStrip inherits Window {
-    width: 282px;
+    // C# `RecordForm_Load`: Width = toolStrip1.Width and the ToolStrip
+    // AutoSizes — the buttons shrink to their icon+text content, so the
+    // real strip is ~250px, NOT the 282 designer Size (reference_recordform
+    // .png measures ~249). tbtnPause ~110, sep ~6, tbtnStop ~116.
+    width: 250px;
     height: 31px;
     default-font-size: 11px;
     default-font-family: "Arial";
@@ -60,15 +64,15 @@ export component RecordStrip inherits Window {
     // padding here; documented in the header.
     grip := Rectangle {
         x: 0px;
-        width: 8px;
+        width: 4px;
         height: parent.height;
     }
 
     // ---- tbtnPause: 120x28, image + text ---------------------------------
     btn-pause := Rectangle {
-        x: 10px;
+        x: 7px;
         y: (parent.height - 28px) / 2;
-        width: 120px;
+        width: 114px;
         height: 28px;
         background: pause-touch.has-hover ? #316ac5 : transparent;
 
@@ -81,9 +85,9 @@ export component RecordStrip inherits Window {
         }
 
         Text {
-            x: 32px;
+            x: 29px;
             y: (parent.height - 12px) / 2;
-            width: parent.width - 36px;
+            width: parent.width - 33px;
             text: root.pause-text;
             color: pause-touch.has-hover ? white : #202020;
             overflow: elide;
@@ -102,7 +106,7 @@ export component RecordStrip inherits Window {
 
     // toolStripSeparator1 — 6px slot, 1px centred line.
     sep := Rectangle {
-        x: 134px;
+        x: 121px;
         width: 6px;
         height: parent.height;
         Rectangle {
@@ -115,9 +119,9 @@ export component RecordStrip inherits Window {
 
     // ---- tbtnStop: 113x28, image + BOLD text -----------------------------
     btn-stop := Rectangle {
-        x: 142px;
+        x: 129px;
         y: (parent.height - 28px) / 2;
-        width: 113px;
+        width: 117px;
         height: 28px;
         background: stop-touch.has-hover ? #316ac5 : transparent;
 
@@ -130,9 +134,9 @@ export component RecordStrip inherits Window {
         }
 
         Text {
-            x: 32px;
+            x: 29px;
             y: (parent.height - 12px) / 2;
-            width: parent.width - 36px;
+            width: parent.width - 33px;
             text: "Stop recording";
             color: stop-touch.has-hover ? white : #202020;
             font-weight: 700;

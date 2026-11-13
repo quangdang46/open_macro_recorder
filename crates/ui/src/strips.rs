@@ -28,17 +28,24 @@ pub static CAPTION_MAXIMIZED: std::sync::atomic::AtomicBool =
 pub const PLAYBACK_PROGRESS_MAX: i32 = 50;
 /// PlaybackForm: `ClientSize 547x44`, `Height = toolStrip1.Height` (31) on
 /// Load; `Width = toolStrip1.Width` on every StatusText set — the strip
-/// tracks the ToolStrip's autosized content width (designer 345x31,
-/// GripStyle=Hidden), NOT the 547 designer client width.
+/// tracks the ToolStrip's autosized content width (designer 345x31 for
+/// the default "Playing..." status), NOT the 547 designer client width.
 pub const PLAYBACK_STRIP_WIDTH: i32 = 345;
 pub const PLAYBACK_STRIP_HEIGHT: i32 = 31;
-/// RecordForm: `ClientSize 268x30`, then `Width = toolStrip1.Width` (282)
-/// and `Height = toolStrip1.Height` (31) on Load -> effective 282x31.
-pub const RECORD_STRIP_WIDTH: i32 = 282;
+/// PlaybackForm ctor runs BEFORE Load/StatusText: borderless
+/// (`FormBorderStyle.None`) so `Width == ClientSize.Width == 547`, and
+/// `Left = WorkingArea.Width - Width` uses that stale 547 — the strip's
+/// right edge lands `547 - toolStrip.Width` px LEFT of the working-area
+/// edge for short statuses (quirk kept).
+pub const PLAYBACK_STRIP_DESIGNER_WIDTH: i32 = 547;
+/// RecordForm: `ClientSize 268x30`, then `Width = toolStrip1.Width` (~250,
+/// AutoSize content) and `Height = toolStrip1.Height` (31) on Load.
+pub const RECORD_STRIP_WIDTH: i32 = 250;
 pub const RECORD_STRIP_HEIGHT: i32 = 31;
 /// RecordForm ctor runs BEFORE Load: `Left = Bounds.Width - Width` still
-/// sees the designer `Width` (268), then Load grows the form to 282 —
-/// the strip's right edge lands 14px past `Bounds.Width` (quirk kept).
+/// sees the designer `Width` (268), then Load resizes the form to the
+/// ~250px toolStrip width — the strip's right edge lands ~18px LEFT of
+/// `Bounds.Width` (quirk kept).
 pub const RECORD_STRIP_DESIGNER_WIDTH: i32 = 268;
 
 // ---------- PlaybackForm progress / count math ----------
@@ -79,54 +86,77 @@ pub fn iteration_count_text(iteration: usize, total_playbacks: i32) -> String {
     text
 }
 
-/// C# `lblStatus` is an autosized `ToolStripLabel` (`MiddleLeft`): the
-/// status text grows rightward from x=250 and pushes `toolStripSeparator2`
-/// + `lblPlayCount` with it. The strip is fixed at 345px, so once the
-/// measured label is wider than ~59px the tail items land past the right
-/// edge and WinForms clips them away entirely. Returns whether the tail
-/// (separator + play count) is still inside the strip.
+/// C# `PlaybackForm.StatusText` setter resizes the form to
+/// `toolStrip1.Width` on every update, and `toolStrip1` is an AutoSize
+/// ToolStrip: `lblStatus` is an autosized `ToolStripLabel`
+/// (`MiddleLeft`) so the strip GROWS with the status text — the tail
+/// items (separator + play count) are never clipped, they just move
+/// right. Returns the strip width in px for a given status/count text.
 ///
 /// Width estimate: MS Sans Serif 8.25 averages ~6px/lowercase, ~8px for
-/// capitals/digits — close enough for the binary fits/doesn't-fit
-/// decision on the handful of real status strings.
-pub fn playback_tail_visible(status_text: &str) -> bool {
-    let width: usize = status_text
-        .chars()
+/// capitals/digits — close enough for layout; the C# text metrics differ
+/// per font anyway.
+fn est_text_width(text: &str) -> f32 {
+    text.chars()
         .map(|c| {
             if c.is_ascii_uppercase() || c.is_ascii_digit() {
-                8
+                8.0
             } else if c == ' ' {
-                4
+                4.0
             } else {
-                6
+                6.0
             }
         })
-        .sum();
-    // 250 (label x) + label width + sep margins ~8 + sep 6 + count
-    // margins ~8 + count 12 + right padding 2 must stay <= 345.
-    width + 34 <= 93
+        .sum()
+}
+
+/// Items before `lblStatus` occupy x=0..250 (four 28px buttons, four
+/// 6px separators, the 100px progress bar and inter-item margins).
+/// After the status: ~8px label/item padding, the 6px separator, the
+/// autosized count label and ~10px trailing padding.
+pub fn playback_strip_width(status_text: &str, play_count_text: &str) -> f32 {
+    250.0 + est_text_width(status_text) + 8.0 + 6.0 + est_text_width(play_count_text) + 10.0
+}
+
+/// Status/count text widths in px — the Slint layout positions the tail
+/// items from these so they sit right after the autosized label like the
+/// C# ToolStrip does.
+pub fn playback_text_widths(status_text: &str, play_count_text: &str) -> (f32, f32) {
+    (est_text_width(status_text), est_text_width(play_count_text))
 }
 
 #[cfg(test)]
-mod tail_visible_tests {
-    use super::playback_tail_visible;
+mod strip_width_tests {
+    use super::{playback_strip_width, playback_text_widths};
 
     #[test]
-    fn long_hotkey_status_hides_tail() {
-        // "Playing... Ctrl+Q to abort, Ctrl+P to pause" — the C# label
-        // autosizes far past the strip edge; sep + count clip away.
-        assert!(!playback_tail_visible(
-            "Playing... Ctrl+Q to abort, Ctrl+P to pause"
-        ));
-        assert!(!playback_tail_visible(
-            "Paused. Ctrl+P to resume, Ctrl+Q to abort"
-        ));
-        assert!(!playback_tail_visible("Waiting for user..."));
+    fn strip_grows_with_status_text() {
+        // C# `StatusText` setter: form.Width = toolStrip1.Width on every
+        // update — longer status => wider strip, tail never clipped.
+        let short = playback_strip_width("Stopped.", "1");
+        let long = playback_strip_width("Playing... Ctrl+Q to abort, Ctrl+P to pause", "1 of 3");
+        assert!(long > short);
+        assert!(playback_strip_width("", "-") >= 270.0);
     }
 
     #[test]
-    fn short_status_keeps_tail() {
-        assert!(playback_tail_visible("Stopped."));
+    fn canonical_status_near_designer_width() {
+        // Designer ClientSize 547 was content-derived; the canonical
+        // hotkey status should land in that neighbourhood.
+        let w = playback_strip_width(
+            "Playing... Ctrl+Q to abort, Ctrl+P to pause",
+            "1",
+        );
+        assert!(w > 500.0 && w < 600.0, "width {w}");
+    }
+
+    #[test]
+    fn text_widths_match_strip_width_terms() {
+        let (sw, cw) = playback_text_widths("Stopped.", "1 of 10");
+        assert_eq!(
+            playback_strip_width("Stopped.", "1 of 10"),
+            250.0 + sw + 8.0 + 6.0 + cw + 10.0
+        );
     }
 }
 
@@ -152,7 +182,10 @@ pub fn strip_origin(
 
 /// PlaybackForm ctor: the right-edge basis is
 /// `Screen.PrimaryScreen.WorkingArea.Width` (`wa.Width`), `Top = wa.Top`,
-/// `Left = wa.Left` when not on the right.
+/// `Left = wa.Left` when not on the right. The ctor's `Width` read still
+/// sees the borderless designer `ClientSize.Width` (547) — `StatusText`
+/// only shrinks the form later, so `PLAYBACK_STRIP_DESIGNER_WIDTH` is
+/// the basis, not the live strip width.
 pub fn playback_strip_origin(
     wa_left: i32,
     wa_top: i32,
@@ -163,7 +196,7 @@ pub fn playback_strip_origin(
         wa_top,
         wa_left,
         wa_width,
-        PLAYBACK_STRIP_WIDTH,
+        PLAYBACK_STRIP_DESIGNER_WIDTH,
         on_the_right,
     )
 }
@@ -237,7 +270,7 @@ pub fn record_strip_origin(
         wa_top,
         wa_left,
         screen_bounds_width,
-        // The ctor reads `Width` before Load resizes the form to 282.
+        // The ctor reads `Width` before Load resizes the form to ~250.
         RECORD_STRIP_DESIGNER_WIDTH,
         on_the_right,
     )
@@ -1309,8 +1342,9 @@ mod tests {
     fn playback_origin_left_and_right() {
         // wa: left=0, top=0, width=1920; not on right -> (0,0)
         assert_eq!(playback_strip_origin(0, 0, 1920, false), (0, 0));
-        // on right -> 1920 - 345 = 1575 (WorkingArea.Width basis)
-        assert_eq!(playback_strip_origin(0, 0, 1920, true), (1575, 0));
+        // on right -> 1920 - 547 = 1373 (ctor sees the borderless
+        // designer ClientSize.Width, WorkingArea.Width basis)
+        assert_eq!(playback_strip_origin(0, 0, 1920, true), (1373, 0));
         // non-zero working-area origin is preserved on the left side
         // (wa_left=30, wa_top=40 -> x=30, y=40)
         assert_eq!(playback_strip_origin(30, 40, 1880, false), (30, 40));
@@ -1320,8 +1354,9 @@ mod tests {
     fn record_origin_uses_screen_bounds_quirk() {
         // RecordForm basis is Bounds.Width (full screen), e.g. 1920 even
         // though the working area is narrower (taskbar/dock). The ctor
-        // subtracts the DESIGNER width (268) — Load later grows the form
-        // to 282, so the right edge lands 14px past the screen edge.
+        // subtracts the DESIGNER width (268) — Load later shrinks the form
+        // to the ~250px toolStrip width, so the right edge lands ~18px
+        // LEFT of the screen edge.
         assert_eq!(record_strip_origin(0, 0, 1920, true), (1920 - 268, 0));
         assert_eq!(record_strip_origin(0, 0, 1920, false), (0, 0));
     }

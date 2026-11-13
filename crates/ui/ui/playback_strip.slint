@@ -13,8 +13,9 @@
 //   28x28 HIDDEN (takes no space), sep, tbtnAbort "Stop" 28x28, sep,
 //   tbtnExit "Close" 28x28, sep, playbackProgress 100x15 (Maximum=50),
 //   sep, lblStatus 55x28 designer size but AutoSize — renders MiddleLeft
-//   (ContentAlignment 16) and clips at the strip edge, sep, lblPlayCount
-//   12x28 "-" -> "N of M" (pushed off-strip, hidden, on long statuses).
+//   (ContentAlignment 16) and GROWS the strip (StatusText setter does
+//   Width = toolStrip1.Width), sep, lblPlayCount autosized "-" -> "N of M"
+//   trailing the status — never clipped, the strip just widens.
 //
 // Position: Top = WorkingArea.Top, Left = WorkingArea.Left or
 // WorkingArea.Width - Width when Settings.PlayRecFormsOnTheRight —
@@ -34,7 +35,14 @@
 //    green fill — close enough at 100x15.
 
 export component PlaybackStrip inherits Window {
-    width: 345px;
+    // C# `StatusText` setter: `this.Width = toolStrip1.Width` on every
+    // status update and the ToolStrip AutoSizes to content — the strip
+    // GROWS with the status text. Rust glue computes the px estimate
+    // (`playback_strip_width`/`playback_text_widths` in strips.rs).
+    in property <length> strip-width: 345px;
+    in property <length> status-width: 90px;
+    in property <length> count-width: 12px;
+    width: root.strip-width;
     height: 31px;
     default-font-size: 11px;
     default-font-family: "Arial";
@@ -63,12 +71,10 @@ export component PlaybackStrip inherits Window {
     in property <string> stop-tip: "";
     // tbtnExit AutoToolTip — the button Text is just "Close".
     in property <string> close-tip: "";
-    // C# lblStatus AutoSize grows with the status text and pushes
-    // toolStripSeparator2 + lblPlayCount right; on the long hotkey-laden
-    // statuses they land past the 345px strip edge and are clipped away.
-    // Rust glue sets this false for long statuses (see
-    // `playback_tail_visible` in strips.rs).
-    in property <bool> count-tail-visible: false;
+    // C# `StatusText` setter resizes the form to `toolStrip1.Width` and
+    // the ToolStrip AutoSizes — the tail items (separator + play count)
+    // follow the autosized status label and are never clipped. Rust glue
+    // pushes `strip-width`/`status-width`/`count-width` estimates.
 
     // tbtnPlayPause.Click -> PlaybackForm.PauseResume (engine.pause_resume,
     // which restarts when stopped — handled in Rust glue).
@@ -252,26 +258,23 @@ export component PlaybackStrip inherits Window {
     }
 
     // ---- lblStatus: designer 55x28 but AutoSize=true — C# renders the
-    // full status left-aligned (ContentAlignment.MiddleLeft = 16) and the
-    // ToolStrip clips it at the 345px strip edge. width reaches the right
-    // padding (345 - 250 - 2); default overflow:clip cuts mid-glyph like
-    // the WinForms clip, no ellipsis.
+    // full status left-aligned (ContentAlignment.MiddleLeft = 16); the
+    // strip width already accounts for it, so `status-width` is the
+    // estimated text width and overflow:clip only guards rounding.
     status-label := Text {
         x: 250px;
         y: (parent.height - 12px) / 2;
-        width: 93px;
+        width: root.status-width;
         text: root.status-text;
         color: #202020;
         horizontal-alignment: left;
     }
 
-    // toolStripSeparator2 — follows the autosized status in C#, so it is
-    // only drawn when the status leaves room for the tail items.
+    // toolStripSeparator2 — follows the autosized status in C#.
     sep-5 := Rectangle {
-        x: 310px;
+        x: 258px + root.status-width;
         width: 6px;
         height: parent.height;
-        visible: root.count-tail-visible;
         Rectangle {
             x: (parent.width - 1px) / 2;
             width: 1px;
@@ -280,14 +283,12 @@ export component PlaybackStrip inherits Window {
         }
     }
 
-    // ---- lblPlayCount: 12x28 — "-" / "N" / "N of M" ----------------------
+    // ---- lblPlayCount: autosized "-" / "N" / "N of M" --------------------
     count-label := Text {
-        x: 321px;
+        x: 264px + root.status-width;
         y: (parent.height - 12px) / 2;
-        width: 12px;
+        width: root.count-width;
         text: root.play-count;
         color: #202020;
-        visible: root.count-tail-visible;
-        overflow: elide;
     }
 }

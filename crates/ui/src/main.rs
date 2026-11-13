@@ -1007,8 +1007,21 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     playback_state_pushed = Some(state.clone());
                     if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
                         strip.set_status_text(state.status_text.as_str().into());
-                        strip.set_count_tail_visible(
-                            ui::strips::playback_tail_visible(&state.status_text),
+                        // C# `StatusText` setter resizes the form to the
+                        // AutoSize ToolStrip's content width — the strip
+                        // grows with the status text, tail never clipped.
+                        let (status_w, count_w) = ui::strips::playback_text_widths(
+                            &state.status_text,
+                            &state.play_count,
+                        );
+                        strip.set_status_width(status_w.into());
+                        strip.set_count_width(count_w.into());
+                        strip.set_strip_width(
+                            ui::strips::playback_strip_width(
+                                &state.status_text,
+                                &state.play_count,
+                            )
+                            .into(),
                         );
                         strip.set_progress_value(state.progress_value);
                         strip.set_play_count(state.play_count.as_str().into());
