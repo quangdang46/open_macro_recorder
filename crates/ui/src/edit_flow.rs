@@ -1126,6 +1126,15 @@ impl AppState {
         }
     }
 
+    /// `listCommands_DoubleClick`/`listCommands_KeyPress` Enter →
+    /// `OpenSelectedItemForEditing`, which edits `SelectedItems[0]` —
+    /// not necessarily the focused/clicked row under a multi-selection.
+    /// Falls back to the row index when nothing is selected.
+    pub fn activate_command(&mut self, index: usize) -> MenuOutcome {
+        let target = self.selection.first().copied().unwrap_or(index);
+        self.edit_command(target)
+    }
+
     /// `EditSelected` — edits `sel[0]` (first selected index); silently
     /// does nothing with an empty selection like the C#.
     pub fn edit_selected(&mut self) -> MenuOutcome {
@@ -2621,6 +2630,26 @@ mod tests {
         let _ = state.confirm_dialog();
         assert!(state.dirty());
         assert_eq!(state.undo_engine().undo_enabled(), undo_before);
+    }
+
+    #[test]
+    fn activate_edits_first_selected_not_focused_row() {
+        // C# `OpenSelectedItemForEditing` uses `SelectedItems[0]` — a
+        // multi-selection where the focused/clicked row isn't sel[0]
+        // still edits the first selected command.
+        let mut state = state_with_commands(&["ENDIF", "DELAY : 5"]);
+        state.set_selection(&[0, 1]);
+        assert!(matches!(state.activate_command(1), MenuOutcome::Handled));
+        assert_eq!(state.selection(), &[0]);
+        // With nothing selected it falls back to the passed row.
+        let mut state = state_with_commands(&["DELAY : 5"]);
+        assert!(matches!(
+            state.activate_command(0),
+            MenuOutcome::ShowEditDialog {
+                kind: DialogKind::EditDelay,
+                index: 0
+            }
+        ));
     }
 
     #[test]

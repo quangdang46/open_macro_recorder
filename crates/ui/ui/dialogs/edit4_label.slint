@@ -28,7 +28,7 @@ export component EditLabelForm inherits EditDialogBase {
         text: "Label name:";
         color: #000000;
     }
-    DlgEdit {
+    label-edit := DlgEdit {
         x: 156px;
         y: 147px;
         width: 255px;
@@ -36,4 +36,12 @@ export component EditLabelForm inherits EditDialogBase {
         text <=> root.label-name;
     }
     } // dlg-keys
+
+    /// `EditLabelForm_Load`: `ActiveControl = txLabelName` — focus and
+    /// select the whole text (`BaseEditForm.ActiveControl` on a TextBox).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        label-edit.focus-input();
+        label-edit.select-all-input();
+    }
 }

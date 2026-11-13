@@ -44,4 +44,12 @@ export component EditIfMessageForm inherits EditDialogBase {
         text <=> root.message-text;
     }
     } // dlg-keys
+
+    /// `EditIfMessageForm_Load`: `ActiveControl = txMessage` — focus and
+    /// select the whole text (`BaseEditForm.ActiveControl` on a TextBox).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        message-edit.focus-input();
+        message-edit.select-all-input();
+    }
 }

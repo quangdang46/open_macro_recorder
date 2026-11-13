@@ -31,4 +31,12 @@ export component EditTypeTextForm inherits EditDialogBase {
         text <=> root.text-value;
     }
     } // dlg-keys
+
+    /// `EditTypeTextForm_Load`: `ActiveControl = txText` — focus and select
+    /// the whole text (`BaseEditForm.ActiveControl` on a TextBox).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        text-edit.focus-input();
+        text-edit.select-all-input();
+    }
 }

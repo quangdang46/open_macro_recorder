@@ -263,6 +263,13 @@ export component EditableCombo inherits Rectangle {
         vertical-alignment: center;
     }
 
+    /// `ComboBox.Focus()` — C# `BaseEditForm.ActiveControl` focuses a
+    /// ComboBox but does not select its text (only TextBox and
+    /// NumericUpDown get `Select(0, len)`).
+    public function focus-input() {
+        ti.focus();
+    }
+
     caret-zone := Rectangle {
         x: parent.width - 20px;
         y: 0px;
@@ -470,6 +477,9 @@ export component DialogKeyScope inherits FocusScope {
     // No default size: percentages need a sized parent, which only exists
     // at the use site inside a Window — set `width/height: 100%` there.
     in property <bool> enter-commits: true;
+    // Set by a dialog's `focus-primary()` when C# `ActiveControl` points at
+    // an editable field: the scope must not reclaim focus on open.
+    in-out property <bool> field-focus-claimed: false;
 
     callback ok();
     callback cancel();
@@ -493,7 +503,9 @@ export component DialogKeyScope inherits FocusScope {
         interval: 1ms;
         running: true;
         triggered => {
-            root.focus();
+            if (!root.field-focus-claimed) {
+                root.focus();
+            }
             focus-timer.running = false;
         }
     }

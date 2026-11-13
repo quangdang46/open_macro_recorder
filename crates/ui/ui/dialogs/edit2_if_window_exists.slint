@@ -73,4 +73,12 @@ export component EditIfWindowExistsForm inherits EditDialogBase {
         text <=> root.window-title-text;
     }
     } // dlg-keys
+
+    /// `EditIfWindowExistsForm_Load`: `ActiveControl = cmbWindows` — a
+    /// ComboBox is focused but its text is not selected
+    /// (`BaseEditForm.ActiveControl` only selects TextBox/NumericUpDown).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        windows-combo.focus-input();
+    }
 }

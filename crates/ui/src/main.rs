@@ -588,7 +588,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         window.on_command_activate(move |i| {
             let Some(_win) = weak.upgrade() else { return };
             let id = "command.activate".to_string();
-            let outcome = state.borrow_mut().edit_command(i as usize);
+            let outcome = state.borrow_mut().activate_command(i as usize);
             dialog_shell::sync_recorder_collection(&state, &recorder);
             dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
         });

@@ -58,4 +58,12 @@ export component EditIfFileExistsForm inherits EditDialogBase {
         color: #404040;
     }
     } // dlg-keys
+
+    /// `EditIfFileExistsForm_Load`: `ActiveControl = txPath` — focus and
+    /// select the whole text (`BaseEditForm.ActiveControl` on a TextBox).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        path-edit.focus-input();
+        path-edit.select-all-input();
+    }
 }

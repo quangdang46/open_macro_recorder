@@ -121,4 +121,12 @@ export component EditWaitProcessForm inherits EditDialogBase {
         text <=> root.process-name-text;
     }
     } // dlg-keys
+
+    /// `EditWaitProcessForm_Load`: `ActiveControl = cmbProcesses` — a
+    /// ComboBox is focused but its text is not selected
+    /// (`BaseEditForm.ActiveControl` only selects TextBox/NumericUpDown).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        processes-combo.focus-input();
+    }
 }

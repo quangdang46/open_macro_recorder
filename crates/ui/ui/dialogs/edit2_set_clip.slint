@@ -63,4 +63,13 @@ export component EditSetClipForm inherits EditDialogBase {
         enabled: root.prompt-for-value;
     }
     } // dlg-keys
+
+    /// `EditSetClipForm_Load`: `ActiveControl = txClipboardText` — focus
+    /// and select the whole text (`BaseEditForm.ActiveControl` on a
+    /// TextBox).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        clip-edit.focus-input();
+        clip-edit.select-all-input();
+    }
 }

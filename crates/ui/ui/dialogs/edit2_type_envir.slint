@@ -39,4 +39,12 @@ export component EditTypeEnvirForm inherits EditDialogBase {
         text <=> root.var-name-text;
     }
     } // dlg-keys
+
+    /// `EditTypeEnvirForm_Load`: `ActiveControl = cmbVarName` — a ComboBox
+    /// is focused but its text is not selected (`BaseEditForm.ActiveControl`
+    /// only selects TextBox/NumericUpDown).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        var-combo.focus-input();
+    }
 }

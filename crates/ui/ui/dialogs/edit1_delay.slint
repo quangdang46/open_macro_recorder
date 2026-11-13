@@ -146,4 +146,13 @@ export component EditDelayForm inherits EditDialogBase {
         enabled: root.rand-enabled;
     }
     } // dlg-keys
+
+    /// `EditDelayForm_Load`: `ActiveControl = tbMilliseconds` — focus and
+    /// select the whole text (`BaseEditForm.ActiveControl` on a
+    /// NumericUpDown).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        ms-edit.focus-input();
+        ms-edit.select-all-input();
+    }
 }

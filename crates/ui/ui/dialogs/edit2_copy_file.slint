@@ -66,4 +66,13 @@ export component EditCopyFileForm inherits EditDialogBase {
         clicked => { root.browse-to(); }
     }
     } // dlg-keys
+
+    /// `EditCopyFileForm_Load`: `ActiveControl = txPath` (the "From" field)
+    /// — focus and select the whole text (`BaseEditForm.ActiveControl` on a
+    /// TextBox).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        from-edit.focus-input();
+        from-edit.select-all-input();
+    }
 }

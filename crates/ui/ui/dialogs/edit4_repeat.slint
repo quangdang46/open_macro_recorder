@@ -33,7 +33,7 @@ export component EditRepeatForm inherits EditDialogBase {
         height: 100%;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
-    WinSpinInt {
+    count-edit := WinSpinInt {
         x: 167px;
         y: 98px;
         width: 120px;
@@ -93,4 +93,13 @@ export component EditRepeatForm inherits EditDialogBase {
         enabled: root.repeat-mode == 3;
     }
     } // dlg-keys
+
+    /// `EditRepeatForm_Load`: `ActiveControl = txtRepeatCount` — focus and
+    /// select the whole text (`BaseEditForm.ActiveControl` on a
+    /// NumericUpDown).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        count-edit.focus-input();
+        count-edit.select-all-input();
+    }
 }

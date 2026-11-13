@@ -104,4 +104,12 @@ export component EditIfClipForm inherits EditDialogBase {
         checked <=> root.not-equal;
     }
     } // dlg-keys
+
+    /// `EditIfClipForm_Load`: `ActiveControl = txClipboardText` — focus and
+    /// select the whole text (`BaseEditForm.ActiveControl` on a TextBox).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        tx-clip.focus-input();
+        tx-clip.select-all-input();
+    }
 }

@@ -37,4 +37,12 @@ export component EditIncrClipForm inherits EditDialogBase {
         max-value: 100000;
     }
     } // dlg-keys
+
+    /// `EditIncrClipForm_Load`: `ActiveControl = nValue` — focus and select
+    /// the whole text (`BaseEditForm.ActiveControl` on a NumericUpDown).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        value-edit.focus-input();
+        value-edit.select-all-input();
+    }
 }

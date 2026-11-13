@@ -42,7 +42,7 @@ export component EditIfCurIterForm inherits EditDialogBase {
         text: "Iteration number:";
         color: #000000;
     }
-    WinSpinInt {
+    iter-edit := WinSpinInt {
         x: 154px;
         y: 109px;
         width: 120px;
@@ -67,4 +67,13 @@ export component EditIfCurIterForm inherits EditDialogBase {
         }
     }
     } // dlg-keys
+
+    /// `EditIfCurIterForm_Load`: `ActiveControl = numericUpDown1` — focus
+    /// and select the whole text (`BaseEditForm.ActiveControl` on a
+    /// NumericUpDown).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        iter-edit.focus-input();
+        iter-edit.select-all-input();
+    }
 }

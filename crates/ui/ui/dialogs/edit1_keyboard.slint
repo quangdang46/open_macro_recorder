@@ -94,4 +94,12 @@ export component EditKeyboardForm inherits EditDialogBase {
         enabled: root.key-index == 0;
     }
     } // dlg-keys
+
+    /// `EditKeyboardForm_Load`: `ActiveControl = cmbEventType` — a ComboBox
+    /// is focused but its text is not selected (`BaseEditForm.ActiveControl`
+    /// only selects TextBox/NumericUpDown).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        event-combo.focus-input();
+    }
 }

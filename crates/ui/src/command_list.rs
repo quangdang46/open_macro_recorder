@@ -1,6 +1,8 @@
 //! Glue between [`openrecorder_engine::collection::MacroCommandsCollection`]
-//! and `ui/command_list.slint` — the port of `MainForm.RefreshGrid`
-//! (MainForm.cs L550-582) plus `ApplyItemColor`/`IconIndexFor`.
+//! and `ui/command_list.slint` — the port of `MainForm.RefreshGrid` plus
+//! each command's `FormatListItemInternal`/`ListItemColor` and
+//! `MacroCommand.FormatListItem` (there is no `MainForm.Designer.cs`;
+//! `InitializeComponent` is inline in MainForm.cs).
 //!
 //! Row model: the generated [`crate::CommandRow`] struct (re-exported by
 //! `main_window.rs`; the standalone `command_list_widget::CommandRow` is the
@@ -20,7 +22,7 @@
 //!   Keyboard -> Blue, everything else -> Red. Detail columns take the same
 //!   color EXCEPT red rows keep black details (the C# only recolours
 //!   subitems inside Mouse/Keyboard/Delay FormatListItemInternal).
-//! - icons: `iconNN.png` (16x16) per the `IconIndexFor` type switch,
+//! - icons: `iconNN.png` (16x16) per the `FormatListItemInternal` type switch,
 //!   matched here by `command_name()` since trait objects can't downcast.
 
 use openrecorder_engine::collection::MacroCommandsCollection;
@@ -35,7 +37,7 @@ use crate::CommandRow;
 const GRAY_TEXT: Color = Color::from_rgb_u8(0x69, 0x69, 0x69);
 const DETAIL_BLACK: Color = Color::from_rgb_u8(0, 0, 0);
 
-/// `MacroCommand.ListItemColor` -> slint color (MainForm.ApplyItemColor).
+/// `MacroCommand.ListItemColor` -> slint color.
 fn item_color_slint(kind: ItemColor) -> Color {
     match kind {
         ItemColor::Gray => GRAY_TEXT,
@@ -45,7 +47,7 @@ fn item_color_slint(kind: ItemColor) -> Color {
     }
 }
 
-/// `MainForm.IconIndexFor` — the C# switches on command TYPE; the Rust trait
+/// The C# `FormatListItemInternal`/`CmdImageIndex` switches on command TYPE; the Rust trait
 /// object only exposes `command_name()`, which is unique per command class,
 /// so the same mapping is expressed on names. `-1` = no icon (e.g. STUB).
 fn icon_index_for(command_name: &str) -> i32 {
@@ -90,7 +92,7 @@ fn icon_index_for(command_name: &str) -> i32 {
     }
 }
 
-/// `MainForm.CmdImageIndex` + `ImgIndex`: `icon{idx:D2}.png` from
+/// `CmdImageIndex` + `ImgIndex`: `icon{idx:D2}.png` from
 /// `assets/recorder/Icons`, 16x16. Missing file -> empty image (C# `ImgIndex`
 /// returns -1 and the item simply shows no icon).
 fn icon_for(command_name: &str) -> slint::Image {
@@ -256,7 +258,7 @@ mod tests {
     use openrecorder_engine::primitives::{KeyboardEventType, MouseEventCodes};
     use std::sync::{Arc, Mutex};
 
-    /// Command with no `IconIndexFor` mapping (C# `_ => -1`).
+    /// Command with no icon mapping (C# `_ => -1`).
     struct Stub;
     impl openrecorder_engine::command::MacroCommand for Stub {
         fn process(
@@ -419,7 +421,7 @@ mod tests {
 
     #[test]
     fn icon_map_matches_csharp_icon_index_for() {
-        // Spot-check the IconIndexFor port (MainForm.cs L598-630).
+        // Spot-check the icon-index port (FormatListItemInternal).
         assert_eq!(icon_index_for("PLAY MACRO"), 1);
         assert_eq!(icon_index_for("MOUSE"), 3);
         assert_eq!(icon_index_for("KEYBOARD"), 4);

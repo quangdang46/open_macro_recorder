@@ -92,6 +92,18 @@ export component WinSpinInt inherits Rectangle {
             }
         }
     }
+
+    /// `Control.Focus()` on the inner edit field — C#
+    /// `BaseEditForm.ActiveControl` focuses a NumericUpDown.
+    public function focus-input() {
+        field.focus();
+    }
+
+    /// `UpDownBase.Select(0, len)` — `BaseEditForm.ActiveControl` selects
+    /// the whole contents of a NumericUpDown on open.
+    public function select-all-input() {
+        field.select-all();
+    }
 }
 
 // ---------------------------------------------------------------------------

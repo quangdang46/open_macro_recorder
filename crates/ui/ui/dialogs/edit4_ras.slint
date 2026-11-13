@@ -31,7 +31,7 @@ export component EditRasForm inherits EditDialogBase {
         text: "List of available connections:";
         color: #000000;
     }
-    EditableCombo {
+    conn-combo := EditableCombo {
         x: 15px;
         y: 118px;
         width: 311px;
@@ -41,4 +41,12 @@ export component EditRasForm inherits EditDialogBase {
         current-index <=> root.connection-index;
     }
     } // dlg-keys
+
+    /// `EditRasForm_Load`: `ActiveControl = lstRASConnections` — a ComboBox
+    /// is focused but its text is not selected (`BaseEditForm.ActiveControl`
+    /// only selects TextBox/NumericUpDown).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        conn-combo.focus-input();
+    }
 }

@@ -28,7 +28,7 @@ export component EditCommentForm inherits EditDialogBase {
         text: "Comment text:";
         color: #000000;
     }
-    DlgEdit {
+    comment-edit := DlgEdit {
         x: 157px;
         y: 148px;
         width: 255px;
@@ -36,4 +36,12 @@ export component EditCommentForm inherits EditDialogBase {
         text <=> root.comment-text;
     }
     } // dlg-keys
+
+    /// `EditCommentForm_Load`: `ActiveControl = txCommentText` — focus and
+    /// select the whole text (`BaseEditForm.ActiveControl` on a TextBox).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        comment-edit.focus-input();
+        comment-edit.select-all-input();
+    }
 }

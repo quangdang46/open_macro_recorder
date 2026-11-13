@@ -32,7 +32,7 @@ export component EditGotoForm inherits EditDialogBase {
         color: #000000;
     }
     // cmbLabelName at (177,134,261x21).
-    EditableCombo {
+    label-combo := EditableCombo {
         x: 177px;
         y: 134px;
         width: 261px;
@@ -42,4 +42,12 @@ export component EditGotoForm inherits EditDialogBase {
         current-index <=> root.label-index;
     }
     } // dlg-keys
+
+    /// `EditGotoForm_Load`: `ActiveControl = cmbLabelName` — a ComboBox is
+    /// focused but its text is not selected (`BaseEditForm.ActiveControl`
+    /// only selects TextBox/NumericUpDown).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        label-combo.focus-input();
+    }
 }

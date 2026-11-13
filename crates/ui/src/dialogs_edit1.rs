@@ -1182,6 +1182,8 @@ pub fn open_edit_mouse(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditMouseForm_Load`: `ActiveControl = cmbEventType`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
@@ -1249,6 +1251,8 @@ pub fn open_edit_keyboard(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditKeyboardForm_Load`: `ActiveControl = cmbEventType`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
@@ -1331,6 +1335,8 @@ pub fn open_edit_delay(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditDelayForm_Load`: `ActiveControl = tbMilliseconds`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
@@ -1557,6 +1563,8 @@ pub fn open_edit_wait_process(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditWaitProcessForm_Load`: `ActiveControl = cmbProcesses`.
+    form.invoke_focus_primary();
     Ok(())
 }
 
