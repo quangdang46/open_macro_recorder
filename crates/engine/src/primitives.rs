@@ -423,17 +423,17 @@ pub fn keys_enum_name(vk: i32) -> Option<&'static str> {
         18 => "Menu",
         19 => "Pause",
         20 => "Capital",
-        21 => "Kana",
-        23 => "Junja",
-        24 => "Final",
-        25 => "Kanji",
+        21 => "KanaMode",
+        23 => "JunjaMode",
+        24 => "FinalMode",
+        25 => "HanjaMode",
         27 => "Escape",
-        28 => "ImeConvert",
-        29 => "ImeNonconvert",
-        30 => "ImeAccept",
-        31 => "ImeModeChange",
+        28 => "IMEConvert",
+        29 => "IMENonconvert",
+        30 => "IMEAceept",
+        31 => "IMEModeChange",
         32 => "Space",
-        33 => "Prior",
+        33 => "PageUp",
         34 => "Next",
         35 => "End",
         36 => "Home",
@@ -444,7 +444,7 @@ pub fn keys_enum_name(vk: i32) -> Option<&'static str> {
         41 => "Select",
         42 => "Print",
         43 => "Execute",
-        44 => "Snapshot",
+        44 => "PrintScreen",
         45 => "Insert",
         46 => "Delete",
         47 => "Help",
@@ -528,17 +528,19 @@ pub fn keys_enum_name(vk: i32) -> Option<&'static str> {
         182 => "LaunchApplication1",
         183 => "LaunchApplication2",
         186 => "Oem1",
-        187 => "OemPlus",
-        188 => "OemComma",
+        187 => "Oemplus",
+        188 => "Oemcomma",
         189 => "OemMinus",
         190 => "OemPeriod",
-        191 => "Oem2",
-        192 => "Oem3",
-        219 => "Oem4",
+        191 => "OemQuestion",
+        192 => "Oemtilde",
+        219 => "OemOpenBrackets",
         220 => "Oem5",
         221 => "Oem6",
         222 => "Oem7",
-        226 => "Oem102",
+        223 => "Oem8",
+        226 => "OemBackslash",
+        229 => "ProcessKey",
         231 => "Packet",
         246 => "Attn",
         247 => "Crsel",
@@ -546,6 +548,9 @@ pub fn keys_enum_name(vk: i32) -> Option<&'static str> {
         249 => "EraseEof",
         250 => "Play",
         251 => "Zoom",
+        252 => "NoName",
+        253 => "Pa1",
+        254 => "OemClear",
         _ => return None,
     };
     Some(name)
@@ -699,5 +704,39 @@ pub fn vk_by_key_name(key: &str) -> i32 {
         "NumLock" => 144,
         "Scroll" => 145,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_enum_name_matches_enum_getname() {
+        // .NET Framework 4.x `Enum.GetName(typeof(Keys), vk)` names —
+        // verified by csc probe. Includes real quirks: the `IMEAceept`
+        // misspelling, `Oem*` casing, and IME keys at 21-31.
+        assert_eq!(keys_enum_name(21), Some("KanaMode"));
+        assert_eq!(keys_enum_name(23), Some("JunjaMode"));
+        assert_eq!(keys_enum_name(24), Some("FinalMode"));
+        assert_eq!(keys_enum_name(25), Some("HanjaMode"));
+        assert_eq!(keys_enum_name(28), Some("IMEConvert"));
+        assert_eq!(keys_enum_name(29), Some("IMENonconvert"));
+        assert_eq!(keys_enum_name(30), Some("IMEAceept"));
+        assert_eq!(keys_enum_name(31), Some("IMEModeChange"));
+        assert_eq!(keys_enum_name(33), Some("PageUp"));
+        assert_eq!(keys_enum_name(44), Some("PrintScreen"));
+        assert_eq!(keys_enum_name(187), Some("Oemplus"));
+        assert_eq!(keys_enum_name(188), Some("Oemcomma"));
+        assert_eq!(keys_enum_name(191), Some("OemQuestion"));
+        assert_eq!(keys_enum_name(192), Some("Oemtilde"));
+        assert_eq!(keys_enum_name(219), Some("OemOpenBrackets"));
+        assert_eq!(keys_enum_name(223), Some("Oem8"));
+        assert_eq!(keys_enum_name(226), Some("OemBackslash"));
+        assert_eq!(keys_enum_name(229), Some("ProcessKey"));
+        assert_eq!(keys_enum_name(252), Some("NoName"));
+        assert_eq!(keys_enum_name(253), Some("Pa1"));
+        assert_eq!(keys_enum_name(254), Some("OemClear"));
+        assert_eq!(keys_enum_name(0xFFFF), None);
     }
 }

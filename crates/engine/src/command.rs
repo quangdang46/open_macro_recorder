@@ -829,9 +829,9 @@ mod tests {
 
     #[test]
     fn hotkey_string_vk_le_57_strips_first_char() {
-        // Quirk: D0 -> "0", Prior -> "rior", Menu -> "enu", Space -> "pace".
+        // Quirk: D0 -> "0", PageUp -> "ageUp", Menu -> "enu", Space -> "pace".
         assert_eq!(hotkey_string(48, HotkeyModifiers::NONE), "0");
-        assert_eq!(hotkey_string(33, HotkeyModifiers::NONE), "rior");
+        assert_eq!(hotkey_string(33, HotkeyModifiers::NONE), "ageUp");
         assert_eq!(hotkey_string(18, HotkeyModifiers::NONE), "enu");
         assert_eq!(hotkey_string(32, HotkeyModifiers::NONE), "pace");
     }
