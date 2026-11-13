@@ -186,7 +186,7 @@ enum StopTrim {
 /// and the dispatch table in one place. (The engine registers its own
 /// playback abort/pause hotkeys directly on the host; those never reach
 /// this enum.)
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HotkeyAction {
     PlayAll,
     RecordToggle,
@@ -249,7 +249,7 @@ impl PlaybackHost for AppPlaybackHost {
     /// pause button disabled.
     fn pause_play_wait_for_user(&mut self) {
         if let Some(inner) = self.upgrade() {
-            inner.host.unregister_hotkeys();
+            inner.clear_armed_hotkeys();
             // C# also uninstalls the PauseOnMouse hook while waiting.
             if let Some(engine) = inner.engine() {
                 engine.stop_mouse_pause_polling();
@@ -402,6 +402,11 @@ pub(crate) struct Inner {
     last_playback_result: Mutex<Option<PlaybackResult>>,
     /// Last hotkey-registration failure (`RegisterHotkeyWarn`).
     hotkey_warning: Mutex<Option<String>>,
+    /// C# `Hotkey.Registered` flags — one entry per armed action. A
+    /// second `RegisterHotKeys` pass skips armed hotkeys, and a chord
+    /// already held (by us or another app) fails `RegisterHotKey`, so
+    /// duplicate chords resolve first-wins like the original.
+    armed_hotkeys: Mutex<Vec<(HotkeyAction, i32, HotkeyModifiers)>>,
     /// Invoked after every state mutation — the Slint glue hooks this to a
     /// timer/`invoke_from_event_loop` refresh. Replaces `Dispatcher.Post`.
     state_listener: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -455,7 +460,16 @@ impl Inner {
         if vk <= 0 {
             return;
         }
-        self.host.unregister_hotkey(vk, mods);
+        // C# `if (!_hkX.Registered ...)`: an already-armed hotkey is
+        // never re-registered (callers `UnregisterHotKeys` first when
+        // settings change).
+        if lock(&self.armed_hotkeys).iter().any(|(a, _, _)| *a == action) {
+            return;
+        }
+        // No unregister-first: C# `GetCanRegister` probes `Register()`
+        // then `Unregister()`s; a chord already held makes Win32
+        // `RegisterHotKey` fail -> warning + skip (first-wins on
+        // duplicate chords).
         let weak = self.weak();
         let ok = self.host.try_register_hotkey(
             vk,
@@ -485,7 +499,23 @@ impl Inner {
                 });
             }
             self.notify();
+        } else {
+            lock(&self.armed_hotkeys).push((action, vk, mods));
         }
+    }
+
+    /// `UnregisterHotKeys()` + clearing the `Registered` flags — every
+    /// site that drops ALL OS hotkeys must also reset `armed_hotkeys`
+    /// or the next `RegisterHotKeys` would skip re-arming.
+    fn clear_armed_hotkeys(&self) {
+        self.host.unregister_hotkeys();
+        lock(&self.armed_hotkeys).clear();
+    }
+
+    /// Drop the armed entry for a single chord — mirrors unregistering
+    /// one `Hotkey` object (RecordForm suspend / `UnregisterRecordingHotkeys`).
+    fn disarm_chord(&self, vk: i32, mods: HotkeyModifiers) {
+        lock(&self.armed_hotkeys).retain(|(_, v, m)| !(*v == vk && *m == mods));
     }
 
     fn dispatch_hotkey(&self, action: HotkeyAction) {
@@ -545,6 +575,7 @@ impl Inner {
         let s = self.settings();
         self.host
             .unregister_hotkey(s.abort_rec_key, s.abort_rec_key_mod);
+        self.disarm_chord(s.abort_rec_key, s.abort_rec_key_mod);
     }
 
     /// PLAY hotkey callback: `!_recording && _commands.Count > 0 &&
@@ -859,6 +890,8 @@ impl Inner {
             .unregister_hotkey(s.pause_play_key, s.pause_play_key_mod);
         self.host
             .unregister_hotkey(s.step_by_step_play_key, s.step_by_step_play_key_mod);
+        self.disarm_chord(s.pause_play_key, s.pause_play_key_mod);
+        self.disarm_chord(s.step_by_step_play_key, s.step_by_step_play_key_mod);
         self.register_recording_hotkeys();
 
         // C# BeginRecording: main window hides; RecordForm shows unless
@@ -1141,7 +1174,7 @@ impl Inner {
 
         // Original Replay(): unregisters ALL main hotkeys; the engine
         // registers its own abort/pause inside Start().
-        self.host.unregister_hotkeys();
+        self.clear_armed_hotkeys();
 
         // PlaybackForm ctor state (NotifyStarted) — applied before Start()
         // emits its synchronous StatusChanged, which then re-asserts the
@@ -1267,7 +1300,7 @@ impl Inner {
         // PlaybackFinished re-registers the MAIN hotkeys. The deferred
         // path re-registered playback hotkeys for the stopped strip, so
         // clear everything first (no-op when engine.finish already did).
-        self.host.unregister_hotkeys();
+        self.clear_armed_hotkeys();
         self.register_main_hotkeys();
         self.set_status("Playback finished");
 
@@ -1431,6 +1464,7 @@ impl RecorderApp {
             last_record_merge: Mutex::new(None),
             last_playback_result: Mutex::new(None),
             hotkey_warning: Mutex::new(None),
+            armed_hotkeys: Mutex::new(Vec::new()),
             state_listener: Mutex::new(None),
         });
         *lock(&inner.me) = Arc::downgrade(&inner);
@@ -1459,6 +1493,9 @@ impl RecorderApp {
         if let Some(engine) = self.inner.engine() {
             engine.set_settings(self.inner.settings());
         }
+        // C# `MainForm.cs:1407-1408,1433-1443`: settings changes are
+        // applied as UnregisterHotKeys() + RegisterHotKeys().
+        self.inner.clear_armed_hotkeys();
         self.inner.register_main_hotkeys();
         self.inner.notify();
     }
@@ -1524,7 +1561,7 @@ impl RecorderApp {
     /// the modal suspend the C# performs around `OpenSelectedItemForEditing`
     /// and `SettingsForm` (`MainForm.cs:1407,1433`).
     pub fn unregister_all_hotkeys(&self) {
-        self.inner.host.unregister_hotkeys();
+        self.inner.clear_armed_hotkeys();
     }
 
     /// `RegisterHotKeys()` — re-arms the main hotkeys after a modal
@@ -1629,7 +1666,7 @@ impl RecorderApp {
         if let Some(mut tap) = lock(&self.inner.input_tap).take() {
             tap.stop();
         }
-        self.inner.host.unregister_hotkeys();
+        self.inner.clear_armed_hotkeys();
         self.inner.notify();
     }
 
@@ -2294,6 +2331,34 @@ mod tests {
         let app = RecorderApp::with_host(dyn_host, Settings::default());
         assert!(app.take_hotkey_warning().is_some());
         assert!(app.take_hotkey_warning().is_none());
+    }
+
+    #[test]
+    fn duplicate_main_hotkey_chords_first_wins() {
+        // C# `RegisterHotKeys` order is PLAY, RECORD, STEP; a chord held
+        // by an earlier registration makes the later `GetCanRegister`
+        // probe fail -> warning, no unregister-first re-register.
+        let mut settings = Settings::default();
+        settings.record_key = settings.pause_play_key;
+        settings.record_key_mod = settings.pause_play_key_mod;
+        let chord_vk = settings.pause_play_key;
+        let (app, host) = test_app();
+        host.clear_calls();
+        app.set_settings(settings);
+        // RECORD's chord collides with PLAY's -> its register attempt
+        // failed and produced the C# warning; PLAY and STEP armed.
+        let chord = format!("vk={chord_vk}");
+        let attempts = host
+            .calls_named("try_register_hotkey")
+            .iter()
+            .filter(|c| c.args.contains(&chord))
+            .count();
+        // PLAY re-register + RECORD's failed probe.
+        assert_eq!(attempts, 2);
+        assert!(app.take_hotkey_warning().is_some());
+        // Exactly one live registration holds the chord (first-wins).
+        assert!(host.press_registered_hotkey(chord_vk));
+        assert!(!host.press_registered_hotkey(chord_vk));
     }
 
     #[test]

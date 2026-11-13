@@ -209,7 +209,13 @@ impl PlatformHost for MockHost {
     ) -> bool {
         self.record("try_register_hotkey", format!("(vk={vk}, mods={mods:?})"));
         if self.hotkey_registration_ok {
-            self.hotkeys.lock().unwrap().push((vk, mods, on_press));
+            let mut hotkeys = self.hotkeys.lock().unwrap();
+            // Win32 `RegisterHotKey` fails with ERROR_HOTKEY_ALREADY_REGISTERED
+            // when the chord is already held — including by ourselves.
+            if hotkeys.iter().any(|(k, m, _)| *k == vk && *m == mods) {
+                return false;
+            }
+            hotkeys.push((vk, mods, on_press));
             true
         } else {
             false
