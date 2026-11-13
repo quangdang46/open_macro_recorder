@@ -29,6 +29,7 @@
 //!   parses each trimmed line with `CreateFromCommandString`.
 //! - `AddRecent`'s MoveToTop SWAPS slots 0 and idx (settings_store port).
 
+use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -638,6 +639,10 @@ pub struct AppState {
     pending_record_mode: Option<RecordMergeMode>,
     /// `_recordMode == PlayThenRecord` while a play-then-record runs.
     play_then_record: bool,
+    /// C# `MacroCommandsCollection.ShowMessage` — duplicate-LABEL
+    /// warnings queue here for the shell tick to pop as a
+    /// `MessageBox.Show(text, "Warning", OK, Information)`.
+    pending_messages: Arc<Mutex<VecDeque<String>>>,
     /// `_tmpXTimesPlayback` — restores `NumberOfPlaybacks` on finish.
     x_times_restore: Option<i32>,
 }
@@ -666,6 +671,18 @@ impl AppState {
         collection.set_parser(FileMacroParser::new(|text: &str| {
             mcr::parse_commands(text).unwrap_or_default()
         }));
+        // C# ctor takes the owner form and `ShowMessage`s duplicate
+        // LABEL warnings; the shell drains `pending_messages` each tick.
+        let pending_messages = Arc::new(Mutex::new(VecDeque::new()));
+        collection.set_message_handler({
+            let pending_messages = Arc::clone(&pending_messages);
+            move |msg| {
+                pending_messages
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(msg.to_string())
+            }
+        });
         let settings = Settings::default();
         Self {
             collection,
@@ -690,6 +707,7 @@ impl AppState {
             pending_record_mode: None,
             play_then_record: false,
             x_times_restore: None,
+            pending_messages,
         }
     }
 
@@ -1710,6 +1728,16 @@ impl AppState {
             .as_ref()
             .map(|w| w.take_pending())
             .unwrap_or_default()
+    }
+
+    /// Drain queued `MacroCommandsCollection.ShowMessage` texts — each
+    /// becomes `MessageBox.Show(text, "Warning", OK, Information)`.
+    pub fn take_pending_messages(&self) -> Vec<String> {
+        self.pending_messages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
     }
 
     /// C# `Settings` property setters write the registry on every
