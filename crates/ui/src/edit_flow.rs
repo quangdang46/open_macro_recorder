@@ -1693,7 +1693,12 @@ impl AppState {
     /// path as current (SaveAs semantics). Returns the I/O error like a
     /// failed `StreamWriter`.
     pub fn save_file(&mut self, path: &str) -> io::Result<()> {
-        std::fs::write(path, self.collection.to_lines())?;
+        // C# `StreamWriter.WriteLine` emits `Environment.NewLine` = CRLF on
+        // Windows; command `to_line()` text never contains a raw '\n' (all
+        // embedded newlines are `{#crlf#}`-escaped), so the byte replace is
+        // exact. `File.CreateText` is UTF-8 without BOM — `fs::write` too.
+        let text = self.collection.to_lines().replace('\n', "\r\n");
+        std::fs::write(path, text)?;
         self.file_path = Some(path.to_string());
         self.title_set = true;
         self.sync_file_watch(path);
@@ -2325,11 +2330,13 @@ fn requires_discard_confirm(action: &str) -> bool {
     action == "file.new" || action == "file.open" || action.starts_with("file.open-recent:")
 }
 
-/// C# `LoadFile` path handling: colon-less relative paths resolve against
-/// `Environment.CurrentDirectory`. Unix absolute paths contain no `:` but
-/// start with `/`, so they're already absolute — exempt them.
+/// C# `LoadFile` path handling: colon-less paths resolve against
+/// `Environment.CurrentDirectory` via `Path.Combine`.
 fn resolve_path(path: &str) -> String {
-    if !path.contains(':') && !std::path::Path::new(path).is_absolute() {
+    // C# `LoadFile`: `filename.IndexOf(":") == -1` is the ONLY combine
+    // trigger; `Path.Combine` still returns a rooted second argument
+    // unchanged, which `Path::join` mirrors (absolute `path` wins).
+    if !path.contains(':') {
         if let Ok(cwd) = std::env::current_dir() {
             return cwd.join(path).to_string_lossy().into_owned();
         }
@@ -2960,6 +2967,9 @@ mod tests {
         assert_eq!(state.file_path(), Some(path_str.as_str()));
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("DELAY"));
+        // C# `StreamWriter.WriteLine` -> CRLF on Windows.
+        assert!(text.ends_with("\r\n"));
+        assert!(!text.contains("\n\r"));
 
         // save() on a named file writes directly.
         state.touch();
