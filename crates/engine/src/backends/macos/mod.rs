@@ -459,11 +459,15 @@ impl PlatformHost for MacosHost {
     }
 
     /// C# `OpenFile`: `open <file> <args>` (`run_as_admin` ignored). The
-    /// C# concatenated args into a shell string; we split on whitespace.
+    /// C# concatenated args into a shell string; .NET splits it quote-aware.
     fn open_file(&self, path: &str, arguments: &str, _run_as_admin: bool) {
         let mut cmd = Command::new("/usr/bin/open");
         cmd.arg(path);
-        cmd.args(arguments.split_whitespace());
+        // xplat `OpenFile` -> `Run("/usr/bin/open", Quote(file) + " " + args)`
+        // -> `ProcessStartInfo.Arguments`: .NET on Unix splits the string
+        // itself, honouring double quotes — `split_whitespace` would break
+        // arguments containing spaces.
+        cmd.args(split_arguments(arguments));
         let _ = cmd.output();
     }
 
@@ -583,6 +587,35 @@ fn activate_app(owner: &str) {
 
 fn run_tool(exe: &str, args: &[&str]) {
     let _ = Command::new(exe).args(args).output();
+}
+
+/// .NET on Unix splits `ProcessStartInfo.Arguments` itself
+/// (`ParseArgumentsIntoList`): whitespace separates, `"` groups, `\"` is a
+/// literal quote, other backslashes are literal.
+fn split_arguments(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = args.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'"') => {
+                cur.push('"');
+                chars.next();
+            }
+            '"' => in_quotes = !in_quotes,
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 // -------------------------------------------------------- permissions ----
@@ -820,7 +853,21 @@ impl PlaybackHost for MacOsPlaybackHost {
 
 #[cfg(test)]
 mod tests {
-    use super::window_title_matches;
+    use super::{split_arguments, window_title_matches};
+
+    #[test]
+    fn split_arguments_matches_dotnet_unix_parsing() {
+        // .NET `ParseArgumentsIntoList`: quotes group, `\"` is a literal
+        // quote, other backslashes are literal.
+        assert_eq!(
+            split_arguments(r#"--flag "a b" c\"d plain"#),
+            vec!["--flag", "a b", "c\"d", "plain"]
+        );
+        assert_eq!(split_arguments(""), Vec::<String>::new());
+        assert_eq!(split_arguments("  a   b  "), vec!["a", "b"]);
+        // A lone trailing backslash stays literal.
+        assert_eq!(split_arguments(r"a\"), vec!["a\\"]);
+    }
 
     #[test]
     fn window_title_regex_is_case_insensitive() {
