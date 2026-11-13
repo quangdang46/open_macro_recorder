@@ -5,13 +5,13 @@
 import { DialogKeyScope, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
 
 export component WelcomeForm inherits Window {
-    // Native OS window chrome; size = C# ClientSize 386x137.
+    // Native OS window chrome; preferred size = C# ClientSize 386x137.
+    // C# FormBorderStyle stays Sizable and MinimumSize=(402,175) window
+    // (~386x137 client) — resizable, floored at the designer size.
     preferred-width: 386px;
     preferred-height: 137px;
     min-width: 386px;
-    max-width: 386px;
     min-height: 137px;
-    max-height: 137px;
     default-font-size: 11px;
     default-font-family: "Arial";
     background: #f0f0f0;

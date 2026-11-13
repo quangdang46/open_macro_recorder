@@ -544,11 +544,11 @@ fn apply_strip_chrome_window(window: &slint::Window) -> bool {
 }
 
 fn apply_dialog_chrome_window(window: &slint::Window) -> bool {
-    apply_dialog_chrome_handle(&window.window_handle(), false)
+    apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::Resizable)
 }
 
 fn apply_fixed_dialog_chrome_window(window: &slint::Window) -> bool {
-    apply_dialog_chrome_handle(&window.window_handle(), true)
+    apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::Fixed)
 }
 
 /// Core of [`apply_strip_chrome`], split out so [`install_strip_chrome`]
@@ -687,7 +687,7 @@ pub fn install_fixed_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T
 /// dialog is FixedDialog/FixedSingle/FixedToolWindow and must go
 /// through [`install_fixed_dialog_chrome`] instead.
 pub fn apply_dialog_chrome(window: &slint::Window) -> bool {
-    apply_dialog_chrome_handle(&window.window_handle(), false)
+    apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::Resizable)
 }
 
 /// Fixed-size variant of [`apply_dialog_chrome`] — the C#
@@ -703,11 +703,40 @@ pub fn apply_dialog_chrome(window: &slint::Window) -> bool {
 ///   `NSWindowStyleMaskMiniaturizable` (no green/yellow buttons), then
 ///   the same modal-level raise.
 pub fn apply_fixed_dialog_chrome(window: &slint::Window) -> bool {
-    apply_dialog_chrome_handle(&window.window_handle(), true)
+    apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::Fixed)
+}
+
+/// `WelcomeForm` chrome: C# `FormBorderStyle.Sizable` (resizable) with
+/// `MaximizeBox = MinimizeBox = false` and `ShowInTaskbar = false` —
+/// keeps `WS_THICKFRAME` but loses the min/max boxes, plus toolwindow.
+/// Deferred like [`install_fixed_dialog_chrome`].
+pub fn install_welcome_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
+    schedule_chrome_attempt(
+        form.as_weak(),
+        apply_welcome_dialog_chrome_window,
+        std::rc::Rc::new(std::cell::Cell::new(0)),
+    );
+}
+
+fn apply_welcome_dialog_chrome_window(window: &slint::Window) -> bool {
+    apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::Welcome)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogChrome {
+    /// `FormBorderStyle.FixedDialog` family — no sizing frame, no min/max.
+    Fixed,
+    /// `FormBorderStyle.Sizable` — resizable with min/max buttons.
+    Resizable,
+    /// `WelcomeForm` — `Sizable` but `MaximizeBox = MinimizeBox = false`.
+    Welcome,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn apply_dialog_chrome_handle(handle: &slint::WindowHandle, fixed_size: bool) -> bool {
+fn apply_dialog_chrome_handle(
+    handle: &slint::WindowHandle,
+    mode: DialogChrome,
+) -> bool {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(rwh) = handle.window_handle() else {
         return false;
@@ -715,18 +744,18 @@ fn apply_dialog_chrome_handle(handle: &slint::WindowHandle, fixed_size: bool) ->
     match rwh.as_raw() {
         #[cfg(windows)]
         RawWindowHandle::Win32(win) => {
-            chrome_dialog_win32(win.hwnd.get() as *mut core::ffi::c_void, fixed_size)
+            chrome_dialog_win32(win.hwnd.get() as *mut core::ffi::c_void, mode)
         }
         #[cfg(target_os = "macos")]
         RawWindowHandle::AppKit(appkit) => {
-            chrome_dialog_appkit(appkit.ns_view.as_ptr(), fixed_size)
+            chrome_dialog_appkit(appkit.ns_view.as_ptr(), mode)
         }
         _ => false,
     }
 }
 
 #[cfg(windows)]
-fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, fixed_size: bool) -> bool {
+fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
@@ -735,14 +764,17 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, fixed_size: bool) -> bool {
     };
     let hwnd = hwnd as HWND;
     unsafe {
-        if fixed_size {
-            // FixedDialog/FixedSingle/FixedToolWindow: no sizing frame,
-            // no min/max boxes. WS_CAPTION stays (the dialog still has a
-            // title bar and close button).
+        if mode != DialogChrome::Resizable {
+            // FixedDialog/FixedSingle/FixedToolWindow lose the sizing
+            // frame; WelcomeForm keeps WS_THICKFRAME (Sizable) but loses
+            // only the min/max boxes (MaximizeBox = MinimizeBox = false).
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            let new_style =
-                style & !(WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX);
-            SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
+            let drop = if mode == DialogChrome::Fixed {
+                WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX
+            } else {
+                WS_MAXIMIZEBOX | WS_MINIMIZEBOX
+            };
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !drop) as isize);
         }
         // HWND_TOPMOST = -1 (windows_sys exposes it as a constant).
         SetWindowPos(
@@ -755,7 +787,7 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, fixed_size: bool) -> bool {
             SWP_NOMOVE | SWP_NOSIZE,
         );
         let _ = SetForegroundWindow(hwnd);
-        if fixed_size {
+        if mode != DialogChrome::Resizable {
             // ShowInTaskbar=false -> tool window. Applied after the
             // TOPMOST raise; FRAMECHANGED re-reads both style words.
             let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -779,7 +811,7 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, fixed_size: bool) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, fixed_size: bool) -> bool {
+fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, mode: DialogChrome) -> bool {
     use objc2_app_kit::{
         NSModalPanelWindowLevel, NSView,
     };
@@ -791,10 +823,10 @@ fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, fixed_size: bool) -> bo
         // macOS keeps the full traffic-light set even for FixedDialog
         // forms: the reference app under Wine-on-macOS renders all
         // three buttons on every window, and the .slint min==max size
-        // locks make zoom/resize no-ops anyway. (`fixed_size` still
-        // strips the buttons on Windows where C# FixedDialog truly has
-        // no min/max chrome.)
-        let _ = fixed_size;
+        // locks make zoom/resize no-ops anyway. (Windows strips the
+        // buttons per `mode`; macOS keeps them as the documented
+        // approximation.)
+        let _ = mode;
         window.setLevel(NSModalPanelWindowLevel);
         // `makeKeyAndOrderFront:` both raises and makes the dialog the
         // key window — required for key events (Esc/Enter) to reach the
@@ -805,7 +837,7 @@ fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, fixed_size: bool) -> bo
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn apply_dialog_chrome_handle(_handle: &slint::WindowHandle, _fixed_size: bool) -> bool {
+fn apply_dialog_chrome_handle(_handle: &slint::WindowHandle, _mode: DialogChrome) -> bool {
     false
 }
 

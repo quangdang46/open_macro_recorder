@@ -1741,7 +1741,13 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
         });
     }
     set_welcome_open(true);
-    if let Err(e) = show_centered(&form) {
+    // WelcomeForm is the one C# Sizable dialog: CenterParent + resizable
+    // chrome with no min/max boxes (not the FixedDialog trio).
+    let shown = form.show().map(|()| {
+        center_dialog(&form);
+        crate::strips::install_welcome_dialog_chrome(&form);
+    });
+    if let Err(e) = shown {
         set_welcome_open(false);
         eprintln!("openrecorder: cannot show welcome dialog: {e}");
     }
