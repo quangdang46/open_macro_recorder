@@ -217,11 +217,12 @@ export component CommandList inherits Rectangle {
             }
 
             // Column 0: 16x16 icon + CommandName. C# ListViewItem.IndentCount
-            // indents in SMALL-IMAGE widths (16px each, imgListCmd default
-            // ImageSize) and shifts only the first column — subitems stay at
-            // their column positions.
+            // indents in SMALL-IMAGE widths (16px each) and shifts only the
+            // first column's TEXT — reference pixels show the icon stays at the
+            // column origin on every row while text moves right per level;
+            // subitems keep their column positions.
             Image {
-                x: row.indent * 16px + 4px;
+                x: 4px;
                 y: (parent.height - 16px) / 2;
                 width: 16px;
                 height: 16px;
