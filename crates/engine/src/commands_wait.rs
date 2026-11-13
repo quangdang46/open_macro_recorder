@@ -242,7 +242,10 @@ impl MacroCommand for WaitForUserCommand {
             );
         }
 
-        let timeout = self.pause_in_milliseconds.abs();
+        // C# reads `PauseInMilliseconds` raw here — a negative value makes
+        // `elapsed < timeout` false immediately (the parser already abs'd
+        // file-loaded values; programmatic negatives exit like the C#).
+        let timeout = self.pause_in_milliseconds;
         let start = ctx.host.tick_count();
         while !return_flow.load(Ordering::SeqCst)
             && (timeout == 0 || ctx.host.tick_count() - start < timeout)
@@ -327,7 +330,7 @@ fn escape_caption(s: &str) -> String {
 }
 
 /// Shared poll loop for WAIT FOR / WAIT FOR PROCESS: sleep in 500ms slices
-/// while the existence check disagrees with the target, the (abs'd) timeout
+/// while the existence check disagrees with the target, the timeout
 /// hasn't elapsed and playback isn't stopped.
 fn wait_loop(
     host: &dyn PlatformHost,
@@ -336,7 +339,9 @@ fn wait_loop(
     target: bool,
     mut check: impl FnMut(&dyn PlatformHost) -> bool,
 ) {
-    let timeout = timeout_ms.abs();
+    // Raw `PauseInMilliseconds` like the C# — a negative timeout fails the
+    // `elapsed < timeout` test immediately instead of waiting |timeout|.
+    let timeout = timeout_ms;
     let start = host.tick_count();
     while (timeout == 0 || host.tick_count() - start < timeout)
         && check(host) != target
@@ -925,21 +930,22 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_window_negative_timeout_is_abs_and_expires() {
+    fn wait_for_window_negative_timeout_exits_immediately() {
+        // C# `PauseInMilliseconds == 0 || elapsed < timeout`: a negative
+        // timeout (only reachable programmatically — the parser abs's at
+        // load) fails the comparison on the first check, so the loop body
+        // never runs.
         let mut f = Fixture::new();
         f.host.window_exists_result = false; // never appears
         let mut cmd = WaitForWindowCommand::new();
         cmd.window_caption = "Ghost".to_string();
         cmd.exists = true;
-        cmd.pause_in_milliseconds = -1; // Math.Abs -> 1ms
+        cmd.pause_in_milliseconds = -1;
         let start = Instant::now();
         cmd.process(&mut f.ctx());
-        let elapsed = start.elapsed();
-        // The abs'd 1ms timeout expires after one 500ms slice; the && chain
-        // short-circuits so window_exists is polled once per iteration.
-        assert!(elapsed >= Duration::from_millis(400));
-        assert!(elapsed < Duration::from_secs(3));
-        assert!(f.host.window_exists_calls.load(Ordering::SeqCst) >= 1);
+        assert!(start.elapsed() < Duration::from_millis(200));
+        // Short-circuit: the existence check is never even polled.
+        assert_eq!(f.host.window_exists_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

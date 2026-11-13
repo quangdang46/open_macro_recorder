@@ -445,7 +445,10 @@ impl MacroCommand for IfCurIterCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         let ok = match ctx.repeaters.last() {
             // C# `CurrentIterationNumber + 1`; MOD uses `(iter + 1) % n == 0`.
-            Some(state) if self.mod_flag && self.iteration_number != 0 => {
+            // `IterationNumber == 0` makes the C# `%` throw DivideByZero —
+            // no guard here so the Rust `%` panics the same way (the engine's
+            // catch_unwind surfaces it like the C# worker exception).
+            Some(state) if self.mod_flag => {
                 (state.iteration + 1) % self.iteration_number == 0
             }
             Some(state) if !self.mod_flag => state.iteration + 1 == self.iteration_number,
@@ -710,11 +713,16 @@ impl MacroCommand for IfImageCommand {
 
 impl IfImageCommand {
     fn evaluate(&self, ctx: &mut CommandContext) -> bool {
+        // C# `IfImageCommand.EvaluateCondition` has NO null check — a null
+        // `ImageToFind` (empty image field in the .mcr) dies inside
+        // `SearchBitmap` with a NullReferenceException. Panic so the
+        // engine's catch_unwind surfaces it the same way.
         let Some(bytes) = &self.image_bytes else {
-            return self.not_found;
+            panic!("IfImageCommand.EvaluateCondition: ImageToFind is null");
         };
-        // C# IfImageCommand uses SearchRegion ?? full screen with NO clamping
-        // and captures via ScreenCapture.CaptureWithCursorPark.
+        // C# IfImageCommand uses SearchRegion ?? full screen with NO
+        // clamping, captured via `FindImageCommand.GetScreenshotFromRect`
+        // (the cursor-park helper).
         let region = self.search_region.unwrap_or(Rect::new(
             0,
             0,
@@ -838,10 +846,13 @@ impl IfImageCommand {
     /// Keeps the `position_mouse_to_img` side effect: the C#
     /// `EvaluateCondition` moves the cursor on a hit too.
     pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
+        // Same null-image crash as `evaluate` — C# `EvaluateCondition`
+        // dereferences `ImageToFind` unconditionally.
         let Some(bytes) = &self.image_bytes else {
-            return self.not_found;
+            panic!("IfImageCommand.EvaluateCondition: ImageToFind is null");
         };
-        // C# IfImageCommand uses SearchRegion ?? full screen with NO clamping.
+        // C# IfImageCommand uses SearchRegion ?? full screen with NO
+        // clamping, captured via `FindImageCommand.GetScreenshotFromRect`.
         let region = self.search_region.unwrap_or(Rect::new(
             0,
             0,
