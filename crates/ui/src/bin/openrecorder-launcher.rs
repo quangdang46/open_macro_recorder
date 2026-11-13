@@ -964,7 +964,6 @@ fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
         });
     }
     {
-        let weak = form.as_weak();
         let state = Rc::clone(state);
         form.window().on_close_requested(move || {
             state.borrow_mut().dialog_open = false;
