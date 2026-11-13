@@ -64,6 +64,9 @@ fn entry_kind(e: &PaletteEntry) -> i32 {
 }
 
 fn menu_height(children: &[PaletteEntry]) -> i32 {
+    // +2 for the popup's 1px border top+bottom (border-box): the C#
+    // dropdown's designer height includes its own frame, and the rail
+    // popup must match the menu popup heights (`sub-h` in main_window).
     children
         .iter()
         .map(|c| {
@@ -73,15 +76,19 @@ fn menu_height(children: &[PaletteEntry]) -> i32 {
                 MENU_ITEM_HEIGHT
             }
         })
-        .sum()
+        .sum::<i32>()
+        + 2
 }
 
-/// Estimated popup width: widest child label at ~7px/char (11px font)
-/// plus the WinForms image/check margin (~34px) and right padding/border.
-/// The original auto-sizes each dropdown; this is the closest static
-/// approximation without a text-measure pass.
-fn menu_width(children: &[PaletteEntry]) -> i32 {
-    children
+/// Popup width: the C# `ToolStripDropDownMenu` auto-sizes to content and
+/// every designer child carries the measured `Size.Width` — carried on
+/// `PaletteEntry::popup_w` verbatim. The char-count estimate remains only
+/// as a fallback for entries without a recorded width.
+fn menu_width(e: &PaletteEntry) -> i32 {
+    if e.popup_w > 0 {
+        return e.popup_w;
+    }
+    e.children
         .iter()
         .filter(|c| c.kind != EntryKind::Separator)
         .map(|c| c.label.unwrap_or_default().chars().count() as i32 * 7 + 52)
@@ -111,7 +118,7 @@ fn entry_row(e: &PaletteEntry) -> PaletteEntryRow {
         tip: e.tip.unwrap_or_default().to_string(),
         action: e.action_id.unwrap_or_default().to_string(),
         menu_height: menu_height(e.children),
-        menu_width: menu_width(e.children),
+        menu_width: menu_width(e),
         children: e.children.iter().map(child_row).collect(),
     }
 }

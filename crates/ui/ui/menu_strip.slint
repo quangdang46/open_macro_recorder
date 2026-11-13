@@ -878,9 +878,9 @@ export component MenuDropOverlay inherits Rectangle {
         x: root.menu-x;
         y: 0px;
         width: 296px;
-        // 4 items * 30 + 3 separators * 6 + 2 border, +30 while "Restart as
-        // administrator" is shown (hidden once running elevated).
-        height: 140px + (root.is-admin ? 0px : 30px);
+        // 4 items * 30 + 3 separators * 6 + 2 border = 140 with "Restart as
+        // administrator" shown; hidden once running elevated -> 110.
+        height: 110px + (root.is-admin ? 0px : 30px);
         recent-files: [];
         items: root.items-tools;
         open-sub <=> root.open-sub;
@@ -900,9 +900,9 @@ export component MenuDropOverlay inherits Rectangle {
         x: root.menu-x;
         y: 0px;
         width: 253px;
-        // 5 items * 30 + 1 separator * 6 + 2 border, +30 while "Register..."
-        // is shown (hidden once licensed).
-        height: 158px + (root.is-licensed ? 0px : 30px);
+        // 5 items * 30 + 1 separator * 6 + 2 border = 158 with "Register..."
+        // shown; hidden once licensed -> 128.
+        height: 128px + (root.is-licensed ? 0px : 30px);
         recent-files: [];
         items: root.items-help;
         open-sub <=> root.open-sub;

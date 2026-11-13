@@ -42,6 +42,10 @@ pub struct PaletteEntry {
     /// Dispatch key for the insert action (`None` for separators/submenus).
     pub action_id: Option<&'static str>,
     pub children: &'static [PaletteEntry],
+    /// C# designer `Size.Width` of the dropdown's children — WinForms
+    /// auto-sizes `ToolStripDropDownMenu` to the widest item, and the
+    /// designer width is the measured content width. 0 => estimate.
+    pub popup_w: i32,
 }
 
 const EMPTY: &[PaletteEntry] = &[];
@@ -54,6 +58,7 @@ const fn sep() -> PaletteEntry {
         tip: None,
         action_id: None,
         children: EMPTY,
+        popup_w: 0,
     }
 }
 
@@ -65,6 +70,7 @@ const fn cmd(label: &'static str, action_id: &'static str, icon: &'static str) -
         tip: None,
         action_id: Some(action_id),
         children: EMPTY,
+        popup_w: 0,
     }
 }
 
@@ -81,6 +87,7 @@ const fn cmd_tip(
         tip: Some(tip),
         action_id: Some(action_id),
         children: EMPTY,
+        popup_w: 0,
     }
 }
 
@@ -89,6 +96,7 @@ const fn menu_tip(
     icon: &'static str,
     tip: &'static str,
     children: &'static [PaletteEntry],
+    popup_w: i32,
 ) -> PaletteEntry {
     PaletteEntry {
         kind: EntryKind::Submenu,
@@ -97,6 +105,7 @@ const fn menu_tip(
         tip: Some(tip),
         action_id: None,
         children,
+        popup_w,
     }
 }
 
@@ -394,42 +403,49 @@ pub fn view_insert_spec() -> &'static [PaletteEntry] {
             "main_delayToolStripDropDownButton2",
             "Delay commands...",
             DELAY_COMMANDS,
+            442,
         ),
         menu_tip(
             "File commands",
             "main_fileToolStripDropDownButton2",
             "File commands...",
             FILE_COMMANDS,
+            358,
         ),
         menu_tip(
             "Window commands",
             "main_windowTtoolStripDropDownButton2",
             "\"Windows' commands...",
             WINDOW_COMMANDS,
+            376,
         ),
         menu_tip(
             "Clipboard commands",
             "main_clipboardToolStripDropDownButton2",
             "\"Clipboard\" command...",
             CLIPBOARD_COMMANDS,
+            414,
         ),
         menu_tip(
             "\"Type text\" commands",
             "main_typeTextToolStripDropDownButton2",
             "\"Type text\" command...",
             TYPETEXT_COMMANDS,
+            417,
         ),
         menu_tip(
             "Pixel commands",
             "main_pixelCommandsToolStripButton1",
             "\"Find pixel by color\" command...",
             PIXEL_COMMANDS,
+            367,
         ),
         menu_tip(
             "Image commands",
             "main_findImageToolStripButton",
             "\"Find image on the screen\" command",
             IMAGE_COMMANDS,
+            408,
         ),
         sep(),
         cmd_tip(
@@ -474,12 +490,14 @@ pub fn view_insert_spec() -> &'static [PaletteEntry] {
             "main_ifToolStripDropDownButton2",
             "\"IF\" command...",
             IF_STATEMENTS,
+            529,
         ),
         menu_tip(
             "\"REPEAT X TIMES\" statements",
             "main_repeatToolStripDropDownButton3",
             "\"REPEAT X TIMES\" command...",
             REPEAT_STATEMENTS,
+            324,
         ),
         sep(),
         cmd_tip(
@@ -499,6 +517,7 @@ pub fn view_insert_spec() -> &'static [PaletteEntry] {
             "main_pauseBreakToolStripDropDownButton2",
             "PAUSE/BREAK commands",
             PAUSE_BREAK,
+            200,
         ),
         cmd_tip(
             "COMMENT...",
