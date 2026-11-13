@@ -218,6 +218,9 @@ fn sync_settings(ctx: &ShellCtx) {
 /// Post-dialog bookkeeping shared by every edit outcome: mirror the
 /// collection into the recorder and request a window refresh.
 fn post_dialog(ctx: &ShellCtx) {
+    // `WinApi.ShowMacroRecorder` on `FormClosing` — any edit-dialog
+    // close restores a main window hidden by F3 or a capture picker.
+    ctx.recorder.set_dialog_main_hidden(false);
     sync_recorder_collection(&ctx.state, &ctx.recorder);
     sync_settings(ctx);
     ctx.refresh.set(true);
@@ -584,12 +587,12 @@ fn edit1_hooks(ctx: &ShellCtx) -> EditDialogHooks {
     EditDialogHooks {
         notify: Some(Rc::new(|req| notify_request(&req))),
         hide_recorder: {
-            let weak = ctx.window.clone();
-            Some(Rc::new(move || {
-                if let Some(win) = weak.upgrade() {
-                    let _ = win.hide();
-                }
-            }))
+            let recorder = ctx.recorder.clone();
+            Some(Rc::new(move || recorder.set_dialog_main_hidden(true)))
+        },
+        set_main_hidden: {
+            let recorder = ctx.recorder.clone();
+            Some(Rc::new(move |hidden| recorder.set_dialog_main_hidden(hidden)))
         },
     }
 }
@@ -747,6 +750,7 @@ fn attach_ok_cancel<C>(
     let hooks = EditDialogHooks {
         notify: notify.clone(),
         hide_recorder: None,
+        set_main_hidden: None,
     };
     form.on_ok_cb(move || {
         let Some(f) = weak.upgrade() else {

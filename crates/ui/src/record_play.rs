@@ -371,6 +371,12 @@ pub(crate) struct Inner {
     plays_before_playback: Mutex<Option<i32>>,
     /// C# `IsVisible` — the main window hides during record/play.
     main_window_visible: AtomicBool,
+    /// `WinApi.HideMacroRecorder` — makes the main window transparent +
+    /// click-through while a capture picker (SelectorUtils, mouse F3)
+    /// is active; `ShowMacroRecorder` restores on dialog close. Kept
+    /// separate from `main_window_visible` so record/play state is not
+    /// clobbered; `main_window_visible()` ANDs both.
+    dialog_hidden_main: AtomicBool,
     /// `AutoCloseAfterPlayback` for `PlayMode::Current` /
     /// `PlayAllThenRecord` / the startup autoplay.
     close_playback_strip: AtomicBool,
@@ -1406,6 +1412,7 @@ impl RecorderApp {
             playback_start_index: Mutex::new(0),
             plays_before_playback: Mutex::new(None),
             main_window_visible: AtomicBool::new(true),
+            dialog_hidden_main: AtomicBool::new(false),
             close_playback_strip: AtomicBool::new(false),
             autoplay_playback_armed: AtomicBool::new(false),
             launched_with_args: AtomicBool::new(false),
@@ -1494,9 +1501,11 @@ impl RecorderApp {
         lock(&self.inner.status).clone()
     }
 
-    /// C# `IsVisible` — false while recording or playing.
+    /// C# `IsVisible` — false while recording, playing, or while a
+    /// capture picker holds the `HideMacroRecorder` state.
     pub fn main_window_visible(&self) -> bool {
         self.inner.main_window_visible.load(Ordering::SeqCst)
+            && !self.inner.dialog_hidden_main.load(Ordering::SeqCst)
     }
 
     /// `UnregisterHotKeys()` — drops every registered hotkey. Public for
@@ -1540,6 +1549,14 @@ impl RecorderApp {
         self.inner
             .main_window_visible
             .store(visible, Ordering::SeqCst);
+    }
+
+    /// `WinApi.HideMacroRecorder`/`ShowMacroRecorder` — toggles the
+    /// dialog-capture hide independent of record/play visibility.
+    pub fn set_dialog_main_hidden(&self, hidden: bool) {
+        self.inner
+            .dialog_hidden_main
+            .store(hidden, Ordering::SeqCst);
     }
 
     /// Whether the record strip should be shown: recording && !SpyMode.
@@ -2198,6 +2215,22 @@ mod tests {
         assert_eq!(app.settings().number_of_playbacks, 1);
         app.playback_strip_close();
         assert_eq!(app.settings().number_of_playbacks, 3);
+    }
+
+    #[test]
+    fn dialog_hidden_main_composes_with_playback_visibility() {
+        let (app, _host) = test_app();
+        assert!(app.main_window_visible());
+        // `HideMacroRecorder` hides without touching record/play state.
+        app.set_dialog_main_hidden(true);
+        assert!(!app.main_window_visible());
+        app.set_dialog_main_hidden(false);
+        assert!(app.main_window_visible());
+        // And it does not mask an active playback hide either way.
+        app.set_main_window_visible(false);
+        app.set_dialog_main_hidden(true);
+        app.set_dialog_main_hidden(false);
+        assert!(!app.main_window_visible());
     }
 
     #[test]

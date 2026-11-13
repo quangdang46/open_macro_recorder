@@ -127,7 +127,13 @@ pub struct EditDialogHooks {
     /// link texts, with their C# captions/icons.
     pub notify: Option<Rc<dyn Fn(NotifyRequest)>>,
     /// `WinApi.HideMacroRecorder(owner.Handle)` — the mouse dialog's F3.
+    /// `true` hides until the dialog closes (`ShowMacroRecorder` on
+    /// `FormClosing`).
     pub hide_recorder: Option<Rc<dyn Fn()>>,
+    /// `HideMacroRecorder`/`ShowMacroRecorder` pair for the
+    /// `SelectorUtils` capture pickers — `true` while the picker is
+    /// open, `false` on every close path.
+    pub set_main_hidden: Option<Rc<dyn Fn(bool)>>,
 }
 
 /// WinForms NumericUpDown can never hold invalid text; the free-text

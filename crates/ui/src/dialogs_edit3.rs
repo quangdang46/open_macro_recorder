@@ -67,6 +67,24 @@ use crate::{
     EditIfPixelFoundForm, ImageOverlayForm,
 };
 
+/// `SelectorUtils` `parent.Hide()`/`parent.Show()` — hides the calling
+/// edit form while a capture picker owns the screen. `show()`/`hide()`
+/// are generated per-component inherent methods, so this stays a macro.
+macro_rules! dialog_hide_setter {
+    ($f:expr) => {{
+        let weak_d = $f.as_weak();
+        Some(Rc::new(move |hidden: bool| {
+            if let Some(f) = weak_d.upgrade() {
+                if hidden {
+                    let _ = f.hide();
+                } else {
+                    let _ = f.show();
+                }
+            }
+        }) as Rc<dyn Fn(bool)>)
+    }};
+}
+
 // ---------------------------------------------------------------------------
 // Shared constants (verbatim C# MessageBox texts)
 // ---------------------------------------------------------------------------
@@ -1128,8 +1146,19 @@ fn load_pixel_search(cmd: &SharedCommand, prefix: &str) -> Option<PixelSearchDra
 /// is hidden afterwards (the C# `Close()` on F2).
 fn open_color_picker(
     host: &Arc<dyn PlatformHost>,
+    set_main_hidden: Option<Rc<dyn Fn(bool)>>,
+    set_dialog_hidden: Option<Rc<dyn Fn(bool)>>,
     on_pick: impl Fn(CursorPixel) + 'static,
 ) -> Result<(), slint::PlatformError> {
+    // `SelectorUtils.ShowColorPickerForm` — `HideMacroRecorder(owner)`
+    // + `parent.Hide()` while the picker is up; both restore after
+    // `ShowDialog` returns (every close path).
+    if let Some(set) = &set_main_hidden {
+        set(true);
+    }
+    if let Some(set) = &set_dialog_hidden {
+        set(true);
+    }
     let picker = ColorPickerForm::new()?;
     {
         let weak = picker.as_weak();
@@ -1143,20 +1172,36 @@ fn open_color_picker(
     {
         let weak = picker.as_weak();
         let host = host.clone();
+        let set_main_hidden = set_main_hidden.clone();
+        let set_dialog_hidden = set_dialog_hidden.clone();
         picker.on_confirm(move || {
             let Some(f) = weak.upgrade() else {
                 return;
             };
             if let Some(pick) = color_picker_confirm(&f, &*host) {
                 on_pick(pick);
-                let _ = f.hide();
             }
+            if let Some(set) = &set_main_hidden {
+                set(false);
+            }
+            if let Some(set) = &set_dialog_hidden {
+                set(false);
+            }
+            let _ = f.hide();
         });
     }
     {
         // Caption X — C# FormClosing: `PickColor` returns without a pick.
         let weak = picker.as_weak();
+        let set_main_hidden = set_main_hidden.clone();
+        let set_dialog_hidden = set_dialog_hidden.clone();
         picker.on_closed(move || {
+            if let Some(set) = &set_main_hidden {
+                set(false);
+            }
+            if let Some(set) = &set_dialog_hidden {
+                set(false);
+            }
             if let Some(f) = weak.upgrade() {
                 let _ = f.hide();
             }
@@ -1165,11 +1210,20 @@ fn open_color_picker(
     // ColorPickerForm is FixedToolWindow (FormBorderStyle=5) +
     // StartPosition=CenterScreen + TopMost — fixed size, toolwindow
     // chrome, centred on the screen (not the parent).
-    crate::dialog_shell::show_placed(
+    let shown = crate::dialog_shell::show_placed(
         &picker,
         true,
         crate::dialog_shell::DialogChromePick::ToolWindow,
-    )
+    );
+    if shown.is_err() {
+        if let Some(set) = &set_main_hidden {
+            set(false);
+        }
+        if let Some(set) = &set_dialog_hidden {
+            set(false);
+        }
+    }
+    shown
 }
 
 /// `SelectorUtils.CaptureRectangle`/`CaptureImage` — ImageOverlayForm
@@ -1178,15 +1232,34 @@ fn open_color_picker(
 /// staying `(0,0,0,0)`.
 fn open_region_overlay(
     host: &Arc<dyn PlatformHost>,
+    set_main_hidden: Option<Rc<dyn Fn(bool)>>,
+    set_dialog_hidden: Option<Rc<dyn Fn(bool)>>,
     on_region: impl Fn(Rect) + 'static,
 ) -> Result<(), slint::PlatformError> {
+    // `SelectorUtils.GetSelectedRectangle` — `HideMacroRecorder(owner)`
+    // + `parent.Hide()` around the overlay `ShowDialog`; `parent.Show()`
+    // + `ShowMacroRecorder` run on every exit path.
+    if let Some(set) = &set_main_hidden {
+        set(true);
+    }
+    if let Some(set) = &set_dialog_hidden {
+        set(true);
+    }
     let overlay = ImageOverlayForm::new()?;
     overlay_set_screen(&overlay, &**host);
     let on_region = Rc::new(on_region);
     {
         let weak = overlay.as_weak();
         let on_region = on_region.clone();
+        let set_main_hidden = set_main_hidden.clone();
+        let set_dialog_hidden = set_dialog_hidden.clone();
         overlay.on_region_selected(move |x, y, w, h| {
+            if let Some(set) = &set_main_hidden {
+                set(false);
+            }
+            if let Some(set) = &set_dialog_hidden {
+                set(false);
+            }
             if let Some(f) = weak.upgrade() {
                 on_region(overlay_rect(x, y, w, h));
                 let _ = f.hide();
@@ -1195,14 +1268,30 @@ fn open_region_overlay(
     }
     {
         let weak = overlay.as_weak();
+        let set_main_hidden = set_main_hidden.clone();
+        let set_dialog_hidden = set_dialog_hidden.clone();
         overlay.on_cancelled(move || {
+            if let Some(set) = &set_main_hidden {
+                set(false);
+            }
+            if let Some(set) = &set_dialog_hidden {
+                set(false);
+            }
             if let Some(f) = weak.upgrade() {
                 on_region(Rect::EMPTY);
                 let _ = f.hide();
             }
         });
     }
-    overlay.show()?;
+    if let Err(e) = overlay.show() {
+        if let Some(set) = &set_main_hidden {
+            set(false);
+        }
+        if let Some(set) = &set_dialog_hidden {
+            set(false);
+        }
+        return Err(e);
+    }
     // C# `ImageOverlayForm` is `ShowDialog` — modal raise while keeping
     // its borderless fullscreen look and taskbar entry.
     crate::strips::install_raised_dialog_chrome(&overlay);
@@ -1254,13 +1343,14 @@ pub fn open_edit_find_pixel(
     {
         let weak = form.as_weak();
         let host = host.clone();
+        let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_pick_color(move || {
             let Some(f) = weak.upgrade() else {
                 return;
             };
             let weak2 = f.as_weak();
             let host2 = host.clone();
-            if let Err(e) = open_color_picker(&host2, move |pick| {
+            if let Err(e) = open_color_picker(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |pick| {
                 if let Some(f) = weak2.upgrade() {
                     let mut d = PixelSearchDraft::from_find_pixel_form(&f);
                     d.apply_f2_pick(pick);
@@ -1292,13 +1382,14 @@ pub fn open_edit_find_pixel(
     {
         let weak = form.as_weak();
         let host = host.clone();
+        let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_capture_rect(move || {
             let Some(f) = weak.upgrade() else {
                 return;
             };
             let weak2 = f.as_weak();
             let host2 = host.clone();
-            if let Err(e) = open_region_overlay(&host2, move |rect| {
+            if let Err(e) = open_region_overlay(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |rect| {
                 if let Some(f) = weak2.upgrade() {
                     let mut d = PixelSearchDraft::default();
                     d.apply_rect_capture(rect);
@@ -1401,13 +1492,14 @@ pub fn open_edit_if_pixel_found(
     {
         let weak = form.as_weak();
         let host = host.clone();
+        let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_pick_color(move || {
             let Some(f) = weak.upgrade() else {
                 return;
             };
             let weak2 = f.as_weak();
             let host2 = host.clone();
-            if let Err(e) = open_color_picker(&host2, move |pick| {
+            if let Err(e) = open_color_picker(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |pick| {
                 if let Some(f) = weak2.upgrade() {
                     let mut d = PixelSearchDraft::from_if_pixel_found_form(&f);
                     d.apply_f2_pick(pick);
@@ -1438,13 +1530,14 @@ pub fn open_edit_if_pixel_found(
     {
         let weak = form.as_weak();
         let host = host.clone();
+        let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_capture_rect(move || {
             let Some(f) = weak.upgrade() else {
                 return;
             };
             let weak2 = f.as_weak();
             let host2 = host.clone();
-            if let Err(e) = open_region_overlay(&host2, move |rect| {
+            if let Err(e) = open_region_overlay(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |rect| {
                 if let Some(f) = weak2.upgrade() {
                     let mut d = PixelSearchDraft::default();
                     d.apply_rect_capture(rect);
@@ -1547,13 +1640,14 @@ pub fn open_edit_if_pixel(
     {
         let weak = form.as_weak();
         let host = host.clone();
+        let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_pick_color(move || {
             let Some(f) = weak.upgrade() else {
                 return;
             };
             let weak2 = f.as_weak();
             let host2 = host.clone();
-            if let Err(e) = open_color_picker(&host2, move |pick| {
+            if let Err(e) = open_color_picker(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |pick| {
                 if let Some(f) = weak2.upgrade() {
                     let mut d = IfPixelColorDraft::from_form(&f);
                     d.apply_color_pick(pick);
@@ -1651,6 +1745,7 @@ pub fn open_edit_find_image(
         let weak = form.as_weak();
         let host = host.clone();
         let image_bytes = Rc::clone(&image_bytes);
+        let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_capture_image(move || {
             let Some(f) = weak.upgrade() else {
                 return;
@@ -1659,7 +1754,7 @@ pub fn open_edit_find_image(
             let image_bytes2 = Rc::clone(&image_bytes);
             let host2 = host.clone();
             let host3 = host.clone();
-            if let Err(e) = open_region_overlay(&host2, move |rect| {
+            if let Err(e) = open_region_overlay(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |rect| {
                 // `SelectorUtils.CaptureImage`: overlay rect -> capture ->
                 // BMP bytes; an empty/cancelled rect yields `None` (the
                 // C# null bitmap -> "No image specified" on OK).
@@ -1676,13 +1771,14 @@ pub fn open_edit_find_image(
     {
         let weak = form.as_weak();
         let host = host.clone();
+        let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_capture_rect(move || {
             let Some(f) = weak.upgrade() else {
                 return;
             };
             let weak2 = f.as_weak();
             let host2 = host.clone();
-            if let Err(e) = open_region_overlay(&host2, move |rect| {
+            if let Err(e) = open_region_overlay(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |rect| {
                 if let Some(f) = weak2.upgrade() {
                     let mut region = ImageRegionFields::default();
                     region.apply_capture(rect);
@@ -1793,6 +1889,7 @@ pub fn open_edit_if_image(
         let weak = form.as_weak();
         let host = host.clone();
         let image_bytes = Rc::clone(&image_bytes);
+        let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_capture_image(move || {
             let Some(f) = weak.upgrade() else {
                 return;
@@ -1801,7 +1898,7 @@ pub fn open_edit_if_image(
             let image_bytes2 = Rc::clone(&image_bytes);
             let host2 = host.clone();
             let host3 = host.clone();
-            if let Err(e) = open_region_overlay(&host2, move |rect| {
+            if let Err(e) = open_region_overlay(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |rect| {
                 let bytes = capture_image_bytes(&*host3, rect);
                 *image_bytes2.borrow_mut() = bytes.clone();
                 if let Some(f) = weak2.upgrade() {
@@ -1815,13 +1912,14 @@ pub fn open_edit_if_image(
     {
         let weak = form.as_weak();
         let host = host.clone();
+        let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_capture_rect(move || {
             let Some(f) = weak.upgrade() else {
                 return;
             };
             let weak2 = f.as_weak();
             let host2 = host.clone();
-            if let Err(e) = open_region_overlay(&host2, move |rect| {
+            if let Err(e) = open_region_overlay(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |rect| {
                 if let Some(f) = weak2.upgrade() {
                     let mut region = ImageRegionFields::default();
                     region.apply_capture(rect);

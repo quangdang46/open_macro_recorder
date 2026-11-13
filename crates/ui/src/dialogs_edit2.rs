@@ -1252,6 +1252,7 @@ impl Edit2DialogHooks {
         EditDialogHooks {
             notify: self.notify.clone(),
             hide_recorder: None,
+            set_main_hidden: None,
         }
     }
 }
