@@ -17,6 +17,7 @@ raw-window-handle.workspace = true
 notify = "8.2.2"
 directories.workspace = true
 chrono.workspace = true
+ab_glyph = "0.2.32"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon.workspace = true

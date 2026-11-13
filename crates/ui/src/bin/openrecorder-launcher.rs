@@ -605,11 +605,8 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                         strip.set_status_text(s.status_text.as_str().into());
                         // C# `StatusText` setter resizes the form to the
                         // AutoSize ToolStrip's content width — same width
-                        // push as `main.rs`'s shell tick.
-                        let (status_w, count_w) =
-                            strips::playback_text_widths(&s.status_text, &s.play_count);
-                        strip.set_status_width(status_w.into());
-                        strip.set_count_width(count_w.into());
+                        // push as `main.rs`'s shell tick. Tail positions
+                        // anchor to the Text element's real width.
                         strip.set_strip_width(
                             strips::playback_strip_width(&s.status_text, &s.play_count).into(),
                         );

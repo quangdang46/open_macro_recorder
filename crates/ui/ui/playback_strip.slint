@@ -38,10 +38,8 @@ export component PlaybackStrip inherits Window {
     // C# `StatusText` setter: `this.Width = toolStrip1.Width` on every
     // status update and the ToolStrip AutoSizes to content — the strip
     // GROWS with the status text. Rust glue computes the px estimate
-    // (`playback_strip_width`/`playback_text_widths` in strips.rs).
+    // (`playback_strip_width` in strips.rs).
     in property <length> strip-width: 345px;
-    in property <length> status-width: 90px;
-    in property <length> count-width: 12px;
     width: root.strip-width;
     height: 31px;
     default-font-size: 11px;
@@ -259,12 +257,14 @@ export component PlaybackStrip inherits Window {
 
     // ---- lblStatus: designer 55x28 but AutoSize=true — C# renders the
     // full status left-aligned (ContentAlignment.MiddleLeft = 16); the
-    // strip width already accounts for it, so `status-width` is the
-    // estimated text width and overflow:clip only guards rounding.
+    // Text auto-sizes like the C# ToolStripLabel.
     status-label := Text {
         x: 250px;
         y: (parent.height - 12px) / 2;
-        width: root.status-width;
+        // No width binding: Slint Text auto-sizes to its content, so the
+        // tail items below anchor to `status-label.width` — pixel-exact
+        // like the C# AutoSize ToolStripLabel (the Rust-side px estimate
+        // only sizes the window itself).
         text: root.status-text;
         color: #202020;
         horizontal-alignment: left;
@@ -272,7 +272,7 @@ export component PlaybackStrip inherits Window {
 
     // toolStripSeparator2 — follows the autosized status in C#.
     sep-5 := Rectangle {
-        x: 258px + root.status-width;
+        x: 258px + status-label.width;
         width: 6px;
         height: parent.height;
         Rectangle {
@@ -285,9 +285,8 @@ export component PlaybackStrip inherits Window {
 
     // ---- lblPlayCount: autosized "-" / "N" / "N of M" --------------------
     count-label := Text {
-        x: 264px + root.status-width;
+        x: 264px + status-label.width;
         y: (parent.height - 12px) / 2;
-        width: root.count-width;
         text: root.play-count;
         color: #202020;
     }

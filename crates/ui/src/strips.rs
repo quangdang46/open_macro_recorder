@@ -93,21 +93,57 @@ pub fn iteration_count_text(iteration: usize, total_playbacks: i32) -> String {
 /// items (separator + play count) are never clipped, they just move
 /// right. Returns the strip width in px for a given status/count text.
 ///
-/// Width estimate: MS Sans Serif 8.25 averages ~6px/lowercase, ~8px for
-/// capitals/digits — close enough for layout; the C# text metrics differ
-/// per font anyway.
+/// Width estimate: the strip labels render in the component's
+/// `default-font-family: "Arial"` at 11px, so measure with the real
+/// Arial advance widths (same trick the C# AutoSize ToolStrip uses with
+/// its own font metrics). Falls back to a per-class heuristic when no
+/// Arial file is readable.
 fn est_text_width(text: &str) -> f32 {
-    text.chars()
-        .map(|c| {
-            if c.is_ascii_uppercase() || c.is_ascii_digit() {
-                8.0
-            } else if c == ' ' {
-                4.0
+    font_text_width(text).unwrap_or_else(|| {
+        text.chars()
+            .map(|c| {
+                if c.is_ascii_uppercase() || c.is_ascii_digit() {
+                    8.0
+                } else if c == ' ' {
+                    4.0
+                } else {
+                    6.0
+                }
+            })
+            .sum()
+    })
+}
+
+fn arial_font() -> Option<&'static ab_glyph::FontVec> {
+    static FONT: std::sync::OnceLock<Option<ab_glyph::FontVec>> =
+        std::sync::OnceLock::new();
+    FONT
+        .get_or_init(|| {
+            let path = if cfg!(windows) {
+                r"C:\Windows\Fonts\arial.ttf"
+            } else if cfg!(target_os = "macos") {
+                "/System/Library/Fonts/Supplemental/Arial.ttf"
             } else {
-                6.0
-            }
+                "/usr/share/fonts/truetype/msttcorefonts/Arial.ttf"
+            };
+            std::fs::read(path)
+                .ok()
+                .and_then(|b| ab_glyph::FontVec::try_from_vec(b).ok())
         })
-        .sum()
+        .as_ref()
+}
+
+fn font_text_width(text: &str) -> Option<f32> {
+    use ab_glyph::{Font, ScaleFont};
+    let font = arial_font()?;
+    // Slint `default-font-size: 11px` = 11px em; `pt_to_px_scale` works
+    // in points at 96dpi, so 8.25pt lands exactly on 11px/em.
+    let scaled = font.as_scaled(font.pt_to_px_scale(8.25)?);
+    let mut w = 0.0f32;
+    for c in text.chars() {
+        w += scaled.h_advance(font.glyph_id(c));
+    }
+    Some(w)
 }
 
 /// Items before `lblStatus` occupy x=0..250 (four 28px buttons, four
@@ -118,16 +154,9 @@ pub fn playback_strip_width(status_text: &str, play_count_text: &str) -> f32 {
     250.0 + est_text_width(status_text) + 8.0 + 6.0 + est_text_width(play_count_text) + 10.0
 }
 
-/// Status/count text widths in px — the Slint layout positions the tail
-/// items from these so they sit right after the autosized label like the
-/// C# ToolStrip does.
-pub fn playback_text_widths(status_text: &str, play_count_text: &str) -> (f32, f32) {
-    (est_text_width(status_text), est_text_width(play_count_text))
-}
-
 #[cfg(test)]
 mod strip_width_tests {
-    use super::{playback_strip_width, playback_text_widths};
+    use super::playback_strip_width;
 
     #[test]
     fn strip_grows_with_status_text() {
@@ -142,22 +171,16 @@ mod strip_width_tests {
     #[test]
     fn canonical_status_near_designer_width() {
         // Designer ClientSize 547 was content-derived; the canonical
-        // hotkey status should land in that neighbourhood.
+        // hotkey status should land in that neighbourhood. The px value
+        // depends on the local Arial metrics (ab_glyph), so assert a
+        // generous band around the ~483px macOS measurement.
         let w = playback_strip_width(
             "Playing... Ctrl+Q to abort, Ctrl+P to pause",
             "1",
         );
-        assert!(w > 500.0 && w < 600.0, "width {w}");
+        assert!(w > 430.0 && w < 600.0, "width {w}");
     }
 
-    #[test]
-    fn text_widths_match_strip_width_terms() {
-        let (sw, cw) = playback_text_widths("Stopped.", "1 of 10");
-        assert_eq!(
-            playback_strip_width("Stopped.", "1 of 10"),
-            250.0 + sw + 8.0 + 6.0 + cw + 10.0
-        );
-    }
 }
 
 // ---------- Strip placement (both forms share the ctor pattern) ----------

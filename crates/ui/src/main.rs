@@ -1010,12 +1010,8 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         // C# `StatusText` setter resizes the form to the
                         // AutoSize ToolStrip's content width — the strip
                         // grows with the status text, tail never clipped.
-                        let (status_w, count_w) = ui::strips::playback_text_widths(
-                            &state.status_text,
-                            &state.play_count,
-                        );
-                        strip.set_status_width(status_w.into());
-                        strip.set_count_width(count_w.into());
+                        // Internal tail positions anchor to the Text
+                        // element's real rendered width in Slint.
                         strip.set_strip_width(
                             ui::strips::playback_strip_width(
                                 &state.status_text,
