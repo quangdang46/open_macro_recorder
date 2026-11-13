@@ -8,9 +8,10 @@ use regex::Regex;
 use windows::core::{BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, SWP_SHOWWINDOW,
-    SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL,
+    EnumWindows, FindWindowW, GetDesktopWindow, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, GWLP_HWNDPARENT, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWMAXIMIZED,
+    SW_SHOWMINIMIZED, SW_SHOWNORMAL,
 };
 
 use crate::command::like;
@@ -29,6 +30,12 @@ struct EnumCtx {
     /// Collect mode: every visible non-empty title.
     titles: Vec<String>,
     found: HWND,
+    /// C# `EnumWindowsProc`/`EnumRegexWindowsProc` exclusions, resolved
+    /// once per enumeration: the `Progman` "Program Manager" window, the
+    /// desktop window, and any window parented to `Shell_TrayWnd`.
+    progman: HWND,
+    desktop: HWND,
+    tray: HWND,
 }
 
 struct TitleMatcher {
@@ -80,6 +87,14 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
+        // C# excludes the Progman window, the desktop window, and windows
+        // whose owner is the taskbar (`GetWindowLong(hWnd, -8) == tray`).
+        if hwnd == ctx.progman || hwnd == ctx.desktop {
+            return BOOL(1);
+        }
+        if GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) == ctx.tray.0 as isize {
+            return BOOL(1);
+        }
         let mut buf = [0u16; 512];
         let len = GetWindowTextW(hwnd, &mut buf);
         if len <= 0 {
@@ -101,9 +116,29 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     BOOL(1)
 }
 
+/// `FindWindow(className, windowText)` helper for the exclusion handles.
+fn find_window_handle(class: &str, name: Option<&str>) -> HWND {
+    let class = HSTRING::from(class);
+    let name = name.map(HSTRING::from);
+    // SAFETY: plain Win32 call; strings outlive the call.
+    unsafe {
+        FindWindowW(
+            PCWSTR(class.as_ptr()),
+            name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr())),
+        )
+        .unwrap_or_default()
+    }
+}
+
 /// Run `EnumWindows` with `ctx`; enumeration errors are ignored like the
 /// C# (the callback return value is the only control flow).
 fn enum_windows(ctx: &mut EnumCtx) {
+    // The C# resolves the exclusion handles inside the callback on every
+    // window; resolving once up front is observationally identical.
+    ctx.progman = find_window_handle("Progman", Some("Program Manager"));
+    // SAFETY: plain Win32 call.
+    ctx.desktop = unsafe { GetDesktopWindow() };
+    ctx.tray = find_window_handle(TRAY_WND_CLASS, None);
     let ptr = ctx as *mut EnumCtx;
     // SAFETY: ctx outlives the call; the callback only touches it.
     unsafe {
@@ -118,6 +153,9 @@ pub fn window_titles() -> Vec<String> {
         matcher: None,
         titles: Vec::new(),
         found: HWND::default(),
+        progman: HWND::default(),
+        desktop: HWND::default(),
+        tray: HWND::default(),
     };
     enum_windows(&mut ctx);
     ctx.titles
@@ -175,9 +213,33 @@ pub fn is_foreground_window_special() -> bool {
     }
 }
 
-/// `WindowTitleExists` — first visible window whose title matches.
+/// `WinApi.WindowExists` — the IF WINDOW EXISTS / WAIT FOR WINDOW path.
+/// Unlike `GetHWndByCaption` (used by Close/Switch/Move window), this
+/// matches against `GetDesktopWindowsTitles` with `Trim()`-equality +
+/// `Like`, and an invalid regex pattern returns `false` outright instead
+/// of degrading to wildcard matching.
 pub fn window_exists(title: &str, treat_as_regex: bool) -> bool {
-    find_window_by_title(title, treat_as_regex).is_some()
+    let regex = if treat_as_regex {
+        match build_case_insensitive_regex(title) {
+            Some(re) => Some(re),
+            None => return false,
+        }
+    } else {
+        None
+    };
+    let mut ctx = EnumCtx {
+        matcher: None,
+        titles: Vec::new(),
+        found: HWND::default(),
+        progman: HWND::default(),
+        desktop: HWND::default(),
+        tray: HWND::default(),
+    };
+    enum_windows(&mut ctx);
+    ctx.titles.iter().any(|item| match &regex {
+        Some(re) => re.is_match(item),
+        None => item.trim() == title.trim() || like(item, title),
+    })
 }
 
 /// `FindWindowByTitle` — `None` when nothing matches.
@@ -186,6 +248,9 @@ pub fn find_window_by_title(title: &str, treat_as_regex: bool) -> Option<HWND> {
         matcher: Some(build_matcher(title, treat_as_regex)),
         titles: Vec::new(),
         found: HWND::default(),
+        progman: HWND::default(),
+        desktop: HWND::default(),
+        tray: HWND::default(),
     };
     enum_windows(&mut ctx);
     if ctx.found.is_invalid() {
