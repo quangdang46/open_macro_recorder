@@ -170,6 +170,9 @@ pub fn build_context_menu() -> Vec<ContextMenuItem> {
             "Ctrl+Down",
             Some("main_moveDownToolStripMenuItem1"),
         ),
+        // Dropping the non-clonable `Find` item leaves TWO consecutive
+        // clonable separators here in the real context menu clone.
+        sep(),
         sep(),
         submenu(
             "Insert",
@@ -334,9 +337,10 @@ mod tests {
         // C# order: Edit selected, Cut/Copy/Paste, Move up/down,
         // Insert submenu, Select all/none, Invert, Delete selected,
         // Bulk delays/X/Y, Calculate duration — 14 leaves + Insert +
-        // 6 separators = 21 entries.
-        assert_eq!(items.len(), 21);
-        assert_eq!(items.iter().filter(|i| i.separator).count(), 6);
+        // 7 separators (the dropped Find item leaves a double sep) =
+        // 22 entries.
+        assert_eq!(items.len(), 22);
+        assert_eq!(items.iter().filter(|i| i.separator).count(), 7);
         assert_eq!(
             labels(&items),
             vec![
@@ -348,6 +352,7 @@ mod tests {
                 "",
                 "Move up",
                 "Move down",
+                "",
                 "",
                 "Insert",
                 "",
@@ -363,7 +368,7 @@ mod tests {
                 "Calculate total duration of the selection...",
             ]
         );
-        assert_eq!(sep_positions(&items), vec![1, 5, 8, 10, 14, 16]);
+        assert_eq!(sep_positions(&items), vec![1, 5, 8, 9, 11, 15, 17]);
     }
 
     #[test]
@@ -488,8 +493,8 @@ mod tests {
     #[test]
     fn menu_height_matches_row_metrics() {
         let items = build_context_menu();
-        // 15 non-separator * 30 + 6 separators * 6 = 450 + 36 = 486.
-        assert_eq!(menu_height_px(&items), 486);
+        // 15 non-separator * 30 + 7 separators * 6 = 450 + 42 = 492.
+        assert_eq!(menu_height_px(&items), 492);
         // A leaf-only subtree sanity check via the Insert node's groups.
         let insert = items.iter().find(|i| i.label == "Insert").unwrap();
         let expected: i32 = insert
@@ -509,8 +514,8 @@ mod tests {
     #[test]
     fn slint_conversion_carries_height_and_children() {
         let (slint_items, height) = slint_menu();
-        assert_eq!(height, 486);
-        assert_eq!(slint_items.len(), 21);
+        assert_eq!(height, 492);
+        assert_eq!(slint_items.len(), 22);
         let insert = slint_items.iter().find(|i| i.label == "Insert").unwrap();
         // Insert popup height covers its 23 clone-spec children.
         assert_eq!(

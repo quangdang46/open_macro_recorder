@@ -89,7 +89,10 @@ impl MacroCommand for RepeatCommand {
         // Resolved once per REPEAT execution, before pushing the state —
         // mirrors the C# assigning RepeatCount inside ProcessCommand.
         if self.prompt_number_repeats {
-            self.repeat_count = ctx.playback.prompt_int(&self.prompt_text, 0) as i64;
+            // C# `PromptForm` NumericUpDown always opens at Value=1 and
+            // `PromptForValue` ignores the dialog result — OK-without-edit
+            // yields 1, not 0.
+            self.repeat_count = ctx.playback.prompt_int(&self.prompt_text, 1) as i64;
         } else if self.clipboard_number_repeats {
             if let Some(text) = ctx.host.clipboard_get_text() {
                 if let Some(v) = parse_integer(&text) {

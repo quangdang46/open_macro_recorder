@@ -44,7 +44,7 @@ pub const TRIAL_COMMAND_LIMIT: usize = 30;
 
 /// C# `MessageBox` text for the trial cap, surfaced on stderr instead.
 pub const TRIAL_LIMIT_MESSAGE: &str =
-    "Only the first 30 commands will be compiled in the trial version.";
+    "Only the first 30 commands will be compiled in the trial version";
 
 /// What [`compile_macro`] did — mirrors the information the C# `Compile`
 /// method surfaces through dialogs.
