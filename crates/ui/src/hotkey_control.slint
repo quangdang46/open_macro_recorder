@@ -11,11 +11,13 @@
 //   display-text   - what the box shows ("None", "Ctrl+Alt+X", "Shift+Invalid key")
 //   hotkey-string  - formatted chord ("None" or "Ctrl+Alt+X"), "None" when invalid/empty
 //
-// `allow-win-modifier`: recorder variant = true (Win/Meta counts as modifier 8),
-// launcher variant = false (Win is ignored, matching HotkeyModifiers without Win).
+// `allow-win-modifier`: the C# `HotkeyControl.HotkeyModifiersNative` maps
+// only Control/Menu/ShiftKey — `Control.ModifierKeys` has no Win bit and
+// vk 91/92 (LWin/RWin) display "None", so EVERY recorder/launcher capture
+// field uses false. Kept as a property only for the demo.
 
 export component HotkeyControl inherits TextInput {
-    in property <bool> allow-win-modifier: true;
+    in property <bool> allow-win-modifier: false;
 
     in-out property <int> vk-code: 0;
     in-out property <int> modifier-flags: 0;
