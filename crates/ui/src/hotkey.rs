@@ -75,76 +75,70 @@ pub fn is_empty(vk_code: i32) -> bool {
     vk_code == 0
 }
 
-/// Display name for a VK code, mirroring `key-name` in `hotkey_control.slint`
-/// and `Keys.ToString()` in WinForms (digits render as "0".."9").
+/// Display name for a VK code — mirrors the xplat reference
+/// `HotkeyBindings.KeyName` (`reference-design/src/MacroRecorder.App/
+/// HotkeyBindings.cs:40-64`), which approximates
+/// `Hotkey.GetStringRepresentation`: `vk <= 0x39` loses its first char
+/// (`Back` -> `"ack"`, `Return` -> `"eturn"`), digits render bare, and
+/// unknown VKs fall back to `"0x{vk:X2}"`.
 pub fn key_name(vk_code: i32) -> String {
     let name = match vk_code {
-        vk::BACK => "Back",
-        vk::TAB => "Tab",
-        vk::RETURN => "Return",
-        vk::SHIFT => "Shift",
-        vk::CONTROL => "Control",
-        vk::MENU => "Menu",
-        vk::PAUSE => "Pause",
-        vk::CAPITAL => "CapsLock",
-        vk::ESCAPE => "Escape",
-        vk::SPACE => "Space",
-        vk::PRIOR => "PageUp",
-        vk::NEXT => "PageDown",
-        vk::END => "End",
-        vk::HOME => "Home",
-        vk::LEFT => "Left",
-        vk::UP => "Up",
-        vk::RIGHT => "Right",
-        vk::DOWN => "Down",
-        vk::SNAPSHOT => "PrintScreen",
-        vk::INSERT => "Insert",
-        vk::DELETE => "Delete",
-        vk::HELP => "Help",
-        vk::LWIN => "LWin",
-        vk::RWIN => "RWin",
-        vk::APPS => "Apps",
-        0x60..=0x69 => return format!("NumPad{}", vk_code - 0x60),
-        0x6A => "NumPad*",
-        0x6B => "NumPad+",
-        0x6D => "NumPad-",
-        0x6E => "NumPad.",
-        0x6F => "NumPad/",
-        0x70..=0x87 => return format!("F{}", vk_code - 0x6F),
-        0x90 => "NumLock",
-        0x91 => "Scroll",
-        0xBA => ";",
-        0xBB => "=",
-        0xBC => ",",
-        0xBD => "-",
-        0xBE => ".",
-        0xBF => "/",
-        0xC0 => "`",
-        0xDB => "[",
-        0xDC => "\\",
-        0xDD => "]",
-        0xDE => "'",
-        0xA0 => "LShift",
-        0xA1 => "RShift",
-        0xA2 => "LCtrl",
-        0xA3 => "RCtrl",
-        0xA4 => "LAlt",
-        0xA5 => "RAlt",
-        0xA6 => "BrowserBack",
-        _ => "",
+        0x70..=0x87 => format!("F{}", vk_code - 0x6F),
+        0x30..=0x39 => format!("D{}", (b'0' + (vk_code - 0x30) as u8) as char),
+        0x41..=0x5A => ((b'A' + (vk_code - 0x41) as u8) as char).to_string(),
+        vk::BACK => "Back".to_string(),
+        vk::TAB => "Tab".to_string(),
+        vk::RETURN => "Return".to_string(),
+        vk::ESCAPE => "Escape".to_string(),
+        vk::SPACE => "Space".to_string(),
+        vk::PRIOR => "PageUp".to_string(),
+        vk::NEXT => "PageDown".to_string(),
+        vk::END => "End".to_string(),
+        vk::HOME => "Home".to_string(),
+        vk::LEFT => "Left".to_string(),
+        vk::UP => "Up".to_string(),
+        vk::RIGHT => "Right".to_string(),
+        vk::DOWN => "Down".to_string(),
+        vk::SNAPSHOT => "PrintScreen".to_string(),
+        vk::INSERT => "Insert".to_string(),
+        vk::DELETE => "Delete".to_string(),
+        0x60 => "NumPad0".to_string(),
+        0x61 => "NumPad1".to_string(),
+        0x62 => "NumPad2".to_string(),
+        0x63 => "NumPad3".to_string(),
+        0x64 => "NumPad4".to_string(),
+        0x65 => "NumPad5".to_string(),
+        0x66 => "NumPad6".to_string(),
+        0x67 => "NumPad7".to_string(),
+        0x68 => "NumPad8".to_string(),
+        0x69 => "NumPad9".to_string(),
+        0x6A => "Multiply".to_string(),
+        0x6B => "Add".to_string(),
+        0x6C => "Separator".to_string(),
+        0x6D => "Subtract".to_string(),
+        0x6E => "Decimal".to_string(),
+        0x6F => "Divide".to_string(),
+        0xBA => "Oem1".to_string(),
+        0xBB => "OemPlus".to_string(),
+        0xBC => "OemComma".to_string(),
+        0xBD => "OemMinus".to_string(),
+        0xBE => "OemPeriod".to_string(),
+        0xBF => "Oem2".to_string(),
+        0xC0 => "Oem3".to_string(),
+        0xDB => "Oem4".to_string(),
+        0xDC => "Oem5".to_string(),
+        0xDD => "Oem6".to_string(),
+        0xDE => "Oem7".to_string(),
+        0xDF => "Oem8".to_string(),
+        0xE2 => "Oem102".to_string(),
+        _ => format!("0x{vk_code:02X}"),
     };
-    if !name.is_empty() {
-        return name.to_string();
+    // `vk <= 0x39 && name.Length > 1` -> `name[1..]` (Substring(1) quirk).
+    if vk_code <= 0x39 && name.chars().count() > 1 {
+        name.chars().skip(1).collect()
+    } else {
+        name
     }
-    if (0x30..=0x39).contains(&vk_code) {
-        // VK '0'..'9' display as the digit itself (Hotkey.GetStringRepresentation
-        // strips the leading 'D' from Keys.D0..D9).
-        return ((b'0' + (vk_code - 0x30) as u8) as char).to_string();
-    }
-    if (0x41..=0x5A).contains(&vk_code) {
-        return ((b'A' + (vk_code - 0x41) as u8) as char).to_string();
-    }
-    "Unknown".to_string()
 }
 
 /// `event.text` (a Slint `Key` name or printable char) -> Windows VK.
