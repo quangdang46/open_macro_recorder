@@ -1735,12 +1735,17 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
 // Prompts (PromptFind / bulk / integer / playback UiRequests)
 // ===========================================================================
 
-/// Show a [`PromptForm`] configured by `spec`; `on_ok` receives the
-/// read-back spec. The form has only an OK button (C# compatibility); closing
-/// via the window chrome is not wired.
+/// Show a [`PromptForm`] configured by `spec`; `on_result` receives the
+/// read-back spec. The form has only an OK button (C# compatibility).
+/// `respond_on_close`: C# playback callers (`SetClipboardCommand`,
+/// `RepeatCommand.PromptForValue`) ignore `ShowDialog`'s result and read
+/// the control values after ANY close — the worker must never be left
+/// waiting, so those callers reply on window-close too. UI callers keep
+/// the `DialogResult.OK`-only semantics (close discards).
 fn show_prompt_form(
     spec: &dialogs_misc::PromptSpec,
-    on_ok: impl Fn(dialogs_misc::PromptSpec) + 'static,
+    respond_on_close: bool,
+    on_result: impl Fn(dialogs_misc::PromptSpec) + 'static,
 ) {
     let form = match PromptForm::new() {
         Ok(f) => f,
@@ -1750,26 +1755,35 @@ fn show_prompt_form(
         }
     };
     dialogs_misc::apply_prompt_spec_to_form(spec, &form);
+    let on_result = std::sync::Arc::new(on_result);
     {
         // Caption X — C# PromptForm has AcceptButton=btnOK and NO
-        // CancelButton: X yields DialogResult.Cancel and callers
-        // discard the value, so dismiss must not fire `on_ok`.
+        // CancelButton: X yields DialogResult.Cancel. Playback callers
+        // still read the values afterwards; UI callers discard.
         let weak = form.as_weak();
-        form.on_dismissed(move || {
-            if let Some(f) = weak.upgrade() {
+        let on_result = on_result.clone();
+        form.window().on_close_requested(move || {
+            let Some(f) = weak.upgrade() else {
+                return slint::CloseRequestResponse::HideWindow;
+            };
+            if respond_on_close {
+                let spec = dialogs_misc::prompt_spec_from_form(&f);
                 let _ = f.hide();
+                on_result(spec);
             }
+            slint::CloseRequestResponse::HideWindow
         });
     }
     {
         let weak = form.as_weak();
+        let on_result = on_result.clone();
         form.on_ok(move || {
             let Some(f) = weak.upgrade() else {
                 return;
             };
             let spec = dialogs_misc::prompt_spec_from_form(&f);
             let _ = f.hide();
-            on_ok(spec);
+            on_result(spec);
         });
     }
     if let Err(e) = show_centered(&form) {
@@ -1780,7 +1794,7 @@ fn show_prompt_form(
 /// `edit.find` — `FindCommand` string prompt -> `AppState::find`.
 fn open_find_prompt(ctx: &ShellCtx) {
     let ctx = ctx.clone();
-    show_prompt_form(&dialogs_misc::PromptSpec::for_find(), move |spec| {
+    show_prompt_form(&dialogs_misc::PromptSpec::for_find(), false, move |spec| {
         ctx.state.borrow_mut().find(&spec.string_result());
         ctx.refresh.set(true);
     });
@@ -1835,7 +1849,7 @@ fn open_integer_prompt(ctx: &ShellCtx, prompt: IntegerPrompt) {
         IntegerPrompt::BulkCoordDelta { is_x } => {
             let spec = dialogs_misc::PromptSpec::for_bulk_coord_delta(is_x);
             let ctx = ctx.clone();
-            show_prompt_form(&spec, move |spec| {
+            show_prompt_form(&spec, false, move |spec| {
                 ctx.state
                     .borrow_mut()
                     .bulk_shift_coords(is_x, spec.int_result());
@@ -1845,7 +1859,7 @@ fn open_integer_prompt(ctx: &ShellCtx, prompt: IntegerPrompt) {
         IntegerPrompt::PlayCount => {
             let spec = dialogs_misc::PromptSpec::for_play_count();
             let ctx2 = ctx.clone();
-            show_prompt_form(&spec, move |spec| {
+            show_prompt_form(&spec, false, move |spec| {
                 let outcome = ctx2.state.borrow_mut().play_x_times(spec.int_result());
                 handle_menu_outcome(&ctx2, outcome, "play.x-times");
             });
@@ -1883,7 +1897,7 @@ pub fn service_ui_request(_ctx: &ShellCtx, req: UiRequest) {
             reply,
         } => {
             let spec = dialogs_misc::PromptSpec::for_playback_string(&text, multiline);
-            show_prompt_form(&spec, move |spec| {
+            show_prompt_form(&spec, true, move |spec| {
                 let _ = reply.send(spec.string_result());
             });
         }
@@ -1893,7 +1907,7 @@ pub fn service_ui_request(_ctx: &ShellCtx, req: UiRequest) {
             reply,
         } => {
             let spec = dialogs_misc::PromptSpec::for_playback_int(&text, default_value);
-            show_prompt_form(&spec, move |spec| {
+            show_prompt_form(&spec, true, move |spec| {
                 let _ = reply.send(spec.int_result());
             });
         }
