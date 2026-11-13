@@ -91,9 +91,13 @@ impl RepeatState {
 
     /// Port of `RepeatCommand.Iterate`: increments the counter, returns true
     /// to loop again; resets the counter and returns false when done.
+    /// `RepeatCount - 1` is unchecked `int` arithmetic in C# — at
+    /// `i32::MIN` it wraps to `i32::MAX` (a practically infinite loop);
+    /// emulate the wrap instead of using i64 math.
     pub fn iterate(&mut self) -> bool {
         self.iteration += 1;
-        if self.iteration > self.repeat_count - 1 {
+        let threshold = (self.repeat_count as i32).wrapping_sub(1) as i64;
+        if self.iteration > threshold {
             self.iteration = 0;
             return false;
         }
@@ -839,6 +843,23 @@ mod tests {
         assert!(like(" foo", "?foo"));
         assert!(like("  abc  ", "abc"));
         assert!(!like("foo", " foo"));
+    }
+
+    #[test]
+    fn repeat_iterate_wraps_threshold_like_csharp_int() {
+        // Normal counts.
+        let mut s = RepeatState::new(0, 3);
+        assert!(s.iterate());
+        assert!(s.iterate());
+        assert!(!s.iterate()); // counter hit 3 > 3-1 -> reset, done
+        assert_eq!(s.iteration, 0);
+        // i32::MIN RepeatCount: C# `RepeatCount - 1` wraps to i32::MAX —
+        // the loop is effectively infinite, NOT a one-shot exit.
+        let mut s = RepeatState::new(0, i32::MIN as i64);
+        for _ in 0..1000 {
+            assert!(s.iterate());
+        }
+        assert_eq!(s.iteration, 1000);
     }
 
     #[test]
