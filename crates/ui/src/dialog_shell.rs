@@ -73,7 +73,8 @@ use crate::edit_flow::{
 };
 use crate::record_play::{PlayMode, RecorderApp, UiRequest};
 use crate::{
-    AboutForm, BulkEditTimeoutsForm, HotkeyBindDialog, LauncherWindow, MainWindow, PromptForm,
+    AboutForm, BulkEditTimeoutsForm, ExceptionForm, HotkeyBindDialog, LauncherWindow, MainWindow,
+    PromptForm,
     SettingsForm,
     TrialForm, UpdateFailForm, UpdateProgressForm, WelcomeForm,
 };
@@ -460,8 +461,15 @@ fn center_dialog_screen_retry<T: ComponentHandle + 'static>(
 
 /// `MessageBox.Show(text)` — modal info box (the C# default icon/button).
 fn notify_user(text: &str) {
+    notify_user_titled(text, "Macro Recorder");
+}
+
+/// `MessageBox.Show(text, title)` — callers that pass an explicit C#
+/// caption (`"Error"` for hotkey conflicts, `"Info"` for Smart-Rec)
+/// use this so the title is verbatim too.
+fn notify_user_titled(text: &str, title: &str) {
     message_dialog()
-        .set_title("Macro Recorder")
+        .set_title(title)
         .set_description(text)
         .show();
 }
@@ -1110,7 +1118,7 @@ fn open_settings_dialog(ctx: &ShellCtx) {
         form.on_smart_rec_info(move || {
             if let Some(f) = weak.upgrade() {
                 let _ = f;
-                notify_user(dialogs_misc::SMART_REC_INFO_TEXT);
+                notify_user_titled(dialogs_misc::SMART_REC_INFO_TEXT, "Info");
             }
         });
     }
@@ -1135,7 +1143,7 @@ fn open_settings_dialog(ctx: &ShellCtx) {
                 }
                 Err(conflict) => {
                     // C# shows conflict.message and keeps the dialog open.
-                    notify_user(&conflict.message);
+                    notify_user_titled(&conflict.message, "Error");
                 }
             }
         });
@@ -1982,6 +1990,55 @@ fn open_integer_prompt(ctx: &ShellCtx, prompt: IntegerPrompt) {
             });
         }
     }
+}
+
+/// C# `Program.Main` catch-all: `new ExceptionForm { ExceptionText =
+/// ex.ToString() }.ShowDialog()` — CenterScreen + taskbar entry. Called
+/// from `main` after a panic escapes `run_ui`; runs its own event loop
+/// until the dialog closes (the C# path then exits the process).
+pub fn show_exception_dialog(text: &str) {
+    let form = match ExceptionForm::new() {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("openrecorder: cannot create exception dialog: {e}");
+            return;
+        }
+    };
+    dialogs_misc::apply_exception_to_form(&form, text);
+    {
+        let weak = form.as_weak();
+        let text = text.to_string();
+        form.on_copy_details(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            let host = openrecorder_engine::create_host();
+            dialogs_misc::exception_copy_details(&*host, &text);
+            f.set_copy_enabled(false);
+        });
+    }
+    {
+        let weak = form.as_weak();
+        form.on_closed(move || {
+            if weak.upgrade().is_some() {
+                let _ = slint::quit_event_loop();
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        form.window().on_close_requested(move || {
+            if weak.upgrade().is_some() {
+                let _ = slint::quit_event_loop();
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+    if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
+        eprintln!("openrecorder: cannot show exception dialog: {e}");
+        return;
+    }
+    slint::run_event_loop();
 }
 
 // ===========================================================================

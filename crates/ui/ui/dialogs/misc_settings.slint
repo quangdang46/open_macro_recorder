@@ -106,10 +106,17 @@ export component SettingsForm inherits Window {
     callback cancel();
 
     // cbAutoPlayShellOpen_CheckedChanged: disabling autoplay also clears and
-    // disables autoclose.
+    // disables autoclose. NOTE the C# quirk: the Enabled flag starts
+    // TRUE after load (CheckedChanged never fires during
+    // SettingsForm_Load) and only tracks user toggles — modelled by
+    // `auto-close-enabled`, seeded true and updated only here.
+    in-out property <bool> auto-close-enabled: true;
     changed auto-play-shell-open => {
         if (!root.auto-play-shell-open) {
             root.auto-close-shell-open = false;
+            root.auto-close-enabled = false;
+        } else {
+            root.auto-close-enabled = true;
         }
     }
     // cbBlockKeyboard_CheckedChanged only toggles cbPauseOnMouse.Enabled —
@@ -192,7 +199,7 @@ export component SettingsForm inherits Window {
             height: 30px;
             text: "Automatically close Macro Recorder after running a macro\nthat was auto-started as described above";
             checked <=> root.auto-close-shell-open;
-            enabled: root.auto-play-shell-open;
+            enabled: root.auto-close-enabled;
         }
         WinCheckBox {
             x: 75px;

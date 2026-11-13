@@ -1137,6 +1137,61 @@ pub fn open_edit_comment(
 }
 
 /// Instantiate, populate and show `EditCSharpForm` — the large
+
+// ---- csFormPosition (registry `csFormPosition` = "W,H" outer size) ------
+
+/// C# `EditCSharpForm_Load/FormClosed` persist the outer `Width,Height`
+/// under `HKCU\Software\OpenMacroRecorder\Macro Recorder\csFormPosition`. The
+/// port keeps the same "W,H" payload in the config dir — the registry
+/// is Windows-only and the JSON settings store has no slot for it.
+fn csharp_form_size_file() -> Option<std::path::PathBuf> {
+    openrecorder_engine::config_dir().map(|d| d.join("csharp_form_size.txt"))
+}
+
+fn load_csharp_form_size() -> Option<(i32, i32)> {
+    let text = std::fs::read_to_string(csharp_form_size_file()?).ok()?;
+    let (w, h) = text.trim().split_once(',')?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+fn save_csharp_form_size(outer_w: i32, outer_h: i32) {
+    let Some(path) = csharp_form_size_file() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, format!("{outer_w},{outer_h}"));
+}
+
+/// Outer (frame-inclusive) size of a Slint window — the value C#
+/// `Control.Width/Height` reports.
+fn window_outer_size(window: &slint::Window) -> (i32, i32) {
+    let inner = window.size();
+    let (ex, ey) = crate::strips::native_frame_extra(window);
+    (
+        inner.width as i32 + ex.round() as i32,
+        inner.height as i32 + ey.round() as i32,
+    )
+}
+
+fn restore_csharp_form_size<T: slint::ComponentHandle>(form: &T) {
+    let Some((w, h)) = load_csharp_form_size() else {
+        return;
+    };
+    let window = form.window();
+    let (ex, ey) = crate::strips::native_frame_extra(window);
+    window.set_size(slint::PhysicalSize::new(
+        (w - ex.round() as i32).max(0) as u32,
+        (h - ey.round() as i32).max(0) as u32,
+    ));
+}
+
+fn persist_csharp_form_size<T: slint::ComponentHandle>(form: &T) {
+    let (w, h) = window_outer_size(form.window());
+    save_csharp_form_size(w, h);
+}
+
 /// sizable `Window` variant with its own `ok`/`cancel` callbacks.
 pub fn open_edit_csharp(
     cmd: SharedCommand,
@@ -1152,6 +1207,8 @@ pub fn open_edit_csharp(
     };
     let form = EditCSharpForm::new()?;
     draft.apply_to_form(&form);
+    // `EditCSharpForm_Load`: restore the persisted outer size.
+    restore_csharp_form_size(&form);
     let session = new_session(on_closed);
     {
         let weak = form.as_weak();
@@ -1164,7 +1221,10 @@ pub fn open_edit_csharp(
             };
             let draft = CSharpDraft::from_form(&f);
             match draft.commit(&cmd) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                Ok(()) => {
+                    persist_csharp_form_size(&f);
+                    finish_dialog(&weak, &session, DialogOutcome::Confirmed);
+                }
                 Err(reject) => notify_reject(&hooks, &reject),
             }
         });
@@ -1173,7 +1233,8 @@ pub fn open_edit_csharp(
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel(move || {
-            if weak.upgrade().is_some() {
+            if let Some(f) = weak.upgrade() {
+                persist_csharp_form_size(&f);
                 finish_dialog(&weak, &session, DialogOutcome::Cancelled);
             }
         });
@@ -1185,7 +1246,8 @@ pub fn open_edit_csharp(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
+            if let Some(f) = weak.upgrade() {
+                persist_csharp_form_size(&f);
                 finish_dialog(&weak, &session, DialogOutcome::Cancelled);
             }
             slint::CloseRequestResponse::HideWindow

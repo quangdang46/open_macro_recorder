@@ -119,7 +119,32 @@ fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     set_dock_icon();
 
-    run_ui(launch, pending)
+    // C# `Program.Main` wraps the whole run in try/catch ->
+    // `ExceptionForm.ShowDialog(ex.ToString())`. `catch_unwind` is the
+    // Rust equivalent for panics escaping the UI loop.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_ui(launch, pending)
+    }));
+    match result {
+        Ok(code) => code,
+        Err(payload) => {
+            let text = panic_text(&payload);
+            ui::dialog_shell::show_exception_dialog(&text);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `ex.ToString()` analogue: panic payload + location, matching the
+/// multi-line detail the C# ExceptionForm displays.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        format!("panic: {s}")
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        format!("panic: {s}")
+    } else {
+        "panic: <non-string payload>".to_string()
+    }
 }
 
 /// `NSApplication.setApplicationIconImage` with the recorder icon —
