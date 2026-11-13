@@ -88,6 +88,10 @@ struct LauncherState {
     playback_state: PlaybackStripState,
     /// Whether the strip window is currently shown.
     playback_strip_shown: bool,
+    /// C# `ShowDialog` modality: while an edit/settings dialog is up the
+    /// owner window cannot be clicked — no New/Delete/Play/Edit/sort/
+    /// checkbox/selection until it closes.
+    dialog_open: bool,
 }
 
 impl LauncherState {
@@ -99,6 +103,7 @@ impl LauncherState {
             view_order: (0..len).collect(),
             sort_col: -1,
             sort_asc: true,
+            dialog_open: false,
             selection: BTreeSet::new(),
             anchor: None,
             last_signature: (len, playing),
@@ -365,6 +370,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let state = Rc::clone(&state);
         window.on_new_hotkey(move || {
             let Some(win) = weak.upgrade() else { return };
+            if state.borrow().dialog_open { return; }
             let index = {
                 let st = state.borrow_mut();
                 // btnNew_Click -> MacroHotkeyCollection.Add + OpenForEditing.
@@ -387,6 +393,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let state = Rc::clone(&state);
         window.on_delete_request(move || {
             let Some(win) = weak.upgrade() else { return };
+            if state.borrow().dialog_open { return; }
             delete_selected(&state, &win);
         });
     }
@@ -396,6 +403,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             // btnPlay_Click -> SelectedItems[0].Replay — first selected
             // row in VIEW order.
             let st = state.borrow();
+            if st.dialog_open { return; }
             let Some(&entry_idx) = st.view_order.iter().find(|idx| st.selection.contains(idx))
             else {
                 return;
@@ -405,13 +413,18 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     }
     {
         let state = Rc::clone(&state);
-        window.on_settings_request(move || open_settings_dialog(&state));
+        window.on_settings_request(move || {
+            if !state.borrow().dialog_open {
+                open_settings_dialog(&state);
+            }
+        });
     }
     {
         let weak = window.as_weak();
         let state = Rc::clone(&state);
         window.on_selection_changed(move |row, ctrl, shift| {
             let Some(win) = weak.upgrade() else { return };
+            if state.borrow().dialog_open { return; }
             selection_changed(&state, &win, row, ctrl, shift);
         });
     }
@@ -419,6 +432,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let state = Rc::clone(&state);
         window.on_row_toggled(move |row, enabled| {
             let st = state.borrow_mut();
+            if st.dialog_open { return; }
             if let Some(&idx) = st.view_order.get(row.max(0) as usize) {
                 st.runtime.set_enabled(idx, enabled);
             }
@@ -429,6 +443,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let weak_win = window.as_weak();
         window.on_edit_requested(move |row| {
             let st = state.borrow();
+            if st.dialog_open { return; }
             // `lstHotKeys_DoubleClick` opens `SelectedItems[0]` — the
             // first selected item in VIEW order, not necessarily the
             // clicked row under a multi-selection.
@@ -448,6 +463,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let state = Rc::clone(&state);
         window.on_sort_requested(move |col| {
             let Some(win) = weak.upgrade() else { return };
+            if state.borrow().dialog_open { return; }
             let mut st = state.borrow_mut();
             // lstHotKeys_ColumnClick -> ListViewSorter + Sort().
             (st.sort_col, st.sort_asc) = next_sort(st.sort_col, st.sort_asc, col);
@@ -775,6 +791,7 @@ fn open_edit_dialog(
     // `MacroHotkey.OpenForEditing`: `UnregisterAllHotkeys()` before
     // `ShowDialog`, `RegisterAllHotkeys()` after — hotkeys must not fire
     // while the edit dialog is open.
+    state.borrow_mut().dialog_open = true;
     state.borrow().runtime.unregister_all();
 
     {
@@ -788,6 +805,7 @@ fn open_edit_dialog(
             match commit_edit(&runtime, index, &draft) {
                 Ok(()) => {
                     let _ = form.hide();
+                    state.borrow_mut().dialog_open = false;
                     runtime.register_all();
                     // `MacroHotkey.OpenForEditing` OK path calls
                     // `FormatListItem(item)` unconditionally — the row
@@ -837,6 +855,7 @@ fn open_edit_dialog(
             if let Some(form) = weak.upgrade() {
                 let _ = form.hide();
             }
+            state.borrow_mut().dialog_open = false;
             state.borrow().runtime.register_all();
             cancel_new_entry(&state, index, is_new, &window_weak);
         });
@@ -846,6 +865,7 @@ fn open_edit_dialog(
         let state = Rc::clone(state);
         let window_weak = window_weak.clone();
         form.window().on_close_requested(move || {
+            state.borrow_mut().dialog_open = false;
             state.borrow().runtime.register_all();
             cancel_new_entry(&state, index, is_new, &window_weak);
             slint::CloseRequestResponse::HideWindow
@@ -876,7 +896,11 @@ fn open_edit_dialog(
             openrecorder_ui::dialog_shell::center_dialog(&form);
             strips::install_fixed_dialog_chrome(&form);
         }
-        Err(e) => eprintln!("openrecorder-launcher: cannot show edit dialog: {e}"),
+        Err(e) => {
+            eprintln!("openrecorder-launcher: cannot show edit dialog: {e}");
+            state.borrow_mut().dialog_open = false;
+            state.borrow().runtime.register_all();
+        }
     }
 }
 
@@ -903,10 +927,12 @@ fn cancel_new_entry(
 
 /// `toolStripButton1_Click` -> `SettingsForm.ShowDialog`.
 fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
+    state.borrow_mut().dialog_open = true;
     let form = match LauncherSettingsForm::new() {
         Ok(f) => f,
         Err(e) => {
             eprintln!("openrecorder-launcher: cannot create settings dialog: {e}");
+            state.borrow_mut().dialog_open = false;
             return;
         }
     };
@@ -924,14 +950,25 @@ fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
                 eprintln!("openrecorder-launcher: cannot save settings: {e}");
             }
             let _ = form.hide();
+            state.borrow_mut().dialog_open = false;
         });
     }
     {
         let weak = form.as_weak();
+        let state = Rc::clone(state);
         form.on_cancel(move || {
             if let Some(form) = weak.upgrade() {
                 let _ = form.hide();
             }
+            state.borrow_mut().dialog_open = false;
+        });
+    }
+    {
+        let weak = form.as_weak();
+        let state = Rc::clone(state);
+        form.window().on_close_requested(move || {
+            state.borrow_mut().dialog_open = false;
+            slint::CloseRequestResponse::HideWindow
         });
     }
     match form.show() {
@@ -939,6 +976,9 @@ fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
             openrecorder_ui::dialog_shell::center_dialog(&form);
             strips::install_fixed_dialog_chrome(&form);
         }
-        Err(e) => eprintln!("openrecorder-launcher: cannot show settings dialog: {e}"),
+        Err(e) => {
+            eprintln!("openrecorder-launcher: cannot show settings dialog: {e}");
+            state.borrow_mut().dialog_open = false;
+        }
     }
 }
