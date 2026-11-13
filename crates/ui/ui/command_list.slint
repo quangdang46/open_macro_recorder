@@ -102,10 +102,11 @@ export component CommandList inherits Rectangle {
     private property <length> content-h: root.rows.length * root.row-h;
     private property <length> view-h: flick.height;
     private property <length> max-scroll: max(root.content-h - root.view-h, 0px);
-    private property <length> track-h: root.view-h - 4px;
+    private property <length> arrow-h: 17px;   // Win32 scrollbar arrow button
     private property <length> thumb-h: max(
         root.view-h * root.view-h / max(root.content-h, root.view-h), 24px);
-    private property <length> thumb-range: max(root.track-h - root.thumb-h, 0px);
+    private property <length> thumb-range: max(
+        root.view-h - root.arrow-h * 2 - root.thumb-h, 0px);
     private property <length> thumb-y: root.thumb-range == 0px ? 0px :
         (-flick.content-y / root.max-scroll) * root.thumb-range;
 
@@ -387,7 +388,9 @@ export component CommandList inherits Rectangle {
     }
 
     // --------------------- vertical scrollbar ---------------------------
-    // WinForms-style 17px track; thumb shown only when content overflows.
+    // WinForms ListView scrollbar: 17px-wide track with up/down arrow
+    // buttons (~17px each) and a draggable thumb between them; clicking
+    // the track pages. Thumb shown only when content overflows.
     if root.content-h > root.view-h : scroll-track := Rectangle {
         x: root.list-w;
         y: root.header-h;
@@ -395,10 +398,43 @@ export component CommandList inherits Rectangle {
         height: root.view-h;
         background: #f0f0f0;
 
-        thumb := Rectangle {
+        // Track page zones — declared before the thumb so the thumb
+        // stays on top; zero height when the thumb is against that end.
+        page-up := TouchArea {
+            x: 0px;
+            y: root.arrow-h;
             width: parent.width;
+            height: max(root.thumb-y, 0px);
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    flick.content-y = min(
+                        flick.content-y + (root.view-h - root.row-h), 0px);
+                }
+            }
+        }
+        page-down := TouchArea {
+            x: 0px;
+            y: root.arrow-h + root.thumb-y + root.thumb-h;
+            width: parent.width;
+            height: max(root.view-h - root.arrow-h * 2
+                        - root.thumb-y - root.thumb-h, 0px);
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    flick.content-y = max(
+                        flick.content-y - (root.view-h - root.row-h),
+                        -root.max-scroll);
+                }
+            }
+        }
+
+        thumb := Rectangle {
+            x: 1px;
+            width: parent.width - 2px;
             height: root.thumb-h;
-            y: root.thumb-y + 2px;
+            y: root.thumb-y + root.arrow-h;
+            border-radius: 2px;
+            border-width: 1px;
+            border-color: #c5c5c5;
             background: thumb-ta.pressed || thumb-ta.has-hover
                 ? #b8b8b8 : #d4d4d4;
 
@@ -419,6 +455,55 @@ export component CommandList inherits Rectangle {
                                                    root.max-scroll);
                         }
                     }
+                }
+            }
+        }
+
+        // Arrow buttons — Win32 scrollbar line-scroll (one row).
+        scroll-up := Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: root.arrow-h;
+            background: up-ta.has-hover ? #dcdcdc : #f0f0f0;
+            border-width: 0px;
+            border-color: transparent;
+
+            Text {
+                width: 100%;
+                height: 100%;
+                text: "▲";
+                color: #404040;
+                font-size: 8px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            up-ta := TouchArea {
+                clicked => {
+                    flick.content-y = min(flick.content-y + root.row-h, 0px);
+                }
+            }
+        }
+        scroll-down := Rectangle {
+            x: 0px;
+            y: parent.height - root.arrow-h;
+            width: parent.width;
+            height: root.arrow-h;
+            background: down-ta.has-hover ? #dcdcdc : #f0f0f0;
+
+            Text {
+                width: 100%;
+                height: 100%;
+                text: "▼";
+                color: #404040;
+                font-size: 8px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            down-ta := TouchArea {
+                clicked => {
+                    flick.content-y = max(flick.content-y - root.row-h,
+                                          -root.max-scroll);
                 }
             }
         }

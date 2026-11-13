@@ -249,10 +249,11 @@ export component LauncherWindow inherits Window {
             private property <length> content-h: root.rows.length * listview.row-h;
             private property <length> view-h: flick.height;
             private property <length> max-scroll: max(listview.content-h - listview.view-h, 0px);
-            private property <length> track-h: listview.view-h - 4px;
+            private property <length> arrow-h: 17px;
             private property <length> thumb-h: max(
                 listview.view-h * listview.view-h / max(listview.content-h, listview.view-h), 24px);
-            private property <length> thumb-range: max(listview.track-h - listview.thumb-h, 0px);
+            private property <length> thumb-range: max(
+                listview.view-h - listview.arrow-h * 2 - listview.thumb-h, 0px);
             private property <length> thumb-y: listview.thumb-range == 0px ? 0px :
                 (-flick.content-y / listview.max-scroll) * listview.thumb-range;
             private property <length> drag-start-y: 0px;
@@ -422,6 +423,7 @@ export component LauncherWindow inherits Window {
             }
 
             // ---- vertical scrollbar (same pattern as command_list) ---------
+            // Win32 scrollbar: arrow buttons + draggable thumb + track paging.
             if listview.content-h > listview.view-h : scroll-track := Rectangle {
                 x: listview.list-w;
                 y: listview.header-h;
@@ -429,10 +431,41 @@ export component LauncherWindow inherits Window {
                 height: listview.view-h;
                 background: #f0f0f0;
 
-                thumb := Rectangle {
+                page-up := TouchArea {
+                    x: 0px;
+                    y: listview.arrow-h;
                     width: parent.width;
+                    height: max(listview.thumb-y, 0px);
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            flick.content-y = min(
+                                flick.content-y + (listview.view-h - listview.row-h), 0px);
+                        }
+                    }
+                }
+                page-down := TouchArea {
+                    x: 0px;
+                    y: listview.arrow-h + listview.thumb-y + listview.thumb-h;
+                    width: parent.width;
+                    height: max(listview.view-h - listview.arrow-h * 2
+                                - listview.thumb-y - listview.thumb-h, 0px);
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down) {
+                            flick.content-y = max(
+                                flick.content-y - (listview.view-h - listview.row-h),
+                                -listview.max-scroll);
+                        }
+                    }
+                }
+
+                thumb := Rectangle {
+                    x: 1px;
+                    width: parent.width - 2px;
                     height: listview.thumb-h;
-                    y: listview.thumb-y + 2px;
+                    y: listview.thumb-y + listview.arrow-h;
+                    border-radius: 2px;
+                    border-width: 1px;
+                    border-color: #c5c5c5;
                     background: thumb-ta.pressed || thumb-ta.has-hover
                         ? #b8b8b8 : #d4d4d4;
 
@@ -453,6 +486,52 @@ export component LauncherWindow inherits Window {
                                                            listview.max-scroll);
                                 }
                             }
+                        }
+                    }
+                }
+
+                scroll-up := Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: listview.arrow-h;
+                    background: up-ta.has-hover ? #dcdcdc : #f0f0f0;
+
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "▲";
+                        color: #404040;
+                        font-size: 8px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    up-ta := TouchArea {
+                        clicked => {
+                            flick.content-y = min(flick.content-y + listview.row-h, 0px);
+                        }
+                    }
+                }
+                scroll-down := Rectangle {
+                    x: 0px;
+                    y: parent.height - listview.arrow-h;
+                    width: parent.width;
+                    height: listview.arrow-h;
+                    background: down-ta.has-hover ? #dcdcdc : #f0f0f0;
+
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "▼";
+                        color: #404040;
+                        font-size: 8px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    down-ta := TouchArea {
+                        clicked => {
+                            flick.content-y = max(flick.content-y - listview.row-h,
+                                                  -listview.max-scroll);
                         }
                     }
                 }
