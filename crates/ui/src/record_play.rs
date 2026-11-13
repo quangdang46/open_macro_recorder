@@ -456,8 +456,10 @@ impl Inner {
     /// `hotkey_warning` (the C# shows a message box).
     fn register_hotkey(&self, vk: i32, mods: HotkeyModifiers, name: &str, action: HotkeyAction) {
         // C# `MainForm.RegisterHotKeys` skips `KeyCode == 0` outright —
-        // an empty hotkey is "not bound", not a registration failure.
-        if vk <= 0 {
+        // an empty hotkey is "not bound", not a registration failure. A
+        // negative VK is NOT skipped: it reaches `RegisterHotKey`, fails,
+        // and warns like any other unregistrable chord.
+        if vk == 0 {
             return;
         }
         // C# `if (!_hkX.Registered ...)`: an already-armed hotkey is
