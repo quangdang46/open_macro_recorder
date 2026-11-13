@@ -40,7 +40,11 @@ export component PlaybackStrip inherits Window {
     // GROWS with the status text. Rust glue computes the px estimate
     // (`playback_strip_width` in strips.rs).
     in property <length> strip-width: 345px;
-    width: root.strip-width;
+    // Autosize like C# `Width = toolStrip1.Width`: measure the real
+    // rendered text widths instead of the Rust-side font estimate —
+    // count-label's right edge is 264 + status.width + count.width,
+    // plus ~10px trailing item margin.
+    width: 277px + status-label.width + count-label.width;
     height: 31px;
     default-font-size: 11px;
     default-font-family: "Tahoma";
@@ -288,7 +292,7 @@ export component PlaybackStrip inherits Window {
 
     // ---- lblPlayCount: autosized "-" / "N" / "N of M" --------------------
     count-label := Text {
-        x: 264px + status-label.width;
+        x: 267px + status-label.width;
         y: (parent.height - 12px) / 2;
         text: root.play-count;
         color: #000000;
