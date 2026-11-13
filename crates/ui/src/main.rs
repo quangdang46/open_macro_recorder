@@ -194,7 +194,16 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             // C# `LoadFile` returns silently on a missing file.
             FileOutcome::Loaded { .. } | FileOutcome::NotFound => {}
             FileOutcome::ParseError(e) => {
-                eprintln!("openrecorder: cannot parse {file}: {e}");
+                // C# `LoadFile` throws out of `MainForm_Load` into
+                // `Program.Main`'s catch -> modal `ExceptionForm` ->
+                // process exits. (Ordering note: C# reaches this only
+                // after the trial gate; the port parses early because
+                // the autoplay decision needs the collection, so the
+                // exception dialog precedes TrialForm here.)
+                dialog_shell::show_exception_dialog(&format!(
+                    "System.Exception: {e}"
+                ));
+                return ExitCode::FAILURE;
             }
         }
     }
@@ -321,6 +330,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     let autoplay_launched = launch.autoplay && !state.borrow().collection().is_empty();
 
     let refresh = Rc::new(Cell::new(true));
+    let rows_sync = Rc::new(RefCell::new(RowsSync::default()));
 
     // Dialog context shared by every shell closure — see
     // `dialog_shell.rs` for the full `MenuOutcome` dispatch.
@@ -669,6 +679,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let state = Rc::clone(&state);
         let recorder = recorder.clone();
         let refresh = Rc::clone(&refresh);
+        let rows_sync = Rc::clone(&rows_sync);
         let weak = window.as_weak();
         let ctx = ctx.clone();
         let autoclose = launch.autoclose;
@@ -1043,7 +1054,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             }
 
             if refresh.replace(false) {
-                refresh_window(&win, &state.borrow());
+                refresh_window(&win, &state.borrow(), &rows_sync);
             }
         });
         tick
@@ -1068,10 +1079,25 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
 // Window refresh (the `main_window.slint` in-property bundle)
 // ---------------------------------------------------------------------------
 
+/// Persistent command-row model. Selection-only refreshes mutate rows in
+/// place via `VecModel::set_row_data` (`Model::row_changed`) instead of
+/// swapping the `ModelRc`: a swap recreates every row delegate, which
+/// would destroy the pressed `TouchArea` and kill an in-flight
+/// press-drag — and selection now applies on mouse-down like WinForms.
+#[derive(Default)]
+struct RowsSync {
+    model: Option<slint::ModelRc<ui::CommandRow>>,
+    rows: Vec<ui::CommandRow>,
+}
+
 /// Push [`AppState::menu_state`] + the command rows into the Slint shell.
 /// Palette rail rows are plain Rust data until the ui-shell bead maps them
 /// onto the generated `PaletteEntry` types — left at defaults here.
-fn refresh_window(window: &ui::MainWindow, state: &AppState) {
+fn refresh_window(
+    window: &ui::MainWindow,
+    state: &AppState,
+    rows_sync: &RefCell<RowsSync>,
+) {
     let ms = state.menu_state();
     window.set_undo_enabled(ms.undo_enabled);
     window.set_redo_enabled(ms.redo_enabled);
@@ -1095,7 +1121,22 @@ fn refresh_window(window: &ui::MainWindow, state: &AppState) {
     )));
     let mut rows = ui::command_list::rows_from_collection(state.collection());
     ui::command_list::apply_selection(&mut rows, state.selection());
-    window.set_command_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+    let mut sync = rows_sync.borrow_mut();
+    match &sync.model {
+        Some(model) if model.row_count() == rows.len() => {
+            for (i, row) in rows.iter().enumerate() {
+                if sync.rows.get(i) != Some(row) {
+                    model.set_row_data(i, row.clone());
+                }
+            }
+        }
+        _ => {
+            let model = slint::ModelRc::new(slint::VecModel::from(rows.clone()));
+            window.set_command_rows(model.clone());
+            sync.model = Some(model);
+        }
+    }
+    sync.rows = rows;
     window.set_command_current_index(state.current_index().map(|i| i as i32).unwrap_or(-1));
 }
 

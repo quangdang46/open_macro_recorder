@@ -1345,9 +1345,14 @@ impl RecorderApp {
     /// recorded input. Panics on OSes without a backend yet (same as
     /// `create_host`).
     pub fn new() -> Self {
+        // C# `MainForm` does not exist while `TrialForm.ShowDialog` is
+        // up — `RegisterHotKeys` runs in `MainForm_Load`, so production
+        // defers arming until the startup gate resolves
+        // (`release_main_window`).
         Self::build(
             Arc::from(create_host()),
             openrecorder_engine::load_settings(),
+            true,
             true,
         )
     }
@@ -1358,7 +1363,7 @@ impl RecorderApp {
     /// Registers the main hotkeys immediately, like `MainForm`'s ctor
     /// calling `RegisterMainHotkeys`.
     pub fn with_host(host: Arc<dyn PlatformHost>, settings: Settings) -> Self {
-        Self::build(host, settings, false)
+        Self::build(host, settings, false, false)
     }
 
     /// Constructor with explicit control over the platform input tap —
@@ -1370,10 +1375,15 @@ impl RecorderApp {
         settings: Settings,
         platform_input_tap: bool,
     ) -> Self {
-        Self::build(host, settings, platform_input_tap)
+        Self::build(host, settings, platform_input_tap, false)
     }
 
-    fn build(host: Arc<dyn PlatformHost>, settings: Settings, use_platform_tap: bool) -> Self {
+    fn build(
+        host: Arc<dyn PlatformHost>,
+        settings: Settings,
+        use_platform_tap: bool,
+        defer_main_hotkeys: bool,
+    ) -> Self {
         let inner = Arc::new(Inner {
             host,
             me: Mutex::new(Weak::new()),
@@ -1424,7 +1434,9 @@ impl RecorderApp {
             state_listener: Mutex::new(None),
         });
         *lock(&inner.me) = Arc::downgrade(&inner);
-        inner.register_main_hotkeys();
+        if !defer_main_hotkeys {
+            inner.register_main_hotkeys();
+        }
         Self { inner }
     }
 

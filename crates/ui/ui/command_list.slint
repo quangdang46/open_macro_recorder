@@ -254,6 +254,18 @@ export component CommandList inherits Rectangle {
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down
                         && ev.button == PointerEventButton.left) {
+                        // WinForms ListView applies selection on mouse-DOWN,
+                        // before ItemDrag: Ctrl toggles, Shift ranges, a
+                        // plain press on an unselected row collapses to it,
+                        // and a plain press on an already-selected row keeps
+                        // the multi-selection (so drags carry it).
+                        if (ev.modifiers.control || ev.modifiers.shift
+                            || !row.selected) {
+                            root.current-index = i;
+                            fs.focus();
+                            root.selection-changed(i, ev.modifiers.control,
+                                                   ev.modifiers.shift);
+                        }
                         // Potential drag start — ItemDrag fires after the
                         // OS drag threshold; we use 4px like WinForms.
                         root.press-row = i;
@@ -265,9 +277,13 @@ export component CommandList inherits Rectangle {
                                && row-ta.pressed
                                && ev.button == PointerEventButton.left) {
                         if (!root.drag-started) {
+                            // WinForms drag threshold = SM_CXDRAG/SM_CYDRAG
+                            // (~4px per axis, leave the drag rect in ANY
+                            // direction), not a Euclidean radius.
                             let dx = row-ta.mouse-x - root.press-x;
                             let dy = row-ta.mouse-y - root.press-y;
-                            if (dx * dx + dy * dy > 16px * 16px) {
+                            if (dx > 4px || dx < -4px
+                                || dy > 4px || dy < -4px) {
                                 root.drag-started = true;
                             }
                         }
@@ -305,8 +321,6 @@ export component CommandList inherits Rectangle {
                         } else {
                             root.current-index = i;
                             fs.focus();
-                            root.selection-changed(i, ev.modifiers.control,
-                                                   ev.modifiers.shift);
                         }
                     } else if (ev.kind == PointerEventKind.cancel) {
                         root.drag-started = false;

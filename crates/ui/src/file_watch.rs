@@ -92,14 +92,12 @@ impl FileWatch {
                     if is_self_write {
                         continue;
                     }
-                    let mut queue = pending_cb
+                    // C# `FileSystemWatcher.Changed` raises one modal
+                    // per event with NO debounce — queue every event.
+                    pending_cb
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    // C# shows one modal per Changed event; collapse
-                    // bursts for the same path into one prompt.
-                    if !queue.contains(&p) {
-                        queue.push(p);
-                    }
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(p);
                 }
             },
         )
@@ -160,15 +158,15 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         assert!(w.take_pending().is_empty(), "self write echoed");
 
-        // External write changes the mtime -> queues once.
+        // External write changes the mtime -> queues (C# raises one
+        // Changed event per notification with no debounce, so a single
+        // write can legitimately produce several prompts).
         std::fs::write(&file, "DELAY : 3\n").unwrap();
         std::thread::sleep(Duration::from_millis(700));
         let pending = w.take_pending();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(
-            pending[0].file_name(),
-            Some(std::ffi::OsStr::new("watch-me.mcr"))
-        );
+        assert!(!pending.is_empty());
+        assert!(pending.iter().all(|p| p
+            == &std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone())));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

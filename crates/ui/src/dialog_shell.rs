@@ -1670,6 +1670,9 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
 /// `Program.Main` shows `TrialForm`/`WelcomeForm` BEFORE `MainForm` —
 /// the main window stays hidden until the gate resolves.
 fn release_main_window(ctx: &ShellCtx) {
+    // C# `MainForm_Load` -> `RegisterHotKeys`: the main hotkeys only arm
+    // once the startup gate has resolved and MainForm is shown.
+    ctx.recorder.register_main_hotkeys_pub();
     ctx.recorder.set_main_window_visible(true);
     ctx.refresh.set(true);
     if let Some(win) = ctx.window.upgrade() {
