@@ -429,7 +429,16 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let weak_win = window.as_weak();
         window.on_edit_requested(move |row| {
             let st = state.borrow();
-            if let Some(&idx) = st.view_order.get(row.max(0) as usize) {
+            // `lstHotKeys_DoubleClick` opens `SelectedItems[0]` — the
+            // first selected item in VIEW order, not necessarily the
+            // clicked row under a multi-selection.
+            let idx = st
+                .view_order
+                .iter()
+                .find(|e| st.selection.contains(e))
+                .copied()
+                .or_else(|| st.view_order.get(row.max(0) as usize).copied());
+            if let Some(idx) = idx {
                 open_edit_dialog(&state, idx, false, weak_win.clone());
             }
         });
@@ -664,12 +673,23 @@ fn selection_changed(
     };
     if shift {
         if let Some(anchor) = st.anchor {
-            let (lo, hi) = if anchor <= idx {
-                (anchor, idx)
-            } else {
-                (idx, anchor)
-            };
-            st.selection = (lo..=hi).collect();
+            // WinForms selects the contiguous VIEW range between the
+            // anchor item and the clicked item — under a sort that is a
+            // position range in `view_order`, not an entry-index range.
+            let anchor_pos = st.view_order.iter().position(|&e| e == anchor);
+            match anchor_pos {
+                Some(ap) => {
+                    let clicked_pos = row.max(0) as usize;
+                    let (lo, hi) = if ap <= clicked_pos {
+                        (ap, clicked_pos)
+                    } else {
+                        (clicked_pos, ap)
+                    };
+                    let hi = hi.min(st.view_order.len().saturating_sub(1));
+                    st.selection = st.view_order[lo..=hi].iter().copied().collect();
+                }
+                None => st.selection = BTreeSet::from([idx]),
+            }
         } else {
             st.selection = BTreeSet::from([idx]);
         }

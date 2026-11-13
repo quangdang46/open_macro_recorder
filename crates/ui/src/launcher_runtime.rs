@@ -59,7 +59,7 @@ use openrecorder_engine::single_instance::{
     SingleInstanceGuard,
 };
 
-use crate::launcher::{rows_from_entries, LauncherStore, MAX_HOTKEYS};
+use crate::launcher::{rows_from_entries, LauncherStore};
 use crate::LauncherRow;
 
 /// Shared runtime state — everything behind `Arc` so hotkey callbacks,
@@ -198,13 +198,9 @@ impl LauncherRuntime {
     }
 
     /// `btnNew_Click` + `MacroHotkeyCollection.Add` — appends a blank
-    /// entry (`Hotkey.Empty`, enabled, empty path). Returns its index, or
-    /// `None` when the 255-entry cap is reached.
+    /// entry (`Hotkey.Empty`, enabled, empty path). Uncapped, like C#.
     pub fn add_entry(&self, entry: crate::launcher::HotkeyEntry) -> Option<usize> {
         let mut store = self.inner.store_lock();
-        if store.entries.len() >= MAX_HOTKEYS {
-            return None;
-        }
         store.entries.push(entry);
         let index = store.entries.len() - 1;
         drop(store);

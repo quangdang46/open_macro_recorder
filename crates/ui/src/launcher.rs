@@ -4,9 +4,9 @@
 //! MacroHotkeyCollection,Settings,Program}.cs`).
 //!
 //! C# compatibility notes:
-//! - Up to 255 assignments (`SaveHotkeysToRegistry` deletes
-//!   `Hotkey1..255` values then writes `Hotkey{n}key|modifier|path|
-//!   enabled` for n = 1..count). [`MAX_HOTKEYS`] keeps that cap.
+//! - Assignments are UNCAPPED (`Add` has no limit; only the registry
+//!   delete loop is bounded at 256 and the write loop emits every
+//!   entry).
 //! - `RegisterAllHotkeys` registers only non-empty, enabled entries;
 //!   `UnregisterAllHotkeys` unregisters everything (used around edit and
 //!   playback — see `launcher_runtime.rs`).
@@ -42,8 +42,9 @@ use openrecorder_engine::settings_store::config_dir;
 use crate::hotkey::hotkey_string;
 use crate::LauncherRow;
 
-/// C# writes at most `Hotkey1`..`Hotkey255` (the delete loop runs
-/// `num = 1; num < 256`).
+/// C# `SaveHotkeysToRegistry` deletes stale `Hotkey1`..`Hotkey255`
+/// values before writing (the delete loop runs `num < 256`), but
+/// `Add`/load/save have NO entry cap — kept for documentation/tests.
 pub const MAX_HOTKEYS: usize = 255;
 
 const LAUNCHER_FILE: &str = "launcher.json";
@@ -136,8 +137,9 @@ impl Default for LauncherStore {
 
 impl LauncherStore {
     /// Load from the platform path ([`launcher_path`]). Missing file,
-    /// unreadable file or parse error all yield defaults truncated to
-    /// [`MAX_HOTKEYS`] — same fallbacks as `settings_store` loads.
+    /// unreadable file or parse error all yield defaults — same
+    /// fallbacks as `settings_store` loads. `LoadHotkeysFromRegistry`
+    /// has no upper bound, so no truncation.
     pub fn load() -> Self {
         match launcher_path() {
             Some(path) => Self::load_from(&path),
@@ -146,12 +148,10 @@ impl LauncherStore {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let mut store = match fs::read_to_string(path) {
+        match fs::read_to_string(path) {
             Ok(text) => serde_json::from_str::<LauncherStore>(&text).unwrap_or_default(),
             Err(_) => LauncherStore::default(),
-        };
-        store.entries.truncate(MAX_HOTKEYS);
-        store
+        }
     }
 
     /// Write to the platform path, creating the config dir. Returns the
