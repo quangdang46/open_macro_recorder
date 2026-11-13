@@ -170,7 +170,7 @@ export component MenuLeafPanel inherits Rectangle {
                     y: (parent.height - 12px) / 2;
                     text: "✓";
                     color: lit ? #ffffff
-                        : (item.enabled ? #202020 : #a0a0a0);
+                        : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 11px;
                 }
                 Text {
@@ -181,7 +181,7 @@ export component MenuLeafPanel inherits Rectangle {
                     text: item.label;
                     // WinForms dropdown highlight: white on #316ac5.
                     color: lit ? #ffffff
-                        : (item.enabled ? #202020 : #a0a0a0);
+                        : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -269,7 +269,7 @@ export component MenuMidPanel inherits Rectangle {
                     x: 8px;
                     y: (parent.height - 12px) / 2;
                     text: "✓";
-                    color: lit ? #ffffff : (item.enabled ? #202020 : #a0a0a0);
+                    color: lit ? #ffffff : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 11px;
                 }
                 Text {
@@ -280,7 +280,7 @@ export component MenuMidPanel inherits Rectangle {
                         - (has-popup ? 16px : 0px);
                     text: item.label;
                     color: lit ? #ffffff
-                        : (item.enabled ? #202020 : #a0a0a0);
+                        : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -376,7 +376,7 @@ export component MenuRecentPanel inherits Rectangle {
                     y: (parent.height - 12px) / 2;
                     width: parent.width - 34px - 14px;
                     text: f;
-                    color: lit ? #ffffff : #202020;
+                    color: lit ? #ffffff : #000000;
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -418,7 +418,7 @@ export component MenuRecentPanel inherits Rectangle {
                     y: (parent.height - 12px) / 2;
                     width: parent.width - 34px - 14px;
                     text: "Clear recent items";
-                    color: lit ? #ffffff : #202020;
+                    color: lit ? #ffffff : #000000;
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -504,7 +504,7 @@ export component MenuDropPanel inherits Rectangle {
                     x: 8px;
                     y: (parent.height - 12px) / 2;
                     text: "✓";
-                    color: lit ? #ffffff : (item.enabled ? #202020 : #a0a0a0);
+                    color: lit ? #ffffff : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 11px;
                 }
                 Text {
@@ -515,7 +515,7 @@ export component MenuDropPanel inherits Rectangle {
                         - (has-popup ? 16px : 0px);
                     text: item.label;
                     color: lit ? #ffffff
-                        : (item.enabled ? #202020 : #a0a0a0);
+                        : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -667,7 +667,7 @@ export component MenuStrip inherits Rectangle {
                 x: 6px;
                 y: (parent.height - 14px) / 2;
                 text: t;
-                color: lit ? #ffffff : #202020;
+                color: lit ? #ffffff : #000000;
                 font-size: 11px;
             }
 

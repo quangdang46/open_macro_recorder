@@ -134,7 +134,7 @@ export component ContextMenuLeafPanel inherits Rectangle {
                     text: item.label;
                     // WinForms dropdown highlight: white on #316ac5.
                     color: item.enabled
-                        ? (ta.has-hover ? #ffffff : #202020)
+                        ? (ta.has-hover ? #ffffff : #000000)
                         : #a0a0a0;
                     font-size: 11px;
                     overflow: elide;
@@ -223,7 +223,7 @@ export component ContextMenuSubPanel inherits Rectangle {
                         && (ta.has-hover
                             || (item.children.length > 0 && root.open-sub == i))
                         ? #ffffff
-                        : (item.enabled ? #202020 : #a0a0a0);
+                        : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -351,7 +351,7 @@ export component ContextMenuPanel inherits Rectangle {
                         && (ta.has-hover
                             || (item.children.length > 0 && root.open-sub == i))
                         ? #ffffff
-                        : (item.enabled ? #202020 : #a0a0a0);
+                        : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 11px;
                     overflow: elide;
                 }

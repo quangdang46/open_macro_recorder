@@ -53,12 +53,12 @@ export component UpdateFailForm inherits Window {
         wrap: word-wrap;
     }
 
-    // rbCheckPricing (125,100); rbDismiss (125,134,~339x43);
-    // rbEnterSerial (125,193).
+    // rbCheckPricing (125,100,150x17); rbDismiss (125,134,339x43);
+    // rbEnterSerial (125,193,172x17).
     WinRadioML {
         x: 125px;
         y: 100px;
-        width: 170px;
+        width: 150px;
         text: "Check the upgrade pricing";
         checked: root.choice == 0;
         clicked => { root.choice = 0; }
@@ -66,7 +66,7 @@ export component UpdateFailForm inherits Window {
     WinRadioML {
         x: 125px;
         y: 134px;
-        width: 350px;
+        width: 339px;
         height: 43px;
         text: "Dismiss this message and stop checking for updates for some time.\nIt's fine, you can continue using this version.\nWe still love you and will continue providing technical support!";
         checked: root.choice == 1;
@@ -75,7 +75,7 @@ export component UpdateFailForm inherits Window {
     WinRadioML {
         x: 125px;
         y: 193px;
-        width: 190px;
+        width: 172px;
         text: "Enter a new serial if you have it";
         checked: root.choice == 2;
         clicked => { root.choice = 2; }
@@ -137,7 +137,7 @@ export component UpdateFailForm inherits Window {
     Text {
         x: 12px;
         y: 357px;
-        width: 350px;
+        width: 344px;
         text: "PS. And remember, you can always send a note to support@OpenMacroRecorder.com...\nTalk to us, we're friendly people!";
         color: #808080;
         wrap: word-wrap;

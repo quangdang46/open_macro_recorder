@@ -266,7 +266,7 @@ export component PlaybackStrip inherits Window {
         // like the C# AutoSize ToolStripLabel (the Rust-side px estimate
         // only sizes the window itself).
         text: root.status-text;
-        color: #202020;
+        color: #000000;
         horizontal-alignment: left;
     }
 
@@ -288,6 +288,6 @@ export component PlaybackStrip inherits Window {
         x: 264px + status-label.width;
         y: (parent.height - 12px) / 2;
         text: root.play-count;
-        color: #202020;
+        color: #000000;
     }
 }
