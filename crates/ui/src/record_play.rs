@@ -167,6 +167,17 @@ fn lock<'a, T>(mutex: &'a Mutex<T>) -> MutexGuard<'a, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Which tail-trim the C# stop path applies after unhooking — both
+/// `RecordForm` stop paths trim something (`_hkAbort_Pressed` removes the
+/// trailing key event, `tbtnStop_MouseUp` removes trailing mouse clicks).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopTrim {
+    /// `_hkAbort_Pressed` — `RemoveLastKeyEvent` before `StopRecording`.
+    KeyEvent,
+    /// `tbtnStop_MouseUp` — `RemoveLastMouseClicks` before stop.
+    MouseClicks,
+}
+
 /// Which configured hotkey fired — keeps `register_hotkey` callbacks small
 /// and the dispatch table in one place. (The engine registers its own
 /// playback abort/pause hotkeys directly on the host; those never reach
@@ -318,7 +329,7 @@ pub(crate) struct Inner {
     recorder: Mutex<Option<Recorder>>,
     /// Running platform input tap (CGEventTap / LL hooks) feeding the
     /// recorder — installed by `begin_recording`, torn down by
-    /// `finish_recording_inner`/`shutdown`.
+    /// `finish_recording_trimmed`/`shutdown`.
     input_tap: Mutex<Option<InputTapHandle>>,
     /// Whether `begin_recording` installs the platform tap. `true` for
     /// [`RecorderApp::new`] (production); `false` for
@@ -463,8 +474,7 @@ impl Inner {
                 self.notify();
             }
             HotkeyAction::AbortRecording => {
-                self.trim_last_key_event();
-                self.finish_recording_pub();
+                self.finish_recording_abort_pub();
             }
         }
     }
@@ -717,8 +727,12 @@ impl Inner {
         self.play_all_inner();
     }
 
-    fn finish_recording_pub(&self) {
-        self.finish_recording_inner();
+    fn finish_recording_abort_pub(&self) {
+        self.finish_recording_abort();
+    }
+
+    fn finish_recording_trimmed_pub(&self, trim: StopTrim) {
+        self.finish_recording_trimmed(trim);
     }
 
     fn record_start_pub(
@@ -807,14 +821,24 @@ impl Inner {
         RecordStartOutcome::Started
     }
 
-    /// `OnStopRecordClick` / `RecordForm_FormClosing`: stop the recorder,
-    /// merge per `_recordMode`, restore hotkeys and re-show the window.
-    fn finish_recording_inner(&self) {
+    /// `_hkAbort_Pressed` ordering: `UninstallHooks` FIRST, then
+    /// `RemoveLastKeyEvent`, then `StopRecording` — events can no longer
+    /// leak into the collection between the trim and the unhook.
+    fn finish_recording_abort(&self) {
+        self.finish_recording_trimmed(StopTrim::KeyEvent);
+    }
+
+    fn finish_recording_trimmed(&self, trim: StopTrim) {
         // Stop the platform tap FIRST so no more events arrive while the
         // session drains/merges (C# `WinInputHook.Stop` unhooks before the
         // trim). Joining the tap thread also flushes every in-flight feed.
         if let Some(mut tap) = lock(&self.input_tap).take() {
             tap.stop();
+        }
+        // The C# trims AFTER uninstalling the hooks — mirror that order.
+        match trim {
+            StopTrim::KeyEvent => self.trim_last_key_event(),
+            StopTrim::MouseClicks => self.trim_last_mouse_clicks(),
         }
         let recorded = {
             let mut slot = lock(&self.recorder);
@@ -1616,18 +1640,16 @@ impl RecorderApp {
     }
 
     /// Record strip "Stop recording" button — `tbtnStop_MouseUp`:
-    /// `TrimLastMouseClicks` then stop.
+    /// hooks off, `RemoveLastMouseClicks`, then `StopRecording`.
     pub fn record_stop_from_strip(&self) {
-        self.inner.trim_last_mouse_clicks();
-        self.inner.finish_recording_inner();
+        self.inner.finish_recording_trimmed_pub(StopTrim::MouseClicks);
     }
 
-    /// Abort-rec hotkey path (`_hkAbort_Pressed`): `TrimLastKeyEvent`
-    /// then stop. The registered hotkey calls this internally; exposed
-    /// for UI glue compatibility.
+    /// Abort-rec hotkey path (`_hkAbort_Pressed`): hooks off,
+    /// `RemoveLastKeyEvent`, then `StopRecording`. The registered hotkey
+    /// calls this internally; exposed for UI glue compatibility.
     pub fn record_stop_from_hotkey(&self) {
-        self.inner.trim_last_key_event();
-        self.inner.finish_recording_inner();
+        self.inner.finish_recording_abort_pub();
     }
 
     // ================= playback =================
