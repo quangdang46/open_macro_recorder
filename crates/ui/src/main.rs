@@ -302,9 +302,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // Context menu tree is static (BuildContextMenu — every item enabled
     // in the C#), so populate it once alongside the palette rail.
     {
-        let (items, height) = ui::context_menu::slint_menu();
+        let (items, height, width) = ui::context_menu::slint_menu();
         window.set_context_menu_items(slint::ModelRc::new(slint::VecModel::from(items)));
         window.set_context_menu_height(height as f32);
+        window.set_context_menu_width(width as f32);
     }
 
     // Palette rail (toolStrip2): the entry tree is static — it mirrors

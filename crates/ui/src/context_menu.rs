@@ -61,6 +61,10 @@ pub struct ContextMenuItem {
     pub children: Vec<ContextMenuItem>,
     pub enabled: bool,
     pub separator: bool,
+    /// Designer-measured width of this node's children popup
+    /// (`ToolStripItem.Size.Width` — every item in a WinForms dropdown
+    /// shares the auto-sized popup width). 0 for leaves/separators.
+    pub popup_w: i32,
 }
 
 fn leaf(
@@ -77,6 +81,7 @@ fn leaf(
         children: Vec::new(),
         enabled: true,
         separator: false,
+        popup_w: 0,
     }
 }
 
@@ -89,10 +94,11 @@ fn sep() -> ContextMenuItem {
         children: Vec::new(),
         enabled: true,
         separator: true,
+        popup_w: 0,
     }
 }
 
-fn submenu(label: &'static str, children: Vec<ContextMenuItem>) -> ContextMenuItem {
+fn submenu(label: &'static str, children: Vec<ContextMenuItem>, popup_w: i32) -> ContextMenuItem {
     ContextMenuItem {
         label,
         action_id: "",
@@ -101,6 +107,7 @@ fn submenu(label: &'static str, children: Vec<ContextMenuItem>) -> ContextMenuIt
         children,
         enabled: true,
         separator: false,
+        popup_w,
     }
 }
 
@@ -114,6 +121,7 @@ fn palette_entry_to_item(e: &PaletteEntry) -> ContextMenuItem {
         EntryKind::Submenu => submenu(
             e.label.unwrap_or(""),
             e.children.iter().map(palette_entry_to_item).collect(),
+            e.popup_w,
         ),
         EntryKind::Button => ContextMenuItem {
             label: e.label.unwrap_or(""),
@@ -123,6 +131,7 @@ fn palette_entry_to_item(e: &PaletteEntry) -> ContextMenuItem {
             children: Vec::new(),
             enabled: true,
             separator: false,
+            popup_w: 0,
         },
     }
 }
@@ -174,12 +183,16 @@ pub fn build_context_menu() -> Vec<ContextMenuItem> {
         // separator AND the plain `Find` item are both dropped, leaving
         // the single ClonableToolStripSeparator `toolStripMenuItem22`.
         sep(),
+        // `insertToolStripMenuItem3` children designer width — the Insert
+        // dropdown popup is 403px (same value the menubar Insert panel
+        // uses in menu_strip.slint).
         submenu(
             "Insert",
             clone_insert_spec()
                 .iter()
                 .map(palette_entry_to_item)
                 .collect(),
+            403,
         ),
         sep(),
         leaf("Select all", "edit.select-all", "Ctrl+A", None),
@@ -214,6 +227,13 @@ pub fn build_context_menu() -> Vec<ContextMenuItem> {
         ),
     ]
 }
+
+/// Root popup width — `editToolStripMenuItem1`'s children all carry the
+/// designer `Size.Width` 418 (MainForm.cs ~L3063), the same value the
+/// menubar Edit dropdown uses. The clone drops only shorter-labeled
+/// items, so the widest survivor ("Calculate total duration of the
+/// selection...") still drives 418.
+pub const CONTEXT_MENU_WIDTH_PX: i32 = 418;
 
 /// Pixel height of a popup showing `items` — the same 30px/6px row math
 /// `context_menu.slint` uses. Used for the root panel's `menu-height`;
@@ -271,6 +291,7 @@ fn to_slint_sub_item(item: &ContextMenuItem) -> SlintSubItem {
         separator: item.separator,
         children: children.as_slice().into(),
         submenu_height: node_height_px(&item.children),
+        submenu_width: item.popup_w,
     }
 }
 
@@ -285,6 +306,7 @@ fn to_slint_item(item: &ContextMenuItem) -> SlintItem {
         separator: item.separator,
         children: children.as_slice().into(),
         submenu_height: node_height_px(&item.children),
+        submenu_width: item.popup_w,
     }
 }
 
@@ -295,12 +317,12 @@ pub fn to_slint_items(items: &[ContextMenuItem]) -> Vec<SlintItem> {
     items.iter().map(to_slint_item).collect()
 }
 
-/// One-call helper: `(items, height_px)` for `MainWindow`'s
-/// `context-menu-items` / `context-menu-height` properties.
-pub fn slint_menu() -> (Vec<SlintItem>, i32) {
+/// One-call helper: `(items, height_px, width_px)` for `MainWindow`'s
+/// `context-menu-items` / `context-menu-height` / `context-menu-width`.
+pub fn slint_menu() -> (Vec<SlintItem>, i32, i32) {
     let items = build_context_menu();
     let height = menu_height_px(&items);
-    (to_slint_items(&items), height)
+    (to_slint_items(&items), height, CONTEXT_MENU_WIDTH_PX)
 }
 
 /// Dispatch routing: `true` => the id is an `"edit.*"` menu-action id
@@ -512,8 +534,9 @@ mod tests {
 
     #[test]
     fn slint_conversion_carries_height_and_children() {
-        let (slint_items, height) = slint_menu();
+        let (slint_items, height, width) = slint_menu();
         assert_eq!(height, 486);
+        assert_eq!(width, CONTEXT_MENU_WIDTH_PX);
         assert_eq!(slint_items.len(), 21);
         let insert = slint_items.iter().find(|i| i.label == "Insert").unwrap();
         // Insert popup height covers its 23 clone-spec children.
@@ -527,13 +550,17 @@ mod tests {
                     .children
             ) as usize
         );
-        // Nested group carries its own submenu-height.
+        // Insert popup width = insertToolStripMenuItem3 children designer
+        // width (403); group popups carry their PaletteEntry::popup_w.
+        assert_eq!(insert.submenu_width, 403);
+        // Nested group carries its own submenu-height/width.
         let if_group = insert
             .children
             .iter()
             .find(|c| c.label == "\"IF\" conditional statements")
             .unwrap();
         assert!(if_group.submenu_height > 0);
+        assert_eq!(if_group.submenu_width, 529);
         assert_eq!(if_group.children.row_count() as usize, 14);
         // Icons loaded for the five icon-bearing leaves.
         let cut = slint_items.iter().find(|i| i.label == "Cut").unwrap();

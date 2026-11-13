@@ -57,6 +57,7 @@ export struct ContextMenuSubItem {
     separator: bool,
     children: [ContextMenuLeaf],
     submenu-height: int,     // px height of the children popup (0 = leaf)
+    submenu-width: int,      // px width of the children popup (designer Size.Width)
 }
 
 /// Depth-0 rows: the top-level menu — leaves plus the "Insert" submenu
@@ -70,6 +71,7 @@ export struct ContextMenuItem {
     separator: bool,
     children: [ContextMenuSubItem],
     submenu-height: int,
+    submenu-width: int,
 }
 
 // Row metrics — keep in sync with context_menu.rs
@@ -143,7 +145,9 @@ export component ContextMenuLeafPanel inherits Rectangle {
                     x: parent.width - 20px - self.width;
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
-                    color: item.enabled && ta.has-hover ? #ffffff : #606060;
+                    color: item.enabled
+                        ? (ta.has-hover ? #ffffff : #000000)
+                        : #a0a0a0;
                     font-size: 11px;
                 }
 
@@ -233,9 +237,10 @@ export component ContextMenuSubPanel inherits Rectangle {
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
                     color: item.enabled
-                        && (ta.has-hover
+                        ? ((ta.has-hover
                             || (item.children.length > 0 && root.open-sub == i))
-                        ? #ffffff : #606060;
+                            ? #ffffff : #000000)
+                        : #a0a0a0;
                     font-size: 11px;
                 }
                 if item.children.length > 0 : Text {
@@ -243,9 +248,10 @@ export component ContextMenuSubPanel inherits Rectangle {
                     y: (parent.height - 9px) / 2;
                     text: "►";
                     color: item.enabled
-                        && (ta.has-hover
+                        ? ((ta.has-hover
                             || (item.children.length > 0 && root.open-sub == i))
-                        ? #ffffff : #404040;
+                            ? #ffffff : #000000)
+                        : #a0a0a0;
                     font-size: 8px;
                 }
 
@@ -278,7 +284,9 @@ export component ContextMenuSubPanel inherits Rectangle {
                 : ContextMenuLeafPanel {
                 x: root.width - 1px;
                 y: 0px;
-                width: root.width;
+                // WinForms auto-sizes each dropdown to its widest item —
+                // the designer `Size.Width` carried on `submenu-width`.
+                width: item.submenu-width * 1px;
                 height: item.submenu-height * 1px;
                 items: item.children;
                 item-activated(a) => { root.item-activated(a); }
@@ -361,9 +369,10 @@ export component ContextMenuPanel inherits Rectangle {
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
                     color: item.enabled
-                        && (ta.has-hover
+                        ? ((ta.has-hover
                             || (item.children.length > 0 && root.open-sub == i))
-                        ? #ffffff : #606060;
+                            ? #ffffff : #000000)
+                        : #a0a0a0;
                     font-size: 11px;
                 }
                 if item.children.length > 0 : Text {
@@ -371,9 +380,10 @@ export component ContextMenuPanel inherits Rectangle {
                     y: (parent.height - 9px) / 2;
                     text: "►";
                     color: item.enabled
-                        && (ta.has-hover
+                        ? ((ta.has-hover
                             || (item.children.length > 0 && root.open-sub == i))
-                        ? #ffffff : #404040;
+                            ? #ffffff : #000000)
+                        : #a0a0a0;
                     font-size: 8px;
                 }
 
@@ -402,7 +412,7 @@ export component ContextMenuPanel inherits Rectangle {
                 : ContextMenuSubPanel {
                 x: root.width - 1px;
                 y: 0px;
-                width: root.width;
+                width: item.submenu-width * 1px;
                 height: item.submenu-height * 1px;
                 items: item.children;
                 item-activated(a) => { root.item-activated(a); }

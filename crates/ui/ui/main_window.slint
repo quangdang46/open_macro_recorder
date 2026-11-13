@@ -392,6 +392,7 @@ export component MainWindow inherits Window {
     in-out property <length> context-menu-x: 0px;
     in-out property <length> context-menu-y: 0px;
     in property <length> context-menu-height: 0px;
+    in property <length> context-menu-width: 240px;
     // Leaf action ids are "edit.*" (same handlers as the Edit menu); the
     // Insert subtree carries insert_spec action ids — see
     // context_menu::is_edit_action for the routing rule.
@@ -929,6 +930,7 @@ export component MainWindow inherits Window {
             menu-x: root.context-menu-x;
             menu-y: root.context-menu-y;
             menu-height: root.context-menu-height;
+            menu-width: root.context-menu-width;
             item-activated(a) => { root.context-menu-action(a); }
             dismissed => { root.context-menu-visible = false; }
         }
