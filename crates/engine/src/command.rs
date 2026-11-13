@@ -590,11 +590,13 @@ pub struct UrlDialogFields {
 pub fn send_control_v(ctx: &mut CommandContext) {
     let mod_vk = ctx.host.shortcut_modifier_vk();
     ctx.host.send_key(mod_vk, KeyboardEventType::KeyDown);
-    ctx.pause(100, 0);
+    // C# `MacroCommand.SendControlV` uses the form-less `PauseExecution(100)`
+    // — no stop check, the gaps always run to completion.
+    pause_execution(100, 0, None);
     ctx.host.send_key(0x56, KeyboardEventType::KeyDown); // 'V'
-    ctx.pause(100, 0);
+    pause_execution(100, 0, None);
     ctx.host.send_key(0x56, KeyboardEventType::KeyUp);
-    ctx.pause(100, 0);
+    pause_execution(100, 0, None);
     ctx.host.send_key(mod_vk, KeyboardEventType::KeyUp);
 }
 
@@ -613,9 +615,10 @@ pub fn hotkey_string(vk: i32, mods: HotkeyModifiers) -> String {
 
 /// Port of `Ext.Like` — unanchored, case-insensitive wildcard match where
 /// `*` matches any run and `?` any single char; everything else literal.
-/// The text side is `Trim()`ed first, exactly like the C#.
+/// The C# does NOT trim the input side (`Regex.IsMatch(input, ...)` on the
+/// raw string); only the pattern is transformed.
 pub fn like(text: &str, pattern: &str) -> bool {
-    let text: Vec<char> = text.trim().to_lowercase().chars().collect();
+    let text: Vec<char> = text.to_lowercase().chars().collect();
     let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
     // Unanchored IsMatch == the pattern matches some substring of text,
     // i.e. some prefix of text[i..] for some start i.
@@ -653,14 +656,55 @@ fn glob_matches_prefix(pattern: &[char], text: &[char]) -> bool {
     p == pattern.len()
 }
 
-/// Port of `Ext.IsInteger`.
+/// Port of `Ext.IsInteger` — .NET `int.TryParse` (`NumberStyles.Integer`):
+/// leading/trailing whitespace and a sign are allowed, digits only (no
+/// thousands separators), value must fit `i32`.
 pub fn is_integer(s: &str) -> bool {
-    !s.is_empty() && s.parse::<i64>().is_ok()
+    parse_integer(s).is_some()
 }
 
-/// Port of `Ext.IsNumeric` (double.TryParse).
+/// `int.TryParse` returning the value — `None` on any parse/range failure.
+pub fn parse_integer(s: &str) -> Option<i64> {
+    let t = s.trim();
+    let (neg, digits) = if let Some(rest) = t.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = t.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, t)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let v: i64 = digits.parse().ok()?;
+    let v = if neg { -v } else { v };
+    if v < i32::MIN as i64 || v > i32::MAX as i64 {
+        return None;
+    }
+    Some(v)
+}
+
+/// Port of `Ext.IsNumeric` — .NET `double.TryParse`
+/// (`NumberStyles.Float | AllowThousands` on the en-US-like invariant
+/// culture): whitespace, sign, decimal point, exponent and `,` group
+/// separators are accepted, plus the `NaN`/`Infinity` literals.
 pub fn is_numeric(s: &str) -> bool {
-    s.parse::<f64>().is_ok()
+    parse_numeric(s).is_some()
+}
+
+/// `double.TryParse` returning the value.
+pub fn parse_numeric(s: &str) -> Option<f64> {
+    let t = s.trim();
+    match t.to_ascii_lowercase().as_str() {
+        "nan" => return Some(f64::NAN),
+        "infinity" | "+infinity" => return Some(f64::INFINITY),
+        "-infinity" => return Some(f64::NEG_INFINITY),
+        _ => {}
+    }
+    // `,` is the en-US group separator; .NET accepts it loosely, so strip
+    // all occurrences before the float parse.
+    let cleaned: String = t.chars().filter(|&c| c != ',').collect();
+    cleaned.parse::<f64>().ok()
 }
 
 /// Escape a text payload for `to_line()` — the exact C# chain used by
@@ -769,6 +813,33 @@ mod tests {
         assert_eq!(hotkey_string(33, HotkeyModifiers::NONE), "rior");
         assert_eq!(hotkey_string(18, HotkeyModifiers::NONE), "enu");
         assert_eq!(hotkey_string(32, HotkeyModifiers::NONE), "pace");
+    }
+
+    #[test]
+    fn like_does_not_trim_input_side() {
+        // C# `Ext.Like` runs `Regex.IsMatch(input, ...)` on the raw string —
+        // leading whitespace is significant.
+        assert!(like(" foo", "?foo"));
+        assert!(like("  abc  ", "abc"));
+        assert!(!like("foo", " foo"));
+    }
+
+    #[test]
+    fn integer_and_numeric_match_dotnet_try_parse() {
+        // int.TryParse: whitespace/sign OK, no group separators, i32 range.
+        assert!(is_integer(" 5 "));
+        assert!(is_integer("-42"));
+        assert!(is_integer("+7"));
+        assert!(!is_integer("1,000"));
+        assert!(!is_integer("3000000000"));
+        assert!(!is_integer("5.0"));
+        assert_eq!(parse_integer(" 5 "), Some(5));
+        // double.TryParse (Float | AllowThousands): separators + whitespace.
+        assert!(is_numeric("1,000"));
+        assert!(is_numeric(" 5 "));
+        assert!(is_numeric("1e3"));
+        assert!(!is_numeric("abc"));
+        assert_eq!(parse_numeric("1,000"), Some(1000.0));
     }
 
     #[test]

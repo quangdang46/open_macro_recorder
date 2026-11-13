@@ -9,7 +9,7 @@
 use std::any::Any;
 use std::time::{Duration, Instant};
 
-use crate::command::pause_execution;
+use crate::command::{parse_integer, parse_numeric, pause_execution};
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::{ClipboardCompareType, KeyboardEventType};
 
@@ -74,14 +74,16 @@ pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) {
 /// `CommandContext` — same modifier/'V' sequence with 100ms gaps. The
 /// modifier VK comes from `host.shortcut_modifier_vk()` (VK_LCONTROL on
 /// Windows, VK_LWIN/Command on macOS).
-fn send_control_v(host: &dyn PlatformHost, playback: &mut dyn PlaybackHost) {
+fn send_control_v(host: &dyn PlatformHost, _playback: &mut dyn PlaybackHost) {
     let mod_vk = host.shortcut_modifier_vk();
     host.send_key(mod_vk, KeyboardEventType::KeyDown);
-    pause_execution(100, 0, Some(&*playback));
+    // C# `MacroCommand.SendControlV` calls the form-less `PauseExecution(100)`
+    // overload — no stop check, the gaps always run to completion.
+    pause_execution(100, 0, None);
     host.send_key(0x56, KeyboardEventType::KeyDown); // 'V'
-    pause_execution(100, 0, Some(&*playback));
+    pause_execution(100, 0, None);
     host.send_key(0x56, KeyboardEventType::KeyUp);
-    pause_execution(100, 0, Some(&*playback));
+    pause_execution(100, 0, None);
     host.send_key(mod_vk, KeyboardEventType::KeyUp);
 }
 
@@ -99,12 +101,14 @@ pub fn type_text_via_clipboard(
     playback: &mut dyn PlaybackHost,
 ) {
     let snapshot = snapshot_all(host);
-    pause_execution(300, 0, Some(&*playback));
+    // The TYPE * commands call the form-less `PauseExecution` overload —
+    // these sleeps ignore the stop flag exactly like the C#.
+    pause_execution(300, 0, None);
     host.clipboard_clear();
     set_clipboard_value(text, host);
-    pause_execution(100, 0, Some(&*playback));
+    pause_execution(100, 0, None);
     send_control_v(host, playback);
-    pause_execution(1000, 0, Some(&*playback));
+    pause_execution(1000, 0, None);
     restore(snapshot, host);
 }
 
@@ -124,16 +128,17 @@ pub fn empty_clipboard(host: &dyn PlatformHost) {
 /// `set_clipboard_value` (with the same poll), on failure do nothing.
 /// Returns whether the clipboard was updated.
 ///
-/// The C# uses `int.TryParse`; this port accepts any `i64` (the command's
-/// `Value` field is `i32`, matching the original `int.Parse` on load).
+/// The C# uses `int.TryParse` + unchecked `int` addition, so the parse is
+/// i32-scoped and the sum wraps.
 pub fn increment_clipboard(value: i64, host: &dyn PlatformHost) -> bool {
     let Some(text) = host.clipboard_get_text() else {
         return false;
     };
-    let Ok(result) = text.parse::<i64>() else {
+    let Some(result) = parse_integer(&text) else {
         return false;
     };
-    set_clipboard_value(&(result + value).to_string(), host);
+    let result = (result as i32).wrapping_add(value as i32);
+    set_clipboard_value(&result.to_string(), host);
     true
 }
 
@@ -163,8 +168,8 @@ pub fn clipboard_value_matches(
         ClipboardCompareType::Contains => t.contains(compared_text),
         ClipboardCompareType::GreaterThan => {
             // `text.IsNumeric() && ComparedText.IsNumeric()` then `double.Parse` compare.
-            match (t.parse::<f64>(), compared_text.parse::<f64>()) {
-                (Ok(a), Ok(b)) => a > b,
+            match (parse_numeric(t), parse_numeric(compared_text)) {
+                (Some(a), Some(b)) => a > b,
                 _ => false,
             }
         }
@@ -470,10 +475,12 @@ mod tests {
 
     #[test]
     fn is_numeric_helper_used_by_greater_than() {
-        // Sanity: the port's numeric check matches C# double.TryParse usage.
+        // .NET `double.TryParse` accepts group separators and whitespace.
         assert!(is_numeric("1e3"));
         assert!(is_numeric("-4.5"));
-        assert!(!is_numeric("1,000"));
+        assert!(is_numeric("1,000"));
+        assert!(is_numeric(" 5 "));
+        assert!(!is_numeric("abc"));
         assert!(!is_numeric(""));
     }
 }

@@ -336,6 +336,28 @@ pub fn foreground_window_rect() -> Option<Rect> {
     }
 }
 
+/// Tri-state variant of [`foreground_window_rect`] for
+/// `PlatformHost::foreground_window_rect_strict`.
+#[cfg(windows)]
+pub fn foreground_window_rect_strict() -> Option<Option<Rect>> {
+    unsafe {
+        let hwnd = win::GetForegroundWindow();
+        if win::is_null(hwnd) {
+            return None;
+        }
+        let mut r = win::Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if win::GetWindowRect(hwnd, &mut r) == 0 {
+            return Some(None);
+        }
+        Some(Some(Rect::new(r.left, r.top, r.right, r.bottom)))
+    }
+}
+
 /// Convenience for callers that want the whole virtual screen as a capture
 /// rect (all monitors, negative origins included). Not used by the trait
 /// surface — `screen_match` builds its own regions — but handy for the

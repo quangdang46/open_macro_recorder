@@ -13,7 +13,9 @@ use std::path::Path;
 
 use regex::Regex;
 
-use crate::command::{escape_text, is_numeric, like, CommandContext, CommandKind, MacroCommand};
+use crate::command::{
+    escape_text, like, parse_numeric, CommandContext, CommandKind, MacroCommand,
+};
 use crate::commands::flow::skip_to_else_or_endif;
 use crate::primitives::{ClipboardCompareType, Rect};
 use crate::screen_match::{
@@ -200,10 +202,12 @@ impl MacroCommand for IfClipboardCommand {
             ClipboardCompareType::Equals => text == self.compared_text,
             ClipboardCompareType::Contains => text.contains(&self.compared_text),
             ClipboardCompareType::GreaterThan => {
-                is_numeric(&text)
-                    && is_numeric(&self.compared_text)
-                    && text.parse::<f64>().unwrap_or(0.0)
-                        > self.compared_text.parse::<f64>().unwrap_or(0.0)
+                // `text.IsNumeric() && ComparedText.IsNumeric()` then
+                // `double.Parse` compare — same normalization both sides.
+                match (parse_numeric(&text), parse_numeric(&self.compared_text)) {
+                    (Some(a), Some(b)) => a > b,
+                    _ => false,
+                }
             }
         };
         let ok = if self.not_equals { !flag } else { flag };

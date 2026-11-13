@@ -359,6 +359,20 @@ impl PlatformHost for MacosHost {
         ))
     }
 
+    fn foreground_window_rect_strict(&self) -> Option<Option<Rect>> {
+        let w = front_window()?;
+        // Any failed AX attribute ~ C# `GetWindowRect` returning false.
+        match (w.x(), w.y(), w.width(), w.height()) {
+            (Ok(x), Ok(y), Ok(wid), Ok(hei)) => Some(Some(Rect::new(
+                x,
+                y,
+                x + wid as i32,
+                y + hei as i32,
+            ))),
+            _ => Some(None),
+        }
+    }
+
     /// Layer-0 titled windows, topmost first; distinct titles.
     fn window_titles(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();

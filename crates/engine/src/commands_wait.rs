@@ -9,7 +9,8 @@ use std::sync::Arc;
 use rand::Rng;
 
 use crate::command::{
-    is_integer, pause_execution, CommandContext, CommandKind, ItemColor, MacroCommand, RepeatState,
+    parse_integer, pause_execution, CommandContext, CommandKind, ItemColor, MacroCommand,
+    RepeatState,
 };
 use crate::primitives::keys_representation;
 use crate::host::{PlatformHost, PlaybackHost};
@@ -91,9 +92,8 @@ impl MacroCommand for RepeatCommand {
             self.repeat_count = ctx.playback.prompt_int(&self.prompt_text, 0) as i64;
         } else if self.clipboard_number_repeats {
             if let Some(text) = ctx.host.clipboard_get_text() {
-                if is_integer(&text) {
-                    // is_integer guarantees the parse succeeds.
-                    self.repeat_count = text.parse::<i64>().unwrap_or(self.repeat_count);
+                if let Some(v) = parse_integer(&text) {
+                    self.repeat_count = v;
                 }
             }
         } else if self.random_number_repeats {
@@ -219,19 +219,22 @@ impl MacroCommand for WaitForUserCommand {
                 }),
             );
             if !ok {
-                ctx.playback.resume_play_wait_for_user();
-                return None;
+                // C# sets `_returnFlow = true` and FALLS THROUGH to the
+                // unregister + PauseExecution(100) + ResumePlayWaitForUser
+                // tail — it does not return early.
+                return_flow.store(true, Ordering::SeqCst);
+            } else {
+                let abort_flag = abort_macro.clone();
+                let resume_flag = return_flow.clone();
+                ctx.host.try_register_hotkey(
+                    ctx.settings.abort_play_key,
+                    ctx.settings.abort_play_key_mod,
+                    Box::new(move || {
+                        abort_flag.store(true, Ordering::SeqCst);
+                        resume_flag.store(true, Ordering::SeqCst);
+                    }),
+                );
             }
-            let abort_flag = abort_macro.clone();
-            let resume_flag = return_flow.clone();
-            ctx.host.try_register_hotkey(
-                ctx.settings.abort_play_key,
-                ctx.settings.abort_play_key_mod,
-                Box::new(move || {
-                    abort_flag.store(true, Ordering::SeqCst);
-                    resume_flag.store(true, Ordering::SeqCst);
-                }),
-            );
         }
 
         let timeout = self.pause_in_milliseconds.abs();
@@ -880,7 +883,10 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(500));
         // Only the failed own-hotkey attempt; abort hotkey never registered.
         assert_eq!(f.host.registered.lock().unwrap().len(), 1);
-        assert!(f.host.unregistered.lock().unwrap().is_empty());
+        // C# falls through to the unregister tail even on registration
+        // failure — both unregistrations still happen (no-ops on the
+        // host side for keys that were never registered).
+        assert_eq!(f.host.unregistered.lock().unwrap().len(), 2);
         assert_eq!(f.playback.pause_wait_calls.get(), 1);
         assert_eq!(f.playback.resume_wait_calls.get(), 1);
     }

@@ -653,10 +653,10 @@ impl FindImageCommand {
 impl MacroCommand for FindImageCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         let bytes = self.image_bytes.as_deref()?;
-        // Region: foreground-window rect (None -> early return), else the
-        // explicit region or full screen, clamped — `image_search_region`.
-        let region =
-            image_search_region(self.foreground_window_only, self.search_region, ctx.host)?;
+        // Region per `FindImageCommand.ProcessCommand`: foreground-window
+        // rect (+1 C# width/height, 1x1-at-origin fallback), else the
+        // explicit region verbatim or full screen — `image_search_region`.
+        let region = image_search_region(self.foreground_window_only, self.search_region, ctx.host);
         let small = decode_to_rgb24(bytes)?;
         let cap = capture_with_cursor_park(region, ctx.host)?;
         if let Some(found) = search_bitmap(&small, &cap, self.similarity) {

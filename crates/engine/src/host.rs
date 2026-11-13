@@ -98,6 +98,15 @@ pub trait PlatformHost: Send + Sync {
     fn get_foreground_window_rect(&self) -> Option<Rect> {
         None
     }
+    /// Tri-state port of the C# `GetForegroundWindow` + `GetWindowRect`
+    /// pair: `None` = no foreground window (HWND 0), `Some(None)` = window
+    /// exists but the rect query failed, `Some(Some(rect))` = success.
+    /// `MouseCommand` needs the distinction: C# moves absolutely when there
+    /// is no window but does NOT move at all when `GetWindowRect` fails.
+    /// The default collapses both failure modes to `None`.
+    fn foreground_window_rect_strict(&self) -> Option<Option<Rect>> {
+        self.get_foreground_window_rect().map(Some)
+    }
     /// True when the foreground window is the desktop, taskbar/Dock, or this
     /// app itself — recording falls back to absolute coords for those.
     fn is_foreground_window_special(&self) -> bool {

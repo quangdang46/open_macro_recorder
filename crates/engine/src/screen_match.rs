@@ -151,7 +151,12 @@ pub fn find_pixel(
     // Inclusive edge semantics exactly like the C# (x1/y1 are the last
     // scanned pixel; the capture rect is x1+1/y1+1).
     let (mut x0, mut y0, mut x1, mut y1) = if foreground_window_only {
-        let fg = host.get_foreground_window_rect()?;
+        // C# `GetWindowRect(GetForegroundWindow(), out lpRect)` is
+        // unchecked: no foreground window (or a failed query) leaves
+        // lpRect = (0,0,0,0), so only pixel (0,0) is scanned.
+        let fg = host
+            .get_foreground_window_rect()
+            .unwrap_or(Rect::new(0, 0, 0, 0));
         (fg.left, fg.top, fg.right, fg.bottom)
     } else if search_in_rect {
         (
@@ -268,33 +273,26 @@ pub fn capture_with_cursor_park(
     cap
 }
 
-/// Resolve the FIND IMAGE / IF IMAGE search region: the foreground-window
-/// rect when `foreground_window_only` (None -> no region, like the C# early
-/// return), else `search_region` or the full screen, clamped to
-/// `screen_width`/`screen_height` on the right/bottom and 0 on the left/top.
-/// Unlike `find_pixel` the right/bottom edges are NOT inclusive — they are
-/// exclusive bounds matching `Rect.Width`/`Height` semantics.
+/// Port of the `FindImageCommand.ProcessCommand` region selection:
+/// foreground-window rect as `Rectangle(l, t, r-l+1, b-t+1)` (the C#
+/// `+1` makes the search cover one pixel past the exclusive rect edge;
+/// the unchecked `GetWindowRect` yields a 1x1 region at the origin when
+/// there is no foreground window), else `SearchRegion` verbatim — the C#
+/// does NOT clamp it — or the full primary screen.
+/// Right/bottom are exclusive bounds matching `Rect.Width`/`Height`.
 pub fn image_search_region(
     foreground_window_only: bool,
     search_region: Option<Rect>,
     host: &dyn PlatformHost,
-) -> Option<Rect> {
-    let mut region = if foreground_window_only {
-        host.get_foreground_window_rect()?
+) -> Rect {
+    if foreground_window_only {
+        let r = host
+            .get_foreground_window_rect()
+            .unwrap_or(Rect::new(0, 0, 0, 0));
+        Rect::new(r.left, r.top, r.right + 1, r.bottom + 1)
     } else {
         search_region.unwrap_or_else(|| Rect::new(0, 0, host.screen_width(), host.screen_height()))
-    };
-    let sw = host.screen_width();
-    let sh = host.screen_height();
-    region.left = region.left.max(0);
-    region.top = region.top.max(0);
-    if sw > 0 {
-        region.right = region.right.min(sw);
     }
-    if sh > 0 {
-        region.bottom = region.bottom.min(sh);
-    }
-    Some(region)
 }
 
 /// Absolute screen position for the cursor-to-match move shared by FIND
@@ -584,20 +582,20 @@ mod tests {
             inner: MockHost::new(100, 80, 0),
             fg: Some(Rect::new(-5, -5, 500, 500)),
         };
-        // fg window rect clamped to screen.
+        // C# `Rectangle(l, t, r-l+1, b-t+1)` — verbatim, +1 edges, no clamp.
         assert_eq!(
             image_search_region(true, None, &host),
-            Some(Rect::new(0, 0, 100, 80))
+            Rect::new(-5, -5, 501, 501)
         );
-        // explicit region, no fg flag -> explicit wins, clamped.
+        // explicit region, no fg flag -> explicit wins, verbatim.
         assert_eq!(
             image_search_region(false, Some(Rect::new(10, 10, 90, 70)), &host),
-            Some(Rect::new(10, 10, 90, 70))
+            Rect::new(10, 10, 90, 70)
         );
         // no region -> fullscreen.
         assert_eq!(
             image_search_region(false, None, &host),
-            Some(Rect::new(0, 0, 100, 80))
+            Rect::new(0, 0, 100, 80)
         );
     }
 

@@ -10,7 +10,9 @@ use rand::Rng;
 use crate::clipboard::{
     empty_clipboard, increment_clipboard, paste, set_clipboard_value, type_text_via_clipboard,
 };
-use crate::command::{escape_text, CommandContext, CommandKind, ItemColor, MacroCommand};
+use crate::command::{
+    escape_text, pause_execution, CommandContext, CommandKind, ItemColor, MacroCommand,
+};
 use crate::primitives::{key_name_by_vk, CoordinatesMode, KeyboardEventType, MouseEventCodes};
 
 // ---------- .NET date format -> chrono ----------
@@ -20,9 +22,71 @@ use crate::primitives::{key_name_by_vk, CoordinatesMode, KeyboardEventType, Mous
 /// `mm`, `ss`, `tt`, `ddd`, `MMMM`, `fff`, `zzz`, `K`), `"..."` is a quoted
 /// literal and `'x'` escapes one char; everything else is literal.
 fn format_local_now(format: &str) -> String {
-    chrono::Local::now()
-        .format(&dotnet_to_chrono_format(format))
-        .to_string()
+    let now = chrono::Local::now();
+    let mut out = now.format(&dotnet_to_chrono_format(format)).to_string();
+    // Specifiers chrono cannot express ('t' single-char, 'z'/'zz' offsets,
+    // 'MMMMM'/'ddddd' first-letters) are emitted as private-use sentinels
+    // and expanded here against `now`.
+    if out.contains('\u{E000}') {
+        out = expand_format_sentinels(&out, &now);
+    }
+    out
+}
+
+/// Sentinel token wrapping: `\u{E000}<kind>\u{E000}`.
+fn sentinel(kind: &str) -> String {
+    format!("\u{E000}{kind}\u{E000}")
+}
+
+fn expand_format_sentinels(out: &str, now: &chrono::DateTime<chrono::Local>) -> String {
+    let mut s = out.to_string();
+    for (kind, value) in [
+        ("t1", {
+            let p = now.format("%p").to_string();
+            p.chars().next().unwrap_or('A').to_string()
+        }),
+        ("M5", now.format("%B").to_string().chars().next().unwrap_or('J').to_string()),
+        ("D5", now.format("%A").to_string().chars().next().unwrap_or('M').to_string()),
+        ("z1", dotnet_offset(now, false)),
+        ("z2", dotnet_offset(now, true)),
+        // 'f'..'fffffff' = n fractional digits, no decimal point.
+        ("f1", frac_digits(now, 1)),
+        ("f2", frac_digits(now, 2)),
+        ("f3", frac_digits(now, 3)),
+        ("f4", frac_digits(now, 4)),
+        ("f5", frac_digits(now, 5)),
+        ("f6", frac_digits(now, 6)),
+        ("f7", frac_digits(now, 7)),
+    ] {
+        s = s.replace(&sentinel(kind), &value);
+    }
+    s
+}
+
+/// .NET 'f' run: exactly `n` most-significant fractional-second digits.
+fn frac_digits(now: &chrono::DateTime<chrono::Local>, n: u32) -> String {
+    use chrono::Timelike;
+    let digits = now.nanosecond() / 10u32.pow(9 - n);
+    format!("{digits:0width$}", width = n as usize)
+}
+
+/// .NET `z`/`zz`: sign + offset hours (unpadded / zero-padded), with
+/// `:mm` appended when the offset has a minute component.
+fn dotnet_offset(now: &chrono::DateTime<chrono::Local>, pad_hour: bool) -> String {
+    let secs = now.offset().local_minus_utc();
+    let sign = if secs < 0 { '-' } else { '+' };
+    let abs = secs.unsigned_abs();
+    let (h, m) = (abs / 3600, (abs % 3600) / 60);
+    let hour = if pad_hour {
+        format!("{h:02}")
+    } else {
+        h.to_string()
+    };
+    if m == 0 {
+        format!("{sign}{hour}")
+    } else {
+        format!("{sign}{hour}:{m:02}")
+    }
 }
 
 fn dotnet_to_chrono_format(fmt: &str) -> String {
@@ -65,7 +129,7 @@ fn dotnet_to_chrono_format(fmt: &str) -> String {
                         push_literal(&mut out, c);
                     }
                 } else {
-                    out.push_str(spec);
+                    out.push_str(&spec);
                 }
                 i = j;
             }
@@ -88,73 +152,92 @@ fn push_literal(out: &mut String, c: char) {
 }
 
 /// Map one .NET format-specifier run (`c` repeated `n` times) to chrono.
-fn chrono_specifier(c: char, n: usize) -> &'static str {
+/// Returns an owned String because some specifiers ('f' run length, the
+/// sentinel tokens) are not `'static`.
+fn chrono_specifier(c: char, n: usize) -> String {
     match c {
         'y' => {
             if n == 2 {
-                "%y"
+                "%y".to_string()
             } else {
-                "%Y"
+                "%Y".to_string()
             }
         }
         'M' => match n {
-            1 => "%-m",
-            2 => "%m",
-            3 => "%b",
-            _ => "%B",
+            1 => "%-m".to_string(),
+            2 => "%m".to_string(),
+            3 => "%b".to_string(),
+            4 => "%B".to_string(),
+            // .NET 'MMMMM' = first letter of the month name.
+            5 => sentinel("M5"),
+            _ => "%B".to_string(),
         },
         'd' => match n {
-            1 => "%-d",
-            2 => "%d",
-            3 => "%a",
-            _ => "%A",
+            1 => "%-d".to_string(),
+            2 => "%d".to_string(),
+            3 => "%a".to_string(),
+            4 => "%A".to_string(),
+            // .NET 'ddddd' = first letter of the weekday name.
+            5 => sentinel("D5"),
+            _ => "%A".to_string(),
         },
         'H' => {
             if n == 1 {
-                "%-H"
+                "%-H".to_string()
             } else {
-                "%H"
+                "%H".to_string()
             }
         }
         'h' => {
             if n == 1 {
-                "%-I"
+                "%-I".to_string()
             } else {
-                "%I"
+                "%I".to_string()
             }
         }
         'm' => {
             if n == 1 {
-                "%-M"
+                "%-M".to_string()
             } else {
-                "%M"
+                "%M".to_string()
             }
         }
         's' => {
             if n == 1 {
-                "%-S"
+                "%-S".to_string()
             } else {
-                "%S"
+                "%S".to_string()
             }
         }
-        'f' => match n {
-            1..=3 => "%3f",
-            4..=6 => "%.6f",
-            _ => "%.9f",
+        // .NET 'f'..'fffffff' = exactly n fractional digits, no decimal
+        // point (chrono's `%.Nf` always emits the point, so this goes
+        // through the sentinel path); 8+ repeats cap at 7.
+        'f' => sentinel(&format!("f{}", n.min(7))),
+        // .NET 't' = "A"/"P", 'tt'+ = "AM"/"PM".
+        't' => {
+            if n == 1 {
+                sentinel("t1")
+            } else {
+                "%p".to_string()
+            }
+        }
+        // .NET 'K' = "Z" for zero offset else ±hh:mm — approximated by the
+        // always-offset form (documented residual).
+        'K' => "%:z".to_string(),
+        // Lowercase 'k' is not a .NET specifier — literal.
+        'k' => "k".to_string(),
+        'z' => match n {
+            1 => sentinel("z1"),
+            2 => sentinel("z2"),
+            3 => "%:z".to_string(),
+            // .NET 'zzzz' = full timezone display name; chrono only has
+            // the abbreviation — closest available (documented residual).
+            _ => "%Z".to_string(),
         },
-        't' => "%p",
-        'K' | 'k' => "%:z",
-        'z' => {
-            if n >= 3 {
-                "%:z"
-            } else {
-                "%z"
-            }
-        }
-        'g' | 'G' => "",
+        'g' | 'G' => String::new(),
         // Unknown letter: .NET throws FormatException; caller emits it
         // literally instead of dropping it.
-        _ => "",
+        _ => String::new(),
     }
 }
 
@@ -314,9 +397,14 @@ impl MacroCommand for MouseCommand {
             }
             match self.coordinates_mode {
                 CoordinatesMode::RelativeToForegroundWnd => {
-                    match ctx.host.get_foreground_window_rect() {
-                        Some(rect) => ctx.host.set_cursor_pos(rect.left + x, rect.top + y),
+                    // C# `MouseCommand`: no foreground window -> absolute
+                    // move; `GetWindowRect` failure -> NO move at all.
+                    match ctx.host.foreground_window_rect_strict() {
                         None => ctx.host.set_cursor_pos(x, y),
+                        Some(None) => {}
+                        Some(Some(rect)) => {
+                            ctx.host.set_cursor_pos(rect.left + x, rect.top + y)
+                        }
                     }
                 }
                 CoordinatesMode::RelativeToCurrentMousePosition => {
@@ -353,7 +441,8 @@ impl MacroCommand for MouseCommand {
                     ),
                 };
                 ctx.host.send_mouse_button(down, 0);
-                ctx.pause(80, 0);
+                // C# `PauseExecution(80)` — form-less overload, no stop check.
+                pause_execution(80, 0, None);
                 ctx.host.send_mouse_button(up, 0);
             }
             // Move (and HorizontalWheel, unhandled in the original) only
@@ -486,18 +575,26 @@ impl Default for KeyboardCommand {
 
 impl MacroCommand for KeyboardCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        // Port of `KeyboardCommand.SendKeys`: KeyPress = down + 100ms + up.
+        // Port of `KeyboardCommand.SendKeys`: `keyCode == 160 || 16` is
+        // remapped to VK_RSHIFT (161) before use; KeyPress = down + 100ms +
+        // up where the 100ms is the form-less `PauseExecution` (no stop
+        // check).
+        let vk = if self.key_code == 160 || self.key_code == 16 {
+            161
+        } else {
+            self.key_code
+        };
         match self.key_event_type {
             KeyboardEventType::KeyDown => {
-                ctx.host.send_key(self.key_code, KeyboardEventType::KeyDown);
+                ctx.host.send_key(vk, KeyboardEventType::KeyDown);
             }
             KeyboardEventType::KeyUp => {
-                ctx.host.send_key(self.key_code, KeyboardEventType::KeyUp);
+                ctx.host.send_key(vk, KeyboardEventType::KeyUp);
             }
             KeyboardEventType::KeyPress => {
-                ctx.host.send_key(self.key_code, KeyboardEventType::KeyDown);
-                ctx.pause(100, 0);
-                ctx.host.send_key(self.key_code, KeyboardEventType::KeyUp);
+                ctx.host.send_key(vk, KeyboardEventType::KeyDown);
+                pause_execution(100, 0, None);
+                ctx.host.send_key(vk, KeyboardEventType::KeyUp);
             }
         }
         None
@@ -1571,5 +1668,30 @@ mod tests {
 
         let out = format_local_now("dd MMM yyyy");
         assert!(out.len() > 6);
+    }
+
+    #[test]
+    fn dotnet_date_format_edge_specifiers() {
+        // 't' -> single AM/PM letter; 'tt' -> full designator.
+        let t1 = format_local_now("t");
+        assert!(t1 == "A" || t1 == "P");
+        let tt = format_local_now("tt");
+        assert!(tt == "AM" || tt == "PM");
+        // 'f' run length = digit count (1..=7); 'z'/'zz' = offset forms.
+        let frac = format_local_now("fff");
+        assert_eq!(frac.len(), 3);
+        let frac8 = format_local_now("ffffffff");
+        assert_eq!(frac8.len(), 7); // capped at 7 like .NET
+        let z = format_local_now("z");
+        assert!(z.starts_with('+') || z.starts_with('-'));
+        let z2 = format_local_now("zz");
+        assert!(z2.len() >= 3);
+        // 'k' is not a .NET specifier -> literal.
+        assert_eq!(format_local_now("k"), "k");
+        // 'MMMMM'/'ddddd' -> first letter of month/weekday name.
+        let m5 = format_local_now("MMMMM");
+        assert_eq!(m5.chars().count(), 1);
+        let d5 = format_local_now("ddddd");
+        assert_eq!(d5.chars().count(), 1);
     }
 }

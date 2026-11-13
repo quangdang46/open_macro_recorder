@@ -117,7 +117,19 @@ impl Rig {
             .map(|c| c.args.clone())
             .collect()
     }
+}
 
+/// `PlaybackForm.StopPlayback` releases LCONTROL/LSHIFT/LMENU on EVERY
+/// completion path (normal finish included) — append to expected
+/// `send_keys()` lists.
+fn with_stop_cleanup(mut v: Vec<String>) -> Vec<String> {
+    v.extend(
+        ["(vk=162, KeyUp)", "(vk=160, KeyUp)", "(vk=164, KeyUp)"].map(str::to_string),
+    );
+    v
+}
+
+impl Rig {
     fn set_clipboard(&self, text: &str) {
         *self.clipboard.lock().unwrap() = Some(text.to_string());
     }
@@ -417,10 +429,10 @@ ENDREPEAT
     // Two iterations of the loop body: A down, GOTO->LABEL mid, ENDREPEAT.
     assert_eq!(
         f.rig.send_keys(),
-        vec![
+        with_stop_cleanup(vec![
             "(vk=65, KeyDown)".to_string(),
             "(vk=65, KeyDown)".to_string()
-        ]
+        ])
     );
 }
 
@@ -437,7 +449,10 @@ Keyboard : A : KeyDown
     );
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
-    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
+    );
 }
 
 /// Unterminated EXIT LOOP (no ENDOREPEAT anywhere) jumps to
@@ -455,7 +470,10 @@ Keyboard : B : KeyDown
     );
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
-    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
+    );
     assert_eq!(finished_count(&f.events), 1);
 }
 
@@ -479,10 +497,10 @@ Keyboard : C : KeyDown
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
     assert_eq!(
         f.rig.send_keys(),
-        vec![
+        with_stop_cleanup(vec![
             "(vk=65, KeyDown)".to_string(),
             "(vk=67, KeyDown)".to_string()
-        ]
+        ])
     );
 }
 
@@ -502,8 +520,10 @@ ENDREPEAT
     );
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
-    assert_eq!(f.rig.send_keys().len(), 6);
-    assert!(f.rig.send_keys().iter().all(|k| k == "(vk=65, KeyDown)"));
+    assert_eq!(f.rig.send_keys().len(), 9);
+    assert!(f.rig.send_keys()[..6]
+        .iter()
+        .all(|k| k == "(vk=65, KeyDown)"));
 }
 
 /// ENDOREPEAT with an empty repeater stack is a no-op.
@@ -521,10 +541,10 @@ Keyboard : B : KeyDown
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
     assert_eq!(
         f.rig.send_keys(),
-        vec![
+        with_stop_cleanup(vec![
             "(vk=65, KeyDown)".to_string(),
             "(vk=66, KeyDown)".to_string()
-        ]
+        ])
     );
 }
 
@@ -537,7 +557,7 @@ fn number_of_playbacks_repeats_whole_macro() {
     let f = fixture(s, "Keyboard : A : KeyDown\n");
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
-    assert_eq!(f.rig.send_keys().len(), 2);
+    assert_eq!(f.rig.send_keys().len(), 5);
     assert_eq!(f.engine.playback_count(), 2);
     let iterations = f
         .events
@@ -586,10 +606,10 @@ fn play_macro_inlines_child_commands() {
     // PLAY MACRO itself is a no-op; the inlined child A runs, then B.
     assert_eq!(
         rig.send_keys(),
-        vec![
+        with_stop_cleanup(vec![
             "(vk=65, KeyDown)".to_string(),
             "(vk=66, KeyDown)".to_string()
-        ]
+        ])
     );
     // last_cmd_played subtracts ImportedCommandsCounter: curr 3 - 1 = 2.
     assert_eq!(engine.last_cmd_played(), 2);
@@ -615,7 +635,7 @@ fn repeat_count_from_clipboard() {
     engine.load_commands(vec![sc(repeat), key(65), sc(EndRepeatCommand)]);
     engine.start();
     assert!(wait_for(|| engine.is_stopped(), 3000));
-    assert_eq!(rig.send_keys().len(), 3);
+    assert_eq!(rig.send_keys().len(), 6);
 }
 
 /// Prompt-sourced repeat count goes through `PlaybackHost::prompt_int`.
@@ -633,7 +653,7 @@ fn repeat_count_from_prompt() {
     engine.load_commands(vec![sc(repeat), key(65), sc(EndRepeatCommand)]);
     engine.start();
     assert!(wait_for(|| engine.is_stopped(), 3000));
-    assert_eq!(rig.send_keys().len(), 2);
+    assert_eq!(rig.send_keys().len(), 5);
     assert!(rig.has_call("prompt_int"));
 }
 
@@ -651,7 +671,10 @@ fn delay_ignored_when_playback_ignore_timeouts() {
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
     assert!(start.elapsed() < Duration::from_millis(100));
-    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
+    );
 }
 
 /// At `playback_speed = 9` the coefficient is 1.3^4 ~= 2.86, so
@@ -742,10 +765,10 @@ fn pause_resume_via_hotkey_continues_at_cursor() {
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
     assert_eq!(
         f.rig.send_keys(),
-        vec![
+        with_stop_cleanup(vec![
             "(vk=65, KeyDown)".to_string(),
             "(vk=66, KeyDown)".to_string()
-        ]
+        ])
     );
     let statuses: Vec<String> = f
         .events
@@ -822,7 +845,10 @@ fn wait_for_user_any_input_releases_on_watch() {
     assert!(f.rig.has_call("pb:pause_play_wait_for_user"));
     assert!(f.rig.has_call("pb:resume_play_wait_for_user"));
     assert!(f.rig.has_call("watch_any_input"));
-    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
+    );
 }
 
 /// WAIT FOR USER (specific hotkey) times out via `tick_count` — the Rig's
@@ -847,7 +873,10 @@ fn wait_for_user_hotkey_times_out() {
     ticker.join().unwrap();
     assert!(f.rig.has_call("try_register_hotkey"));
     assert!(f.rig.log_contains("unregister_hotkey", "vk=88"));
-    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
+    );
 }
 
 /// WAIT FOR WINDOW: when the window never appears the (abs'd) timeout
@@ -871,7 +900,10 @@ fn wait_for_window_times_out_and_continues() {
     assert!(wait_for(|| f.engine.is_stopped(), 8000));
     ticker.join().unwrap();
     assert!(f.rig.has_call("window_exists"));
-    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
+    );
 }
 
 /// WAIT FOR WINDOW with the condition already true returns immediately —
@@ -887,7 +919,10 @@ fn wait_for_window_condition_already_true() {
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
     assert!(start.elapsed() < Duration::from_millis(250));
-    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
+    );
 }
 
 // ---------- misc playback paths ----------
@@ -907,7 +942,10 @@ fn load_commands_slice_supports_goto() {
     ));
     engine.start();
     assert!(wait_for(|| engine.is_stopped(), 3000));
-    assert_eq!(rig.send_keys(), vec!["(vk=66, KeyDown)".to_string()]);
+    assert_eq!(
+        rig.send_keys(),
+        with_stop_cleanup(vec!["(vk=66, KeyDown)".to_string()])
+    );
 }
 
 /// Commands constructed directly (not parsed) drive the same engine —
@@ -934,10 +972,10 @@ fn constructed_commands_run() {
     assert!(wait_for(|| engine.is_stopped(), 3000));
     assert_eq!(
         rig.send_keys(),
-        vec![
+        with_stop_cleanup(vec![
             "(vk=65, KeyDown)".to_string(),
             "(vk=66, KeyDown)".to_string()
-        ]
+        ])
     );
 }
 
@@ -967,5 +1005,8 @@ Keyboard : A : KeyDown
     );
     drop(messages);
     // Jump was lost: ENDOREPEAT no-ops (empty stack), then A executes once.
-    assert_eq!(f.rig.send_keys(), vec!["(vk=65, KeyDown)".to_string()]);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
+    );
 }

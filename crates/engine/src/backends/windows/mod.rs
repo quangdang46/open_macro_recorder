@@ -239,6 +239,9 @@ impl PlatformHost for WindowsHost {
     fn get_foreground_window_rect(&self) -> Option<Rect> {
         screen::foreground_window_rect()
     }
+    fn foreground_window_rect_strict(&self) -> Option<Option<Rect>> {
+        screen::foreground_window_rect_strict()
+    }
     /// C# compatibility: desktop / taskbar (`Shell_TrayWnd`) / own-process window.
     /// No `SHQueryUserNotificationState` fullscreen check — the C# never
     /// had one (see `window.rs` docs).

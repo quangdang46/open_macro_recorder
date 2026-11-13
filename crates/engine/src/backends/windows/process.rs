@@ -59,9 +59,9 @@ pub(crate) fn process_names() -> Vec<String> {
 
 /// `Host.ProcessExists` — exact match on the stripped name first, then
 /// `Regex(processName)` (case-sensitive, like the C# `new Regex(name)`)
-/// or `Like(processName)` over every process name. `processName` itself is
-/// matched raw for the regex/Like passes, matching the C# which passes the
-/// original (unstripped) argument there.
+/// or `Like(processName)` over every process name. C#
+/// `IfProcessExistsCommand.FindProcessByName` strips a trailing `.exe`
+/// ONCE up front and uses the stripped name for ALL THREE passes.
 fn process_name_matches(names: &[String], process_name: &str, treat_as_regex: bool) -> bool {
     let stripped = strip_exe_suffix(process_name);
     if names.iter().any(|n| n.eq_ignore_ascii_case(stripped)) {
@@ -70,12 +70,12 @@ fn process_name_matches(names: &[String], process_name: &str, treat_as_regex: bo
     if treat_as_regex {
         // C# `new Regex(processName)` — case-sensitive; invalid pattern ->
         // the whole check fails (outer catch).
-        let Ok(re) = Regex::new(process_name) else {
+        let Ok(re) = Regex::new(stripped) else {
             return false;
         };
         names.iter().any(|n| re.is_match(n))
     } else {
-        names.iter().any(|n| like(n, process_name))
+        names.iter().any(|n| like(n, stripped))
     }
 }
 
