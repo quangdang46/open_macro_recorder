@@ -441,6 +441,10 @@ impl Recorder {
             return;
         }
         let wheel_delta = wheel_delta_units(scroll.raw_delta, scroll.units_per_notch);
+        // C# `RecordForm.SysHook_MouseEvent` calls `AddDelay` before the
+        // `MouseCommand` constructor for every mouse event — the delay
+        // clock is sampled before the coordinate/foreground-window work.
+        self.add_delay(host);
         let cmd = if scroll.use_current_position {
             MouseCommand {
                 mouse_event_code: scroll.code,
@@ -453,7 +457,6 @@ impl Recorder {
             self.mouse
                 .create(x, y, scroll.code, wheel_delta, host, settings)
         };
-        self.add_delay(host);
         self.add(shared(cmd));
     }
 }
