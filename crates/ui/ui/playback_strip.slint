@@ -45,8 +45,9 @@ export component PlaybackStrip inherits Window {
     height: 31px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    // Same ToolStripProfessionalRenderer gradient as the record strip.
-    background: @linear-gradient(180deg, #fcfcfc 0%, #f9f9f9 50%, #f5f5f5 100%);
+    // Same ToolStripProfessionalRenderer gradient as the record strip
+    // (reference_recordform.png measures 253 -> 249 -> 246 top to bottom).
+    background: @linear-gradient(180deg, #fdfdfd 0%, #f9f9f9 50%, #f6f6f6 100%);
     title: "PlaybackForm";
 
     // ---- dynamic state (fed by strips.rs `PlaybackStripState`) -----------
@@ -134,8 +135,9 @@ export component PlaybackStrip inherits Window {
         height: parent.height;
         Rectangle {
             x: (parent.width - 1px) / 2;
+            y: 5px;
             width: 1px;
-            height: parent.height;
+            height: 20px;
             background: #a0a0a0;
         }
     }
@@ -176,8 +178,9 @@ export component PlaybackStrip inherits Window {
         height: parent.height;
         Rectangle {
             x: (parent.width - 1px) / 2;
+            y: 5px;
             width: 1px;
-            height: parent.height;
+            height: 20px;
             background: #a0a0a0;
         }
     }
@@ -218,8 +221,9 @@ export component PlaybackStrip inherits Window {
         height: parent.height;
         Rectangle {
             x: (parent.width - 1px) / 2;
+            y: 5px;
             width: 1px;
-            height: parent.height;
+            height: 20px;
             background: #a0a0a0;
         }
     }
@@ -250,8 +254,9 @@ export component PlaybackStrip inherits Window {
         height: parent.height;
         Rectangle {
             x: (parent.width - 1px) / 2;
+            y: 5px;
             width: 1px;
-            height: parent.height;
+            height: 20px;
             background: #a0a0a0;
         }
     }
@@ -278,8 +283,9 @@ export component PlaybackStrip inherits Window {
         height: parent.height;
         Rectangle {
             x: (parent.width - 1px) / 2;
+            y: 5px;
             width: 1px;
-            height: parent.height;
+            height: 20px;
             background: #a0a0a0;
         }
     }

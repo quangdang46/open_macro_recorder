@@ -10,8 +10,9 @@
 //! - `PlaybackForm.cs`: `NotifyStarted`, `PauseResume`, `OnEngineStopped`,
 //!   `UpdatePlayCount`, the `ProgressChanged`/`PlaybackIterationChanged`/
 //!   `StatusChanged`/`PlaybackFinished` handlers and `IPlaybackHost`.
-//! - `RecordForm.cs`: `TogglePause`, `UpdatePauseText`, `StopRecording`
-//!   (MouseUp -> trim clicks -> owner stop) and the tooltip strings.
+//! - `RecordForm.cs`: `TogglePause`-equivalent pause/resume caption
+//!   swaps, `StopRecording` (MouseUp -> trim clicks -> owner stop) and
+//!   the tooltip strings.
 
 use openrecorder_engine::{hotkey_string, PlaybackEvent, Settings};
 
@@ -38,13 +39,14 @@ pub const PLAYBACK_STRIP_HEIGHT: i32 = 31;
 /// right edge lands `547 - toolStrip.Width` px LEFT of the working-area
 /// edge for short statuses (quirk kept).
 pub const PLAYBACK_STRIP_DESIGNER_WIDTH: i32 = 547;
-/// RecordForm: `ClientSize 268x30`, then `Width = toolStrip1.Width` (~250,
-/// AutoSize content) and `Height = toolStrip1.Height` (31) on Load.
-pub const RECORD_STRIP_WIDTH: i32 = 250;
+/// RecordForm: `ClientSize 268x30`, then `Width = toolStrip1.Width` (~249 —
+/// reference_recordform.png measures the autosized strip at 249px) and
+/// `Height = toolStrip1.Height` (31) on Load.
+pub const RECORD_STRIP_WIDTH: i32 = 249;
 pub const RECORD_STRIP_HEIGHT: i32 = 31;
 /// RecordForm ctor runs BEFORE Load: `Left = Bounds.Width - Width` still
 /// sees the designer `Width` (268), then Load resizes the form to the
-/// ~250px toolStrip width — the strip's right edge lands ~18px LEFT of
+/// ~249px toolStrip width — the strip's right edge lands ~19px LEFT of
 /// `Bounds.Width` (quirk kept).
 pub const RECORD_STRIP_DESIGNER_WIDTH: i32 = 268;
 
@@ -279,7 +281,7 @@ pub fn record_strip_origin(
         wa_top,
         wa_left,
         screen_bounds_width,
-        // The ctor reads `Width` before Load resizes the form to ~250.
+        // The ctor reads `Width` before Load resizes the form to ~249.
         RECORD_STRIP_DESIGNER_WIDTH,
         on_the_right,
     )
@@ -1316,12 +1318,15 @@ fn native_frame_extra_handle(
 /// pause button's label follows `recorder.IsPaused`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RecordStripState {
-    /// `_recorder.IsPaused` — drives `UpdatePauseText`.
+    /// `_recorder.IsPaused` — drives the pause/resume caption swap.
     pub paused: bool,
 }
 
 impl RecordStripState {
-    /// `RecordForm.UpdatePauseText` — verbatim button captions.
+    /// `RecordForm.PauseRecording`/`ResumeRecording` — verbatim button
+    /// captions (`"Resume recording"` while `_bPause`, else
+    /// `"Pause recording"`; 0.1.0 sets `tbtnPause.Text` inline, there is
+    /// no `UpdatePauseText` method).
     pub fn pause_button_text(&self) -> &'static str {
         if self.paused {
             "Resume recording"
@@ -1330,8 +1335,9 @@ impl RecordStripState {
         }
     }
 
-    /// `RecordForm.TogglePause`: paused -> `Resume()`, else
-    /// `Pause()` + `TrimLastMouseClicks()` — returns the trim flag so the
+    /// `RecordForm.tbtnPause_Click`/`_hkPause_Pressed`: paused ->
+    /// `ResumeRecording()`, else `PauseRecording()` + trim — returns the
+    /// trim flag so the
     /// caller knows whether to call `trim_last_mouse_clicks` before pausing.
     /// (The actual recorder calls stay in the glue; this only encodes the
     /// branch + caption.)
@@ -1346,8 +1352,8 @@ impl RecordStripState {
     }
 }
 
-/// What `RecordStripState::toggle_pause` decided — mirrors
-/// `RecordForm.TogglePause`'s two branches.
+/// What `RecordStripState::toggle_pause` decided — mirrors the two
+/// branches of `RecordForm.tbtnPause_Click`/`_hkPause_Pressed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordPauseAction {
     /// `_recorder.Resume()`.
@@ -1563,7 +1569,7 @@ mod tests {
         // RecordForm basis is Bounds.Width (full screen), e.g. 1920 even
         // though the working area is narrower (taskbar/dock). The ctor
         // subtracts the DESIGNER width (268) — Load later shrinks the form
-        // to the ~250px toolStrip width, so the right edge lands ~18px
+        // to the ~249px toolStrip width, so the right edge lands ~19px
         // LEFT of the screen edge.
         assert_eq!(record_strip_origin(0, 0, 1920, true), (1920 - 268, 0));
         assert_eq!(record_strip_origin(0, 0, 1920, false), (0, 0));
