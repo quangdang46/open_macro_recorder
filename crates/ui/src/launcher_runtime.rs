@@ -62,6 +62,11 @@ use openrecorder_engine::single_instance::{
 use crate::launcher::{rows_from_entries, LauncherStore};
 use crate::LauncherRow;
 
+/// `on_message` sink — posts a status line to the UI thread.
+type MessageCallback = dyn Fn(&str) + Send + Sync;
+/// `on_fatal` sink — C# `Program.Main`'s `ExceptionForm` path.
+type FatalCallback = dyn Fn(String) + Send + Sync;
+
 /// Shared runtime state — everything behind `Arc` so hotkey callbacks,
 /// the playback worker and the UI thread can all reach it (same pattern
 /// as `PlaybackEngine`'s `Shared`).
@@ -82,12 +87,12 @@ struct Inner {
     playing_index: AtomicI32,
     /// Weak self-ref for hotkey/Finished callbacks (installed post-`Arc`).
     me: Mutex<Weak<Inner>>,
-    on_message: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    on_message: Mutex<Option<Arc<MessageCallback>>>,
     /// Fatal-error sink — C# `Program.Main`'s catch shows `ExceptionForm`
     /// (`ex.ToString()`) then the process exits. Fired for `.mcr` parse
     /// failures inside `Replay`, which propagate out of the hotkey/UI
     /// callback in the original.
-    on_fatal: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
+    on_fatal: Mutex<Option<Arc<FatalCallback>>>,
     on_show: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     on_exit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Engine events queued for the UI thread (the PlaybackForm strip
@@ -536,6 +541,12 @@ impl LauncherRuntime {
     }
 }
 
+impl Default for LauncherRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Inner {
     // ---------------- hotkey plumbing ------------------------------------
 
@@ -905,7 +916,7 @@ mod tests {
         drop(fatals);
         // Hotkeys stay unregistered like the dying C# process.
         assert!(
-            host.calls_named("unregister_hotkeys").len() >= 1
+            !host.calls_named("unregister_hotkeys").is_empty()
                 || host.calls_named("try_register_hotkey").is_empty()
         );
         let _ = std::fs::remove_dir_all(&dir);

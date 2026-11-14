@@ -1149,7 +1149,7 @@ pub fn open_edit_comment(
     Ok(())
 }
 
-/// Instantiate, populate and show `EditCSharpForm` — the large
+// Instantiate, populate and show `EditCSharpForm` — the large
 
 // ---- csFormPosition (registry `csFormPosition` = "W,H" outer size) ------
 
@@ -1285,7 +1285,7 @@ pub fn open_edit_csharp(
         form.on_maximize_toggle(move || {
             if let Some(f) = weak.upgrade() {
                 let maximized =
-                    crate::strips::toggle_window_maximize(&f.window(), f.get_window_maximized());
+                    crate::strips::toggle_window_maximize(f.window(), f.get_window_maximized());
                 f.set_window_maximized(maximized);
             }
         });
@@ -2182,10 +2182,7 @@ mod tests {
         ));
 
         for bad in ["", "   ", "class Foo {}", "class Program {}"] {
-            let d = CSharpDraft {
-                code: bad.into(),
-                ..Default::default()
-            };
+            let d = CSharpDraft { code: bad.into() };
             let mut guard = lock_command(&cmd).unwrap();
             assert_eq!(
                 d.apply(&mut *guard),
@@ -2259,7 +2256,6 @@ mod tests {
                 clipboard_text: "v".into(),
                 not_equal: true,
                 compare_mode: mode,
-                ..Default::default()
             };
             d.commit(&cmd).unwrap();
             assert!(matches!(
@@ -2384,7 +2380,6 @@ mod tests {
         });
         let mut d = IfMessageDraft {
             message_text: "  continue?  ".into(),
-            ..Default::default()
         };
         d.commit(&cmd).unwrap();
         assert!(matches!(

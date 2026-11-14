@@ -1619,8 +1619,10 @@ mod tests {
     #[test]
     fn mouse_apply_wheel_delta_only_for_wheel() {
         // "Wheel" persists the delta.
-        let mut cmd = MouseCommand::default();
-        cmd.wheel_delta = 7;
+        let mut cmd = MouseCommand {
+            wheel_delta: 7,
+            ..Default::default()
+        };
         let mut draft = MouseDraft::load(&cmd).unwrap();
         draft.event_text = "Wheel".to_string();
         draft.wheel_delta_text = "4".to_string();
@@ -1628,8 +1630,10 @@ mod tests {
         assert_eq!(cmd.wheel_delta, 4);
 
         // "HorizontalWheel" enables the box but keeps the old delta (C#).
-        let mut cmd = MouseCommand::default();
-        cmd.wheel_delta = 7;
+        let mut cmd = MouseCommand {
+            wheel_delta: 7,
+            ..Default::default()
+        };
         let mut draft = MouseDraft::load(&cmd).unwrap();
         draft.event_text = "HorizontalWheel".to_string();
         draft.wheel_delta_text = "4".to_string();
@@ -1668,9 +1672,10 @@ mod tests {
 
     #[test]
     fn keyboard_load_named_and_keycode() {
-        let mut cmd = KeyboardCommand::default();
-        cmd.key_code = 65; // 'A'
-        cmd.key_event_type = KeyboardEventType::KeyDown;
+        let mut cmd = KeyboardCommand {
+            key_code: 65, // 'A'
+            key_event_type: KeyboardEventType::KeyDown,
+        };
         let draft = KeyboardDraft::load(&cmd).unwrap();
         assert_eq!(draft.key_text, "A");
         assert!(draft.key_index > 0);

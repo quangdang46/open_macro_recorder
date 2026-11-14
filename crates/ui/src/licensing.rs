@@ -493,8 +493,10 @@ mod tests {
 
     #[test]
     fn update_prompt_choices() {
-        let mut settings = Settings::default();
-        settings.check_for_updates = true;
+        let mut settings = Settings {
+            check_for_updates: true,
+            ..Default::default()
+        };
         // Yes -> show UpdateProgress (download itself is stubbed).
         assert!(apply_update_prompt(UpdatePromptChoice::Yes, &mut settings));
         assert!(settings.check_for_updates);

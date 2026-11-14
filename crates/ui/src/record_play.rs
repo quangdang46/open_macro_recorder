@@ -1066,10 +1066,7 @@ impl Inner {
     fn play_from_cursor_inner(&self, selected: &[usize]) {
         let len = self.with_collection(|c| c.len());
         // C#: idx = FirstSelectedCommandIndex() (-1 -> 1), then Skip(idx).
-        let idx = match selected.iter().copied().min() {
-            Some(i) => i,
-            None => 1,
-        };
+        let idx = selected.iter().copied().min().unwrap_or(1);
         if idx >= len {
             self.set_status("No cursor position");
             return;
@@ -1367,7 +1364,7 @@ pub struct RecorderApp {
 
 impl RecorderApp {
     /// Production constructor — real platform backend + persisted settings
-    /// + the platform input tap (CGEventTap / LL hooks) that captures
+    /// plus the platform input tap (CGEventTap / LL hooks) that captures
     /// recorded input. Panics on OSes without a backend yet (same as
     /// `create_host`).
     pub fn new() -> Self {
@@ -1838,6 +1835,12 @@ impl RecorderApp {
     }
 }
 
+impl Default for RecorderApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1946,8 +1949,10 @@ mod tests {
         host.hotkey_registration_ok = true;
         let host: Arc<MockHost> = Arc::new(host);
         let dyn_host: Arc<dyn PlatformHost> = host.clone();
-        let mut settings = Settings::default();
-        settings.hide_recording_confirmation = true;
+        let settings = Settings {
+            hide_recording_confirmation: true,
+            ..Default::default()
+        };
         let app = RecorderApp::with_host(dyn_host, settings);
         app.with_collection_mut(|c| {
             c.add(key_cmd(0x20));
@@ -2248,8 +2253,10 @@ mod tests {
         app.with_collection_mut(|c| {
             c.add(key_cmd(0x41));
         });
-        let mut s = Settings::default();
-        s.number_of_playbacks = 3;
+        let s = Settings {
+            number_of_playbacks: 3,
+            ..Default::default()
+        };
         app.set_settings(s);
         app.play_x_times(1);
         assert!(wait_for(|| app.playback_state().finished));
@@ -2422,8 +2429,10 @@ mod tests {
         host.hotkey_registration_ok = true;
         let host: Arc<MockHost> = Arc::new(host);
         let dyn_host: Arc<dyn PlatformHost> = host.clone();
-        let mut settings = Settings::default();
-        settings.spy_mode = true;
+        let settings = Settings {
+            spy_mode: true,
+            ..Default::default()
+        };
         let app = RecorderApp::with_host(dyn_host, settings);
         app.record_start_replace();
         assert!(app.is_recording());

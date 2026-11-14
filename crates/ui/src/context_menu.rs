@@ -444,7 +444,7 @@ mod tests {
         let insert = get("Insert");
         assert_eq!(insert.action_id, "");
         assert_eq!(insert.icon_name, None);
-        assert!(insert.children.len() > 0);
+        assert!(!insert.children.is_empty());
     }
 
     #[test]
@@ -566,7 +566,7 @@ mod tests {
             .unwrap();
         assert!(if_group.submenu_height > 0);
         assert_eq!(if_group.submenu_width, 529);
-        assert_eq!(if_group.children.row_count() as usize, 14);
+        assert_eq!(if_group.children.row_count(), 14);
         // Icons loaded for the five icon-bearing leaves.
         let cut = slint_items.iter().find(|i| i.label == "Cut").unwrap();
         assert!(cut.icon.path().is_some());

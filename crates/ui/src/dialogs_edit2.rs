@@ -1229,6 +1229,9 @@ pub enum BrowseTarget {
     IfFileExistsPath,
 }
 
+/// `EditMoveWndForm.btnGetWndPos` probe — `None` leaves the fields alone.
+pub type WindowProbeHook = dyn Fn(&str) -> Option<MoveWndProbe>;
+
 /// Side-effects the shell supplies for the batch-2 dialogs that have no
 /// `PlatformHost`/`EditDialogHooks` equivalent. `None` fields are no-ops.
 #[derive(Clone, Default)]
@@ -1245,7 +1248,7 @@ pub struct Edit2DialogHooks {
     /// its state + rect (the C# `WinApi.GetHWndByCaption` +
     /// `GetWindowState` + `GetWndPosition` chain, which has no
     /// `PlatformHost` equivalent yet). `None` leaves the fields alone.
-    pub window_probe: Option<Rc<dyn Fn(&str) -> Option<MoveWndProbe>>>,
+    pub window_probe: Option<Rc<WindowProbeHook>>,
     /// See [`EditDialogHooks::mark_dirty`] — same `WasChanged`-before-
     /// validation quirk, forwarded through [`Self::as_edit1_hooks`].
     pub mark_dirty: Option<Rc<dyn Fn()>>,

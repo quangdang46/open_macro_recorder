@@ -592,7 +592,7 @@ fn edit1_hooks(ctx: &ShellCtx) -> EditDialogHooks {
 fn edit2_hooks(ctx: &ShellCtx) -> Edit2DialogHooks {
     Edit2DialogHooks {
         notify: Some(Rc::new(|req| notify_request(&req))),
-        pick_file: Some(Rc::new(|target| pick_browse_file(target))),
+        pick_file: Some(Rc::new(pick_browse_file)),
         window_probe: None,
         mark_dirty: Some(dirty_mark(ctx)),
     }
@@ -1209,7 +1209,7 @@ fn open_settings_dialog(ctx: &ShellCtx) {
                 }
                 Err(conflict) => {
                     // C# shows conflict.message and keeps the dialog open.
-                    notify_user_titled(&conflict.message, "Error");
+                    notify_user_titled(conflict.message, "Error");
                 }
             }
         });
@@ -1277,7 +1277,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
             // fails; our text field can — keep the dialog open on error.
             match draft.to_spec() {
                 Ok(spec) => {
-                    create_scheduled_task(&spec, &form.get_macro_file_path().to_string());
+                    create_scheduled_task(&spec, form.get_macro_file_path().as_ref());
                     let _ = form.hide();
                 }
                 Err(e) => {
@@ -1458,7 +1458,7 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
         form.on_maximize_toggle(move || {
             if let Some(f) = weak.upgrade() {
                 let maximized =
-                    crate::strips::toggle_window_maximize(&f.window(), f.get_window_maximized());
+                    crate::strips::toggle_window_maximize(f.window(), f.get_window_maximized());
                 f.set_window_maximized(maximized);
             }
         });
@@ -1529,16 +1529,15 @@ fn open_register_dialog(ctx: &ShellCtx) {
             match dialogs_misc::trial_register_attempt(&draft) {
                 // C# `Register() == Expired` -> Yes/No "Serial expired";
                 // Yes opens the upgrade URL. `Invalid` is silent.
-                dialogs_misc::LicenseVerify::Expired => {
+                dialogs_misc::LicenseVerify::Expired
                     if confirm_yes_no_titled(
                         "Gosh, sorry, your serial number is not valid for this version. Would you like to purchase an upgrade? It's only half the price for you.",
                         "Serial expired",
-                    ) {
+                    ) => {
                         ctx2.recorder
                             .host()
                             .open_url(dialogs_misc::TRIAL_UPGRADE_URL);
                     }
-                }
                 _ => {}
             }
         });
@@ -1788,19 +1787,15 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
                 return;
             };
             let draft = dialogs_misc::trial_draft_from_form(&f);
-            match dialogs_misc::trial_register_attempt(&draft) {
-                dialogs_misc::LicenseVerify::Expired => {
-                    if confirm_yes_no_titled(
-                        "Gosh, sorry, your serial number is not valid for this version. Would you like to purchase an upgrade? It's only half the price for you.",
-                        "Serial expired",
-                    ) {
-                        ctx2.recorder
-                            .host()
-                            .open_url(dialogs_misc::TRIAL_UPGRADE_URL);
-                    }
+            if dialogs_misc::trial_register_attempt(&draft) == dialogs_misc::LicenseVerify::Expired
+                && confirm_yes_no_titled(
+                    "Gosh, sorry, your serial number is not valid for this version. Would you like to purchase an upgrade? It's only half the price for you.",
+                    "Serial expired",
+                ) {
+                    ctx2.recorder
+                        .host()
+                        .open_url(dialogs_misc::TRIAL_UPGRADE_URL);
                 }
-                _ => {}
-            }
         });
     }
     {
@@ -2253,7 +2248,7 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
 /// Handle a [`MenuOutcome`] — the single entry point `main.rs` calls for
 /// `menu-action`, `toolbar-action`, forwarded `ShowMe` requests and
 /// scheduler auto-open. Recurses for chained outcomes.
-pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, action: &str) {
+pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) {
     match outcome {
         MenuOutcome::Handled => {
             // Keep the recorder's settings clone in step — it persists
@@ -2337,7 +2332,7 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, action: &str) {
             // Yes -> `begin_record_confirmed`, No -> stay idle.
             if confirm_yes_no_titled(RECORD_OVERWRITE_MESSAGE, "Confirmation") {
                 let next = ctx.state.borrow_mut().begin_record_confirmed(mode);
-                handle_menu_outcome(ctx, next, action);
+                handle_menu_outcome(ctx, next, _action);
             }
         }
         MenuOutcome::ShowMiscDialog(misc) => match misc {

@@ -15,6 +15,7 @@
 //! - command classes keep their C# type name (e.g. `"MouseCommand"`),
 //! - commands built via `MacroCommand.CreateFromCommandString(...)`
 //!   keep the verbatim command string (e.g. `"ENDIF"`, `"PAUSE PLAYBACK"`).
+//!
 //! `icon` is the `main_*` asset base name under `assets/recorder/Icons/`
 //! (no `.png` suffix); `None` maps to the C# default `"icon00"`.
 

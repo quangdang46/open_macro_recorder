@@ -277,7 +277,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         window.on_maximize_toggle(move || {
             if let Some(w) = weak_cap.upgrade() {
                 let maximized =
-                    strips::toggle_window_maximize(&w.window(), w.get_window_maximized());
+                    strips::toggle_window_maximize(w.window(), w.get_window_maximized());
                 w.set_window_maximized(maximized);
             }
         });
@@ -358,7 +358,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         window.invoke_focus_list();
         // `ShowMe` pulses `TopMost` + activates so the window comes to
         // the front — `foreground_window` is the closest equivalent.
-        let _ = strips::foreground_window(&window.window());
+        let _ = strips::foreground_window(window.window());
         #[cfg(any(windows, target_os = "macos"))]
         {
             if let Some(t) = tray.borrow().as_ref() {
@@ -637,7 +637,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             // tick; unminimize first so `hide()` leaves a clean state
             // (same end state as the C# `Hide()` — not iconic).
             if !win.get_hidden()
-                && (win.window().is_minimized() || strips::native_window_minimized(&win.window()))
+                && (win.window().is_minimized() || strips::native_window_minimized(win.window()))
             {
                 win.window().set_minimized(false);
                 win.set_hidden(true);
@@ -729,7 +729,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     // (same fix as `main.rs`'s shell tick).
                     playback_strip_pos = None;
                     playback_hide_ticks += 1;
-                    if playback_hide_ticks == 1 || playback_hide_ticks % 40 == 0 {
+                    if playback_hide_ticks == 1 || playback_hide_ticks.is_multiple_of(40) {
                         if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade())
                         {
                             let _ = strip.hide();
@@ -1123,7 +1123,7 @@ fn open_edit_dialog(
             // `btnBrowse_Click`: InitialDirectory =
             // GetDirectoryName(tbPath.Text), filter "Macro files|*.mcr".
             let Some(form) = weak.upgrade() else { return };
-            let dir = launcher_dialogs::browse_initial_dir(&form.get_path_text().to_string());
+            let dir = launcher_dialogs::browse_initial_dir(form.get_path_text().as_ref());
             let mut dialog = rfd::FileDialog::new()
                 .add_filter("Macro files", &["mcr"])
                 .set_file_name(launcher_dialogs::MACRO_FILE_DEFAULT_EXT);

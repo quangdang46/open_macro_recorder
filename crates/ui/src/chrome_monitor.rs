@@ -124,17 +124,17 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
             let f = win_obj.frame();
             let screen_h = NSScreen::screens(mtm)
                 .firstObject()
-                .map(|s| f64::from(s.frame().size.height))
+                .map(|s| s.frame().size.height)
                 .unwrap_or(0.0);
             let mouse = NSEvent::mouseLocation();
             // Top-left origin, points — the space NSWindow frames get
             // converted into for the resize math.
-            let mx = f64::from(mouse.x);
-            let my = screen_h - f64::from(mouse.y);
-            let fx = f64::from(f.origin.x);
-            let fy = screen_h - (f64::from(f.origin.y) + f64::from(f.size.height));
-            let fw = f64::from(f.size.width);
-            let fh = f64::from(f.size.height);
+            let mx = mouse.x;
+            let my = screen_h - mouse.y;
+            let fx = f.origin.x;
+            let fy = screen_h - (f.origin.y + f.size.height);
+            let fw = f.size.width;
+            let fh = f.size.height;
             // Distances to each edge in top-left points.
             let dl = mx - fx;
             let dr = fx + fw - mx;
@@ -214,10 +214,8 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
                 }
                 let scale = win_obj
                     .screen()
-                    .map(|s| f64::from(s.backingScaleFactor()))
-                    .or_else(|| {
-                        NSScreen::mainScreen(mtm).map(|s| f64::from(s.backingScaleFactor()))
-                    })
+                    .map(|s| s.backingScaleFactor())
+                    .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.backingScaleFactor()))
                     .unwrap_or(1.0);
                 *dst.borrow_mut() = Some((
                     win_ptr,

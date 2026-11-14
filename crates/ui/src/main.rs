@@ -502,7 +502,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 return slint::CloseRequestResponse::KeepWindowShown;
             };
             let win_window = win.window();
-            if dialog_shell::close_app(&ctx, &win_window, autoclose) {
+            if dialog_shell::close_app(&ctx, win_window, autoclose) {
                 slint::CloseRequestResponse::HideWindow
             } else {
                 slint::CloseRequestResponse::KeepWindowShown
@@ -580,7 +580,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         window.on_caption_close(move || {
             let Some(w) = weak_cap.upgrade() else { return };
             let win_window = w.window();
-            if dialog_shell::close_app(&ctx, &win_window, autoclose) {
+            if dialog_shell::close_app(&ctx, win_window, autoclose) {
                 let _ = win_window.hide();
             }
         });
@@ -1050,7 +1050,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 geometry_attempts += 1;
                 let handle = win.window().window_handle();
                 if handle.window_handle().is_ok() {
-                    apply_startup_geometry(&win.window(), &startup_settings, screen_w, screen_h);
+                    apply_startup_geometry(win.window(), &startup_settings, screen_w, screen_h);
                     if startup_settings.start_maximized {
                         win.window().set_maximized(true);
                         win.set_window_maximized(true);
@@ -1240,7 +1240,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     record_strip_pos = None;
                 }
                 if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                    if strip_hide_ticks == 1 || strip_hide_ticks % 40 == 0 {
+                    if strip_hide_ticks == 1 || strip_hide_ticks.is_multiple_of(40) {
                         let _ = strip.hide();
                     }
                 }
@@ -1255,7 +1255,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     playback_strip_pos = None;
                 }
                 if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                    if playback_hide_ticks == 1 || playback_hide_ticks % 40 == 0 {
+                    if playback_hide_ticks == 1 || playback_hide_ticks.is_multiple_of(40) {
                         let _ = strip.hide();
                     }
                 }
@@ -1296,7 +1296,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             // appeared) — once per 2 s is plenty for the race.
             if !visible {
                 hide_ticks += 1;
-                if window_visible != Some(false) || hide_ticks % 40 == 0 {
+                if window_visible != Some(false) || hide_ticks.is_multiple_of(40) {
                     window_visible = Some(false);
                     let _ = win.hide();
                 }

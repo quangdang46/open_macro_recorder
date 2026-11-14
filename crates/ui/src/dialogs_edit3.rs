@@ -1072,9 +1072,13 @@ pub fn if_image_draft_from_line(line: &str) -> Option<IfImageDraft> {
 // open `ImageOverlayForm` (Escape reports `Rect::EMPTY`, the C#
 // `SelectedRectangle` staying `(0,0,0,0)`).
 
+/// Stored once-per-dialog close callback — see the `on_closed` contract
+/// on [`open_dialog`]-style entry points below.
+type ClosedHook = Option<Box<dyn FnOnce(DialogOutcome, Option<SharedCommand>)>>;
+
 struct DialogSession {
     finished: bool,
-    on_closed: Option<Box<dyn FnOnce(DialogOutcome, Option<SharedCommand>)>>,
+    on_closed: ClosedHook,
 }
 
 /// Hide the window and report the outcome exactly once. Local copy of
@@ -1224,7 +1228,7 @@ fn open_color_picker(
         picker.on_maximize_toggle(move || {
             if let Some(f) = weak.upgrade() {
                 let maximized =
-                    crate::strips::toggle_window_maximize(&f.window(), f.get_window_maximized());
+                    crate::strips::toggle_window_maximize(f.window(), f.get_window_maximized());
                 f.set_window_maximized(maximized);
             }
         });
@@ -2551,8 +2555,8 @@ mod tests {
         let mut host = MockHost::new();
         host.screen_size = (4, 4);
         // all pixels 0x112233 except (1,1) = 0xFF0000.
-        let mut rgb = vec![0x11u8, 0x22, 0x33].repeat(16);
-        let i = ((1 * 4 + 1) * 3) as usize;
+        let mut rgb = [0x11u8, 0x22, 0x33].repeat(16);
+        let i = ((4 + 1) * 3) as usize;
         rgb[i] = 0xFF;
         rgb[i + 1] = 0;
         rgb[i + 2] = 0;
@@ -2584,7 +2588,7 @@ mod tests {
         host.capture = Some(ScreenCaptureRgb24 {
             width: 2,
             height: 2,
-            rgb24: vec![255, 0, 0].repeat(4),
+            rgb24: [255, 0, 0].repeat(4),
         });
         let cmd = IfImageCommand {
             image_bytes: Some(needle),

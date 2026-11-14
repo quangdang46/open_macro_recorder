@@ -313,8 +313,8 @@ mod tests {
         // `GetStringRepresentation` has no "(none)" shortcut: Keys.None
         // ("None") loses its first char via Substring(1) -> "one".
         assert_eq!(HotkeyEntry::default().hotkey_display(), "one");
-        assert_eq!(HotkeyEntry::default().is_empty(), true);
-        assert_eq!(HotkeyEntry::default().enabled, true);
+        assert!(HotkeyEntry::default().is_empty());
+        assert!(HotkeyEntry::default().enabled);
     }
 
     #[test]
@@ -361,8 +361,10 @@ mod tests {
         assert!(!starts_minimized(&store, &["nominimize".to_string()]));
         assert!(starts_minimized(&store, &["other".to_string()]));
 
-        let mut off = LauncherStore::default();
-        off.start_minimized = false;
+        let off = LauncherStore {
+            start_minimized: false,
+            ..Default::default()
+        };
         assert!(!starts_minimized(&off, &[]));
     }
 
@@ -372,7 +374,7 @@ mod tests {
         let e: HotkeyEntry = serde_json::from_str(r#"{"Key": 0, "Path": "x.mcr"}"#).unwrap();
         assert_eq!(e.vk, 0);
         assert_eq!(e.path, "x.mcr");
-        assert_eq!(e.enabled, true); // field default
+        assert!(e.enabled); // field default
     }
 
     #[test]

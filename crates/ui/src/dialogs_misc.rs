@@ -70,7 +70,7 @@ impl HotkeyChord {
     }
 
     fn mods_i32(self) -> i32 {
-        self.mods.0 as i32
+        self.mods.0
     }
 
     fn from_i32(vk: i32, mods: i32) -> Self {
@@ -1397,13 +1397,15 @@ mod tests {
 
     #[test]
     fn settings_round_trip_preserves_all_fields() {
-        let mut s = Settings::default();
-        s.playback_speed = 3;
-        s.number_of_playbacks = 7;
-        s.spy_mode = true;
-        s.record_mouse_offsets = true;
-        s.step_by_step_play_key = 0x71;
-        s.hide_recording_confirmation = true;
+        let s = Settings {
+            playback_speed: 3,
+            number_of_playbacks: 7,
+            spy_mode: true,
+            record_mouse_offsets: true,
+            step_by_step_play_key: 0x71,
+            hide_recording_confirmation: true,
+            ..Default::default()
+        };
         let draft = SettingsDraft::from_settings(&s);
         let mut back = Settings::default();
         draft.apply_to_settings(&mut back);
@@ -1619,7 +1621,7 @@ mod tests {
         draft.first_run_text = "garbage".into();
         assert_eq!(draft.to_spec().unwrap_err(), ScheduleError::InvalidFirstRun);
         let ok = ScheduleDraft::from_spec(&spec, "/tmp/x.mcr");
-        assert_eq!(ok.to_spec().unwrap(), *(&spec));
+        assert_eq!(ok.to_spec().unwrap(), spec);
     }
 
     // ---------------- WelcomeForm ----------------------------------------
@@ -1813,8 +1815,10 @@ mod tests {
 
     #[test]
     fn update_fail_dismiss_disables_update_checks() {
-        let mut s = Settings::default();
-        s.check_for_updates = true;
+        let mut s = Settings {
+            check_for_updates: true,
+            ..Default::default()
+        };
         update_fail_apply_choice(UpdateFailChoice::Dismiss, &mut s);
         assert!(!s.check_for_updates);
         let mut s = Settings::default();

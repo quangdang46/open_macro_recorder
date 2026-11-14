@@ -236,7 +236,7 @@ pub fn settings_draft(
         hide_play_wnd: settings.hide_play_wnd,
         abort_play_key: settings.abort_play_key,
         // HotkeyModifiersNative drops the Win bit on load.
-        abort_play_key_mod: (i32::from(settings.abort_play_key_mod.0) & LAUNCHER_MOD_MASK),
+        abort_play_key_mod: (settings.abort_play_key_mod.0 & LAUNCHER_MOD_MASK),
     }
 }
 
@@ -517,16 +517,11 @@ const LAUNCHER_SETTINGS_FILE: &str = "launcher_settings.json";
 /// stores.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
+#[derive(Default)]
 pub struct LauncherSettingsStore {
     /// C# `Settings.AutoStart` — true when the `...\CurrentVersion\Run`
     /// value "OpenMacroRecorder Hotkey Macro Launcher" exists. Default false.
     pub auto_start: bool,
-}
-
-impl Default for LauncherSettingsStore {
-    fn default() -> Self {
-        Self { auto_start: false }
-    }
 }
 
 /// `<config>/OpenMacroRecorder/launcher_settings.json`.
@@ -605,8 +600,10 @@ mod tests {
         assert_eq!(draft.vk, 0x58);
 
         // commit writes the masked modifier back.
-        let mut target = HotkeyEntry::default();
-        target.enabled = false; // untouched by the dialog
+        let mut target = HotkeyEntry {
+            enabled: false, // untouched by the dialog
+            ..Default::default()
+        };
         let d = HotkeyDraft {
             path: String::new(),
             vk: 0x59,
@@ -615,7 +612,7 @@ mod tests {
         // path invalid -> commit fails before writing anything
         assert!(d.commit(&mut target).is_err());
         assert_eq!(target.vk, 0);
-        assert_eq!(target.enabled, false);
+        assert!(!target.enabled);
     }
 
     #[test]
@@ -746,10 +743,12 @@ mod tests {
             entries: Vec::new(),
             start_minimized: false,
         };
-        let mut settings = Settings::default();
-        settings.hide_play_wnd = true;
-        settings.abort_play_key = 0x51;
-        settings.abort_play_key_mod = HotkeyModifiers::CONTROL | HotkeyModifiers::WIN;
+        let mut settings = Settings {
+            hide_play_wnd: true,
+            abort_play_key: 0x51,
+            abort_play_key_mod: HotkeyModifiers::CONTROL | HotkeyModifiers::WIN,
+            ..Default::default()
+        };
 
         let draft = settings_draft(&store, &settings, true);
         assert!(draft.auto_start);
