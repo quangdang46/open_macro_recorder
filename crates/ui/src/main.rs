@@ -368,6 +368,82 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         });
     }
 
+    // Custom caption buttons (no-frame chrome): minimize/maximize/close
+    // map to the same winit calls the OS caption buttons would make;
+    // close funnels through the same `close_app` dirty-save gate as
+    // `on_close_requested`.
+    //
+    // `saved_caption_rect` remembers the pre-maximize frame: winit's
+    // unzoom restores `standardFrame`, which on borderless windows
+    // clamps to the minimum size instead of the previous rect.
+    let saved_caption_rect = Rc::new(std::cell::RefCell::new(
+        None::<(slint::PhysicalPosition, slint::PhysicalSize)>,
+    ));
+    {
+        let weak_cap = window.as_weak();
+        window.on_caption_minimize(move || {
+            if let Some(w) = weak_cap.upgrade() {
+                w.window().set_minimized(true);
+            }
+        });
+    }
+    {
+        let weak_cap = window.as_weak();
+        let saved = Rc::clone(&saved_caption_rect);
+        window.on_caption_maximize_toggle(move || {
+            let Some(w) = weak_cap.upgrade() else { return };
+            let win = w.window();
+            // `is_maximized()` is unreliable on borderless NSWindows, so
+            // the .slint property (fed by every toggle path) is the
+            // primary source of truth; OR with the OS query for safety.
+            let maximized = !(w.get_window_maximized() || win.is_maximized());
+            if maximized {
+                *saved.borrow_mut() = Some((win.position(), win.size()));
+            }
+            win.set_maximized(maximized);
+            w.set_window_maximized(maximized);
+            if !maximized {
+                if let Some((pos, size)) = saved.borrow_mut().take() {
+                    win.set_size(slint::WindowSize::Physical(size));
+                    win.set_position(pos);
+                }
+            }
+        });
+    }
+    {
+        let weak_cap = window.as_weak();
+        let saved = Rc::clone(&saved_caption_rect);
+        window.on_caption_double_click(move || {
+            if let Some(w) = weak_cap.upgrade() {
+                let win = w.window();
+                let maximized = !(w.get_window_maximized() || win.is_maximized());
+                if maximized {
+                    *saved.borrow_mut() = Some((win.position(), win.size()));
+                }
+                win.set_maximized(maximized);
+                w.set_window_maximized(maximized);
+                if !maximized {
+                    if let Some((pos, size)) = saved.borrow_mut().take() {
+                        win.set_size(slint::WindowSize::Physical(size));
+                        win.set_position(pos);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        let weak_cap = window.as_weak();
+        let autoclose = launch.autoclose;
+        window.on_caption_close(move || {
+            let Some(w) = weak_cap.upgrade() else { return };
+            let win_window = w.window();
+            if dialog_shell::close_app(&ctx, &win_window, autoclose) {
+                let _ = win_window.hide();
+            }
+        });
+    }
+
     // Startup gate — C# `Program.Main` shows `TrialForm` before
     // `MainForm` while unlicensed (only "Evaluate" continues; any other
     // close exits). Licensed builds fall through to the Welcome screen,
@@ -728,6 +804,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     );
                     if startup_settings.start_maximized {
                         win.window().set_maximized(true);
+                        win.set_window_maximized(true);
                     }
                     geometry_applied = true;
                 } else if geometry_attempts >= 40 {

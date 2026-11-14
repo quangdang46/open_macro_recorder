@@ -2,6 +2,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/hotkey_control.slint");
     println!("cargo:rerun-if-changed=src/demo.slint");
     println!("cargo:rerun-if-changed=ui/main_window.slint");
+    println!("cargo:rerun-if-changed=ui/caption_button.slint");
     println!("cargo:rerun-if-changed=ui/menus.slint");
     println!("cargo:rerun-if-changed=ui/palette_rail.slint");
     println!("cargo:rerun-if-changed=ui/command_list.slint");
@@ -20,6 +21,7 @@ fn main() {
     // (its ContextMenuItem struct lands in main_window.rs's public API);
     // lib.rs wraps this generated file in `context_menu_widget`.
     slint_build::compile("ui/context_menu.slint").unwrap();
+    slint_build::compile("ui/caption_button.slint").unwrap();
     slint_build::compile("ui/main_window.slint").unwrap();
 
     // PlaybackForm/RecordForm borderless strips (bead ui-strips-zpa).

@@ -1,0 +1,65 @@
+// Win10/11 caption button — 46x32, glyph primitives, hover light gray,
+// close hover Windows red (#E81123). `kind`: 0=min 1=max 2=restore 3=close.
+export component CaptionButton inherits Rectangle {
+
+    in property <int> kind: 0;
+    callback clicked();
+
+    width: 46px;
+    height: 32px;
+    background: btn.has-hover
+        ? (kind == 3 ? #e81123 : #ebebeb)
+        : #00000000;
+
+    btn := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    // glyph color: white on red close-hover, else Win11 caption ink.
+    property <color> glyph-color: (kind == 3 && btn.has-hover) ? #ffffff : #1f1f1f;
+
+    // minimize — 10x2 centered line
+    if (kind == 0) : Rectangle {
+        width: 10px; height: 2px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: root.glyph-color;
+    }
+    // maximize — 10x10 outline
+    if (kind == 1) : Rectangle {
+        width: 10px; height: 10px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-width: 1.5px;
+        border-color: root.glyph-color;
+        background: #00000000;
+    }
+    // restore — two overlapping squares
+    if (kind == 2) : Rectangle {
+        width: 8px; height: 8px;
+        x: (parent.width - self.width) / 2 + 2px;
+        y: (parent.height - self.height) / 2 - 2px;
+        border-width: 1.5px;
+        border-color: root.glyph-color;
+        background: #ffffff;
+    }
+    if (kind == 2) : Rectangle {
+        width: 8px; height: 8px;
+        x: (parent.width - self.width) / 2 - 2px;
+        y: (parent.height - self.height) / 2 + 2px;
+        border-width: 1.5px;
+        border-color: root.glyph-color;
+        background: #00000000;
+    }
+    // close — multiplication sign reads as the Win32 X glyph
+    if (kind == 3) : Text {
+        text: "×";
+        color: root.glyph-color;
+        font-size: 15px;
+        font-weight: 400;
+        width: 100%;
+        height: 100%;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}

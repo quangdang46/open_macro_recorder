@@ -21,15 +21,23 @@ import { DropDownMenu } from "menus.slint";
 import { CommandList, CommandRow } from "command_list.slint";
 import { ContextMenu, ContextMenuItem } from "context_menu.slint";
 import { MenuStrip, MenuDropOverlay, MenuNode1 } from "menu_strip.slint";
+import { CaptionButton } from "caption_button.slint";
 
 export component MainWindow inherits Window {
-    // C# MainForm uses the standard OS caption — native frame (traffic
-    // lights on macOS, Windows chrome on Windows), matching what the
-    // original renders under Wine-on-macOS.
+    // Windows-style custom chrome: the original is a WinForms app, so on
+    // macOS we draw the Win10/11 caption ourselves instead of showing
+    // traffic lights. `no-frame` drops the native frame; Slint's
+    // WindowMoveArea + resize-border-width restore drag/resize, and
+    // `native_frame_extra` already measures ~0 for borderless windows.
+    no-frame: true;
+    // Invisible edge-resize zone — Windows' sizing border is ~8px.
+    resize-border-width: 8px;
     preferred-width: 1476px;
-    preferred-height: 1172px;
+    // +32px for the custom caption: C# ClientSize 1172 excludes the OS
+    // titlebar, and our caption now lives inside the window.
+    preferred-height: 1204px;
     min-width: 1114px;
-    min-height: 816px;
+    min-height: 848px;
     // slint-backend-winit propagates `min-width` into the winit window's
     // MAX inner size on macOS (NSWindow.maxSize.width = 1114), which
     // clamps every programmatic resize. Explicit huge maxes override it.
@@ -51,9 +59,19 @@ export component MainWindow inherits Window {
     // file load — the suffix survives only until the first post-startup
     // New/Open/SaveAs rewrite (`MainForm.cs:945-968`).
     in property <bool> title-license-suffix: true;
-    title: (title-set
+    // Shared by the OS title and the custom caption text.
+    private property <string> window-caption-text: (title-set
         ? "OpenMacroRecorder - " + (file-path == "" ? "Untitled" : file-path)
         : "Macro Recorder") + (title-license-suffix ? title-suffix : "");
+    title: window-caption-text;
+
+    // Custom caption state: maximize glyph swaps square <-> restore, and
+    // the buttons report through the callbacks below.
+    in property <bool> window-maximized: false;
+    callback caption-minimize();
+    callback caption-maximize-toggle();
+    callback caption-close();
+    callback caption-double-click();
 
     // ---- dynamic menu/toolbar state (fed from settings + command list) ----
     in property <bool> undo-enabled: false;
@@ -522,6 +540,58 @@ export component MainWindow inherits Window {
         col := VerticalLayout {
             spacing: 0px;
 
+
+            // ---------------- custom caption (Win10/11 style) ----
+            // no-frame window: white active caption, centered title,
+            // 46px min/max/close buttons, red close-hover. WindowMoveArea
+            // wraps the draggable region; its children stay clickable.
+            caption := Rectangle {
+                height: 32px;
+                background: #ffffff;
+
+                caption-drag := WindowMoveArea {
+                    caption-icon := Image {
+                        source: @image-url("../../../assets/recorder/Icons/app_icon.png");
+                        width: 16px;
+                        height: 16px;
+                        x: 12px;
+                        y: 8px;
+                    }
+                    caption-label := Text {
+                        text: root.window-caption-text;
+                        color: #1f1f1f;
+                        font-size: 12px;
+                        width: 100%;
+                        height: 100%;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    caption-dblclick := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        double-clicked => { root.caption-double-click(); }
+                    }
+                }
+
+                // Sibling of WindowMoveArea (not a child) so presses on
+                // the buttons never start a window move — Win32 behavior.
+                caption-buttons := HorizontalLayout {
+                    alignment: end;
+                    spacing: 0px;
+                    CaptionButton {
+                        kind: 0;
+                        clicked => { root.caption-minimize(); }
+                    }
+                    CaptionButton {
+                        kind: root.window-maximized ? 2 : 1;
+                        clicked => { root.caption-maximize-toggle(); }
+                    }
+                    CaptionButton {
+                        kind: 3;
+                        clicked => { root.caption-close(); }
+                    }
+                }
+            }
 
             // ---------------- menu strip (menuStrip1, height 35) ------
             // Custom-drawn replacement for Slint's `MenuBar` — see
