@@ -426,8 +426,8 @@ pub struct IfParser;
 fn pixel_xy(fields: &[&str]) -> Result<(i32, i32, bool), String> {
     let xs = field(fields, 1)?;
     let ys = field(fields, 2)?;
-    if xs.starts_with('R') {
-        Ok((parse_int(&xs[1..])?, parse_int(&substring1(ys)?)?, true))
+    if let Some(stripped) = xs.strip_prefix('R') {
+        Ok((parse_int(stripped)?, parse_int(&substring1(ys)?)?, true))
     } else {
         Ok((parse_int(xs)?, parse_int(ys)?, false))
     }

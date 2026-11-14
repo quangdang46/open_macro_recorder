@@ -305,9 +305,7 @@ pub struct EndRepeatCommand;
 
 impl MacroCommand for EndRepeatCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        let Some(state) = ctx.repeaters.last_mut() else {
-            return None;
-        };
+        let state = ctx.repeaters.last_mut()?;
         if state.iterate() {
             return Some(state.command_index);
         }

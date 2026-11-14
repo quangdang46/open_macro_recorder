@@ -216,7 +216,7 @@ struct Shared {
     mouse_move_counter: AtomicI64,
     time_of_last_move: AtomicI64,
 
-    event_handlers: Mutex<Vec<Arc<dyn Fn(PlaybackEvent) + Send + Sync>>>,
+    event_handlers: Mutex<Vec<PlaybackEventHandler>>,
 
     /// Weak self-reference installed by `PlaybackEngine::new` so hotkey
     /// callbacks (which only receive `Weak<Shared>`) can reach `start` /
@@ -809,6 +809,9 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         "unknown panic".to_string()
     }
 }
+
+/// Subscriber callback for [`PlaybackEvent`]s.
+type PlaybackEventHandler = Arc<dyn Fn(PlaybackEvent) + Send + Sync>;
 
 /// Port of `PlaybackEngine` — see module docs for the threading model.
 ///

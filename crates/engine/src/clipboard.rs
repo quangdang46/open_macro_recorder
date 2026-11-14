@@ -157,7 +157,7 @@ pub fn clipboard_value_matches(
 ) -> bool {
     // `string.IsNullOrEmpty(text)` — null or "".
     if compare_type == ClipboardCompareType::Empty {
-        return text.map_or(true, str::is_empty);
+        return text.is_none_or(str::is_empty);
     }
     // All other compare types require a non-empty clipboard text.
     let Some(t) = text.filter(|s| !s.is_empty()) else {

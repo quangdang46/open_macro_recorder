@@ -190,7 +190,7 @@ pub trait CommandParser: Send + Sync {
 }
 
 /// Box a concrete command into a [`SharedCommand`] slot.
-pub fn shared_command(cmd: impl MacroCommand + Send + 'static) -> SharedCommand {
+pub fn shared_command(cmd: impl MacroCommand + 'static) -> SharedCommand {
     Arc::new(Mutex::new(cmd))
 }
 
@@ -489,12 +489,14 @@ fn decode_stream_reader(bytes: &[u8]) -> String {
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| {
             if little_endian {
-                u16::from_le_bytes([c[0], c[1]])
+                u16::from_le_bytes(*c)
             } else {
-                u16::from_be_bytes([c[0], c[1]])
+                u16::from_be_bytes(*c)
             }
         })
         .collect();
@@ -510,15 +512,15 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
 
 fn decode_utf32(bytes: &[u8], little_endian: bool) -> String {
     let mut out = String::new();
-    for c in bytes.chunks_exact(4) {
+    for c in bytes.as_chunks::<4>().0 {
         let v = if little_endian {
-            u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+            u32::from_le_bytes(*c)
         } else {
-            u32::from_be_bytes([c[0], c[1], c[2], c[3]])
+            u32::from_be_bytes(*c)
         };
         out.push(char::from_u32(v).unwrap_or(char::REPLACEMENT_CHARACTER));
     }
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         out.push(char::REPLACEMENT_CHARACTER);
     }
     out

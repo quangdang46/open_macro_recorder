@@ -26,6 +26,9 @@ pub struct RecordedCall {
 #[derive(Debug)]
 pub struct MockInputWatch;
 
+/// Hotkey callback kept for tests to fire manually.
+type MockHotkeyCallback = Box<dyn FnMut() + Send>;
+
 /// Recording `PlatformHost` + `PlaybackHost` for tests and dev tooling.
 ///
 /// All return values are plain configurable fields; mutate them between
@@ -67,7 +70,7 @@ pub struct MockHost {
     pub prompt_int_result: Option<i32>,
 
     // Callbacks handed to us, kept so tests can fire them.
-    hotkeys: Mutex<Vec<(i32, HotkeyModifiers, Box<dyn FnMut() + Send>)>>,
+    hotkeys: Mutex<Vec<(i32, HotkeyModifiers, MockHotkeyCallback)>>,
     input_watches: Mutex<Vec<Box<dyn FnMut() + Send>>>,
 }
 

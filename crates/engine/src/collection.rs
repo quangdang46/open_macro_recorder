@@ -84,6 +84,9 @@ pub fn playback_collection(commands: Vec<SharedCommand>) -> MacroCommandsCollect
     c
 }
 
+/// Duplicate-LABEL warning sink — replaces C# `Host?.ShowMessage`.
+type MessageHandler = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Ordered store of commands — port of `MacroCommandsCollection : CollectionBase`.
 ///
 /// `Send + Sync`: commands are `Arc<Mutex<dyn MacroCommand>>` and the
@@ -101,7 +104,7 @@ pub struct MacroCommandsCollection {
     parser: Option<Arc<dyn MacroFileParser>>,
     /// Replaces C# `Host?.ShowMessage` for the duplicate-LABEL warning.
     /// Wire e.g. `move |msg| playback_host.show_message(msg)`.
-    message_handler: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    message_handler: Option<MessageHandler>,
     /// Whether `add` inlines PLAY MACRO children. `true` matches the C#
     /// `MacroCommandsCollection` — which only ever exists as the per-play
     /// playback collection built by `PrepareCollectionForPlayback`. The

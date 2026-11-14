@@ -151,9 +151,9 @@ impl CompiledExeSettings {
         format!(
             "abortkey={};abortkeymod={};pausekey={};pausekeymod={};hideplaybox={};blockinput={}",
             self.abort_play_key,
-            self.abort_play_key_mod.0 as i32,
+            self.abort_play_key_mod.0,
             self.pause_play_key,
-            self.pause_play_key_mod.0 as i32,
+            self.pause_play_key_mod.0,
             if self.hide_play_wnd { "1" } else { "0" },
             if self.block_input_on_playback {
                 "1"
