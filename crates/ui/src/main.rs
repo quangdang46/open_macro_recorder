@@ -1332,6 +1332,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 if strip_paused != Some(paused) {
                     strip_paused = Some(paused);
                     if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                        strip.set_is_paused(paused);
                         strip.set_pause_text(recorder.record_state().pause_button_text().into());
                     }
                 }

@@ -53,6 +53,10 @@ export component RecordStrip inherits Window {
     // _btnPause.Text — "Pause recording" / "Resume recording" per
     // recorder.IsPaused (RecordForm.PauseRecording/ResumeRecording).
     in property <string> pause-text: "Pause recording";
+    // tbtnPause.AutoSize grows the item when the text lengthens to
+    // "Resume recording", pushing the separator and tbtnStop right; the
+    // fixed-width form then clips Stop's tail (RecordForm.cs:142).
+    in property <bool> is-paused: false;
     // ToolTipText incl. the "(Ctrl+R)" hotkey suffix (strips.rs helpers).
     in property <string> pause-tip: "";
     in property <string> stop-tip: "";
@@ -86,7 +90,8 @@ export component RecordStrip inherits Window {
     btn-pause := Rectangle {
         x: 9px;
         y: (parent.height - 28px) / 2;
-        width: 114px;
+        // AutoSize grows ~8px for the longer "Resume recording" caption.
+        width: root.is-paused ? 122px : 114px;
         height: 28px;
         background: pause-touch.has-hover ? #316ac5 : transparent;
 
@@ -123,7 +128,7 @@ export component RecordStrip inherits Window {
     // reference_recordform.png shows #b9b9b9 at slot offset 2 and #ffffff at
     // offset 3 (abs x125-126), both inset y5-24 (20px), not full height.
     sep := Rectangle {
-        x: 123px;
+        x: root.is-paused ? 131px : 123px;
         width: 6px;
         height: parent.height;
         Rectangle {
@@ -146,7 +151,7 @@ export component RecordStrip inherits Window {
     // reference_recordform.png: stop icon glyph at x133-151, "Stop recording"
     // text from x157 — 2px left of the previous layout (was x131/w115).
     btn-stop := Rectangle {
-        x: 129px;
+        x: root.is-paused ? 137px : 129px;
         y: (parent.height - 28px) / 2;
         width: 115px;
         height: 28px;

@@ -820,14 +820,16 @@ mod tests {
     fn launcher_engine_settings_pins_csharp_consts() {
         // The C# launcher `Settings` hardcodes these as consts and never
         // reads the recorder store — recorder-side edits must not leak in.
-        let mut base = Settings::default();
-        base.block_input_on_playback = true;
-        base.play_rec_forms_on_the_right = true;
-        base.pause_on_mouse = true;
-        base.auto_close_shell_open = true;
-        base.playback_speed = 9;
-        base.number_of_playbacks = 7;
-        base.hide_play_wnd = true; // editable — must survive
+        let base = Settings {
+            block_input_on_playback: true,
+            play_rec_forms_on_the_right: true,
+            pause_on_mouse: true,
+            auto_close_shell_open: true,
+            playback_speed: 9,
+            number_of_playbacks: 7,
+            hide_play_wnd: true, // editable — must survive
+            ..Default::default()
+        };
         let s = launcher_engine_settings(&base);
         assert!(!s.block_input_on_playback);
         assert!(!s.play_rec_forms_on_the_right);
