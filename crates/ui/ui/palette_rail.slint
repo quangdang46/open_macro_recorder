@@ -178,9 +178,12 @@ export component PalettePopup inherits Rectangle {
             width: 100%;
 
             if child.kind == 1 : Rectangle {
-                x: 8px;
+                // WinForms dropdown separators are inset under the
+                // check/image gutter (~x32 from the popup edge, reference
+                // File-menu pixels), not nearly full-width.
+                x: 32px;
                 y: (parent.height - 1px) / 2;
-                width: parent.width - 16px;
+                width: parent.width - 40px;
                 height: 1px;
                 background: #a0a0a0;
             }
