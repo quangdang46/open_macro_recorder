@@ -16,6 +16,9 @@ export component DialogWindow inherits Window {
     in property <bool> caption-show-close: true;
     // Invoked by the caption X. Route to the dialog's cancel path.
     callback caption-close();
+    // Client-area height (window height minus the 32px caption) — use
+    // this instead of `root.height` for bottom-anchored client coords.
+    out property <length> client-height: client.height;
 
     // NOTE: `y: 0px` is required — without an explicit y Slint's
     // Window child layout vertically centers the caption inside the

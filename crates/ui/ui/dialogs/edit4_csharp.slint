@@ -7,19 +7,20 @@
 // bottom margin 12px from the 504x375 reference).
 
 import { DialogKeyScope, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
+import { DialogWindow } from "../dialog_window.slint";
 
-export component EditCSharpForm inherits Window {
-    // Native OS chrome (titlebar + traffic lights on macOS). Slint window
-    // size = C# ClientSize 756x577; C# MinimumSize 769x607 is the outer
-    // (incl. chrome) rect, which matches the native window's outer size.
-    // C# MinimumSize 769x607 is the OUTER rect; the non-client frame is
-    // ~13px wide / ~30px tall (sizable caption), so the minimum CLIENT
-    // is 756x577 — identical to the preferred size: the dialog opens at
-    // the C# client size and can grow but not shrink below it.
+export component EditCSharpForm inherits DialogWindow {
+    // Custom WinForms caption (no-frame): 32px bar + 577px client =
+    // 609px outer for the C# ClientSize 756x577. C# MinimumSize
+    // 769x607 outer ~ the designer client, so the floor is the open
+    // size; resizable via the AppKit monitor (SizableToolWindow).
+    // NOTE: C# shows a maximize button here (MaximizeBox=true,
+    // MinimizeBox=false) — the shared caption draws only the close X,
+    // a documented approximation.
     preferred-width: 756px;
-    preferred-height: 577px;
+    preferred-height: 609px;
     min-width: 756px;
-    min-height: 577px;
+    min-height: 609px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -98,6 +99,9 @@ export component EditCSharpForm inherits Window {
         code-edit.focus-input();
         code-edit.select-all-input();
     }
+
+    // C# non-client X -> DialogResult.Cancel, same as btnCancel.
+    caption-close => { root.cancel(); }
 
     callback ok();
     callback cancel();

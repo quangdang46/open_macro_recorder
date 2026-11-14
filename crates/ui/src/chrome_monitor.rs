@@ -1,0 +1,309 @@
+//! macOS AppKit local-event monitor for borderless (`no-frame`) windows.
+//!
+//! winit cannot move/resize borderless windows on macOS
+//! (`drag_window`/`drag_resize_window` are unsupported), so Slint's
+//! `WindowMoveArea` and any client-side edge zones never see the events
+//! they need. This monitor sits in front of the event stream and does
+//! the work directly on `NSWindow`:
+//!
+//! - **Main window** (`main_window` argument): 8pt edges / 16pt corners
+//!   resize with the C# `MinimumSize` floor; the caption bar itself is
+//!   handled Slint-side via `caption-drag-begin`.
+//! - **Registered dialog windows** (`DIALOG_CHROME_WINDOWS`): the top
+//!   32pt is the custom caption — rightmost 46pt closes (when
+//!   `has_close`), the rest arms `performWindowDragWithEvent`. Sizable
+//!   dialogs (`sizable`) additionally get the same edge/corner resize,
+//!   floored at the size captured at registration.
+//!
+//! Events the monitor consumes are swallowed (return null); everything
+//! else passes through untouched.
+
+#![cfg(target_os = "macos")]
+
+use block2::RcBlock;
+use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSView, NSScreen};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::cell::RefCell;
+use std::ptr::NonNull;
+use std::rc::Rc;
+
+/// Window-frame edge hit zone in points (Windows SM_CXSIZEFRAME ~8).
+const EDGE: f64 = 8.0;
+/// Corner hit zone in points.
+const CORNER: f64 = 16.0;
+/// Custom caption height in points.
+const CAPTION_H: f64 = 32.0;
+/// Caption close button width in points.
+const CLOSE_W: f64 = 46.0;
+/// Main-window caption button cluster width (min+max+close).
+const MAIN_CAPTION_W: f64 = 140.0;
+/// C# `MainForm.MinimumSize` 1114x848 physical px -> points via scale.
+const MAIN_MIN_W_PX: f64 = 1114.0;
+const MAIN_MIN_H_PX: f64 = 848.0;
+
+/// dir bits shared by both resize paths: 1=top 2=bottom 4=left 8=right.
+fn edge_dir(dt: f64, db: f64, dl: f64, dr: f64) -> i32 {
+    let mut dir = 0i32;
+    if dt <= CORNER && dl <= CORNER {
+        dir |= 1 | 4;
+    } else if dt <= CORNER && dr <= CORNER {
+        dir |= 1 | 8;
+    } else if db <= CORNER && dl <= CORNER {
+        dir |= 2 | 4;
+    } else if db <= CORNER && dr <= CORNER {
+        dir |= 2 | 8;
+    } else {
+        if dt <= EDGE {
+            dir |= 1;
+        }
+        if db <= EDGE {
+            dir |= 2;
+        }
+        if dl <= EDGE {
+            dir |= 4;
+        }
+        if dr <= EDGE {
+            dir |= 8;
+        }
+    }
+    dir
+}
+
+/// Install the monitor. `main_window` is the recorder's main Slint
+/// window (edge-resize target); pass `None` from bins whose top-level
+/// window is itself registered in `DIALOG_CHROME_WINDOWS` (the
+/// launcher), so every event takes the dialog path.
+pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
+    // Identity of the main NSWindow, resolved once through the winit
+    // handle (same path as the caption-drag handler).
+    let our_addr = main_window
+        .and_then(|w| {
+            let handle = w.window_handle();
+            let Ok(rwh) = handle.window_handle() else {
+                return None;
+            };
+            match rwh.as_raw() {
+                RawWindowHandle::AppKit(appkit) => unsafe {
+                    let view = &*(appkit.ns_view.as_ptr() as *const NSView);
+                    view.window()
+                        .map(|win| Retained::as_ptr(&win) as usize)
+                },
+                _ => None,
+            }
+        })
+        .unwrap_or(0);
+    // Caption-drag arming for registered no-frame dialog windows.
+    let cap = Rc::new(RefCell::new(None::<usize>));
+    // Sizable resize state: (win_ptr, dir, start frame top-left points,
+    // start frame size points, start mouse top-left points, min size
+    // points). Shared by the main window and sizable dialogs — the
+    // resize itself is plain `NSWindow.setFrame` in both cases.
+    let dst = Rc::new(RefCell::new(
+        None::<(usize, i32, f64, f64, f64, f64, f64, f64, f64, f64)>,
+    ));
+    let block: RcBlock<dyn Fn(NonNull<NSEvent>) -> *mut NSEvent> =
+        RcBlock::new(move |event: NonNull<NSEvent>| {
+            let pass = || event.as_ptr();
+            let ev = unsafe { event.as_ref() };
+            let et = ev.r#type();
+            if et != NSEventType::LeftMouseDown
+                && et != NSEventType::LeftMouseDragged
+                && et != NSEventType::LeftMouseUp
+            {
+                return pass();
+            }
+            let Some(mtm) = MainThreadMarker::new() else {
+                return pass();
+            };
+            let Some(win_obj) = ev.window(mtm) else {
+                return pass();
+            };
+            let win_ptr = Retained::as_ptr(&win_obj) as usize;
+            let f = win_obj.frame();
+            let screen_h = NSScreen::screens(mtm)
+                .firstObject()
+                .map(|s| f64::from(s.frame().size.height))
+                .unwrap_or(0.0);
+            let mouse = NSEvent::mouseLocation();
+            // Top-left origin, points — the space NSWindow frames get
+            // converted into for the resize math.
+            let mx = f64::from(mouse.x);
+            let my = screen_h - f64::from(mouse.y);
+            let fx = f64::from(f.origin.x);
+            let fy = screen_h
+                - (f64::from(f.origin.y) + f64::from(f.size.height));
+            let fw = f64::from(f.size.width);
+            let fh = f64::from(f.size.height);
+            // Distances to each edge in top-left points.
+            let dl = mx - fx;
+            let dr = fx + fw - mx;
+            let dt = my - fy;
+            let db = fy + fh - my;
+
+            if et == NSEventType::LeftMouseDragged {
+                if cap.borrow().as_ref() == Some(&win_ptr) {
+                    win_obj.performWindowDragWithEvent(ev);
+                    return std::ptr::null_mut();
+                }
+                if let Some((dwin, dir, sfx, sfy, sfw, sfh, smx, smy, mw, mh)) =
+                    *dst.borrow()
+                {
+                    if dwin == win_ptr {
+                        let dx = mx - smx;
+                        let dy = my - smy;
+                        let mut fx = sfx;
+                        let mut fy = sfy;
+                        let mut fw = sfw;
+                        let mut fh = sfh;
+                        if dir & 8 != 0 {
+                            fw += dx;
+                        }
+                        if dir & 4 != 0 {
+                            let right = sfx + sfw;
+                            fw = right - (sfx + dx);
+                            fx = right - fw;
+                        }
+                        if dir & 2 != 0 {
+                            fh += dy;
+                        }
+                        if dir & 1 != 0 {
+                            let bottom = sfy + sfh;
+                            fh = bottom - (sfy + dy);
+                            fy = bottom - fh;
+                        }
+                        fw = fw.max(mw.max(1.0));
+                        fh = fh.max(mh.max(1.0));
+                        if dir & 4 != 0 {
+                            fx = sfx + sfw - fw;
+                        }
+                        if dir & 1 != 0 {
+                            fy = sfy + sfh - fh;
+                        }
+                        // Back to bottom-left-origin NSRect points.
+                        let rect = NSRect::new(
+                            NSPoint::new(fx, screen_h - (fy + fh)),
+                            NSSize::new(fw, fh),
+                        );
+                        win_obj.setFrame_display(rect, false);
+                        return std::ptr::null_mut();
+                    }
+                }
+                return pass();
+            }
+            if et == NSEventType::LeftMouseUp {
+                if cap.borrow().as_ref() == Some(&win_ptr) {
+                    cap.borrow_mut().take();
+                }
+                dst.borrow_mut().take();
+                return pass();
+            }
+
+            // LeftMouseDown
+            if win_ptr == our_addr {
+                // Main window: edge/corner resize only. The caption
+                // bar (drag + buttons) is Slint-side; presses there
+                // must pass through.
+                if win_obj.isZoomed() {
+                    return pass();
+                }
+                if dt <= CAPTION_H && dr <= MAIN_CAPTION_W {
+                    return pass();
+                }
+                let dir = edge_dir(dt, db, dl, dr);
+                if dir == 0 {
+                    return pass();
+                }
+                let scale = win_obj
+                    .screen()
+                    .map(|s| f64::from(s.backingScaleFactor()))
+                    .or_else(|| {
+                        NSScreen::mainScreen(mtm)
+                            .map(|s| f64::from(s.backingScaleFactor()))
+                    })
+                    .unwrap_or(1.0);
+                *dst.borrow_mut() = Some((
+                    win_ptr,
+                    dir,
+                    fx,
+                    fy,
+                    fw,
+                    fh,
+                    mx,
+                    my,
+                    MAIN_MIN_W_PX / scale,
+                    MAIN_MIN_H_PX / scale,
+                ));
+                return std::ptr::null_mut();
+            }
+
+            // Registered no-frame dialog: the caption bar is the top
+            // 32pt; its rightmost 46pt is the close button.
+            let chrome = crate::strips::DIALOG_CHROME_WINDOWS
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&win_ptr).copied());
+            let Some(chrome) = chrome else {
+                return pass();
+            };
+            // Stale-pointer guard: the map is keyed by raw NSWindow
+            // address, which AppKit may recycle for a different window
+            // after a dialog closes. Only trust an entry when the
+            // event's window still looks like a custom-chrome dialog —
+            // untitled (native-chrome dialogs keep their own titlebar
+            // behavior) and at a level a dialog can occupy
+            // (modal=8; normal=0 for the modeless UpdateProgress).
+            // Strips float at level 3.
+            if win_obj
+                .styleMask()
+                .contains(objc2_app_kit::NSWindowStyleMask::Titled)
+            {
+                return pass();
+            }
+            let lvl = win_obj.level();
+            if lvl != objc2_app_kit::NSModalPanelWindowLevel
+                && lvl != objc2_app_kit::NSNormalWindowLevel
+            {
+                return pass();
+            }
+
+            // Close button wins over everything (Windows gives the
+            // caption buttons their own hit rect).
+            if chrome.has_close && dt <= CAPTION_H && dr <= CLOSE_W {
+                // Same path as the native X: winit CloseRequested ->
+                // on_close_requested.
+                win_obj.performClose(None);
+                return std::ptr::null_mut();
+            }
+            if chrome.sizable && !win_obj.isZoomed() {
+                let dir = edge_dir(dt, db, dl, dr);
+                if dir != 0 {
+                    let (mw, mh) = if chrome.min_w > 0.0 {
+                        (chrome.min_w, chrome.min_h)
+                    } else {
+                        let cms = win_obj.contentMinSize();
+                        (cms.width, cms.height)
+                    };
+                    *dst.borrow_mut() = Some((
+                        win_ptr, dir, fx, fy, fw, fh, mx, my, mw, mh,
+                    ));
+                    return std::ptr::null_mut();
+                }
+            }
+            if dt <= CAPTION_H {
+                *cap.borrow_mut() = Some(win_ptr);
+            }
+            pass()
+        });
+    unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+            NSEventMask::LeftMouseDown
+                | NSEventMask::LeftMouseDragged
+                | NSEventMask::LeftMouseUp,
+            &block,
+        );
+    }
+    std::mem::forget(block);
+}

@@ -241,6 +241,16 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     // (EditHotkeyForm/SettingsForm) — same mechanism the recorder uses.
     openrecorder_ui::dialog_shell::set_launcher_dialog_parent(&window);
 
+    // Custom WinForms caption on the launcher window itself: register
+    // its NSWindow for the AppKit monitor (drag/close/edge-resize) and
+    // install the monitor — this bin has no recorder main window, so
+    // every chrome event takes the registered-dialog path.
+    #[cfg(target_os = "macos")]
+    {
+        strips::install_custom_caption_window(&window);
+        openrecorder_ui::chrome_monitor::install_caption_monitor(None);
+    }
+
     // ---- tray icon (NotifyIcon port) ---------------------------------------
     // `TrayIcon` is `!Send`: created and polled on this UI thread only.
     #[cfg(any(windows, target_os = "macos"))]

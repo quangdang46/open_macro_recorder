@@ -107,6 +107,8 @@ include!(concat!(env!("OUT_DIR"), "/launcher_settings.rs"));
 
 pub mod command_list;
 pub mod context_menu;
+#[cfg(target_os = "macos")]
+pub mod chrome_monitor;
 pub mod dialog_shell;
 pub mod dialogs_edit1;
 pub mod dialogs_edit2;

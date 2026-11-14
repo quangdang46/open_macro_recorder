@@ -3,15 +3,17 @@
 // "Don't show this at startup" checkbox, Close button.
 
 import { DialogKeyScope, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
+import { DialogWindow } from "../dialog_window.slint";
 
-export component WelcomeForm inherits Window {
-    // Native OS window chrome; preferred size = C# ClientSize 386x137.
-    // C# FormBorderStyle stays Sizable and MinimumSize=(402,175) window
-    // (~386x137 client) — resizable, floored at the designer size.
+export component WelcomeForm inherits DialogWindow {
+    // Custom WinForms caption (no-frame): 32px bar + 137px client =
+    // 169px outer for the C# ClientSize 386x137. C# FormBorderStyle
+    // stays Sizable (MinimumSize 402x175 outer ~ designer client) —
+    // resizable via the AppKit monitor, floored at the open size.
     preferred-width: 386px;
-    preferred-height: 137px;
+    preferred-height: 169px;
     min-width: 386px;
-    min-height: 137px;
+    min-height: 169px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -32,6 +34,9 @@ export component WelcomeForm inherits Window {
     // SelectedIndexChanged).
     callback recent-picked(string);
     callback closed();
+
+    // C# non-client X -> FormClosed -> same persist+hide path as Close.
+    caption-close => { root.closed(); }
 
     // btnRecord — 175x72 @ (12,12), welcome_btnRecord image + text
     // (ContentAlignment MiddleLeft; designer text has 14 leading spaces for
@@ -87,7 +92,7 @@ export component WelcomeForm inherits Window {
         x: 200px;
         y: 28px;
         width: root.width - 212px;
-        height: root.height - 81px;
+        height: root.client-height - 81px;
         background: #ffffff;
         border-width: 1px;
         border-color: #a0a0a0;
@@ -121,7 +126,7 @@ export component WelcomeForm inherits Window {
     // cbDisable at (12,106), Anchor=6 (Bottom|Left): 31px from bottom.
     DlgCheckBox {
         x: 12px;
-        y: root.height - 31px;
+        y: root.client-height - 31px;
         text: "Don't show this at startup";
         checked <=> root.disable-startup;
     }
@@ -130,7 +135,7 @@ export component WelcomeForm inherits Window {
     // right, 35px from bottom. CancelButton.
     DlgButton {
         x: root.width - 87px;
-        y: root.height - 35px;
+        y: root.client-height - 35px;
         width: 75px;
         height: 23px;
         text: "Close";

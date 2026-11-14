@@ -962,14 +962,28 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool
     true
 }
 
+/// Chrome facts the bin's NSEvent monitor needs for a registered
+/// no-frame dialog window.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+pub struct DialogWindowChrome {
+    /// Caption shows the close X (`ControlBox=false` → false).
+    pub has_close: bool,
+    /// Sizable C# form — edges/corners resize via the monitor.
+    pub sizable: bool,
+    /// Resize floor in points; 0 = read `NSWindow.contentMinSize`.
+    pub min_w: f64,
+    pub min_h: f64,
+}
+
 /// NSWindow pointers (as `usize`) of no-frame dialog windows eligible
-/// for AppKit caption drag/close handling — populated by
+/// for AppKit caption drag/close/resize handling — populated by
 /// [`chrome_dialog_appkit`] once the native window resolves and only
 /// for windows whose styleMask lacks `Titled` (i.e. the custom-chrome
 /// dialogs). Read by the bin's NSEvent local monitor.
 #[cfg(target_os = "macos")]
 pub static DIALOG_CHROME_WINDOWS: std::sync::Mutex<
-    std::collections::BTreeMap<usize, bool>,
+    std::collections::BTreeMap<usize, DialogWindowChrome>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 #[cfg(target_os = "macos")]
@@ -990,12 +1004,24 @@ fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, mode: DialogChrome) -> 
         if mode != DialogChrome::Raised
             && !window.styleMask().contains(NSWindowStyleMask::Titled)
         {
-            if let Ok(mut set) = DIALOG_CHROME_WINDOWS.lock() {
-                set.insert(
-                    objc2::rc::Retained::as_ptr(&window) as usize,
-                    mode != DialogChrome::FixedTaskbarPlain,
-                );
-            }
+            let sizable = matches!(
+                mode,
+                DialogChrome::Resizable
+                    | DialogChrome::SizableToolWindow
+                    | DialogChrome::Welcome
+            );
+            // winit mirrors Slint min-* into contentMinSize; keep a
+            // copy so the monitor doesn't depend on it staying set.
+            let cms = window.contentMinSize();
+            register_chrome_window(
+                &window,
+                DialogWindowChrome {
+                    has_close: mode != DialogChrome::FixedTaskbarPlain,
+                    sizable,
+                    min_w: cms.width,
+                    min_h: cms.height,
+                },
+            );
         }
         // macOS keeps the full traffic-light set even for FixedDialog
         // forms: the reference app under Wine-on-macOS renders all
@@ -1024,6 +1050,62 @@ fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, mode: DialogChrome) -> 
         // key window — required for key events (Esc/Enter) to reach the
         // DialogKeyScope inside it.
         window.makeKeyAndOrderFront(None);
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn register_chrome_window(
+    window: &objc2::rc::Retained<objc2_app_kit::NSWindow>,
+    chrome: DialogWindowChrome,
+) {
+    if let Ok(mut set) = DIALOG_CHROME_WINDOWS.lock() {
+        set.insert(objc2::rc::Retained::as_ptr(window) as usize, chrome);
+    }
+}
+
+/// Register a no-frame TOP-LEVEL window (the launcher's main window)
+/// for AppKit caption drag/close/resize — the same custom chrome the
+/// dialogs get, but WITHOUT the modal raise or any style change: this
+/// is an application window, not a `ShowDialog`.
+#[cfg(target_os = "macos")]
+pub fn install_custom_caption_window<T: slint::ComponentHandle + 'static>(form: &T) {
+    schedule_chrome_attempt(
+        form.as_weak(),
+        apply_custom_caption_window,
+        std::rc::Rc::new(std::cell::Cell::new(0)),
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn apply_custom_caption_window(window: &slint::Window) -> bool {
+    use objc2_app_kit::{NSView, NSWindowStyleMask};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = window.window_handle();
+    let Ok(rwh) = handle.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(appkit) = rwh.as_raw() else {
+        return false;
+    };
+    unsafe {
+        let view = &*(appkit.ns_view.as_ptr() as *const NSView);
+        let Some(ns_window) = view.window() else {
+            return false;
+        };
+        if ns_window.styleMask().contains(NSWindowStyleMask::Titled) {
+            return false;
+        }
+        let cms = ns_window.contentMinSize();
+        register_chrome_window(
+            &ns_window,
+            DialogWindowChrome {
+                has_close: true,
+                sizable: true,
+                min_w: cms.width,
+                min_h: cms.height,
+            },
+        );
     }
     true
 }

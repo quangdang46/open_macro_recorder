@@ -33,6 +33,8 @@
 //   * EditHotkeyForm/SettingsForm are separate beads — this window only
 //     emits `edit-requested`/`settings-requested`.
 
+import { DialogWindow } from "dialog_window.slint";
+
 // ToolStripButton lookalike: 16px icon + text, hover/pressed states.
 // (WinForms ToolStripButton renders image-left/text-right on a flat
 // button; exact chrome is approximated — no native owner-draw in Slint.
@@ -91,18 +93,19 @@ export struct LauncherRow {
     playing: bool,        // extension: row currently playing (status tint)
 }
 
-export component LauncherWindow inherits Window {
+export component LauncherWindow inherits DialogWindow {
     preferred-width: 417px;
-    preferred-height: 262px;
-    // C# MinimumSize is an OUTER 423x290; Slint min-* applies to the
-    // client area, so the equivalents are ~423x258 (32px titlebar).
+    // Custom WinForms caption (no-frame): 32px bar + 262px client =
+    // 294px outer — identical to the old native-chrome outer size the
+    // reference measured (417x294).
+    preferred-height: 294px;
+    // C# MinimumSize is an OUTER 423x290; with the caption inside the
+    // window the client floor is ~423x258 -> outer floor 423x290.
     // Slint clamps preferred UP to min, but WinForms does NOT enforce
-    // MinimumSize on the initial show — the reference opens at 417x294
-    // outer despite min 423x290. Keep min <= preferred so the open
-    // size stays faithful; the ~6px width slack only affects manual
-    // resize, not launch.
+    // MinimumSize on the initial show — keep min <= preferred so the
+    // open size stays faithful; the slack only affects manual resize.
     min-width: 417px;
-    min-height: 258px;
+    min-height: 290px;
     // Same slint-backend-winit min->max propagation guard as
     // main_window.slint.
     max-width: 100000px;
@@ -139,6 +142,10 @@ export component LauncherWindow inherits Window {
     // ---- tray callbacks (no real NotifyIcon — see header docs) -----------
     callback show-requested();
     callback exit-requested();
+
+    // Caption X -> same save+quit as the native window close
+    // (MainForm_FormClosing does not cancel).
+    caption-close => { root.exit-requested(); }
 
     // NOTE: `visible` can't be set on the Window root — the parent maps
     // `hidden` to window show/hide itself (ComponentHandle::hide/show).
@@ -234,7 +241,7 @@ export component LauncherWindow inherits Window {
         listview := Rectangle {
             y: 28px;
             width: root.width;
-            height: root.height - 61px;
+            height: root.client-height - 61px;
             background: white;
 
             // ---- metrics (mirror command_list.slint) ----
@@ -543,7 +550,7 @@ export component LauncherWindow inherits Window {
         // (262 - 229 = 33px zone at the default size).
         Text {
             x: 5px;
-            y: root.height - 33px;
+            y: root.client-height - 33px;
             text: "This tool allows binding saved macros to hotkeys.\nClick \"New hotkey\", then select a macro and you're done.";
             color: #000000;
             font-size: 11px;
