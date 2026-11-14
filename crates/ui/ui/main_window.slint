@@ -753,12 +753,9 @@ export component MainWindow inherits Window {
                 width: 100%;
                 visible: root.standard-toolbar-visible;
                 // WinForms ToolStripProfessionalRenderer vertical gradient —
-                // reference pixels measure ~252 top / ~248 mid / ~243 bottom
-                // (much lighter than the nominal #f5/#f0/#e8 stops).
-                background: #f8f8f8;
-
-                Rectangle { y: 0px; width: 100%; height: 13px; background: #fbfbfb; }
-                Rectangle { y: 26px; width: 100%; height: 13px; background: #f3f3f3; }
+                // real-app refs measure a smooth ~#fcfcfc top -> ~#f3f3f3
+                // bottom (much lighter than the nominal #f5/#f0/#e8 stops).
+                background: @linear-gradient(180deg, #fcfcfc 0%, #f9f9f9 45%, #f3f3f3 100%);
 
                 // RECORD button. Designer Size=120x36 but ToolStripItem
                 // AutoSize re-measures to content: 32px image + "RECORD"
