@@ -42,7 +42,8 @@ export component InputBoxForm inherits DialogWindow {
         width: 356px;
         text: root.prompt-text;
         color: #000000;
-        wrap: word-wrap;
+        // C# Label has AutoSize=false and no wrapping — long prompts clip.
+        overflow: clip;
     }
     // tbInput at (12,38,356x21).
     DlgEdit {

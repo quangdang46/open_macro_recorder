@@ -251,12 +251,13 @@ export component LauncherWindow inherits DialogWindow {
         }
 
         // ------------- lstHotKeys ListView at (0,28), Anchor=All -----------
-        // C# `lstHotKeys.Anchor = All` — the list fills whatever the
-        // toolbar (28px) and bottom-anchored label1 (33px) leave.
+        // C# `lstHotKeys` is 417x198 at y28 -> bottom edge client-36,
+        // leaving a 3px gap above the bottom-anchored label1 (client-33).
+        // Anchor=All preserves that gap on resize.
         listview := Rectangle {
             y: 28px;
             width: root.width;
-            height: root.client-height - 61px;
+            height: root.client-height - 64px;
             background: white;
 
             // ---- metrics (mirror command_list.slint) ----

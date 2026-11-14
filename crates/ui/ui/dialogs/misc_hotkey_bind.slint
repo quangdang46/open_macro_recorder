@@ -12,27 +12,37 @@ export struct HotkeyBindRow {
 }
 
 export component HotkeyBindDialog inherits DialogWindow {
-    // Native OS window chrome; Slint size = client area. C# sets outer
-    // Width=520/Height=400 (default Sizable border) → client 520x368.
+    // C# MiscDialogs.cs HotkeyBindDialog: default FormBorderStyle.Sizable,
+    // outer Width=520/Height=400 (includes the OS frame) -> our no-frame
+    // window is the same outer size; default Min/Max/Close boxes.
     preferred-width: 520px;
     preferred-height: 400px;
-    min-width: 520px;
-    max-width: 520px;
-    min-height: 400px;
-    max-height: 400px;
+    min-width: 200px;
+    min-height: 150px;
     default-font-size: 11px;
-    default-font-family: "Microsoft Sans Serif";
+    // C# sets Font = new Font("Arial", 8.25f) on the whole form.
+    default-font-family: "Arial";
     background: #f0f0f0;
     title: "Bind macros to hotkeys";
+    caption-show-min: true;
+    caption-show-max: true;
+
+    // Rust-driven zoom state for the caption restore glyph.
+    in-out property <bool> window-maximized: false;
+    callback minimize();
+    callback maximize-toggle();
 
     caption-close => { root.closed(); }
+    caption-minimize => { root.minimize(); }
+    caption-maximize-toggle => { root.maximize-toggle(); }
+    caption-maximized: root.window-maximized;
 
     // Row model fed by Rust (MacroBindings equivalent).
     in property <[HotkeyBindRow]> rows: [];
 
     callback closed();
 
-    // Column header strip (~20px), three columns over a 480px-wide area.
+    // Column header strip (~20px) — same Fill width as the grid below.
     dlg-keys := DialogKeyScope {
         x: 0px;
         y: 0px;
@@ -44,7 +54,7 @@ export component HotkeyBindDialog inherits DialogWindow {
     Rectangle {
         x: 12px;
         y: 12px;
-        width: 496px;
+        width: parent.width - 24px;
         height: 20px;
         background: #e1e1e1;
         border-width: 1px;
@@ -76,12 +86,13 @@ export component HotkeyBindDialog inherits DialogWindow {
         }
     }
 
-    // Data rows (~22px each), scrollable via a Flickable.
+    // Data rows (~22px each). C# grid is Dock=Fill — it covers the
+    // whole client and the Close button floats on top at bottom-right.
     Flickable {
         x: 12px;
         y: 34px;
-        width: 496px;
-        height: 320px;
+        width: parent.width - 24px;
+        height: parent.height - 34px;
         content-width: 496px;
         content-height: max(320px, root.rows.length * 22px);
 

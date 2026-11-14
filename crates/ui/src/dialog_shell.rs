@@ -1418,9 +1418,32 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
             }
         });
     }
-    if let Err(e) = show_centered(&form) {
-        eprintln!("openrecorder: cannot show hotkey-bind dialog: {e}");
+    // C# `FormBorderStyle.Sizable` + default boxes -> resizable chrome
+    // with the full min/max/close caption set.
+    {
+        let weak = form.as_weak();
+        form.on_minimize(move || {
+            if let Some(f) = weak.upgrade() {
+                f.window().set_minimized(true);
+            }
+        });
+        let weak = form.as_weak();
+        form.on_maximize_toggle(move || {
+            if let Some(f) = weak.upgrade() {
+                let maximized = crate::strips::toggle_window_maximize(
+                    &f.window(),
+                    f.get_window_maximized(),
+                );
+                f.set_window_maximized(maximized);
+            }
+        });
     }
+    if let Err(e) = form.show() {
+        eprintln!("openrecorder: cannot show hotkey-bind dialog: {e}");
+        return;
+    }
+    center_dialog(&form);
+    crate::strips::install_dialog_chrome(&form);
     let _ = ctx;
 }
 
