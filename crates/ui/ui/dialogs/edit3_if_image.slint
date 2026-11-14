@@ -45,20 +45,21 @@ export component EditIfImageForm inherits EditDialogBase {
         height: 100%;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
+    // label3 @168,137 (ControlDarkDark; AutoSize in C# — designer
+    // 265x26 is stale, rendered width is the text width)
     Text {
         x: 168px;
         y: 137px;
-        width: 265px;
         height: 26px;
         text: "Be careful, selecting large images affects performance.\nRecommended size is 50x50 or less.";
         color: #696969;
     }
 
-    // label2 @252,75 (ControlDarkDark, AutoSize 224x26)
+    // label2 @252,75 (ControlDarkDark; AutoSize in C# — designer 224x26
+    // is stale, rendered width is the text width)
     Text {
         x: 252px;
         y: 75px;
-        width: 224px;
         height: 26px;
         text: "Click \"capture\" then press and hold left\nmouse button to select an area on the screen.";
         color: #696969;

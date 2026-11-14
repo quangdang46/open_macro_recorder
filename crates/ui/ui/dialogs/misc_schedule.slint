@@ -24,8 +24,18 @@ export component ScheduleForm inherits DialogWindow {
     in-out property <int> frequency: 3;
     in-out property <int> hours: 0;
     in-out property <int> minutes: 1;
-    // dateTimePicker1 CustomFormat "yyyy-MM-dd  HH:mm" — exposed as text;
-    // Rust parses/formats (no date-picker widget in Slint).
+    // C# `dateTimePicker1`: WinForms DateTimePicker @ (242,74,149x20),
+    // Format=Custom(8), CustomFormat="yyyy-MM-dd  HH:mm" (note the TWO
+    // spaces between date and time). The C# control shows a dropdown
+    // calendar + up/down spinners; its Value feeds
+    // `trigger.StartBoundary` (all modes) plus `DayOfWeek` (Weekly) and
+    // `Day` (Monthly). Slint has no date-picker widget, so the port
+    // exposes the same CustomFormat string as editable text; Rust
+    // parses/formats it (FirstRunDateTime::parse, ScheduleError::
+    // InvalidFirstRun on failure — C# never validates because the
+    // picker guarantees a valid date). Known gaps vs the real control:
+    // no calendar dropdown, no spinner arrows, and free-text entry can
+    // produce values the picker could not (validated on OK instead).
     in-out property <string> first-run-text: "";
     in property <string> macro-file-path: "";
 

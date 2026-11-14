@@ -78,11 +78,11 @@ export component EditFindImageForm inherits EditDialogBase {
         clicked => { root.capture-image(); }
     }
 
-    // label2 @252,77 (ControlDarkDark, AutoSize 224x26)
+    // label2 @252,77 (AutoSize in C# — designer 224x26 is stale, the
+    // rendered width is the text width; default ForeColor = black)
     Text {
         x: 252px;
         y: 77px;
-        width: 224px;
         height: 26px;
         text: "Click \"capture\" then press and hold left\nmouse button to select an area on the screen.";
         color: #000000;
@@ -209,7 +209,6 @@ export component EditFindImageForm inherits EditDialogBase {
     Text {
         x: 168px;
         y: 139px;
-        width: 265px;
         height: 26px;
         text: "Be careful, selecting large images affects performance.\nRecommended size is 50x50 or less.";
         color: #000000;

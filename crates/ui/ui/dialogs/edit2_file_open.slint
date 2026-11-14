@@ -52,12 +52,13 @@ export component EditFileOpenForm inherits EditDialogBase {
         clicked => { root.browse-file(); }
     }
 
-    // label2 @12,143 — verbatim incl "&" accelerator and missing space
-    // (like "/u", "/s" or"/find" etc):
+    // label2 @12,143 — AutoSize in C# (designer Size 309x13 is stale;
+    // the rendered width is the text width, ~350px), so no fixed width.
+    // Verbatim text incl missing space ("or\"/find\""); the "&" before
+    // "command-line" is a WinForms mnemonic and is not rendered.
     Text {
         x: 12px;
         y: 143px;
-        width: 309px;
         text: "Optional command-line parameters (like \"/u\", \"/s\" or\"/find\" etc):";
     }
 

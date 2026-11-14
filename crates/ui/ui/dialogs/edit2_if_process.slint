@@ -41,7 +41,8 @@ export component EditIfProcessForm inherits EditDialogBase {
     Text {
         x: 92px;
         y: 167px;
-        width: 326px;
+        // AutoSize in C# — designer 326x26 is stale; rendered width is
+        // the text width, so no fixed width (kept 26px = 2 lines).
         height: 26px;
         text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
         color: #696969;
