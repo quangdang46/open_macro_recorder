@@ -4174,6 +4174,7 @@ dependencies = [
  "fd-lock",
  "global-hotkey",
  "image",
+ "libc",
  "num-bigint",
  "num-traits",
  "rand",

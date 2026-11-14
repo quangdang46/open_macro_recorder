@@ -10,6 +10,11 @@ mod headless;
 #[cfg(target_os = "macos")]
 pub mod macos;
 mod mock;
+/// Shared `Host.ProcessExists` name matching used by the Windows and
+/// macOS backends — compiled everywhere so the matcher is unit-testable
+/// off both platforms.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+mod process_match;
 #[cfg(windows)]
 pub mod windows;
 /// Pure helpers for the Windows backend — compiled on every OS so the

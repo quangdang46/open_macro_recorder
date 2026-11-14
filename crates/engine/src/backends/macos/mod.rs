@@ -20,6 +20,7 @@
 //! Check helpers: [`permissions::preflight_*`] / [`permissions::request_*`].
 
 mod input;
+mod process;
 mod recorder;
 
 pub use recorder::{
@@ -441,8 +442,19 @@ impl PlatformHost for MacosHost {
     }
 
     // ---- processes ----
-    // `process_exists` keeps the trait default (false): the C#
-    // MacOSBackend never registered `Host.ProcessExists` either.
+
+    /// `IfProcessExistsCommand.FindProcessByName` — libproc enumeration +
+    /// the shared three-stage matcher (the C# MacOSBackend never
+    /// registered `Host.ProcessExists`, but the engine-level command is
+    /// cross-platform so the port implements it for real).
+    fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
+        process::process_exists(name, treat_as_regex)
+    }
+
+    /// `Process.GetProcesses().Select(p => p.ProcessName)` — EditWaitProcessForm.
+    fn process_names(&self) -> Vec<String> {
+        process::process_names()
+    }
 
     // ---- misc ----
 
