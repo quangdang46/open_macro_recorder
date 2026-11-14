@@ -408,7 +408,7 @@ mod tests {
         assert_eq!(commands.len(), 2);
 
         let platform = eng::MockHost::new();
-        let mut playback = eng::MockHost::new();
+        let playback = eng::MockHost::new();
         playback.set_is_stopped(false);
 
         let outcome =

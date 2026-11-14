@@ -283,7 +283,7 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
 
-    fn cmd(c: impl MacroCommand + Send + 'static) -> SharedCommand {
+    fn cmd(c: impl MacroCommand + 'static) -> SharedCommand {
         Arc::new(Mutex::new(c))
     }
 
@@ -616,7 +616,7 @@ mod tests {
         let mut checked = 0;
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
-            if path.extension().map_or(true, |e| e != "mcr") {
+            if path.extension().is_none_or(|e| e != "mcr") {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();

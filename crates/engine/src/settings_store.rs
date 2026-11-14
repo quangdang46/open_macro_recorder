@@ -399,10 +399,12 @@ mod tests {
 
     #[test]
     fn json_round_trip_persists_window_geometry() {
-        let mut s = Settings::default();
-        s.playback_speed = 9;
-        s.window_top = 100;
-        s.window_width = 800;
+        let s = Settings {
+            playback_speed: 9,
+            window_top: 100,
+            window_width: 800,
+            ..Default::default()
+        };
         let path = temp_file("roundtrip");
         save_settings_to(&path, &s).unwrap();
         let text = fs::read_to_string(&path).unwrap();

@@ -154,9 +154,10 @@ impl Default for ScheduledMacro {
 }
 
 /// `ScheduledMacro.Frequency` — the five C# string values verbatim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Frequency {
     #[serde(rename = "Daily")]
+    #[default]
     Daily,
     #[serde(rename = "Weekly")]
     Weekly,
@@ -178,12 +179,6 @@ impl Frequency {
             Self::OneTime => "OneTime",
             Self::Hourly => "Hourly",
         }
-    }
-}
-
-impl Default for Frequency {
-    fn default() -> Self {
-        Self::Daily
     }
 }
 
@@ -774,11 +769,6 @@ mod tests {
                 .borrow_mut()
                 .push((program.to_string(), args.to_string()));
         }
-    }
-
-    struct NoopRunner;
-    impl CommandRunner for NoopRunner {
-        fn run(&self, _p: &str, _a: &str) {}
     }
 
     fn test_env(rec: Rec, launchd_dir: PathBuf) -> SchedulerEnv {

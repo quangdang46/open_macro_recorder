@@ -1062,7 +1062,7 @@ mod tests {
         /// Fill the capture buffer with a solid `0xRRGGBB` color.
         fn solid(w: i32, h: i32, color: u32) -> Self {
             let mut m = Self::new(w, h);
-            for px in m.pixels.chunks_exact_mut(3) {
+            for px in m.pixels.as_chunks_mut::<3>().0 {
                 px[0] = (color >> 16) as u8;
                 px[1] = (color >> 8) as u8;
                 px[2] = color as u8;
@@ -1262,7 +1262,7 @@ mod tests {
 
     #[test]
     fn move_window_process_passes_swapped_state_and_rect_only_when_normal() {
-        let mut host = MockHost::new(100, 100);
+        let host = MockHost::new(100, 100);
         let mut pb = playback();
         let mut c = MoveWindowCommand {
             window_caption: "W".into(),
@@ -1270,14 +1270,14 @@ mod tests {
             state: 0,
             rect: Rect::new(1, 2, 3, 4),
         };
-        run(&mut c, &mut host, &mut pb);
+        run(&mut c, &host, &mut pb);
         assert_eq!(host.window_ops.lock().unwrap().len(), 1);
         assert!(host.window_ops.lock().unwrap()[0].contains("state=0"));
         assert!(host.window_ops.lock().unwrap()[0].contains("rect=Some"));
 
         // state != 0 -> rect is None (ShowWindow only).
         c.state = 2;
-        run(&mut c, &mut host, &mut pb);
+        run(&mut c, &host, &mut pb);
         assert!(host.window_ops.lock().unwrap()[1].contains("state=2"));
         assert!(host.window_ops.lock().unwrap()[1].contains("rect=None"));
     }
@@ -1286,33 +1286,33 @@ mod tests {
 
     #[test]
     fn message_box_shows_text() {
-        let mut host = MockHost::new(10, 10);
+        let host = MockHost::new(10, 10);
         let mut pb = playback();
         let mut c = MessageBoxCommand {
             message_text: "hi".into(),
         };
-        run(&mut c, &mut host, &mut pb);
+        run(&mut c, &host, &mut pb);
         assert_eq!(pb.messages.lock().unwrap().as_slice(), ["hi"]);
     }
 
     #[test]
     fn url_and_file_and_vpn_dispatch_to_host() {
-        let mut host = MockHost::new(10, 10);
+        let host = MockHost::new(10, 10);
         let mut pb = playback();
         let mut u = UrlCommand {
             url: "https://x".into(),
         };
-        run(&mut u, &mut host, &mut pb);
+        run(&mut u, &host, &mut pb);
         let mut f = FileOpenCommand {
             filename: "/a".into(),
             arguments: "-v".into(),
             run_as_administrator: true,
         };
-        run(&mut f, &mut host, &mut pb);
+        run(&mut f, &host, &mut pb);
         let mut r = RasCommand {
             connection_name: "VPN".into(),
         };
-        run(&mut r, &mut host, &mut pb);
+        run(&mut r, &host, &mut pb);
         assert_eq!(*host.opened_urls.lock().unwrap(), ["https://x"]);
         assert_eq!(
             *host.opened_files.lock().unwrap(),
@@ -1323,38 +1323,38 @@ mod tests {
 
     #[test]
     fn shutdown_maps_to_original_host_codes() {
-        let mut host = MockHost::new(10, 10);
+        let host = MockHost::new(10, 10);
         let mut pb = playback();
         // ShutdownType discriminants 1=ShutDown 2=Reboot 3=LogOff 4=Lock.
         for (code, expected) in [(1, 1), (2, 2), (3, 0)] {
             let mut c = ShutdownCommand { shut_type: code };
-            run(&mut c, &mut host, &mut pb);
+            run(&mut c, &host, &mut pb);
             assert_eq!(host.shutdown_codes.lock().unwrap().last(), Some(&expected));
         }
         let mut c = ShutdownCommand { shut_type: 4 };
-        run(&mut c, &mut host, &mut pb);
+        run(&mut c, &host, &mut pb);
         assert!(host.locked.load(Ordering::SeqCst));
         assert_eq!(host.shutdown_codes.lock().unwrap().len(), 3);
         // Out-of-range value: parses, inert at playback (C# enum cast).
         let mut c = ShutdownCommand { shut_type: 9 };
-        run(&mut c, &mut host, &mut pb);
+        run(&mut c, &host, &mut pb);
         assert_eq!(host.shutdown_codes.lock().unwrap().len(), 3);
     }
 
     #[test]
     fn close_and_switch_window_dispatch() {
-        let mut host = MockHost::new(10, 10);
+        let host = MockHost::new(10, 10);
         let mut pb = playback();
         let mut c = CloseWindowCommand {
             window_caption: "A : B".into(),
             treat_as_regex: true,
         };
-        run(&mut c, &mut host, &mut pb);
+        run(&mut c, &host, &mut pb);
         let mut s = SwitchToWindowCommand {
             window_caption: "N".into(),
             treat_as_regex: false,
         };
-        run(&mut s, &mut host, &mut pb);
+        run(&mut s, &host, &mut pb);
         assert_eq!(
             *host.window_ops.lock().unwrap(),
             ["close:A : B".to_string(), "switch:N".to_string()]
@@ -1368,19 +1368,19 @@ mod tests {
         let src = dir.join("src.txt");
         let dst = dir.join("dst.txt");
         std::fs::write(&src, b"data").unwrap();
-        let mut host = MockHost::new(10, 10);
+        let host = MockHost::new(10, 10);
         let mut pb = playback();
 
         let mut d = DeleteFileCommand {
             filename: dir.join("missing").to_string_lossy().into_owned(),
         };
-        run(&mut d, &mut host, &mut pb); // missing file: no panic
+        run(&mut d, &host, &mut pb); // missing file: no panic
 
         let mut cp = CopyFileCommand {
             from_filename: src.to_string_lossy().into_owned(),
             to_filename: dst.to_string_lossy().into_owned(),
         };
-        run(&mut cp, &mut host, &mut pb);
+        run(&mut cp, &host, &mut pb);
         assert_eq!(std::fs::read(&dst).unwrap(), b"data");
 
         // same from/to -> no-op
@@ -1388,12 +1388,12 @@ mod tests {
             from_filename: src.to_string_lossy().into_owned(),
             to_filename: src.to_string_lossy().into_owned(),
         };
-        run(&mut same, &mut host, &mut pb);
+        run(&mut same, &host, &mut pb);
 
         let mut del = DeleteFileCommand {
             filename: src.to_string_lossy().into_owned(),
         };
-        run(&mut del, &mut host, &mut pb);
+        run(&mut del, &host, &mut pb);
         assert!(!src.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1412,7 +1412,7 @@ mod tests {
             search_in_rect: false,
             rectangle_to_search_in: Rect::EMPTY,
         };
-        run(&mut c, &mut host, &mut pb);
+        run(&mut c, &host, &mut pb);
         // Row-major first match is (0,0).
         assert_eq!(host.set_cursor_calls.lock().unwrap().last(), Some(&(0, 0)));
         assert_eq!(c.kind(), CommandKind::FindPixel);
@@ -1443,7 +1443,7 @@ mod tests {
             similarity: 0,
             search_region: None,
         };
-        run(&mut c, &mut host, &mut pb);
+        run(&mut c, &host, &mut pb);
         // Match at capture (2,3): cursor -> 2 + 1/2 + 0 = 2, 3 + 1/2 + 0 = 3.
         assert_eq!(host.set_cursor_calls.lock().unwrap().last(), Some(&(2, 3)));
         assert_eq!(c.kind(), CommandKind::FindImage);
@@ -1495,9 +1495,9 @@ mod tests {
             csharp_code: "a :: b\r\nc".into(),
         };
         assert_eq!(c2.to_line(), "RUN CSHARP : a :: b{#crlf#}c");
-        let mut host = MockHost::new(10, 10);
+        let host = MockHost::new(10, 10);
         let mut pb = playback();
-        run(&mut c2, &mut host, &mut pb);
+        run(&mut c2, &host, &mut pb);
         assert_eq!(
             pb.messages.lock().unwrap().as_slice(),
             [RUN_CSHARP_UNSUPPORTED_MESSAGE]

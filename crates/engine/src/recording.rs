@@ -681,8 +681,10 @@ mod tests {
     fn coord_relative_to_foreground_inside_rect() {
         let mut host = MockHost::new();
         host.foreground_rect = Some(Rect::new(10, 20, 110, 120));
-        let mut settings = Settings::default();
-        settings.record_relative_mouse_coords = true;
+        let settings = Settings {
+            record_relative_mouse_coords: true,
+            ..Default::default()
+        };
         let mut mouse = RecordingMouse::new();
         let cmd = mouse.create(30, 40, MouseEventCodes::Move, 0, &host, &settings);
         assert_eq!(
@@ -696,8 +698,10 @@ mod tests {
     fn coord_relative_falls_back_outside_rect_and_special() {
         let mut host = MockHost::new();
         host.foreground_rect = Some(Rect::new(10, 20, 110, 120));
-        let mut settings = Settings::default();
-        settings.record_relative_mouse_coords = true;
+        let settings = Settings {
+            record_relative_mouse_coords: true,
+            ..Default::default()
+        };
         let mut mouse = RecordingMouse::new();
         // Outside the fg rect -> absolute.
         let cmd = mouse.create(500, 500, MouseEventCodes::Move, 0, &host, &settings);
@@ -713,8 +717,10 @@ mod tests {
     #[test]
     fn coord_offsets_delta_mode_and_first_event_fallthrough() {
         let host = MockHost::new();
-        let mut settings = Settings::default();
-        settings.record_mouse_offsets = true;
+        let mut settings = Settings {
+            record_mouse_offsets: true,
+            ..Default::default()
+        };
         let mut mouse = RecordingMouse::new();
         // No last point yet -> falls through (relative off) to absolute.
         let cmd = mouse.create(100, 100, MouseEventCodes::Move, 0, &host, &settings);
@@ -738,8 +744,10 @@ mod tests {
     #[test]
     fn wheel_records_coords_too() {
         let mut host = MockHost::new();
-        let mut settings = Settings::default();
-        settings.record_relative_mouse_coords = true;
+        let settings = Settings {
+            record_relative_mouse_coords: true,
+            ..Default::default()
+        };
         host.foreground_rect = Some(Rect::new(0, 0, 200, 200));
         let mut mouse = RecordingMouse::new();
         let cmd = mouse.create(50, 60, MouseEventCodes::Wheel, 2, &host, &settings);
@@ -768,8 +776,10 @@ mod tests {
         // settings.invert_mouse_buttons alone also swaps.
         let mut host2 = MockHost::new();
         host2.buttons_swapped = false;
-        let mut settings2 = Settings::default();
-        settings2.invert_mouse_buttons = true;
+        let settings2 = Settings {
+            invert_mouse_buttons: true,
+            ..Default::default()
+        };
         let cmd = mouse.create(0, 0, MouseEventCodes::LeftButtonUp, 0, &host2, &settings2);
         assert_eq!(cmd.mouse_event_code, MouseEventCodes::RightButtonUp);
     }

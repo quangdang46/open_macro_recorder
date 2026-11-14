@@ -1046,6 +1046,9 @@ mod tests {
 
     // ---------- test host ----------
 
+    type HotkeyHandlers = Arc<Mutex<Vec<(i32, HotkeyModifiers, Box<dyn FnMut() + Send>)>>>;
+    type WatchHandlers = Arc<Mutex<Vec<Box<dyn FnMut() + Send>>>>;
+
     /// Both `PlatformHost` and `PlaybackHost` on one clone-shared state bag,
     /// so `PlaybackEngine::new` gets two trait objects seeing the same log.
     #[derive(Clone)]
@@ -1058,9 +1061,9 @@ mod tests {
         injected: Arc<AtomicI64>,
         hotkey_ok: Arc<AtomicBool>,
         confirm: Arc<AtomicBool>,
-        hotkeys: Arc<Mutex<Vec<(i32, HotkeyModifiers, Box<dyn FnMut() + Send>)>>>,
+        hotkeys: HotkeyHandlers,
         hotkey_epoch: Arc<AtomicU64>,
-        watches: Arc<Mutex<Vec<Box<dyn FnMut() + Send>>>>,
+        watches: WatchHandlers,
         messages: Arc<Mutex<Vec<String>>>,
     }
 
@@ -1843,7 +1846,7 @@ mod tests {
         let f = fixture(settings(), vec![]);
         f.engine.start();
         std::thread::sleep(Duration::from_millis(100));
-        assert!(!f.engine.is_stopped() || f.engine.worker_alive() == false);
+        assert!(!f.engine.is_stopped() || !f.engine.worker_alive());
         assert_eq!(finished_events(&f.events).len(), 0);
         assert!(send_keys(&f.host).is_empty());
     }

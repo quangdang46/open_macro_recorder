@@ -365,9 +365,8 @@ mod tests {
             self.height
         }
         fn get_pixel_rgb(&self, x: i32, y: i32) -> Option<u32> {
-            self.pixel_rgb.map(|c| {
+            self.pixel_rgb.inspect(|_| {
                 let _ = (x, y);
-                c
             })
         }
         fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {

@@ -30,6 +30,10 @@ use openrecorder_engine::{MacroCommand, SharedCommand};
 
 // ---------- Rig: clone-shared recording host ----------
 
+type HotkeyHandlers = Arc<Mutex<Vec<(i32, HotkeyModifiers, Box<dyn FnMut() + Send>)>>>;
+type WatchHandlers = Arc<Mutex<Vec<Box<dyn FnMut() + Send>>>>;
+type StopPlaybackHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
 #[derive(Clone)]
 struct Rig {
     log: Arc<Mutex<Vec<RecordedCall>>>,
@@ -46,14 +50,14 @@ struct Rig {
     buttons_swapped: Arc<AtomicBool>,
     confirm: Arc<AtomicBool>,
     prompt_int: Arc<Mutex<Option<i32>>>,
-    hotkeys: Arc<Mutex<Vec<(i32, HotkeyModifiers, Box<dyn FnMut() + Send>)>>>,
+    hotkeys: HotkeyHandlers,
     hotkey_epoch: Arc<AtomicI64>,
-    watches: Arc<Mutex<Vec<Box<dyn FnMut() + Send>>>>,
+    watches: WatchHandlers,
     messages: Arc<Mutex<Vec<String>>>,
     /// Optional engine-stop hook: the real UI `PlaybackHost::stop_playback`
     /// calls `PlaybackEngine::stop()`; the Rig can't reach the engine, so
     /// tests that need that wiring install a callback here.
-    on_stop_playback: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    on_stop_playback: StopPlaybackHook,
 }
 
 impl Rig {
@@ -550,8 +554,10 @@ Keyboard : B : KeyDown
 /// reports IterationChanged per pass and PlaybackCount ends at 2.
 #[test]
 fn number_of_playbacks_repeats_whole_macro() {
-    let mut s = Settings::default();
-    s.number_of_playbacks = 2;
+    let s = Settings {
+        number_of_playbacks: 2,
+        ..Default::default()
+    };
     let f = fixture(s, "Keyboard : A : KeyDown\n");
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
@@ -661,9 +667,12 @@ fn repeat_count_from_prompt() {
 /// becomes a no-op even at max playback speed.
 #[test]
 fn delay_ignored_when_playback_ignore_timeouts() {
-    let mut s = Settings::default();
-    s.playback_speed = 9; // coefficient would be ~2.86
-    s.playback_ignore_timeouts = true;
+    // playback_speed 9 -> coefficient would be ~2.86
+    let s = Settings {
+        playback_speed: 9,
+        playback_ignore_timeouts: true,
+        ..Default::default()
+    };
     let f = fixture(s, "DELAY : 50\nKeyboard : A : KeyDown\n");
     let start = Instant::now();
     f.engine.start();
@@ -679,8 +688,10 @@ fn delay_ignored_when_playback_ignore_timeouts() {
 /// `DELAY : 30` sleeps ~86ms — observable end-to-end through the engine.
 #[test]
 fn delay_scales_with_speed_coefficient() {
-    let mut s = Settings::default();
-    s.playback_speed = 9;
+    let s = Settings {
+        playback_speed: 9,
+        ..Default::default()
+    };
     let f = fixture(s, "DELAY : 30\nKeyboard : A : KeyDown\n");
     let start = Instant::now();
     f.engine.start();
@@ -695,8 +706,10 @@ fn delay_scales_with_speed_coefficient() {
 /// the full ~29ms instead of the scaled ~8ms.
 #[test]
 fn short_delay_between_keys_keeps_full_duration() {
-    let mut s = Settings::default();
-    s.playback_speed = 0;
+    let s = Settings {
+        playback_speed: 0,
+        ..Default::default()
+    };
 
     // Bracketed by keyboard commands -> speedup -> full ~29ms.
     let f = fixture(
@@ -785,8 +798,10 @@ fn pause_resume_via_hotkey_continues_at_cursor() {
 /// The abort hotkey (Q+Ctrl by default) stops even an infinite GOTO loop.
 #[test]
 fn abort_hotkey_stops_infinite_loop() {
-    let mut s = Settings::default();
-    s.number_of_playbacks = 0; // infinite
+    let s = Settings {
+        number_of_playbacks: 0, // infinite
+        ..Default::default()
+    };
     let f = fixture(s, "LABEL : x\nGOTO : x\n");
     f.engine.start();
     std::thread::sleep(Duration::from_millis(120));

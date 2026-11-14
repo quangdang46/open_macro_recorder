@@ -218,7 +218,10 @@ fn play_macro_marker_and_fixture_pair() {
         .find(|p| p.play_macro_file.is_some())
         .expect("PLAY MACRO marker missing");
     assert_eq!(pm.play_macro_file.as_deref(), Some("playmacro_child.mcr"));
-    assert_eq!(names(&[pm.command.clone()]), vec!["PLAY MACRO".to_string()]);
+    assert_eq!(
+        names(std::slice::from_ref(&pm.command)),
+        vec!["PLAY MACRO".to_string()]
+    );
 }
 
 // -- adversarial/edge-case parse fidelity (C# `ReadCommandsFromFile` quirks) --

@@ -118,7 +118,7 @@ mod tests {
         assert!(!host.window_exists("x", false));
         assert!(!host.process_exists("x", false));
         assert!(!host.block_input(true));
-        assert_eq!(host.mouse_buttons_swapped(), false);
+        assert!(!host.mouse_buttons_swapped());
     }
 
     #[test]

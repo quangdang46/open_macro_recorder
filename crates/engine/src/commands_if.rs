@@ -1068,7 +1068,7 @@ mod tests {
         let commands = if_layout();
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
-        let mut host = MockHost::default();
+        let host = MockHost::default();
         let mut playback = MockPlayback {
             stopped: AtomicBool::new(false),
             confirm: true,
@@ -1081,7 +1081,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1092,7 +1092,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1144,7 +1144,7 @@ mod tests {
         ];
         for (clip, ct, ne, expect_true_branch) in cases {
             let mut repeaters = Vec::new();
-            let mut host = MockHost {
+            let host = MockHost {
                 clipboard: clip,
                 ..Default::default()
             };
@@ -1158,16 +1158,17 @@ mod tests {
                 not_equals: ne,
                 compare_type: ct,
             };
-            if ct == ClipboardCompareType::Contains {
-                c.compared_text = "hello".into();
-            } else if ct == ClipboardCompareType::Equals {
+            if matches!(
+                ct,
+                ClipboardCompareType::Contains | ClipboardCompareType::Equals
+            ) {
                 c.compared_text = "hello".into();
             }
             let parts = base_parts(
                 &commands,
                 &labels,
                 &mut repeaters,
-                &mut host,
+                &host,
                 &mut playback,
                 &settings,
             );
@@ -1181,7 +1182,7 @@ mod tests {
     fn if_iteration_equals_plain_and_mod() {
         let commands = if_layout();
         let labels = HashMap::new();
-        let mut host = MockHost::default();
+        let host = MockHost::default();
         let mut playback = MockPlayback {
             stopped: AtomicBool::new(false),
             confirm: false,
@@ -1198,7 +1199,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1218,7 +1219,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1238,7 +1239,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1258,7 +1259,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1273,7 +1274,7 @@ mod tests {
 
         // Exact match.
         let mut repeaters = Vec::new();
-        let mut host = MockHost {
+        let host = MockHost {
             fg_title: Some("Notepad".into()),
             ..Default::default()
         };
@@ -1289,7 +1290,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1297,7 +1298,7 @@ mod tests {
 
         // Like() wildcard fallback.
         let mut repeaters = Vec::new();
-        let mut host = MockHost {
+        let host = MockHost {
             fg_title: Some("Untitled - Notepad".into()),
             ..Default::default()
         };
@@ -1309,7 +1310,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1317,7 +1318,7 @@ mod tests {
 
         // Regex, case-insensitive.
         let mut repeaters = Vec::new();
-        let mut host = MockHost {
+        let host = MockHost {
             fg_title: Some("My Document - Editor".into()),
             ..Default::default()
         };
@@ -1329,7 +1330,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1337,7 +1338,7 @@ mod tests {
 
         // No foreground title -> false.
         let mut repeaters = Vec::new();
-        let mut host = MockHost {
+        let host = MockHost {
             fg_title: None,
             ..Default::default()
         };
@@ -1349,7 +1350,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1363,7 +1364,7 @@ mod tests {
         let settings = Settings::default();
 
         let mut repeaters = Vec::new();
-        let mut host = MockHost {
+        let host = MockHost {
             pixel: Some(0x00FF00),
             ..Default::default()
         };
@@ -1382,14 +1383,14 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
 
         let mut repeaters = Vec::new();
-        let mut host = MockHost {
+        let host = MockHost {
             pixel: Some(0x00FF00),
             ..Default::default()
         };
@@ -1404,7 +1405,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1412,7 +1413,7 @@ mod tests {
 
         // No pixel available -> false.
         let mut repeaters = Vec::new();
-        let mut host = MockHost::default();
+        let host = MockHost::default();
         let mut c = IfPixelColorCommand {
             relative_coordinates: false,
             x: 0,
@@ -1424,7 +1425,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1440,7 +1441,7 @@ mod tests {
         let rgb = vec![0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
 
         let mut repeaters = Vec::new();
-        let mut host = MockHost {
+        let host = MockHost {
             width: 2,
             height: 2,
             capture: Some(ScreenCaptureRgb24 {
@@ -1464,7 +1465,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1472,7 +1473,7 @@ mod tests {
 
         // Absent color -> jump.
         let mut repeaters = Vec::new();
-        let mut host = MockHost {
+        let host = MockHost {
             width: 2,
             height: 2,
             capture: Some(ScreenCaptureRgb24 {
@@ -1492,7 +1493,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1514,7 +1515,7 @@ mod tests {
         ];
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
-        let mut host = MockHost {
+        let host = MockHost {
             window_exists: false,
             ..Default::default()
         };
@@ -1531,7 +1532,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1630,7 +1631,7 @@ mod tests {
         let commands = if_layout();
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
-        let mut host = MockHost::default();
+        let host = MockHost::default();
         let mut playback = MockPlayback {
             stopped: AtomicBool::new(false),
             confirm: false,
@@ -1643,7 +1644,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1655,7 +1656,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -1667,7 +1668,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );

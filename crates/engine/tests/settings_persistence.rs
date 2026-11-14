@@ -35,22 +35,24 @@ fn as_json(s: &Settings) -> serde_json::Value {
 #[test]
 fn full_settings_round_trip() {
     let path = temp_file("roundtrip");
-    let mut s = Settings::default();
-    s.number_of_playbacks = 7;
-    s.playback_speed = 3;
-    s.pause_on_mouse = true;
-    s.block_input_on_playback = true;
-    s.playback_ignore_timeouts = true;
-    s.record_mouse_offsets = true;
-    s.record_relative_mouse_coords = true;
-    s.invert_mouse_buttons = true;
-    s.hide_recording_confirmation = true;
-    s.spy_mode = true;
-    s.standart_toolbar = false;
-    s.abort_play_key = 0x58;
-    s.pause_play_key_mod = HotkeyModifiers::ALT | HotkeyModifiers::SHIFT;
-    s.record_key = 0x46;
-    s.step_by_step_play_key = 0x77;
+    let s = Settings {
+        number_of_playbacks: 7,
+        playback_speed: 3,
+        pause_on_mouse: true,
+        block_input_on_playback: true,
+        playback_ignore_timeouts: true,
+        record_mouse_offsets: true,
+        record_relative_mouse_coords: true,
+        invert_mouse_buttons: true,
+        hide_recording_confirmation: true,
+        spy_mode: true,
+        standart_toolbar: false,
+        abort_play_key: 0x58,
+        pause_play_key_mod: HotkeyModifiers::ALT | HotkeyModifiers::SHIFT,
+        record_key: 0x46,
+        step_by_step_play_key: 0x77,
+        ..Default::default()
+    };
 
     save_settings_to(&path, &s).unwrap();
     let loaded = load_settings_from(&path);
@@ -153,11 +155,13 @@ fn pause_play_key_19_migration_on_load() {
 #[test]
 fn window_geometry_persisted() {
     let path = temp_file("geometry");
-    let mut s = Settings::default();
-    s.window_top = 111;
-    s.window_left = 222;
-    s.window_width = 333;
-    s.window_height = 444;
+    let s = Settings {
+        window_top: 111,
+        window_left: 222,
+        window_width: 333,
+        window_height: 444,
+        ..Default::default()
+    };
     save_settings_to(&path, &s).unwrap();
     let text = fs::read_to_string(&path).unwrap();
     for key in ["WindowTop", "WindowLeft", "WindowWidth", "WindowHeight"] {

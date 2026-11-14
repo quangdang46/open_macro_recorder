@@ -138,11 +138,15 @@ mod tests {
     fn speed_coefficient_matches_original() {
         let s = Settings::default();
         assert_eq!(s.speed_coefficient(), 1.0);
-        let mut fast = Settings::default();
-        fast.playback_speed = 9;
+        let fast = Settings {
+            playback_speed: 9,
+            ..Default::default()
+        };
         assert!((fast.speed_coefficient() - 1.3f64.powi(4)).abs() < 1e-9);
-        let mut ignored = Settings::default();
-        ignored.playback_ignore_timeouts = true;
+        let ignored = Settings {
+            playback_ignore_timeouts: true,
+            ..Default::default()
+        };
         assert_eq!(ignored.speed_coefficient(), 0.0);
     }
 

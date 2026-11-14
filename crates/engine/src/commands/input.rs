@@ -1250,14 +1250,16 @@ mod tests {
     #[test]
     fn delay_quirk_forces_full_ms_between_keyboards() {
         // playback_speed 0 -> coefficient 1.3^-5 < 1.
-        let mut settings = Settings::default();
-        settings.playback_speed = 0;
+        let settings = Settings {
+            playback_speed: 0,
+            ..Default::default()
+        };
         let commands: Vec<_> = vec![
             shared(KeyboardCommand::default()),
             shared(KeyboardCommand::default()),
             shared(KeyboardCommand::default()),
         ];
-        let mut host = mock_host();
+        let host = mock_host();
         let mut playback = mock_playback();
         let mut d = DelayCommand {
             pause_in_milliseconds: 29,
@@ -1266,15 +1268,17 @@ mod tests {
         };
 
         let start = std::time::Instant::now();
-        run(&mut d, 1, &commands, &mut host, &mut playback, &settings);
+        run(&mut d, 1, &commands, &host, &mut playback, &settings);
         // Quirk: coefficient forced to 1.0 -> ~29ms instead of ~8ms.
         assert!(start.elapsed() >= Duration::from_millis(25));
     }
 
     #[test]
     fn delay_no_quirk_between_mixed_kinds() {
-        let mut settings = Settings::default();
-        settings.playback_speed = 0;
+        let settings = Settings {
+            playback_speed: 0,
+            ..Default::default()
+        };
         // Neighbours are keyboard + mouse: neither both-keyboard nor
         // both-mouse, so the coefficient stays < 1.
         let commands: Vec<_> = vec![
@@ -1282,7 +1286,7 @@ mod tests {
             shared(MouseCommand::default()),
             shared(MouseCommand::default()),
         ];
-        let mut host = mock_host();
+        let host = mock_host();
         let mut playback = mock_playback();
         let mut d = DelayCommand {
             pause_in_milliseconds: 29,
@@ -1290,15 +1294,17 @@ mod tests {
             randomize_milliseconds: 0,
         };
         let start = std::time::Instant::now();
-        run(&mut d, 1, &commands, &mut host, &mut playback, &settings);
+        run(&mut d, 1, &commands, &host, &mut playback, &settings);
         // 29 * 0.2695 ~= 7.8ms — well under the 25ms quirk threshold.
         assert!(start.elapsed() < Duration::from_millis(25));
     }
 
     #[test]
     fn delay_no_quirk_when_neighbor_is_move() {
-        let mut settings = Settings::default();
-        settings.playback_speed = 0;
+        let settings = Settings {
+            playback_speed: 0,
+            ..Default::default()
+        };
         // Both neighbours are Mouse-kind but the next one is a Move — the
         // original exempts only non-Move mouse pairs.
         let commands: Vec<_> = vec![
@@ -1312,7 +1318,7 @@ mod tests {
                 ..Default::default()
             }),
         ];
-        let mut host = mock_host();
+        let host = mock_host();
         let mut playback = mock_playback();
         let mut d = DelayCommand {
             pause_in_milliseconds: 29,
@@ -1320,14 +1326,16 @@ mod tests {
             randomize_milliseconds: 0,
         };
         let start = std::time::Instant::now();
-        run(&mut d, 1, &commands, &mut host, &mut playback, &settings);
+        run(&mut d, 1, &commands, &host, &mut playback, &settings);
         assert!(start.elapsed() < Duration::from_millis(25));
     }
 
     #[test]
     fn delay_quirk_between_non_move_mice() {
-        let mut settings = Settings::default();
-        settings.playback_speed = 0;
+        let settings = Settings {
+            playback_speed: 0,
+            ..Default::default()
+        };
         let mouse = || {
             shared(MouseCommand {
                 mouse_event_code: MouseEventCodes::LeftButtonDown,
@@ -1335,7 +1343,7 @@ mod tests {
             })
         };
         let commands: Vec<_> = vec![mouse(), mouse(), mouse()];
-        let mut host = mock_host();
+        let host = mock_host();
         let mut playback = mock_playback();
         let mut d = DelayCommand {
             pause_in_milliseconds: 29,
@@ -1343,14 +1351,14 @@ mod tests {
             randomize_milliseconds: 0,
         };
         let start = std::time::Instant::now();
-        run(&mut d, 1, &commands, &mut host, &mut playback, &settings);
+        run(&mut d, 1, &commands, &host, &mut playback, &settings);
         assert!(start.elapsed() >= Duration::from_millis(25));
     }
 
     #[test]
     fn mouse_move_event_only_positions() {
         let commands = Vec::new();
-        let mut host = mock_host();
+        let host = mock_host();
         let mut playback = mock_playback();
         let settings = Settings::default();
         let mut m = MouseCommand {
@@ -1359,7 +1367,7 @@ mod tests {
             mouse_event_code: MouseEventCodes::Move,
             ..Default::default()
         };
-        run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(*host.cursor.lock().unwrap(), Some((100, 200)));
         assert_eq!(*host.events.lock().unwrap(), vec!["cursor:100,200"]);
     }
@@ -1367,7 +1375,7 @@ mod tests {
     #[test]
     fn mouse_click_is_down_pause_up() {
         let commands = Vec::new();
-        let mut host = mock_host();
+        let host = mock_host();
         let mut playback = mock_playback();
         let settings = Settings::default();
         let mut m = MouseCommand {
@@ -1376,7 +1384,7 @@ mod tests {
             ..Default::default()
         };
         let start = std::time::Instant::now();
-        run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
         assert!(start.elapsed() >= Duration::from_millis(75));
         assert_eq!(
             *host.events.lock().unwrap(),
@@ -1400,7 +1408,7 @@ mod tests {
             mouse_y: 0,
             ..Default::default()
         };
-        run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(
             *host.events.lock().unwrap(),
             vec![
@@ -1418,7 +1426,7 @@ mod tests {
             use_current_position_ignore_xy: true,
             ..Default::default()
         };
-        run(&mut m2, 0, &commands, &mut host2, &mut playback, &settings);
+        run(&mut m2, 0, &commands, &host2, &mut playback, &settings);
         assert_eq!(
             *host2.events.lock().unwrap(),
             vec!["mouse:LeftButtonDown:0", "mouse:LeftButtonUp:0"]
@@ -1428,7 +1436,7 @@ mod tests {
     #[test]
     fn mouse_wheel_sends_delta_times_120() {
         let commands = Vec::new();
-        let mut host = mock_host();
+        let host = mock_host();
         let mut playback = mock_playback();
         let settings = Settings::default();
         let mut m = MouseCommand {
@@ -1437,7 +1445,7 @@ mod tests {
             use_current_position_ignore_xy: true,
             ..Default::default()
         };
-        run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(*host.events.lock().unwrap(), vec!["mouse:Wheel:-240"]);
     }
 
@@ -1457,11 +1465,11 @@ mod tests {
             coordinates_mode: CoordinatesMode::RelativeToForegroundWnd,
             ..Default::default()
         };
-        run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(*host.cursor.lock().unwrap(), Some((1010, 520)));
 
         // C = relative to current cursor position.
-        let mut host = mock_host();
+        let host = mock_host();
         *host.cursor.lock().unwrap() = Some((50, 60));
         let mut playback = mock_playback();
         let mut m = MouseCommand {
@@ -1470,14 +1478,14 @@ mod tests {
             coordinates_mode: CoordinatesMode::RelativeToCurrentMousePosition,
             ..Default::default()
         };
-        run(&mut m, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(*host.cursor.lock().unwrap(), Some((60, 80)));
     }
 
     #[test]
     fn keyboard_events() {
         let commands = Vec::new();
-        let mut host = mock_host();
+        let host = mock_host();
         let mut playback = mock_playback();
         let settings = Settings::default();
 
@@ -1485,14 +1493,14 @@ mod tests {
             key_code: 65,
             key_event_type: KeyboardEventType::KeyDown,
         };
-        run(&mut k, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut k, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(*host.events.lock().unwrap(), vec!["key:65:KeyDown"]);
 
         let mut k = KeyboardCommand {
             key_code: 66,
             key_event_type: KeyboardEventType::KeyUp,
         };
-        run(&mut k, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut k, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(host.events.lock().unwrap()[1], "key:66:KeyUp");
 
         let start = std::time::Instant::now();
@@ -1500,7 +1508,7 @@ mod tests {
             key_code: 67,
             key_event_type: KeyboardEventType::KeyPress,
         };
-        run(&mut k, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut k, 0, &commands, &host, &mut playback, &settings);
         assert!(start.elapsed() >= Duration::from_millis(95));
         assert_eq!(
             &host.events.lock().unwrap()[2..],
@@ -1511,11 +1519,11 @@ mod tests {
     #[test]
     fn paste_sends_control_v_sequence() {
         let commands = Vec::new();
-        let mut host = mock_host();
+        let host = mock_host();
         let mut playback = mock_playback();
         let settings = Settings::default();
         let mut p = PasteCommand;
-        run(&mut p, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut p, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(
             *host.events.lock().unwrap(),
             vec![
@@ -1530,14 +1538,14 @@ mod tests {
     #[test]
     fn type_text_clipboard_dance_order() {
         let commands = Vec::new();
-        let mut host = mock_host();
+        let host = mock_host();
         *host.clipboard.lock().unwrap() = Some("old".to_string());
         let mut playback = mock_playback();
         let settings = Settings::default();
         let mut t = TypeTextCommand {
             text: "hi".to_string(),
         };
-        run(&mut t, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut t, 0, &commands, &host, &mut playback, &settings);
         // clear -> set -> Ctrl+V -> restore set (snapshot/verify reads are
         // &self and unlogged).
         assert_eq!(
@@ -1558,13 +1566,13 @@ mod tests {
     #[test]
     fn type_text_empty_is_noop() {
         let commands = Vec::new();
-        let mut host = mock_host();
+        let host = mock_host();
         let mut playback = mock_playback();
         let settings = Settings::default();
         let mut t = TypeTextCommand {
             text: String::new(),
         };
-        run(&mut t, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut t, 0, &commands, &host, &mut playback, &settings);
         assert!(host.events.lock().unwrap().is_empty());
     }
 
@@ -1572,13 +1580,13 @@ mod tests {
     fn type_environment_uses_env_var() {
         std::env::set_var("OPENREC_TEST_VAR", "env-value");
         let commands = Vec::new();
-        let mut host = mock_host();
+        let host = mock_host();
         let mut playback = mock_playback();
         let settings = Settings::default();
         let mut e = TypeEnvironmentCommand {
             var_name: "OPENREC_TEST_VAR".to_string(),
         };
-        run(&mut e, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut e, 0, &commands, &host, &mut playback, &settings);
         assert!(host
             .events
             .lock()
@@ -1587,11 +1595,11 @@ mod tests {
 
         // Missing var -> empty string is still pasted (C# has no empty
         // check on the env value).
-        let mut host2 = mock_host();
+        let host2 = mock_host();
         let mut e2 = TypeEnvironmentCommand {
             var_name: "OPENREC_DEFINITELY_MISSING".to_string(),
         };
-        run(&mut e2, 0, &commands, &mut host2, &mut playback, &settings);
+        run(&mut e2, 0, &commands, &host2, &mut playback, &settings);
         assert!(host2
             .events
             .lock()
@@ -1606,18 +1614,18 @@ mod tests {
         let settings = Settings::default();
 
         // Prompt enabled -> playback.prompt_string supplies the text.
-        let mut host = mock_host();
+        let host = mock_host();
         let mut playback = mock_playback();
         let mut s = SetClipboardCommand::new("ignored");
         s.set_prompt_for_value(true);
-        run(&mut s, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut s, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(host.clipboard.lock().unwrap().as_deref(), Some("entered"));
         assert_eq!(s.text(), "entered");
 
         // Plain set.
-        let mut host2 = mock_host();
+        let host2 = mock_host();
         let mut s2 = SetClipboardCommand::new("plain");
-        run(&mut s2, 0, &commands, &mut host2, &mut playback, &settings);
+        run(&mut s2, 0, &commands, &host2, &mut playback, &settings);
         assert_eq!(host2.clipboard.lock().unwrap().as_deref(), Some("plain"));
     }
 
@@ -1626,17 +1634,17 @@ mod tests {
         let commands = Vec::new();
         let settings = Settings::default();
 
-        let mut host = mock_host();
+        let host = mock_host();
         *host.clipboard.lock().unwrap() = Some("41".to_string());
         let mut playback = mock_playback();
         let mut i = IncrementClipboardCommand { value: 1 };
-        run(&mut i, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut i, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(host.clipboard.lock().unwrap().as_deref(), Some("42"));
 
-        let mut host2 = mock_host();
+        let host2 = mock_host();
         *host2.clipboard.lock().unwrap() = Some("abc".to_string());
         let mut i2 = IncrementClipboardCommand { value: 1 };
-        run(&mut i2, 0, &commands, &mut host2, &mut playback, &settings);
+        run(&mut i2, 0, &commands, &host2, &mut playback, &settings);
         assert_eq!(host2.clipboard.lock().unwrap().as_deref(), Some("abc"));
         assert!(!host2
             .events
@@ -1649,12 +1657,12 @@ mod tests {
     #[test]
     fn clear_clipboard() {
         let commands = Vec::new();
-        let mut host = mock_host();
+        let host = mock_host();
         *host.clipboard.lock().unwrap() = Some("x".to_string());
         let mut playback = mock_playback();
         let settings = Settings::default();
         let mut c = ClearClipboardCommand;
-        run(&mut c, 0, &commands, &mut host, &mut playback, &settings);
+        run(&mut c, 0, &commands, &host, &mut playback, &settings);
         assert_eq!(*host.clipboard.lock().unwrap(), None);
         assert_eq!(*host.events.lock().unwrap(), vec!["clip:clear"]);
     }

@@ -467,7 +467,7 @@ mod tests {
         let commands = vec![cmd(CommandKind::Other), cmd(CommandKind::Label)];
         let labels = HashMap::from([("start".to_string(), 1usize)]);
         let mut repeaters = Vec::new();
-        let mut host = MockHost;
+        let host = MockHost;
         let mut playback = MockPlayback {
             stopped: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -481,7 +481,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -493,7 +493,7 @@ mod tests {
         let commands = vec![cmd(CommandKind::Other)];
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
-        let mut host = MockHost;
+        let host = MockHost;
         let mut playback = MockPlayback {
             stopped: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -507,7 +507,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -527,7 +527,7 @@ mod tests {
         ];
         let labels = HashMap::from([("out".to_string(), 5usize)]);
         let mut repeaters = vec![RepeatState::new(0, 3)];
-        let mut host = MockHost;
+        let host = MockHost;
         let mut playback = MockPlayback {
             stopped: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -541,7 +541,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -560,7 +560,7 @@ mod tests {
         ];
         let labels = HashMap::from([("in".to_string(), 2usize)]);
         let mut repeaters = vec![RepeatState::new(0, 3)];
-        let mut host = MockHost;
+        let host = MockHost;
         let mut playback = MockPlayback {
             stopped: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -574,7 +574,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -596,7 +596,7 @@ mod tests {
         ];
         let labels = HashMap::new();
         let mut repeaters = vec![RepeatState::new(1, 2)];
-        let mut host = MockHost;
+        let host = MockHost;
         let mut playback = MockPlayback {
             stopped: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -608,7 +608,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -625,7 +625,7 @@ mod tests {
         ];
         let labels = HashMap::new();
         let mut repeaters = vec![RepeatState::new(0, 2)];
-        let mut host = MockHost;
+        let host = MockHost;
         let mut playback = MockPlayback {
             stopped: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -637,7 +637,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -656,7 +656,7 @@ mod tests {
         ];
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
-        let mut host = MockHost;
+        let host = MockHost;
         let mut playback = MockPlayback {
             stopped: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -668,7 +668,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -687,7 +687,7 @@ mod tests {
         ];
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
-        let mut host = MockHost;
+        let host = MockHost;
         let mut playback = MockPlayback {
             stopped: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -698,7 +698,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -714,7 +714,7 @@ mod tests {
         ];
         let labels = HashMap::new();
         let mut repeaters = vec![RepeatState::new(0, 2)];
-        let mut host = MockHost;
+        let host = MockHost;
         let mut playback = MockPlayback {
             stopped: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -727,7 +727,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -739,7 +739,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -752,7 +752,7 @@ mod tests {
         let commands = vec![cmd(CommandKind::EndRepeat)];
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
-        let mut host = MockHost;
+        let host = MockHost;
         let mut playback = MockPlayback {
             stopped: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -764,7 +764,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -776,7 +776,7 @@ mod tests {
         let commands = Vec::new();
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
-        let mut host = MockHost;
+        let host = MockHost;
         let mut playback = MockPlayback {
             stopped: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -788,7 +788,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );
@@ -801,7 +801,7 @@ mod tests {
             &commands,
             &labels,
             &mut repeaters,
-            &mut host,
+            &host,
             &mut playback,
             &settings,
         );

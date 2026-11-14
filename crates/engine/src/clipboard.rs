@@ -306,13 +306,13 @@ mod tests {
 
     #[test]
     fn type_text_dance_exact_sequence_and_timings() {
-        let mut host = MockHost::new(true).with_text("old");
+        let host = MockHost::new(true).with_text("old");
         // Pretend the snapshot captured "old" for restore purposes.
         // (snapshot_formats is opaque; restore just logs.)
         let mut playback = MockPlayback::running();
 
         let start = Instant::now();
-        type_text_via_clipboard("hi", &mut host, &mut playback);
+        type_text_via_clipboard("hi", &host, &mut playback);
         let elapsed = start.elapsed();
 
         // 300 + 100 + (3x100 ctrl-v) + 1000 = ~1700ms of pauses.
@@ -321,7 +321,7 @@ mod tests {
             "elapsed {elapsed:?}"
         );
 
-        let expected = vec![
+        let expected = [
             "snapshot_formats".to_string(),
             "clear".to_string(),
             "set_text(hi)".to_string(),
@@ -343,10 +343,10 @@ mod tests {
 
     #[test]
     fn type_text_dance_text_only_fallback_restores_text() {
-        let mut host = MockHost::new(false).with_text("keep me");
+        let host = MockHost::new(false).with_text("keep me");
         let mut playback = MockPlayback::running();
 
-        type_text_via_clipboard("typed", &mut host, &mut playback);
+        type_text_via_clipboard("typed", &host, &mut playback);
 
         let entries = host.entries();
         // No all-formats calls at all.
@@ -363,9 +363,9 @@ mod tests {
 
     #[test]
     fn set_clipboard_value_returns_fast_when_reflected() {
-        let mut host = MockHost::new(false);
+        let host = MockHost::new(false);
         let start = Instant::now();
-        set_clipboard_value("abc", &mut host);
+        set_clipboard_value("abc", &host);
         assert!(start.elapsed() < Duration::from_millis(500));
         assert_eq!(host.text.lock().unwrap().clone(), "abc");
         // One set + at least one confirming read.
@@ -374,9 +374,9 @@ mod tests {
 
     #[test]
     fn set_clipboard_value_polls_full_second_on_mismatch() {
-        let mut host = MockHost::new(false).not_updating();
+        let host = MockHost::new(false).not_updating();
         let start = Instant::now();
-        set_clipboard_value("never lands", &mut host);
+        set_clipboard_value("never lands", &host);
         let elapsed = start.elapsed();
         assert!(elapsed >= Duration::from_millis(900), "elapsed {elapsed:?}");
         assert!(elapsed < Duration::from_millis(1500), "elapsed {elapsed:?}");
@@ -390,29 +390,29 @@ mod tests {
 
     #[test]
     fn paste_sends_ctrl_v_sequence() {
-        let mut host = MockHost::new(false);
+        let host = MockHost::new(false);
         let mut playback = MockPlayback::running();
-        paste(&mut host, &mut playback);
+        paste(&host, &mut playback);
         assert_eq!(host.entries(), ctrl_v_keys());
     }
 
     #[test]
     fn increment_clipboard_adds_and_writes_back() {
-        let mut host = MockHost::new(false).with_text("41");
-        assert!(increment_clipboard(1, &mut host));
+        let host = MockHost::new(false).with_text("41");
+        assert!(increment_clipboard(1, &host));
         assert_eq!(host.text.lock().unwrap().clone(), "42");
         assert!(host.entries().contains(&"set_text(42)".to_string()));
 
         // Negative values work too.
-        assert!(increment_clipboard(-50, &mut host));
+        assert!(increment_clipboard(-50, &host));
         assert_eq!(host.text.lock().unwrap().clone(), "-8");
     }
 
     #[test]
     fn increment_clipboard_parse_failure_writes_nothing() {
         for bad in ["abc", "", "12.5", "  "] {
-            let mut host = MockHost::new(false).with_text(bad);
-            assert!(!increment_clipboard(1, &mut host), "input {bad:?}");
+            let host = MockHost::new(false).with_text(bad);
+            assert!(!increment_clipboard(1, &host), "input {bad:?}");
             assert!(
                 !host.entries().iter().any(|e| e.starts_with("set_text(")),
                 "input {bad:?} must not write"
@@ -422,17 +422,17 @@ mod tests {
         // None clipboard text also does nothing.
         struct NoClipboard;
         impl PlatformHost for NoClipboard {}
-        let mut host = NoClipboard;
-        assert!(!increment_clipboard(1, &mut host));
+        let host = NoClipboard;
+        assert!(!increment_clipboard(1, &host));
     }
 
     #[test]
     fn snapshot_restore_roundtrip_text_fallback() {
-        let mut host = MockHost::new(false).with_text("original");
+        let host = MockHost::new(false).with_text("original");
         let snap = snapshot_all(&host);
         host.clipboard_clear();
         *host.text.lock().unwrap() = "changed".to_string();
-        restore(snap, &mut host);
+        restore(snap, &host);
         assert_eq!(host.text.lock().unwrap().clone(), "original");
     }
 
