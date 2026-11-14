@@ -330,7 +330,20 @@ export component LauncherWindow inherits DialogWindow {
                 y: 0px;
                 width: listview.list-w;
                 height: listview.header-h;
-                background: white;
+                // Same WinForms ListView header chrome as command_list:
+                // 1px #a4a4a4 top edge, flat white face, #f3f3f3 bottom.
+                Rectangle {
+                    y: 0px;
+                    width: parent.width;
+                    height: 1px;
+                    background: #a4a4a4;
+                }
+                Rectangle {
+                    y: 1px;
+                    width: parent.width;
+                    height: parent.height - 2px;
+                    background: #ffffff;
+                }
 
                 Text {
                     x: 4px;
@@ -349,13 +362,13 @@ export component LauncherWindow inherits DialogWindow {
                     x: listview.col0-w;
                     width: 1px;
                     height: parent.height;
-                    background: #a0a0a0;
+                    background: #d0d0d0;
                 }
                 Rectangle {
                     y: parent.height - 1px;
                     width: parent.width;
                     height: 1px;
-                    background: #a0a0a0;
+                    background: #f3f3f3;
                 }
                 // ColumnClick -> lstHotKeys_ColumnClick -> ListView.Sort().
                 TouchArea {
@@ -519,7 +532,11 @@ export component LauncherWindow inherits DialogWindow {
                 y: listview.header-h;
                 width: listview.scroll-w;
                 height: listview.view-h;
-                background: #f0f0f0;
+                // Same themed scrollbar as command_list (reference 0.1.0):
+                // #a4a4a4 side borders around a #fefefe track.
+                background: #fefefe;
+                Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: #a4a4a4; }
+                Rectangle { x: parent.width - 1px; y: 0px; width: 1px; height: parent.height; background: #a4a4a4; }
 
                 page-up := TouchArea {
                     x: 0px;
@@ -555,8 +572,8 @@ export component LauncherWindow inherits DialogWindow {
                     y: listview.thumb-y + listview.arrow-h;
                     border-radius: 2px;
                     border-width: 1px;
-                    border-color: listview.scroll-enabled ? #c5c5c5 : #dcdcdc;
-                    background: !listview.scroll-enabled ? #e4e4e4
+                    border-color: listview.scroll-enabled ? #c5c5c5 : #fefefe;
+                    background: !listview.scroll-enabled ? #fefefe
                         : thumb-ta.pressed || thumb-ta.has-hover
                         ? #b8b8b8 : #d4d4d4;
 
@@ -587,7 +604,7 @@ export component LauncherWindow inherits DialogWindow {
                     y: 0px;
                     width: parent.width;
                     height: listview.arrow-h;
-                    background: listview.scroll-enabled && up-ta.has-hover ? #dcdcdc : #f0f0f0;
+                    background: listview.scroll-enabled && up-ta.has-hover ? #e4e4e4 : #fefefe;
 
                     Text {
                         width: 100%;
@@ -611,7 +628,7 @@ export component LauncherWindow inherits DialogWindow {
                     y: parent.height - listview.arrow-h;
                     width: parent.width;
                     height: listview.arrow-h;
-                    background: listview.scroll-enabled && down-ta.has-hover ? #dcdcdc : #f0f0f0;
+                    background: listview.scroll-enabled && down-ta.has-hover ? #e4e4e4 : #fefefe;
 
                     Text {
                         width: 100%;
