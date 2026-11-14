@@ -33,10 +33,9 @@ export component PaletteRail inherits Rectangle {
     width: 60px;
     // height is set by the parent layout (rail fills the window height).
     // ToolStripProfessionalRenderer gradient on a vertical strip runs
-    // left-to-right — same ~252 -> ~245 stops as the horizontal strips.
-    background: #f9f9f9;
-    Rectangle { x: 0px; width: 20px; height: 100%; background: #fcfcfc; }
-    Rectangle { x: 40px; width: 20px; height: 100%; background: #f5f5f5; }
+    // left-to-right, darkening toward the list edge — measured on the
+    // real-app screenshots (~#fcfcfc left -> ~#f1f1f1 right).
+    background: @linear-gradient(90deg, #fcfcfc 0%, #f8f8f8 55%, #f1f1f1 100%);
 
     // View > "Show insert toolbar" toggle (Settings.InsertToolbar).
     in property <bool> insert-toolbar-visible: true;
