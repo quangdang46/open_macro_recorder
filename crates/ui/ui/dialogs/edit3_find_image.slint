@@ -56,7 +56,9 @@ export component EditFindImageForm inherits EditDialogBase {
         height: 88px;
         border-width: 1px;
         border-color: #a0a0a0;
-        background: #ffffff;
+        // C# PictureBox BackColor unset -> inherits Form BackColor
+        // (SystemColors.Control #F0F0F0), not white.
+        background: #f0f0f0;
 
         if root.has-preview : Image {
             width: 100%;
@@ -83,7 +85,7 @@ export component EditFindImageForm inherits EditDialogBase {
         width: 224px;
         height: 26px;
         text: "Click \"capture\" then press and hold left\nmouse button to select an area on the screen.";
-        color: #696969;
+        color: #000000;
     }
 
     // numSimilarity @15,181 39x20 + label4 @60,183
@@ -136,6 +138,7 @@ export component EditFindImageForm inherits EditDialogBase {
         x: 12px;
         y: 277px;
         text: "Top:";
+        color: root.specific-region ? #000000 : #6d6d6d;
     }
     left-edit := WinSpinInt {
         x: 44px;
@@ -150,6 +153,7 @@ export component EditFindImageForm inherits EditDialogBase {
         x: 89px;
         y: 277px;
         text: "Left:";
+        color: root.specific-region ? #000000 : #6d6d6d;
     }
     top-edit := WinSpinInt {
         x: 120px;
@@ -164,6 +168,7 @@ export component EditFindImageForm inherits EditDialogBase {
         x: 165px;
         y: 277px;
         text: "Width:";
+        color: root.specific-region ? #000000 : #6d6d6d;
     }
     w-edit := WinSpinInt {
         x: 206px;
@@ -178,6 +183,7 @@ export component EditFindImageForm inherits EditDialogBase {
         x: 251px;
         y: 277px;
         text: "Height:";
+        color: root.specific-region ? #000000 : #6d6d6d;
     }
     h-edit := WinSpinInt {
         x: 296px;
@@ -198,14 +204,15 @@ export component EditFindImageForm inherits EditDialogBase {
         clicked => { root.capture-rect(); }
     }
 
-    // label3 "Be careful..." @168,139 (ControlDarkDark, AutoSize 265x26)
+    // label3 "Be careful..." @168,139 (default ForeColor = black —
+    // unlike EditIfImageForm this form sets no ControlDarkDark)
     Text {
         x: 168px;
         y: 139px;
         width: 265px;
         height: 26px;
         text: "Be careful, selecting large images affects performance.\nRecommended size is 50x50 or less.";
-        color: #696969;
+        color: #000000;
     }
     } // dlg-keys
 }

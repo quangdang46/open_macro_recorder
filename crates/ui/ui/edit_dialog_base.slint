@@ -267,6 +267,16 @@ export component EditableCombo inherits Rectangle {
             root.highlighted-index = root.current-index;
         }
     }
+    // WinForms SelectedIndex displays the item text — programmatic
+    // index sets (dialog load) must sync `text` too, or DropDownList
+    // combos render blank. User picks already set both; typed custom
+    // text never touches current-index so it is preserved.
+    changed current-index => {
+        if (root.current-index >= 0
+            && root.current-index < root.values.length) {
+            root.text = root.values[root.current-index];
+        }
+    }
 
     background: #ffffff;
     border-width: 1px;

@@ -80,7 +80,9 @@ export component EditIfImageForm inherits EditDialogBase {
         height: 88px;
         border-width: 1px;
         border-color: #a0a0a0;
-        background: #ffffff;
+        // C# PictureBox BackColor unset -> inherits Form BackColor
+        // (SystemColors.Control #F0F0F0), not white.
+        background: #f0f0f0;
 
         if root.has-preview : Image {
             width: 100%;
@@ -159,6 +161,7 @@ export component EditIfImageForm inherits EditDialogBase {
         x: 12px;
         y: 288px;
         text: "Top:";
+        color: root.specific-region ? #000000 : #6d6d6d;
     }
     left-edit := WinSpinInt {
         x: 44px;
@@ -173,6 +176,7 @@ export component EditIfImageForm inherits EditDialogBase {
         x: 89px;
         y: 288px;
         text: "Left:";
+        color: root.specific-region ? #000000 : #6d6d6d;
     }
     top-edit := WinSpinInt {
         x: 120px;
@@ -187,6 +191,7 @@ export component EditIfImageForm inherits EditDialogBase {
         x: 165px;
         y: 288px;
         text: "Width:";
+        color: root.specific-region ? #000000 : #6d6d6d;
     }
     w-edit := WinSpinInt {
         x: 206px;
@@ -201,6 +206,7 @@ export component EditIfImageForm inherits EditDialogBase {
         x: 251px;
         y: 288px;
         text: "Height:";
+        color: root.specific-region ? #000000 : #6d6d6d;
     }
     h-edit := WinSpinInt {
         x: 296px;
