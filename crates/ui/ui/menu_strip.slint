@@ -186,9 +186,9 @@ export component MenuLeafPanel inherits Rectangle {
                     font-size: 11px;
                 }
                 Text {
-                    x: 34px;
+                    x: 43px;
                     y: (parent.height - 12px) / 2;
-                    width: parent.width - 34px - 14px
+                    width: parent.width - 43px - 14px
                         - (item.shortcut != "" ? 100px : 0px);
                     text: item.label;
                     // WinForms dropdown highlight: white on #316ac5.
@@ -198,7 +198,7 @@ export component MenuLeafPanel inherits Rectangle {
                     overflow: elide;
                 }
                 if item.shortcut != "" : Text {
-                    x: parent.width - 12px - self.width;
+                    x: parent.width - 33px - self.width;
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
                     // ForeColor like the label (reference File-menu pixels:
@@ -303,9 +303,9 @@ export component MenuMidPanel inherits Rectangle {
                     font-size: 11px;
                 }
                 Text {
-                    x: 34px;
+                    x: 43px;
                     y: (parent.height - 12px) / 2;
-                    width: parent.width - 34px - 14px
+                    width: parent.width - 43px - 14px
                         - (item.shortcut != "" ? 100px : 0px)
                         - (has-popup ? 16px : 0px);
                     text: item.label;
@@ -315,8 +315,7 @@ export component MenuMidPanel inherits Rectangle {
                     overflow: elide;
                 }
                 if item.shortcut != "" : Text {
-                    x: parent.width - 12px - self.width
-                        - (has-popup ? 14px : 0px);
+                    x: parent.width - 33px - self.width;
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
                     color: lit ? #ffffff
@@ -413,9 +412,9 @@ export component MenuRecentPanel inherits Rectangle {
                 background: lit ? #316ac5 : transparent;
 
                 Text {
-                    x: 34px;
+                    x: 43px;
                     y: (parent.height - 12px) / 2;
-                    width: parent.width - 34px - 14px;
+                    width: parent.width - 43px - 14px;
                     text: f;
                     color: lit ? #ffffff : #000000;
                     font-size: 11px;
@@ -460,9 +459,9 @@ export component MenuRecentPanel inherits Rectangle {
                 background: lit ? #316ac5 : transparent;
 
                 Text {
-                    x: 34px;
+                    x: 43px;
                     y: (parent.height - 12px) / 2;
-                    width: parent.width - 34px - 14px;
+                    width: parent.width - 43px - 14px;
                     text: "Clear recent items";
                     color: lit ? #ffffff : #000000;
                     font-size: 11px;
@@ -571,9 +570,9 @@ export component MenuDropPanel inherits Rectangle {
                     font-size: 11px;
                 }
                 Text {
-                    x: 34px;
+                    x: 43px;
                     y: (parent.height - 12px) / 2;
-                    width: parent.width - 34px - 14px
+                    width: parent.width - 43px - 14px
                         - (item.shortcut != "" ? 100px : 0px)
                         - (has-popup ? 16px : 0px);
                     text: item.label;
@@ -583,8 +582,7 @@ export component MenuDropPanel inherits Rectangle {
                     overflow: elide;
                 }
                 if item.shortcut != "" : Text {
-                    x: parent.width - 12px - self.width
-                        - (has-popup ? 14px : 0px);
+                    x: parent.width - 33px - self.width;
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
                     color: lit ? #ffffff
