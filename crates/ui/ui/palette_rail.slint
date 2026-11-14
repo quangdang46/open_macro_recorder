@@ -176,6 +176,11 @@ export component PalettePopup inherits Rectangle {
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
+    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    drop-shadow-color: #40000000;
+    drop-shadow-offset-x: 2px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-blur: 6px;
 
     vbox-menu := VerticalLayout {
         spacing: 0px;
