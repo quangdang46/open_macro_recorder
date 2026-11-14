@@ -94,7 +94,7 @@ export component DlgButton inherits Rectangle {
 
 /// WinForms TextBox / NumericUpDown approximation: white sunken field with a
 /// 1px border. `single-line: false` gives a multiline TextBox (word-wrap,
-/// Enter inserts newlines; no scrollbar — see report).
+/// Enter inserts newlines, vertical scrollbar like ScrollBars.Vertical).
 export component DlgEdit inherits Rectangle {
     in-out property <string> text;
     in property <bool> enabled: true;
@@ -111,12 +111,31 @@ export component DlgEdit inherits Rectangle {
     background: root.enabled ? #ffffff : #f0f0f0;
     border-width: 1px;
     border-color: #a0a0a0;
+    clip: !root.single-line;
+
+    // Invisible probe measuring the wrapped content height — same text
+    // engine as TextInput, so `probe.height` is the full content height.
+    probe := Text {
+        visible: false;
+        width: parent.width - 21px;
+        text: root.text;
+        font-size: 11px;
+        wrap: TextWrap.word-wrap;
+    }
+
+    private property <length> scroll-pos: 0px;
+    private property <bool> sb-drag: false;
+    private property <length> sb-grab: 0px;
 
     ti := TextInput {
         x: 3px;
-        y: 0px;
-        width: parent.width - 6px;
-        height: parent.height;
+        y: root.single-line ? 0px
+            : -Math.min(root.scroll-pos,
+                Math.max(0px, probe.height - (parent.height - 2px)));
+        width: parent.width - (root.single-line ? 6px : 21px);
+        height: root.single-line
+            ? parent.height
+            : Math.max(parent.height, probe.height);
         text <=> root.text;
         enabled <=> root.enabled;
         read-only <=> root.read-only;
@@ -126,7 +145,58 @@ export component DlgEdit inherits Rectangle {
         font-size: 11px;
         color: root.text-color;
         horizontal-alignment: left;
-        vertical-alignment: center;
+        vertical-alignment: root.single-line ? center : top;
+    }
+
+    // Vertical scrollbar — WinForms ScrollBars.Vertical: always drawn
+    // for multiline, inert when content fits. `view` is the track
+    // viewport height (scrollbar rect height); `max-scroll` is the
+    // wrapped content overflow measured by the invisible probe.
+    if !root.single-line : sb := Rectangle {
+        x: parent.width - 16px;
+        y: 1px;
+        width: 15px;
+        height: parent.height - 2px;
+        background: #f0f0f0;
+        border-width: 1px;
+        border-color: #a0a0a0;
+
+        property <length> view: parent.height;
+        property <length> max-scroll: Math.max(
+            0px, probe.height - view);
+        property <length> scroll-y: Math.min(root.scroll-pos, max-scroll);
+        property <length> thumb-h: Math.min(
+            view, view * view / Math.max(probe.height, view));
+        property <length> travel: view - 4px - thumb-h;
+
+        thumb := Rectangle {
+            x: 1px;
+            y: 1px + parent.scroll-y / Math.max(parent.max-scroll, 1px) * parent.travel;
+            width: 13px;
+            height: parent.thumb-h;
+            background: parent.max-scroll > 0px ? #c8c8c8 : #e4e4e4;
+            border-width: 1px;
+            border-color: parent.max-scroll > 0px ? #7a7a7a : #a0a0a0;
+        }
+
+        sb-ta := TouchArea {
+            width: 100%;
+            height: 100%;
+            enabled: root.enabled && parent.max-scroll > 0px;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    root.sb-drag = true;
+                    root.sb-grab = self.mouse-y - thumb.y;
+                    root.scroll-pos = (self.mouse-y - root.sb-grab)
+                        / parent.travel * parent.max-scroll;
+                } else if (ev.kind == PointerEventKind.move && root.sb-drag) {
+                    root.scroll-pos = (self.mouse-y - root.sb-grab)
+                        / parent.travel * parent.max-scroll;
+                } else if (ev.kind == PointerEventKind.up) {
+                    root.sb-drag = false;
+                }
+            }
+        }
     }
 
     /// Moves focus to the inner TextInput (WinForms `Control.Focus()`),
