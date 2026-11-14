@@ -113,6 +113,9 @@ export component LauncherWindow inherits DialogWindow {
     default-font-size: 11px;
     default-font-family: "Tahoma";
     title: "Hotkey Macro Launcher utility";
+    // C# `this.Icon` = launcher MainForm.ico (resx $this.Icon) — NOT the
+    // recorder icon the caption defaults to.
+    caption-icon: @image-url("../../../assets/launcher/Icons/app_icon.png");
     // C# MainForm: FormBorderStyle.Sizable (default), MinimizeBox/
     // MaximizeBox default true -> min/max/close caption buttons.
     caption-show-min: true;
@@ -166,6 +169,13 @@ export component LauncherWindow inherits DialogWindow {
     /// Rows viewport height (listview minus the 22px header) — Rust reads
     /// this for PageUp/PageDown step size.
     out property <length> list-viewport-h: listview.height - 22px;
+
+    /// C# `lstHotKeys` is TabIndex 1 — the first tabbable control, so it
+    /// owns focus whenever the form is shown. Called by the bin after
+    /// every show/restore.
+    public function focus-list() {
+        list-fs.focus();
+    }
 
     // ---- tray callbacks (no real NotifyIcon — see header docs) -----------
     callback show-requested();

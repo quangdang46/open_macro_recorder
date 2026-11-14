@@ -33,6 +33,8 @@ export component EditMoveWndForm inherits EditDialogBase {
     callback get-size();
 
     private property <bool> normal-state: root.window-state == 2;
+    // toolTip1.SetToolTip(btnGetWndPos, ...) — full combo text, no truncation.
+    private property <string> wnd-pos-tip: "Get current size from \"" + root.window-title-text + "\" window";
 
     // label1 "Window title:" @12,69
     dlg-keys := DialogKeyScope {
@@ -168,7 +170,7 @@ export component EditMoveWndForm inherits EditDialogBase {
         }
 
         // btnGetWndPos @3,101 468x23 (TabIndex 8) — label is dynamic
-        // (get-size-text)
+        // (get-size-text); C# toolTip1 tooltip uses the FULL combo text.
         DlgButton {
             x: 3px;
             y: 101px;
@@ -176,6 +178,9 @@ export component EditMoveWndForm inherits EditDialogBase {
             height: 23px;
             text: root.get-size-text;
             clicked => { root.get-size(); }
+            if root.window-title-text != "" : Tooltip {
+                text: @markdown("\{root.wnd-pos-tip}");
+            }
         }
 
         // rbMaximize @271,17 / rbMinimize @271,40 / rbNormal @271,64

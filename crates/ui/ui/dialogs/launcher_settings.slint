@@ -40,6 +40,8 @@ export component LauncherSettingsForm inherits DialogWindow {
     default-font-family: "Tahoma";
     background: #f0f0f0;
     title: "Settings";
+    // C# `$this.Icon` — the launcher app icon, not the recorder's.
+    caption-icon: @image-url("../../../../assets/launcher/Icons/app_icon.png");
 
     caption-close => { root.cancel(); }
 

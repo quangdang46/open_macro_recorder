@@ -3,12 +3,12 @@
 // AllowDrop, Margin 4,5,4,5).
 //
 // Slint has no native ListView, so this is a hand-rolled equivalent:
-//   * fixed 20px rows inside a Flickable (WinForms item height at 8.25pt)
+//   * fixed 17px rows inside a Flickable (measured on reference 0.1.0)
 //   * 4 equal-width columns: max((client-width - 5px) / 4, 20px), where
 //     client-width = control width - 17px (SystemInformation.VerticalScrollBarWidth)
 //     — verbatim MainForm.LayoutColumns
-//   * 22px header row with "Command" + 3 unnamed columns (always visible in
-//     View.Details)
+//   * 21px header row with "Command" + 3 unnamed columns (always visible in
+//     View.Details; reference: border y95, face y96-114, border y115)
 //   * per-row icon (16x16), name in `color`, detail columns in
 //     `detail-color` (black for red rows — see command_list.rs)
 //   * `indent` * 16px left offset on column 0 only — C#

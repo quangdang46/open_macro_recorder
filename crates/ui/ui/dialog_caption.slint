@@ -23,6 +23,9 @@ export component DialogCaption inherits Rectangle {
     // restore glyph while the window is zoomed.
     in property <bool> maximized: false;
     in property <bool> show-icon: true;
+    // C# `this.Icon` per form — recorder icon by default; the launcher
+    // passes its own app icon.
+    in property <image> icon-source: @image-url("../../../assets/recorder/Icons/app_icon.png");
     callback close-pressed();
     callback min-pressed();
     callback max-pressed();
@@ -35,7 +38,7 @@ export component DialogCaption inherits Rectangle {
         width: 100%;
         height: 100%;
         if root.show-icon : cap-icon := Image {
-            source: @image-url("../../../assets/recorder/Icons/app_icon.png");
+            source: root.icon-source;
             width: 16px;
             height: 16px;
             x: 10px;

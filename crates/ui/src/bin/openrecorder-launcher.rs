@@ -185,6 +185,11 @@ fn main() -> ExitCode {
 }
 
 fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
+    // Bare binaries get the generic executable icon in the Dock /
+    // Cmd-Tab — the C# launcher shows its own `MainForm.ico`.
+    #[cfg(target_os = "macos")]
+    set_dock_icon();
+
     // macOS TCC prompts — the launcher needs the same grants as the
     // recorder (global hotkeys + playback injection are CGEventTap work).
     #[cfg(target_os = "macos")]
@@ -348,6 +353,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let _ = tray; // unused where no tray backend exists
         window.set_hidden(false);
         let _ = window.show();
+        // C# lstHotKeys (TabIndex 1) is the default-focused control —
+        // arrows/Space/type-ahead work before the first click.
+        window.invoke_focus_list();
         // `ShowMe` pulses `TopMost` + activates so the window comes to
         // the front — `foreground_window` is the closest equivalent.
         let _ = strips::foreground_window(&window.window());
@@ -488,14 +496,20 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         });
     }
     {
+        let weak = window.as_weak();
         let state = Rc::clone(&state);
         window.on_row_toggled(move |row, enabled| {
-            let st = state.borrow_mut();
+            let Some(win) = weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
             if st.dialog_open {
                 return;
             }
             if let Some(&idx) = st.view_order.get(row.max(0) as usize) {
                 st.runtime.set_enabled(idx, enabled);
+                // C# lstHotKeys_ItemChecked repaints the row via
+                // FormatListItem — refresh so the tick/enabled state
+                // shows without waiting for an unrelated refresh.
+                st.refresh_rows(&win);
             }
         });
     }
@@ -1204,11 +1218,35 @@ fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
     match form.show() {
         Ok(()) => {
             openrecorder_ui::dialog_shell::center_dialog(&form);
-            strips::install_fixed_dialog_chrome(&form);
+            // C# SettingsForm does NOT set ShowInTaskbar=false (unlike
+            // EditHotkeyForm) — keep it on the taskbar.
+            strips::install_fixed_taskbar_dialog_chrome(&form);
         }
         Err(e) => {
             eprintln!("openrecorder-launcher: cannot show settings dialog: {e}");
             state.borrow_mut().dialog_open = false;
         }
+    }
+}
+
+/// `NSApplication.setApplicationIconImage` with the launcher icon —
+/// the same image the caption and tray show (`app_icon.png`, converted
+/// from `assets/launcher/app.ico`).
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let bytes = include_bytes!("../../../../assets/launcher/Icons/app_icon.png");
+    let data = NSData::with_bytes(bytes);
+    let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        return;
+    };
+    // SAFETY: main thread, NSApp exists by the time `main` runs.
+    unsafe {
+        NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&img));
     }
 }

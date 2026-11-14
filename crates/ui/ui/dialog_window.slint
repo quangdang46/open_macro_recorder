@@ -23,6 +23,9 @@ export component DialogWindow inherits Window {
     in property <bool> caption-show-max: false;
     // Restore-glyph state while the window is zoomed.
     in-out property <bool> caption-maximized: false;
+    // C# `this.Icon` — forwarded to the caption (each C# form carries
+    // its own .ico; default is the recorder icon).
+    in property <image> caption-icon: @image-url("../../../assets/recorder/Icons/app_icon.png");
     // Caption strip height — 32px for normal forms; FixedToolWindow /
     // SizableToolWindow use the smaller Windows tool caption (~23px).
     in property <length> caption-height: 32px;
@@ -46,6 +49,7 @@ export component DialogWindow inherits Window {
         show-icon: root.caption-show-icon;
         show-min: root.caption-show-min;
         show-max: root.caption-show-max;
+        icon-source: root.caption-icon;
         maximized: root.caption-maximized;
         close-pressed => { root.caption-close(); }
         min-pressed => { root.caption-minimize(); }

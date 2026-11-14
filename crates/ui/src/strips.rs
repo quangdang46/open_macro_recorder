@@ -336,16 +336,17 @@ pub fn playback_pause_tip(
 /// `tbtnExit.Text` = `"Close"` — its AutoToolTip is just `"Close"`.
 pub const PLAYBACK_CLOSE_TIP: &str = "Close";
 
-/// RecordForm tooltips: `"Pause recording (<record hotkey>)"` and
-/// `"Stop recording (<abort-rec hotkey>)"`.
+/// RecordForm tooltips — verbatim quirk: `.resx` sets no ToolTipText, so
+/// `RecordForm_Load` produces `null + " (<hotkey>)"` = `" (<hotkey>)"`
+/// (leading space, no button text). AutoToolTip shows that literal.
 pub fn record_button_tips(settings: &Settings) -> (String, String) {
     (
         format!(
-            "Pause recording ({})",
+            " ({})",
             hotkey_string(settings.record_key, settings.record_key_mod)
         ),
         format!(
-            "Stop recording ({})",
+            " ({})",
             hotkey_string(settings.abort_rec_key, settings.abort_rec_key_mod)
         ),
     )
@@ -447,6 +448,11 @@ impl PlaybackStripState {
         self.paused = false;
         self.finished = false;
         self.progress_value = 0;
+        // C# creates a NEW PlaybackForm per Replay() — designer defaults
+        // restore lblPlayCount="-" and tbtnPlayPause.Text="Pause", so the
+        // sticky Replace("Pause","Play") quirk does not survive sessions.
+        self.play_count = "-".to_string();
+        self.text_is_play = false;
         self.visible = !hide_play_wnd;
     }
 
@@ -1608,24 +1614,29 @@ mod tests {
             playback_pause_tip(st.paused, st.finished, st.text_is_play, &s),
             "Play(Ctrl+P)"
         );
-        // Restart + pause: C# Replace("Pause","Resume") finds no "Pause"
-        // in "Play(...)" — the verb still reads "Play".
+        // A genuinely NEW session (C# `new PlaybackForm()` per Replay)
+        // goes through notify_started and resets the sticky text — the
+        // paused tooltip now reads "Resume" like a fresh form would.
         st.notify_started("Playing...", false);
+        assert!(!st.text_is_play);
+        assert_eq!(st.play_count, "-");
         st.paused = true;
         assert_eq!(
             playback_pause_tip(st.paused, st.finished, st.text_is_play, &s),
-            "Play(Ctrl+P)"
+            "Resume(Ctrl+P)"
         );
     }
 
     #[test]
     fn record_tips_include_hotkeys() {
         let mut s = settings(); // record=Ctrl+R, abort_rec=Ctrl+Q
+        // Verbatim C# quirk: ToolTipText was null, so the tooltip is just
+        // " (<hotkey>)" — leading space, no button text.
         let (pause, stop) = record_button_tips(&s);
-        assert_eq!(pause, "Pause recording (Ctrl+R)");
-        assert_eq!(stop, "Stop recording (Ctrl+Q)");
+        assert_eq!(pause, " (Ctrl+R)");
+        assert_eq!(stop, " (Ctrl+Q)");
         s.record_key_mod = HotkeyModifiers::NONE;
-        assert_eq!(record_button_tips(&s).0, "Pause recording (R)");
+        assert_eq!(record_button_tips(&s).0, " (R)");
     }
 
     // ---- PlaybackStripState ----
@@ -1639,6 +1650,8 @@ mod tests {
             paused: true,
             finished: true,
             visible: true,
+            play_count: "3 of 5".to_string(),
+            text_is_play: true,
             ..Default::default()
         };
         st.notify_started("Playing... Ctrl+Q to abort, Ctrl+P to pause", true);
@@ -1651,6 +1664,10 @@ mod tests {
         assert!(!st.paused && !st.finished);
         assert_eq!(st.progress_value, 0);
         assert!(!st.visible); // HidePlayWnd
+        // New PlaybackForm per session: play count and sticky "Play" text
+        // reset to designer defaults.
+        assert_eq!(st.play_count, "-");
+        assert!(!st.text_is_play);
     }
 
     #[test]
