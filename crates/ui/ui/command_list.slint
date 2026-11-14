@@ -512,14 +512,21 @@ export component CommandList inherits Rectangle {
             width: parent.width - 2px;
             height: root.thumb-h;
             y: root.thumb-y + root.arrow-h;
-            border-radius: 2px;
-            border-width: 1px;
-            border-color: root.scroll-enabled ? #c5c5c5 : #fefefe;
-            // Disabled thumb blends into the #fefefe track — reference shows
-            // no distinct thumb when the content fits.
+            // Reference 0.1.0 uxtheme thumb: flat #f3f3f3 fill (only ~13 levels
+            // below the #fefefe track) with a #a4a4a4 top edge — square
+            // corners, no radius, no side borders.
+            border-width: 0px;
             background: !root.scroll-enabled ? #fefefe
-                : thumb-ta.pressed || thumb-ta.has-hover
-                ? #b8b8b8 : #d4d4d4;
+                : thumb-ta.pressed ? #dcdcdc
+                : thumb-ta.has-hover ? #e8e8e8 : #f3f3f3;
+            Rectangle {
+                visible: root.scroll-enabled;
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 1px;
+                background: #a4a4a4;
+            }
 
             thumb-ta := TouchArea {
                 // Thumb spans track x1-16; the window resize border owns
@@ -546,24 +553,29 @@ export component CommandList inherits Rectangle {
             }
         }
 
-        // Arrow buttons — Win32 scrollbar line-scroll (one row).
+        // Arrow buttons — Win32 scrollbar line-scroll (one row). Reference
+        // 0.1.0 draws each as a raised button: #fefefe face inside a
+        // ~#a4a4a4 frame with a ~7x4px filled triangle glyph (dark
+        // #404040-ish), not a text glyph.
         scroll-up := Rectangle {
             x: 0px;
             y: 0px;
             width: parent.width;
             height: root.arrow-h;
             background: root.scroll-enabled && up-ta.has-hover ? #e4e4e4 : #fefefe;
-            border-width: 0px;
-            border-color: transparent;
+            border-width: 1px;
+            border-color: #a4a4a4;
 
-            Text {
-                width: 100%;
-                height: 100%;
-                text: "▲";
-                color: root.scroll-enabled ? #404040 : #a0a0a0;
-                font-size: 8px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            Path {
+                x: 5px;
+                y: 6px;
+                width: 7px;
+                height: 5px;
+                fill: root.scroll-enabled ? #404040 : #a0a0a0;
+                MoveTo { x: 0; y: 5; }
+                LineTo { x: 3.5; y: 0; }
+                LineTo { x: 7; y: 5; }
+                LineTo { x: 0; y: 5; }
             }
             up-ta := TouchArea {
                 x: 0px;
@@ -581,15 +593,19 @@ export component CommandList inherits Rectangle {
             width: parent.width;
             height: root.arrow-h;
             background: root.scroll-enabled && down-ta.has-hover ? #e4e4e4 : #fefefe;
+            border-width: 1px;
+            border-color: #a4a4a4;
 
-            Text {
-                width: 100%;
-                height: 100%;
-                text: "▼";
-                color: root.scroll-enabled ? #404040 : #a0a0a0;
-                font-size: 8px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            Path {
+                x: 5px;
+                y: 6px;
+                width: 7px;
+                height: 5px;
+                fill: root.scroll-enabled ? #404040 : #a0a0a0;
+                MoveTo { x: 0; y: 0; }
+                LineTo { x: 3.5; y: 5; }
+                LineTo { x: 7; y: 0; }
+                LineTo { x: 0; y: 0; }
             }
             down-ta := TouchArea {
                 x: 0px;

@@ -991,7 +991,12 @@ export component MainWindow inherits Window {
                 cmd-inset := Rectangle {
                     background: #f5f5f5;
                     command-list := CommandList {
-                        x: 4px;
+                        // Reference 0.1.0 pixels: list content begins at x41,
+                        // flush against the rail separator — the C#
+                        // Margin=(4,5,4,5) does not produce a visible left
+                        // inset (margin strip renders the white list face,
+                        // not a gray gap). x:0 keeps icons/columns aligned.
+                        x: 0px;
                         y: 5px;
                         width: parent.width - 8px;
                         // Live reference: the ListView face runs to ~2px above
