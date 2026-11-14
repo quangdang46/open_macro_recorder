@@ -127,9 +127,7 @@ fn main() -> ExitCode {
     // C# `Program.Main` wraps the whole run in try/catch ->
     // `ExceptionForm.ShowDialog(ex.ToString())`. `catch_unwind` is the
     // Rust equivalent for panics escaping the UI loop.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_ui(launch, pending)
-    }));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_ui(launch, pending)));
     match result {
         Ok(code) => code,
         Err(payload) => {
@@ -160,7 +158,9 @@ fn set_dock_icon() {
     use objc2::{AnyThread, MainThreadMarker};
     use objc2_app_kit::{NSApplication, NSImage};
     use objc2_foundation::NSData;
-    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
     let bytes = include_bytes!("../../../assets/recorder/Icons/app_icon.png");
     let data = NSData::with_bytes(bytes);
     let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) else {
@@ -168,8 +168,7 @@ fn set_dock_icon() {
     };
     // SAFETY: main thread, NSApp exists by the time `main` runs.
     unsafe {
-        NSApplication::sharedApplication(mtm)
-            .setApplicationIconImage(Some(&img));
+        NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&img));
     }
 }
 
@@ -205,9 +204,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // after the trial gate; the port parses early because
                 // the autoplay decision needs the collection, so the
                 // exception dialog precedes TrialForm here.)
-                dialog_shell::show_exception_dialog(&format!(
-                    "System.Exception: {e}"
-                ));
+                dialog_shell::show_exception_dialog(&format!("System.Exception: {e}"));
                 return ExitCode::FAILURE;
             }
         }
@@ -462,13 +459,20 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 let Some(w) = weak_cap.upgrade() else { return };
                 let win = w.window();
                 let handle = win.window_handle();
-                let Ok(rwh) = handle.window_handle() else { return };
-                let RawWindowHandle::AppKit(appkit) = rwh.as_raw() else { return };
+                let Ok(rwh) = handle.window_handle() else {
+                    return;
+                };
+                let RawWindowHandle::AppKit(appkit) = rwh.as_raw() else {
+                    return;
+                };
                 unsafe {
-                    let view =
-                        &*(appkit.ns_view.as_ptr() as *const objc2_app_kit::NSView);
-                    let Some(ns_window) = view.window() else { return };
-                    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+                    let view = &*(appkit.ns_view.as_ptr() as *const objc2_app_kit::NSView);
+                    let Some(ns_window) = view.window() else {
+                        return;
+                    };
+                    let Some(mtm) = objc2::MainThreadMarker::new() else {
+                        return;
+                    };
                     let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
                     if let Some(ev) = app.currentEvent() {
                         ns_window.performWindowDragWithEvent(&ev);
@@ -623,30 +627,29 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 st.sel_top.max(0)
             }
             .clamp(0, ui::menu_nav::TITLES as i32 - 1) as usize;
-            let (mid, leaf): (Vec<ui::menu_nav::NavRow>, Vec<ui::menu_nav::NavRow>) =
-                if st.sub1 >= 0 {
-                    match models[drop_idx].row_data(st.sub1 as usize) {
-                        Some(node) if node.recent => {
-                            (ui::menu_nav::recent_rows(&recent), Vec::new())
-                        }
-                        Some(node) => {
-                            let mid_model = node.children;
-                            let mid_rows = ui::menu_nav::mid_rows(&mid_model);
-                            let leaf_rows = if st.sub2 >= 0 {
-                                mid_model
-                                    .row_data(st.sub2 as usize)
-                                    .map(|m| ui::menu_nav::leaf_rows(&m.children))
-                                    .unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
-                            (mid_rows, leaf_rows)
-                        }
-                        None => (Vec::new(), Vec::new()),
+            let (mid, leaf): (Vec<ui::menu_nav::NavRow>, Vec<ui::menu_nav::NavRow>) = if st.sub1
+                >= 0
+            {
+                match models[drop_idx].row_data(st.sub1 as usize) {
+                    Some(node) if node.recent => (ui::menu_nav::recent_rows(&recent), Vec::new()),
+                    Some(node) => {
+                        let mid_model = node.children;
+                        let mid_rows = ui::menu_nav::mid_rows(&mid_model);
+                        let leaf_rows = if st.sub2 >= 0 {
+                            mid_model
+                                .row_data(st.sub2 as usize)
+                                .map(|m| ui::menu_nav::leaf_rows(&m.children))
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        (mid_rows, leaf_rows)
                     }
-                } else {
-                    (Vec::new(), Vec::new())
-                };
+                    None => (Vec::new(), Vec::new()),
+                }
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let ctx = ui::menu_nav::NavCtx {
                 menus: &menus,
                 mid: &mid,
@@ -774,22 +777,18 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // timer waits for the (modeless) Welcome dialog to close, then
         // fires exactly once.
         let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        timer.start(
-            slint::TimerMode::Repeated,
-            SHELL_TICK * 4,
-            move || {
-                if fired.load(std::sync::atomic::Ordering::SeqCst)
-                    || dialog_shell::welcome_dialog_open()
-                    || dialog_shell::trial_dialog_open()
-                {
-                    return;
-                }
-                fired.store(true, std::sync::atomic::Ordering::SeqCst);
-                let Some(_win) = weak.upgrade() else { return };
-                let outcome = state.borrow_mut().menu_action("tools.schedule");
-                dialog_shell::handle_menu_outcome(&ctx, outcome, "tools.schedule");
-            },
-        );
+        timer.start(slint::TimerMode::Repeated, SHELL_TICK * 4, move || {
+            if fired.load(std::sync::atomic::Ordering::SeqCst)
+                || dialog_shell::welcome_dialog_open()
+                || dialog_shell::trial_dialog_open()
+            {
+                return;
+            }
+            fired.store(true, std::sync::atomic::Ordering::SeqCst);
+            let Some(_win) = weak.upgrade() else { return };
+            let outcome = state.borrow_mut().menu_action("tools.schedule");
+            dialog_shell::handle_menu_outcome(&ctx, outcome, "tools.schedule");
+        });
         timer
     });
 
@@ -840,12 +839,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 geometry_attempts += 1;
                 let handle = win.window().window_handle();
                 if handle.window_handle().is_ok() {
-                    apply_startup_geometry(
-                        &win.window(),
-                        &startup_settings,
-                        screen_w,
-                        screen_h,
-                    );
+                    apply_startup_geometry(&win.window(), &startup_settings, screen_w, screen_h);
                     if startup_settings.start_maximized {
                         win.window().set_maximized(true);
                         win.set_window_maximized(true);
@@ -940,11 +934,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             // each finished recording applies exactly once.
             if let Some(info) = recorder.take_last_record_merge() {
                 let merged = recorder.with_collection(|c| c.commands().to_vec());
-                state.borrow_mut().adopt_recording(
-                    merged,
-                    info.undo_index,
-                    info.undo_payload,
-                );
+                state
+                    .borrow_mut()
+                    .adopt_recording(merged, info.undo_index, info.undo_payload);
                 refresh.set(true);
             }
 
@@ -955,8 +947,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             // Recording swaps main for RecordForm within one tick, so
             // every SHOW must run before every HIDE or the app exits
             // mid-transition (observed: RECORD click killed the process).
-            let want_record_strip =
-                record_strip_weak.is_some() && recorder.record_strip_visible();
+            let want_record_strip = record_strip_weak.is_some() && recorder.record_strip_visible();
             let want_playback_strip =
                 playback_strip_weak.is_some() && recorder.playback_strip_visible();
             let visible = recorder.main_window_visible();
@@ -973,8 +964,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     // full screen width, NOT the working-area width).
                     let s = recorder.settings();
                     let w = recorder.host().screen_width();
-                    let (wa_left, wa_top, _) =
-                        ui::strips::working_area_origin_extent(w);
+                    let (wa_left, wa_top, _) = ui::strips::working_area_origin_extent(w);
                     let (x, y) = ui::strips::record_strip_origin(
                         wa_left,
                         wa_top,
@@ -1002,8 +992,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     // Bounds.Width quirk).
                     let s = recorder.settings();
                     let w = recorder.host().screen_width();
-                    let (wa_left, wa_top, wa_w) =
-                        ui::strips::working_area_origin_extent(w);
+                    let (wa_left, wa_top, wa_w) = ui::strips::working_area_origin_extent(w);
                     let (x, y) = ui::strips::playback_strip_origin(
                         wa_left,
                         wa_top,
@@ -1120,8 +1109,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 if strip_paused != Some(paused) {
                     strip_paused = Some(paused);
                     if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                        strip
-                            .set_pause_text(recorder.record_state().pause_button_text().into());
+                        strip.set_pause_text(recorder.record_state().pause_button_text().into());
                     }
                 }
             }
@@ -1142,11 +1130,8 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         // Internal tail positions anchor to the Text
                         // element's real rendered width in Slint.
                         strip.set_strip_width(
-                            ui::strips::playback_strip_width(
-                                &state.status_text,
-                                &state.play_count,
-                            )
-                            .into(),
+                            ui::strips::playback_strip_width(&state.status_text, &state.play_count)
+                                .into(),
                         );
                         strip.set_progress_value(state.progress_value);
                         strip.set_play_count(state.play_count.as_str().into());
@@ -1168,9 +1153,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                             )
                             .into(),
                         );
-                        strip.set_stop_tip(
-                            ui::strips::playback_button_tips(&s).1.into(),
-                        );
+                        strip.set_stop_tip(ui::strips::playback_button_tips(&s).1.into());
                         strip.set_close_tip(ui::strips::PLAYBACK_CLOSE_TIP.into());
                     }
                 }
@@ -1224,11 +1207,7 @@ struct RowsSync {
 /// Push [`AppState::menu_state`] + the command rows into the Slint shell.
 /// Palette rail rows are plain Rust data until the ui-shell bead maps them
 /// onto the generated `PaletteEntry` types — left at defaults here.
-fn refresh_window(
-    window: &ui::MainWindow,
-    state: &AppState,
-    rows_sync: &RefCell<RowsSync>,
-) {
+fn refresh_window(window: &ui::MainWindow, state: &AppState, rows_sync: &RefCell<RowsSync>) {
     let ms = state.menu_state();
     window.set_undo_enabled(ms.undo_enabled);
     window.set_redo_enabled(ms.redo_enabled);
@@ -1291,8 +1270,7 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
     if let Some(path) = req.path {
         // `OpenFile(filepath)`: the same dirty "Changes are not saved!"
         // Yes/No gate as the File>Open menu path.
-        let proceed =
-            !ctx.state.borrow().dirty() || dialog_shell::confirm_discard_open();
+        let proceed = !ctx.state.borrow().dirty() || dialog_shell::confirm_discard_open();
         if proceed {
             let outcome = ctx.state.borrow_mut().open_file(&path);
             if matches!(outcome, FileOutcome::Loaded { .. }) {
@@ -1368,5 +1346,3 @@ fn csharp_window_origin(stored: i32, bounds: i32, working: i32, default_size: i3
         0
     }
 }
-
-

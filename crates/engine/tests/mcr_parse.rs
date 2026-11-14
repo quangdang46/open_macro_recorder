@@ -245,7 +245,10 @@ fn utf16le_bom_file_decodes() {
     let text = mcr::read_text_csharp(path.to_str().unwrap()).unwrap();
     assert_eq!(text, "DELAY : 7\nTYPE TEXT : hi\n");
     let cmds = mcr::parse_commands(&text).unwrap();
-    assert_eq!(names(&cmds), vec!["DELAY".to_string(), "TYPE TEXT".to_string()]);
+    assert_eq!(
+        names(&cmds),
+        vec!["DELAY".to_string(), "TYPE TEXT".to_string()]
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 

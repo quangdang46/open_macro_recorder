@@ -207,13 +207,7 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput) {
             // `(MouseEventCodes)mouseEventCode` preserves unknown ids
             // (XBUTTON 523-525, etc.) with WheelDelta = 0.
             other => {
-                rec.on_mouse_button(
-                    x,
-                    y,
-                    MouseEventCodes::Other(other as i32),
-                    host,
-                    &settings,
-                )
+                rec.on_mouse_button(x, y, MouseEventCodes::Other(other as i32), host, &settings)
             }
         },
     }

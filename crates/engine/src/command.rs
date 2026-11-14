@@ -635,11 +635,7 @@ pub fn like(text: &str, pattern: &str) -> bool {
 /// plain `IsMatch`; otherwise `item.Trim() == caption.Trim()` — ordinal,
 /// CASE-SENSITIVE — or the `Ext.Like` wildcard (itself case-insensitive).
 /// Distinct from `GetHWndByCaption` matching, which does NOT trim.
-pub fn window_exists_item_match(
-    item: &str,
-    title: &str,
-    regex: Option<&regex::Regex>,
-) -> bool {
+pub fn window_exists_item_match(item: &str, title: &str, regex: Option<&regex::Regex>) -> bool {
     match regex {
         Some(re) => re.is_match(item),
         None => item.trim() == title.trim() || like(item, title),
@@ -873,7 +869,11 @@ mod tests {
         // it still matches — the C# `||` covers both.
         assert!(window_exists_item_match("notepad", "Notepad", None));
         // Wildcard still works through the same predicate.
-        assert!(window_exists_item_match("Untitled - Notepad", "*notepad*", None));
+        assert!(window_exists_item_match(
+            "Untitled - Notepad",
+            "*notepad*",
+            None
+        ));
         assert!(!window_exists_item_match("Other", "Notepad", None));
     }
 

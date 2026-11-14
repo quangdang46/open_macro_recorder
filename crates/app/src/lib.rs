@@ -246,11 +246,7 @@ fn play_payload_with(payload: &str, platform_host: Box<dyn eng::PlatformHost>) -
 
     // Same PLAY MACRO inlining as the UI playback path — see cli.rs.
     let collection = eng::collection::playback_collection(commands);
-    let engine = eng::PlaybackEngine::new(
-        platform_host,
-        Box::new(playback_host),
-        settings,
-    );
+    let engine = eng::PlaybackEngine::new(platform_host, Box::new(playback_host), settings);
     engine.load_collection(&collection);
 
     let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -383,16 +379,10 @@ mod tests {
         // backend; tests inject `HeadlessHost` so no permissions/input
         // side effects leak into `cargo test`.
         assert_eq!(
-            play_payload_with(
-                payload,
-                Box::new(eng::HeadlessHost::new())
-            ),
+            play_payload_with(payload, Box::new(eng::HeadlessHost::new())),
             0
         );
-        assert_eq!(
-            play_payload_with("", Box::new(eng::HeadlessHost::new())),
-            1
-        );
+        assert_eq!(play_payload_with("", Box::new(eng::HeadlessHost::new())), 1);
         assert_eq!(
             play_payload_with("   \n  ", Box::new(eng::HeadlessHost::new())),
             1

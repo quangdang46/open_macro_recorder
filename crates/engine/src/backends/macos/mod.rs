@@ -363,12 +363,9 @@ impl PlatformHost for MacosHost {
         let w = front_window()?;
         // Any failed AX attribute ~ C# `GetWindowRect` returning false.
         match (w.x(), w.y(), w.width(), w.height()) {
-            (Ok(x), Ok(y), Ok(wid), Ok(hei)) => Some(Some(Rect::new(
-                x,
-                y,
-                x + wid as i32,
-                y + hei as i32,
-            ))),
+            (Ok(x), Ok(y), Ok(wid), Ok(hei)) => {
+                Some(Some(Rect::new(x, y, x + wid as i32, y + hei as i32)))
+            }
             _ => Some(None),
         }
     }
@@ -885,7 +882,11 @@ mod tests {
         assert!(window_title_matches("Notepad", "notepad", false));
         assert!(!window_title_matches("Notepad ", "Notepad", false));
         // `Like` wildcard fallback, unanchored + case-insensitive.
-        assert!(window_title_matches("*notepad", "Untitled - NOTEPAD", false));
+        assert!(window_title_matches(
+            "*notepad",
+            "Untitled - NOTEPAD",
+            false
+        ));
         assert!(!window_title_matches("Other", "Notepad", false));
     }
 }

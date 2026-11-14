@@ -192,7 +192,10 @@ fn notify_if_result(hooks: &EditDialogHooks, result: Option<bool>) {
         return;
     };
     if let Some(notify) = &hooks.notify {
-        notify(NotifyRequest::titled(if_test_result_text(ok), IF_TEST_TITLE));
+        notify(NotifyRequest::titled(
+            if_test_result_text(ok),
+            IF_TEST_TITLE,
+        ));
     }
 }
 
@@ -1051,7 +1054,12 @@ impl UrlDraft {
     /// and calls `Process.Start(txPath.Text)` — the draft is NOT applied
     /// to the command and no `http` validation runs, so edits made in
     /// the dialog never leak into the command on Test or Cancel.
-    pub fn test_launch(&self, _cmd: &SharedCommand, host: &dyn PlatformHost, _hooks: &EditDialogHooks) -> Option<()> {
+    pub fn test_launch(
+        &self,
+        _cmd: &SharedCommand,
+        host: &dyn PlatformHost,
+        _hooks: &EditDialogHooks,
+    ) -> Option<()> {
         if self.url.trim().is_empty() {
             return None;
         }
@@ -1276,10 +1284,8 @@ pub fn open_edit_csharp(
         let weak = form.as_weak();
         form.on_maximize_toggle(move || {
             if let Some(f) = weak.upgrade() {
-                let maximized = crate::strips::toggle_window_maximize(
-                    &f.window(),
-                    f.get_window_maximized(),
-                );
+                let maximized =
+                    crate::strips::toggle_window_maximize(&f.window(), f.get_window_maximized());
                 f.set_window_maximized(maximized);
             }
         });
@@ -2689,8 +2695,7 @@ mod tests {
         assert!(calls[1].args.contains("new.example"));
 
         // Blank draft launches nothing.
-        UrlDraft { url: "   ".into() }
-            .test_launch(&cmd, &host, &hooks);
+        UrlDraft { url: "   ".into() }.test_launch(&cmd, &host, &hooks);
         assert_eq!(host.calls_named("open_url").len(), 2);
 
         // The command was never mutated by Test launch.

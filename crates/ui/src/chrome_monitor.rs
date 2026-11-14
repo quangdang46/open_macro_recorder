@@ -21,9 +21,9 @@
 #![cfg(target_os = "macos")]
 
 use block2::RcBlock;
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSView, NSScreen};
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSScreen, NSView};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::RefCell;
@@ -88,8 +88,7 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
             match rwh.as_raw() {
                 RawWindowHandle::AppKit(appkit) => unsafe {
                     let view = &*(appkit.ns_view.as_ptr() as *const NSView);
-                    view.window()
-                        .map(|win| Retained::as_ptr(&win) as usize)
+                    view.window().map(|win| Retained::as_ptr(&win) as usize)
                 },
                 _ => None,
             }
@@ -133,8 +132,7 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
             let mx = f64::from(mouse.x);
             let my = screen_h - f64::from(mouse.y);
             let fx = f64::from(f.origin.x);
-            let fy = screen_h
-                - (f64::from(f.origin.y) + f64::from(f.size.height));
+            let fy = screen_h - (f64::from(f.origin.y) + f64::from(f.size.height));
             let fw = f64::from(f.size.width);
             let fh = f64::from(f.size.height);
             // Distances to each edge in top-left points.
@@ -148,9 +146,7 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
                     win_obj.performWindowDragWithEvent(ev);
                     return std::ptr::null_mut();
                 }
-                if let Some((dwin, dir, sfx, sfy, sfw, sfh, smx, smy, mw, mh)) =
-                    *dst.borrow()
-                {
+                if let Some((dwin, dir, sfx, sfy, sfw, sfh, smx, smy, mw, mh)) = *dst.borrow() {
                     if dwin == win_ptr {
                         let dx = mx - smx;
                         let dy = my - smy;
@@ -220,8 +216,7 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
                     .screen()
                     .map(|s| f64::from(s.backingScaleFactor()))
                     .or_else(|| {
-                        NSScreen::mainScreen(mtm)
-                            .map(|s| f64::from(s.backingScaleFactor()))
+                        NSScreen::mainScreen(mtm).map(|s| f64::from(s.backingScaleFactor()))
                     })
                     .unwrap_or(1.0);
                 *dst.borrow_mut() = Some((
@@ -287,9 +282,7 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
                         let cms = win_obj.contentMinSize();
                         (cms.width, cms.height)
                     };
-                    *dst.borrow_mut() = Some((
-                        win_ptr, dir, fx, fy, fw, fh, mx, my, mw, mh,
-                    ));
+                    *dst.borrow_mut() = Some((win_ptr, dir, fx, fy, fw, fh, mx, my, mw, mh));
                     return std::ptr::null_mut();
                 }
             }
@@ -298,9 +291,7 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
             // the Slint CaptionButtons (46pt each, Windows order
             // min|max|close from the right edge).
             let btn_w = CLOSE_W
-                * (chrome.has_close as u32
-                    + chrome.has_min as u32
-                    + chrome.has_max as u32) as f64;
+                * (chrome.has_close as u32 + chrome.has_min as u32 + chrome.has_max as u32) as f64;
             if dt <= chrome.caption_h && dr > btn_w {
                 *cap.borrow_mut() = Some(win_ptr);
             }
@@ -308,9 +299,7 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
         });
     unsafe {
         NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-            NSEventMask::LeftMouseDown
-                | NSEventMask::LeftMouseDragged
-                | NSEventMask::LeftMouseUp,
+            NSEventMask::LeftMouseDown | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp,
             &block,
         );
     }

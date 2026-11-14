@@ -551,13 +551,12 @@ impl Inner {
                 .iter()
                 .any(|e| e.registered && e.vk == vk && (e.modifier & 0x0F) == mods)
         };
-        live
-            || self
-                .ghosts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|e| e.vk == vk && (e.modifier & 0x0F) == mods)
+        live || self
+            .ghosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|e| e.vk == vk && (e.modifier & 0x0F) == mods)
     }
 
     /// `Hotkey.Register` for the entry at `index` — skips empty chords,
@@ -654,9 +653,7 @@ impl Inner {
                 .entries
                 .iter()
                 .enumerate()
-                .find(|(_, e)| {
-                    e.registered && e.vk == vk && (e.modifier & 0x0F) == mods
-                })
+                .find(|(_, e)| e.registered && e.vk == vk && (e.modifier & 0x0F) == mods)
                 .map(|(i, e)| (i, e.clone()))
         };
         if let Some((index, entry)) = found {
@@ -714,8 +711,8 @@ impl Inner {
     /// the C# throw), then `add` each command so PLAY MACRO inlining and
     /// the LABEL map behave exactly like the collection ctor.
     fn load_collection(&self, path: &str) -> Result<MacroCommandsCollection, String> {
-        let text = mcr::read_text_csharp(path)
-            .map_err(|e| format!("cannot read macro '{path}': {e}"))?;
+        let text =
+            mcr::read_text_csharp(path).map_err(|e| format!("cannot read macro '{path}': {e}"))?;
         let commands =
             mcr::parse_commands(&text).map_err(|e| format!("cannot parse macro '{path}': {e}"))?;
         let mut collection = MacroCommandsCollection::new();
@@ -907,8 +904,10 @@ mod tests {
         assert!(fatals[0].starts_with("System.Exception:"));
         drop(fatals);
         // Hotkeys stay unregistered like the dying C# process.
-        assert!(host.calls_named("unregister_hotkeys").len() >= 1
-            || host.calls_named("try_register_hotkey").is_empty());
+        assert!(
+            host.calls_named("unregister_hotkeys").len() >= 1
+                || host.calls_named("try_register_hotkey").is_empty()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

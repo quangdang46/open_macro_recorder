@@ -155,6 +155,9 @@ export component LauncherWindow inherits DialogWindow {
     callback key-navigate(int, int);
     // Space toggles the focused item's state-image checkbox.
     callback key-toggle();
+    // Incremental search (WinForms ListView type-ahead): printable chars
+    // accumulate in the parent and jump-select the matching row.
+    callback type-ahead(string);
     // Keyboard nav scrolls the target row into view (WinForms ListView
     // EnsureVisible). Rust sets the row index; the Flickable recentres.
     in-out property <int> scroll-request: -1;
@@ -617,6 +620,19 @@ export component LauncherWindow inherits DialogWindow {
                 KeyBinding { keys: @keys(Shift+End); activated => { root.key-navigate(5, 2); } }
                 // ListView CheckBoxes=true: Space toggles the focused item.
                 KeyBinding { keys: @keys(Space); activated => { root.key-toggle(); } }
+
+                // Type-ahead: forward printable chars (WinForms ListView
+                // incremental search). Reject everything else so KeyBindings
+                // and dialog-level keys still work.
+                key-pressed(event) => {
+                    if (!event.modifiers.control && !event.modifiers.alt
+                        && !event.modifiers.meta && event.text != ""
+                        && event.text != " " && event.text != "\n") {
+                        root.type-ahead(event.text);
+                        return accept;
+                    }
+                    reject
+                }
             }
 
             // Keyboard nav scrolls the target row into view (WinForms

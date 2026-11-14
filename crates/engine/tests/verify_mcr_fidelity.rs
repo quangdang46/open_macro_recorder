@@ -10,7 +10,12 @@ use openrecorder_engine::primitives::MouseEventCodes;
 /// Parse a single command string; panics with the error on failure.
 fn parse_one(line: &str) -> openrecorder_engine::command::SharedCommand {
     let detailed = mcr::parse_commands(line).unwrap_or_else(|e| panic!("`{line}`: {e}"));
-    assert_eq!(detailed.len(), 1, "`{line}` produced {} commands", detailed.len());
+    assert_eq!(
+        detailed.len(),
+        1,
+        "`{line}` produced {} commands",
+        detailed.len()
+    );
     detailed.into_iter().next().unwrap()
 }
 
@@ -210,8 +215,8 @@ fn parse_commands_lossy_keeps_prefix_commands() {
 /// must strip it first (FindImageCommand/IfImageCommand ctors).
 #[test]
 fn base64_payload_ignores_whitespace() {
-    use openrecorder_engine::commands_if::IfImageCommand;
     use openrecorder_engine::commands::misc::FindImageCommand;
+    use openrecorder_engine::commands_if::IfImageCommand;
     // "QUJDRA==" is "ABCD"; embedded space/tab/newline must not matter.
     for spaced in ["QUJD RA==", "QUJD\tRA==", "QUJD\nRA==", " QUJDRA== "] {
         assert_eq!(

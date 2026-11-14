@@ -12,8 +12,8 @@ use crate::command::{
     parse_integer, pause_execution, CommandContext, CommandKind, ItemColor, MacroCommand,
     RepeatState,
 };
-use crate::primitives::keys_representation;
 use crate::host::{PlatformHost, PlaybackHost};
+use crate::primitives::keys_representation;
 use crate::primitives::HotkeyModifiers;
 
 /// Port of `RepeatCommand`. Runtime loop state lives in `RepeatState` on

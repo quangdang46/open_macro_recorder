@@ -45,8 +45,24 @@ fn expand_format_sentinels(out: &str, now: &chrono::DateTime<chrono::Local>) -> 
             let p = now.format("%p").to_string();
             p.chars().next().unwrap_or('A').to_string()
         }),
-        ("M5", now.format("%B").to_string().chars().next().unwrap_or('J').to_string()),
-        ("D5", now.format("%A").to_string().chars().next().unwrap_or('M').to_string()),
+        (
+            "M5",
+            now.format("%B")
+                .to_string()
+                .chars()
+                .next()
+                .unwrap_or('J')
+                .to_string(),
+        ),
+        (
+            "D5",
+            now.format("%A")
+                .to_string()
+                .chars()
+                .next()
+                .unwrap_or('M')
+                .to_string(),
+        ),
         ("z1", dotnet_offset(now, false)),
         ("z2", dotnet_offset(now, true)),
         // 'f'..'fffffff' = n fractional digits, no decimal point.
@@ -402,9 +418,7 @@ impl MacroCommand for MouseCommand {
                     match ctx.host.foreground_window_rect_strict() {
                         None => ctx.host.set_cursor_pos(x, y),
                         Some(None) => {}
-                        Some(Some(rect)) => {
-                            ctx.host.set_cursor_pos(rect.left + x, rect.top + y)
-                        }
+                        Some(Some(rect)) => ctx.host.set_cursor_pos(rect.left + x, rect.top + y),
                     }
                 }
                 CoordinatesMode::RelativeToCurrentMousePosition => {

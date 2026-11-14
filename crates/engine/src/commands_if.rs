@@ -13,9 +13,7 @@ use std::path::Path;
 
 use regex::Regex;
 
-use crate::command::{
-    escape_text, like, parse_numeric, CommandContext, CommandKind, MacroCommand,
-};
+use crate::command::{escape_text, like, parse_numeric, CommandContext, CommandKind, MacroCommand};
 use crate::commands::flow::skip_to_else_or_endif;
 use crate::primitives::{ClipboardCompareType, Rect};
 use crate::screen_match::{
@@ -448,9 +446,7 @@ impl MacroCommand for IfCurIterCommand {
             // `IterationNumber == 0` makes the C# `%` throw DivideByZero —
             // no guard here so the Rust `%` panics the same way (the engine's
             // catch_unwind surfaces it like the C# worker exception).
-            Some(state) if self.mod_flag => {
-                (state.iteration + 1) % self.iteration_number == 0
-            }
+            Some(state) if self.mod_flag => (state.iteration + 1) % self.iteration_number == 0,
             Some(state) if !self.mod_flag => state.iteration + 1 == self.iteration_number,
             _ => false,
         };
@@ -796,11 +792,8 @@ impl IfClipboardCommand {
     /// flow control (the C# `EvaluateCondition` and our `process` both
     /// reduce to `flag != NOTEquals`).
     pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
-        let flag = crate::clipboard::clipboard_matches(
-            host,
-            &self.compared_text,
-            self.compare_type,
-        );
+        let flag =
+            crate::clipboard::clipboard_matches(host, &self.compared_text, self.compare_type);
         if self.not_equals {
             !flag
         } else {

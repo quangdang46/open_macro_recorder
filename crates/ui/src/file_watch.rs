@@ -60,51 +60,40 @@ impl FileWatch {
 
         let pending_cb = Arc::clone(&pending);
         let self_writes_cb = Arc::clone(&self_writes);
-        let mut watcher = notify::recommended_watcher(
-            move |res: notify::Result<notify::Event>| {
-                let Ok(event) = res else { return };
-                // C# `MainForm.InitFileSystemWatcher` subscribes ONLY
-                // `Changed` — Created/Deleted/Renamed produce no prompt,
-                // so an atomic delete+recreate or rename-over is silently
-                // missed there too. Match that exactly.
-                if !matches!(event.kind, EventKind::Modify(_)) {
-                    return;
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            let Ok(event) = res else { return };
+            // C# `MainForm.InitFileSystemWatcher` subscribes ONLY
+            // `Changed` — Created/Deleted/Renamed produce no prompt,
+            // so an atomic delete+recreate or rename-over is silently
+            // missed there too. Match that exactly.
+            if !matches!(event.kind, EventKind::Modify(_)) {
+                return;
+            }
+            for p in event.paths {
+                // Only react to the watched file itself (the watcher
+                // covers the whole directory, like FSW's Filter).
+                if p.file_name() != Some(file_name.as_os_str()) {
+                    continue;
                 }
-                for p in event.paths {
-                    // Only react to the watched file itself (the watcher
-                    // covers the whole directory, like FSW's Filter).
-                    if p.file_name() != Some(file_name.as_os_str()) {
-                        continue;
+                // Drop our own save echo: the file's mtime still
+                // equals the one recorded after our write.
+                let is_self_write = {
+                    let writes = self_writes_cb.lock().unwrap_or_else(|e| e.into_inner());
+                    match (writes.get(&p), std::fs::metadata(&p)) {
+                        (Some(&mtime), Ok(meta)) => meta.modified().ok() == Some(mtime),
+                        _ => false,
                     }
-                    // Drop our own save echo: the file's mtime still
-                    // equals the one recorded after our write.
-                    let is_self_write = {
-                        let writes = self_writes_cb
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        match (writes.get(&p), std::fs::metadata(&p)) {
-                            (Some(&mtime), Ok(meta)) => {
-                                meta.modified().ok() == Some(mtime)
-                            }
-                            _ => false,
-                        }
-                    };
-                    if is_self_write {
-                        continue;
-                    }
-                    // C# `FileSystemWatcher.Changed` raises one modal
-                    // per event with NO debounce — queue every event.
-                    pending_cb
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(p);
+                };
+                if is_self_write {
+                    continue;
                 }
-            },
-        )
+                // C# `FileSystemWatcher.Changed` raises one modal
+                // per event with NO debounce — queue every event.
+                pending_cb.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+            }
+        })
         .ok()?;
-        watcher
-            .watch(parent, RecursiveMode::NonRecursive)
-            .ok()?;
+        watcher.watch(parent, RecursiveMode::NonRecursive).ok()?;
         Some(Self {
             _watcher: watcher,
             pending,
@@ -129,9 +118,7 @@ impl FileWatch {
 
     /// Drain queued change events (called from the shell tick).
     pub fn take_pending(&self) -> Vec<PathBuf> {
-        std::mem::take(
-            &mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()),
-        )
+        std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn watched_path(&self) -> &Path {
@@ -165,8 +152,9 @@ mod tests {
         std::thread::sleep(Duration::from_millis(700));
         let pending = w.take_pending();
         assert!(!pending.is_empty());
-        assert!(pending.iter().all(|p| p
-            == &std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone())));
+        assert!(pending
+            .iter()
+            .all(|p| p == &std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone())));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -104,10 +104,10 @@ include!(concat!(env!("OUT_DIR"), "/launcher_window.rs"));
 include!(concat!(env!("OUT_DIR"), "/launcher_edit_hotkey.rs"));
 include!(concat!(env!("OUT_DIR"), "/launcher_settings.rs"));
 
-pub mod command_list;
-pub mod context_menu;
 #[cfg(target_os = "macos")]
 pub mod chrome_monitor;
+pub mod command_list;
+pub mod context_menu;
 pub mod dialog_shell;
 pub mod dialogs_edit1;
 pub mod dialogs_edit2;

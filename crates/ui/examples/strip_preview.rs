@@ -55,9 +55,8 @@ fn main() {
     );
     let ps = state;
     // Push state once — mirror of main.rs's per-tick sync, one-shot here.
-    playback.set_strip_width(
-        ui::strips::playback_strip_width(&ps.status_text, &ps.play_count).into(),
-    );
+    playback
+        .set_strip_width(ui::strips::playback_strip_width(&ps.status_text, &ps.play_count).into());
     playback.set_status_text(ps.status_text.clone().into());
     playback.set_progress_value(ps.progress_value);
     playback.set_play_count(ps.play_count.clone().into());

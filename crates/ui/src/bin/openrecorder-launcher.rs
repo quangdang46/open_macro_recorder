@@ -92,6 +92,9 @@ struct LauncherState {
     /// owner window cannot be clicked — no New/Delete/Play/Edit/sort/
     /// checkbox/selection until it closes.
     dialog_open: bool,
+    /// ListView incremental-search buffer + last keystroke time.
+    type_buf: String,
+    type_at: std::time::Instant,
 }
 
 impl LauncherState {
@@ -112,6 +115,8 @@ impl LauncherState {
                 ..PlaybackStripState::default()
             },
             playback_strip_shown: false,
+            type_buf: String::new(),
+            type_at: std::time::Instant::now() - std::time::Duration::from_secs(60),
         }
     }
 
@@ -266,10 +271,8 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let weak_cap = window.as_weak();
         window.on_maximize_toggle(move || {
             if let Some(w) = weak_cap.upgrade() {
-                let maximized = strips::toggle_window_maximize(
-                    &w.window(),
-                    w.get_window_maximized(),
-                );
+                let maximized =
+                    strips::toggle_window_maximize(&w.window(), w.get_window_maximized());
                 w.set_window_maximized(maximized);
             }
         });
@@ -312,8 +315,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     let playback_strip = match openrecorder_ui::PlaybackStrip::new() {
         Ok(strip) => {
             let s = state.borrow().runtime.engine_settings();
-            let (pause_tip, stop_tip) =
-                strips::playback_button_tips(&s);
+            let (pause_tip, stop_tip) = strips::playback_button_tips(&s);
             strip.set_pause_tip(pause_tip.into());
             strip.set_stop_tip(stop_tip.into());
             {
@@ -419,7 +421,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let state = Rc::clone(&state);
         window.on_new_hotkey(move || {
             let Some(win) = weak.upgrade() else { return };
-            if state.borrow().dialog_open { return; }
+            if state.borrow().dialog_open {
+                return;
+            }
             let index = {
                 let st = state.borrow_mut();
                 // btnNew_Click -> MacroHotkeyCollection.Add + OpenForEditing.
@@ -442,7 +446,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let state = Rc::clone(&state);
         window.on_delete_request(move || {
             let Some(win) = weak.upgrade() else { return };
-            if state.borrow().dialog_open { return; }
+            if state.borrow().dialog_open {
+                return;
+            }
             delete_selected(&state, &win);
         });
     }
@@ -452,7 +458,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             // btnPlay_Click -> SelectedItems[0].Replay — first selected
             // row in VIEW order.
             let st = state.borrow();
-            if st.dialog_open { return; }
+            if st.dialog_open {
+                return;
+            }
             let Some(&entry_idx) = st.view_order.iter().find(|idx| st.selection.contains(idx))
             else {
                 return;
@@ -473,7 +481,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let state = Rc::clone(&state);
         window.on_selection_changed(move |row, ctrl, shift| {
             let Some(win) = weak.upgrade() else { return };
-            if state.borrow().dialog_open { return; }
+            if state.borrow().dialog_open {
+                return;
+            }
             selection_changed(&state, &win, row, ctrl, shift);
         });
     }
@@ -481,7 +491,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let state = Rc::clone(&state);
         window.on_row_toggled(move |row, enabled| {
             let st = state.borrow_mut();
-            if st.dialog_open { return; }
+            if st.dialog_open {
+                return;
+            }
             if let Some(&idx) = st.view_order.get(row.max(0) as usize) {
                 st.runtime.set_enabled(idx, enabled);
             }
@@ -492,7 +504,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let weak_win = window.as_weak();
         window.on_edit_requested(move |row| {
             let st = state.borrow();
-            if st.dialog_open { return; }
+            if st.dialog_open {
+                return;
+            }
             // `lstHotKeys_DoubleClick` opens `SelectedItems[0]` — the
             // first selected item in VIEW order, not necessarily the
             // clicked row under a multi-selection.
@@ -512,7 +526,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let state = Rc::clone(&state);
         window.on_sort_requested(move |col| {
             let Some(win) = weak.upgrade() else { return };
-            if state.borrow().dialog_open { return; }
+            if state.borrow().dialog_open {
+                return;
+            }
             let mut st = state.borrow_mut();
             // lstHotKeys_ColumnClick -> ListViewSorter + Sort().
             (st.sort_col, st.sort_asc) = next_sort(st.sort_col, st.sort_asc, col);
@@ -524,7 +540,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let state = Rc::clone(&state);
         window.on_key_navigate(move |key, mods| {
             let Some(win) = weak.upgrade() else { return };
-            if state.borrow().dialog_open { return; }
+            if state.borrow().dialog_open {
+                return;
+            }
             key_navigate(&state, &win, key, mods);
         });
     }
@@ -532,9 +550,26 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let state = Rc::clone(&state);
         let weak_win = window.as_weak();
         window.on_key_toggle(move || {
-            let Some(win) = weak_win.upgrade() else { return };
-            if state.borrow().dialog_open { return; }
+            let Some(win) = weak_win.upgrade() else {
+                return;
+            };
+            if state.borrow().dialog_open {
+                return;
+            }
             key_toggle(&state, &win);
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak_win = window.as_weak();
+        window.on_type_ahead(move |text| {
+            let Some(win) = weak_win.upgrade() else {
+                return;
+            };
+            if state.borrow().dialog_open {
+                return;
+            }
+            type_ahead(&state, &win, &text);
         });
     }
 
@@ -588,8 +623,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             // tick; unminimize first so `hide()` leaves a clean state
             // (same end state as the C# `Hide()` — not iconic).
             if !win.get_hidden()
-                && (win.window().is_minimized()
-                    || strips::native_window_minimized(&win.window()))
+                && (win.window().is_minimized() || strips::native_window_minimized(&win.window()))
             {
                 win.window().set_minimized(false);
                 win.set_hidden(true);
@@ -647,8 +681,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                             // realised is dropped — the origin is stored
                             // and re-applied every tick while shown.
                             let w = st.runtime.screen_width();
-                            let (wa_left, wa_top, wa_w) =
-                                strips::working_area_origin_extent(w);
+                            let (wa_left, wa_top, wa_w) = strips::working_area_origin_extent(w);
                             let (x, y) = strips::playback_strip_origin(
                                 wa_left,
                                 wa_top,
@@ -683,8 +716,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     playback_strip_pos = None;
                     playback_hide_ticks += 1;
                     if playback_hide_ticks == 1 || playback_hide_ticks % 40 == 0 {
-                        if let Some(strip) =
-                            playback_strip_weak.as_ref().and_then(|w| w.upgrade())
+                        if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade())
                         {
                             let _ = strip.hide();
                         }
@@ -721,9 +753,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                             )
                             .into(),
                         );
-                        strip.set_stop_tip(
-                            strips::playback_button_tips(&settings).1.into(),
-                        );
+                        strip.set_stop_tip(strips::playback_button_tips(&settings).1.into());
                         strip.set_close_tip(strips::PLAYBACK_CLOSE_TIP.into());
                     }
                 }
@@ -800,12 +830,7 @@ fn selection_changed(
 /// anchor, Ctrl moves only the focus item. We have no separate focus rect,
 /// so Ctrl+arrow moves the anchor (selection untouched) — the closest
 /// observable equivalent. PageUp/PageDown step by the visible row count.
-fn key_navigate(
-    state: &Rc<RefCell<LauncherState>>,
-    window: &LauncherWindow,
-    key: i32,
-    mods: i32,
-) {
+fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key: i32, mods: i32) {
     let (new_row, ctrl, shift) = {
         let st = state.borrow();
         if st.view_order.is_empty() {
@@ -870,6 +895,55 @@ fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
         .unwrap_or(true);
     state.borrow().runtime.set_enabled(idx, !enabled);
     state.borrow_mut().refresh_rows(window);
+}
+
+/// C# `ListView` incremental search (type-ahead): printable chars build a
+/// prefix buffer that resets after a pause, and each keystroke selects the
+/// next row (wrapping, starting after the current item) whose Hotkey or
+/// Macro column text starts with the buffer, case-insensitively.
+fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text: &str) {
+    // Ignore control/format chars — Slint forwards any non-empty text.
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect();
+    if text.is_empty() {
+        return;
+    }
+    let mut st = state.borrow_mut();
+    if st.view_order.is_empty() {
+        return;
+    }
+    if st.type_at.elapsed() > std::time::Duration::from_millis(1000) {
+        st.type_buf.clear();
+    }
+    st.type_at = std::time::Instant::now();
+    st.type_buf.push_str(&text.to_lowercase());
+    let needle = st.type_buf.clone();
+    let entries = st.runtime.entries();
+    // Start searching AFTER the focused/anchored row, wrap around.
+    let cur = st
+        .anchor
+        .and_then(|a| st.view_order.iter().position(|&e| e == a))
+        .or_else(|| {
+            st.selection
+                .iter()
+                .find_map(|s| st.view_order.iter().position(|&e| e == *s))
+        })
+        .unwrap_or(0);
+    let n = st.view_order.len();
+    for off in 1..=n {
+        let row = (cur + off) % n;
+        let e = &entries[st.view_order[row]];
+        let hit = e.hotkey_display().to_lowercase().starts_with(&needle)
+            || e.path.to_lowercase().starts_with(&needle);
+        if hit {
+            drop(st);
+            window.set_scroll_request(row as i32);
+            selection_changed(state, window, row as i32, false, false);
+            return;
+        }
+    }
 }
 
 /// `btnDelete_Click`: one "Are you sure?" confirm for the whole
@@ -979,11 +1053,7 @@ fn open_edit_dialog(
                     // preventClosing check cancels the close — the
                     // invalid values stick on the entry (no re-register;
                     // hotkeys stay down until the dialog closes).
-                    let mut mutated = runtime
-                        .entries()
-                        .get(index)
-                        .cloned()
-                        .unwrap_or_default();
+                    let mut mutated = runtime.entries().get(index).cloned().unwrap_or_default();
                     draft.apply_unchecked(&mut mutated);
                     runtime.store_entry(index, mutated);
                     // `MessageBox.Show("Please enter a valid path.")` +

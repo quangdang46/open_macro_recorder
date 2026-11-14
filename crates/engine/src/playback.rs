@@ -1370,7 +1370,13 @@ mod tests {
         assert!(wait_for(|| f.engine.is_stopped(), 3000));
         assert_eq!(
             send_keys(&f.host),
-            vec!["send_key:65:KeyDown", "send_key:67:KeyDown", "send_key:162:KeyUp", "send_key:160:KeyUp", "send_key:164:KeyUp"]
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:67:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:160:KeyUp",
+                "send_key:164:KeyUp"
+            ]
         );
     }
 
@@ -1381,7 +1387,17 @@ mod tests {
         let f = fixture(settings(), vec![sc(repeat), kb(65), sc(EndRepeatCommand)]);
         f.engine.start();
         assert!(wait_for(|| f.engine.is_stopped(), 3000));
-        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown", "send_key:65:KeyDown", "send_key:65:KeyDown", "send_key:162:KeyUp", "send_key:160:KeyUp", "send_key:164:KeyUp"]);
+        assert_eq!(
+            send_keys(&f.host),
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:65:KeyDown",
+                "send_key:65:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:160:KeyUp",
+                "send_key:164:KeyUp"
+            ]
+        );
     }
 
     #[test]
@@ -1407,7 +1423,13 @@ mod tests {
         // Clipboard empty != "x" -> ELSE branch (66) then after ENDIF (67).
         assert_eq!(
             send_keys(&f.host),
-            vec!["send_key:66:KeyDown", "send_key:67:KeyDown", "send_key:162:KeyUp", "send_key:160:KeyUp", "send_key:164:KeyUp"]
+            vec![
+                "send_key:66:KeyDown",
+                "send_key:67:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:160:KeyUp",
+                "send_key:164:KeyUp"
+            ]
         );
     }
 
@@ -1434,7 +1456,13 @@ mod tests {
         assert!(wait_for(|| f.engine.is_stopped(), 3000));
         assert_eq!(
             send_keys(&f.host),
-            vec!["send_key:65:KeyDown", "send_key:67:KeyDown", "send_key:162:KeyUp", "send_key:160:KeyUp", "send_key:164:KeyUp"]
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:67:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:160:KeyUp",
+                "send_key:164:KeyUp"
+            ]
         );
     }
 
@@ -1461,7 +1489,13 @@ mod tests {
         assert!(wait_for(|| f.engine.is_stopped(), 3000));
         assert_eq!(
             send_keys(&f.host),
-            vec!["send_key:65:KeyDown", "send_key:66:KeyDown", "send_key:162:KeyUp", "send_key:160:KeyUp", "send_key:164:KeyUp"]
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:66:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:160:KeyUp",
+                "send_key:164:KeyUp"
+            ]
         );
 
         // Progress continued at curr=1 after resume — no restart at 0.
@@ -1546,7 +1580,15 @@ mod tests {
         f.engine.start();
         assert!(wait_for(|| f.engine.is_stopped(), 3000));
         assert!(start.elapsed() >= Duration::from_millis(280));
-        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown", "send_key:162:KeyUp", "send_key:160:KeyUp", "send_key:164:KeyUp"]);
+        assert_eq!(
+            send_keys(&f.host),
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:160:KeyUp",
+                "send_key:164:KeyUp"
+            ]
+        );
     }
 
     #[test]
@@ -1565,7 +1607,13 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(280));
         assert_eq!(
             send_keys(&f.host),
-            vec!["send_key:64:KeyDown", "send_key:65:KeyDown", "send_key:162:KeyUp", "send_key:160:KeyUp", "send_key:164:KeyUp"]
+            vec![
+                "send_key:64:KeyDown",
+                "send_key:65:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:160:KeyUp",
+                "send_key:164:KeyUp"
+            ]
         );
     }
 
@@ -1621,7 +1669,15 @@ mod tests {
             .iter()
             .any(|m| m.contains("Error executing command 'PANIC'")));
         drop(messages);
-        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown", "send_key:162:KeyUp", "send_key:160:KeyUp", "send_key:164:KeyUp"]);
+        assert_eq!(
+            send_keys(&f.host),
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:160:KeyUp",
+                "send_key:164:KeyUp"
+            ]
+        );
         assert_eq!(finished_events(&f.events).len(), 1);
     }
 
@@ -1649,7 +1705,15 @@ mod tests {
         assert!(wait_for(|| !f.engine.worker_alive(), 5000));
         f.engine.resume();
         assert!(wait_for(|| f.engine.is_stopped(), 8000));
-        assert_eq!(send_keys(&f.host), vec!["send_key:65:KeyDown", "send_key:162:KeyUp", "send_key:160:KeyUp", "send_key:164:KeyUp"]);
+        assert_eq!(
+            send_keys(&f.host),
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:160:KeyUp",
+                "send_key:164:KeyUp"
+            ]
+        );
         let statuses: Vec<String> = f
             .events
             .lock()
@@ -1746,7 +1810,13 @@ mod tests {
         assert!(wait_for(|| f.engine.is_stopped(), 5000));
         assert_eq!(
             send_keys(&f.host),
-            vec!["send_key:65:KeyDown", "send_key:66:KeyDown", "send_key:162:KeyUp", "send_key:160:KeyUp", "send_key:164:KeyUp"]
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:66:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:160:KeyUp",
+                "send_key:164:KeyUp"
+            ]
         );
     }
 
@@ -1781,9 +1851,9 @@ mod tests {
         f.engine.start();
         assert!(wait_for(|| f.engine.is_stopped(), 3000));
         assert_eq!(send_keys(&f.host).len(), 4); // keydown + 3 finish KeyUps
-        // PauseResume when IsStopped -> Start() again (C# behaviour).
-        // (The OS hotkey is unregistered at Finish, so invoke the same
-        // code path the callback would: PlaybackEngine::pause_resume.)
+                                                 // PauseResume when IsStopped -> Start() again (C# behaviour).
+                                                 // (The OS hotkey is unregistered at Finish, so invoke the same
+                                                 // code path the callback would: PlaybackEngine::pause_resume.)
         f.engine.pause_resume();
         assert!(wait_for(
             || { f.engine.is_stopped() && f.host.calls("send_key:").len() == 8 },
@@ -1791,7 +1861,16 @@ mod tests {
         ));
         assert_eq!(
             send_keys(&f.host),
-            vec!["send_key:65:KeyDown", "send_key:162:KeyUp", "send_key:160:KeyUp", "send_key:164:KeyUp", "send_key:65:KeyDown", "send_key:162:KeyUp", "send_key:160:KeyUp", "send_key:164:KeyUp"]
+            vec![
+                "send_key:65:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:160:KeyUp",
+                "send_key:164:KeyUp",
+                "send_key:65:KeyDown",
+                "send_key:162:KeyUp",
+                "send_key:160:KeyUp",
+                "send_key:164:KeyUp"
+            ]
         );
     }
 

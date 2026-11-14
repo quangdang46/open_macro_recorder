@@ -34,7 +34,6 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use openrecorder_engine::collection::{FileMacroParser, MacroCommandsCollection};
-use openrecorder_engine::HotkeyModifiers;
 use openrecorder_engine::command::{MacroCommand, SharedCommand};
 use openrecorder_engine::commands::flow::{
     CommentCommand, GotoCommand, LabelCommand, PlayMacroCommand,
@@ -62,6 +61,7 @@ use openrecorder_engine::primitives::{ClipboardCompareType, MouseEventCodes, Rec
 use openrecorder_engine::recording::{merge_recorded, RecordMergeMode};
 use openrecorder_engine::settings::Settings;
 use openrecorder_engine::settings_store;
+use openrecorder_engine::HotkeyModifiers;
 
 use crate::command_list::click_selection;
 
@@ -819,12 +819,12 @@ impl AppState {
             },
         };
         let target = match key {
-            0 => cur - 1,                    // Up
-            1 => cur + 1,                    // Down
-            2 => cur - page,                 // PageUp
-            3 => cur + page,                 // PageDown
-            4 => 0,                          // Home
-            _ => len as i64 - 1,             // End
+            0 => cur - 1,        // Up
+            1 => cur + 1,        // Down
+            2 => cur - page,     // PageUp
+            3 => cur + page,     // PageDown
+            4 => 0,              // Home
+            _ => len as i64 - 1, // End
         }
         .clamp(0, len as i64 - 1) as usize;
         if mods & 1 != 0 {
@@ -1447,9 +1447,7 @@ impl AppState {
         self.selection_anchor = self.selection.first().copied();
         // C# `listCommands_DragDrop` sets `Focused = true` on the first
         // moved item's clone (`j == 0`) — Enter/Backspace target it.
-        self.current = moved
-            .first()
-            .and_then(|c| self.collection.position_of(c));
+        self.current = moved.first().and_then(|c| self.collection.position_of(c));
     }
 
     // ---------- clipboard (cut/copy/paste) -------------------------------------
@@ -1500,7 +1498,7 @@ impl AppState {
             }
             match mcr::parse_command_string_auto(trimmed) {
                 Ok(Some(cmd)) => parsed.push(cmd),
-                Ok(None) => {}                    // C# `return null` -> skip
+                Ok(None) => {}                         // C# `return null` -> skip
                 Err(_) => return MenuOutcome::Handled, // C# catch-all abort
             }
         }
@@ -1797,10 +1795,8 @@ impl AppState {
             return None;
         }
         // Slint modifiers -> HotkeyModifiers flags (Alt=1 Ctrl=2 Shift=4 Win=8).
-        let mods = alt as i32
-            | ((control as i32) << 1)
-            | ((shift as i32) << 2)
-            | ((meta as i32) << 3);
+        let mods =
+            alt as i32 | ((control as i32) << 1) | ((shift as i32) << 2) | ((meta as i32) << 3);
         let s = &self.settings;
         let hit = |key: i32, m: HotkeyModifiers| key == vk && m.0 == mods;
         if hit(s.record_key, s.record_key_mod) {
@@ -3319,7 +3315,11 @@ mod tests {
     #[test]
     fn navigate_key_matches_listview_semantics() {
         let mut state = state_with_commands(&[
-            "DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4", "DELAY : 5",
+            "DELAY : 1",
+            "DELAY : 2",
+            "DELAY : 3",
+            "DELAY : 4",
+            "DELAY : 5",
         ]);
         // Plain Down from nothing -> first row, selection collapses.
         state.navigate_key(1, 0, 3.0);
@@ -3440,7 +3440,10 @@ mod tests {
         assert_eq!(state.chord_action("r", false, false, false, false), None);
         assert_eq!(state.chord_action("r", true, true, false, false), None);
         assert_eq!(state.chord_action("Shift", false, false, true, false), None);
-        assert_eq!(state.chord_action("UnmappedKey", true, false, false, false), None);
+        assert_eq!(
+            state.chord_action("UnmappedKey", true, false, false, false),
+            None
+        );
         // vk=0 (unassigned) never matches.
         state.settings.record_key = 0;
         assert_eq!(state.chord_action("r", true, false, false, false), None);

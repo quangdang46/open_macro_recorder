@@ -75,9 +75,7 @@ use crate::edit_flow::{
 use crate::record_play::{PlayMode, RecorderApp, UiRequest};
 use crate::{
     AboutForm, BulkEditTimeoutsForm, ExceptionForm, HotkeyBindDialog, LauncherWindow, MainWindow,
-    PromptForm,
-    SettingsForm,
-    TrialForm, UpdateFailForm, UpdateProgressForm, WelcomeForm,
+    PromptForm, SettingsForm, TrialForm, UpdateFailForm, UpdateProgressForm, WelcomeForm,
 };
 
 // ===========================================================================
@@ -260,9 +258,7 @@ pub fn set_main_dialog_parent(window: &MainWindow) {
 /// `EditHotkeyForm`/`SettingsForm` get `FormStartPosition.CenterParent`
 /// placement. Called once by `openrecorder-launcher`.
 pub fn set_launcher_dialog_parent(window: &LauncherWindow) {
-    PARENT_WINDOW.with(|p| {
-        *p.borrow_mut() = Some(DialogParent::Launcher(window.as_weak()))
-    });
+    PARENT_WINDOW.with(|p| *p.borrow_mut() = Some(DialogParent::Launcher(window.as_weak())));
 }
 
 /// Whether the startup Welcome dialog is currently open.
@@ -285,12 +281,8 @@ pub fn message_dialog() -> rfd::MessageDialog {
     let parent = PARENT_WINDOW.with(|p| {
         let guard = p.borrow();
         match guard.as_ref() {
-            Some(DialogParent::Main(w)) => {
-                w.upgrade().map(|c| c.window().window_handle())
-            }
-            Some(DialogParent::Launcher(w)) => {
-                w.upgrade().map(|c| c.window().window_handle())
-            }
+            Some(DialogParent::Main(w)) => w.upgrade().map(|c| c.window().window_handle()),
+            Some(DialogParent::Launcher(w)) => w.upgrade().map(|c| c.window().window_handle()),
             None => None,
         }
     });
@@ -446,10 +438,7 @@ fn center_dialog_screen<T: ComponentHandle + 'static>(form: &T) {
     center_dialog_screen_retry(form.as_weak(), 0);
 }
 
-fn center_dialog_screen_retry<T: ComponentHandle + 'static>(
-    weak: slint::Weak<T>,
-    attempt: u8,
-) {
+fn center_dialog_screen_retry<T: ComponentHandle + 'static>(weak: slint::Weak<T>, attempt: u8) {
     const MAX_ATTEMPTS: u8 = 60;
     const RETRY: std::time::Duration = std::time::Duration::from_millis(50);
     let Some(form) = weak.upgrade() else {
@@ -594,7 +583,9 @@ fn edit1_hooks(ctx: &ShellCtx) -> EditDialogHooks {
         },
         set_main_hidden: {
             let recorder = ctx.recorder.clone();
-            Some(Rc::new(move |hidden| recorder.set_dialog_main_hidden(hidden)))
+            Some(Rc::new(move |hidden| {
+                recorder.set_dialog_main_hidden(hidden)
+            }))
         },
         mark_dirty: Some(dirty_mark(ctx)),
     }
@@ -826,7 +817,10 @@ fn attach_if_chrome<C>(
     form.on_help_cb(move || {
         if weak.upgrade().is_some() {
             if let Some(n) = &notify {
-                n(NotifyRequest::titled(dialogs_edit3::IF_HELP_MESSAGE, "IF statements tip"));
+                n(NotifyRequest::titled(
+                    dialogs_edit3::IF_HELP_MESSAGE,
+                    "IF statements tip",
+                ));
             }
         }
     });
@@ -883,7 +877,13 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
                 Ok(Some(form)) => {
                     let cmd2 = cmd.clone();
                     let commit = $commit;
-                    attach_ok_cancel(&form, notify.clone(), Some(dirty_mark(ctx)), &closed, move |f| commit(f, &cmd2));
+                    attach_ok_cancel(
+                        &form,
+                        notify.clone(),
+                        Some(dirty_mark(ctx)),
+                        &closed,
+                        move |f| commit(f, &cmd2),
+                    );
                 }
                 Ok(None) => finish_edit(ctx, DialogOutcome::Cancelled),
                 Err(e) => eprintln!("openrecorder: cannot open edit dialog: {e}"),
@@ -937,9 +937,13 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
                     let cmd2 = cmd.clone();
                     let host2 = host.clone();
                     let hooks3 = hooks2.clone();
-                    attach_ok_cancel(&form, notify.clone(), Some(dirty_mark(ctx)), &closed, move |f| {
-                        IfFileExistsDraft::from_form(f).commit(&cmd2)
-                    });
+                    attach_ok_cancel(
+                        &form,
+                        notify.clone(),
+                        Some(dirty_mark(ctx)),
+                        &closed,
+                        move |f| IfFileExistsDraft::from_form(f).commit(&cmd2),
+                    );
                     let cmd3 = cmd.clone();
                     let hooks4 = hooks2.clone();
                     attach_if_chrome(&form, &hooks4, move |f| {
@@ -972,9 +976,13 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
             match dialogs_edit2::open_edit_if_window_exists(&cmd, &host, hooks2.clone()) {
                 Ok(Some(form)) => {
                     let cmd2 = cmd.clone();
-                    attach_ok_cancel(&form, notify.clone(), Some(dirty_mark(ctx)), &closed, move |f| {
-                        WindowTitleDraft::from_if_window_exists_form(f).commit(&cmd2)
-                    });
+                    attach_ok_cancel(
+                        &form,
+                        notify.clone(),
+                        Some(dirty_mark(ctx)),
+                        &closed,
+                        move |f| WindowTitleDraft::from_if_window_exists_form(f).commit(&cmd2),
+                    );
                     let cmd3 = cmd.clone();
                     let host2 = host.clone();
                     let hooks3 = hooks2.clone();
@@ -992,9 +1000,13 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
             match dialogs_edit2::open_edit_if_wnd_in_focus(&cmd, &host, hooks2.clone()) {
                 Ok(Some(form)) => {
                     let cmd2 = cmd.clone();
-                    attach_ok_cancel(&form, notify.clone(), Some(dirty_mark(ctx)), &closed, move |f| {
-                        WindowTitleDraft::from_if_wnd_in_focus_form(f).commit(&cmd2)
-                    });
+                    attach_ok_cancel(
+                        &form,
+                        notify.clone(),
+                        Some(dirty_mark(ctx)),
+                        &closed,
+                        move |f| WindowTitleDraft::from_if_wnd_in_focus_form(f).commit(&cmd2),
+                    );
                     let cmd3 = cmd.clone();
                     let host2 = host.clone();
                     let hooks3 = hooks2.clone();
@@ -1012,9 +1024,13 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
             match dialogs_edit2::open_edit_if_process(&cmd, &host, hooks2.clone()) {
                 Ok(Some(form)) => {
                     let cmd2 = cmd.clone();
-                    attach_ok_cancel(&form, notify.clone(), Some(dirty_mark(ctx)), &closed, move |f| {
-                        IfProcessDraft::from_form(f).commit(&cmd2)
-                    });
+                    attach_ok_cancel(
+                        &form,
+                        notify.clone(),
+                        Some(dirty_mark(ctx)),
+                        &closed,
+                        move |f| IfProcessDraft::from_form(f).commit(&cmd2),
+                    );
                     let cmd3 = cmd.clone();
                     let host2 = host.clone();
                     let hooks3 = hooks2.clone();
@@ -1216,9 +1232,8 @@ fn open_settings_dialog(ctx: &ShellCtx) {
         // C# `SettingsForm_FormClosing` cancels the close whenever
         // `DialogResult == None` — the title-bar X and Alt+F4 are dead;
         // only OK/Cancel (which set DialogResult) can dismiss the form.
-        form.window().on_close_requested(move || {
-            slint::CloseRequestResponse::KeepWindowShown
-        });
+        form.window()
+            .on_close_requested(move || slint::CloseRequestResponse::KeepWindowShown);
     }
     if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show settings dialog: {e}");
@@ -1446,10 +1461,8 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
         let weak = form.as_weak();
         form.on_maximize_toggle(move || {
             if let Some(f) = weak.upgrade() {
-                let maximized = crate::strips::toggle_window_maximize(
-                    &f.window(),
-                    f.get_window_maximized(),
-                );
+                let maximized =
+                    crate::strips::toggle_window_maximize(&f.window(), f.get_window_maximized());
                 f.set_window_maximized(maximized);
             }
         });
@@ -1889,10 +1902,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
     // close path — record, recent-pick and Close alike.
     let commit_disable = |ctx: &ShellCtx, form: &WelcomeForm| {
         let disable = form.get_disable_startup();
-        ctx.state
-            .borrow_mut()
-            .settings_mut()
-            .disable_startup_screen = disable;
+        ctx.state.borrow_mut().settings_mut().disable_startup_screen = disable;
         sync_settings(ctx);
         ctx.recorder.save_settings();
     };
@@ -2030,12 +2040,17 @@ fn show_prompt_form(
 /// `edit.find` — `FindCommand` string prompt -> `AppState::find`.
 fn open_find_prompt(ctx: &ShellCtx) {
     let ctx = ctx.clone();
-    show_prompt_form(&dialogs_misc::PromptSpec::for_find(), false, false, move |spec, ok| {
-        if ok {
-            ctx.state.borrow_mut().find(&spec.string_result());
-            ctx.refresh.set(true);
-        }
-    });
+    show_prompt_form(
+        &dialogs_misc::PromptSpec::for_find(),
+        false,
+        false,
+        move |spec, ok| {
+            if ok {
+                ctx.state.borrow_mut().find(&spec.string_result());
+                ctx.refresh.set(true);
+            }
+        },
+    );
 }
 
 /// `edit.bulk-delays` — `BulkEditTimeoutsForm` -> `bulk_set_delays`.
@@ -2399,16 +2414,16 @@ pub fn confirm_app_close(ctx: &ShellCtx) -> bool {
 fn save_for_close(ctx: &ShellCtx) {
     let (named, empty) = {
         let state = ctx.state.borrow();
-        (state.file_path().map(str::to_string), state.collection().is_empty())
+        (
+            state.file_path().map(str::to_string),
+            state.collection().is_empty(),
+        )
     };
     if let Some(path) = named {
         let _ = ctx.state.borrow_mut().save_file(&path);
     } else if !empty {
         if let Some(path) = pick_save_file() {
-            let _ = ctx
-                .state
-                .borrow_mut()
-                .save_file(&path.to_string_lossy());
+            let _ = ctx.state.borrow_mut().save_file(&path.to_string_lossy());
         }
     }
 }
@@ -2432,10 +2447,8 @@ pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window) {
         let (ex, ey) = crate::strips::native_frame_extra(window);
         settings.window_left = (pos.x as f32 / sf) as i32;
         settings.window_top = (pos.y as f32 / sf) as i32;
-        settings.window_width =
-            ((size.width as f32 + ex) / sf) as i32;
-        settings.window_height =
-            (((size.height as f32 + ey) / sf) as i32).max(1);
+        settings.window_width = ((size.width as f32 + ex) / sf) as i32;
+        settings.window_height = (((size.height as f32 + ey) / sf) as i32).max(1);
     }
     settings.start_maximized = maximized;
     if let Err(e) = eng::save_settings(&settings) {
@@ -2606,7 +2619,10 @@ fn restart_elevated(arguments: Option<&str>) {
             Some(a) if !a.is_empty() => format!("\"{}\" {}", exe.display(), a),
             _ => format!("\"{}\"", exe.display()),
         };
-        let script = format!("do shell script \"{}\" with administrator privileges", inner.replace('"', "\\\""));
+        let script = format!(
+            "do shell script \"{}\" with administrator privileges",
+            inner.replace('"', "\\\"")
+        );
         let _ = std::process::Command::new("osascript")
             .args(["-e", &script])
             .spawn();
@@ -2619,7 +2635,8 @@ fn restart_elevated(arguments: Option<&str>) {
             // pkexec takes a single command string — pass args through sh.
             if !a.is_empty() {
                 cmd = std::process::Command::new("sh");
-                cmd.arg("-c").arg(format!("exec pkexec {} {}", exe.display(), a));
+                cmd.arg("-c")
+                    .arg(format!("exec pkexec {} {}", exe.display(), a));
             }
         }
         let _ = cmd.spawn();

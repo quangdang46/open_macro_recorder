@@ -57,10 +57,10 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 #[cfg(windows)]
 use openrecorder_engine::backends::RecordedInput;
-#[cfg(windows)]
-use openrecorder_engine::WINDOWS_WHEEL_DELTA;
 use openrecorder_engine::collection::FileMacroParser;
 use openrecorder_engine::mcr;
+#[cfg(windows)]
+use openrecorder_engine::WINDOWS_WHEEL_DELTA;
 use openrecorder_engine::{
     create_host, merge_recorded, HotkeyModifiers, InputRecorder, KeyboardEventType,
     MacroCommandsCollection, MouseEventCodes, PlatformHost, PlaybackEngine, PlaybackEvent,
@@ -465,7 +465,10 @@ impl Inner {
         // C# `if (!_hkX.Registered ...)`: an already-armed hotkey is
         // never re-registered (callers `UnregisterHotKeys` first when
         // settings change).
-        if lock(&self.armed_hotkeys).iter().any(|(a, _, _)| *a == action) {
+        if lock(&self.armed_hotkeys)
+            .iter()
+            .any(|(a, _, _)| *a == action)
+        {
             return;
         }
         // No unregister-first: C# `GetCanRegister` probes `Register()`
@@ -1248,14 +1251,11 @@ impl Inner {
         // `Replay()` arms AutoCloseAfterPlayback for Current / HidePlayWnd /
         // autoplay / PlayAllThenRecord; `StopPlayback` adds the independent
         // `AutoCloseShellOpen && args.Length > 1` check.
-        let autoclose = self
-            .autoplay_playback_armed
-            .swap(false, Ordering::SeqCst)
+        let autoclose = self.autoplay_playback_armed.swap(false, Ordering::SeqCst)
             || settings.hide_play_wnd
             || mode == PlayMode::Current
             || mode == PlayMode::PlayAllThenRecord
-            || (settings.auto_close_shell_open
-                && self.launched_with_args.load(Ordering::SeqCst));
+            || (settings.auto_close_shell_open && self.launched_with_args.load(Ordering::SeqCst));
         if autoclose || self.playback_strip_dismissed.load(Ordering::SeqCst) {
             // C# `AutoCloseAfterPlayback`/shell-autoclose -> the form's
             // own `Close()`: `close_playback_strip` is what
@@ -1278,10 +1278,7 @@ impl Inner {
     /// strip is closed — C# `FormClosing` unregisters the playback
     /// hotkeys, then `PlaybackFinished` fires the tail.
     fn run_pending_playback_finish(&self) {
-        if self
-            .pending_playback_finish
-            .swap(false, Ordering::SeqCst)
-        {
+        if self.pending_playback_finish.swap(false, Ordering::SeqCst) {
             if let Some(engine) = self.engine() {
                 self.finish_playback(&engine);
             }
@@ -1308,10 +1305,7 @@ impl Inner {
 
         // `_bAutoPlayAlreadyLaunched` -> `AutoCloseAfterPlayback`: the
         // strip closes itself when the startup autoplay finishes.
-        if self
-            .autoplay_playback_armed
-            .swap(false, Ordering::SeqCst)
-        {
+        if self.autoplay_playback_armed.swap(false, Ordering::SeqCst) {
             self.close_playback_strip.store(true, Ordering::SeqCst);
         }
 
@@ -1321,10 +1315,7 @@ impl Inner {
         // the independent `AutoCloseShellOpen && args.Length > 1` check.
         let settings = self.settings();
         if settings.hide_play_wnd
-            || (settings.auto_close_shell_open
-                && self
-                    .launched_with_args
-                    .load(Ordering::SeqCst))
+            || (settings.auto_close_shell_open && self.launched_with_args.load(Ordering::SeqCst))
         {
             self.close_playback_strip.store(true, Ordering::SeqCst);
         }
@@ -1768,7 +1759,8 @@ impl RecorderApp {
     /// Record strip "Stop recording" button — `tbtnStop_MouseUp`:
     /// hooks off, `RemoveLastMouseClicks`, then `StopRecording`.
     pub fn record_stop_from_strip(&self) {
-        self.inner.finish_recording_trimmed_pub(StopTrim::MouseClicks);
+        self.inner
+            .finish_recording_trimmed_pub(StopTrim::MouseClicks);
     }
 
     /// Abort-rec hotkey path (`_hkAbort_Pressed`): hooks off,
@@ -2109,8 +2101,8 @@ mod tests {
         // C# StopPlayback does NOT recompute lblPlayCount — it keeps the
         // last IterationChanged text ("1" for a single playback pass).
         assert_eq!(st.play_count, "1");
-                                        // Progress: last in-range value was cur=1,total=3 -> 1*50/3+1 = 17;
-                                        // cur=2 -> 34; cur=3 -> 51 > 50 -> unchanged.
+        // Progress: last in-range value was cur=1,total=3 -> 1*50/3+1 = 17;
+        // cur=2 -> 34; cur=3 -> 51 > 50 -> unchanged.
         assert_eq!(st.progress_value, 34);
         // C# keeps the stopped strip open: the frmPlay_PlaybackFinished
         // tail (window re-show, hotkey restore, last-played snapshot) is

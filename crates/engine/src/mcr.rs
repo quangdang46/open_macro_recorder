@@ -413,9 +413,7 @@ pub fn parse_line(
 /// [`parse_command_string`] using the global [`register_command_parser`]
 /// registry — the `MacroRunner`-style entry point for callers that parse
 /// one command per already-split line.
-pub fn parse_command_string_default(
-    text: &str,
-) -> Result<Option<ParsedCommand>, ParseError> {
+pub fn parse_command_string_default(text: &str) -> Result<Option<ParsedCommand>, ParseError> {
     crate::command_parsers::register_all();
     let factories = parsers().lock().expect("mcr parser registry poisoned");
     parse_command_string(text, &factories)
@@ -443,9 +441,7 @@ pub fn parse_command_string(
 /// [`parse_command_string`] against the global registry — for callers
 /// that parse line-by-line the way the C# `Clipboard.GetText` paste loop
 /// does (unknown -> skip, parse failure -> abort the whole paste).
-pub fn parse_command_string_auto(
-    text: &str,
-) -> Result<Option<SharedCommand>, ParseError> {
+pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, ParseError> {
     crate::command_parsers::register_all();
     let factories = parsers().lock().expect("mcr parser registry poisoned");
     Ok(command_from_string(

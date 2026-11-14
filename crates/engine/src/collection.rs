@@ -505,7 +505,10 @@ mod tests {
         // collection inlines).
         let mut c = MacroCommandsCollection::new();
         c.set_inline_play_macro(false);
-        c.set_parser(parser(&[("child.mcr", vec![label("inner"), goto("inner")])]));
+        c.set_parser(parser(&[(
+            "child.mcr",
+            vec![label("inner"), goto("inner")],
+        )]));
         c.add(label("top"));
         c.add(play("child.mcr"));
         c.add(stub());
@@ -527,7 +530,10 @@ mod tests {
         // children fresh, with #ext suffixes and ImportedCommandsCounter.
         let mut doc = MacroCommandsCollection::new();
         doc.set_inline_play_macro(false);
-        doc.set_parser(parser(&[("child.mcr", vec![label("inner"), goto("inner")])]));
+        doc.set_parser(parser(&[(
+            "child.mcr",
+            vec![label("inner"), goto("inner")],
+        )]));
         doc.add(label("top"));
         doc.add(play("child.mcr"));
         doc.add(stub());

@@ -233,10 +233,7 @@ fn reg_bool(key: &winreg::RegKey, name: &str, default: bool) -> bool {
         return v != 0;
     }
     if let Ok(s) = key.get_value::<String, _>(name) {
-        return matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes"
-        );
+        return matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes");
     }
     default
 }
@@ -269,11 +266,7 @@ fn import_windows_registry_settings() -> Option<Settings> {
         record_key: reg_i32(&key, "RecordKey", 82),
         record_key_mod: HotkeyModifiers(reg_i32(&key, "RecordKeyMod", ctrl)),
         step_by_step_play_key: reg_i32(&key, "StepByStepPlayKey", 121),
-        step_by_step_play_key_mod: HotkeyModifiers(reg_i32(
-            &key,
-            "StepByStepPlayKeyMod",
-            alt_ctrl,
-        )),
+        step_by_step_play_key_mod: HotkeyModifiers(reg_i32(&key, "StepByStepPlayKeyMod", alt_ctrl)),
         spy_mode: reg_bool(&key, "SpyMode", false),
         standart_toolbar: reg_bool(&key, "StandartToolbar", true),
         insert_toolbar: reg_bool(&key, "InsertToolbar", true),

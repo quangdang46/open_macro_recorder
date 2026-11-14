@@ -78,8 +78,8 @@ use openrecorder_engine::primitives::Rect;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::dialogs_edit1::{
-    NotifyRequest,
     process_names_for_dialog, window_titles_for_dialog, DialogReject, EditDialogHooks,
+    NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -177,7 +177,10 @@ pub fn notify_if_test(hooks: &Edit2DialogHooks, result: Option<bool>) {
         return;
     };
     match result {
-        Some(ok) => notify(NotifyRequest::titled(if_test_result_text(ok), IF_TEST_TITLE)),
+        Some(ok) => notify(NotifyRequest::titled(
+            if_test_result_text(ok),
+            IF_TEST_TITLE,
+        )),
         None => notify(NotifyRequest::plain(IF_TEST_ERROR_MESSAGE)),
     }
 }

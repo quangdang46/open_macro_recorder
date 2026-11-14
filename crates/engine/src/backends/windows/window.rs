@@ -236,9 +236,9 @@ pub fn window_exists(title: &str, treat_as_regex: bool) -> bool {
         tray: HWND::default(),
     };
     enum_windows(&mut ctx);
-    ctx.titles.iter().any(|item| {
-        crate::command::window_exists_item_match(item, title, regex.as_ref())
-    })
+    ctx.titles
+        .iter()
+        .any(|item| crate::command::window_exists_item_match(item, title, regex.as_ref()))
 }
 
 /// `FindWindowByTitle` — `None` when nothing matches.

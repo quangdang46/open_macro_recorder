@@ -42,8 +42,8 @@ use crate::edit_flow::DelayResetMode;
 use crate::hotkey::{key_name, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
 use crate::{
     AboutForm, BulkEditTimeoutsForm, ColorPickerForm, ExceptionForm, HotkeyBindDialog,
-    HotkeyBindRow, ImageOverlayForm, PromptForm, ScheduleForm, SettingsForm,
-    TrialForm, UpdateFailForm, UpdateProgressForm, WelcomeForm,
+    HotkeyBindRow, ImageOverlayForm, PromptForm, ScheduleForm, SettingsForm, TrialForm,
+    UpdateFailForm, UpdateProgressForm, WelcomeForm,
 };
 
 // ===========================================================================
@@ -739,7 +739,6 @@ impl ScheduleSpec {
             .unwrap_or(macro_file_path);
         format!("{file_name} - Macro")
     }
-
 }
 
 impl Default for ScheduleSpec {

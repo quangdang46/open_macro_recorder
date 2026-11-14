@@ -620,7 +620,11 @@ mod tests {
     }
 
     fn leaf() -> Vec<NavRow> {
-        vec![row(true, false, -1, "l0"), row(false, false, -1, ""), row(true, false, -1, "l2")]
+        vec![
+            row(true, false, -1, "l0"),
+            row(false, false, -1, ""),
+            row(true, false, -1, "l2"),
+        ]
     }
 
     fn ctx<'a>(menus: &'a [Vec<NavRow>], mid: &'a [NavRow], leaf: &'a [NavRow]) -> NavCtx<'a> {
@@ -647,7 +651,11 @@ mod tests {
 
     #[test]
     fn second_alt_exits_menu_mode() {
-        let st = MenuNavState { menu_kb: true, sel_top: 2, ..Default::default() };
+        let st = MenuNavState {
+            menu_kb: true,
+            sel_top: 2,
+            ..Default::default()
+        };
         let menus = seven_menus();
         let m = vec![];
         let l = vec![];
@@ -658,7 +666,11 @@ mod tests {
 
     #[test]
     fn title_left_right_wraps() {
-        let st = MenuNavState { menu_kb: true, sel_top: 0, ..Default::default() };
+        let st = MenuNavState {
+            menu_kb: true,
+            sel_top: 0,
+            ..Default::default()
+        };
         let menus = seven_menus();
         let m = vec![];
         let l = vec![];
@@ -673,7 +685,11 @@ mod tests {
 
     #[test]
     fn down_opens_dropdown_with_first_selectable() {
-        let st = MenuNavState { menu_kb: true, sel_top: 0, ..Default::default() };
+        let st = MenuNavState {
+            menu_kb: true,
+            sel_top: 0,
+            ..Default::default()
+        };
         let menus = seven_menus();
         let m = vec![];
         let l = vec![];
@@ -686,7 +702,11 @@ mod tests {
     #[test]
     fn vertical_skips_separator_and_stops_at_ends() {
         // drop(): selectable at 0,1 then sep at 2 -> Down from 1 lands on 3.
-        let st = MenuNavState { open_index: 0, sel_drop: 1, ..Default::default() };
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: 1,
+            ..Default::default()
+        };
         let menus = seven_menus();
         let m = vec![];
         let l = vec![];
@@ -707,7 +727,11 @@ mod tests {
 
     #[test]
     fn up_from_no_selection_stays_until_down() {
-        let st = MenuNavState { open_index: 0, sel_drop: -1, ..Default::default() };
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: -1,
+            ..Default::default()
+        };
         let menus = seven_menus();
         let m = vec![];
         let l = vec![];
@@ -720,7 +744,11 @@ mod tests {
     #[test]
     fn right_opens_submenu_and_enter_descends() {
         // sel_drop=3 is the popup row (sub_first=0).
-        let st = MenuNavState { open_index: 0, sel_drop: 3, ..Default::default() };
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: 3,
+            ..Default::default()
+        };
         let menus = seven_menus();
         let mv = mid();
         let lv = leaf();
@@ -729,7 +757,13 @@ mod tests {
         assert_eq!(res.state.sel_mid, 0);
         assert_eq!(res.state.sub2, -1);
         // Enter on mid row 2 (popup, sub_first=1) opens leaf level.
-        let st2 = MenuNavState { open_index: 0, sel_drop: 3, sub1: 3, sel_mid: 2, ..Default::default() };
+        let st2 = MenuNavState {
+            open_index: 0,
+            sel_drop: 3,
+            sub1: 3,
+            sel_mid: 2,
+            ..Default::default()
+        };
         let res = nav_key(&st2, NavKey::Enter, &ctx(&menus, &mv, &lv));
         assert_eq!(res.state.sub2, 2);
         assert_eq!(res.state.sel_leaf, 1);
@@ -794,7 +828,12 @@ mod tests {
 
     #[test]
     fn left_at_drop_returns_to_title_mode() {
-        let st = MenuNavState { menu_kb: true, open_index: 2, sel_drop: 1, ..Default::default() };
+        let st = MenuNavState {
+            menu_kb: true,
+            open_index: 2,
+            sel_drop: 1,
+            ..Default::default()
+        };
         let menus = seven_menus();
         let m = vec![];
         let l = vec![];
@@ -827,7 +866,11 @@ mod tests {
 
     #[test]
     fn enter_on_separator_does_nothing() {
-        let st = MenuNavState { open_index: 0, sel_drop: 2, ..Default::default() };
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: 2,
+            ..Default::default()
+        };
         let menus = seven_menus();
         let m = vec![];
         let l = vec![];
@@ -839,7 +882,11 @@ mod tests {
 
     #[test]
     fn enter_on_drop_leaf_activates() {
-        let st = MenuNavState { open_index: 0, sel_drop: 0, ..Default::default() };
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: 0,
+            ..Default::default()
+        };
         let menus = seven_menus();
         let m = vec![];
         let l = vec![];

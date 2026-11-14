@@ -1223,10 +1223,8 @@ fn open_color_picker(
         let weak = picker.as_weak();
         picker.on_maximize_toggle(move || {
             if let Some(f) = weak.upgrade() {
-                let maximized = crate::strips::toggle_window_maximize(
-                    &f.window(),
-                    f.get_window_maximized(),
-                );
+                let maximized =
+                    crate::strips::toggle_window_maximize(&f.window(), f.get_window_maximized());
                 f.set_window_maximized(maximized);
             }
         });
@@ -1378,14 +1376,19 @@ pub fn open_edit_find_pixel(
             };
             let weak2 = f.as_weak();
             let host2 = host.clone();
-            if let Err(e) = open_color_picker(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |pick| {
-                if let Some(f) = weak2.upgrade() {
-                    let mut d = PixelSearchDraft::from_find_pixel_form(&f);
-                    d.apply_f2_pick(pick);
-                    f.set_rgb_text(d.rgb_text.as_str().into());
-                    PixelSearchDraft::sync_find_pixel_swatch_text(&f);
-                }
-            }) {
+            if let Err(e) = open_color_picker(
+                &host2,
+                set_main_hidden.clone(),
+                dialog_hide_setter!(&f),
+                move |pick| {
+                    if let Some(f) = weak2.upgrade() {
+                        let mut d = PixelSearchDraft::from_find_pixel_form(&f);
+                        d.apply_f2_pick(pick);
+                        f.set_rgb_text(d.rgb_text.as_str().into());
+                        PixelSearchDraft::sync_find_pixel_swatch_text(&f);
+                    }
+                },
+            ) {
                 eprintln!("openrecorder: cannot open color picker: {e}");
             }
         });
@@ -1417,16 +1420,21 @@ pub fn open_edit_find_pixel(
             };
             let weak2 = f.as_weak();
             let host2 = host.clone();
-            if let Err(e) = open_region_overlay(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |rect| {
-                if let Some(f) = weak2.upgrade() {
-                    let mut d = PixelSearchDraft::default();
-                    d.apply_rect_capture(rect);
-                    f.set_top_text(d.top_text.as_str().into());
-                    f.set_bottom_text(d.bottom_text.as_str().into());
-                    f.set_left_text(d.left_text.as_str().into());
-                    f.set_right_text(d.right_text.as_str().into());
-                }
-            }) {
+            if let Err(e) = open_region_overlay(
+                &host2,
+                set_main_hidden.clone(),
+                dialog_hide_setter!(&f),
+                move |rect| {
+                    if let Some(f) = weak2.upgrade() {
+                        let mut d = PixelSearchDraft::default();
+                        d.apply_rect_capture(rect);
+                        f.set_top_text(d.top_text.as_str().into());
+                        f.set_bottom_text(d.bottom_text.as_str().into());
+                        f.set_left_text(d.left_text.as_str().into());
+                        f.set_right_text(d.right_text.as_str().into());
+                    }
+                },
+            ) {
                 eprintln!("openrecorder: cannot open region capture: {e}");
             }
         });
@@ -1518,7 +1526,10 @@ pub fn open_edit_if_pixel_found(
         let hooks = hooks.clone();
         form.on_help_pressed(move || {
             if weak.upgrade().is_some() {
-                notify_request(&hooks, NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
+                notify_request(
+                    &hooks,
+                    NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"),
+                );
             }
         });
     }
@@ -1532,14 +1543,19 @@ pub fn open_edit_if_pixel_found(
             };
             let weak2 = f.as_weak();
             let host2 = host.clone();
-            if let Err(e) = open_color_picker(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |pick| {
-                if let Some(f) = weak2.upgrade() {
-                    let mut d = PixelSearchDraft::from_if_pixel_found_form(&f);
-                    d.apply_f2_pick(pick);
-                    f.set_rgb_text(d.rgb_text.as_str().into());
-                    PixelSearchDraft::sync_if_pixel_found_swatch_text(&f);
-                }
-            }) {
+            if let Err(e) = open_color_picker(
+                &host2,
+                set_main_hidden.clone(),
+                dialog_hide_setter!(&f),
+                move |pick| {
+                    if let Some(f) = weak2.upgrade() {
+                        let mut d = PixelSearchDraft::from_if_pixel_found_form(&f);
+                        d.apply_f2_pick(pick);
+                        f.set_rgb_text(d.rgb_text.as_str().into());
+                        PixelSearchDraft::sync_if_pixel_found_swatch_text(&f);
+                    }
+                },
+            ) {
                 eprintln!("openrecorder: cannot open color picker: {e}");
             }
         });
@@ -1570,16 +1586,21 @@ pub fn open_edit_if_pixel_found(
             };
             let weak2 = f.as_weak();
             let host2 = host.clone();
-            if let Err(e) = open_region_overlay(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |rect| {
-                if let Some(f) = weak2.upgrade() {
-                    let mut d = PixelSearchDraft::default();
-                    d.apply_rect_capture(rect);
-                    f.set_top_text(d.top_text.as_str().into());
-                    f.set_bottom_text(d.bottom_text.as_str().into());
-                    f.set_left_text(d.left_text.as_str().into());
-                    f.set_right_text(d.right_text.as_str().into());
-                }
-            }) {
+            if let Err(e) = open_region_overlay(
+                &host2,
+                set_main_hidden.clone(),
+                dialog_hide_setter!(&f),
+                move |rect| {
+                    if let Some(f) = weak2.upgrade() {
+                        let mut d = PixelSearchDraft::default();
+                        d.apply_rect_capture(rect);
+                        f.set_top_text(d.top_text.as_str().into());
+                        f.set_bottom_text(d.bottom_text.as_str().into());
+                        f.set_left_text(d.left_text.as_str().into());
+                        f.set_right_text(d.right_text.as_str().into());
+                    }
+                },
+            ) {
                 eprintln!("openrecorder: cannot open region capture: {e}");
             }
         });
@@ -1671,7 +1692,10 @@ pub fn open_edit_if_pixel(
         let hooks = hooks.clone();
         form.on_help_pressed(move || {
             if weak.upgrade().is_some() {
-                notify_request(&hooks, NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
+                notify_request(
+                    &hooks,
+                    NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"),
+                );
             }
         });
     }
@@ -1685,13 +1709,18 @@ pub fn open_edit_if_pixel(
             };
             let weak2 = f.as_weak();
             let host2 = host.clone();
-            if let Err(e) = open_color_picker(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |pick| {
-                if let Some(f) = weak2.upgrade() {
-                    let mut d = IfPixelColorDraft::from_form(&f);
-                    d.apply_color_pick(pick);
-                    d.apply_to_form(&f);
-                }
-            }) {
+            if let Err(e) = open_color_picker(
+                &host2,
+                set_main_hidden.clone(),
+                dialog_hide_setter!(&f),
+                move |pick| {
+                    if let Some(f) = weak2.upgrade() {
+                        let mut d = IfPixelColorDraft::from_form(&f);
+                        d.apply_color_pick(pick);
+                        d.apply_to_form(&f);
+                    }
+                },
+            ) {
                 eprintln!("openrecorder: cannot open color picker: {e}");
             }
         });
@@ -1797,16 +1826,21 @@ pub fn open_edit_find_image(
             let image_bytes2 = Rc::clone(&image_bytes);
             let host2 = host.clone();
             let host3 = host.clone();
-            if let Err(e) = open_region_overlay(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |rect| {
-                // `SelectorUtils.CaptureImage`: overlay rect -> capture ->
-                // BMP bytes; an empty/cancelled rect yields `None` (the
-                // C# null bitmap -> "No image specified" on OK).
-                let bytes = capture_image_bytes(&*host3, rect);
-                *image_bytes2.borrow_mut() = bytes.clone();
-                if let Some(f) = weak2.upgrade() {
-                    FindImageDraft::from_form(&f).apply_capture_to_form(&f, bytes);
-                }
-            }) {
+            if let Err(e) = open_region_overlay(
+                &host2,
+                set_main_hidden.clone(),
+                dialog_hide_setter!(&f),
+                move |rect| {
+                    // `SelectorUtils.CaptureImage`: overlay rect -> capture ->
+                    // BMP bytes; an empty/cancelled rect yields `None` (the
+                    // C# null bitmap -> "No image specified" on OK).
+                    let bytes = capture_image_bytes(&*host3, rect);
+                    *image_bytes2.borrow_mut() = bytes.clone();
+                    if let Some(f) = weak2.upgrade() {
+                        FindImageDraft::from_form(&f).apply_capture_to_form(&f, bytes);
+                    }
+                },
+            ) {
                 eprintln!("openrecorder: cannot open region capture: {e}");
             }
         });
@@ -1821,16 +1855,21 @@ pub fn open_edit_find_image(
             };
             let weak2 = f.as_weak();
             let host2 = host.clone();
-            if let Err(e) = open_region_overlay(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |rect| {
-                if let Some(f) = weak2.upgrade() {
-                    let mut region = ImageRegionFields::default();
-                    region.apply_capture(rect);
-                    f.set_left_text(region.left_text.as_str().into());
-                    f.set_top_text(region.top_text.as_str().into());
-                    f.set_width_text(region.width_text.as_str().into());
-                    f.set_height_text(region.height_text.as_str().into());
-                }
-            }) {
+            if let Err(e) = open_region_overlay(
+                &host2,
+                set_main_hidden.clone(),
+                dialog_hide_setter!(&f),
+                move |rect| {
+                    if let Some(f) = weak2.upgrade() {
+                        let mut region = ImageRegionFields::default();
+                        region.apply_capture(rect);
+                        f.set_left_text(region.left_text.as_str().into());
+                        f.set_top_text(region.top_text.as_str().into());
+                        f.set_width_text(region.width_text.as_str().into());
+                        f.set_height_text(region.height_text.as_str().into());
+                    }
+                },
+            ) {
                 eprintln!("openrecorder: cannot open region capture: {e}");
             }
         });
@@ -1927,7 +1966,10 @@ pub fn open_edit_if_image(
         let hooks = hooks.clone();
         form.on_help_pressed(move || {
             if weak.upgrade().is_some() {
-                notify_request(&hooks, NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
+                notify_request(
+                    &hooks,
+                    NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"),
+                );
             }
         });
     }
@@ -1944,13 +1986,18 @@ pub fn open_edit_if_image(
             let image_bytes2 = Rc::clone(&image_bytes);
             let host2 = host.clone();
             let host3 = host.clone();
-            if let Err(e) = open_region_overlay(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |rect| {
-                let bytes = capture_image_bytes(&*host3, rect);
-                *image_bytes2.borrow_mut() = bytes.clone();
-                if let Some(f) = weak2.upgrade() {
-                    IfImageDraft::from_form(&f).apply_capture_to_form(&f, bytes);
-                }
-            }) {
+            if let Err(e) = open_region_overlay(
+                &host2,
+                set_main_hidden.clone(),
+                dialog_hide_setter!(&f),
+                move |rect| {
+                    let bytes = capture_image_bytes(&*host3, rect);
+                    *image_bytes2.borrow_mut() = bytes.clone();
+                    if let Some(f) = weak2.upgrade() {
+                        IfImageDraft::from_form(&f).apply_capture_to_form(&f, bytes);
+                    }
+                },
+            ) {
                 eprintln!("openrecorder: cannot open region capture: {e}");
             }
         });
@@ -1965,16 +2012,21 @@ pub fn open_edit_if_image(
             };
             let weak2 = f.as_weak();
             let host2 = host.clone();
-            if let Err(e) = open_region_overlay(&host2, set_main_hidden.clone(), dialog_hide_setter!(&f), move |rect| {
-                if let Some(f) = weak2.upgrade() {
-                    let mut region = ImageRegionFields::default();
-                    region.apply_capture(rect);
-                    f.set_left_text(region.left_text.as_str().into());
-                    f.set_top_text(region.top_text.as_str().into());
-                    f.set_width_text(region.width_text.as_str().into());
-                    f.set_height_text(region.height_text.as_str().into());
-                }
-            }) {
+            if let Err(e) = open_region_overlay(
+                &host2,
+                set_main_hidden.clone(),
+                dialog_hide_setter!(&f),
+                move |rect| {
+                    if let Some(f) = weak2.upgrade() {
+                        let mut region = ImageRegionFields::default();
+                        region.apply_capture(rect);
+                        f.set_left_text(region.left_text.as_str().into());
+                        f.set_top_text(region.top_text.as_str().into());
+                        f.set_width_text(region.width_text.as_str().into());
+                        f.set_height_text(region.height_text.as_str().into());
+                    }
+                },
+            ) {
                 eprintln!("openrecorder: cannot open region capture: {e}");
             }
         });

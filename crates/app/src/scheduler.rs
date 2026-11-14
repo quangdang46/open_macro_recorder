@@ -462,7 +462,8 @@ impl ScheduledMacros {
     fn remove_launchd(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
         let p = Self::plist_path(m, &env.launchd_dir);
         let p = p.to_string_lossy().into_owned();
-        env.runner.run("launchctl", &format!("unload \"{p}\" 2>/dev/null"));
+        env.runner
+            .run("launchctl", &format!("unload \"{p}\" 2>/dev/null"));
         let _ = fs::remove_file(&p);
     }
 
@@ -483,18 +484,16 @@ impl ScheduledMacros {
 
 /// C# `TaskName(m)` — `Path.GetFileName(m.File) + " - Macro"`.
 pub fn task_name(m: &ScheduledMacro) -> String {
-    let file_name = m
-        .file
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(m.file.as_str());
+    let file_name = m.file.rsplit(['/', '\\']).next().unwrap_or(m.file.as_str());
     format!("{file_name} - Macro")
 }
 
 /// C# `ParseTime` — split `"HH:mm"`, default 9:00 on garbage, clamp
 /// hours to 0..=23 and minutes to 0..=59.
 pub fn parse_time(t: &str) -> (i32, i32) {
-    let parts: Vec<&str> = (if t.is_empty() { "09:00" } else { t }).split(':').collect();
+    let parts: Vec<&str> = (if t.is_empty() { "09:00" } else { t })
+        .split(':')
+        .collect();
     let h = parts
         .first()
         .and_then(|s| s.parse::<i32>().ok())
@@ -542,11 +541,7 @@ pub fn describe(m: &ScheduledMacro) -> String {
         Frequency::Hourly => format!("Every {}h {}m", m.interval_hours, m.interval_minutes),
         Frequency::Daily => format!("Daily at {}", m.time),
     };
-    let file_name = m
-        .file
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(m.file.as_str());
+    let file_name = m.file.rsplit(['/', '\\']).next().unwrap_or(m.file.as_str());
     format!("{when}  →  {file_name}")
 }
 
@@ -560,7 +555,9 @@ fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
     let cal = |pairs: &[(&str, String)]| {
         let mut s = String::from("          <key>StartCalendarInterval</key><dict>\n");
         for (k, v) in pairs {
-            s.push_str(&format!("            <key>{k}</key><integer>{v}</integer>\n"));
+            s.push_str(&format!(
+                "            <key>{k}</key><integer>{v}</integer>\n"
+            ));
         }
         s.push_str("          </dict>");
         s
@@ -587,10 +584,7 @@ fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
             "          <key>StartInterval</key><integer>{}</integer>",
             (m.interval_hours * 3600 + m.interval_minutes * 60).max(60)
         ),
-        Frequency::Daily => cal(&[
-            ("Hour", hh.to_string()),
-            ("Minute", mm.to_string()),
-        ]),
+        Frequency::Daily => cal(&[("Hour", hh.to_string()), ("Minute", mm.to_string())]),
     }
 }
 
@@ -692,7 +686,9 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
             "/sc".into(),
             "minute".into(),
             "/mo".into(),
-            (m.interval_hours * 60 + m.interval_minutes).max(1).to_string(),
+            (m.interval_hours * 60 + m.interval_minutes)
+                .max(1)
+                .to_string(),
             "/st".into(),
             st,
             "/sd".into(),
@@ -939,17 +935,34 @@ mod tests {
             describe(&entry(Frequency::Weekly)),
             "Weekly on Wednesday at 14:30  →  test.mcr"
         );
-        assert_eq!(describe(&entry(Frequency::Hourly)), "Every 2h 30m  →  test.mcr");
-        assert_eq!(describe(&entry(Frequency::OneTime)), "Once at 14:30  →  test.mcr");
-        assert_eq!(describe(&entry(Frequency::Monthly)), "Monthly on day 15 at 14:30  →  test.mcr");
-        assert_eq!(describe(&entry(Frequency::Daily)), "Daily at 14:30  →  test.mcr");
+        assert_eq!(
+            describe(&entry(Frequency::Hourly)),
+            "Every 2h 30m  →  test.mcr"
+        );
+        assert_eq!(
+            describe(&entry(Frequency::OneTime)),
+            "Once at 14:30  →  test.mcr"
+        );
+        assert_eq!(
+            describe(&entry(Frequency::Monthly)),
+            "Monthly on day 15 at 14:30  →  test.mcr"
+        );
+        assert_eq!(
+            describe(&entry(Frequency::Daily)),
+            "Daily at 14:30  →  test.mcr"
+        );
     }
 
     // ---------- launchd plist ----------
 
     #[test]
     fn plist_daily_has_calendar_interval() {
-        let plist = launchd_plist(&entry(Frequency::Daily), "/usr/local/bin/openrecorder", 14, 30);
+        let plist = launchd_plist(
+            &entry(Frequency::Daily),
+            "/usr/local/bin/openrecorder",
+            14,
+            30,
+        );
         assert!(plist.contains("<key>Label</key><string>test.mcr - Macro</string>"));
         assert!(plist.contains("<key>ProgramArguments</key><array>"));
         assert!(plist.contains("<string>/usr/local/bin/openrecorder</string>"));
@@ -1107,7 +1120,11 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "launchctl");
         let plist_path = launchd.join("test.mcr - Macro.plist");
-        assert!(calls[0].1.contains(&format!("unload \"{}\" 2>/dev/null; load \"{}\"", plist_path.display(), plist_path.display())));
+        assert!(calls[0].1.contains(&format!(
+            "unload \"{}\" 2>/dev/null; load \"{}\"",
+            plist_path.display(),
+            plist_path.display()
+        )));
 
         // Plist written with real ProgramArguments pointing at the exe.
         let plist = fs::read_to_string(&plist_path).unwrap();

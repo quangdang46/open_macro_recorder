@@ -115,30 +115,31 @@ fn est_text_width(text: &str) -> f32 {
 }
 
 fn ui_font() -> Option<&'static ab_glyph::FontVec> {
-    static FONT: std::sync::OnceLock<Option<ab_glyph::FontVec>> =
-        std::sync::OnceLock::new();
-    FONT
-        .get_or_init(|| {
-            // WinForms `Control.DefaultFont` = Microsoft Sans Serif
-            // 8.25pt (micross.ttf); Arial is the closest shipped
-            // fallback for metric estimates.
-            let candidates: &[&str] = if cfg!(windows) {
-                &[r"C:\Windows\Fonts\micross.ttf", r"C:\Windows\Fonts\arial.ttf"]
-            } else if cfg!(target_os = "macos") {
-                &["/System/Library/Fonts/Supplemental/Arial.ttf"]
-            } else {
-                &["/usr/share/fonts/truetype/msttcorefonts/arial.ttf",
-                  "/usr/share/fonts/truetype/msttcorefonts/Arial.ttf"]
-            };
-            candidates
-                .iter()
-                .find_map(|p| {
-                    std::fs::read(p)
-                        .ok()
-                        .and_then(|b| ab_glyph::FontVec::try_from_vec(b).ok())
-                })
+    static FONT: std::sync::OnceLock<Option<ab_glyph::FontVec>> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        // WinForms `Control.DefaultFont` = Microsoft Sans Serif
+        // 8.25pt (micross.ttf); Arial is the closest shipped
+        // fallback for metric estimates.
+        let candidates: &[&str] = if cfg!(windows) {
+            &[
+                r"C:\Windows\Fonts\micross.ttf",
+                r"C:\Windows\Fonts\arial.ttf",
+            ]
+        } else if cfg!(target_os = "macos") {
+            &["/System/Library/Fonts/Supplemental/Arial.ttf"]
+        } else {
+            &[
+                "/usr/share/fonts/truetype/msttcorefonts/arial.ttf",
+                "/usr/share/fonts/truetype/msttcorefonts/Arial.ttf",
+            ]
+        };
+        candidates.iter().find_map(|p| {
+            std::fs::read(p)
+                .ok()
+                .and_then(|b| ab_glyph::FontVec::try_from_vec(b).ok())
         })
-        .as_ref()
+    })
+    .as_ref()
 }
 
 fn font_text_width(text: &str) -> Option<f32> {
@@ -199,13 +200,9 @@ mod strip_width_tests {
         // hotkey status should land in that neighbourhood. The px value
         // depends on the local Arial metrics (ab_glyph), so assert a
         // generous band around the ~483px macOS measurement.
-        let w = playback_strip_width(
-            "Playing... Ctrl+Q to abort, Ctrl+P to pause",
-            "1",
-        );
+        let w = playback_strip_width("Playing... Ctrl+Q to abort, Ctrl+P to pause", "1");
         assert!(w > 430.0 && w < 600.0, "width {w}");
     }
-
 }
 
 // ---------- Strip placement (both forms share the ctor pattern) ----------
@@ -279,15 +276,12 @@ pub fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
 #[cfg(windows)]
 pub fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
     use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SystemParametersInfoW, SPI_GETWORKAREA,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
     let mut rc = RECT::default();
     // SAFETY: `rc` is a valid out-pointer; SPI_GETWORKAREA has no
     // preconditions and cannot meaningfully fail.
-    let ok = unsafe {
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut _, 0)
-    };
+    let ok =
+        unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut _, 0) };
     (ok != 0).then_some((rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top))
 }
 
@@ -623,9 +617,7 @@ fn schedule_chrome_attempt<T: slint::ComponentHandle + 'static>(
         // to `HandleError::Unavailable` forever (the winit backend only
         // exposes the raw handle through the `HandleByRcRWH` fast path,
         // which is sampled once at `Window::window_handle()` time).
-        let applied = weak
-            .upgrade()
-            .is_some_and(|form| apply(form.window()));
+        let applied = weak.upgrade().is_some_and(|form| apply(form.window()));
         if applied {
             return;
         }
@@ -737,9 +729,7 @@ fn chrome_appkit(ns_view: *mut core::ffi::c_void) -> bool {
         let Some(window) = view.window() else {
             return false;
         };
-        window.setStyleMask(
-            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-        );
+        window.setStyleMask(NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel);
         window.setLevel(NSFloatingWindowLevel);
     }
     true
@@ -804,9 +794,7 @@ pub fn install_fixed_taskbar_dialog_chrome<T: slint::ComponentHandle + 'static>(
 
 /// [`install_fixed_taskbar_dialog_chrome`] without the topmost/modal
 /// raise — `UpdateProgressForm` is `TopMost=false` and modeless.
-pub fn install_fixed_taskbar_plain_dialog_chrome<T: slint::ComponentHandle + 'static>(
-    form: &T,
-) {
+pub fn install_fixed_taskbar_plain_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
     schedule_chrome_attempt(
         form.as_weak(),
         apply_fixed_taskbar_plain_dialog_chrome_window,
@@ -941,10 +929,7 @@ enum DialogChrome {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn apply_dialog_chrome_handle(
-    handle: &slint::WindowHandle,
-    mode: DialogChrome,
-) -> bool {
+fn apply_dialog_chrome_handle(handle: &slint::WindowHandle, mode: DialogChrome) -> bool {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(rwh) = handle.window_handle() else {
         return false;
@@ -955,9 +940,7 @@ fn apply_dialog_chrome_handle(
             chrome_dialog_win32(win.hwnd.get() as *mut core::ffi::c_void, mode)
         }
         #[cfg(target_os = "macos")]
-        RawWindowHandle::AppKit(appkit) => {
-            chrome_dialog_appkit(appkit.ns_view.as_ptr(), mode)
-        }
+        RawWindowHandle::AppKit(appkit) => chrome_dialog_appkit(appkit.ns_view.as_ptr(), mode),
         _ => false,
     }
 }
@@ -966,10 +949,9 @@ fn apply_dialog_chrome_handle(
 fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
-        SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_TOOLWINDOW,
-        WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME, HWND_TOPMOST,
-        SetForegroundWindow,
+        GetWindowLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
+        GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
     };
     let hwnd = hwnd as HWND;
     unsafe {
@@ -987,15 +969,11 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool
             DialogChrome::FixedTaskbarPlain => {
                 WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU
             }
-            DialogChrome::Fixed
-            | DialogChrome::FixedTaskbar
-            | DialogChrome::FixedToolWindow => {
+            DialogChrome::Fixed | DialogChrome::FixedTaskbar | DialogChrome::FixedToolWindow => {
                 WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX
             }
             DialogChrome::Welcome => WS_MAXIMIZEBOX | WS_MINIMIZEBOX,
-            DialogChrome::SizableToolWindow
-            | DialogChrome::Resizable
-            | DialogChrome::Raised => 0,
+            DialogChrome::SizableToolWindow | DialogChrome::Resizable | DialogChrome::Raised => 0,
         };
         if drop != 0 {
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
@@ -1028,11 +1006,7 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool
         );
         if toolwindow {
             let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            SetWindowLongPtrW(
-                hwnd,
-                GWL_EXSTYLE,
-                (exstyle | WS_EX_TOOLWINDOW) as isize,
-            );
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (exstyle | WS_EX_TOOLWINDOW) as isize);
             SetWindowPos(
                 hwnd,
                 core::ptr::null_mut(),
@@ -1080,9 +1054,7 @@ pub static DIALOG_CHROME_WINDOWS: std::sync::Mutex<
 
 #[cfg(target_os = "macos")]
 fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, mode: DialogChrome) -> bool {
-    use objc2_app_kit::{
-        NSModalPanelWindowLevel, NSView, NSWindowStyleMask,
-    };
+    use objc2_app_kit::{NSModalPanelWindowLevel, NSView, NSWindowStyleMask};
     unsafe {
         let view = &*(ns_view as *const NSView);
         let Some(window) = view.window() else {
@@ -1094,12 +1066,9 @@ fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, mode: DialogChrome) -> 
         // The button flags mirror the C# MinimizeBox/MaximizeBox/
         // ControlBox settings so the monitor can tell caption drags
         // apart from button presses (min/max fall through to Slint).
-        if mode != DialogChrome::Raised
-            && !window.styleMask().contains(NSWindowStyleMask::Titled)
-        {
+        if mode != DialogChrome::Raised && !window.styleMask().contains(NSWindowStyleMask::Titled) {
             let (has_min, has_max, sizable) = match mode {
-                DialogChrome::Resizable
-                | DialogChrome::SizableToolWindow => (true, true, true),
+                DialogChrome::Resizable | DialogChrome::SizableToolWindow => (true, true, true),
                 DialogChrome::FixedToolWindow => (true, true, false),
                 DialogChrome::Welcome => (false, false, true),
                 _ => (false, false, false),
@@ -1330,7 +1299,11 @@ fn native_window_minimized_handle(_handle: &slint::WindowHandle) -> bool {
 /// windows naturally measure 0. Other platforms return 0 until their
 /// frame metrics are wired.
 pub fn native_frame_extra(window: &slint::Window) -> (f32, f32) {
-    native_frame_extra_handle(&window.window_handle(), window.size(), window.scale_factor())
+    native_frame_extra_handle(
+        &window.window_handle(),
+        window.size(),
+        window.scale_factor(),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -1481,16 +1454,15 @@ fn hide_anchor_window(_window: &slint::Window) -> bool {
 fn hide_anchor_win32(hwnd: *mut core::ffi::c_void) -> bool {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_FRAMECHANGED,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
     let hwnd = hwnd as HWND;
     unsafe {
         ShowWindow(hwnd, SW_HIDE);
-        let exstyle = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
-            hwnd,
-            GWL_EXSTYLE,
-        ) as u32;
+        let exstyle =
+            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+                as u32;
         SetWindowLongPtrW(
             hwnd,
             GWL_EXSTYLE,

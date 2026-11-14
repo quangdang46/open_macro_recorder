@@ -105,16 +105,28 @@ impl NotifyRequest {
     /// `MessageBox.Show(text, "Error", OK, Warning)` — the
     /// `SaveCommand` validation rejections.
     pub fn error(text: impl Into<String>) -> Self {
-        Self { text: text.into(), title: Some("Error"), warning: true }
+        Self {
+            text: text.into(),
+            title: Some("Error"),
+            warning: true,
+        }
     }
     /// `MessageBox.Show(text, title)` — titled boxes ("Testing the
     /// IF-command", "IF statements tip", "Help").
     pub fn titled(text: impl Into<String>, title: &'static str) -> Self {
-        Self { text: text.into(), title: Some(title), warning: false }
+        Self {
+            text: text.into(),
+            title: Some(title),
+            warning: false,
+        }
     }
     /// `MessageBox.Show(text)` — default caption, no icon.
     pub fn plain(text: impl Into<String>) -> Self {
-        Self { text: text.into(), title: None, warning: false }
+        Self {
+            text: text.into(),
+            title: None,
+            warning: false,
+        }
     }
 }
 

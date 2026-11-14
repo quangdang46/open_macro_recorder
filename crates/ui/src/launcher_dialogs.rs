@@ -336,16 +336,18 @@ pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft)
 /// for the checkbox state).
 fn apply_auto_start(enabled: bool) {
     if let Err(e) = apply_auto_start_platform(enabled) {
-        eprintln!("openrecorder-launcher: autostart {} failed: {e}", if enabled { "enable" } else { "disable" });
+        eprintln!(
+            "openrecorder-launcher: autostart {} failed: {e}",
+            if enabled { "enable" } else { "disable" }
+        );
     }
 }
 
 #[cfg(windows)]
 fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, KEY_CREATE_SUB_KEY, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
-        REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_CREATE_SUB_KEY, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
 
     const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -449,8 +451,7 @@ fn apply_auto_start_platform(_enabled: bool) -> io::Result<()> {
 #[cfg(windows)]
 fn auto_start_probe() -> Option<bool> {
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY,
-        HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
     };
     const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const VALUE_NAME: &str = "OpenMacroRecorder Hotkey Macro Launcher";
@@ -493,8 +494,10 @@ fn auto_start_probe() -> Option<bool> {
 
 #[cfg(target_os = "macos")]
 fn auto_start_probe() -> Option<bool> {
-    let plist = directories::BaseDirs::new()
-        .map(|b| b.home_dir().join("Library/LaunchAgents/com.OpenMacroRecorder.hotkeymacrolauncher.plist"))?;
+    let plist = directories::BaseDirs::new().map(|b| {
+        b.home_dir()
+            .join("Library/LaunchAgents/com.OpenMacroRecorder.hotkeymacrolauncher.plist")
+    })?;
     Some(plist.exists())
 }
 

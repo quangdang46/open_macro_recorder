@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 
 use openrecorder_engine::settings_store::config_dir;
 
-use openrecorder_engine::{keys_representation, HotkeyModifiers};
 use crate::LauncherRow;
+use openrecorder_engine::{keys_representation, HotkeyModifiers};
 
 /// C# `SaveHotkeysToRegistry` deletes stale `Hotkey1`..`Hotkey255`
 /// values before writing (the delete loop runs `num < 256`), but
@@ -290,8 +290,8 @@ pub fn entry_order_for_sort(entries: &[HotkeyEntry], column: i32, ascending: boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openrecorder_engine::{keys_representation, HotkeyModifiers};
     use crate::hotkey::{MOD_ALT, MOD_CTRL, MOD_SHIFT};
+    use openrecorder_engine::{keys_representation, HotkeyModifiers};
 
     fn entry() -> HotkeyEntry {
         HotkeyEntry {
@@ -383,21 +383,21 @@ mod tests {
                 modifier: 0,
                 path: "b.mcr".into(),
                 enabled: true,
-            registered: false,
+                registered: false,
             },
             HotkeyEntry {
                 vk: 0x59,
                 modifier: 0,
                 path: "A.mcr".into(),
                 enabled: true,
-            registered: false,
+                registered: false,
             },
             HotkeyEntry {
                 vk: 0x5A,
                 modifier: MOD_CTRL,
                 path: "c.mcr".into(),
                 enabled: true,
-            registered: false,
+                registered: false,
             },
         ];
         // display: "X", "Y", "Ctrl+Z" -> ascending hotkey sort: Ctrl+Z, X, Y
