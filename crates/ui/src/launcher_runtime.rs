@@ -152,7 +152,7 @@ impl LauncherRuntime {
     pub fn new() -> Self {
         let host: Arc<dyn PlatformHost> = Arc::from(backends::create_host());
         let playback = backends::create_playback_host();
-        let settings = settings_store::load_settings();
+        let settings = launcher_engine_settings(&settings_store::load_settings());
         Self::with_hosts(LauncherStore::load(), host, playback, settings)
     }
 
@@ -435,9 +435,13 @@ impl LauncherRuntime {
     /// Push settings into the live playback engine. The C# launcher
     /// `Settings.AbortPlayKey`/`PausePlayKey`/`HidePlayWnd` setters write
     /// through to statics that `PlaybackForm` reads on every `Replay`,
-    /// so launcher Settings changes apply without a restart.
+    /// so launcher Settings changes apply without a restart. The C#
+    /// launcher's playback consts stay pinned — see
+    /// [`launcher_engine_settings`].
     pub fn apply_engine_settings(&self, settings: &Settings) {
-        self.inner.engine.set_settings(settings.clone());
+        self.inner
+            .engine
+            .set_settings(launcher_engine_settings(settings));
     }
 
     /// Full screen width — `playback_strip_origin`'s width basis
@@ -545,6 +549,23 @@ impl Default for LauncherRuntime {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The C# launcher is a separate exe with its own `Settings` class that
+/// hardcodes the playback-behaviour values as consts
+/// (`Settings.cs:28-32,135-141`) — it never reads the recorder's store,
+/// so recorder-side changes to these must not leak into launcher
+/// playback. Everything else (hotkeys, `HidePlayWnd`, …) still comes
+/// from the shared store the launcher Settings dialog edits.
+fn launcher_engine_settings(base: &Settings) -> Settings {
+    let mut s = base.clone();
+    s.block_input_on_playback = false; // BlockInputOnPlayback => false
+    s.play_rec_forms_on_the_right = false; // PlayRecFormsOnTheRight => false
+    s.pause_on_mouse = false; // PauseOnMouse => false
+    s.auto_close_shell_open = false; // AutoCloseShellOpen => false
+    s.playback_speed = 5; // PlaybackSpeed => 5
+    s.number_of_playbacks = 1; // NumberOfPlaybacks => 1
+    s
 }
 
 impl Inner {
@@ -793,6 +814,28 @@ mod tests {
         while rt.is_playing() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn launcher_engine_settings_pins_csharp_consts() {
+        // The C# launcher `Settings` hardcodes these as consts and never
+        // reads the recorder store — recorder-side edits must not leak in.
+        let mut base = Settings::default();
+        base.block_input_on_playback = true;
+        base.play_rec_forms_on_the_right = true;
+        base.pause_on_mouse = true;
+        base.auto_close_shell_open = true;
+        base.playback_speed = 9;
+        base.number_of_playbacks = 7;
+        base.hide_play_wnd = true; // editable — must survive
+        let s = launcher_engine_settings(&base);
+        assert!(!s.block_input_on_playback);
+        assert!(!s.play_rec_forms_on_the_right);
+        assert!(!s.pause_on_mouse);
+        assert!(!s.auto_close_shell_open);
+        assert_eq!(s.playback_speed, 5);
+        assert_eq!(s.number_of_playbacks, 1);
+        assert!(s.hide_play_wnd);
     }
 
     #[test]

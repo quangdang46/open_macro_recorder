@@ -538,7 +538,23 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if (!root.context-menu-visible && event.text == Key.F10) {
+                // Shift+F10 opens the focused control's ContextMenuStrip
+                // (lstContextMenu when the command list has focus);
+                // bare F10 activates the menu bar.
+                if (event.modifiers.shift) {
+                    if (command-list.focused) {
+                        command-list.context-menu-at-current();
+                    }
+                    return accept;
+                }
                 root.menu-nav-key(7);
+                return accept;
+            }
+            // The Menu/Apps key is the other ContextMenuStrip keyboard
+            // trigger — same focused-control rule as Shift+F10.
+            if (!root.context-menu-visible && command-list.focused
+                && event.text == Key.Menu) {
+                command-list.context-menu-at-current();
                 return accept;
             }
             // ContextMenuStrip keyboard navigation: while the right-click

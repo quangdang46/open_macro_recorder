@@ -69,6 +69,10 @@ export component CommandList inherits Rectangle {
     /// own key handling (MainWindow `kb` FocusScope) sees the keys —
     /// WinForms menus are modal-ish while open.
     in property <bool> menu-modal: false;
+    /// Whether the list's FocusScope currently owns keyboard focus —
+    /// WinForms opens `lstContextMenu` on Shift+F10/Menu only for the
+    /// focused control, so MainWindow gates the keyboard trigger on this.
+    out property <bool> focused: fs.has-focus;
 
     // Row click: parent recomputes the selection (ctrl toggles, shift
     // selects the range from the anchor) and rewrites `rows` selected flags.
@@ -397,6 +401,10 @@ export component CommandList inherits Rectangle {
                             root.selection-changed(i, ev.modifiers.control,
                                                    ev.modifiers.shift);
                         }
+                        // FocusedItem follows the right-clicked row even
+                        // when it was already selected (selection-changed
+                        // only fires for unselected rows).
+                        root.current-index = i;
                         // WinForms: right-click focuses the list and the
                         // ContextMenuStrip opens at the cursor.
                         fs.focus();
@@ -673,6 +681,23 @@ export component CommandList inherits Rectangle {
                 return accept;
             }
             reject
+        }
+    }
+
+    /// Opens the context menu at the focused (`current-index`) row — the
+    /// keyboard path (Shift+F10 / Menu key). WinForms shows the strip
+    /// near the focused item; anchor at the row's vertical centre. With
+    /// no focused row, fall back to just under the header.
+    public function context-menu-at-current() {
+        if (root.current-index >= 0
+            && root.current-index < root.rows.length) {
+            root.context-menu-request(
+                root.list-w / 2,
+                root.header-h
+                    + root.current-index * root.row-h
+                    + flick.content-y + root.row-h / 2);
+        } else {
+            root.context-menu-request(root.list-w / 2, root.header-h);
         }
     }
 }
