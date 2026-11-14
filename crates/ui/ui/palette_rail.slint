@@ -1,7 +1,9 @@
 // Left insert palette rail — 1:1 port of the WinForms `_toolPalette`
-// ToolStrip in MainForm.cs (Dock=Left, 60px wide, VerticalStackWithOverflow,
+// ToolStrip in MainForm.cs (Dock=Left, 60px wide, LayoutStyle=Flow(2),
 // ImageScalingSize 24x24, buttons 57x28 image-only, dropdown carets,
 // ToolStripSeparators, ToolTipText tooltips, Visible = Settings.InsertToolbar).
+// Flow layout has no overflow button and no scrolling: items past the
+// strip's height are simply clipped (reference shows no ">>" chevron).
 //
 // The entry tree is data-driven: `entries` is fed from
 // crates/ui/src/insert_spec.rs (GetViewInsertSpec port) via palette.rs glue.
@@ -43,9 +45,10 @@ export component PaletteRail inherits Rectangle {
 
     in property <[PaletteEntry]> entries;
 
-    // Total height of the entry column in px — needed because Flickable
-    // can't auto-measure `for` delegates (slint#407). palette.rs computes
-    // this via `rail_content_height()` (28px per button/submenu, 6px per
+    // Total height of the entry column in px — the clipped column needs
+    // an explicit height because layouts can't auto-measure `for`
+    // delegates (slint#407). palette.rs computes this via
+    // `rail_content_height()` (28px per button/submenu, 6px per
     // separator). Required: palette.rs `rail_content_height()` feeds it.
     in property <length> entries-height;
 
@@ -56,12 +59,16 @@ export component PaletteRail inherits Rectangle {
 
     callback insert-command(string);
 
-    flick := Flickable {
+    // Clipped entry column — the C# Flow-layout ToolStrip shows only
+    // what fits and clips the rest (no scroll, no overflow chevron).
+    col := Rectangle {
         width: 100%;
         height: 100%;
-        content-height: root.entries-height;
+        clip: true;
 
         vbox := VerticalLayout {
+            width: 100%;
+            height: root.entries-height;
             spacing: 0px;
 
             for entry[i] in root.entries : palette-row := Rectangle {
@@ -81,7 +88,10 @@ export component PaletteRail inherits Rectangle {
                     x: 1px;
                     width: 57px;
                     height: 28px;
-                    background: touch.has-hover ? #316ac5 : transparent;
+                    // WinForms keeps the dropdown owner highlighted while
+                    // its popup is open (pressed state), not just on hover.
+                    property <bool> lit: touch.has-hover || i == root.open-index;
+                    background: lit ? #316ac5 : transparent;
 
                     // 24x24 icon, centered (ImageScalingSize).
                     Image {
@@ -99,7 +109,7 @@ export component PaletteRail inherits Rectangle {
                         x: parent.width - 9px;
                         y: (parent.height - 7px) / 2;
                         text: "▼";
-                        color: touch.has-hover ? #ffffff : #404040;
+                        color: btn.lit ? #ffffff : #404040;
                         font-size: 6px;
                     }
 
@@ -129,14 +139,15 @@ export component PaletteRail inherits Rectangle {
         }
     }
 
-    // Right-edge separator — the real app draws a 1px ~(130,135,144)
-    // rule at the rail/list boundary for the full list height
-    // (measured on reference_OpenMacroRecorder_com_macro_2011.png).
+    // Right-edge separator — reference 0.1.0 (screenshots/cmp/reference_main.png)
+    // measures a 1px neutral-gray (164,164,164) = #a4a4a4 rule at the
+    // rail/list boundary for the full list height. (The bluish #828790
+    // in the older 2011 website shot is a different theme.)
     Rectangle {
         x: parent.width - 1px;
         width: 1px;
         height: parent.height;
-        background: #828790;
+        background: #a4a4a4;
     }
 
     // Click-catcher to dismiss an open dropdown (clicking elsewhere in the
@@ -152,7 +163,7 @@ export component PaletteRail inherits Rectangle {
     // the sibling CommandList (declared after it) would paint over a
     // rail-local popup. The parent places the popup at body level instead.
     out property <length> popup-y: max(0px, min(
-        root.open-y + flick.content-y,
+        root.open-y,
         root.height - root.entries[max(0, root.open-index)].menu-height * 1px));
 }
 

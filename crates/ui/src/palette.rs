@@ -19,6 +19,8 @@ pub const KIND_SEPARATOR: i32 = 1;
 pub const KIND_SUBMENU: i32 = 2;
 
 // Row heights in px — keep in sync with palette_rail.slint.
+// The C# rail is `LayoutStyle = (ToolStripLayoutStyle)2` = Flow: items
+// that don't fit the strip height are clipped, not scrolled or overflowed.
 // Separators are `ToolStripSeparator.Size = (57, 6)` in toolStrip2.
 pub const RAIL_ROW_HEIGHT: i32 = 28;
 pub const RAIL_SEPARATOR_HEIGHT: i32 = 6;
@@ -136,7 +138,7 @@ pub fn clone_rows() -> Vec<PaletteEntryRow> {
 }
 
 /// Total pixel height of the rail column — feed `PaletteRail.entries-height`
-/// (Flickable can't measure `for` delegates, slint#407).
+/// (the clipped column can't measure `for` delegates, slint#407).
 pub fn rail_content_height(rows: &[PaletteEntryRow]) -> i32 {
     rows.iter()
         .map(|r| {
