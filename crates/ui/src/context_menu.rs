@@ -236,8 +236,11 @@ pub fn build_context_menu() -> Vec<ContextMenuItem> {
 pub const CONTEXT_MENU_WIDTH_PX: i32 = 418;
 
 /// Pixel height of a popup showing `items` — the same 30px/6px row math
-/// `context_menu.slint` uses. Used for the root panel's `menu-height`;
-/// nested panels carry their own `submenu-height` on each item.
+/// `context_menu.slint` uses, +2 for the panel's 1px border top+bottom
+/// (Slint `height` is border-box; the C# dropdown's height includes its
+/// own frame — same convention as `palette.rs::menu_height`). Used for
+/// the root panel's `menu-height`; nested panels carry their own
+/// `submenu-height` on each item.
 pub fn menu_height_px(items: &[ContextMenuItem]) -> i32 {
     items
         .iter()
@@ -248,7 +251,8 @@ pub fn menu_height_px(items: &[ContextMenuItem]) -> i32 {
                 ITEM_HEIGHT_PX
             }
         })
-        .sum()
+        .sum::<i32>()
+        + 2
 }
 
 fn node_height_px(children: &[ContextMenuItem]) -> i32 {
@@ -514,8 +518,8 @@ mod tests {
     #[test]
     fn menu_height_matches_row_metrics() {
         let items = build_context_menu();
-        // 15 non-separator * 30 + 6 separators * 6 = 450 + 36 = 486.
-        assert_eq!(menu_height_px(&items), 486);
+        // 15 non-separator * 30 + 6 separators * 6 = 450 + 36 + 2 border.
+        assert_eq!(menu_height_px(&items), 488);
         // A leaf-only subtree sanity check via the Insert node's groups.
         let insert = items.iter().find(|i| i.label == "Insert").unwrap();
         let expected: i32 = insert
@@ -528,14 +532,15 @@ mod tests {
                     ITEM_HEIGHT_PX
                 }
             })
-            .sum();
+            .sum::<i32>()
+            + 2;
         assert_eq!(node_height_px(&insert.children), expected);
     }
 
     #[test]
     fn slint_conversion_carries_height_and_children() {
         let (slint_items, height, width) = slint_menu();
-        assert_eq!(height, 486);
+        assert_eq!(height, 488);
         assert_eq!(width, CONTEXT_MENU_WIDTH_PX);
         assert_eq!(slint_items.len(), 21);
         let insert = slint_items.iter().find(|i| i.label == "Insert").unwrap();

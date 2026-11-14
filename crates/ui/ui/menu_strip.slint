@@ -441,6 +441,9 @@ export component MenuDropPanel inherits Rectangle {
     in property <[MenuNode1]> items;
     // Recent-file paths for the File > Recent popup (empty elsewhere).
     in property <[string]> recent-files;
+    // File > Recent popup width — C# auto-sizes to the longest path;
+    // Rust feeds `strips::recent_popup_width` (text metrics estimate).
+    in property <length> recent-width: 290px;
     // `open-sub` is the index of the open mid/recent popup row (-1 =
     // none); two-way bound through MenuDropOverlay to MainWindow's
     // `menu-sub1` so mouse hover and keyboard Right/Left share state.
@@ -574,7 +577,7 @@ export component MenuDropPanel inherits Rectangle {
             if item.recent && root.open-sub == i : MenuRecentPanel {
                 x: root.width;
                 y: 0px;
-                width: 240px;
+                width: root.recent-width;
                 height: root.recent-files.length * 30px + 38px;
                 files: root.recent-files;
                 key-sel: root.sel-mid;
@@ -730,6 +733,7 @@ export component MenuDropOverlay inherits Rectangle {
     in property <bool> is-admin;
     in property <bool> is-licensed;
     in property <[string]> recent-files;
+    in property <length> recent-width: 290px;
 
     // The seven dropdown item trees — owned by `MainWindow` as
     // `menu-items-*` properties so Rust `menu_nav` can read the resolved
@@ -784,6 +788,7 @@ export component MenuDropOverlay inherits Rectangle {
         width: 277px;
         height: 224px;   // 7 items * 30 + 2 separators * 6 + 2 border
         recent-files: root.recent-files;
+        recent-width: root.recent-width;
         items: root.items-file;
         open-sub <=> root.open-sub;
         open-sub2 <=> root.open-sub2;

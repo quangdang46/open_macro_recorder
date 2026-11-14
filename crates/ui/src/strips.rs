@@ -162,6 +162,23 @@ pub fn playback_strip_width(status_text: &str, play_count_text: &str) -> f32 {
     250.0 + est_text_width(status_text) + 8.0 + 6.0 + est_text_width(play_count_text) + 10.0
 }
 
+/// File > Recent popup width — C# `RecentFiles.LoadMenu` items are plain
+/// auto-sized `ToolStripMenuItem`s, so the `ToolStripDropDownMenu`
+/// auto-sizes to the longest path (or "Clear recent items"). Row chrome
+/// is 34px text offset + ~14px right pad + 2px border; 240px is the
+/// fallback for an empty list (the row is disabled then anyway).
+pub fn recent_popup_width(files: &[String]) -> f32 {
+    let mut widest = est_text_width("Clear recent items");
+    for f in files {
+        widest = widest.max(est_text_width(f));
+    }
+    if files.is_empty() {
+        240.0
+    } else {
+        widest + 50.0
+    }
+}
+
 #[cfg(test)]
 mod strip_width_tests {
     use super::playback_strip_width;

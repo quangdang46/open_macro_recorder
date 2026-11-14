@@ -1251,6 +1251,7 @@ fn refresh_window(
             .map(|s| s.as_str().into())
             .collect::<Vec<slint::SharedString>>(),
     )));
+    window.set_recent_popup_width(ui::strips::recent_popup_width(&ms.recent_files));
     let mut rows = ui::command_list::rows_from_collection(state.collection());
     ui::command_list::apply_selection(&mut rows, state.selection());
     let mut sync = rows_sync.borrow_mut();
