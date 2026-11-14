@@ -32,15 +32,19 @@ export component MainWindow inherits Window {
     no-frame: true;
     // Invisible edge-resize zone — Windows' sizing border is ~8px.
     resize-border-width: 8px;
-    preferred-width: 1476px;
-    // +32px for the custom caption: C# ClientSize 1172 excludes the OS
-    // titlebar, and our caption now lives inside the window.
-    preferred-height: 1204px;
-    min-width: 1114px;
-    min-height: 816px;
+    // Designer ClientSize 1476x1172 / MinimumSize 1114x816 are pre-scale
+    // values; MainForm AutoScaleDimensions 9x20 (~0.667 runtime scale)
+    // yields ~984x781 client / ~743x544 outer — reference rail measures 40px
+    // (=60*0.667) and Margin (unscaled) explains the list inset.
+    preferred-width: 984px;
+    // +32px for the custom caption: scaled ClientSize height 781 excludes
+    // the OS titlebar, and our caption now lives inside the window.
+    preferred-height: 813px;
+    min-width: 743px;
+    min-height: 544px;
     // slint-backend-winit propagates `min-width` into the winit window's
-    // MAX inner size on macOS (NSWindow.maxSize.width = 1114), which
-    // clamps every programmatic resize. Explicit huge maxes override it.
+    // MAX inner size on macOS (NSWindow.maxSize.width), which clamps
+    // every programmatic resize. Explicit huge maxes override it.
     max-width: 100000px;
     max-height: 100000px;
     default-font-size: 11px;
@@ -1011,9 +1015,10 @@ export component MainWindow inherits Window {
                         }
                         context-menu-request(x, y) => {
                             // List-local -> body coords: 24px MenuStrip +
-                            // palette rail 60px + the 4px/5px Margin inset
-                            // + toolbar 39px.
-                            root.context-menu-x = 64px + x;
+                            // palette rail 40px (60 design * 0.667
+                            // AutoScale) + the 4px/5px Margin inset
+                            // (Margin is not autoscaled) + toolbar 34px.
+                            root.context-menu-x = 44px + x;
                             root.context-menu-y =
                                 24px
                                 + (root.standard-toolbar-visible ? 34px : 0px)

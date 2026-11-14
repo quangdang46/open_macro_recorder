@@ -40,9 +40,9 @@ const CAPTION_H: f64 = 32.0;
 const CLOSE_W: f64 = 46.0;
 /// Main-window caption button cluster width (min+max+close).
 const MAIN_CAPTION_W: f64 = 140.0;
-/// C# `MainForm.MinimumSize` 1114x816 outer px -> points via scale.
-const MAIN_MIN_W_PX: f64 = 1114.0;
-const MAIN_MIN_H_PX: f64 = 816.0;
+/// C# `MainForm.MinimumSize` 1114x816 outer px autoscaled ~0.667 -> 743x544.
+const MAIN_MIN_W_PX: f64 = 743.0;
+const MAIN_MIN_H_PX: f64 = 544.0;
 
 /// dir bits shared by both resize paths: 1=top 2=bottom 4=left 8=right.
 fn edge_dir(dt: f64, db: f64, dl: f64, dr: f64) -> i32 {

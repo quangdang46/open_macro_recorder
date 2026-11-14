@@ -31,8 +31,10 @@ export struct PaletteEntry {
 }
 
 export component PaletteRail inherits Rectangle {
-    // Matches ToolStrip Size.Width = 60 (incl. 2px right padding).
-    width: 60px;
+    // toolStrip2 Size.Width=60 is a DESIGN-pixel value; MainForm is the
+    // only form with AutoScaleDimensions 9x20 (~0.667 runtime scale), so
+    // the reference rail measures ~40px (separator pixel at x40).
+    width: 40px;
     // height is set by the parent layout (rail fills the window height).
     // ToolStripProfessionalRenderer gradient on a vertical strip runs
     // left-to-right, darkening toward the list edge — measured on the
@@ -72,7 +74,9 @@ export component PaletteRail inherits Rectangle {
             spacing: 0px;
 
             for entry[i] in root.entries : palette-row := Rectangle {
-                height: entry.kind == 1 ? 6px : 28px;
+                // Reference rail pitch measures ~31px (icon-centre diffs
+                // ~30-33px): 24px ImageScalingSize + ToolStrip padding.
+                height: entry.kind == 1 ? 6px : 31px;
                 width: 100%;
 
                 // ToolStripSeparator: 1px line centred in the row.
@@ -86,8 +90,8 @@ export component PaletteRail inherits Rectangle {
 
                 if entry.kind != 1 : btn := Rectangle {
                     x: 1px;
-                    width: 57px;
-                    height: 28px;
+                    width: parent.width - 2px;
+                    height: 31px;
                     // WinForms keeps the dropdown owner highlighted while
                     // its popup is open (pressed state), not just on hover.
                     property <bool> lit: touch.has-hover || i == root.open-index;
@@ -178,7 +182,8 @@ export component PalettePopup inherits Rectangle {
     callback insert-command(string);
     callback dismiss();
 
-    x: 60px;
+    // Anchors to the rail's right edge — the autoscaled rail is ~40px.
+    x: 40px;
     y: rail-y;
     width: entry.menu-width * 1px;
     height: entry.menu-height * 1px;

@@ -35,6 +35,9 @@ export component HotkeyControl inherits TextInput {
     }
     out property <string> hotkey-string: root.display-chord();
 
+    selection-background-color: #3e89f3;
+    selection-foreground-color: #ffffff;
+
     // Internal state -------------------------------------------------------
     // override-label shows a transient capture-time message ("... + Invalid key"
     // or "... + None") and only applies while (vk-code, modifier-flags) still

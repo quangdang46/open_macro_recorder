@@ -22,7 +22,11 @@ pub const KIND_SUBMENU: i32 = 2;
 // The C# rail is `LayoutStyle = (ToolStripLayoutStyle)2` = Flow: items
 // that don't fit the strip height are clipped, not scrolled or overflowed.
 // Separators are `ToolStripSeparator.Size = (57, 6)` in toolStrip2.
-pub const RAIL_ROW_HEIGHT: i32 = 28;
+// MainForm AutoScaleDimensions 9x20 gives ~0.667 runtime scale, but
+// ToolStrip item heights are image-driven (24px ImageScalingSize is not
+// autoscaled) -> reference pitch measures ~31px; the 60px rail width is a
+// real Control.Width and does scale -> ~40px.
+pub const RAIL_ROW_HEIGHT: i32 = 31;
 pub const RAIL_SEPARATOR_HEIGHT: i32 = 6;
 pub const MENU_ITEM_HEIGHT: i32 = 30;
 pub const MENU_SEPARATOR_HEIGHT: i32 = 6;
@@ -209,9 +213,9 @@ mod tests {
             .iter()
             .filter(|r| r.kind == KIND_SUBMENU)
             .all(|r| r.menu_height > 0));
-        // rail_content_height: 22*28 + 5*6 = 646px (separators are 6px —
+        // rail_content_height: 22*31 + 5*6 = 712px (separators are 6px —
         // ToolStripSeparator.Size = (57, 6) in toolStrip2).
-        assert_eq!(rail_content_height(&rows), 646);
+        assert_eq!(rail_content_height(&rows), 712);
         // Clone drops Image group + following sep, Run C# code, Pause/Break.
         assert_eq!(clone_rows().len(), 23);
     }

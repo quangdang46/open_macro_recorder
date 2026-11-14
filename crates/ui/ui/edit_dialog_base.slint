@@ -145,7 +145,7 @@ export component DlgButton inherits Rectangle {
             ? @linear-gradient(180deg, #d6d6d6 0%, #c4c4c4 100%)
             : (ta.has-hover
                 ? @linear-gradient(180deg, #f4f9ff 0%, #dce9f7 100%)
-                : @linear-gradient(180deg, #ffffff 0%, #f2f2f2 55%, #e6e6e6 100%)));
+                : #ffffff));
 
     // WinForms keyboard focus: the scope is the Tab stop, Space clicks,
     // and the dotted focus rectangle shows while it has focus.
@@ -250,6 +250,8 @@ export component DlgEdit inherits Rectangle {
         color: root.text-color;
         horizontal-alignment: left;
         vertical-alignment: root.single-line ? center : top;
+        selection-background-color: #3e89f3;
+        selection-foreground-color: #ffffff;
     }
 
     // Vertical scrollbar — WinForms ScrollBars.Vertical: always drawn
@@ -589,6 +591,8 @@ export component EditableCombo inherits Rectangle {
             color: #000000;
             horizontal-alignment: left;
             vertical-alignment: center;
+            selection-background-color: #3e89f3;
+            selection-foreground-color: #ffffff;
 
             // WinForms closes the dropdown when focus leaves the ComboBox.
             changed has-focus => {

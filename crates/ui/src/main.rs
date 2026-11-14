@@ -1057,11 +1057,12 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     }
                     geometry_applied = true;
                 } else if geometry_attempts >= 40 {
-                    // Never realised — fall back to the designer
-                    // ClientSize so the window is still usable.
+                    // Never realised — fall back to the autoscaled
+                    // designer ClientSize (~0.667x) so the window is
+                    // still usable.
                     win.window()
                         .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
-                            1476.0, 1172.0,
+                            984.0, 781.0,
                         )));
                     geometry_applied = true;
                 }
