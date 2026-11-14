@@ -402,8 +402,6 @@ pub(crate) fn show_centered_fixed_toolwindow<T: ComponentHandle + 'static>(
 /// Which native-chrome path [`show_placed`] installs.
 #[derive(Clone, Copy)]
 pub(crate) enum DialogChromePick {
-    /// `ShowInTaskbar=false` fixed dialog (all `BaseEditForm` forms).
-    ToolWindow,
     /// `ShowInTaskbar=true` fixed dialog, still raised like a modal.
     Taskbar,
     /// Fixed dialog, taskbar entry, no topmost raise (UpdateProgress).
@@ -428,7 +426,6 @@ pub(crate) fn show_placed<T: ComponentHandle + 'static>(
         center_dialog(form);
     }
     match chrome {
-        DialogChromePick::ToolWindow => crate::strips::install_fixed_dialog_chrome(form),
         DialogChromePick::Taskbar => crate::strips::install_fixed_taskbar_dialog_chrome(form),
         DialogChromePick::TaskbarPlain => {
             crate::strips::install_fixed_taskbar_plain_dialog_chrome(form)
