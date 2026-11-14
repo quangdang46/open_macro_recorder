@@ -256,4 +256,13 @@ export component WelcomeForm inherits DialogWindow {
         clicked => { root.closed(); }
     }
     } // dlg-keys
+
+    /// WinForms focuses the lowest-TabIndex control on open —
+    /// btnRecord (TabIndex 0, WelcomeForm.cs:106). Space activates it;
+    /// the dotted focus rect shows. Enter stays a no-op (the form has
+    /// no AcceptButton — only CancelButton = btnClose).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        rec-kb.focus();
+    }
 }

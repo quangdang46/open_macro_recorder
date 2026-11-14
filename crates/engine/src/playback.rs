@@ -56,7 +56,7 @@
 
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -91,7 +91,7 @@ pub enum PlaybackEvent {
     StatusChanged(String),
     /// Playback ended (finished or aborted) — C# `PlaybackFinished`.
     /// `last_cmd_played` mirrors `PlaybackForm.lastCmdPlayed`.
-    Finished { last_cmd_played: usize },
+    Finished { last_cmd_played: isize },
 }
 
 /// Command snapshot taken by `load_*` — see module docs for why playback
@@ -201,7 +201,7 @@ struct Shared {
     finished: AtomicBool,
     curr_cmd_number: AtomicUsize,
     count_playbacks: AtomicI64,
-    last_cmd_played: AtomicUsize,
+    last_cmd_played: AtomicIsize,
     dont_restore_mouse_position: AtomicBool,
 
     orig_mouse_pos: Mutex<Option<(i32, i32)>>,
@@ -542,7 +542,11 @@ impl Shared {
             .map(|l| l.imported_commands_counter)
             .unwrap_or(0);
         let curr = self.curr_cmd_number.load(Ordering::SeqCst);
-        let last_cmd_played = curr.saturating_sub(imported);
+        // C# `_currCmdNumber - ImportedCommandsCounter` is SIGNED int and
+        // can go negative (finishing inside an inlined PLAY MACRO) —
+        // MainForm's `startIdx + lastCmdPlayed - 1` then selects an
+        // earlier row. Keep the signed value; consumers clamp.
+        let last_cmd_played = curr as isize - imported as isize;
         self.last_cmd_played
             .store(last_cmd_played, Ordering::SeqCst);
 
@@ -569,7 +573,14 @@ impl Shared {
         if self.block_input_enabled() {
             self.host.block_input(false);
         }
-        self.host.unregister_hotkeys();
+        // C# `PlaybackForm` unregisters _hkAbort/_hkPause only in
+        // FormClosing — after a finished run they stay live so the pause
+        // hotkey can restart playback (`PauseResumePlayback` ->
+        // `StartPlayback`). Engine finish is NOT form close: the strip
+        // close path (`playback_strip_close` -> `finish_playback` ->
+        // `clear_armed_hotkeys`) performs the unregister, matching
+        // FormClosing. Headless consumers exit with the process, which
+        // releases host hotkey registrations the same way.
         self.is_stopped.store(true, Ordering::SeqCst);
         self.emit(PlaybackEvent::Finished { last_cmd_played });
         // Original PlaybackForm finish path: WinApi.TimeEndPeriod(2).
@@ -673,8 +684,11 @@ fn worker_main(this: Arc<Shared>) {
                 }
             }
 
-            // int? jump = cmd.ProcessCommand() inside try/catch — the C#n
-            // reports the error and CONTINUES with the next command.
+            // DIVERGENCE (documented): the C# `PlaybackForm.ProcessCommand`
+            // has NO try/catch — a command exception is an unhandled
+            // worker-thread exception that terminates the process. Rust
+            // catches panics/errors, shows the message and CONTINUES with
+            // the next command — strictly more robust, deliberately kept.
             // Settings is cloned per command rather than locked for the whole
             // process() call: DELAY/WAIT commands sleep inside process() and
             // holding the mutex would stall pause()/pause_status() on the UI
@@ -858,7 +872,7 @@ impl PlaybackEngine {
             finished: AtomicBool::new(false),
             curr_cmd_number: AtomicUsize::new(0),
             count_playbacks: AtomicI64::new(0),
-            last_cmd_played: AtomicUsize::new(0),
+            last_cmd_played: AtomicIsize::new(0),
             dont_restore_mouse_position: AtomicBool::new(false),
             orig_mouse_pos: Mutex::new(None),
             repeaters: Mutex::new(Vec::new()),
@@ -975,7 +989,7 @@ impl PlaybackEngine {
         self.shared.count_playbacks.load(Ordering::SeqCst)
     }
     /// C# `LastCmdPlayed` — valid after `Finished` fires.
-    pub fn last_cmd_played(&self) -> usize {
+    pub fn last_cmd_played(&self) -> isize {
         self.shared.last_cmd_played.load(Ordering::SeqCst)
     }
     /// C# `PlayStatus`.
@@ -1348,10 +1362,12 @@ mod tests {
         assert_eq!(f.engine.playback_count(), 1);
         assert_eq!(f.engine.last_cmd_played(), 3);
         assert_eq!(finished_events(&f.events).len(), 1);
-        // Hotkeys registered at start and unregistered at finish.
+        // Hotkeys registered at start and KEPT after finish — C#
+        // unregisters only in PlaybackForm.FormClosing, so the pause
+        // hotkey can restart playback on the stopped strip.
         assert!(f.host.has_call("try_register_hotkey:81:"));
         assert!(f.host.has_call("try_register_hotkey:80:"));
-        assert!(f.host.has_call("unregister_hotkeys"));
+        assert!(!f.host.has_call("unregister_hotkeys"));
         assert!(f.host.has_call("time_begin_period:2"));
         assert!(f.host.has_call("time_end_period:2"));
     }

@@ -157,7 +157,7 @@ pub struct RecordMergeInfo {
 #[derive(Debug, Clone, Copy)]
 pub struct PlaybackResult {
     /// `PlaybackEngine.LastCmdPlayed` (already minus imported commands).
-    pub last_cmd_played: usize,
+    pub last_cmd_played: isize,
     /// `_playbackStartIndex` — first index of the played slice.
     pub start_index: usize,
     pub mode: PlayMode,

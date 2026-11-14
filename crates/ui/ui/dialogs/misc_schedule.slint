@@ -176,7 +176,7 @@ export component ScheduleForm inherits DialogWindow {
     }
 
     // btnOK (257,214,75x23); btnCancel (338,215,75x21).
-    DlgButton {
+    btn-ok := DlgButton {
         x: 257px;
         y: 214px;
         width: 75px;
@@ -222,4 +222,10 @@ export component ScheduleForm inherits DialogWindow {
         popup-open <=> root.cal-popup-open;
     }
     } // dlg-keys
+
+    /// `ActiveControl` = btnOK.
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        btn-ok.focus-control();
+    }
 }

@@ -115,10 +115,9 @@ export component SettingsForm inherits DialogWindow {
     callback cancel();
 
     // cbAutoPlayShellOpen_CheckedChanged: disabling autoplay also clears and
-    // disables autoclose. NOTE the C# quirk: the Enabled flag starts
-    // TRUE after load (CheckedChanged never fires during
-    // SettingsForm_Load) and only tracks user toggles — modelled by
-    // `auto-close-enabled`, seeded true and updated only here.
+    // disables autoclose. After SettingsForm_Load the flag equals
+    // `auto-play-shell-open` (CheckedChanged fires during Load); glue
+    // re-seeds `auto-close-enabled` after applying the draft.
     in-out property <bool> auto-close-enabled: true;
     changed auto-play-shell-open => {
         if (!root.auto-play-shell-open) {
@@ -153,7 +152,7 @@ export component SettingsForm inherits DialogWindow {
     // btnOK (331,342) / btnCancel (412,342). Declared before the
     // TabControl scope so Slint's declaration-order Tab traversal hits
     // them first — C# TabIndex: btnOK=0, btnCancel=1, tabControl1=2.
-    DlgButton {
+    btn-ok := DlgButton {
         x: 331px;
         y: 342px;
         width: 75px;
@@ -609,4 +608,10 @@ export component SettingsForm inherits DialogWindow {
     }
 
     } // dlg-keys
+
+    /// `ActiveControl` = btnOK (TabIndex 0).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        btn-ok.focus-control();
+    }
 }

@@ -142,7 +142,7 @@ pub struct HeadlessOutcome {
     /// `PlaybackEvent::Finished` was observed.
     pub finished: bool,
     /// `PlaybackEngine::last_cmd_played` at finish.
-    pub last_cmd_played: usize,
+    pub last_cmd_played: isize,
 }
 
 /// Run `commands` to completion on the supplied hosts — the shared core of
@@ -164,7 +164,7 @@ pub fn run_headless_playback(
     let engine = eng::PlaybackEngine::new(platform, playback, settings);
     engine.load_collection(&collection);
 
-    let (tx, rx) = mpsc::channel::<usize>();
+    let (tx, rx) = mpsc::channel::<isize>();
     engine.add_event_handler(move |event| {
         if let eng::PlaybackEvent::Finished { last_cmd_played } = event {
             let _ = tx.send(last_cmd_played);

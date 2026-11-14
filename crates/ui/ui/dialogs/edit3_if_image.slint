@@ -238,4 +238,10 @@ export component EditIfImageForm inherits EditDialogBase {
         clicked => { root.capture-rect(); }
     }
     } // dlg-keys
+
+    /// BaseEditIfForm `ActiveControl` = btnOk (TabIndex 0).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        root.focus-ok-button();
+    }
 }

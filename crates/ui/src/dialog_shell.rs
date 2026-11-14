@@ -1234,6 +1234,9 @@ fn open_settings_dialog(ctx: &ShellCtx) {
     if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show settings dialog: {e}");
         ctx.recorder.register_main_hotkeys_pub();
+    } else {
+        // `ActiveControl` = btnOK.
+        form.invoke_focus_primary();
     }
 }
 
@@ -1338,6 +1341,9 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
 
     if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show schedule dialog: {e}");
+    } else {
+        // `ActiveControl` = btnOK.
+        form.invoke_focus_primary();
     }
 }
 
@@ -1492,6 +1498,9 @@ fn open_about_dialog() {
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show about dialog: {e}");
+    } else {
+        // `ActiveControl` = btnOK.
+        form.invoke_focus_primary();
     }
 }
 
@@ -1552,6 +1561,9 @@ fn open_register_dialog(ctx: &ShellCtx) {
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show register dialog: {e}");
+    } else {
+        // `ActiveControl` = btnEvaluate.
+        form.invoke_focus_primary();
     }
 }
 
@@ -1714,6 +1726,9 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show update dialog: {e}");
+    } else {
+        // `ActiveControl` = rbCheckPricing.
+        form.invoke_focus_primary();
     }
 }
 
@@ -1847,6 +1862,9 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
         release_main_window(ctx);
         launch_pending_autoplay(ctx);
         maybe_show_welcome(ctx);
+    } else {
+        // `ActiveControl` = btnEvaluate.
+        form.invoke_focus_primary();
     }
 }
 
@@ -1958,6 +1976,8 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
     let shown = form.show().map(|()| {
         center_dialog(&form);
         crate::strips::install_welcome_dialog_chrome(&form);
+        // No ActiveControl in C# — WinForms focuses TabIndex 0 = btnRecord.
+        form.invoke_focus_primary();
     });
     if let Err(e) = shown {
         set_welcome_open(false);
@@ -2025,6 +2045,9 @@ fn show_prompt_form(
     // only `MainForm.Find` overrides StartPosition to CenterParent.
     if let Err(e) = show_placed(&form, center_screen, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show prompt dialog: {e}");
+    } else {
+        // `ActiveControl` = numericUpDown1 (Integer) / textBox1 (String*).
+        form.invoke_focus_primary();
     }
 }
 
@@ -2088,6 +2111,9 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
     }
     if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show bulk-timeouts dialog: {e}");
+    } else {
+        // `ActiveControl` = ntbMilliseconds.
+        form.invoke_focus_primary();
     }
 }
 
@@ -2171,6 +2197,8 @@ pub fn show_exception_dialog(text: &str) {
         eprintln!("openrecorder: cannot show exception dialog: {e}");
         return;
     }
+    // `ActiveControl` = txException.
+    form.invoke_focus_primary();
     let _ = slint::run_event_loop();
 }
 
@@ -2724,7 +2752,7 @@ pub fn on_playback_finished(
     ctx: &ShellCtx,
     autoplay: bool,
     autoclose: bool,
-    last_cmd_played: usize,
+    last_cmd_played: isize,
     start_index: usize,
     mode: PlayMode,
     window: &MainWindow,

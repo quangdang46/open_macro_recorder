@@ -86,7 +86,7 @@ export component TrialForm inherits DialogWindow {
     }
 
     // btnEvaluate (18,62,124x23) bold in WinForms.
-    DlgButton {
+    btn-evaluate := DlgButton {
         x: 18px;
         y: 62px;
         width: 124px;
@@ -155,4 +155,10 @@ export component TrialForm inherits DialogWindow {
         }
     }
     } // dlg-keys
+
+    /// TrialForm `ActiveControl` = btnEvaluate (TabIndex 0).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        btn-evaluate.focus-control();
+    }
 }

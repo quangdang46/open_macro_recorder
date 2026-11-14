@@ -222,4 +222,10 @@ export component EditMoveWndForm inherits EditDialogBase {
         dd-max-height: windows-combo.dropdown-max-height;
     }
     } // dlg-keys
+
+    /// BaseEditForm `ActiveControl` = btnOk (TabIndex 0).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        root.focus-ok-button();
+    }
 }

@@ -93,6 +93,11 @@ pub struct IfFileExistsCommand {
 /// Anchored, case-insensitive `*`/`?` match — equivalent to the
 /// `Directory.GetFiles(dir, pattern)` name filter (top-level files only).
 fn wildcard_match(pattern: &str, name: &str) -> bool {
+    // .NET Framework `GetFiles` treats "*.*" as match-ALL — Win32
+    // FindFirstFile semantics, extensionless files included.
+    if pattern.eq_ignore_ascii_case("*.*") {
+        return true;
+    }
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let n: Vec<char> = name.to_lowercase().chars().collect();
     glob_match(&p, &n)
@@ -444,8 +449,9 @@ impl MacroCommand for IfCurIterCommand {
         let ok = match ctx.repeaters.last() {
             // C# `CurrentIterationNumber + 1`; MOD uses `(iter + 1) % n == 0`.
             // `IterationNumber == 0` makes the C# `%` throw DivideByZero —
-            // no guard here so the Rust `%` panics the same way (the engine's
-            // catch_unwind surfaces it like the C# worker exception).
+            // an unhandled worker exception that kills the process. Rust
+            // lets `%` panic into the engine's catch_unwind -> ShowMessage
+            // -> continue path (deliberate divergence: survive, don't die).
             Some(state) if self.mod_flag => (state.iteration + 1) % self.iteration_number == 0,
             Some(state) if !self.mod_flag => state.iteration + 1 == self.iteration_number,
             _ => false,
@@ -711,8 +717,9 @@ impl IfImageCommand {
     fn evaluate(&self, ctx: &mut CommandContext) -> bool {
         // C# `IfImageCommand.EvaluateCondition` has NO null check — a null
         // `ImageToFind` (empty image field in the .mcr) dies inside
-        // `SearchBitmap` with a NullReferenceException. Panic so the
-        // engine's catch_unwind surfaces it the same way.
+        // `SearchBitmap` with a NullReferenceException, killing the
+        // process. Rust panics into the engine's catch_unwind ->
+        // ShowMessage -> continue path (deliberate divergence).
         let Some(bytes) = &self.image_bytes else {
             panic!("IfImageCommand.EvaluateCondition: ImageToFind is null");
         };
@@ -1664,6 +1671,20 @@ mod tests {
 
         let plain = dir.join("alpha.txt").display().to_string();
         let mut c = IfFileExistsCommand { filename: plain };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        // .NET GetFiles "*.*" matches ALL files — extensionless included.
+        std::fs::write(dir.join("noext"), b"x").unwrap();
+        let pattern = format!("{}\\*.*", dir.display());
+        let mut c = IfFileExistsCommand { filename: pattern };
         let parts = base_parts(
             &commands,
             &labels,

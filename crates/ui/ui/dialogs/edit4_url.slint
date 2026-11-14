@@ -49,5 +49,11 @@ export component EditURLForm inherits EditDialogBase {
     }
     } // dlg-keys
 
+    /// BaseEditForm `ActiveControl` = btnOk (TabIndex 0).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        root.focus-ok-button();
+    }
+
     callback test-launch();
 }

@@ -877,6 +877,68 @@ export component QuestionLink inherits Rectangle {
     callback clicked();
 }
 
+/// WinForms AcceptButton/CancelButton keyboard semantics for dialogs:
+/// Enter commits (`ok`), Escape cancels (`cancel`).
+///
+/// Wrap a dialog's whole content in this scope (it must be an ancestor of
+/// the focused field for key events to reach it). `capture-key-pressed`
+/// runs before the focused item sees the key, so a focused single-line
+/// TextInput cannot swallow Return through its `accepted` callback and a
+/// multiline editor never sees Enter at all unless the dialog opts in.
+///
+/// `enter-commits` must be `false` (or bound to "no multiline editor is
+/// focused") on dialogs whose multiline text box should keep Enter for
+/// newlines — e.g. `enter-commits: !editor.input-has-focus`.
+///
+/// Escape is unconditional, matching WinForms `CancelButton` (Esc cancels
+/// even from a multiline TextBox).
+export component DialogKeyScope inherits FocusScope {
+    // No default size: percentages need a sized parent, which only exists
+    // at the use site inside a Window — set `width/height: 100%` there.
+    // The scope is the dialog "form", not a control: WinForms has no tab
+    // stop for the form itself, so exclude it from Tab traversal (it stays
+    // focusable programmatically and on click for Enter/Escape handling).
+    focus-on-tab-navigation: false;
+    in property <bool> enter-commits: true;
+    // Set by a dialog's `focus-primary()` when C# `ActiveControl` points at
+    // an editable field: the scope must not reclaim focus on open.
+    in-out property <bool> field-focus-claimed: false;
+
+    callback ok();
+    callback cancel();
+
+    capture-key-pressed(event) => {
+        if (event.text == Key.Escape) {
+            root.cancel();
+            return accept;
+        }
+        // WinForms IsDialogKey only matches bare Enter — Ctrl/Alt/Shift+Enter
+        // falls through to KeyDown (e.g. HotkeyControl rejects it as an
+        // invalid chord instead of committing the dialog).
+        if (event.text == Key.Return && root.enter-commits
+            && !event.modifiers.control && !event.modifiers.alt
+            && !event.modifiers.shift && !event.modifiers.meta) {
+            root.ok();
+            return accept;
+        }
+        reject
+    }
+
+    // Grab focus when the dialog opens so Enter/Escape work before the
+    // first click or Tab (WinForms gives the AcceptButton the initial
+    // dialog-key processing regardless of focus).
+    focus-timer := Timer {
+        interval: 1ms;
+        running: true;
+        triggered => {
+            if (!root.field-focus-claimed) {
+                root.focus();
+            }
+            focus-timer.running = false;
+        }
+    }
+}
+
 /// Base chrome shared by every Edit*Form. Each dialog .slint file declares
 /// `export component XxxForm inherits EditDialogBase`, sets `title-text`
 /// (verbatim lblTitle text, typos included) and `show-if-chrome` for IF forms,
@@ -947,95 +1009,51 @@ export component EditDialogBase inherits DialogWindow {
         clicked => { root.help(); }
     }
 
-    btnOk := DlgButton {
-        x: 336px;
-        y: 340px;
-        width: 75px;
-        height: 23px;
-        text: "OK";
-        clicked => { root.ok(); }
+    // OK/Cancel/Test live outside the subclass's own DialogKeyScope, so
+    // they get a dedicated scope: Enter commits and Escape cancels while
+    // one of them holds focus (C# AcceptButton/CancelButton fire
+    // regardless of which control is focused). `field-focus-claimed`
+    // stays true so this scope never steals focus on open — initial
+    // focus belongs to the dialog's `focus-primary()`.
+    btn-keys := DialogKeyScope {
+        field-focus-claimed: true;
+        ok => { root.ok(); }
+        cancel => { root.cancel(); }
+
+        btnOk := DlgButton {
+            x: 336px;
+            y: 340px;
+            width: 75px;
+            height: 23px;
+            text: "OK";
+            clicked => { root.ok(); }
+        }
+
+        btnCancel := DlgButton {
+            x: 417px;
+            y: 340px;
+            width: 75px;
+            height: 23px;
+            text: "Cancel";
+            clicked => { root.cancel(); }
+        }
+
+        if root.show-if-chrome : btnTest := DlgButton {
+            x: 12px;
+            y: 340px;
+            width: 134px;
+            height: 23px;
+            text: "Test the IF statement...";
+            clicked => { root.test(); }
+        }
     }
 
-    btnCancel := DlgButton {
-        x: 417px;
-        y: 340px;
-        width: 75px;
-        height: 23px;
-        text: "Cancel";
-        clicked => { root.cancel(); }
-    }
-
-    if root.show-if-chrome : btnTest := DlgButton {
-        x: 12px;
-        y: 340px;
-        width: 134px;
-        height: 23px;
-        text: "Test the IF statement...";
-        clicked => { root.test(); }
+    /// `Control.Focus()` on btnOk — dialogs whose C# `ActiveControl` is
+    /// the OK button call this from their `focus-primary()`.
+    public function focus-ok-button() {
+        btnOk.focus-control();
     }
 
     @children
-}
-
-/// WinForms AcceptButton/CancelButton keyboard semantics for dialogs:
-/// Enter commits (`ok`), Escape cancels (`cancel`).
-///
-/// Wrap a dialog's whole content in this scope (it must be an ancestor of
-/// the focused field for key events to reach it). `capture-key-pressed`
-/// runs before the focused item sees the key, so a focused single-line
-/// TextInput cannot swallow Return through its `accepted` callback and a
-/// multiline editor never sees Enter at all unless the dialog opts in.
-///
-/// `enter-commits` must be `false` (or bound to "no multiline editor is
-/// focused") on dialogs whose multiline text box should keep Enter for
-/// newlines — e.g. `enter-commits: !editor.input-has-focus`.
-///
-/// Escape is unconditional, matching WinForms `CancelButton` (Esc cancels
-/// even from a multiline TextBox).
-export component DialogKeyScope inherits FocusScope {
-    // No default size: percentages need a sized parent, which only exists
-    // at the use site inside a Window — set `width/height: 100%` there.
-    // The scope is the dialog "form", not a control: WinForms has no tab
-    // stop for the form itself, so exclude it from Tab traversal (it stays
-    // focusable programmatically and on click for Enter/Escape handling).
-    focus-on-tab-navigation: false;
-    in property <bool> enter-commits: true;
-    // Set by a dialog's `focus-primary()` when C# `ActiveControl` points at
-    // an editable field: the scope must not reclaim focus on open.
-    in-out property <bool> field-focus-claimed: false;
-
-    callback ok();
-    callback cancel();
-
-    capture-key-pressed(event) => {
-        if (event.text == Key.Escape) {
-            root.cancel();
-            return accept;
-        }
-        // WinForms IsDialogKey only matches bare Enter — Ctrl/Alt/Shift+Enter
-        // falls through to KeyDown (e.g. HotkeyControl rejects it as an
-        // invalid chord instead of committing the dialog).
-        if (event.text == Key.Return && root.enter-commits
-            && !event.modifiers.control && !event.modifiers.alt
-            && !event.modifiers.shift && !event.modifiers.meta) {
-            root.ok();
-            return accept;
-        }
-        reject
-    }
-
-    // Grab focus when the dialog opens so Enter/Escape work before the
-    // first click or Tab (WinForms gives the AcceptButton the initial
-    // dialog-key processing regardless of focus).
-    focus-timer := Timer {
-        interval: 1ms;
-        running: true;
-        triggered => {
-            if (!root.field-focus-claimed) {
-                root.focus();
-            }
-            focus-timer.running = false;
-        }
-    }
 }
 

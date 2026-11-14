@@ -1028,7 +1028,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // `_bAutoPlayAlreadyLaunched` is one-shot: `frmPlay_PlaybackFinished`
         // resets it, so only the FIRST finished playback can autoclose.
         let autoplay_pending = Cell::new(autoplay_launched);
-        let mut last_handled_result: Option<(usize, usize, ui::record_play::PlayMode)> = None;
+        let mut last_handled_result: Option<(isize, usize, ui::record_play::PlayMode)> = None;
         let mut window_visible: Option<bool> = None;
         let mut hide_ticks = 0u32;
         let mut strip_hide_ticks = 0u32;

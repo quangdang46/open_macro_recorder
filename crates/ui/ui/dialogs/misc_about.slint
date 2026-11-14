@@ -84,7 +84,7 @@ export component AboutForm inherits DialogWindow {
     }
 
     // btnOK (291,164,75x23) — AcceptButton+CancelButton.
-    DlgButton {
+    btn-ok := DlgButton {
         x: 291px;
         y: 164px;
         width: 75px;
@@ -93,4 +93,10 @@ export component AboutForm inherits DialogWindow {
         clicked => { root.ok(); }
     }
     } // dlg-keys
+
+    /// `AboutForm` leaves `ActiveControl` on btnOK.
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        btn-ok.focus-control();
+    }
 }

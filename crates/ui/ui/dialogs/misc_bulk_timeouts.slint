@@ -54,7 +54,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         text: "Milliseconds:";
         color: #000000;
     }
-    WinSpinInt {
+    ntb-ms := WinSpinInt {
         x: 85px;
         y: 55px;
         width: 120px;
@@ -109,4 +109,10 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         clicked => { root.cancel(); }
     }
     } // dlg-keys
+
+    /// `ActiveControl` = ntbMilliseconds.
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        ntb-ms.focus-input();
+    }
 }

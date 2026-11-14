@@ -238,9 +238,10 @@ impl MacroCommand for ExitLoopCommand {
         match end {
             Some(i) => {
                 // C# `RepeatersStack.Pop()` throws InvalidOperationException
-                // on an empty stack — the engine catch reports it via
-                // ShowMessage and the jump is lost. Panic routes through the
-                // same catch_unwind error path.
+                // on an empty stack — an unhandled worker exception that
+                // kills the process (PlaybackForm has no try/catch).
+                // Rust deliberately survives: the panic routes through the
+                // engine's catch_unwind -> ShowMessage -> continue path.
                 if ctx.repeaters.is_empty() {
                     panic!("Stack empty.");
                 }

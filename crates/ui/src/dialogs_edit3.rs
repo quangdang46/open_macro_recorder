@@ -2049,6 +2049,8 @@ pub fn open_edit_if_image(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // BaseEditIfForm leaves `ActiveControl` on btnOk.
+    form.invoke_focus_primary();
     Ok(())
 }
 

@@ -2030,6 +2030,8 @@ pub fn open_edit_shutdown(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // BaseEditForm leaves `ActiveControl` on btnOk.
+    form.invoke_focus_primary();
     Ok(())
 }
 
@@ -2106,6 +2108,8 @@ pub fn open_edit_url(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // BaseEditForm leaves `ActiveControl` on btnOk.
+    form.invoke_focus_primary();
     Ok(())
 }
 

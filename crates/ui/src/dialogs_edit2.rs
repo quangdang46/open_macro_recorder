@@ -1474,6 +1474,8 @@ pub fn open_edit_switch_to_window(
     }
     let _ = hooks;
     crate::dialog_shell::show_centered(&form)?;
+    // BaseEditForm leaves `ActiveControl` on btnOk.
+    form.invoke_focus_primary();
     Ok(Some(form))
 }
 
@@ -1575,6 +1577,8 @@ pub fn open_edit_move_wnd(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // BaseEditForm leaves `ActiveControl` on btnOk.
+    form.invoke_focus_primary();
     Ok(Some(form))
 }
 

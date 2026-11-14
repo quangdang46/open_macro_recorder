@@ -2059,7 +2059,7 @@ impl AppState {
     /// step-by-step) and reports a deferred `PlayThenRecord` start.
     pub fn playback_finished(
         &mut self,
-        last_played: usize,
+        last_played: isize,
         start_index: usize,
         is_current: bool,
     ) -> PlaybackFinished {

@@ -228,14 +228,17 @@ pub fn playback_strip_origin(
 pub fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSScreen;
-    // `mainScreen` is main-thread-only; callers run on the UI thread.
+    // `screens[0]` is the primary display (the menu-bar screen) —
+    // `NSScreen::mainScreen` would return the ACTIVE screen instead,
+    // which diverges from C# `Screen.PrimaryScreen` on multi-monitor
+    // setups. `screens` is main-thread-only; callers run on the UI
+    // thread.
     let mtm = MainThreadMarker::new()?;
-    let screen = NSScreen::mainScreen(mtm)?;
+    let screen = NSScreen::screens(mtm).firstObject()?;
     let visible = screen.visibleFrame();
     let frame = screen.frame();
     // Cocoa screen coordinates are bottom-left origin; flip Y using the
-    // main screen's full height (primary display, like C#
-    // `Screen.PrimaryScreen`).
+    // primary screen's full height (like C# `Screen.PrimaryScreen`).
     let top = frame.size.height - visible.origin.y - visible.size.height;
     Some((
         visible.origin.x as i32,

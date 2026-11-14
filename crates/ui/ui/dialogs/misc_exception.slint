@@ -42,7 +42,7 @@ export component ExceptionForm inherits DialogWindow {
         color: #000000;
     }
     // txException read-only multiline (12,34,619x258).
-    DlgEdit {
+    tx-exception := DlgEdit {
         x: 12px;
         y: 34px;
         width: 619px;
@@ -71,4 +71,11 @@ export component ExceptionForm inherits DialogWindow {
         clicked => { root.closed(); }
     }
     } // dlg-keys
+
+    /// ExceptionForm.cs TabIndex 0 = txException (read-only is fine —
+    /// C# focuses it too).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        tx-exception.focus-input();
+    }
 }

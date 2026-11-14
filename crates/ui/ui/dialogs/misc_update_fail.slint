@@ -61,7 +61,7 @@ export component UpdateFailForm inherits DialogWindow {
     // rbDismiss=4) — Slint tabs in declaration order. Positions:
     // rbCheckPricing (125,100,150x17); rbEnterSerial (125,193,172x17);
     // rbDismiss (125,134,339x43).
-    WinRadioML {
+    rb-check-pricing := WinRadioML {
         x: 125px;
         y: 100px;
         width: 150px;
@@ -151,4 +151,10 @@ export component UpdateFailForm inherits DialogWindow {
         wrap: word-wrap;
     }
     } // dlg-keys
+
+    /// UpdateFailForm `ActiveControl` = rbCheckPricing (first radio).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        rb-check-pricing.focus-control();
+    }
 }
