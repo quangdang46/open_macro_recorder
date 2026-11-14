@@ -401,10 +401,11 @@ export component CommandList inherits Rectangle {
     }
 
     // --------------------- vertical scrollbar ---------------------------
-    // WinForms ListView scrollbar: 17px-wide track with up/down arrow
-    // buttons (~17px each) and a draggable thumb between them; clicking
-    // the track pages. Thumb shown only when content overflows.
-    if root.content-h > root.view-h : scroll-track := Rectangle {
+    // WinForms ListView ScrollBars defaults to Both and listCommands never
+    // overrides it — the bar is ALWAYS rendered, disabled (grayed, inert)
+    // when the content fits, exactly like the themed control.
+    private property <bool> scroll-enabled: root.content-h > root.view-h;
+    scroll-track := Rectangle {
         x: root.list-w;
         y: root.header-h;
         width: root.scroll-w;
@@ -421,7 +422,7 @@ export component CommandList inherits Rectangle {
             width: parent.width - 8px;
             height: max(root.thumb-y, 0px);
             pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down) {
+                if (ev.kind == PointerEventKind.down && root.scroll-enabled) {
                     flick.content-y = min(
                         flick.content-y + (root.view-h - root.row-h), 0px);
                 }
@@ -434,7 +435,7 @@ export component CommandList inherits Rectangle {
             height: max(root.view-h - root.arrow-h * 2
                         - root.thumb-y - root.thumb-h, 0px);
             pointer-event(ev) => {
-                if (ev.kind == PointerEventKind.down) {
+                if (ev.kind == PointerEventKind.down && root.scroll-enabled) {
                     flick.content-y = max(
                         flick.content-y - (root.view-h - root.row-h),
                         -root.max-scroll);
@@ -449,8 +450,9 @@ export component CommandList inherits Rectangle {
             y: root.thumb-y + root.arrow-h;
             border-radius: 2px;
             border-width: 1px;
-            border-color: #c5c5c5;
-            background: thumb-ta.pressed || thumb-ta.has-hover
+            border-color: root.scroll-enabled ? #c5c5c5 : #dcdcdc;
+            background: !root.scroll-enabled ? #e4e4e4
+                : thumb-ta.pressed || thumb-ta.has-hover
                 ? #b8b8b8 : #d4d4d4;
 
             thumb-ta := TouchArea {
@@ -459,6 +461,7 @@ export component CommandList inherits Rectangle {
                 width: parent.width - 7px;
                 height: 100%;
                 pointer-event(ev) => {
+                    if (!root.scroll-enabled) { return; }
                     if (ev.kind == PointerEventKind.down) {
                         root.drag-start-y = thumb-ta.mouse-y;
                         root.drag-start-scroll = -flick.content-y;
@@ -482,7 +485,7 @@ export component CommandList inherits Rectangle {
             y: 0px;
             width: parent.width;
             height: root.arrow-h;
-            background: up-ta.has-hover ? #dcdcdc : #f0f0f0;
+            background: root.scroll-enabled && up-ta.has-hover ? #dcdcdc : #f0f0f0;
             border-width: 0px;
             border-color: transparent;
 
@@ -490,7 +493,7 @@ export component CommandList inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 text: "▲";
-                color: #404040;
+                color: root.scroll-enabled ? #404040 : #a0a0a0;
                 font-size: 8px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -498,7 +501,9 @@ export component CommandList inherits Rectangle {
             up-ta := TouchArea {
                 width: parent.width - 8px;
                 clicked => {
-                    flick.content-y = min(flick.content-y + root.row-h, 0px);
+                    if (root.scroll-enabled) {
+                        flick.content-y = min(flick.content-y + root.row-h, 0px);
+                    }
                 }
             }
         }
@@ -507,13 +512,13 @@ export component CommandList inherits Rectangle {
             y: parent.height - root.arrow-h;
             width: parent.width;
             height: root.arrow-h;
-            background: down-ta.has-hover ? #dcdcdc : #f0f0f0;
+            background: root.scroll-enabled && down-ta.has-hover ? #dcdcdc : #f0f0f0;
 
             Text {
                 width: 100%;
                 height: 100%;
                 text: "▼";
-                color: #404040;
+                color: root.scroll-enabled ? #404040 : #a0a0a0;
                 font-size: 8px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -521,8 +526,10 @@ export component CommandList inherits Rectangle {
             down-ta := TouchArea {
                 width: parent.width - 8px;
                 clicked => {
-                    flick.content-y = max(flick.content-y - root.row-h,
-                                          -root.max-scroll);
+                    if (root.scroll-enabled) {
+                        flick.content-y = max(flick.content-y - root.row-h,
+                                              -root.max-scroll);
+                    }
                 }
             }
         }
