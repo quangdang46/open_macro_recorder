@@ -443,6 +443,117 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             }
         });
     }
+    {
+        let weak_cap = window.as_weak();
+        window.on_caption_drag_begin(move || {
+            // Slint's WindowMoveArea threshold never fires under winit on
+            // macOS, so the .slint side calls this on the first
+            // move-while-pressed. Handoff to AppKit's own window drag —
+            // the same call winit's `drag_window()` makes — using the
+            // event currently being dispatched.
+            #[cfg(target_os = "macos")]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                let Some(w) = weak_cap.upgrade() else { return };
+                let win = w.window();
+                let handle = win.window_handle();
+                let Ok(rwh) = handle.window_handle() else { return };
+                let RawWindowHandle::AppKit(appkit) = rwh.as_raw() else { return };
+                unsafe {
+                    let view =
+                        &*(appkit.ns_view.as_ptr() as *const objc2_app_kit::NSView);
+                    let Some(ns_window) = view.window() else { return };
+                    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+                    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+                    if let Some(ev) = app.currentEvent() {
+                        ns_window.performWindowDragWithEvent(&ev);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = &weak_cap;
+        });
+    }
+    // Borderless edge/corner resize: winit's drag_resize_window is
+    // NotSupported on macOS, so the .slint zones report drags here and we
+    // apply the frame math from NSEvent.mouseLocation (screen points,
+    // bottom-left origin -> converted to top-left px via the primary
+    // screen height and the window scale factor).
+    window.set_native_resize_zones(cfg!(target_os = "macos"));
+    {
+        let weak_cap = window.as_weak();
+        let resize_drag = Rc::new(std::cell::RefCell::new(
+            None::<(f64, f64, slint::PhysicalPosition, slint::PhysicalSize)>,
+        ));
+        window.on_resize_event(move |dir: i32, phase: i32| {
+            #[cfg(target_os = "macos")]
+            {
+                use objc2::MainThreadMarker;
+                use objc2_app_kit::{NSEvent, NSScreen};
+                let Some(w) = weak_cap.upgrade() else { return };
+                let win = w.window();
+                let Some(mtm) = MainThreadMarker::new() else { return };
+                let scale = f64::from(win.scale_factor());
+                let mouse = unsafe { NSEvent::mouseLocation() };
+                let screen_h = NSScreen::screens(mtm)
+                    .firstObject()
+                    .map(|s| f64::from(s.frame().size.height))
+                    .unwrap_or(0.0);
+                // Top-left origin, physical px — same space as
+                // PhysicalPosition/PhysicalSize.
+                let mx = f64::from(mouse.x) * scale;
+                let my = (screen_h - f64::from(mouse.y)) * scale;
+                if phase == 0 {
+                    *resize_drag.borrow_mut() =
+                        Some((mx, my, win.position(), win.size()));
+                    return;
+                }
+                let Some((sx, sy, start_pos, start_size)) = *resize_drag.borrow()
+                else {
+                    return;
+                };
+                if phase == 2 {
+                    resize_drag.borrow_mut().take();
+                    return;
+                }
+                let dx = mx - sx;
+                let dy = my - sy;
+                // C# MinimumSize 1114x848 (main_window.slint min-*).
+                const MIN_W: u32 = 1114;
+                const MIN_H: u32 = 848;
+                let mut pos = start_pos;
+                let mut size = start_size;
+                if dir & 8 != 0 {
+                    size.width = start_size.width.saturating_add_signed(dx as i32);
+                }
+                if dir & 4 != 0 {
+                    let right = start_pos.x + start_size.width as i32;
+                    size.width = (right - (start_pos.x + dx as i32)).max(0) as u32;
+                    pos.x = right - size.width as i32;
+                }
+                if dir & 2 != 0 {
+                    size.height = start_size.height.saturating_add_signed(dy as i32);
+                }
+                if dir & 1 != 0 {
+                    let bottom = start_pos.y + start_size.height as i32;
+                    size.height = (bottom - (start_pos.y + dy as i32)).max(0) as u32;
+                    pos.y = bottom - size.height as i32;
+                }
+                size.width = size.width.max(MIN_W);
+                size.height = size.height.max(MIN_H);
+                if dir & 4 != 0 {
+                    pos.x = start_pos.x + start_size.width as i32 - size.width as i32;
+                }
+                if dir & 1 != 0 {
+                    pos.y = start_pos.y + start_size.height as i32 - size.height as i32;
+                }
+                win.set_size(slint::WindowSize::Physical(size));
+                win.set_position(pos);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (&weak_cap, dir, phase, &resize_drag);
+        });
+    }
 
     // Startup gate — C# `Program.Main` shows `TrialForm` before
     // `MainForm` while unlicensed (only "Evaluate" continues; any other
