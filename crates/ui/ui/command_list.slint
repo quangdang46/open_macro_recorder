@@ -176,12 +176,12 @@ export component CommandList inherits Rectangle {
             background: #d0d0d0;
         }
 
-        // Header bottom edge — same tone as the row gridlines (#f3f3f3).
+        // Header bottom edge — same tone as the row gridlines (#f0f0f0).
         Rectangle {
             y: parent.height - 1px;
             width: parent.width;
             height: 1px;
-            background: #f3f3f3;
+            background: #f0f0f0;
         }
     }
 
@@ -208,13 +208,13 @@ export component CommandList inherits Rectangle {
                 x: k * root.col-w;
                 width: 1px;
                 height: parent.height;
-                background: #f3f3f3;
+                background: #f0f0f0;
             }
             Rectangle {
                 y: parent.height - 1px;
                 width: parent.width;
                 height: 1px;
-                background: #f3f3f3;
+                background: #f0f0f0;
             }
 
             // Column 0: 16x16 icon + CommandName. C# ListViewItem.IndentCount
