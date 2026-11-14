@@ -39,20 +39,15 @@ export component TrialForm inherits DialogWindow {
     // Caption close X — C# `ShowDialog() != OK` -> `Application.Exit`.
     callback closed();
 
-    // C# has no AcceptButton/CancelButton, but btnEvaluate is TabIndex 0
-    // with DialogResult.OK — Enter on the default-focused button
-    // evaluates; Escape is a no-op (no CancelButton). Gate on
-    // `evaluate-enabled` like the disabled-button case.
+    // C# TrialForm sets no AcceptButton/CancelButton — bare Enter is a
+    // complete no-op (a focused button answers Space, not Enter). Only
+    // clicking Evaluate (DialogResult.OK) or the X closes; Escape is a
+    // no-op too. dlg-keys exists solely for focus/Tab traversal.
     dlg-keys := DialogKeyScope {
         x: 0px;
         y: 0px;
         width: 100%;
         height: parent.height;
-        ok => {
-            if (root.evaluate-enabled) {
-                root.evaluate();
-            }
-        }
 
     // lblTitle (15,9) — hidden when an expired caption is shown.
     Text {

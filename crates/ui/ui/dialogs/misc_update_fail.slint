@@ -103,8 +103,9 @@ export component UpdateFailForm inherits DialogWindow {
             x: 6px;
             y: 22px;
             text: "Username:";
-            // WinForms Label.Enabled=false has no visual effect — stays black.
-            color: #000000;
+            // grpSerial.Enabled=false until "Enter a new serial" —
+            // WinForms disabled Label renders GrayText.
+            color: root.choice == 2 ? #000000 : #6d6d6d;
         }
         DlgEdit {
             x: 70px;
@@ -118,8 +119,7 @@ export component UpdateFailForm inherits DialogWindow {
             x: 6px;
             y: 49px;
             text: "Serial:";
-            // WinForms Label.Enabled=false has no visual effect — stays black.
-            color: #000000;
+            color: root.choice == 2 ? #000000 : #6d6d6d;
         }
         DlgEdit {
             x: 70px;

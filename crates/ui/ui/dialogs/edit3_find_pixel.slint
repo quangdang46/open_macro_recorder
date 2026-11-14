@@ -121,8 +121,9 @@ export component EditFindPixelForm inherits EditDialogBase {
             x: 6px;
             y: 16px;
             text: "Top:";
-            // WinForms Label.Enabled=false has no visual effect — stays black.
-            color: #000000;
+            // C# grpRect.Enabled = cbRectangle.Checked disables these
+            // Labels too — disabled Label renders GrayText, not black.
+            color: root.search-rect ? #000000 : #6d6d6d;
         }
         top-edit := WinSpinInt {
             x: 55px;
@@ -137,8 +138,9 @@ export component EditFindPixelForm inherits EditDialogBase {
             x: 113px;
             y: 16px;
             text: "Left:";
-            // WinForms Label.Enabled=false has no visual effect — stays black.
-            color: #000000;
+            // C# grpRect.Enabled = cbRectangle.Checked disables these
+            // Labels too — disabled Label renders GrayText, not black.
+            color: root.search-rect ? #000000 : #6d6d6d;
         }
         left-edit := WinSpinInt {
             x: 154px;
@@ -153,8 +155,9 @@ export component EditFindPixelForm inherits EditDialogBase {
             x: 6px;
             y: 42px;
             text: "Bottom:";
-            // WinForms Label.Enabled=false has no visual effect — stays black.
-            color: #000000;
+            // C# grpRect.Enabled = cbRectangle.Checked disables these
+            // Labels too — disabled Label renders GrayText, not black.
+            color: root.search-rect ? #000000 : #6d6d6d;
         }
         bottom-edit := WinSpinInt {
             x: 55px;
@@ -169,8 +172,9 @@ export component EditFindPixelForm inherits EditDialogBase {
             x: 113px;
             y: 42px;
             text: "Right:";
-            // WinForms Label.Enabled=false has no visual effect — stays black.
-            color: #000000;
+            // C# grpRect.Enabled = cbRectangle.Checked disables these
+            // Labels too — disabled Label renders GrayText, not black.
+            color: root.search-rect ? #000000 : #6d6d6d;
         }
         right-edit := WinSpinInt {
             x: 154px;

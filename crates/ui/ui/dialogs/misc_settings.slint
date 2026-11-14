@@ -283,12 +283,14 @@ export component SettingsForm inherits DialogWindow {
         background: #f0f0f0;
         clip: true;
 
+        // Declaration order = WinForms Tab order: cbEnableMouseRec (TI 0),
+        // cbEnableKeyboardRecording (TI 6), cbSpyMode (TI 7).
         WinCheckBox {
             x: 20px;
-            y: 14px;
+            y: 75px;
             width: 200px;
-            text: "Hide the topmost \"recording\" bar";
-            checked <=> root.spy-mode;
+            text: "Record mouse";
+            checked <=> root.enable-mouse-rec;
         }
         WinCheckBox {
             x: 20px;
@@ -299,10 +301,10 @@ export component SettingsForm inherits DialogWindow {
         }
         WinCheckBox {
             x: 20px;
-            y: 75px;
+            y: 14px;
             width: 200px;
-            text: "Record mouse";
-            checked <=> root.enable-mouse-rec;
+            text: "Hide the topmost \"recording\" bar";
+            checked <=> root.spy-mode;
         }
 
         // grpMouse "Mouse recording" (130,77,331x215), enabled by cbEnableMouseRec.
@@ -314,8 +316,40 @@ export component SettingsForm inherits DialogWindow {
             title: "Mouse recording";
             opacity: root.enable-mouse-rec ? 1.0 : 0.55;
 
+            // WinForms Tab order inside grpMouse: cbRecordMouseRelativeCoords
+            // (TI 9) precedes the radio buttons (TI 10/11) and cbInvertedMouse
+            // (TI 12); grpAdvanced itself is TI 13, so its children
+            // (cbRecordOffsets TI 11, lnkSmartRec TI 12, scoped inside the
+            // group) tab last. Slint tabs in declaration order, so the
+            // "Advanced" box is declared first holding only the
+            // relative-coords check box; the offsets check box and the link
+            // are declared as grpMouse siblings below (coords translated by
+            // the group's 35,114 offset) — they still paint inside the box.
+
+            // grpAdvanced "Advanced" (35,114,254x95).
+            GroupBoxPanel {
+                x: 35px;
+                y: 114px;
+                width: 254px;
+                height: 95px;
+                title: "Advanced";
+                opacity: root.enable-mouse-rec ? 1.0 : 0.55;
+
+                WinCheckBox {
+                    x: 9px;
+                    y: 19px;
+                    width: 229px;
+                    height: 30px;
+                    text: "Record window-relative mouse coordinates\n(\"SMART-Rec\")";
+                    checked <=> root.record-mouse-relative-coords;
+                    enabled: root.enable-mouse-rec;
+                }
+            }
+
             // rbNoRecMouse (42,19,~219x30) / rbRecMouse (42,55,~221x30),
             // 2-line captions; record-mouse-moves == rbRecMouse.Checked.
+            // WinForms collapses the pair to one tab stop; keep them
+            // adjacent in declaration order.
             WinRadioML {
                 x: 42px;
                 y: 19px;
@@ -345,41 +379,26 @@ export component SettingsForm inherits DialogWindow {
                 enabled: root.enable-mouse-rec;
             }
 
-            // grpAdvanced "Advanced" (35,114,254x95).
-            GroupBoxPanel {
-                x: 35px;
-                y: 114px;
-                width: 254px;
-                height: 95px;
-                title: "Advanced";
-                opacity: root.enable-mouse-rec ? 1.0 : 0.55;
-
-                WinCheckBox {
-                    x: 9px;
-                    y: 19px;
-                    width: 229px;
-                    height: 30px;
-                    text: "Record window-relative mouse coordinates\n(\"SMART-Rec\")";
-                    checked <=> root.record-mouse-relative-coords;
-                    enabled: root.enable-mouse-rec;
-                }
-                WinCheckBox {
-                    x: 9px;
-                    y: 55px;
-                    width: 228px;
-                    height: 30px;
-                    text: "Record offsets to previous mouse positions\ninstead of recording coordinates";
-                    checked <=> root.record-mouse-offsets;
-                    enabled: root.enable-mouse-rec;
-                }
-                WinLink {
-                    x: 174px;
-                    y: 32px;
-                    width: 60px;
-                    text: "more info...";
-                    enabled: root.enable-mouse-rec;
-                    clicked-link => { root.smart-rec-info(); }
-                }
+            // grpAdvanced's remaining designer children, re-declared in
+            // grpMouse space (designer coords + 35,114) so their tab order
+            // lands after cbInvertedMouse. They paint above the group box
+            // because they are declared later.
+            WinCheckBox {
+                x: 44px;
+                y: 169px;
+                width: 229px;
+                height: 30px;
+                text: "Record offsets to previous mouse positions\ninstead of recording coordinates";
+                checked <=> root.record-mouse-offsets;
+                enabled: root.enable-mouse-rec;
+            }
+            WinLink {
+                x: 209px;
+                y: 146px;
+                width: 60px;
+                text: "more info...";
+                enabled: root.enable-mouse-rec;
+                clicked-link => { root.smart-rec-info(); }
             }
         }
     }
@@ -394,6 +413,34 @@ export component SettingsForm inherits DialogWindow {
         background: #f0f0f0;
         clip: true;
 
+        // Declaration order = WinForms Tab order: cbHidePlayWnd (TI 11),
+        // cbBlockKeyboard (TI 12), cbPauseOnMouse (TI 13), then groupBox2
+        // (TI 14) children cbPlaybackIgnoreTimeouts (TI 5) and trackBar1
+        // (TI 6), then groupBox3 (TI 15) child tbNumberOfPlaybacks (TI 8)
+        // and cbDontRestorePosition (TI 16, a page-level control here).
+        WinCheckBox {
+            x: 28px;
+            y: 194px;
+            width: 260px;
+            text: "Hide the topmost \"playing...\" bar";
+            checked <=> root.hide-play-wnd;
+        }
+        WinCheckBox {
+            x: 28px;
+            y: 217px;
+            width: 260px;
+            text: "Block keyboard/mouse input during playback";
+            checked <=> root.block-keyboard;
+        }
+        WinCheckBox {
+            x: 28px;
+            y: 240px;
+            width: 260px;
+            text: "Pause playback when a user moves the mouse";
+            checked <=> root.pause-on-mouse;
+            enabled: !root.block-keyboard;
+        }
+
         // groupBox2 "Playback speed" (28,6,409x97).
         GroupBoxPanel {
             x: 28px;
@@ -401,6 +448,14 @@ export component SettingsForm inherits DialogWindow {
             width: 409px;
             height: 97px;
             title: "Playback speed";
+
+            WinCheckBox {
+                x: 65px;
+                y: 68px;
+                width: 320px;
+                text: "Ignore timeouts entirely (superfast, but NOT recommended)";
+                checked <=> root.playback-ignore-timeouts;
+            }
 
             // trackBar1 TransparentTrackBar (119,16,156x45) horizontal,
             // Min=1 Max=9 Value=1, ticks at every value (TickFrequency=1,
@@ -419,29 +474,20 @@ export component SettingsForm inherits DialogWindow {
                 x: 116px;
                 y: 51px;
                 text: "Slow";
-                // WinForms Label.Enabled=false has no visual effect — stays black.
-                color: #000000;
+                // C# grays the speed labels while "Ignore timeouts" is on.
+                color: root.playback-ignore-timeouts ? #6d6d6d : #000000;
             }
             Text {
                 x: 176px;
                 y: 51px;
                 text: "Normal";
-                // WinForms Label.Enabled=false has no visual effect — stays black.
-                color: #000000;
+                color: root.playback-ignore-timeouts ? #6d6d6d : #000000;
             }
             Text {
                 x: 248px;
                 y: 51px;
                 text: "Fast";
-                // WinForms Label.Enabled=false has no visual effect — stays black.
-                color: #000000;
-            }
-            WinCheckBox {
-                x: 65px;
-                y: 68px;
-                width: 320px;
-                text: "Ignore timeouts entirely (superfast, but NOT recommended)";
-                checked <=> root.playback-ignore-timeouts;
+                color: root.playback-ignore-timeouts ? #6d6d6d : #000000;
             }
         }
 
@@ -483,28 +529,6 @@ export component SettingsForm inherits DialogWindow {
             }
         }
 
-        WinCheckBox {
-            x: 28px;
-            y: 194px;
-            width: 260px;
-            text: "Hide the topmost \"playing...\" bar";
-            checked <=> root.hide-play-wnd;
-        }
-        WinCheckBox {
-            x: 28px;
-            y: 217px;
-            width: 260px;
-            text: "Block keyboard/mouse input during playback";
-            checked <=> root.block-keyboard;
-        }
-        WinCheckBox {
-            x: 28px;
-            y: 240px;
-            width: 260px;
-            text: "Pause playback when a user moves the mouse";
-            checked <=> root.pause-on-mouse;
-            enabled: !root.block-keyboard;
-        }
         WinCheckBox {
             x: 28px;
             y: 262px;
@@ -565,20 +589,6 @@ export component SettingsForm inherits DialogWindow {
         }
         Text {
             x: 42px;
-            y: 130px;
-            text: "Step-by-step playback";
-            color: #000000;
-        }
-        HotkeyControl {
-            x: 218px;
-            y: 127px;
-            width: 172px;
-            height: 20px;
-            vk-code <=> root.hk-step-by-step-vk;
-            modifier-flags <=> root.hk-step-by-step-mods;
-        }
-        Text {
-            x: 42px;
             y: 189px;
             text: "Start / Pause / Resume recording:";
             color: #000000;
@@ -604,6 +614,22 @@ export component SettingsForm inherits DialogWindow {
             height: 20px;
             vk-code <=> root.hk-abort-rec-vk;
             modifier-flags <=> root.hk-abort-rec-mods;
+        }
+        // Declared last to match WinForms TabIndex (hkStepByStep TI 9 tabs
+        // after hkAbortRec TI 5 even though it sits higher on the page).
+        Text {
+            x: 42px;
+            y: 130px;
+            text: "Step-by-step playback";
+            color: #000000;
+        }
+        HotkeyControl {
+            x: 218px;
+            y: 127px;
+            width: 172px;
+            height: 20px;
+            vk-code <=> root.hk-step-by-step-vk;
+            modifier-flags <=> root.hk-step-by-step-mods;
         }
     }
 

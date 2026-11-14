@@ -110,9 +110,11 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
     }
     } // dlg-keys
 
-    /// `ActiveControl` = ntbMilliseconds.
+    /// `ActiveControl` = ntbMilliseconds; `BulkEditTimeoutsForm_Load`
+    /// also does `ntbMilliseconds.Select(0, len)` — select-all on open.
     public function focus-primary() {
         dlg-keys.field-focus-claimed = true;
         ntb-ms.focus-input();
+        ntb-ms.select-all-input();
     }
 }

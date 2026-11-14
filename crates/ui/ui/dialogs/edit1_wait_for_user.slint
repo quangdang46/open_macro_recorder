@@ -64,8 +64,9 @@ export component EditWaitForUserForm inherits EditDialogBase {
             x: 22px;
             y: 86px;
             text: "Keyboard shortcut to wait for:";
-            // WinForms Label.Enabled=false has no visual effect — stays black.
-            color: #000000;
+            // C# lblHotkey.Enabled = !rbWaitForAny.Checked — disabled
+            // Label renders GrayText, not black.
+            color: root.wait-index == 1 ? #000000 : #6d6d6d;
         }
 
         // hkWait HotkeyControl @173,83 160x20 (Text "None" default)
