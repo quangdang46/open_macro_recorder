@@ -22,8 +22,9 @@ const SET_CLIPBOARD_POLL: Duration = Duration::from_millis(10);
 /// Opaque clipboard snapshot — port of the `object` returned by
 /// `ClipboardHelper.Snapshot()`. `Formats` wraps whatever
 /// `PlatformHost::clipboard_snapshot_formats` produced (the Windows backend
-/// already skips the GDI-handle formats CF_BITMAP/CF_METAFILEPICT/CF_PALETTE/
-/// CF_ENHMETAFILE, WindowsBackend.cs:388-390); `Text` is the text-only
+/// skips the GDI-handle formats CF_BITMAP/CF_METAFILEPICT/CF_PALETTE/
+/// CF_ENHMETAFILE — C# enumerates them but their handle payloads can't
+/// round-trip through HGLOBAL anyway); `Text` is the text-only
 /// fallback used when all-formats snapshots are unsupported.
 pub enum ClipboardSnapshot {
     Formats(Box<dyn Any + Send>),

@@ -534,8 +534,7 @@ impl Shared {
 
         // lastCmdPlayed = _currCmdNumber - ImportedCommandsCounter.
         // (C# int math can go negative when playback ends inside an
-        // inlined PLAY MACRO region before its imported count; the port
-        // saturates at 0 — documented residual, usize plumbing.)
+        // inlined PLAY MACRO region before its imported count.)
         let imported = self
             .loaded_lock()
             .as_ref()

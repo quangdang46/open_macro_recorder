@@ -659,7 +659,7 @@ impl MacroCommand for FindImageCommand {
         let region = image_search_region(self.foreground_window_only, self.search_region, ctx.host);
         let small = decode_to_rgb24(bytes)?;
         let cap = capture_with_cursor_park(region, ctx.host)?;
-        if let Some(found) = search_bitmap(&small, &cap, self.similarity) {
+        if let Some(found) = search_bitmap(&small, &cap, self.similarity, Some(&*ctx.playback)) {
             set_cursor_to_match(found, region, ctx.host);
         }
         None

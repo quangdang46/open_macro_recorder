@@ -204,6 +204,7 @@ pub fn search_bitmap(
     needle: &impl Rgb24Data,
     haystack: &impl Rgb24Data,
     similarity: i32,
+    playback: Option<&dyn crate::host::PlaybackHost>,
 ) -> Option<Rect> {
     let (sw, sh) = (needle.width(), needle.height());
     let (bw, bh) = (haystack.width(), haystack.height());
@@ -218,6 +219,11 @@ pub fn search_bitmap(
     let (sw_u, bw_u) = (sw as usize, bw as usize);
 
     for y in 0..=(bh - sh) {
+        // C# `FindImageCommand.SearchBitmap` checks `playbackForm.IsStopped`
+        // once per screen row and breaks — a huge scan stays abortable.
+        if playback.is_some_and(|p| p.is_stopped()) {
+            return None;
+        }
         for x in 0..=(bw - sw) {
             let mut match_found = true;
             'rows: for j in 0..sh as usize {
@@ -425,7 +431,7 @@ mod tests {
     #[test]
     fn search_bitmap_exact_match() {
         let needle = img(2, 2, vec![255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0]);
-        let found = search_bitmap(&needle, &haystack_with_block(), 0).unwrap();
+        let found = search_bitmap(&needle, &haystack_with_block(), 0, None).unwrap();
         assert_eq!(found, Rect::new(1, 2, 3, 4));
     }
 
@@ -437,21 +443,21 @@ mod tests {
         let i = ((2 * 4 + 1) * 3) as usize;
         hay.rgb24[i] = 254; // was 255 -> diff 1
         let needle = img(2, 2, vec![255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0]);
-        assert!(search_bitmap(&needle, &hay, 0).is_some());
+        assert!(search_bitmap(&needle, &hay, 0, None).is_some());
         hay.rgb24[i] = 253; // diff 2 > tol 1
-        assert!(search_bitmap(&needle, &hay, 0).is_none());
+        assert!(search_bitmap(&needle, &hay, 0, None).is_none());
         // similarity 50 -> tol 51 covers the diff.
-        assert!(search_bitmap(&needle, &hay, 50).is_some());
+        assert!(search_bitmap(&needle, &hay, 50, None).is_some());
     }
 
     #[test]
     fn search_bitmap_no_match_and_oversized_needle() {
         let needle = img(1, 1, vec![1, 2, 3]);
-        assert!(search_bitmap(&needle, &haystack_with_block(), 0).is_none());
+        assert!(search_bitmap(&needle, &haystack_with_block(), 0, None).is_none());
         let big = img(5, 5, vec![0; 5 * 5 * 3]);
-        assert!(search_bitmap(&big, &haystack_with_block(), 0).is_none());
+        assert!(search_bitmap(&big, &haystack_with_block(), 0, None).is_none());
         let empty = img(0, 0, Vec::new());
-        assert!(search_bitmap(&empty, &haystack_with_block(), 0).is_none());
+        assert!(search_bitmap(&empty, &haystack_with_block(), 0, None).is_none());
     }
 
     #[test]
@@ -466,7 +472,10 @@ mod tests {
             h.rgb24[i + 2] = 9;
         }
         let needle = img(1, 1, vec![9, 9, 9]);
-        assert_eq!(search_bitmap(&needle, &h, 0), Some(Rect::new(3, 0, 4, 1)));
+        assert_eq!(
+            search_bitmap(&needle, &h, 0, None),
+            Some(Rect::new(3, 0, 4, 1))
+        );
     }
 
     #[test]

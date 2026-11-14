@@ -738,7 +738,7 @@ impl IfImageCommand {
         let Some(cap) = capture_with_cursor_park(region, ctx.host) else {
             return self.not_found;
         };
-        let found = search_bitmap(&small, &cap, self.similarity);
+        let found = search_bitmap(&small, &cap, self.similarity, Some(&*ctx.playback));
         let flag = found.is_some();
         if flag && self.position_mouse_to_img {
             if let Some(f) = found {
@@ -865,7 +865,8 @@ impl IfImageCommand {
         let Some(cap) = capture_with_cursor_park(region, host) else {
             return self.not_found;
         };
-        let found = search_bitmap(&small, &cap, self.similarity);
+        // btnTest path: C# `playbackForm` is null here — no stop check.
+        let found = search_bitmap(&small, &cap, self.similarity, None);
         let flag = found.is_some();
         if flag && self.position_mouse_to_img {
             if let Some(f) = found {

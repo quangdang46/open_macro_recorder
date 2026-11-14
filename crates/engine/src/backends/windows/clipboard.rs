@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetOpenClipboardWindow,
+    OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GLOBAL_ALLOC_FLAGS,
@@ -20,7 +20,10 @@ const CF_UNICODETEXT: u32 = 13;
 /// used for clipboard payloads.
 const GMEM_FLAGS: u32 = 0x2002;
 /// GDI-handle clipboard formats that cannot round-trip through HGLOBAL
-/// memory — skipped by the snapshot, exactly like the C#
+/// memory — skipped by the snapshot. C# `ClipboardHelper.GetClipboard`
+/// enumerates ALL formats, but for these the "data" is a GDI handle, not
+/// an HGLOBAL, so its `GlobalSize`/`GlobalLock`/`Marshal.Copy` produces
+/// unusable bytes anyway; skipping is the practical equivalent.
 /// (`CF_BITMAP`=2, `CF_METAFILEPICT`=3, `CF_PALETTE`=9, `CF_ENHMETAFILE`=14).
 const SKIPPED_FORMATS: [u32; 4] = [2, 3, 9, 14];
 
@@ -81,9 +84,28 @@ pub fn clipboard_get_text() -> Option<String> {
     result
 }
 
+/// `ClipboardHelper.SetClipboardValue`'s contention gate — poll
+/// `GetOpenClipboardWindow()` and bail after ~1 s (20 × 50 ms) like the
+/// C# `while … Thread.Sleep(50); num > 20 → return`. Without it a
+/// clipboard held >100 ms makes the set silently fail and TYPE TEXT
+/// pastes stale/empty content.
+fn wait_for_clipboard_free() {
+    for _ in 0..20 {
+        // SAFETY: plain user32 query, no state. Error → treat as free.
+        let free = unsafe { GetOpenClipboardWindow() }
+            .map(|h| h.0.is_null())
+            .unwrap_or(true);
+        if free {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// `ClipboardSet` — EmptyClipboard + SetClipboardData(CF_UNICODETEXT) with a
 /// NUL-terminated UTF-16 HGLOBAL payload.
 pub fn clipboard_set_text(text: &str) {
+    wait_for_clipboard_free();
     if !open_clipboard() {
         return;
     }
