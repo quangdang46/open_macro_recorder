@@ -2,7 +2,7 @@
 // "OpenMacroRecorder - evaluation": Evaluate / purchase, register group,
 // expired-state captions.
 
-import { GroupBoxPanel, DlgButton, DlgEdit, DlgCheckBox } from "../edit_dialog_base.slint";
+import { DialogKeyScope, GroupBoxPanel, DlgButton, DlgEdit, DlgCheckBox } from "../edit_dialog_base.slint";
 import { DialogWindow } from "../dialog_window.slint";
 
 export component TrialForm inherits DialogWindow {
@@ -38,6 +38,21 @@ export component TrialForm inherits DialogWindow {
     callback register();
     // Caption close X — C# `ShowDialog() != OK` -> `Application.Exit`.
     callback closed();
+
+    // C# has no AcceptButton/CancelButton, but btnEvaluate is TabIndex 0
+    // with DialogResult.OK — Enter on the default-focused button
+    // evaluates; Escape is a no-op (no CancelButton). Gate on
+    // `evaluate-enabled` like the disabled-button case.
+    dlg-keys := DialogKeyScope {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: parent.height;
+        ok => {
+            if (root.evaluate-enabled) {
+                root.evaluate();
+            }
+        }
 
     // lblTitle (15,9) — hidden when an expired caption is shown.
     Text {
@@ -139,4 +154,5 @@ export component TrialForm inherits DialogWindow {
             clicked => { root.register(); }
         }
     }
+    } // dlg-keys
 }
