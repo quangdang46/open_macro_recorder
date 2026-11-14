@@ -96,7 +96,8 @@ pub fn iteration_count_text(iteration: usize, total_playbacks: i32) -> String {
 /// right. Returns the strip width in px for a given status/count text.
 ///
 /// Width estimate: the strip labels render in the component's
-/// `default-font-family: "Microsoft Sans Serif"` at 11px, so measure
+/// `default-font-family: "Tahoma"` (metric-identical to WinForms'
+/// Microsoft Sans Serif) at 11px, so measure
 /// with the real advance widths of that face when available (same
 /// trick the C# AutoSize ToolStrip uses with its own font metrics).
 /// Falls back to Arial metrics, then a per-class heuristic.
@@ -120,15 +121,19 @@ fn ui_font() -> Option<&'static ab_glyph::FontVec> {
     static FONT: std::sync::OnceLock<Option<ab_glyph::FontVec>> = std::sync::OnceLock::new();
     FONT.get_or_init(|| {
         // WinForms `Control.DefaultFont` = Microsoft Sans Serif
-        // 8.25pt (micross.ttf); Arial is the closest shipped
-        // fallback for metric estimates.
+        // 8.25pt (micross.ttf); Tahoma is metric-identical and ships
+        // with macOS — prefer it, then Arial as fallback.
         let candidates: &[&str] = if cfg!(windows) {
             &[
                 r"C:\Windows\Fonts\micross.ttf",
+                r"C:\Windows\Fonts\tahoma.ttf",
                 r"C:\Windows\Fonts\arial.ttf",
             ]
         } else if cfg!(target_os = "macos") {
-            &["/System/Library/Fonts/Supplemental/Arial.ttf"]
+            &[
+                "/System/Library/Fonts/Supplemental/Tahoma.ttf",
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+            ]
         } else {
             &[
                 "/usr/share/fonts/truetype/msttcorefonts/arial.ttf",
