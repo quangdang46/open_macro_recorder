@@ -1177,8 +1177,13 @@ fn apply_custom_caption_window(window: &slint::Window) -> bool {
                 has_max: true,
                 sizable: true,
                 caption_h: 32.0,
-                min_w: cms.width,
-                min_h: cms.height,
+                // C# `MinimumSize = 423x290` is an OUTER floor that only
+                // applies to manual resize (WinForms does not enforce
+                // it on the initial show). Slint `min-width: 417px` keeps
+                // the open size faithful; the monitor-driven resize
+                // floor below carries the extra 6px.
+                min_w: cms.width.max(423.0),
+                min_h: cms.height.max(290.0),
             },
         );
     }
