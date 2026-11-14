@@ -3,19 +3,22 @@
 
 import { DialogKeyScope, DlgButton } from "../edit_dialog_base.slint";
 import { WinRadioML, WinSpinInt } from "misc_widgets.slint";
+import { DialogWindow } from "../dialog_window.slint";
 
-export component BulkEditTimeoutsForm inherits Window {
+export component BulkEditTimeoutsForm inherits DialogWindow {
     // Native OS window chrome; size = C# ClientSize 309x268.
     preferred-width: 309px;
-    preferred-height: 268px;
+    preferred-height: 300px;
     min-width: 309px;
     max-width: 309px;
-    min-height: 268px;
-    max-height: 268px;
+    min-height: 300px;
+    max-height: 300px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Bulk Edit Timeouts";
+
+    caption-close => { root.cancel(); }
 
     // ResetDelaysMode: 0 = All (rbAll, default checked), 1 = NotLess,
     // 2 = NotGreater. Value = milliseconds.

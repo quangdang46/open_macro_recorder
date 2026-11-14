@@ -2,19 +2,22 @@
 // "Exception": read-only multiline error text + copy-details + close.
 
 import { DialogKeyScope, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
+import { DialogWindow } from "../dialog_window.slint";
 
-export component ExceptionForm inherits Window {
+export component ExceptionForm inherits DialogWindow {
     // Native OS window chrome; size = C# ClientSize 643x333.
     preferred-width: 643px;
-    preferred-height: 333px;
+    preferred-height: 365px;
     min-width: 643px;
     max-width: 643px;
-    min-height: 333px;
-    max-height: 333px;
+    min-height: 365px;
+    max-height: 365px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Exception";
+
+    caption-close => { root.closed(); }
 
     in-out property <string> exception-text: "";
     // btnCopy disables itself after one click in C#.

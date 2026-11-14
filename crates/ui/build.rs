@@ -33,6 +33,8 @@ fn main() {
     // slint-build entry so the generated .rs files land in OUT_DIR; lib.rs
     // wiring is owned by the ui-shell agent.
     println!("cargo:rerun-if-changed=ui/edit_dialog_base.slint");
+    println!("cargo:rerun-if-changed=ui/dialog_window.slint");
+    println!("cargo:rerun-if-changed=ui/dialog_caption.slint");
     println!("cargo:rerun-if-changed=ui/dialogs");
     slint_build::compile("ui/edit_dialog_base.slint").unwrap();
     slint_build::compile("ui/dialogs/edit1_mouse.slint").unwrap();

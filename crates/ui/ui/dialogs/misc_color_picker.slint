@@ -3,18 +3,22 @@
 // 100ms timer samples GetCursorPos/GetPixel; here Rust owns sampling and
 // writes the properties, `poll` fires every 100ms as the tick.
 
-export component ColorPickerForm inherits Window {
+import { DialogWindow } from "../dialog_window.slint";
+
+export component ColorPickerForm inherits DialogWindow {
     // Native OS window chrome; size = C# ClientSize 284x122.
     preferred-width: 284px;
-    preferred-height: 122px;
+    preferred-height: 154px;
     min-width: 284px;
     max-width: 284px;
-    min-height: 122px;
-    max-height: 122px;
+    min-height: 154px;
+    max-height: 154px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Color picker";
+
+    caption-close => { root.closed(); }
 
     // Driven by the Rust sampler (timer1_Tick equivalent).
     in-out property <string> cursor-x: "";

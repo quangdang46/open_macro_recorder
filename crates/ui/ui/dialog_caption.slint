@@ -1,0 +1,49 @@
+// WinForms dialog caption bar — 32px strip drawn inside no-frame
+// dialog windows: app icon + window title (elided) + optional close X.
+// `show-close: false` is the C# `ControlBox=false` case (title text
+// stays, buttons go — UpdateProgressForm).
+//
+// Drag: WindowMoveArea covers the bar on platforms where winit's
+// borderless drag works; on macOS the bin's NSEvent monitor performs
+// the drag instead (same path as the main window caption).
+import { CaptionButton } from "caption_button.slint";
+
+export component DialogCaption inherits Rectangle {
+    in property <string> title-text: "";
+    in property <bool> show-close: true;
+    callback close-pressed();
+
+    height: 32px;
+    width: 100%;
+    background: #ffffff;
+
+    cap-drag := WindowMoveArea {
+        width: 100%;
+        height: 100%;
+        cap-icon := Image {
+            source: @image-url("../../../assets/recorder/Icons/app_icon.png");
+            width: 16px;
+            height: 16px;
+            x: 10px;
+            y: 8px;
+        }
+        cap-title := Text {
+            text: root.title-text;
+            color: #1f1f1f;
+            font-size: 12px;
+            x: 34px;
+            y: 0px;
+            width: parent.width - 90px;
+            height: 100%;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    // Sibling of WindowMoveArea so the close press never starts a drag.
+    if root.show-close : cap-close := CaptionButton {
+        kind: 3;
+        x: parent.width - 46px;
+        clicked => { root.close-pressed(); }
+    }
+}

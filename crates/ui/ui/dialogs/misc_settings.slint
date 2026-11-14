@@ -13,6 +13,7 @@ import { DialogKeyScope, GroupBoxPanel, DlgButton } from "../edit_dialog_base.sl
 import { WinCheckBox, WinRadioML, WinSpinInt, WinLink } from "misc_widgets.slint";
 import { HotkeyControl } from "../../src/hotkey_control.slint";
 import { Slider } from "std-widgets.slint";
+import { DialogWindow } from "../dialog_window.slint";
 
 // One tab header in the TabControl strip.
 component SettingsTabHeader inherits Rectangle {
@@ -46,18 +47,20 @@ component SettingsTabHeader inherits Rectangle {
     callback activate();
 }
 
-export component SettingsForm inherits Window {
+export component SettingsForm inherits DialogWindow {
     // Native OS window chrome; size = C# ClientSize 499x377.
     preferred-width: 499px;
-    preferred-height: 377px;
+    preferred-height: 409px;
     min-width: 499px;
     max-width: 499px;
-    min-height: 377px;
-    max-height: 377px;
+    min-height: 409px;
+    max-height: 409px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Settings";
+
+    caption-close => { root.cancel(); }
 
     in-out property <int> current-tab: 0;
 

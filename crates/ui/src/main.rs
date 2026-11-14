@@ -512,6 +512,8 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             None::<(i32, f64, f64, slint::PhysicalPosition, slint::PhysicalSize)>,
         ));
         let st = Rc::clone(&resize_drag);
+        // Caption-drag arming for registered no-frame dialog windows.
+        let cap = Rc::new(RefCell::new(None::<usize>));
         let block: RcBlock<dyn Fn(NonNull<NSEvent>) -> *mut NSEvent> =
             RcBlock::new(move |event: NonNull<NSEvent>| {
                 let pass = || event.as_ptr();
@@ -529,8 +531,67 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 let Some(win_obj) = ev.window(mtm) else {
                     return pass();
                 };
-                if objc2::rc::Retained::as_ptr(&win_obj) as usize != our_addr
-                {
+                let win_ptr = objc2::rc::Retained::as_ptr(&win_obj) as usize;
+                if win_ptr != our_addr {
+                    // Registered no-frame dialog: the caption bar is the
+                    // top 32pt; its rightmost 46pt is the close button.
+                    let Some(has_close) = openrecorder_ui::strips::DIALOG_CHROME_WINDOWS
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&win_ptr).copied())
+                    else {
+                        return pass();
+                    };
+                    // Stale-pointer guard: the map is keyed by raw
+                    // NSWindow address, which AppKit may recycle for a
+                    // different window after a dialog closes. Only
+                    // trust an entry when the event's window still
+                    // looks like a custom-chrome dialog — untitled
+                    // (native-chrome dialogs keep their own titlebar
+                    // behavior) and at a level a dialog can occupy
+                    // (modal=8; normal=0 for the modeless
+                    // UpdateProgress). Strips float at level 3.
+                    if win_obj
+                        .styleMask()
+                        .contains(objc2_app_kit::NSWindowStyleMask::Titled)
+                    {
+                        return pass();
+                    }
+                    let lvl = win_obj.level();
+                    if lvl != objc2_app_kit::NSModalPanelWindowLevel
+                        && lvl != objc2_app_kit::NSNormalWindowLevel
+                    {
+                        return pass();
+                    }
+                    let f = win_obj.frame();
+                    let mouse = NSEvent::mouseLocation();
+                    let dt = f64::from(f.origin.y) + f64::from(f.size.height)
+                        - f64::from(mouse.y);
+                    let dr = f64::from(f.origin.x) + f64::from(f.size.width)
+                        - f64::from(mouse.x);
+                    if et == NSEventType::LeftMouseDown {
+                        if dt <= 32.0 {
+                            if has_close && dr <= 46.0 {
+                                // Same path as the native X: winit
+                                // CloseRequested -> on_close_requested.
+                                win_obj.performClose(None);
+                                return std::ptr::null_mut();
+                            }
+                            *cap.borrow_mut() = Some(win_ptr);
+                        }
+                        return pass();
+                    }
+                    if et == NSEventType::LeftMouseDragged {
+                        if cap.borrow().as_ref() == Some(&win_ptr) {
+                            win_obj.performWindowDragWithEvent(ev);
+                            return std::ptr::null_mut();
+                        }
+                        return pass();
+                    }
+                    // LeftMouseUp
+                    if cap.borrow().as_ref() == Some(&win_ptr) {
+                        cap.borrow_mut().take();
+                    }
                     return pass();
                 }
                 let Some(w) = weak_rs.upgrade() else {

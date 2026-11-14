@@ -13,8 +13,10 @@
 // Controls are hand-rolled (Rectangle/Text/TextInput) rather than styled
 // widgets so the 20-23px control metrics match WinForms.
 //
-// Native OS window chrome (macOS traffic lights / Windows titlebar):
-// standard framed, fixed-size window; height = 375px client area.
+// Window chrome: `DialogWindow` supplies the no-frame WinForms caption
+// (32px) + client area; the window height is 407px = 375 client + 32.
+
+import { DialogWindow } from "dialog_window.slint";
 
 /// WinForms GroupBox approximation: 1px border with the caption drawn on the
 /// top border (caption background knocks out the border line). Children are
@@ -471,15 +473,15 @@ export component QuestionLink inherits Rectangle {
 /// (verbatim lblTitle text, typos included) and `show-if-chrome` for IF forms,
 /// then places its content controls. OK/Cancel/Test/Help clicks surface as
 /// callbacks; field values are exposed as in-out properties per dialog.
-export component EditDialogBase inherits Window {
-    // `preferred-*` + min==max locks: Slint rejects `width` combined
-    // with `min-width`/`max-width` on the same element.
+export component EditDialogBase inherits DialogWindow {
+    // Custom WinForms caption (no-frame, from DialogWindow): 32px bar +
+    // 375px client = 407px outer, matching the measured C# Form extent.
     preferred-width: 504px;
-    preferred-height: 375px;
+    preferred-height: 407px;
     min-width: 504px;
     max-width: 504px;
-    min-height: 375px;
-    max-height: 375px;
+    min-height: 407px;
+    max-height: 407px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -494,6 +496,9 @@ export component EditDialogBase inherits Window {
     callback cancel();
     callback test();
     callback help();
+
+    // C# non-client X yields DialogResult.Cancel — same as btnCancel.
+    caption-close => { root.cancel(); }
 
     lblTitle := Text {
         x: 12px;
@@ -557,6 +562,8 @@ export component EditDialogBase inherits Window {
         text: "Test the IF statement...";
         clicked => { root.test(); }
     }
+
+    @children
 }
 
 /// WinForms AcceptButton/CancelButton keyboard semantics for dialogs:

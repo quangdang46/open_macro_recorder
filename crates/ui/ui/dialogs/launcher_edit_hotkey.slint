@@ -28,19 +28,22 @@
 
 import { DialogKeyScope, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
 import { HotkeyControl } from "../../src/hotkey_control.slint";
+import { DialogWindow } from "../dialog_window.slint";
 
-export component LauncherEditHotkeyForm inherits Window {
+export component LauncherEditHotkeyForm inherits DialogWindow {
     // Native OS window chrome; size = C# ClientSize 363x136.
     preferred-width: 363px;
-    preferred-height: 136px;
+    preferred-height: 168px;
     min-width: 363px;
     max-width: 363px;
-    min-height: 136px;
-    max-height: 136px;
+    min-height: 168px;
+    max-height: 168px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Edit Hotkey";
+
+    caption-close => { root.cancel(); }
 
     // ---- field state (bound to HotkeyControl / DlgEdit) -------------------
     in-out property <string> path-text: "";

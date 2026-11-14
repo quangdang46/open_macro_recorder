@@ -4,19 +4,23 @@
 // buttons in the original; native macOS chrome still shows traffic
 // lights (closest available).
 
-export component UpdateProgressForm inherits Window {
+import { DialogWindow } from "../dialog_window.slint";
+
+export component UpdateProgressForm inherits DialogWindow {
     // Native OS window chrome; size = C# ClientSize 284x101.
     preferred-width: 284px;
-    preferred-height: 101px;
+    preferred-height: 133px;
     min-width: 284px;
     max-width: 284px;
-    min-height: 101px;
-    max-height: 101px;
+    min-height: 133px;
+    max-height: 133px;
     default-font-size: 11px;
     icon: @image-url("../../../../assets/recorder/Icons/app_icon.png");
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Updating Macro Recorder...";
+
+    caption-show-close: false;
 
     // label1 at (73,41) — UseWaitCursor in WinForms (busy cursor not
     // expressible here).

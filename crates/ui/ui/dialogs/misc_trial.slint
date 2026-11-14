@@ -3,20 +3,23 @@
 // expired-state captions.
 
 import { GroupBoxPanel, DlgButton, DlgEdit, DlgCheckBox } from "../edit_dialog_base.slint";
+import { DialogWindow } from "../dialog_window.slint";
 
-export component TrialForm inherits Window {
+export component TrialForm inherits DialogWindow {
     // Native OS window chrome; size = C# ClientSize 305x217.
     preferred-width: 305px;
-    preferred-height: 217px;
+    preferred-height: 249px;
     min-width: 305px;
     max-width: 305px;
-    min-height: 217px;
-    max-height: 217px;
+    min-height: 249px;
+    max-height: 249px;
     default-font-size: 11px;
     icon: @image-url("../../../../assets/recorder/Icons/app_icon.png");
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "OpenMacroRecorder - evaluation";
+
+    caption-close => { root.closed(); }
 
     // Trial state driven by the licensing stub:
     //   trial-note appended to lblTitle (" You have N trial days left.")

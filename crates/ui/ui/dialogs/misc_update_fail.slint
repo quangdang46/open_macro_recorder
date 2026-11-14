@@ -3,20 +3,23 @@
 
 import { DialogKeyScope, GroupBoxPanel, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
 import { WinRadioML } from "misc_widgets.slint";
+import { DialogWindow } from "../dialog_window.slint";
 
-export component UpdateFailForm inherits Window {
+export component UpdateFailForm inherits DialogWindow {
     // Native OS window chrome; size = C# ClientSize 516x392.
     preferred-width: 516px;
-    preferred-height: 392px;
+    preferred-height: 424px;
     min-width: 516px;
     max-width: 516px;
-    min-height: 392px;
-    max-height: 392px;
+    min-height: 424px;
+    max-height: 424px;
     default-font-size: 11px;
     icon: @image-url("../../../../assets/recorder/Icons/app_icon.png");
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Updates expired";
+
+    caption-close => { root.dismissed(); }
 
     // Choice: 0 = rbCheckPricing (default checked), 1 = rbDismiss,
     // 2 = rbEnterSerial (enables grpSerial).

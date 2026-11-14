@@ -2,19 +2,22 @@
 // OK/Cancel. OK/CANCEL order and default text match the original.
 
 import { DialogKeyScope, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
+import { DialogWindow } from "../dialog_window.slint";
 
-export component InputBoxForm inherits Window {
+export component InputBoxForm inherits DialogWindow {
     // Native OS window chrome; size = C# ClientSize 380x130.
     preferred-width: 380px;
-    preferred-height: 130px;
+    preferred-height: 162px;
     min-width: 380px;
     max-width: 380px;
-    min-height: 130px;
-    max-height: 130px;
+    min-height: 162px;
+    max-height: 162px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Input";
+
+    caption-close => { root.cancelled(); }
 
     in-out property <string> prompt-text: "";
     in-out property <string> input-text: "";

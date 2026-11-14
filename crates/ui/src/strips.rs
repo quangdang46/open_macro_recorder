@@ -962,16 +962,41 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool
     true
 }
 
+/// NSWindow pointers (as `usize`) of no-frame dialog windows eligible
+/// for AppKit caption drag/close handling — populated by
+/// [`chrome_dialog_appkit`] once the native window resolves and only
+/// for windows whose styleMask lacks `Titled` (i.e. the custom-chrome
+/// dialogs). Read by the bin's NSEvent local monitor.
+#[cfg(target_os = "macos")]
+pub static DIALOG_CHROME_WINDOWS: std::sync::Mutex<
+    std::collections::BTreeMap<usize, bool>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 #[cfg(target_os = "macos")]
 fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, mode: DialogChrome) -> bool {
     use objc2_app_kit::{
-        NSModalPanelWindowLevel, NSView,
+        NSModalPanelWindowLevel, NSView, NSWindowStyleMask,
     };
     unsafe {
         let view = &*(ns_view as *const NSView);
         let Some(window) = view.window() else {
             return false;
         };
+        // Custom-chrome (no-frame) dialogs get caption drag/close from
+        // the bin's NSEvent monitor; titled windows keep native chrome.
+        // `Raised` is the fullscreen borderless overlay — no caption.
+        // Value = whether the caption shows a close button
+        // (`ControlBox=false` → FixedTaskbarPlain keeps title, no X).
+        if mode != DialogChrome::Raised
+            && !window.styleMask().contains(NSWindowStyleMask::Titled)
+        {
+            if let Ok(mut set) = DIALOG_CHROME_WINDOWS.lock() {
+                set.insert(
+                    objc2::rc::Retained::as_ptr(&window) as usize,
+                    mode != DialogChrome::FixedTaskbarPlain,
+                );
+            }
+        }
         // macOS keeps the full traffic-light set even for FixedDialog
         // forms: the reference app under Wine-on-macOS renders all
         // three buttons on every window, and the .slint min==max size

@@ -2,6 +2,7 @@
 // file / hotkey / modifiers rows fed by Rust + Close button.
 
 import { DialogKeyScope, DlgButton } from "../edit_dialog_base.slint";
+import { DialogWindow } from "../dialog_window.slint";
 
 // One row of the bind grid (mirrors the DataGridView rows).
 export struct HotkeyBindRow {
@@ -10,19 +11,21 @@ export struct HotkeyBindRow {
     modifiers: string,
 }
 
-export component HotkeyBindDialog inherits Window {
+export component HotkeyBindDialog inherits DialogWindow {
     // Native OS window chrome; Slint size = client area. C# sets outer
     // Width=520/Height=400 (default Sizable border) → client 520x368.
     preferred-width: 520px;
-    preferred-height: 368px;
+    preferred-height: 400px;
     min-width: 520px;
     max-width: 520px;
-    min-height: 368px;
-    max-height: 368px;
+    min-height: 400px;
+    max-height: 400px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Bind macros to hotkeys";
+
+    caption-close => { root.closed(); }
 
     // Row model fed by Rust (MacroBindings equivalent).
     in property <[HotkeyBindRow]> rows: [];

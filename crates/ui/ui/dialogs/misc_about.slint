@@ -2,19 +2,22 @@
 // "About Macro Recorder" — picture, version, copyright, registration line.
 
 import { DialogKeyScope, DlgButton } from "../edit_dialog_base.slint";
+import { DialogWindow } from "../dialog_window.slint";
 
-export component AboutForm inherits Window {
+export component AboutForm inherits DialogWindow {
     // Native OS window chrome; size = C# ClientSize 379x198.
     preferred-width: 379px;
-    preferred-height: 198px;
+    preferred-height: 230px;
     min-width: 379px;
     max-width: 379px;
-    min-height: 198px;
-    max-height: 198px;
+    min-height: 230px;
+    max-height: 230px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "About Macro Recorder";
+
+    caption-close => { root.ok(); }
 
     // lblVersion — designer placeholder "2.2.2.2"; the C# ctor shows the
     // assembly version "0.1.0.0" (AssemblyInfo.cs), which is what the

@@ -4,15 +4,16 @@
 
 import { DialogKeyScope, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
 import { WinSpinInt } from "misc_widgets.slint";
+import { DialogWindow } from "../dialog_window.slint";
 
-export component PromptForm inherits Window {
+export component PromptForm inherits DialogWindow {
     // Native OS window chrome; size = C# ClientSize 292x120.
     preferred-width: 292px;
-    preferred-height: 120px;
+    preferred-height: 152px;
     min-width: 292px;
     max-width: 292px;
-    min-height: 120px;
-    max-height: 120px;
+    min-height: 152px;
+    max-height: 152px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -21,6 +22,8 @@ export component PromptForm inherits Window {
     in-out property <string> window-title: "";
     title: root.window-title != "" ? root.window-title
         : (root.prompt-text == "" ? "Enter a value" : root.prompt-text);
+
+    caption-close => { root.dismissed(); }
 
     // PromptMode: 0 = Integer, 1 = String, 2 = StringMultiLine.
     in-out property <int> mode: 0;

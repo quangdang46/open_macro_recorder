@@ -25,19 +25,22 @@
 
 import { DialogKeyScope, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
 import { HotkeyControl } from "../../src/hotkey_control.slint";
+import { DialogWindow } from "../dialog_window.slint";
 
-export component LauncherSettingsForm inherits Window {
+export component LauncherSettingsForm inherits DialogWindow {
     // Native OS window chrome; size = C# ClientSize 306x270.
     preferred-width: 306px;
-    preferred-height: 270px;
+    preferred-height: 302px;
     min-width: 306px;
     max-width: 306px;
-    min-height: 270px;
-    max-height: 270px;
+    min-height: 302px;
+    max-height: 302px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Settings";
+
+    caption-close => { root.cancel(); }
 
     // ---- field state ------------------------------------------------------
     in-out property <bool> auto-start: false;

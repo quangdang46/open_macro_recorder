@@ -1,0 +1,37 @@
+// Base for the port's dialog windows: no-frame + the shared WinForms
+// caption bar + a client area that receives the subclass's children via
+// @children, so every control keeps its designer client coords (y=0 is
+// the top of the client area, below the 32px caption).
+//
+// Subclasses set their own preferred/min/max sizes — ADD 32px to the
+// C# ClientSize height to get the window height. `title:` feeds the
+// caption text. Wire `caption-close` to the same path as the dialog's
+// Cancel/close (C# non-client X yields DialogResult.Cancel).
+import { DialogCaption } from "dialog_caption.slint";
+
+export component DialogWindow inherits Window {
+    no-frame: true;
+
+    // C# `ControlBox=false` forms keep the caption text but drop the X.
+    in property <bool> caption-show-close: true;
+    // Invoked by the caption X. Route to the dialog's cancel path.
+    callback caption-close();
+
+    // NOTE: `y: 0px` is required — without an explicit y Slint's
+    // Window child layout vertically centers the caption inside the
+    // window instead of pinning it to the top.
+    caption := DialogCaption {
+        y: 0px;
+        title-text: root.title;
+        show-close: root.caption-show-close;
+        close-pressed => { root.caption-close(); }
+    }
+
+    client := Rectangle {
+        y: 32px;
+        width: 100%;
+        height: parent.height - 32px;
+
+        @children
+    }
+}

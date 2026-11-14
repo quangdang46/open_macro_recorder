@@ -3,19 +3,22 @@
 
 import { DialogKeyScope, GroupBoxPanel, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
 import { WinRadioML, WinSpinInt, WinLink } from "misc_widgets.slint";
+import { DialogWindow } from "../dialog_window.slint";
 
-export component ScheduleForm inherits Window {
+export component ScheduleForm inherits DialogWindow {
     // Native OS window chrome; size = C# ClientSize 425x248.
     preferred-width: 425px;
-    preferred-height: 248px;
+    preferred-height: 280px;
     min-width: 425px;
     max-width: 425px;
-    min-height: 248px;
-    max-height: 248px;
+    min-height: 280px;
+    max-height: 280px;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Schedule a macro";
+
+    caption-close => { root.cancel(); }
 
     // frequency: 0=Daily 1=Weekly 2=Monthly 3=One time 4=Every (h+min).
     in-out property <int> frequency: 3;
