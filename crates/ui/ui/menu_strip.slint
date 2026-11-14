@@ -614,8 +614,10 @@ export component MenuStrip inherits Rectangle {
     // Wine reference) is ~24px — menu text band y33-56 under the 32px
     // caption, toolbar gradient starts y57.
     height: 24px;
-    // MenuStrip face — real-app refs measure #f5f6f6..#f7f7f7.
-    background: #f6f6f6;
+    // MenuStrip face — the real renderer draws a horizontal gradient,
+    // measured on reference_OpenMacroRecorder_com_macro_2011.png: #f1f1f1 at the
+    // left edge lightening to ~#fafafa at the right (flat vertically).
+    background: @linear-gradient(90deg, #f1f1f1 0%, #f5f5f5 45%, #fafafa 100%);
 
     // Index of the open dropdown (-1 = none) and its anchor x in body
     // coords — owned by MainWindow so `MenuDropOverlay` can read them.

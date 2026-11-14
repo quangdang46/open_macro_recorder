@@ -957,9 +957,12 @@ export component MainWindow inherits Window {
                 // per-command colors, IF/REPEAT indent, grid lines,
                 // multi-select and a vertical scrollbar (command_list.slint).
                 // WinForms `listCommands.Margin=(4,5,4,5)` insets the
-                // Dock=Fill list inside the client area — the #f0f0f0 frame
-                // around the white list is a signature look of the original.
+                // Dock=Fill list inside the client area. The exposed ring
+                // shows the form background — measured #ffffff on
+                // reference_OpenMacroRecorder_com_macro_2011.png (an earlier #f0f0f0
+                // guess came from the Avalonia reference, not the real app).
                 cmd-inset := Rectangle {
+                    background: #ffffff;
                     command-list := CommandList {
                         x: 4px;
                         y: 5px;

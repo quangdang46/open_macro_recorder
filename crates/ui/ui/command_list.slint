@@ -149,20 +149,20 @@ export component CommandList inherits Rectangle {
         y: 0px;
         width: root.list-w;
         height: root.header-h;
-        // 1px top edge — the reference shows a (164,164,164) line at the
-        // list's top boundary under the toolbar.
+        // 1px top edge — the reference shows a (130,135,144) ~#828790
+        // line at the list's top boundary under the toolbar.
         Rectangle {
             y: 0px;
             width: parent.width;
             height: 1px;
-            background: #a4a4a4;
+            background: #828790;
         }
         // Reference header face (real-app screenshots, both eras): a
         // white cap on top, then a light gray-blue gradient to ~#f1f2f4,
         // then a distinctly darker 1px bottom border (#d5d5d5).
         Rectangle { y: 0px; width: parent.width; height: parent.height * 0.42; background: #ffffff; }
         Rectangle { y: parent.height * 0.42; width: parent.width; height: parent.height * 0.29; background: #f7f8fa; }
-        Rectangle { y: parent.height * 0.71; width: parent.width; height: parent.height - parent.height * 0.71; background: #f0f1f4; }
+        Rectangle { y: parent.height * 0.71; width: parent.width; height: parent.height - parent.height * 0.71; background: #f1f2f4; }
 
         Text {
             x: 4px;

@@ -34,8 +34,8 @@ export component PaletteRail inherits Rectangle {
     // height is set by the parent layout (rail fills the window height).
     // ToolStripProfessionalRenderer gradient on a vertical strip runs
     // left-to-right, darkening toward the list edge — measured on the
-    // real-app screenshots (~#fcfcfc left -> ~#f1f1f1 right).
-    background: @linear-gradient(90deg, #fcfcfc 0%, #f8f8f8 55%, #f1f1f1 100%);
+    // real-app screenshots (~#fcfcfc left -> ~#f3f3f3 right).
+    background: @linear-gradient(90deg, #fcfcfc 0%, #f8f8f8 55%, #f3f3f3 100%);
 
     // View > "Show insert toolbar" toggle (Settings.InsertToolbar).
     in property <bool> insert-toolbar-visible: true;
@@ -127,6 +127,16 @@ export component PaletteRail inherits Rectangle {
                 }
             }
         }
+    }
+
+    // Right-edge separator — the real app draws a 1px ~(130,135,144)
+    // rule at the rail/list boundary for the full list height
+    // (measured on reference_OpenMacroRecorder_com_macro_2011.png).
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        height: parent.height;
+        background: #828790;
     }
 
     // Click-catcher to dismiss an open dropdown (clicking elsewhere in the
