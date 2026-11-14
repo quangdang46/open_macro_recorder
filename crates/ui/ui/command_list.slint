@@ -97,7 +97,7 @@ export component CommandList inherits Rectangle {
 
     // ---- metrics (keep in sync with command_list.rs / MainForm.cs) ------
     private property <length> row-h: 17px;      // WinForms item height (16px image + 1px gridline, measured)
-    private property <length> header-h: 22px;   // ColumnHeader height (measured ~23px band y97-119 on reference)
+    private property <length> header-h: 21px;   // ColumnHeader height (reference 0.1.0: border y95, face y96-114, border y115)
     private property <length> scroll-w: 17px;   // SystemInformation.VerticalScrollBarWidth
     private property <length> list-w: max(root.width - root.scroll-w, 0px);
     // MainForm.LayoutColumns: (Width - VerticalScrollBarWidth - 5) / 4, min 20.
@@ -149,20 +149,17 @@ export component CommandList inherits Rectangle {
         y: 0px;
         width: root.list-w;
         height: root.header-h;
-        // 1px top edge — the reference shows a (130,135,144) ~#828790
+        // 1px top edge — reference 0.1.0 pixels: (164,164,164) #a4a4a4
         // line at the list's top boundary under the toolbar.
         Rectangle {
             y: 0px;
             width: parent.width;
             height: 1px;
-            background: #828790;
+            background: #a4a4a4;
         }
-        // Reference header face (real-app screenshots, both eras): a
-        // white cap on top, then a light gray-blue gradient to ~#f1f2f4,
-        // then a distinctly darker 1px bottom border (#d5d5d5).
-        Rectangle { y: 0px; width: parent.width; height: parent.height * 0.42; background: #ffffff; }
-        Rectangle { y: parent.height * 0.42; width: parent.width; height: parent.height * 0.29; background: #f7f8fa; }
-        Rectangle { y: parent.height * 0.71; width: parent.width; height: parent.height - parent.height * 0.71; background: #f1f2f4; }
+        // Reference 0.1.0 header face is flat white (255) for the full
+        // ~19px between the top and bottom rules — no gradient.
+        Rectangle { y: 1px; width: parent.width; height: parent.height - 2px; background: #ffffff; }
 
         Text {
             x: 4px;
@@ -181,13 +178,13 @@ export component CommandList inherits Rectangle {
             background: #d0d0d0;
         }
 
-        // Header bottom edge — real app renders a dark ~#d5d5d5 rule
-        // under the ColumnHeader (measured on both reference shots).
+        // Header bottom edge — reference 0.1.0 renders (243,243,243)
+        // #f3f3f3, same tone as the row gridlines.
         Rectangle {
             y: parent.height - 1px;
             width: parent.width;
             height: 1px;
-            background: #d5d5d5;
+            background: #f3f3f3;
         }
     }
 
@@ -219,13 +216,13 @@ export component CommandList inherits Rectangle {
                 x: k * root.col-w;
                 width: 1px;
                 height: parent.height;
-                background: #f0f0f0;
+                background: #f3f3f3;
             }
             Rectangle {
                 y: parent.height - 1px;
                 width: parent.width;
                 height: 1px;
-                background: #f0f0f0;
+                background: #f3f3f3;
             }
 
             // Column 0: 16x16 icon + CommandName. C# ListViewItem.IndentCount
@@ -410,7 +407,11 @@ export component CommandList inherits Rectangle {
         y: root.header-h;
         width: root.scroll-w;
         height: root.view-h;
-        background: #f0f0f0;
+        // Reference 0.1.0 themed scrollbar: 1px #a4a4a4 side borders around
+        // a #fefefe (254) track — no gray #f0f0f0 wash.
+        background: #fefefe;
+        Rectangle { x: 0px; y: 0px; width: 1px; height: parent.height; background: #a4a4a4; }
+        Rectangle { x: parent.width - 1px; y: 0px; width: 1px; height: parent.height; background: #a4a4a4; }
 
         // Track page zones — declared before the thumb so the thumb
         // stays on top; zero height when the thumb is against that end.
@@ -450,8 +451,10 @@ export component CommandList inherits Rectangle {
             y: root.thumb-y + root.arrow-h;
             border-radius: 2px;
             border-width: 1px;
-            border-color: root.scroll-enabled ? #c5c5c5 : #dcdcdc;
-            background: !root.scroll-enabled ? #e4e4e4
+            border-color: root.scroll-enabled ? #c5c5c5 : #fefefe;
+            // Disabled thumb blends into the #fefefe track — reference shows
+            // no distinct thumb when the content fits.
+            background: !root.scroll-enabled ? #fefefe
                 : thumb-ta.pressed || thumb-ta.has-hover
                 ? #b8b8b8 : #d4d4d4;
 
@@ -485,7 +488,7 @@ export component CommandList inherits Rectangle {
             y: 0px;
             width: parent.width;
             height: root.arrow-h;
-            background: root.scroll-enabled && up-ta.has-hover ? #dcdcdc : #f0f0f0;
+            background: root.scroll-enabled && up-ta.has-hover ? #e4e4e4 : #fefefe;
             border-width: 0px;
             border-color: transparent;
 
@@ -512,7 +515,7 @@ export component CommandList inherits Rectangle {
             y: parent.height - root.arrow-h;
             width: parent.width;
             height: root.arrow-h;
-            background: root.scroll-enabled && down-ta.has-hover ? #dcdcdc : #f0f0f0;
+            background: root.scroll-enabled && down-ta.has-hover ? #e4e4e4 : #fefefe;
 
             Text {
                 width: 100%;
