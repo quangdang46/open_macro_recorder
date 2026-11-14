@@ -155,14 +155,6 @@ fn font_text_width(text: &str) -> Option<f32> {
     Some(w)
 }
 
-/// Items before `lblStatus` occupy x=0..250 (four 28px buttons, four
-/// 6px separators, the 100px progress bar and inter-item margins).
-/// After the status: ~8px label/item padding, the 6px separator, the
-/// autosized count label and ~10px trailing padding.
-pub fn playback_strip_width(status_text: &str, play_count_text: &str) -> f32 {
-    250.0 + est_text_width(status_text) + 8.0 + 6.0 + est_text_width(play_count_text) + 10.0
-}
-
 /// File > Recent popup width — C# `RecentFiles.LoadMenu` items are plain
 /// auto-sized `ToolStripMenuItem`s, so the `ToolStripDropDownMenu`
 /// auto-sizes to the longest path (or "Clear recent items"). Row chrome
@@ -177,31 +169,6 @@ pub fn recent_popup_width(files: &[String]) -> f32 {
         240.0
     } else {
         widest + 50.0
-    }
-}
-
-#[cfg(test)]
-mod strip_width_tests {
-    use super::playback_strip_width;
-
-    #[test]
-    fn strip_grows_with_status_text() {
-        // C# `StatusText` setter: form.Width = toolStrip1.Width on every
-        // update — longer status => wider strip, tail never clipped.
-        let short = playback_strip_width("Stopped.", "1");
-        let long = playback_strip_width("Playing... Ctrl+Q to abort, Ctrl+P to pause", "1 of 3");
-        assert!(long > short);
-        assert!(playback_strip_width("", "-") >= 270.0);
-    }
-
-    #[test]
-    fn canonical_status_near_designer_width() {
-        // Designer ClientSize 547 was content-derived; the canonical
-        // hotkey status should land in that neighbourhood. The px value
-        // depends on the local Arial metrics (ab_glyph), so assert a
-        // generous band around the ~483px macOS measurement.
-        let w = playback_strip_width("Playing... Ctrl+Q to abort, Ctrl+P to pause", "1");
-        assert!(w > 430.0 && w < 600.0, "width {w}");
     }
 }
 

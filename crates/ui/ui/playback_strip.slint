@@ -37,11 +37,8 @@
 export component PlaybackStrip inherits Window {
     // C# `StatusText` setter: `this.Width = toolStrip1.Width` on every
     // status update and the ToolStrip AutoSizes to content — the strip
-    // GROWS with the status text. Rust glue computes the px estimate
-    // (`playback_strip_width` in strips.rs).
-    in property <length> strip-width: 345px;
-    // Autosize like C# `Width = toolStrip1.Width`: measure the real
-    // rendered text widths instead of the Rust-side font estimate —
+    // GROWS with the status text. Autosize like C# `Width =
+    // toolStrip1.Width`: measure the real rendered text widths —
     // count-label's right edge is 264 + status.width + count.width,
     // plus ~10px trailing item margin.
     width: 277px + status-label.width + count-label.width;
@@ -76,8 +73,7 @@ export component PlaybackStrip inherits Window {
     in property <string> close-tip: "";
     // C# `StatusText` setter resizes the form to `toolStrip1.Width` and
     // the ToolStrip AutoSizes — the tail items (separator + play count)
-    // follow the autosized status label and are never clipped. Rust glue
-    // pushes `strip-width`/`status-width`/`count-width` estimates.
+    // follow the autosized status label and are never clipped.
 
     // tbtnPlayPause.Click -> PlaybackForm.PauseResume (engine.pause_resume,
     // which restarts when stopped — handled in Rust glue).

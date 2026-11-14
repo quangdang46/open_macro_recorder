@@ -1340,10 +1340,6 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         // grows with the status text, tail never clipped.
                         // Internal tail positions anchor to the Text
                         // element's real rendered width in Slint.
-                        strip.set_strip_width(
-                            ui::strips::playback_strip_width(&state.status_text, &state.play_count)
-                                .into(),
-                        );
                         strip.set_progress_value(state.progress_value);
                         strip.set_play_count(state.play_count.as_str().into());
                         strip.set_paused(state.paused);

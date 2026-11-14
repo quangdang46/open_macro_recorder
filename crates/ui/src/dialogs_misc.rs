@@ -642,7 +642,10 @@ impl FirstRunDateTime {
     }
 
     pub fn is_valid(&self) -> bool {
-        (1..=12).contains(&self.month)
+        // C# `dateTimePicker1` leaves MinDate/MaxDate at the defaults:
+        // 1753-01-01 .. 9998-12-31.
+        (1753..=9998).contains(&self.year)
+            && (1..=12).contains(&self.month)
             && self.day >= 1
             && self.day <= days_in_month(self.year, self.month)
             && self.hour <= 23
@@ -1528,6 +1531,11 @@ mod tests {
         assert!(FirstRunDateTime::parse("not a date").is_none());
         assert!(FirstRunDateTime::parse("2024-01-01").is_none());
         assert!(FirstRunDateTime::parse("2024-01-01 10:00 extra").is_none());
+        // DateTimePicker MinDate/MaxDate defaults: 1753-01-01..9998-12-31.
+        assert!(FirstRunDateTime::parse("1752-12-31 10:00").is_none());
+        assert!(FirstRunDateTime::parse("9999-01-01 10:00").is_none());
+        assert!(FirstRunDateTime::parse("1753-01-01 00:00").is_some());
+        assert!(FirstRunDateTime::parse("9998-12-31 23:59").is_some());
     }
 
     #[test]

@@ -731,9 +731,6 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                         // AutoSize ToolStrip's content width — same width
                         // push as `main.rs`'s shell tick. Tail positions
                         // anchor to the Text element's real width.
-                        strip.set_strip_width(
-                            strips::playback_strip_width(&s.status_text, &s.play_count).into(),
-                        );
                         strip.set_progress_value(s.progress_value);
                         strip.set_play_count(s.play_count.as_str().into());
                         strip.set_paused(s.paused);
