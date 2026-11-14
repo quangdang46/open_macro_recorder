@@ -636,17 +636,20 @@ export component MenuStrip inherits Rectangle {
         "File", "Edit", "View", "Insert", "Actions", "Tools", "Help",
     ];
 
-    // Top-level item widths are the designer-serialized AutoSize results
-    // (MainForm.cs: file=50 edit=54 view=61 insert=68 actions=83
-    // tools=65 help=61). Title x = 9px Padding.Left + cumulative widths.
-    private property <[length]> title-w: [50px, 54px, 61px, 68px, 83px, 65px, 61px];
+    // Top-level item widths measured on the real-app screenshots —
+    // WinForms MenuStrip AutoSize re-measures at runtime and the
+    // designer-serialized values (50/54/61/68/83/65/61) are stale, same
+    // as the strip height. Pitches from reference_OpenMacroRecorder_com_macro_2011
+    // (content coords): File 37, Edit 38, View 44, Insert 48, Actions 59,
+    // Tools 49; Help ~44 (text + padding, nothing follows it).
+    private property <[length]> title-w: [37px, 38px, 44px, 48px, 59px, 49px, 44px];
     private property <length> tx0: 9px;
-    private property <length> tx1: 59px;
-    private property <length> tx2: 113px;
-    private property <length> tx3: 174px;
-    private property <length> tx4: 242px;
-    private property <length> tx5: 325px;
-    private property <length> tx6: 390px;
+    private property <length> tx1: 46px;
+    private property <length> tx2: 84px;
+    private property <length> tx3: 128px;
+    private property <length> tx4: 176px;
+    private property <length> tx5: 235px;
+    private property <length> tx6: 284px;
     changed open-index => {
         if (root.open-index >= 0) {
             root.open-x = root.open-index == 0 ? root.tx0
@@ -678,7 +681,7 @@ export component MenuStrip inherits Rectangle {
         Rectangle { width: 9px; height: 1px; }
 
         for t[i] in root.titles : btn := Rectangle {
-            // Designer-serialized AutoSize width (see title-w above).
+            // Runtime-measured AutoSize width (see title-w above).
             width: root.title-w[i];
             height: 100%;
             // Keyboard highlight (menu mode) renders like hover/open.
