@@ -2,7 +2,7 @@
 // Startup screen: big RECORD button, recent-files list (max 5),
 // "Don't show this at startup" checkbox, Close button.
 
-import { DialogKeyScope, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
+import { DialogKeyScope, DlgButton, DlgCheckBox, WinFocusRect, WinKeyScope } from "../edit_dialog_base.slint";
 import { DialogWindow } from "../dialog_window.slint";
 
 export component WelcomeForm inherits DialogWindow {
@@ -36,6 +36,11 @@ export component WelcomeForm inherits DialogWindow {
     private property <[string]> shown-files:
         root.recent-files.length > 0 ? root.recent-files : ["none found"];
 
+    // Keyboard-highlighted list row — the ListBox SelectedIndex while it
+    // has focus; -1 until the first arrow key (WinForms starts with no
+    // selection until the user picks one).
+    private property <int> sel-index: -1;
+
     callback record();
     // Emitted with the picked path; Rust closes the dialog (C# closes on
     // SelectedIndexChanged).
@@ -53,6 +58,11 @@ export component WelcomeForm inherits DialogWindow {
         y: 0px;
         width: 100%;
         height: parent.height;
+        // The ListBox owns Enter while focused (opens the highlighted
+        // file); everywhere else Enter stays the dialog's ok() no-op —
+        // WelcomeForm has no AcceptButton (WelcomeForm.cs:140 sets only
+        // CancelButton = btnClose).
+        enter-commits: !list-kb.has-focus;
         cancel => { root.closed(); }
     rec-btn := Rectangle {
         x: 12px;
@@ -69,6 +79,14 @@ export component WelcomeForm inherits DialogWindow {
             : (rec-touch.has-hover
                 ? @linear-gradient(180deg, #f4f9ff 0%, #dce9f7 100%)
                 : @linear-gradient(180deg, #ffffff 0%, #f2f2f2 55%, #e6e6e6 100%));
+
+        // C# btnRecord is a Button, TabIndex 0 (WelcomeForm.cs:106):
+        // Tab stops here, Space activates like a click, dotted focus
+        // rectangle while focused.
+        rec-kb := WinKeyScope {
+            width: 100%;
+            height: 100%;
+            space-pressed => { root.record(); }
 
         // btnRecord.Image is 48x48 at ImageAlign=MiddleLeft — natural
         // size, not scaled (was wrongly rendered 32x32).
@@ -89,8 +107,21 @@ export component WelcomeForm inherits DialogWindow {
             overflow: elide;
         }
         rec-touch := TouchArea {
+            // WinForms gives a control focus on mouse-down, not on click.
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    rec-kb.focus();
+                }
+            }
             clicked => { root.record(); }
         }
+
+        // Themed buttons inset the focus rectangle a few px inside the face.
+        fr := WinFocusRect {
+            visible: parent.has-focus;
+            inset: 3px;
+        }
+        } // rec-kb
     }
 
     // lblRecent "Or open a recent macro:" at (197,12).
@@ -113,6 +144,57 @@ export component WelcomeForm inherits DialogWindow {
         border-color: #a0a0a0;
         clip: true;
 
+        // C# listRecent is a ListBox, TabIndex 1 (WelcomeForm.cs:114):
+        // Tab stops here, Up/Down move the selection (no wraparound,
+        // WinForms default). C# closes on SelectedIndexChanged
+        // (WelcomeForm.cs:60-67) — the first arrow key opens the file,
+        // so arrows emit recent-picked immediately like the real
+        // control. Space does nothing (ListBox has no Space action).
+        // Disabled — and skipped by Tab — when the list shows
+        // "none found" (WelcomeForm_Load sets Enabled=false).
+        list-kb := FocusScope {
+            width: 100%;
+            height: 100%;
+            enabled: root.has-recent;
+
+            capture-key-pressed(event) => {
+                if (event.text == Key.DownArrow) {
+                    if (root.has-recent && root.shown-files.length > 0) {
+                        root.sel-index = root.sel-index < 0
+                            ? 0
+                            : Math.min(root.sel-index + 1, root.shown-files.length - 1);
+                        root.recent-picked(root.shown-files[root.sel-index]);
+                    }
+                    accept
+                } else if (event.text == Key.UpArrow) {
+                    if (root.has-recent && root.shown-files.length > 0) {
+                        root.sel-index = root.sel-index < 0
+                            ? root.shown-files.length - 1
+                            : Math.max(root.sel-index - 1, 0);
+                        root.recent-picked(root.shown-files[root.sel-index]);
+                    }
+                    accept
+                } else if (event.text == Key.Return) {
+                    if (root.has-recent && root.sel-index >= 0
+                        && root.sel-index < root.shown-files.length) {
+                        root.recent-picked(root.shown-files[root.sel-index]);
+                    }
+                    accept
+                } else {
+                    reject
+                }
+            }
+
+            // Clicking the empty part of the list still focuses it —
+            // WinForms controls take focus on mouse-down.
+            list-bg-touch := TouchArea {
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        list-kb.focus();
+                    }
+                }
+            }
+
         // WinForms ListBox item height at 8.25pt ≈ 14px (56px box shows
         // ~4 recent entries, not 3).
         for item[i] in root.shown-files : Rectangle {
@@ -120,22 +202,38 @@ export component WelcomeForm inherits DialogWindow {
             y: i * 14px;
             width: 100%;
             height: 14px;
-            background: item-touch.has-hover && root.has-recent ? #dbe9f9 : transparent;
+            // Selected row gets the WinForms highlight colour; keyboard
+            // navigation needs a visible selection.
+            background: root.has-recent && i == root.sel-index
+                ? #316ac5
+                : (item-touch.has-hover && root.has-recent ? #dbe9f9 : transparent);
 
             Text {
                 x: 4px;
                 y: (parent.height - self.height) / 2;
                 width: parent.width - 8px;
                 text: item;
-                color: root.has-recent ? #000000 : #6D6D6D;
+                color: root.has-recent && i == root.sel-index
+                    ? #ffffff
+                    : (root.has-recent ? #000000 : #6D6D6D);
                 font-size: 11px;
                 overflow: elide;
             }
             item-touch := TouchArea {
                 enabled: root.has-recent;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        list-kb.focus();
+                    }
+                }
                 clicked => { root.recent-picked(item); }
             }
         }
+
+        list-fr := WinFocusRect {
+            visible: parent.has-focus;
+        }
+        } // list-kb
     }
 
     // cbDisable at (12,106), Anchor=6 (Bottom|Left): 31px from bottom.
