@@ -133,8 +133,9 @@ export component DlgButton inherits Rectangle {
     in property <bool> bold: false;
     height: 23px;
 
-    // Win7-themed push button: rounded corners, vertical face gradient,
-    // subtle state shifts (hover lightens, press darkens). Disabled is
+    // Win7-themed push button: rounded corners, subtle vertical face
+    // gradient (near-white top -> #f0f0f0-ish bottom), state shifts
+    // (hover lightens with a blue tint, press darkens). Disabled is
     // the flat grey plate WinForms draws.
     border-radius: 3px;
     border-width: 1px;
@@ -145,7 +146,7 @@ export component DlgButton inherits Rectangle {
             ? @linear-gradient(180deg, #d6d6d6 0%, #c4c4c4 100%)
             : (ta.has-hover
                 ? @linear-gradient(180deg, #f4f9ff 0%, #dce9f7 100%)
-                : #ffffff));
+                : @linear-gradient(180deg, #fdfdfd 0%, #f5f5f5 50%, #ededed 100%)));
 
     // WinForms keyboard focus: the scope is the Tab stop, Space clicks,
     // and the dotted focus rectangle shows while it has focus.
@@ -159,7 +160,8 @@ export component DlgButton inherits Rectangle {
             width: 100%;
             height: 100%;
             text: root.text;
-            color: root.enabled ? #000000 : #808080;
+            // Disabled button text is SystemColors.GrayText.
+            color: root.enabled ? #000000 : #6d6d6d;
             horizontal-alignment: center;
             vertical-alignment: center;
             font-size: 11px;
@@ -212,9 +214,11 @@ export component DlgEdit inherits Rectangle {
     out property <bool> input-has-focus: ti.has-focus;
     height: 20px;
 
+    // Themed Edit control: white sunken face, ~#7a7a7a 1px border
+    // (lighter when disabled).
     background: root.enabled ? #ffffff : #f0f0f0;
     border-width: 1px;
-    border-color: #a0a0a0;
+    border-color: root.enabled ? #7a7a7a : #a0a0a0;
     clip: !root.single-line;
 
     // Invisible probe measuring the wrapped content height — same text
@@ -332,15 +336,17 @@ export component DlgCheckBox inherits Rectangle {
         y: (parent.height - 13px) / 2;
         width: 13px;
         height: 13px;
-        background: root.checked && root.enabled ? #ffffff : #ffffff;
+        // WinForms checkbox glyph: 13px box, ~#7a7a7a border, white face.
+        background: #ffffff;
         border-width: 1px;
-        border-color: root.enabled ? #7f7f7f : #a0a0a0;
+        border-color: root.enabled ? #7a7a7a : #a0a0a0;
 
         if root.checked : Text {
             width: 100%;
             height: 100%;
             text: "✓";
-            color: root.enabled ? #000000 : #808080;
+            // Disabled glyph is SystemColors.GrayText.
+            color: root.enabled ? #000000 : #6d6d6d;
             horizontal-alignment: center;
             vertical-alignment: center;
             font-size: 11px;
@@ -364,7 +370,7 @@ export component DlgCheckBox inherits Rectangle {
             x: 18px;
             y: (parent.height - self.height) / 2;
             text: root.text;
-            color: root.enabled ? #000000 : #808080;
+            color: root.enabled ? #000000 : #6d6d6d;
             font-size: 11px;
         }
 
@@ -416,8 +422,9 @@ export component DlgRadioButton inherits Rectangle {
         width: 13px;
         height: 13px;
         border-radius: 6.5px;
+        // WinForms radio glyph: circle with ~#7a7a7a border.
         border-width: 1px;
-        border-color: root.enabled ? #7f7f7f : #a0a0a0;
+        border-color: root.enabled ? #7a7a7a : #a0a0a0;
         background: #ffffff;
 
         if root.checked : Rectangle {
@@ -426,7 +433,7 @@ export component DlgRadioButton inherits Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: 3.5px;
-            background: root.enabled ? #000000 : #808080;
+            background: root.enabled ? #000000 : #6d6d6d;
         }
     }
 
@@ -445,7 +452,7 @@ export component DlgRadioButton inherits Rectangle {
             x: 18px;
             y: (parent.height - self.height) / 2;
             text: root.text;
-            color: root.enabled ? #000000 : #808080;
+            color: root.enabled ? #000000 : #6d6d6d;
             font-size: 11px;
         }
 
@@ -519,9 +526,10 @@ export component EditableCombo inherits Rectangle {
         }
     }
 
+    // Themed ComboBox: sunken white field, ~#7a7a7a 1px border.
     background: #ffffff;
     border-width: 1px;
-    border-color: #a0a0a0;
+    border-color: root.enabled ? #7a7a7a : #a0a0a0;
 
     // FocusScope wraps the text field so its capture-key-pressed runs
     // BEFORE the dialog's DialogKeyScope (capture order is innermost
@@ -619,9 +627,12 @@ export component EditableCombo inherits Rectangle {
         y: 0px;
         width: 20px;
         height: parent.height;
-        background: caret-touch.has-hover && root.enabled ? #dbe9f9 : #f0f0f0;
+        // Themed combo dropdown button: light vertical gradient face.
+        background: !root.enabled ? #e4e4e4
+            : (caret-touch.has-hover ? #dbe9f9
+            : @linear-gradient(180deg, #f7f7f7 0%, #ececec 100%));
         border-width: 1px;
-        border-color: #a0a0a0;
+        border-color: root.enabled ? #7a7a7a : #a0a0a0;
 
         Text {
             width: 100%;
@@ -660,8 +671,9 @@ export component EditableCombo inherits Rectangle {
         width: parent.width;
         height: root.dd-height;
         background: #ffffff;
+        // WinForms dropdown list border (~#7a7a7a).
         border-width: 1px;
-        border-color: #a0a0a0;
+        border-color: #7a7a7a;
 
         Flickable {
             width: 100%;
@@ -731,8 +743,9 @@ export component ComboPopup inherits Rectangle {
 
     height: min(root.dd-max-height, max(0, root.values.length) * 22px);
     background: #ffffff;
+    // WinForms dropdown list border (~#7a7a7a).
     border-width: 1px;
-    border-color: #a0a0a0;
+    border-color: #7a7a7a;
 
     // Same as EditableCombo: opening highlights the current item.
     // Bound to the same underlying props as the combo's own handler via
@@ -807,7 +820,10 @@ export component QuestionLink inherits Rectangle {
             width: 100%;
             height: 100%;
             text: "?";
-            color: root.enabled ? #0000ee : #6D6D6D;
+            // WinForms LinkLabel defaults: LinkColor #0000EE,
+            // ActiveLinkColor #FF0000 on hover.
+            color: root.enabled ? (ta.has-hover ? #ff0000 : #0000ee)
+                : #6d6d6d;
             horizontal-alignment: center;
             vertical-alignment: center;
             font-size: 11px;
@@ -817,7 +833,8 @@ export component QuestionLink inherits Rectangle {
             y: parent.height - 3px;
             width: 100%;
             height: 1px;
-            background: root.enabled ? #0000ee : #6D6D6D;
+            background: root.enabled ? (ta.has-hover ? #ff0000 : #0000ee)
+                : #6d6d6d;
         }
 
         ta := TouchArea {

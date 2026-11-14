@@ -31,6 +31,12 @@ export component DropDownMenu inherits Rectangle {
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
+    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right
+    // (same values as menu_strip.slint/context_menu.slint panels).
+    drop-shadow-color: #40000000;
+    drop-shadow-offset-x: 2px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-blur: 6px;
 
     callback item-activated(string);
     // Fired after any activation so the parent can close the popup.

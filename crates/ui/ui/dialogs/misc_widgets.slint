@@ -19,7 +19,8 @@ export component WinSpinInt inherits Rectangle {
 
     background: root.enabled ? #ffffff : #f0f0f0;
     border-width: 1px;
-    border-color: #a0a0a0;
+    // Themed NumericUpDown: ~#7a7a7a border like an Edit control.
+    border-color: root.enabled ? #7a7a7a : #a0a0a0;
 
     changed value => {
         root.value = min(max(root.value, root.min-value), root.max-value);
@@ -56,7 +57,7 @@ export component WinSpinInt inherits Rectangle {
         height: parent.height;
         background: root.enabled ? #f0f0f0 : #e1e1e1;
         border-width: 1px;
-        border-color: #a0a0a0;
+        border-color: root.enabled ? #7a7a7a : #a0a0a0;
 
         up := Rectangle {
             width: 100%;
@@ -127,8 +128,9 @@ export component WinCheckBox inherits Rectangle {
         width: 13px;
         height: 13px;
         background: #ffffff;
+        // WinForms checkbox glyph: ~#7a7a7a border.
         border-width: 1px;
-        border-color: root.enabled ? #7f7f7f : #a0a0a0;
+        border-color: root.enabled ? #7a7a7a : #a0a0a0;
 
         if root.checked : Text {
             width: 100%;
@@ -215,8 +217,9 @@ export component WinRadioML inherits Rectangle {
         width: 13px;
         height: 13px;
         border-radius: 6.5px;
+        // WinForms radio glyph: ~#7a7a7a border.
         border-width: 1px;
-        border-color: root.enabled ? #7f7f7f : #a0a0a0;
+        border-color: root.enabled ? #7a7a7a : #a0a0a0;
         background: #ffffff;
 
         if root.checked : Rectangle {
@@ -300,7 +303,10 @@ export component WinLink inherits Rectangle {
             width: 100%;
             height: 100%;
             text: root.text;
-            color: root.enabled ? #0066cc : #6D6D6D;
+            // WinForms LinkLabel defaults: LinkColor #0000EE,
+            // ActiveLinkColor #FF0000 while the pointer is over it.
+            color: root.enabled ? (link-ta.has-hover ? #ff0000 : #0000ee)
+                : #6d6d6d;
             font-size: 11px;
             horizontal-alignment: left;
             vertical-alignment: center;
@@ -311,9 +317,10 @@ export component WinLink inherits Rectangle {
             y: parent.height - 3px;
             width: 100%;
             height: 1px;
-            background: root.enabled ? #0066cc : #6D6D6D;
+            background: root.enabled ? (link-ta.has-hover ? #ff0000 : #0000ee)
+                : #6d6d6d;
         }
-        TouchArea {
+        link-ta := TouchArea {
             enabled: root.enabled;
             mouse-cursor: pointer;
             pointer-event(ev) => {
