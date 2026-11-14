@@ -164,6 +164,18 @@ pub fn icon_path(icon_name: &str) -> PathBuf {
         .join(format!("{icon_name}.png"))
 }
 
+/// Rail-only icon path: prefers a pre-scaled `<name>_rail24.png` (24x24,
+/// GDI+-matched resample of the 16x16 source) when present, else the 16px
+/// source. Menus/toolbar/command list keep using [`icon_path`] directly.
+fn rail_icon_path(icon_name: &str) -> PathBuf {
+    let rail = icon_path(icon_name).with_file_name(format!("{icon_name}_rail24.png"));
+    if rail.is_file() {
+        rail
+    } else {
+        icon_path(icon_name)
+    }
+}
+
 /// `MainWindow.palette-entries` model — the generated Slint `PaletteEntry`
 /// structs with `main_*` icons decoded from `assets/recorder/Icons`. The
 /// 24x24 `ImageScalingSize` equivalent happens in `palette_rail.slint`.
@@ -178,7 +190,7 @@ pub fn palette_slint_entries() -> Vec<crate::PaletteEntry> {
             icon: if r.icon_name.is_empty() {
                 slint::Image::default()
             } else {
-                slint::Image::load_from_path(&icon_path(&r.icon_name)).unwrap_or_default()
+                slint::Image::load_from_path(&rail_icon_path(&r.icon_name)).unwrap_or_default()
             },
             tip: r.tip.as_str().into(),
             action: r.action.as_str().into(),
