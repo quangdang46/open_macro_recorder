@@ -20,6 +20,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::settings::Settings;
 use crate::HotkeyModifiers;
 
@@ -28,6 +30,7 @@ use crate::HotkeyModifiers;
 const APP_DIR_NAME: &str = "OpenMacroRecorder";
 const SETTINGS_FILE: &str = "settings.json";
 const RECENT_FILE: &str = "recent.json";
+const LICENSE_FILE: &str = "license.json";
 
 /// Original recent-files cap (`RecentFile1..5`).
 pub const MAX_RECENT_FILES: usize = 5;
@@ -46,6 +49,10 @@ pub fn settings_path() -> Option<PathBuf> {
 
 pub fn recent_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join(RECENT_FILE))
+}
+
+pub fn license_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join(LICENSE_FILE))
 }
 
 /// Load settings from the platform path. Missing file, unreadable file or
@@ -192,6 +199,68 @@ pub fn record_recent_file(path: &str) {
     let _ = save_recent_files(&files);
 }
 
+// ---------------- license record ----------------
+//
+// C# `LicenseChecker` persists `Email`/`Code` as values under
+// `HKCU\Software\OpenMacroRecorder\Macro Recorder` — the SAME registry key the
+// settings import reads, but a separate JSON file here so the
+// `SettingsData` schema stays untouched. JSON keys keep the C# value
+// names (`Email`/`Code`).
+
+/// Stored license credentials (`LicenseChecker._username`/`_serial`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct LicenseRecord {
+    pub email: String,
+    pub code: String,
+}
+
+/// Load the stored license. Missing/corrupt file -> empty record
+/// (unregistered). On Windows a missing `license.json` triggers a
+/// one-time `Email`/`Code` import from the HKCU key, mirroring the
+/// settings/recent-files import.
+pub fn load_license() -> LicenseRecord {
+    match license_path() {
+        Some(path) => {
+            #[cfg(windows)]
+            if !path.exists() {
+                if let Some(imported) = import_windows_registry_license() {
+                    let _ = save_license_to(&path, &imported);
+                    return imported;
+                }
+            }
+            load_license_from(&path)
+        }
+        None => LicenseRecord::default(),
+    }
+}
+
+pub fn load_license_from(path: &Path) -> LicenseRecord {
+    let Ok(text) = fs::read_to_string(path) else {
+        return LicenseRecord::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save_license(record: &LicenseRecord) -> io::Result<()> {
+    match license_path() {
+        Some(path) => save_license_to(&path, record),
+        None => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no platform config directory",
+        )),
+    }
+}
+
+pub fn save_license_to(path: &Path, record: &LicenseRecord) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let json =
+        serde_json::to_string(record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    fs::write(path, json)
+}
+
 // ---------------- Windows registry import (E1) ----------------
 
 /// `HKCU\Software\OpenMacroRecorder\Macro Recorder` — the original's only store.
@@ -296,6 +365,17 @@ fn import_windows_registry_settings() -> Option<Settings> {
     // `Settings.Load` migrates PausePlayKey==19 right after reading.
     apply_pause_play_key_migration(&mut s);
     Some(s)
+}
+
+/// `LicenseChecker` ctor: `GetValue("Email", "")` / `GetValue("Code", "")`
+/// under the same `HKCU\Software\OpenMacroRecorder\Macro Recorder` key.
+#[cfg(windows)]
+fn import_windows_registry_license() -> Option<LicenseRecord> {
+    let key = registry_key()?;
+    Some(LicenseRecord {
+        email: key.get_value::<String, _>("Email").unwrap_or_default(),
+        code: key.get_value::<String, _>("Code").unwrap_or_default(),
+    })
 }
 
 /// `RecentFiles.LoadFromRegistry` — `RecentFile1..5` in order, empties
@@ -424,6 +504,25 @@ mod tests {
         assert_eq!(s.window_top, -1);
         assert_eq!(s.window_height, -1);
         assert_eq!(s.number_of_playbacks, 1);
+    }
+
+    #[test]
+    fn license_record_round_trip() {
+        let path = temp_file("license");
+        assert_eq!(load_license_from(&path), LicenseRecord::default());
+        let rec = LicenseRecord {
+            email: "jane@example.com".to_string(),
+            code: "QUJD-REVGRw==".to_string(),
+        };
+        save_license_to(&path, &rec).unwrap();
+        // JSON keys mirror the C# registry value names.
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"Email\":\"jane@example.com\""));
+        assert!(text.contains("\"Code\":\"QUJD-REVGRw==\""));
+        assert_eq!(load_license_from(&path), rec);
+        // Corrupt -> empty.
+        fs::write(&path, b"garbage").unwrap();
+        assert_eq!(load_license_from(&path), LicenseRecord::default());
     }
 
     #[test]

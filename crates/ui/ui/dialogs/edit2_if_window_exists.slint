@@ -102,4 +102,14 @@ export component EditIfWindowExistsForm inherits EditDialogBase {
         dlg-keys.field-focus-claimed = true;
         windows-combo.focus-input();
     }
+
+    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// on the offending field (plain focus, no SelectAll) — `focus-field`
+    /// maps the reject key to that control.
+    public function focus-field(key: string) {
+        if key == "windows" {
+            windows-combo.focus-input();
+        }
+    }
+
 }

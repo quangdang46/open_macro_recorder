@@ -640,6 +640,9 @@ pub struct AppState {
     /// `is-admin` / `is-licensed` — set by the app (licensing bead).
     pub is_admin: bool,
     pub is_licensed: bool,
+    /// `_titleSuffix` text — `" (licensed to {user})"` or
+    /// `" (UNLICENSED)"`, set by the app from `LicenseState`.
+    pub license_title_suffix: String,
     // ---- deferred-flow state ----------------------------------------------
     pending_dialog: Option<PendingDialog>,
     pending_record_mode: Option<RecordMergeMode>,
@@ -719,6 +722,7 @@ impl AppState {
             persist_settings: false,
             is_admin: false,
             is_licensed: false,
+            license_title_suffix: " (UNLICENSED)".to_string(),
             pending_dialog: None,
             pending_record_mode: None,
             pending_ensure_visible: None,
@@ -968,6 +972,7 @@ impl AppState {
             file_path: self.file_path.clone().unwrap_or_default(),
             title_set: self.title_set,
             title_license_suffix: self.title_license_suffix,
+            title_suffix: self.license_title_suffix.clone(),
             hk_record: crate::hotkey::menu_label(
                 self.settings.record_key,
                 self.settings.record_key_mod.0,
@@ -2460,6 +2465,8 @@ pub struct MenuState {
     /// startup `NewFile`/`LoadFile`/`SaveAs` rewrite (C# appends it once
     /// in Load, after the argv file load).
     pub title_license_suffix: bool,
+    /// `_titleSuffix` text (`" (licensed to {user})"` / `" (UNLICENSED)"`).
+    pub title_suffix: String,
     /// Actions menu shortcut labels — C# binds them to the configured
     /// Hotkey objects (`_hkRecord`/`_hkPlay`/`_hkStepByStepPlay`).
     pub hk_record: String,

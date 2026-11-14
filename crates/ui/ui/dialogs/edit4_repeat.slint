@@ -89,7 +89,7 @@ export component EditRepeatForm inherits EditDialogBase {
     }
     // txtRandomRepeatNumberUpperLimit (270,179,43x20), default 10;
     // designer leaves Maximum at the NumericUpDown default (100).
-    WinSpinInt {
+    upper-edit := WinSpinInt {
         x: 270px;
         y: 179px;
         width: 43px;
@@ -107,5 +107,17 @@ export component EditRepeatForm inherits EditDialogBase {
         dlg-keys.field-focus-claimed = true;
         count-edit.focus-input();
         count-edit.select-all-input();
+    }
+
+    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// on the offending field (plain focus, no SelectAll) — `focus-field`
+    /// maps the reject key to that control.
+    public function focus-field(key: string) {
+        if key == "count" {
+            count-edit.focus-input();
+        }
+        if key == "upper" {
+            upper-edit.focus-input();
+        }
     }
 }

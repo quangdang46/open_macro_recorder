@@ -13,6 +13,9 @@ rand.workspace = true
 chrono.workspace = true
 regex.workspace = true
 base64.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
+sha1.workspace = true
 image.workspace = true
 directories.workspace = true
 # fd-lock works on Unix and Windows (LockFileEx); needed by

@@ -43,4 +43,14 @@ export component EditTypeDateForm inherits EditDialogBase {
         format-edit.focus-input();
         format-edit.select-all-input();
     }
+
+    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// on the offending field (plain focus, no SelectAll) — `focus-field`
+    /// maps the reject key to that control.
+    public function focus-field(key: string) {
+        if key == "format" {
+            format-edit.focus-input();
+        }
+    }
+
 }

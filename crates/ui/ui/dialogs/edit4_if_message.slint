@@ -54,4 +54,13 @@ export component EditIfMessageForm inherits EditDialogBase {
         message-edit.focus-input();
         message-edit.select-all-input();
     }
+
+    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// on the offending field (plain focus, no SelectAll) — `focus-field`
+    /// maps the reject key to that control.
+    public function focus-field(key: string) {
+        if key == "message" {
+            message-edit.focus-input();
+        }
+    }
 }

@@ -47,4 +47,14 @@ export component EditIncrClipForm inherits EditDialogBase {
         value-edit.focus-input();
         value-edit.select-all-input();
     }
+
+    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// on the offending field (plain focus, no SelectAll) — `focus-field`
+    /// maps the reject key to that control.
+    public function focus-field(key: string) {
+        if key == "value" {
+            value-edit.focus-input();
+        }
+    }
+
 }

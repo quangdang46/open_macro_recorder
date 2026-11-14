@@ -77,4 +77,17 @@ export component EditCopyFileForm inherits EditDialogBase {
         from-edit.focus-input();
         from-edit.select-all-input();
     }
+
+    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// on the offending field (plain focus, no SelectAll) — `focus-field`
+    /// maps the reject key to that control.
+    public function focus-field(key: string) {
+        if key == "from" {
+            from-edit.focus-input();
+        }
+        if key == "to" {
+            to-edit.focus-input();
+        }
+    }
+
 }

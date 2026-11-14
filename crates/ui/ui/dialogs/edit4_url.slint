@@ -30,7 +30,7 @@ export component EditURLForm inherits EditDialogBase {
         text: "Web address:";
         color: #000000;
     }
-    DlgEdit {
+    url-edit := DlgEdit {
         x: 92px;
         y: 122px;
         width: 400px;
@@ -56,4 +56,13 @@ export component EditURLForm inherits EditDialogBase {
     }
 
     callback test-launch();
+
+    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// on the offending field (plain focus, no SelectAll) — `focus-field`
+    /// maps the reject key to that control.
+    public function focus-field(key: string) {
+        if key == "url" {
+            url-edit.focus-input();
+        }
+    }
 }

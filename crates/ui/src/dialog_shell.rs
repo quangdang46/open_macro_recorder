@@ -60,7 +60,9 @@ use openrecorder_engine::command::SharedCommand;
 use openrecorder_engine::host::PlaybackHost;
 use slint::ComponentHandle;
 
-use crate::dialogs_edit1::{self, DialogOutcome, DialogReject, EditDialogHooks, NotifyRequest};
+use crate::dialogs_edit1::{
+    self, DialogOutcome, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
+};
 use crate::dialogs_edit2::{
     self, BrowseTarget, CopyFileDraft, DelFileDraft, Edit2DialogHooks, FileOpenDraft,
     IfFileExistsDraft, IfProcessDraft, IncrClipDraft, MoveWndDraft, SetClipDraft, TypeDateDraft,
@@ -742,7 +744,7 @@ fn attach_ok_cancel<C>(
     closed: &Rc<dyn Fn(DialogOutcome)>,
     commit: impl Fn(&C) -> Result<(), DialogReject> + 'static,
 ) where
-    C: Edit2Chrome + ComponentHandle + 'static,
+    C: Edit2Chrome + FocusField + ComponentHandle + 'static,
 {
     let weak = form.as_weak();
     let closed_ok = closed.clone();
@@ -764,7 +766,9 @@ fn attach_ok_cancel<C>(
                 let _ = f.hide();
                 closed_ok(DialogOutcome::Confirmed);
             }
-            Err(reject) => dialogs_edit2::notify_reject(&hooks, &reject),
+            Err(reject) => {
+                dialogs_edit1::notify_reject_focus(&f, &hooks, &reject);
+            }
         }
     });
     let weak = form.as_weak();
@@ -798,7 +802,7 @@ fn attach_if_chrome<C>(
     hooks: &Edit2DialogHooks,
     test: impl Fn(&C) -> Option<bool> + 'static,
 ) where
-    C: Edit2IfChrome + ComponentHandle + 'static,
+    C: Edit2IfChrome + FocusField + ComponentHandle + 'static,
 {
     let weak = form.as_weak();
     let hooks2 = hooks.clone();
@@ -943,7 +947,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
                     let cmd3 = cmd.clone();
                     let hooks4 = hooks2.clone();
                     attach_if_chrome(&form, &hooks4, move |f| {
-                        IfFileExistsDraft::from_form(f).test(&cmd3, &*host2, &hooks3)
+                        IfFileExistsDraft::from_form(f).test(&cmd3, &*host2, &hooks3, f)
                     });
                 }
                 Ok(None) => finish_edit(ctx, DialogOutcome::Cancelled),
@@ -985,7 +989,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
                     let hooks4 = hooks2.clone();
                     attach_if_chrome(&form, &hooks4, move |f| {
                         WindowTitleDraft::from_if_window_exists_form(f)
-                            .test_if_window_exists(&cmd3, &*host2, &hooks3)
+                            .test_if_window_exists(&cmd3, &*host2, &hooks3, f)
                     });
                 }
                 Ok(None) => finish_edit(ctx, DialogOutcome::Cancelled),
@@ -1009,7 +1013,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
                     let hooks4 = hooks2.clone();
                     attach_if_chrome(&form, &hooks4, move |f| {
                         WindowTitleDraft::from_if_wnd_in_focus_form(f)
-                            .test_if_wnd_in_focus(&cmd3, &*host2, &hooks3)
+                            .test_if_wnd_in_focus(&cmd3, &*host2, &hooks3, f)
                     });
                 }
                 Ok(None) => finish_edit(ctx, DialogOutcome::Cancelled),
@@ -1032,7 +1036,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
                     let hooks3 = hooks2.clone();
                     let hooks4 = hooks2.clone();
                     attach_if_chrome(&form, &hooks4, move |f| {
-                        IfProcessDraft::from_form(f).test(&cmd3, &*host2, &hooks3)
+                        IfProcessDraft::from_form(f).test(&cmd3, &*host2, &hooks3, f)
                     });
                 }
                 Ok(None) => finish_edit(ctx, DialogOutcome::Cancelled),
@@ -1478,7 +1482,48 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
     let _ = ctx;
 }
 
-/// `help.about` — `AboutForm` + `load_about_form` (licensing stub text).
+/// `Register()` result -> the C# side effects: `OK` shows the
+/// thank-you box then `Application.Exit`; `Wrong` shows "This serial
+/// number is invalid"; `Expired` shows nothing inside `Register` —
+/// `show_expired_prompt` adds the `TrialForm.btnRegister_Click`
+/// upgrade Yes/No (the UpdateFailForm path discards the result, so it
+/// passes `false`).
+fn apply_register_result(
+    ctx: &ShellCtx,
+    result: dialogs_misc::LicenseVerify,
+    show_expired_prompt: bool,
+) {
+    use crate::licensing;
+    match result {
+        dialogs_misc::LicenseVerify::Ok => {
+            message_dialog()
+                .set_description(licensing::REGISTER_THANKS_MESSAGE)
+                .show();
+            // `Application.Exit` — the whole app quits; the user must
+            // restart to pick up the new license (C# compatibility).
+            let _ = slint::quit_event_loop();
+        }
+        dialogs_misc::LicenseVerify::Invalid => {
+            message_dialog()
+                .set_description(licensing::REGISTER_INVALID_MESSAGE)
+                .show();
+        }
+        dialogs_misc::LicenseVerify::Expired
+            if show_expired_prompt
+                && confirm_yes_no_titled(
+                    licensing::TRIAL_SERIAL_EXPIRED_MESSAGE,
+                    licensing::TRIAL_SERIAL_EXPIRED_TITLE,
+                ) =>
+        {
+            ctx.recorder
+                .host()
+                .open_url(dialogs_misc::TRIAL_UPGRADE_URL);
+        }
+        _ => {}
+    }
+}
+
+/// `help.about` — `AboutForm` + `load_about_form` (real license text).
 fn open_about_dialog() {
     let form = match AboutForm::new() {
         Ok(f) => f,
@@ -1487,7 +1532,8 @@ fn open_about_dialog() {
             return;
         }
     };
-    dialogs_misc::load_about_form(&form);
+    let license = crate::licensing::LicenseState::load();
+    dialogs_misc::load_about_form(&form, license.registered_user());
     {
         let weak = form.as_weak();
         form.on_ok(move || {
@@ -1504,8 +1550,8 @@ fn open_about_dialog() {
     }
 }
 
-/// `help.register` — `TrialForm` with Evaluate disabled (the licensing
-/// stub). Register always yields `Invalid`; purchase opens the URL.
+/// `help.register` — `TrialForm` with Evaluate disabled. Real license
+/// state drives the captions; Register runs the real verify+persist.
 fn open_register_dialog(ctx: &ShellCtx) {
     let form = match TrialForm::new() {
         Ok(f) => f,
@@ -1514,7 +1560,7 @@ fn open_register_dialog(ctx: &ShellCtx) {
             return;
         }
     };
-    let view = dialogs_misc::register_trial_view();
+    let view = crate::licensing::LicenseState::load().register_view();
     dialogs_misc::load_trial_form(&form, &view);
 
     {
@@ -1535,20 +1581,9 @@ fn open_register_dialog(ctx: &ShellCtx) {
                 return;
             };
             let draft = dialogs_misc::trial_draft_from_form(&f);
-            match dialogs_misc::trial_register_attempt(&draft) {
-                // C# `Register() == Expired` -> Yes/No "Serial expired";
-                // Yes opens the upgrade URL. `Invalid` is silent.
-                dialogs_misc::LicenseVerify::Expired
-                    if confirm_yes_no_titled(
-                        "Gosh, sorry, your serial number is not valid for this version. Would you like to purchase an upgrade? It's only half the price for you.",
-                        "Serial expired",
-                    ) => {
-                        ctx2.recorder
-                            .host()
-                            .open_url(dialogs_misc::TRIAL_UPGRADE_URL);
-                    }
-                _ => {}
-            }
+            let result =
+                crate::licensing::LicenseState::load().register(&draft.username, &draft.serial);
+            apply_register_result(&ctx2, result, true);
         });
     }
     {
@@ -1580,7 +1615,7 @@ pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
     if licensing::update_check_skipped(check_for_updates, 0) {
         return;
     }
-    match licensing::check_for_updates(&LicenseState::STUB, show_latest_ver_msg) {
+    match licensing::check_for_updates(&LicenseState::load(), show_latest_ver_msg) {
         UpdateCheck::Silent => {}
         UpdateCheck::LatestVersion => {
             // `MessageBox.Show("You are using the latest version!")` —
@@ -1714,10 +1749,14 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
                 _ => {
                     let _ = f.hide();
                     // C# `btnOK_Click` calls `LicenseChecker.Register(username,
-                    // serial)` inline and discards the result — no follow-up
-                    // dialog, the form just closes.
+                    // serial)` inline and discards the RESULT — but
+                    // `Register`'s own side effects still run (thank-you
+                    // + exit on OK, invalid box on Wrong; NO upgrade
+                    // prompt — that's TrialForm-only).
                     if choice == UpdateFailChoice::EnterSerial {
-                        let _ = dialogs_misc::license_register(&username, &serial);
+                        let result =
+                            crate::licensing::LicenseState::load().register(&username, &serial);
+                        apply_register_result(&ctx2, result, false);
                     }
                 }
             }
@@ -1750,9 +1789,9 @@ fn release_main_window(ctx: &ShellCtx) {
 /// — only `DialogResult.OK` ("Evaluate") continues into the normal
 /// startup (Welcome etc.); closing it any other way exits the app
 /// (`Application.Exit` before `Application.Run`). Licensed builds skip
-/// the gate. Under the licensing stub `is_licensed` is always false,
-/// so the trial dialog shows on every launch — the same nag the
-/// original gives unlicensed users.
+/// the gate. `is_licensed` on `AppState` is set from the real
+/// `LicenseState` at startup (`main.rs`), so a valid stored serial
+/// skips the trial dialog entirely.
 pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
     if ctx.state.borrow().is_licensed {
         // C# licensed path: `UpdateApplicationAsync` thread starts
@@ -1781,8 +1820,9 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
             return;
         }
     };
-    // Normal trial state: "N trial days left" caption, Evaluate enabled.
-    let view = dialogs_misc::trial_view(dialogs_misc::TRIAL_LENGTH_DAYS, false);
+    // Real trial state: "N trial days left" / serial-expired /
+    // trial-expired captions from `LicenseChecker` equivalents.
+    let view = crate::licensing::LicenseState::load().trial_view();
     dialogs_misc::load_trial_form(&form, &view);
 
     {
@@ -1802,15 +1842,9 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
                 return;
             };
             let draft = dialogs_misc::trial_draft_from_form(&f);
-            if dialogs_misc::trial_register_attempt(&draft) == dialogs_misc::LicenseVerify::Expired
-                && confirm_yes_no_titled(
-                    "Gosh, sorry, your serial number is not valid for this version. Would you like to purchase an upgrade? It's only half the price for you.",
-                    "Serial expired",
-                ) {
-                    ctx2.recorder
-                        .host()
-                        .open_url(dialogs_misc::TRIAL_UPGRADE_URL);
-                }
+            let result =
+                crate::licensing::LicenseState::load().register(&draft.username, &draft.serial);
+            apply_register_result(&ctx2, result, true);
         });
     }
     {

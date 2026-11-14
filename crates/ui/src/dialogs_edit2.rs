@@ -77,9 +77,10 @@ use openrecorder_engine::host::PlatformHost;
 use openrecorder_engine::primitives::Rect;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
+use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    process_names_for_dialog, window_titles_for_dialog, DialogReject, EditDialogHooks,
-    NotifyRequest,
+    notify_reject_focus, process_names_for_dialog, window_titles_for_dialog, DialogReject,
+    EditDialogHooks, FocusField, NotifyRequest,
 };
 /// `BaseEditIfForm` chrome texts — re-exported from `dialogs_edit3`
 /// (same C# base form).
@@ -90,6 +91,27 @@ use crate::{
     EditMoveWndForm, EditSetClipForm, EditSwitchToWindowForm, EditTypeDateForm, EditTypeEnvirForm,
     EditTypeTextForm,
 };
+
+// `focus-field` forwarders — every batch-2 dialog's C# `SaveCommand`
+// calls `Control.Focus()` on the offending field (MoveWnd's
+// width/height check is the exception and keeps `Message`).
+impl_focus_field!(
+    EditFileOpenForm,
+    EditCopyFileForm,
+    EditDelFileForm,
+    EditIfFileExistsForm,
+    EditCloseWindowForm,
+    EditSwitchToWindowForm,
+    EditMoveWndForm,
+    EditIfWindowExistsForm,
+    EditIfWndInFocusForm,
+    EditIfProcessForm,
+    EditSetClipForm,
+    EditIncrClipForm,
+    EditTypeTextForm,
+    EditTypeDateForm,
+    EditTypeEnvirForm,
+);
 
 // ===========================================================================
 // Shared helpers
@@ -108,7 +130,7 @@ pub fn notify_reject(hooks: &EditDialogHooks, reject: &DialogReject) {
         return;
     };
     let msg = match reject {
-        DialogReject::Message(m) => (*m).to_string(),
+        DialogReject::Message(m) | DialogReject::MessageFocused { text: m, .. } => (*m).to_string(),
         DialogReject::InvalidNumber(field) => {
             format!("Invalid number in \"{field}\".")
         }
@@ -305,7 +327,10 @@ impl FileOpenDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.path_text.trim().is_empty() {
-            return Err(DialogReject::Message(INVALID_PATH_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_PATH_MESSAGE,
+                focus: "path",
+            });
         }
         let arguments = if self.parameters_text.trim().is_empty() {
             String::new()
@@ -331,16 +356,18 @@ impl FileOpenDraft {
     /// `btnTest_Click` "Test launch": `SaveCommand()` then
     /// `ProcessCommand()` — which only calls `host.open_file`. A failed
     /// save leaves the command untouched and the STORED values launch,
-    /// exactly like the C#.
+    /// exactly like the C# (the failed `SaveCommand` still refocuses
+    /// `txPath` through `form`).
     pub fn test_launch(
         &self,
         cmd: &SharedCommand,
         host: &dyn PlatformHost,
         hooks: &Edit2DialogHooks,
+        form: &dyn FocusField,
     ) -> Option<()> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
-            notify_reject(&hooks.as_edit1_hooks(), &reject);
+            notify_reject_focus(form, &hooks.as_edit1_hooks(), &reject);
         }
         let EditDialogFields::FileOpen(f) = guard.edit_dialog_fields()? else {
             return None;
@@ -394,10 +421,16 @@ impl CopyFileDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.from_text.trim().is_empty() {
-            return Err(DialogReject::Message(INVALID_PATH_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_PATH_MESSAGE,
+                focus: "from",
+            });
         }
         if self.to_text.trim().is_empty() {
-            return Err(DialogReject::Message(INVALID_PATH_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_PATH_MESSAGE,
+                focus: "to",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::CopyFile(
             openrecorder_engine::command::CopyFileDialogFields {
@@ -453,7 +486,10 @@ impl DelFileDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.path_text.trim().is_empty() {
-            return Err(DialogReject::Message(INVALID_PATH_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_PATH_MESSAGE,
+                focus: "path",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::FilePath(
             openrecorder_engine::command::FilePathDialogFields {
@@ -506,7 +542,10 @@ impl IfFileExistsDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.path_text.trim().is_empty() {
-            return Err(DialogReject::Message(INVALID_PATH_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_PATH_MESSAGE,
+                focus: "path",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::FilePath(
             openrecorder_engine::command::FilePathDialogFields {
@@ -524,16 +563,18 @@ impl IfFileExistsDraft {
     /// `btnTest_Click`: `SaveCommand()` (validation failures are
     /// reported via `hooks.notify` and leave the command unchanged) then
     /// `EvaluateCondition()` on the effective fields. `None` when the
-    /// command isn't an IF FILE EXISTS.
+    /// command isn't an IF FILE EXISTS. `form` receives the C#
+    /// `Control.Focus()` of a rejected save.
     pub fn test(
         &self,
         cmd: &SharedCommand,
         host: &dyn PlatformHost,
         hooks: &Edit2DialogHooks,
+        form: &dyn FocusField,
     ) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
-            notify_reject(&hooks.as_edit1_hooks(), &reject);
+            notify_reject_focus(form, &hooks.as_edit1_hooks(), &reject);
         }
         let EditDialogFields::FilePath(f) = guard.edit_dialog_fields()? else {
             return None;
@@ -595,7 +636,10 @@ impl WindowTitleDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.window_title_text.trim().is_empty() {
-            return Err(DialogReject::Message(INVALID_WINDOW_TITLE_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_WINDOW_TITLE_MESSAGE,
+                focus: "windows",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::WindowCaption(
             openrecorder_engine::command::WindowCaptionDialogFields {
@@ -614,15 +658,17 @@ impl WindowTitleDraft {
     /// `btnTest_Click` for `EditIfWindowExistsForm` — `SaveCommand()`
     /// then `EvaluateCondition()` on the effective fields (see
     /// [`IfFileExistsDraft::test`]). `None` for non-caption commands.
+    /// `form` receives the C# `Control.Focus()` of a rejected save.
     pub fn test_if_window_exists(
         &self,
         cmd: &SharedCommand,
         host: &dyn PlatformHost,
         hooks: &Edit2DialogHooks,
+        form: &dyn FocusField,
     ) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
-            notify_reject(&hooks.as_edit1_hooks(), &reject);
+            notify_reject_focus(form, &hooks.as_edit1_hooks(), &reject);
         }
         let f = match guard.edit_dialog_fields()? {
             EditDialogFields::WindowCaption(f) => f,
@@ -643,10 +689,11 @@ impl WindowTitleDraft {
         cmd: &SharedCommand,
         host: &dyn PlatformHost,
         hooks: &Edit2DialogHooks,
+        form: &dyn FocusField,
     ) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
-            notify_reject(&hooks.as_edit1_hooks(), &reject);
+            notify_reject_focus(form, &hooks.as_edit1_hooks(), &reject);
         }
         let f = match guard.edit_dialog_fields()? {
             EditDialogFields::WindowCaption(f) => f,
@@ -757,7 +804,10 @@ impl MoveWndDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.window_title_text.trim().is_empty() {
-            return Err(DialogReject::Message(INVALID_WINDOW_TITLE_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_WINDOW_TITLE_MESSAGE,
+                focus: "windows",
+            });
         }
         let x = updown_i32(&self.x_text, 0, MOVE_WND_COORD_MAX, "X")?;
         let y = updown_i32(&self.y_text, 0, MOVE_WND_COORD_MAX, "Y")?;
@@ -855,7 +905,10 @@ impl IfProcessDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.process_name_text.trim().is_empty() {
-            return Err(DialogReject::Message(INVALID_PROCESS_NAME_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_PROCESS_NAME_MESSAGE,
+                focus: "processes",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::ProcessName(
             openrecorder_engine::command::ProcessNameDialogFields {
@@ -877,10 +930,11 @@ impl IfProcessDraft {
         cmd: &SharedCommand,
         host: &dyn PlatformHost,
         hooks: &Edit2DialogHooks,
+        form: &dyn FocusField,
     ) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
-            notify_reject(&hooks.as_edit1_hooks(), &reject);
+            notify_reject_focus(form, &hooks.as_edit1_hooks(), &reject);
         }
         let EditDialogFields::ProcessName(f) = guard.edit_dialog_fields()? else {
             return None;
@@ -942,7 +996,10 @@ impl SetClipDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.clip_text.trim().is_empty() && !self.prompt_for_value {
-            return Err(DialogReject::Message(INVALID_CLIP_TEXT_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_CLIP_TEXT_MESSAGE,
+                focus: "clip",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::SetClipboard(
             openrecorder_engine::command::SetClipboardDialogFields {
@@ -1004,7 +1061,10 @@ impl IncrClipDraft {
         }
         let value = updown_i32(&self.value_text, INCR_CLIP_MIN, INCR_CLIP_MAX, "Value")?;
         if value == 0 {
-            return Err(DialogReject::Message(INVALID_VALUE_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_VALUE_MESSAGE,
+                focus: "value",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::IncrementClipboard(
             openrecorder_engine::command::IncrementClipboardDialogFields { value },
@@ -1054,7 +1114,10 @@ impl TypeTextDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.text_value.trim().is_empty() {
-            return Err(DialogReject::Message(INVALID_TEXT_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_TEXT_MESSAGE,
+                focus: "text",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields {
@@ -1109,7 +1172,10 @@ impl TypeDateDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.format_text.trim().is_empty() {
-            return Err(DialogReject::Message(INVALID_TEXT_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_TEXT_MESSAGE,
+                focus: "format",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields {
@@ -1168,7 +1234,10 @@ impl TypeEnvirDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.var_name_text.trim().is_empty() {
-            return Err(DialogReject::Message(INVALID_TEXT_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_TEXT_MESSAGE,
+                focus: "var",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlainText(
             openrecorder_engine::command::PlainTextDialogFields {
@@ -1321,7 +1390,7 @@ pub fn open_edit_file_open(
             let Some(f) = weak.upgrade() else {
                 return;
             };
-            FileOpenDraft::from_form(&f).test_launch(&cmd, &*host, &hooks2);
+            FileOpenDraft::from_form(&f).test_launch(&cmd, &*host, &hooks2, &f);
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1731,6 +1800,12 @@ mod tests {
         lock_command(cmd).unwrap().edit_dialog_fields().unwrap()
     }
 
+    /// Draft tests have no Slint form — a no-op [`FocusField`].
+    struct NoFocus;
+    impl FocusField for NoFocus {
+        fn focus_field(&self, _key: &str) {}
+    }
+
     // -- OPEN FILE ---------------------------------------------------------
 
     #[test]
@@ -1769,7 +1844,10 @@ mod tests {
         };
         assert_eq!(
             draft.commit(&cmd),
-            Err(DialogReject::Message(INVALID_PATH_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_PATH_MESSAGE,
+                focus: "path",
+            })
         );
         // Command untouched.
         assert!(matches!(
@@ -1792,7 +1870,7 @@ mod tests {
             path_text: String::new(),
             ..Default::default()
         };
-        assert!(bad.test_launch(&cmd, &host, &hooks).is_some());
+        assert!(bad.test_launch(&cmd, &host, &hooks, &NoFocus).is_some());
         // open_file recorded with the stored filename.
         assert!(host
             .calls()
@@ -1814,13 +1892,19 @@ mod tests {
         };
         assert_eq!(
             d.commit(&cmd),
-            Err(DialogReject::Message(INVALID_PATH_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_PATH_MESSAGE,
+                focus: "from",
+            })
         );
         d.from_text = "a".into();
         d.to_text = "  ".into();
         assert_eq!(
             d.commit(&cmd),
-            Err(DialogReject::Message(INVALID_PATH_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_PATH_MESSAGE,
+                focus: "to",
+            })
         );
         d.to_text = "b2".into();
         d.commit(&cmd).unwrap();
@@ -1865,7 +1949,7 @@ mod tests {
         d.path_text = path.clone();
         let host = MockHost::new();
         let hooks = Edit2DialogHooks::default();
-        assert_eq!(d.test(&cmd, &host, &hooks), Some(true));
+        assert_eq!(d.test(&cmd, &host, &hooks, &NoFocus), Some(true));
         // SaveCommand ran: command now holds the new path.
         assert!(matches!(
             fields(&cmd),
@@ -1893,7 +1977,7 @@ mod tests {
         };
         let host = MockHost::new();
         let hooks = Edit2DialogHooks::default();
-        assert_eq!(draft.test(&cmd, &host, &hooks), Some(true));
+        assert_eq!(draft.test(&cmd, &host, &hooks, &NoFocus), Some(true));
         std::fs::remove_file(&file).ok();
         std::fs::remove_dir(&dir).ok();
     }
@@ -1948,7 +2032,10 @@ mod tests {
                 treat_as_regex: false,
             }
             .commit(&cmd),
-            Err(DialogReject::Message(INVALID_WINDOW_TITLE_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_WINDOW_TITLE_MESSAGE,
+                focus: "windows",
+            })
         );
     }
 
@@ -1962,9 +2049,15 @@ mod tests {
         host.window_exists_result = true;
         let hooks = Edit2DialogHooks::default();
         let d = WindowTitleDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
-        assert_eq!(d.test_if_window_exists(&cmd, &host, &hooks), Some(true));
+        assert_eq!(
+            d.test_if_window_exists(&cmd, &host, &hooks, &NoFocus),
+            Some(true)
+        );
         host.window_exists_result = false;
-        assert_eq!(d.test_if_window_exists(&cmd, &host, &hooks), Some(false));
+        assert_eq!(
+            d.test_if_window_exists(&cmd, &host, &hooks, &NoFocus),
+            Some(false)
+        );
     }
 
     #[test]
@@ -1979,13 +2072,22 @@ mod tests {
         let d = WindowTitleDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
         // `Ext.Like` is UNANCHORED: "Focused" substring-matches
         // "Focused - Editor" -> true even without wildcards.
-        assert_eq!(d.test_if_wnd_in_focus(&cmd, &host, &hooks), Some(true));
+        assert_eq!(
+            d.test_if_wnd_in_focus(&cmd, &host, &hooks, &NoFocus),
+            Some(true)
+        );
         // A non-matching caption -> false; "*" still works as wildcard.
         let mut d2 = d.clone();
         d2.window_title_text = "NoSuchWindow".into();
-        assert_eq!(d2.test_if_wnd_in_focus(&cmd, &host, &hooks), Some(false));
+        assert_eq!(
+            d2.test_if_wnd_in_focus(&cmd, &host, &hooks, &NoFocus),
+            Some(false)
+        );
         d2.window_title_text = "Focused*".into();
-        assert_eq!(d2.test_if_wnd_in_focus(&cmd, &host, &hooks), Some(true));
+        assert_eq!(
+            d2.test_if_wnd_in_focus(&cmd, &host, &hooks, &NoFocus),
+            Some(true)
+        );
     }
 
     // -- MOVE WINDOW ------------------------------------------------------------
@@ -2143,7 +2245,7 @@ mod tests {
         let mut host = MockHost::new();
         host.process_exists_result = true;
         let hooks = Edit2DialogHooks::default();
-        assert_eq!(d2.test(&cmd, &host, &hooks), Some(true));
+        assert_eq!(d2.test(&cmd, &host, &hooks, &NoFocus), Some(true));
     }
 
     // -- SET CLIPBOARD -----------------------------------------------------------
@@ -2189,7 +2291,10 @@ mod tests {
                 prompt_text: String::new(),
             }
             .commit(&cmd),
-            Err(DialogReject::Message(INVALID_CLIP_TEXT_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_CLIP_TEXT_MESSAGE,
+                focus: "clip",
+            })
         );
     }
 
@@ -2203,7 +2308,10 @@ mod tests {
                 value_text: "0".into(),
             }
             .commit(&cmd),
-            Err(DialogReject::Message(INVALID_VALUE_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_VALUE_MESSAGE,
+                focus: "value",
+            })
         );
         (IncrClipDraft {
             value_text: "-250000".into(), // clamps to -100000
@@ -2244,7 +2352,10 @@ mod tests {
                 text_value: " ".into(),
             }
             .commit(&cmd),
-            Err(DialogReject::Message(INVALID_TEXT_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_TEXT_MESSAGE,
+                focus: "text",
+            })
         );
     }
 
@@ -2295,7 +2406,10 @@ mod tests {
                 var_name_text: " ".into(),
             }
             .commit(&cmd),
-            Err(DialogReject::Message(INVALID_TEXT_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_TEXT_MESSAGE,
+                focus: "var",
+            })
         );
     }
 

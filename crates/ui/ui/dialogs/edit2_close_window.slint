@@ -89,4 +89,14 @@ export component EditCloseWindowForm inherits EditDialogBase {
         dd-max-height: windows-combo.dropdown-max-height;
     }
     } // dlg-keys
+
+    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// on the offending field (plain focus, no SelectAll) — `focus-field`
+    /// maps the reject key to that control.
+    public function focus-field(key: string) {
+        if key == "windows" {
+            windows-combo.focus-input();
+        }
+    }
+
 }

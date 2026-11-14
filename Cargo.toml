@@ -16,6 +16,11 @@ rand = "0.9"
 chrono = "0.4"
 regex = "1"
 base64 = "0.22"
+# Licensing: DSA-512 signature verification (KeyGen port) — pure-Rust,
+# safe-code bignum + the SHA-1 .NET DSA signs with.
+num-bigint = "0.4"
+num-traits = "0.2"
+sha1 = "0.10"
 image = { version = "0.25", default-features = false, features = [
     "bmp", "png", "jpeg", "gif", "webp", "tiff", "ico",
 ] }

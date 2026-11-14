@@ -23,10 +23,10 @@
 //!   DateTimePicker is always valid — but our Slint port exposes the
 //!   first-run value as text, so [`ScheduleSpec::validate`] is the
 //!   dialog-side equivalent.
-//! - Licensing is the internal notes.md A2 stub: `VerifySerialNumber()` is
-//!   always `NotRegistered`, `Register()` always `Invalid`,
-//!   `GetTrialDaysLeft(40)` returns 40. Title suffix stays
-//!   `" (UNLICENSED)"` (`main_window.slint` `title-suffix`).
+//! - Licensing verification lives in `crate::licensing::LicenseState`
+//!   (engine `license` module — real serial check, trial marker);
+//!   this module keeps only the UI-facing pieces (`LicenseVerify`,
+//!   `TrialView`, `TrialDraft` + Slint glue).
 //! - `HotkeyBindDialog` is a C#-port invention for the
 //!   launcher-absent path (the original always launched
 //!   `MacroLauncher.exe` and exited); its grid is a display-only model.
@@ -920,7 +920,7 @@ pub fn apply_welcome_draft_to_form(draft: &WelcomeDraft, form: &WelcomeForm) {
 }
 
 // ===========================================================================
-// AboutForm (379x198) — licensing stub compatibility
+// AboutForm (379x198) — license-state driven
 // ===========================================================================
 
 /// `lblVersion` — the designer placeholder is `"2.2.2.2"` but the C#
@@ -928,8 +928,7 @@ pub fn apply_welcome_draft_to_form(draft: &WelcomeDraft, form: &WelcomeForm) {
 /// .Version` = `"0.1.0.0"` (`Properties/AssemblyInfo.cs:16`), so the
 /// runtime text is the assembly version, not the designer value.
 pub const ABOUT_VERSION_TEXT: &str = "0.1.0.0";
-/// `lblDescription` when `VerifySerialNumber() != OK` (always, under the
-/// stub).
+/// `lblDescription` when `VerifySerialNumber() != OK`.
 pub const ABOUT_UNREGISTERED_TEXT: &str = "UNREGISTERED";
 
 /// `AboutForm` ctor: `VerifySerialNumber() == OK` ->
@@ -941,42 +940,33 @@ pub fn about_description_text(registered_user: Option<&str>) -> String {
     }
 }
 
-/// Load the form: version + description (stub -> always UNREGISTERED).
-pub fn load_about_form(form: &AboutForm) {
+/// Load the form: version + description
+/// (`"Registered to: \n{user}"` when licensed, else `"UNREGISTERED"`).
+pub fn load_about_form(form: &AboutForm, registered_user: Option<&str>) {
     form.set_version_text(ABOUT_VERSION_TEXT.into());
-    form.set_description_text(about_description_text(None).as_str().into());
+    form.set_description_text(about_description_text(registered_user).as_str().into());
 }
 
 // ===========================================================================
-// TrialForm (305x217) — licensing stub compatibility
+// TrialForm (305x217) — license-state driven
 // ===========================================================================
 
 /// `GetTrialDaysLeft(40)` argument — the trial length.
 pub const TRIAL_LENGTH_DAYS: i32 = 40;
 /// `btnPurchase` URL (`Process.Start`).
 pub const TRIAL_PURCHASE_URL: &str = "http://www.OpenMacroRecorder.com/macro-recorder/purchase/";
-/// `btnRegister` upgrade URL (only reachable when Register() == Expired —
-/// never under the stub).
+/// `btnRegister` upgrade URL (only reachable when Register() == Expired).
 pub const TRIAL_UPGRADE_URL: &str = "http://www.OpenMacroRecorder.com/macro-recorder/upgrade/";
 
-/// KeyGen `VerifyResult` (stub surface).
+/// KeyGen `VerifyResult` mapped for the UI. Real verification lives in
+/// `crate::licensing::LicenseState` (engine `license` module); this enum
+/// is the UI-facing shape (`NotRegistered` = nothing stored).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LicenseVerify {
     Ok,
     NotRegistered,
     Expired,
     Invalid,
-}
-
-/// `LicenseChecker` stub equivalents (internal notes.md A2):
-/// `VerifySerialNumber()` -> `NotRegistered`, `Register()` -> `Invalid`,
-/// `GetTrialDaysLeft(n)` -> `n`.
-pub fn license_verify_serial(_stored_serial: Option<&str>) -> LicenseVerify {
-    LicenseVerify::NotRegistered
-}
-
-pub fn license_register(_username: &str, _serial: &str) -> LicenseVerify {
-    LicenseVerify::Invalid
 }
 
 /// The caption/state block `TrialForm`'s ctor computes from the license
@@ -991,9 +981,8 @@ pub struct TrialView {
     pub evaluate_enabled: bool,
 }
 
-/// Port of the `TrialForm` ctor branch logic. Under the stub,
-/// `days_left == TRIAL_LENGTH_DAYS` and `serial_expired == false`, so the
-/// result is always the "N trial days left" caption with Evaluate enabled.
+/// Port of the `TrialForm` ctor branch logic: serial-expired caption,
+/// trial-expired caption, else " You have N trial days left."
 pub fn trial_view(days_left: i32, serial_verify_expired: bool) -> TrialView {
     if serial_verify_expired {
         TrialView {
@@ -1019,14 +1008,6 @@ pub fn trial_view(days_left: i32, serial_verify_expired: bool) -> TrialView {
     }
 }
 
-/// `help.register` path: `new TrialForm()` + `DisableEvaluateBtn()`.
-pub fn register_trial_view() -> TrialView {
-    TrialView {
-        evaluate_enabled: false,
-        ..trial_view(TRIAL_LENGTH_DAYS, false)
-    }
-}
-
 /// Trial/register form fields.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TrialDraft {
@@ -1036,7 +1017,7 @@ pub struct TrialDraft {
 
 // ---- Slint wrappers -------------------------------------------------------
 
-/// Push the stub trial view + empty fields into the form.
+/// Push the computed trial view + empty fields into the form.
 pub fn load_trial_form(form: &TrialForm, view: &TrialView) {
     form.set_trial_note(view.trial_note.as_str().into());
     form.set_show_serial_expired(view.show_serial_expired);
@@ -1051,13 +1032,6 @@ pub fn trial_draft_from_form(form: &TrialForm) -> TrialDraft {
         username: form.get_username().to_string(),
         serial: form.get_serial().to_string(),
     }
-}
-
-/// `btnRegister_Click`: `LicenseChecker.Register(user, serial)` — always
-/// `Invalid` under the stub, so the Expired->upgrade-prompt branch is dead
-/// code (kept for compatibility, see [`license_register`]).
-pub fn trial_register_attempt(draft: &TrialDraft) -> LicenseVerify {
-    license_register(&draft.username, &draft.serial)
 }
 
 // ===========================================================================
@@ -1359,7 +1333,7 @@ impl UpdateFailChoice {
 
 /// `rbDismiss` -> `Settings.CheckForUpdates = false`; `rbCheckPricing` ->
 /// opens the purchase URL (shell's job); `rbEnterSerial` -> `Register()`
-/// (always `Invalid` under the stub — result discarded in C#).
+/// (the C# discards the return but `Register`'s own side effects run).
 pub fn update_fail_apply_choice(choice: UpdateFailChoice, settings: &mut Settings) {
     if choice == UpdateFailChoice::Dismiss {
         settings.check_for_updates = false;
@@ -1653,7 +1627,7 @@ mod tests {
     // ---------------- About / Trial --------------------------------------
 
     #[test]
-    fn about_is_unregistered_under_stub() {
+    fn about_description_text_branches() {
         assert_eq!(about_description_text(None), "UNREGISTERED");
         assert_eq!(
             about_description_text(Some("Jane")),
@@ -1661,12 +1635,6 @@ mod tests {
         );
         // C# ctor shows the assembly version, not the designer "2.2.2.2".
         assert_eq!(ABOUT_VERSION_TEXT, "0.1.0.0");
-        // Stub: verify is never OK, register never succeeds.
-        assert_eq!(
-            license_verify_serial(Some("x")),
-            LicenseVerify::NotRegistered
-        );
-        assert_eq!(license_register("u", "s"), LicenseVerify::Invalid);
     }
 
     #[test]
@@ -1681,10 +1649,6 @@ mod tests {
         let v = trial_view(TRIAL_LENGTH_DAYS, false);
         assert_eq!(v.trial_note, " You have 40 trial days left.");
         assert!(v.evaluate_enabled);
-        // help.register disables Evaluate.
-        let v = register_trial_view();
-        assert!(!v.evaluate_enabled);
-        assert!(v.trial_note.contains("40 trial days"));
     }
 
     // ---------------- BulkEditTimeouts ------------------------------------

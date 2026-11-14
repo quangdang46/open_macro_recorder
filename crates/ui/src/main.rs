@@ -323,6 +323,12 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // `UpdateAdminMenu`/`IsAdmin` — drives "Restart as administrator"
     // visibility (`Visible = !IsAdmin()`).
     state.is_admin = dialog_shell::platform_is_admin();
+    // `LicenseChecker.VerifySerialNumber()` — drives `is-licensed`
+    // (Register menu visibility, compile-to-EXE 30-command cap,
+    // startup trial gate) and the `title-suffix` text.
+    let license = ui::licensing::LicenseState::load();
+    state.is_licensed = license.is_licensed();
+    state.license_title_suffix = license.title_suffix();
     // macOS TCC prompts (platform addition — Windows needs none): the
     // request_* helpers trigger the async system prompts; the app works
     // without them but RECORD/PLAY/screen commands silently fail.
@@ -1445,6 +1451,7 @@ fn refresh_window(window: &ui::MainWindow, state: &AppState, rows_sync: &RefCell
     window.set_file_path(ms.file_path.as_str().into());
     window.set_title_set(ms.title_set);
     window.set_title_license_suffix(ms.title_license_suffix);
+    window.set_title_suffix(ms.title_suffix.as_str().into());
     // C# `MainForm` ctor: menu ShortcutKeys come from the configured
     // Hotkey objects, so the labels track Tools > Bind hotkeys.
     window.set_menu_hk_record(ms.hk_record.as_str().into());

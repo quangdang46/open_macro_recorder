@@ -84,7 +84,10 @@ use openrecorder_engine::primitives::ClipboardCompareType;
 use openrecorder_engine::{MacroCommandsCollection, PlatformHost, PlaybackHost};
 use slint::ComponentHandle;
 
-use crate::dialogs_edit1::{DialogOutcome, DialogReject, EditDialogHooks, NotifyRequest};
+use crate::dialogs_edit1::impl_focus_field;
+use crate::dialogs_edit1::{
+    notify_reject_focus, DialogOutcome, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
+};
 use crate::dialogs_edit2::{
     lock_command, notify_reject, string_model, INVALID_PATH_MESSAGE, INVALID_TEXT_MESSAGE,
 };
@@ -96,6 +99,22 @@ use crate::{
     EditIfMessageForm, EditLabelForm, EditMessageBoxForm, EditPlayMacroForm, EditRasForm,
     EditRepeatForm, EditShutdownForm, EditURLForm,
 };
+
+// `focus-field` forwarders — the batch-4 dialogs whose C# `SaveCommand`
+// calls `Control.Focus()` (IF CUR ITERATION, RAS and SHUTDOWN have no
+// `.Focus()` site and get none).
+impl_focus_field!(
+    EditCommentForm,
+    EditCSharpForm,
+    EditGotoForm,
+    EditIfClipForm,
+    EditIfMessageForm,
+    EditLabelForm,
+    EditMessageBoxForm,
+    EditPlayMacroForm,
+    EditRepeatForm,
+    EditURLForm,
+);
 
 // ===========================================================================
 // Shared constants (verbatim C# MessageBox texts) + dialog session
@@ -225,7 +244,10 @@ impl CommentDraft {
         }
         let text = self.text.trim();
         if text.is_empty() {
-            return Err(DialogReject::Message(INVALID_COMMENT_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_COMMENT_MESSAGE,
+                focus: "comment",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Comment(CommentDialogFields {
             text: text.to_string(),
@@ -285,7 +307,10 @@ impl CSharpDraft {
             || !self.code.contains("Program")
             || !self.code.contains("Main()")
         {
-            return Err(DialogReject::Message(INVALID_CSHARP_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_CSHARP_MESSAGE,
+                focus: "code",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::RunCSharp(RunCSharpDialogFields {
             csharp_code: self.code.trim().to_string(),
@@ -342,7 +367,10 @@ impl GotoDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.label_name.trim().is_empty() {
-            return Err(DialogReject::Message(INVALID_LABEL_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_LABEL_MESSAGE,
+                focus: "label",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Goto(GotoDialogFields {
             label_name: self.label_name.clone(),
@@ -414,7 +442,10 @@ impl IfClipDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.clipboard_text.is_empty() && self.compare_mode != 3 {
-            return Err(DialogReject::Message(INVALID_IF_CLIP_TEXT_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_IF_CLIP_TEXT_MESSAGE,
+                focus: "clip",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfClip(IfClipDialogFields {
             compared_text: self.clipboard_text.clone(),
@@ -434,16 +465,18 @@ impl IfClipDraft {
     /// `btnTest_Click`: `SaveCommand()` (failures reported via
     /// `hooks.notify`, command keeps old values) then
     /// `EvaluateCondition()` on the effective fields.
-    /// `None` when the command isn't an IF CLIPBOARD.
+    /// `None` when the command isn't an IF CLIPBOARD. `form` receives
+    /// the C# `Control.Focus()` of a rejected save.
     pub fn test(
         &self,
         cmd: &SharedCommand,
         host: &dyn PlatformHost,
         hooks: &EditDialogHooks,
+        form: &dyn FocusField,
     ) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
-            notify_reject(hooks, &reject);
+            notify_reject_focus(form, hooks, &reject);
         }
         let EditDialogFields::IfClip(f) = guard.edit_dialog_fields()? else {
             return None;
@@ -593,7 +626,10 @@ impl IfMessageDraft {
         }
         let text = self.message_text.trim();
         if text.is_empty() {
-            return Err(DialogReject::Message(INVALID_TEXT_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_TEXT_MESSAGE,
+                focus: "message",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::IfMessage(IfMessageDialogFields {
             message_text: text.to_string(),
@@ -609,16 +645,18 @@ impl IfMessageDraft {
 
     /// `btnTest_Click` — `EvaluateCondition` is the YES/NO prompt via the
     /// playback host (`PlayList.Host.ConfirmYesNo` in the C#).
-    /// `None` when the command isn't an IF MESSAGE.
+    /// `None` when the command isn't an IF MESSAGE. `form` receives the
+    /// C# `Control.Focus()` of a rejected save.
     pub fn test(
         &self,
         cmd: &SharedCommand,
         playback: &dyn PlaybackHost,
         hooks: &EditDialogHooks,
+        form: &dyn FocusField,
     ) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
-            notify_reject(hooks, &reject);
+            notify_reject_focus(form, hooks, &reject);
         }
         let EditDialogFields::IfMessage(f) = guard.edit_dialog_fields()? else {
             return None;
@@ -670,7 +708,10 @@ impl LabelDraft {
         }
         let name = self.label_name.trim();
         if name.is_empty() {
-            return Err(DialogReject::Message(INVALID_LABEL_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_LABEL_MESSAGE,
+                focus: "label",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Label(LabelDialogFields {
             label_name: name.to_string(),
@@ -726,7 +767,10 @@ impl MessageBoxDraft {
         }
         let text = self.message_text.trim();
         if text.is_empty() {
-            return Err(DialogReject::Message(INVALID_TEXT_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_TEXT_MESSAGE,
+                focus: "message",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::MessageBox(MessageBoxDialogFields {
             message_text: text.to_string(),
@@ -780,12 +824,18 @@ impl PlayMacroDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.path.trim().is_empty() {
-            return Err(DialogReject::Message(INVALID_PATH_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_PATH_MESSAGE,
+                focus: "path",
+            });
         }
         // C# `Trim().Length` counts UTF-16 units; `chars().count()` is the
         // closest portable equivalent (equal for BMP text).
         if self.path.trim().chars().count() > PLAY_MACRO_PATH_MAX {
-            return Err(DialogReject::Message(PLAY_MACRO_PATH_TOO_LONG_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: PLAY_MACRO_PATH_TOO_LONG_MESSAGE,
+                focus: "path",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::PlayMacro(PlayMacroDialogFields {
             filename: self.path.clone(),
@@ -917,7 +967,16 @@ impl RepeatDraft {
         if (self.repeat_mode == 0 && self.repeat_count == 0)
             || (self.repeat_mode == 3 && self.random_upper_limit == 0)
         {
-            return Err(DialogReject::Message(INVALID_REPEAT_NUMBER_MESSAGE));
+            // C# focuses txtRepeatCount for rbNumber and
+            // txtRandomRepeatNumberUpperLimit for rbRandom.
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_REPEAT_NUMBER_MESSAGE,
+                focus: if self.repeat_mode == 3 {
+                    "upper"
+                } else {
+                    "count"
+                },
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Repeat(RepeatDialogFields {
             repeat_count: self.repeat_count,
@@ -1036,7 +1095,10 @@ impl UrlDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.url.trim().is_empty() || !self.url.contains("http") {
-            return Err(DialogReject::Message(INVALID_URL_MESSAGE));
+            return Err(DialogReject::MessageFocused {
+                text: INVALID_URL_MESSAGE,
+                focus: "url",
+            });
         }
         cmd.apply_edit_dialog_fields(&EditDialogFields::Url(UrlDialogFields {
             url: self.url.clone(),
@@ -1117,7 +1179,7 @@ pub fn open_edit_comment(
             let draft = CommentDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
+                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
             }
         });
     }
@@ -1241,7 +1303,7 @@ pub fn open_edit_csharp(
                     persist_csharp_form_size(&f);
                     finish_dialog(&weak, &session, DialogOutcome::Confirmed);
                 }
-                Err(reject) => notify_reject(&hooks, &reject),
+                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
             }
         });
     }
@@ -1339,7 +1401,7 @@ pub fn open_edit_goto(
             let draft = GotoDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
+                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
             }
         });
     }
@@ -1404,7 +1466,7 @@ pub fn open_edit_if_clip(
             let draft = IfClipDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
+                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
             }
         });
     }
@@ -1427,7 +1489,7 @@ pub fn open_edit_if_clip(
                 return;
             };
             let draft = IfClipDraft::from_form(&f);
-            let result = draft.test(&cmd, &*host, &hooks);
+            let result = draft.test(&cmd, &*host, &hooks, &f);
             notify_if_result(&hooks, result);
         });
     }
@@ -1575,7 +1637,7 @@ pub fn open_edit_if_message(
             let draft = IfMessageDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
+                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
             }
         });
     }
@@ -1598,7 +1660,7 @@ pub fn open_edit_if_message(
                 return;
             };
             let draft = IfMessageDraft::from_form(&f);
-            let result = draft.test(&cmd, &*playback, &hooks);
+            let result = draft.test(&cmd, &*playback, &hooks, &f);
             notify_if_result(&hooks, result);
         });
     }
@@ -1660,7 +1722,7 @@ pub fn open_edit_label(
             let draft = LabelDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
+                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
             }
         });
     }
@@ -1723,7 +1785,7 @@ pub fn open_edit_message_box(
             let draft = MessageBoxDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
+                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
             }
         });
     }
@@ -1791,7 +1853,7 @@ pub fn open_edit_play_macro(
             let draft = PlayMacroDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
+                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
             }
         });
     }
@@ -1940,7 +2002,7 @@ pub fn open_edit_repeat(
             let draft = RepeatDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
+                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
             }
         });
     }
@@ -2068,7 +2130,7 @@ pub fn open_edit_url(
             let draft = UrlDraft::from_form(&f);
             match draft.commit(&cmd) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
+                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
             }
         });
     }
@@ -2120,6 +2182,12 @@ pub fn open_edit_url(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Headless `FocusField` for draft-level tests (no Slint form).
+    struct NoFocus;
+    impl FocusField for NoFocus {
+        fn focus_field(&self, _key: &str) {}
+    }
     use openrecorder_engine::backends::MockHost;
     use openrecorder_engine::commands::flow::{
         CommentCommand, GotoCommand, LabelCommand, PlayMacroCommand,
@@ -2161,7 +2229,10 @@ mod tests {
         d.text = "   ".into();
         assert_eq!(
             d.commit(&cmd),
-            Err(DialogReject::Message(INVALID_COMMENT_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_COMMENT_MESSAGE,
+                focus: "comment",
+            })
         );
     }
 
@@ -2190,7 +2261,10 @@ mod tests {
             let mut guard = lock_command(&cmd).unwrap();
             assert_eq!(
                 d.apply(&mut *guard),
-                Err(DialogReject::Message(INVALID_CSHARP_MESSAGE)),
+                Err(DialogReject::MessageFocused {
+                    text: INVALID_CSHARP_MESSAGE,
+                    focus: "code",
+                }),
                 "code {bad:?} should be rejected"
             );
         }
@@ -2217,7 +2291,10 @@ mod tests {
         d.label_name = "  ".into();
         assert_eq!(
             d.commit(&cmd),
-            Err(DialogReject::Message(INVALID_LABEL_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_LABEL_MESSAGE,
+                focus: "label",
+            })
         );
     }
 
@@ -2278,7 +2355,10 @@ mod tests {
         d.compare_mode = 0;
         assert_eq!(
             d.commit(&cmd),
-            Err(DialogReject::Message(INVALID_IF_CLIP_TEXT_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_IF_CLIP_TEXT_MESSAGE,
+                focus: "clip",
+            })
         );
     }
 
@@ -2294,13 +2374,13 @@ mod tests {
         });
         let d = IfClipDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
         let hooks = EditDialogHooks::default();
-        assert_eq!(d.test(&cmd, &host, &hooks), Some(true));
+        assert_eq!(d.test(&cmd, &host, &hooks, &NoFocus), Some(true));
         // not_equals flips it.
         let d = IfClipDraft {
             not_equal: true,
             ..d
         };
-        assert_eq!(d.test(&cmd, &host, &hooks), Some(false));
+        assert_eq!(d.test(&cmd, &host, &hooks, &NoFocus), Some(false));
 
         // A rejected save still evaluates the STORED values — use a
         // fresh command so the earlier successful Test didn't persist
@@ -2316,7 +2396,7 @@ mod tests {
             compare_mode: 0,
             ..Default::default()
         };
-        assert_eq!(bad.test(&cmd, &host, &hooks), Some(true));
+        assert_eq!(bad.test(&cmd, &host, &hooks, &NoFocus), Some(true));
     }
 
     // -- IF ITERATION -------------------------------------------------------
@@ -2398,7 +2478,7 @@ mod tests {
         let hooks = EditDialogHooks::default();
         d.message_text = "   ".into();
         // Rejected save -> OLD stored value is what gets prompted.
-        assert_eq!(d.test(&cmd, &host, &hooks), Some(true));
+        assert_eq!(d.test(&cmd, &host, &hooks, &NoFocus), Some(true));
         let calls = host.calls_named("confirm_yes_no");
         assert_eq!(calls.len(), 1);
         assert!(calls[0].args.contains("continue?"));
@@ -2425,7 +2505,10 @@ mod tests {
                 label_name: " ".into()
             }
             .commit(&label),
-            Err(DialogReject::Message(INVALID_LABEL_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_LABEL_MESSAGE,
+                focus: "label",
+            })
         );
 
         let mb = shared(MessageBoxCommand {
@@ -2445,7 +2528,10 @@ mod tests {
                 message_text: String::new()
             }
             .commit(&mb),
-            Err(DialogReject::Message(INVALID_TEXT_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_TEXT_MESSAGE,
+                focus: "message",
+            })
         );
     }
 
@@ -2472,12 +2558,18 @@ mod tests {
 
         assert_eq!(
             PlayMacroDraft { path: "   ".into() }.commit(&cmd),
-            Err(DialogReject::Message(INVALID_PATH_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_PATH_MESSAGE,
+                focus: "path",
+            })
         );
         let long = format!("{}{}", "a".repeat(250), "b".repeat(10));
         assert_eq!(
             PlayMacroDraft { path: long }.commit(&cmd),
-            Err(DialogReject::Message(PLAY_MACRO_PATH_TOO_LONG_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: PLAY_MACRO_PATH_TOO_LONG_MESSAGE,
+                focus: "path",
+            })
         );
     }
 
@@ -2578,7 +2670,10 @@ mod tests {
                 ..Default::default()
             }
             .commit(&shared_cmd),
-            Err(DialogReject::Message(INVALID_REPEAT_NUMBER_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_REPEAT_NUMBER_MESSAGE,
+                focus: "count",
+            })
         );
         // mode 3 with upper 0.
         assert_eq!(
@@ -2589,7 +2684,10 @@ mod tests {
                 ..Default::default()
             }
             .commit(&shared_cmd),
-            Err(DialogReject::Message(INVALID_REPEAT_NUMBER_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_REPEAT_NUMBER_MESSAGE,
+                focus: "upper",
+            })
         );
         // Prompt/clipboard modes have no zero gate.
         for mode in [1, 2] {
@@ -2654,7 +2752,10 @@ mod tests {
         for bad in ["", "   ", "ftp://x", "example.com"] {
             assert_eq!(
                 UrlDraft { url: bad.into() }.commit(&cmd),
-                Err(DialogReject::Message(INVALID_URL_MESSAGE)),
+                Err(DialogReject::MessageFocused {
+                    text: INVALID_URL_MESSAGE,
+                    focus: "url",
+                }),
                 "url {bad:?} should be rejected"
             );
         }
@@ -2664,7 +2765,10 @@ mod tests {
                 url: "HTTP://x".into()
             }
             .commit(&cmd),
-            Err(DialogReject::Message(INVALID_URL_MESSAGE))
+            Err(DialogReject::MessageFocused {
+                text: INVALID_URL_MESSAGE,
+                focus: "url",
+            })
         );
     }
 

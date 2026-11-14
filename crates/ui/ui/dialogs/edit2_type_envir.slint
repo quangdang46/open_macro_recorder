@@ -65,4 +65,14 @@ export component EditTypeEnvirForm inherits EditDialogBase {
         dlg-keys.field-focus-claimed = true;
         var-combo.focus-input();
     }
+
+    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// on the offending field (plain focus, no SelectAll) — `focus-field`
+    /// maps the reject key to that control.
+    public function focus-field(key: string) {
+        if key == "var" {
+            var-combo.focus-input();
+        }
+    }
+
 }

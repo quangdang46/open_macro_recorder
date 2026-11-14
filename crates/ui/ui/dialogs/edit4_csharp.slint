@@ -124,4 +124,13 @@ export component EditCSharpForm inherits DialogWindow {
 
     callback ok();
     callback cancel();
+
+    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// on the offending field (plain focus, no SelectAll) — `focus-field`
+    /// maps the reject key to that control.
+    public function focus-field(key: string) {
+        if key == "code" {
+            code-edit.focus-input();
+        }
+    }
 }

@@ -7,6 +7,7 @@ pub mod commands;
 pub mod commands_if;
 pub mod commands_wait;
 pub mod host;
+pub mod license;
 pub mod mcr;
 pub mod mcr_write;
 pub mod playback;
@@ -37,6 +38,10 @@ pub use command::{
     MacroCommand, RepeatState, SharedCommand,
 };
 pub use host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
+pub use license::{
+    build_date_time, serial_expiration_date, trial_days_left, verify_credentials, verify_key,
+    verify_key_at, verify_key_info, KeyInfo, VerifyResult, PUBLIC_KEY_XML,
+};
 pub use mcr_write::{
     apply_compiled_exe_trailer, compiled_exe_trailer_line, extract_compiled_exe_trailer,
     parse_compiled_exe_trailer, serialize_commands, serialize_commands_with_delay_prefixes,
@@ -59,9 +64,10 @@ pub use screen_match::{
 };
 pub use settings::Settings;
 pub use settings_store::{
-    add_recent_file, config_dir, load_recent_files, load_recent_files_from, load_settings,
-    load_settings_from, recent_path, record_recent_file, save_recent_files, save_recent_files_to,
-    save_settings, save_settings_to, settings_path, MAX_RECENT_FILES,
+    add_recent_file, config_dir, license_path, load_license, load_license_from, load_recent_files,
+    load_recent_files_from, load_settings, load_settings_from, recent_path, record_recent_file,
+    save_license, save_license_to, save_recent_files, save_recent_files_to, save_settings,
+    save_settings_to, settings_path, LicenseRecord, MAX_RECENT_FILES,
 };
 pub use single_instance::{
     forward_to_instance, send_request, AcquireError, InstanceKind, InstanceServer, ShowMeRequest,

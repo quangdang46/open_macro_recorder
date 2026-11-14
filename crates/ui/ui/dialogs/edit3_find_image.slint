@@ -69,7 +69,7 @@ export component EditFindImageForm inherits EditDialogBase {
     }
 
     // btnCapture "Capture..." @171,77 75x23
-    DlgButton {
+    capture-btn := DlgButton {
         x: 171px;
         y: 77px;
         width: 75px;
@@ -224,4 +224,13 @@ export component EditFindImageForm inherits EditDialogBase {
         color: #000000;
     }
     } // dlg-keys
+
+    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// on the offending field (plain focus, no SelectAll) — `focus-field`
+    /// maps the reject key to that control.
+    public function focus-field(key: string) {
+        if key == "capture" {
+            capture-btn.focus-control();
+        }
+    }
 }

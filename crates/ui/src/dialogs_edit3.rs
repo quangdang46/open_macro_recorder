@@ -1357,7 +1357,10 @@ pub fn open_edit_find_pixel(
                 Ok(new_cmd) => {
                     finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd))
                 }
-                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
+                Err(message) => {
+                    f.invoke_focus_field("rgb".into());
+                    notify_request(&hooks, NotifyRequest::error(message));
+                }
             }
         });
     }
@@ -1495,7 +1498,10 @@ pub fn open_edit_if_pixel_found(
                 Ok(new_cmd) => {
                     finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd))
                 }
-                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
+                Err(message) => {
+                    f.invoke_focus_field("rgb".into());
+                    notify_request(&hooks, NotifyRequest::error(message));
+                }
             }
         });
     }
@@ -1521,7 +1527,10 @@ pub fn open_edit_if_pixel_found(
             // C# still evaluates the OLD command — documented divergence).
             match PixelSearchDraft::from_if_pixel_found_form(&f).build_if_pixel_found() {
                 Ok(cmd) => notify_test_result(&hooks, cmd.eval_condition(&*host)),
-                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
+                Err(message) => {
+                    f.invoke_focus_field("rgb".into());
+                    notify_request(&hooks, NotifyRequest::error(message));
+                }
             }
         });
     }
@@ -1664,7 +1673,10 @@ pub fn open_edit_if_pixel(
                     DialogOutcome::Confirmed,
                     Some(mcr::shared_command(cmd)),
                 ),
-                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
+                Err(message) => {
+                    f.invoke_focus_field("rgb".into());
+                    notify_request(&hooks, NotifyRequest::error(message));
+                }
             }
         });
     }
@@ -1687,7 +1699,10 @@ pub fn open_edit_if_pixel(
             };
             match IfPixelColorDraft::from_form(&f).test(&*host) {
                 Ok(ok) => notify_test_result(&hooks, ok),
-                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
+                Err(message) => {
+                    f.invoke_focus_field("rgb".into());
+                    notify_request(&hooks, NotifyRequest::error(message));
+                }
             }
         });
     }
@@ -1804,7 +1819,10 @@ pub fn open_edit_find_image(
                     DialogOutcome::Confirmed,
                     Some(mcr::shared_command(cmd)),
                 ),
-                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
+                Err(message) => {
+                    f.invoke_focus_field("capture".into());
+                    notify_request(&hooks, NotifyRequest::error(message));
+                }
             }
         });
     }
@@ -1935,7 +1953,10 @@ pub fn open_edit_if_image(
                     DialogOutcome::Confirmed,
                     Some(mcr::shared_command(cmd)),
                 ),
-                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
+                Err(message) => {
+                    f.invoke_focus_field("capture".into());
+                    notify_request(&hooks, NotifyRequest::error(message));
+                }
             }
         });
     }
@@ -1961,7 +1982,10 @@ pub fn open_edit_if_image(
             d.image_bytes = image_bytes.borrow().clone();
             match d.test(&*host) {
                 Ok(ok) => notify_test_result(&hooks, ok),
-                Err(message) => notify_request(&hooks, NotifyRequest::error(message)),
+                Err(message) => {
+                    f.invoke_focus_field("capture".into());
+                    notify_request(&hooks, NotifyRequest::error(message));
+                }
             }
         });
     }

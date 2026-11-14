@@ -45,4 +45,13 @@ export component EditLabelForm inherits EditDialogBase {
         label-edit.focus-input();
         label-edit.select-all-input();
     }
+
+    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// on the offending field (plain focus, no SelectAll) — `focus-field`
+    /// maps the reject key to that control.
+    public function focus-field(key: string) {
+        if key == "label" {
+            label-edit.focus-input();
+        }
+    }
 }

@@ -116,4 +116,13 @@ export component EditIfClipForm inherits EditDialogBase {
         tx-clip.focus-input();
         tx-clip.select-all-input();
     }
+
+    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// on the offending field (plain focus, no SelectAll) — `focus-field`
+    /// maps the reject key to that control.
+    public function focus-field(key: string) {
+        if key == "clip" {
+            tx-clip.focus-input();
+        }
+    }
 }

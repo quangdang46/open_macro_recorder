@@ -133,4 +133,13 @@ export component EditIfPixelForm inherits EditDialogBase {
         x-edit.focus-input();
         x-edit.select-all-input();
     }
+
+    /// C# `SaveCommand` validation rejections call `Control.Focus()`
+    /// on the offending field (plain focus, no SelectAll) — `focus-field`
+    /// maps the reject key to that control.
+    public function focus-field(key: string) {
+        if key == "rgb" {
+            rgb-edit.focus-input();
+        }
+    }
 }

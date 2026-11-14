@@ -80,12 +80,69 @@ pub enum DialogOutcome {
 pub enum DialogReject {
     /// Blank required text; payload is the verbatim C# MessageBox body.
     Message(&'static str),
+    /// Blank required text whose C# handler also calls
+    /// `Control.Focus()` on the offending field before/with the
+    /// `MessageBox.Show`; `focus` is the dialog-local key the Slint
+    /// `focus-field(key)` function maps to that control.
+    MessageFocused {
+        text: &'static str,
+        focus: &'static str,
+    },
     /// A NumericUpDown-equivalent field held unparseable text; payload
-    /// names the field for the notify message.
+    /// names the field for the notify message. The C# NumericUpDown
+    /// can't hold invalid text, so this port-only reject has no
+    /// `Control.Focus()` counterpart.
     InvalidNumber(&'static str),
     /// `edit_dialog_fields` returned `None`/a different variant — the
     /// command is not one of the six editable batch-1 types.
     WrongCommand,
+}
+
+impl DialogReject {
+    /// The `focus-field` key of the C# `Control.Focus()` target, or
+    /// `None` for rejects whose C# handler doesn't refocus a field.
+    pub fn focus_key(&self) -> Option<&'static str> {
+        match self {
+            DialogReject::MessageFocused { focus, .. } => Some(focus),
+            _ => None,
+        }
+    }
+}
+
+/// Implemented by every edit-dialog component that declares Slint
+/// `public function focus-field(key: string)` — the C# `Control.Focus()`
+/// target of a rejected `SaveCommand`. Implement via
+/// [`impl_focus_field!`].
+pub trait FocusField {
+    /// `focus-field(key)` — `key` is [`DialogReject::focus_key`].
+    fn focus_field(&self, key: &str);
+}
+
+/// `impl FocusField` for a Slint edit-dialog component — forwards to
+/// the generated `invoke_focus_field`.
+macro_rules! impl_focus_field {
+    ($($t:ty),+ $(,)?) => {$(
+        impl $crate::dialogs_edit1::FocusField for $t {
+            fn focus_field(&self, key: &str) {
+                self.invoke_focus_field(slint::SharedString::from(key));
+            }
+        }
+    )+};
+}
+pub(crate) use impl_focus_field;
+
+/// The C# `SaveCommand` rejection tail: `MessageBox.Show` plus
+/// `Control.Focus()` on the field named by the reject (a no-op when the
+/// reject doesn't name one — e.g. `MoveWnd`'s width/height check).
+pub fn notify_reject_focus<C: FocusField + ?Sized>(
+    form: &C,
+    hooks: &EditDialogHooks,
+    reject: &DialogReject,
+) {
+    notify_reject(hooks, reject);
+    if let Some(key) = reject.focus_key() {
+        form.focus_field(key);
+    }
 }
 
 /// A `MessageBox.Show` request — the C# caption and icon kind that the
@@ -174,7 +231,7 @@ fn notify_reject(hooks: &EditDialogHooks, reject: &DialogReject) {
         return;
     };
     let msg = match reject {
-        DialogReject::Message(m) => (*m).to_string(),
+        DialogReject::Message(m) | DialogReject::MessageFocused { text: m, .. } => (*m).to_string(),
         DialogReject::InvalidNumber(field) => {
             format!("Invalid number in \"{field}\".")
         }
@@ -918,7 +975,10 @@ impl WaitForWindowDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.window_title_text.trim().is_empty() {
-            return Err(DialogReject::Message("Enter a window title please"));
+            return Err(DialogReject::MessageFocused {
+                text: "Enter a window title please",
+                focus: "windows",
+            });
         }
         let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
         let fields = WaitForWindowDialogFields {
@@ -984,7 +1044,10 @@ impl WaitForProcessDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.process_name_text.trim().is_empty() {
-            return Err(DialogReject::Message("Enter a process name please"));
+            return Err(DialogReject::MessageFocused {
+                text: "Enter a process name please",
+                focus: "processes",
+            });
         }
         let timeout = parse_clamped(&self.timeout_text, 0, WAIT_TIMEOUT_MAX, "Wait timeout")?;
         let fields = WaitForProcessDialogFields {
@@ -1090,6 +1153,11 @@ impl WaitForUserDraft {
 // Each returns `Ok(())` once the window is shown; completion is reported
 // through `on_closed` exactly once. A command that isn't the matching
 // editable type reports `Cancelled` immediately without showing.
+
+// `focus-field` forwarders for the two batch-1 dialogs whose C#
+// `SaveCommand` calls `Control.Focus()` (WAIT FOR WINDOW / WAIT FOR
+// PROCESS); the other four have no `.Focus()` site.
+impl_focus_field!(EditWaitForWindowForm, EditWaitProcessForm);
 
 /// Instantiate, populate and show `EditMouseForm`. Requires the platform
 /// host for the cursor readout, F2 capture and F3 hide-recorder.
@@ -1402,7 +1470,7 @@ pub fn open_edit_wait_for_window(
             };
             match draft.apply(&mut *guard) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
+                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
             }
         });
     }
@@ -1550,7 +1618,7 @@ pub fn open_edit_wait_process(
             };
             match draft.apply(&mut *guard) {
                 Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
+                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
             }
         });
     }
@@ -1821,7 +1889,10 @@ mod tests {
         draft2.window_title_text = "   ".to_string();
         assert_eq!(
             draft2.apply(&mut cmd),
-            Err(DialogReject::Message("Enter a window title please"))
+            Err(DialogReject::MessageFocused {
+                text: "Enter a window title please",
+                focus: "windows",
+            })
         );
 
         draft.apply(&mut cmd).unwrap();
@@ -1864,7 +1935,10 @@ mod tests {
         blank.process_name_text = String::new();
         assert_eq!(
             blank.apply(&mut cmd),
-            Err(DialogReject::Message("Enter a process name please"))
+            Err(DialogReject::MessageFocused {
+                text: "Enter a process name please",
+                focus: "processes",
+            })
         );
 
         draft.apply(&mut cmd).unwrap();

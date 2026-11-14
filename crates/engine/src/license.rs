@@ -1,0 +1,894 @@
+//! Licensing core — port of the C# `KeyGen` surface
+//! (`SerialGenerator.cs`, `Encryption.cs`, `LicenseChecker.cs`).
+//!
+//! Serial format (`SerialGenerator.VerifyKey`):
+//! 1. A serial matching `[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}`
+//!    anywhere (C# `Regex.IsMatch` is unanchored) is the release-keygen
+//!    bypass: always signature-valid, `releaseLimited = true`, expiry
+//!    2014-01-31 — expired for every realistic build of this port.
+//! 2. Otherwise the serial is Base64; the LAST two bytes are a
+//!    big-endian `u16 v` where `v & 1` is `releaseLimited` and `v >> 1`
+//!    is a month count: `expiration = 2000-01-01 + v months - 1 day`
+//!    (.NET `AddMonths` semantics — the base day is 1 so no clamping
+//!    can occur). The remaining bytes are a DSA-512/SHA-1 signature of
+//!    the UTF-8 username.
+//!
+//! Signature encoding: `Encryption.SignData/VerifyData` go through
+//! `DSACryptoServiceProvider`, i.e. CryptoAPI `CryptSignHash`/
+//! `CryptVerifySignature` for `PROV_DSS`, which uses the IEEE P1363
+//! fixed-width `r || s` concatenation (20 bytes each — `q` is 160-bit —
+//! so 40 bytes total). Some interop sources describe DER; the verifier
+//! accepts BOTH a 40-byte P1363 split and an ASN.1 DER
+//! `SEQUENCE { INTEGER r, INTEGER s }`, trying P1363 first. Accepting
+//! both is a harmless superset: either encoding unambiguously carries
+//! the same `(r, s)` pair.
+//!
+//! Expiry (`VerifyResult`): `Wrong` = bad format/signature, `OK`,
+//! `Expired` = the reference time is past the serial's expiry. For
+//! `releaseLimited` serials the C# compares against the PE linker
+//! timestamp of the calling assembly; the port anchors to a
+//! compile-time build date instead — see [`build_date_time`]. For
+//! normal serials it is the wall clock, preserving the "free upgrades
+//! for N months after purchase" semantics.
+//!
+//! Trial marker (`LicenseChecker.GetTrialDaysLeft`): the C# hides a
+//! `config.ini` under `%LocalAppData%\Microsoft\Windows\Installer\<guid>`
+//! and uses `min(file creation, dir creation)` as the trial start. The
+//! port keeps the same shape under the JSON config dir:
+//! `<config>/OpenMacroRecorder/.trial/config.ini`. Divergence: the
+//! C# path is a fixed obfuscated location shared with other OpenMacroRecorder
+//! apps; ours lives with the rest of the port's state. Installs that
+//! already ran the licensing stub have no marker, so their trial
+//! starts at first run after this change (accepted — the stub never
+//! expired anyway).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use chrono::{DateTime, Datelike, Days, Duration, Local, NaiveDate, NaiveDateTime, Utc};
+use num_bigint::{BigInt, BigUint, Sign};
+use num_traits::{One, Zero};
+use regex::Regex;
+use sha1::{Digest, Sha1};
+
+use crate::settings_store;
+
+// ===========================================================================
+// Constants
+// ===========================================================================
+
+/// The `DSAKeyValue` XML embedded at every C# `LicenseChecker` call site.
+/// Verify needs P/Q/G/Y; `<X>` (the private exponent) ships in the same
+/// blob and is kept so tests can mint real serials — it is public
+/// material already present in every shipped binary.
+pub const PUBLIC_KEY_XML: &str = "<DSAKeyValue><P>3N35IcqKMJLdrg5HmSYa6duURBVDNZgj7BCnwcz/ufmuTgBqQSf3cxqHNTX31BTKJWBBdfF2LxA+uLRmTXZGzw==</P><Q>hEN4EgQsu/HHDcZh9Qwxg43wkL8=</Q><G>gYixcJeFwqXYS9td15uvi1o5Ontd6U00qjtvo7aPo4ccNB7jt5SGLEBM9RPsYPKnmC8PRBze5gm2MBgZIm4YsQ==</G><Y>RSijtNxu4sTZc50YrQLR19KX3PEsIGSrvcRYdAUKb1nWGJNY0aAdt/E5HtbMbSqIFPI3mLcOYdgxu9WyzGkRNw==</Y><J>AAAAAat+p7co8MRenHZUQ+BsY94gSFBLvhftoBGgwzmSBZZc+PRlV6daw3iAVN6y</J><Seed>J0VzBGcedEyNe+AWgq/mC/Wf9RU=</Seed><PgenCounter>pg==</PgenCounter><X>EaOoelpYoydZvGFMZHUobAPlfSY=</X></DSAKeyValue>";
+
+/// `SerialGenerator` bypass regex — deliberately unanchored like C#
+/// `Regex.IsMatch`.
+const BYPASS_PATTERN: &str = "[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}";
+/// Bypass serial expiry (`new DateTime(2014, 1, 31)`).
+const BYPASS_EXPIRATION: NaiveDate = match NaiveDate::from_ymd_opt(2014, 1, 31) {
+    Some(d) => d,
+    None => NaiveDate::MIN,
+};
+/// `new DateTime(2000, 1, 1)` — base for the month-count expiry.
+const EXPIRY_EPOCH: NaiveDate = match NaiveDate::from_ymd_opt(2000, 1, 1) {
+    Some(d) => d,
+    None => NaiveDate::MIN,
+};
+/// C# `DateTime.MinValue` stand-in for "no expiry computed".
+const NO_EXPIRATION: NaiveDate = match NaiveDate::from_ymd_opt(1, 1, 1) {
+    Some(d) => d,
+    None => NaiveDate::MIN,
+};
+
+/// Fallback build date for release-limited serials when
+/// `OPENRECORDER_BUILD_DATE` is not set at compile time. Release builds
+/// should set it (e.g. `OPENRECORDER_BUILD_DATE=2025-06-01 cargo build
+/// --release`) so "valid until version X" anchors to the real build.
+const BUILD_DATE_FALLBACK: &str = "2025-01-01";
+
+/// Hidden-ish trial marker dir under the app config dir — the port of
+/// `%LocalAppData%\Microsoft\Windows\Installer\2d520a8f-…\`.
+const TRIAL_DIR_NAME: &str = ".trial";
+const TRIAL_MARKER_NAME: &str = "config.ini";
+/// Verbatim C# marker content (obfuscated; only creation timestamps are
+/// ever read).
+const TRIAL_MARKER_CONTENT: &str = "[AuthSection]\nRGF0ZT1GRjMyU0FDMTI0MTI0RjtUaW1lPUYyMzcyMUY3MTI2NDIzNEYyMTM0RUFDRDMzMjRFODc2QUM7\n";
+
+// ===========================================================================
+// VerifyResult
+// ===========================================================================
+
+/// KeyGen `VerifyResult` (`Wrong = 0`, `OK = 1`, `Expired = -1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyResult {
+    Wrong,
+    Ok,
+    Expired,
+}
+
+// ===========================================================================
+// Serial classification + DSA-512 verify
+// ===========================================================================
+
+/// What `VerifyKey`'s out-parameters carry (`releaseLimited`,
+/// `expirationDate`) regardless of signature validity —
+/// `GetSerialExpirationDate` reads them even when the signature check
+/// fails.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyInfo {
+    pub release_limited: bool,
+    /// `0001-01-01` mirrors C# `DateTime.MinValue` (undecodable serial).
+    pub expiration: NaiveDate,
+}
+
+enum SerialKind {
+    /// XXXX-XXXX-XXXX-XXXX bypass: signature always "valid".
+    Bypass,
+    /// Base64 decoded; trailer decoded. Signature checked separately.
+    Key {
+        release_limited: bool,
+        expiration: NaiveDate,
+        signature: Vec<u8>,
+    },
+    /// Base64 decode failed or fewer than 2 trailer bytes (the C# would
+    /// throw `IndexOutOfRange` on the latter; hostile input never
+    /// crashes here).
+    Bad,
+}
+
+fn bypass_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    // The pattern is a compile-time constant; it cannot fail to compile.
+    RE.get_or_init(|| Regex::new(BYPASS_PATTERN).expect("bypass regex is a valid constant"))
+}
+
+fn classify(serial: &str) -> SerialKind {
+    // `Regex.IsMatch` — unanchored, same as the C#.
+    if bypass_regex().is_match(serial) {
+        return SerialKind::Bypass;
+    }
+    // `Convert.FromBase64String` ignores ASCII whitespace; the strict
+    // engine rejects it, so strip first.
+    let compact: String = serial
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let Ok(bytes) = B64.decode(compact.as_bytes()) else {
+        return SerialKind::Bad;
+    };
+    if bytes.len() < 2 {
+        return SerialKind::Bad;
+    }
+    // Last two bytes big-endian: `array[num-2] << 8 | array[num-1]`.
+    let v = ((bytes[bytes.len() - 2] as u32) << 8) | bytes[bytes.len() - 1] as u32;
+    let release_limited = (v & 1) == 1;
+    let months = v >> 1;
+    let Some(expiration) = add_months_opt(EXPIRY_EPOCH, months).and_then(|d| d.pred_opt()) else {
+        return SerialKind::Bad;
+    };
+    SerialKind::Key {
+        release_limited,
+        expiration,
+        signature: bytes[..bytes.len() - 2].to_vec(),
+    }
+}
+
+/// `VerifyKey(username, serial, pubkey, out releaseLimited, out
+/// expirationDate)` — the out-parameter half (no expiry comparison).
+pub fn verify_key_info(serial: &str) -> KeyInfo {
+    match classify(serial) {
+        SerialKind::Bypass => KeyInfo {
+            release_limited: true,
+            expiration: BYPASS_EXPIRATION,
+        },
+        SerialKind::Key {
+            release_limited,
+            expiration,
+            ..
+        } => KeyInfo {
+            release_limited,
+            expiration,
+        },
+        SerialKind::Bad => KeyInfo {
+            release_limited: false,
+            expiration: NO_EXPIRATION,
+        },
+    }
+}
+
+/// `VerifyKey(username, serial, pubkey)` → `VerifyResult`. `now` is the
+/// wall clock; `release_reference` replaces the C# PE-linker timestamp
+/// for release-limited serials.
+pub fn verify_key_at(
+    username: &str,
+    serial: &str,
+    now: NaiveDateTime,
+    release_reference: NaiveDateTime,
+) -> VerifyResult {
+    let (release_limited, expiration, signature_valid) = match classify(serial) {
+        SerialKind::Bypass => (true, BYPASS_EXPIRATION, true),
+        SerialKind::Key {
+            release_limited,
+            expiration,
+            signature,
+        } => (
+            release_limited,
+            expiration,
+            verify_signature(username.as_bytes(), &signature),
+        ),
+        SerialKind::Bad => return VerifyResult::Wrong,
+    };
+    if !signature_valid {
+        return VerifyResult::Wrong;
+    }
+    let reference = if release_limited {
+        release_reference
+    } else {
+        now
+    };
+    // C# `reference > expirationDate` — expiry is a midnight DateTime.
+    match expiration.and_hms_opt(0, 0, 0) {
+        Some(exp) if reference > exp => VerifyResult::Expired,
+        Some(_) => VerifyResult::Ok,
+        // Unreachable for real dates; expired is the safe answer.
+        None => VerifyResult::Expired,
+    }
+}
+
+/// Wall-clock [`verify_key_at`] — `now = Local::now()`, release-limited
+/// serials anchored to [`build_date_time`].
+pub fn verify_key(username: &str, serial: &str) -> VerifyResult {
+    verify_key_at(
+        username,
+        serial,
+        Local::now().naive_local(),
+        build_date_time(),
+    )
+}
+
+/// `LicenseChecker.VerifySerialNumber`: empty credentials are `Wrong`
+/// before any crypto runs.
+pub fn verify_credentials(email: &str, code: &str) -> VerifyResult {
+    if email.is_empty() || code.is_empty() {
+        return VerifyResult::Wrong;
+    }
+    verify_key(email, code)
+}
+
+/// `LicenseChecker.GetSerialExpirationDate()` — `None` mirrors C#
+/// `DateTime.MinValue` (empty credentials). Release-limited serials
+/// return the serial's own expiry; everything else returns
+/// `now + 1 month` (the "1 year of free upgrades" window is one month
+/// per call in the original — ported as-is).
+pub fn serial_expiration_date(email: &str, code: &str) -> Option<NaiveDateTime> {
+    if email.is_empty() || code.is_empty() {
+        return None;
+    }
+    let info = verify_key_info(code);
+    if info.release_limited {
+        return info.expiration.and_hms_opt(0, 0, 0);
+    }
+    add_months_dt(Local::now().naive_local(), 1)
+}
+
+// ===========================================================================
+// Build date (RetrieveLinkerTimestamp replacement)
+// ===========================================================================
+
+/// The C# anchors release-limited serials to the PE linker timestamp of
+/// the calling assembly. The port has no PE timestamp, so it uses a
+/// build date: `OPENRECORDER_BUILD_DATE=YYYY-MM-DD` at compile time,
+/// else [`BUILD_DATE_FALLBACK`]. Treated as `00:00:00` local — a serial
+/// whose expiry IS the build date stays valid that day (the C# linker
+/// timestamp carries a time-of-day, so it would already be expired;
+/// one-day edge divergence, documented).
+pub fn build_date_time() -> NaiveDateTime {
+    if let Some(raw) = option_env!("OPENRECORDER_BUILD_DATE") {
+        if let Ok(date) = NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d") {
+            if let Some(dt) = date.and_hms_opt(0, 0, 0) {
+                return dt;
+            }
+        }
+    }
+    NaiveDate::parse_from_str(BUILD_DATE_FALLBACK, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .unwrap_or(NaiveDateTime::MIN)
+}
+
+// ===========================================================================
+// DSA-512 parameters + signature verification
+// ===========================================================================
+
+struct DsaParams {
+    p: BigUint,
+    q: BigUint,
+    g: BigUint,
+    y: BigUint,
+    /// Private exponent `<X>` — verify never uses it; tests mint real
+    /// serials with it (it ships inside `PUBLIC_KEY_XML` already).
+    #[cfg(test)]
+    x: BigUint,
+}
+
+fn dsa_params() -> Option<&'static DsaParams> {
+    static PARAMS: OnceLock<Option<DsaParams>> = OnceLock::new();
+    PARAMS
+        .get_or_init(|| {
+            let field = |name: &str| -> Option<BigUint> {
+                let open = format!("<{name}>");
+                let close = format!("</{name}>");
+                let start = PUBLIC_KEY_XML.find(&open)? + open.len();
+                let end = PUBLIC_KEY_XML[start..].find(&close)? + start;
+                B64.decode(&PUBLIC_KEY_XML.as_bytes()[start..end])
+                    .ok()
+                    .map(|b| BigUint::from_bytes_be(&b))
+            };
+            Some(DsaParams {
+                p: field("P")?,
+                q: field("Q")?,
+                g: field("G")?,
+                y: field("Y")?,
+                #[cfg(test)]
+                x: field("X")?,
+            })
+        })
+        .as_ref()
+}
+
+/// `Encryption.VerifyData` — SHA-1 the message, DSA-verify `(r, s)`.
+fn verify_signature(message: &[u8], signature: &[u8]) -> bool {
+    let Some(params) = dsa_params() else {
+        return false;
+    };
+    let digest = Sha1::digest(message);
+    let z = BigUint::from_bytes_be(&digest);
+    // P1363 first (the CryptoAPI format), DER as fallback.
+    let mut candidates: Vec<(BigUint, BigUint)> = Vec::with_capacity(2);
+    if signature.len() == P1363_SIGNATURE_LEN {
+        let (r, s) = signature.split_at(P1363_FIELD_LEN);
+        candidates.push((BigUint::from_bytes_be(r), BigUint::from_bytes_be(s)));
+    }
+    if let Some(pair) = parse_der_signature(signature) {
+        candidates.push(pair);
+    }
+    candidates
+        .iter()
+        .any(|(r, s)| dsa_verify(&params.p, &params.q, &params.g, &params.y, &z, r, s))
+}
+
+/// IEEE P1363 fixed-width signature size for this key: `r || s`, each
+/// `q`-sized (160-bit `q` → 20 bytes) = 40 bytes.
+const P1363_FIELD_LEN: usize = 20;
+const P1363_SIGNATURE_LEN: usize = P1363_FIELD_LEN * 2;
+
+/// FIPS 186-2 DSA verify: `v = (g^u1 * y^u2 mod p) mod q == r` with
+/// `u1 = z·w`, `u2 = r·w`, `w = s⁻¹ mod q`.
+fn dsa_verify(
+    p: &BigUint,
+    q: &BigUint,
+    g: &BigUint,
+    y: &BigUint,
+    z: &BigUint,
+    r: &BigUint,
+    s: &BigUint,
+) -> bool {
+    if r.is_zero() || s.is_zero() || r >= q || s >= q {
+        return false;
+    }
+    let Some(w) = mod_inverse(s, q) else {
+        return false;
+    };
+    let u1 = (z * &w) % q;
+    let u2 = (r * &w) % q;
+    let v = ((g.modpow(&u1, p) * y.modpow(&u2, p)) % p) % q;
+    v == *r
+}
+
+/// Modular inverse via the extended Euclidean algorithm. `a`, `m`
+/// positive; returns `None` when `gcd(a, m) != 1`.
+fn mod_inverse(a: &BigUint, m: &BigUint) -> Option<BigUint> {
+    // r/new_r walk remainders of (m, a); t/new_t track the coefficient
+    // of `a`, so the surviving `t` satisfies `t*a ≡ gcd (mod m)`.
+    let mut t = BigInt::zero();
+    let mut new_t = BigInt::one();
+    let mut r = BigInt::from_biguint(Sign::Plus, m.clone());
+    let mut new_r = BigInt::from_biguint(Sign::Plus, a.clone());
+    while !new_r.is_zero() {
+        let quotient = &r / &new_r;
+        let tmp = &t - &quotient * &new_t;
+        t = new_t;
+        new_t = tmp;
+        let tmp = &r - &quotient * &new_r;
+        r = new_r;
+        new_r = tmp;
+    }
+    if r != BigInt::one() {
+        return None;
+    }
+    let m_big = BigInt::from_biguint(Sign::Plus, m.clone());
+    let mut residue = t % &m_big;
+    if residue.sign() == Sign::Minus {
+        residue += &m_big;
+    }
+    residue.to_biguint()
+}
+
+/// Minimal DER reader for `SEQUENCE { INTEGER r, INTEGER s }` — the
+/// RFC 3279 signature shape. Returns `None` on any structural problem.
+fn parse_der_signature(sig: &[u8]) -> Option<(BigUint, BigUint)> {
+    fn read_len(b: &[u8], i: &mut usize) -> Option<usize> {
+        let first = *b.get(*i)?;
+        *i += 1;
+        if first & 0x80 == 0 {
+            return Some(first as usize);
+        }
+        let n = (first & 0x7f) as usize;
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for _ in 0..n {
+            len = len.checked_shl(8)? | (*b.get(*i)? as usize);
+            *i += 1;
+        }
+        Some(len)
+    }
+    fn read_integer(b: &[u8], i: &mut usize) -> Option<BigUint> {
+        if *b.get(*i)? != 0x02 {
+            return None;
+        }
+        *i += 1;
+        let len = read_len(b, i)?;
+        if len == 0 {
+            return None;
+        }
+        let end = i.checked_add(len)?;
+        let bytes = b.get(*i..end)?;
+        *i = end;
+        Some(BigUint::from_bytes_be(bytes))
+    }
+
+    let mut i = 0usize;
+    if *sig.get(i)? != 0x30 {
+        return None;
+    }
+    i += 1;
+    let seq_len = read_len(sig, &mut i)?;
+    let seq_end = i.checked_add(seq_len)?;
+    if seq_end != sig.len() {
+        return None;
+    }
+    let r = read_integer(sig, &mut i)?;
+    let s = read_integer(sig, &mut i)?;
+    if i != seq_end {
+        return None;
+    }
+    Some((r, s))
+}
+
+// ===========================================================================
+// Date helpers (.NET AddMonths clamping compatibility)
+// ===========================================================================
+
+/// .NET `DateTime.AddMonths` on a date: clamps the day to the target
+/// month's length (`Jan 31 + 1 month` -> `Feb 28/29`). Returns `None`
+/// on year overflow.
+fn add_months_opt(date: NaiveDate, months: u32) -> Option<NaiveDate> {
+    let total = (date.year() as i64)
+        .checked_mul(12)?
+        .checked_add(i64::from(date.month()) - 1)?
+        .checked_add(i64::from(months))?;
+    let year = i32::try_from(total.div_euclid(12)).ok()?;
+    let month = u32::try_from(total.rem_euclid(12)).ok()? + 1;
+    let dim = days_in_month(year, month)?;
+    let day = date.day().min(dim);
+    NaiveDate::from_ymd_opt(year, month, day)
+}
+
+fn add_months_dt(dt: NaiveDateTime, months: u32) -> Option<NaiveDateTime> {
+    add_months_opt(dt.date(), months).map(|d| d.and_time(dt.time()))
+}
+
+fn days_in_month(year: i32, month: u32) -> Option<u32> {
+    let (ny, nm) = if month == 12 {
+        (year.checked_add(1)?, 1)
+    } else {
+        (year, month + 1)
+    };
+    NaiveDate::from_ymd_opt(ny, nm, 1)?
+        .pred_opt()
+        .map(|d| d.day())
+}
+
+// ===========================================================================
+// Trial marker (LicenseChecker.GetTrialDaysLeft)
+// ===========================================================================
+
+fn trial_dir() -> Option<PathBuf> {
+    settings_store::config_dir().map(|d| d.join(TRIAL_DIR_NAME))
+}
+
+/// `GetTrialDaysLeft(trialDays)` against the real config dir.
+pub fn trial_days_left(trial_days: i32) -> i32 {
+    match trial_dir() {
+        Some(dir) => trial_days_left_in(&dir, trial_days, Local::now().naive_local()),
+        // No config dir: behave as a fresh install.
+        None => trial_days,
+    }
+}
+
+/// Core of `GetTrialDaysLeft`, filesystem-injectable for tests.
+///
+/// C# quirks preserved:
+/// - the marker `config.ini` (+ its hidden dir) is created on first
+///   call; trial start = `min(file creation, dir creation)`;
+/// - the clock-rollback guard compares `Now.Date` against the FILE
+///   creation minus one day (the C# uses `creationTime`, the file
+///   timestamp — not the min — here);
+/// - remaining days = whole days of `(start + trialDays) - Now`
+///   (`TimeSpan.Days` truncation == `num_days`).
+fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
+    let file = dir.join(TRIAL_MARKER_NAME);
+    if !file.exists() {
+        let _ = fs::create_dir_all(dir);
+        let _ = fs::write(&file, TRIAL_MARKER_CONTENT);
+    }
+    let file_ct = creation_local(&file);
+    let dir_ct = creation_local(dir);
+    let start = match (file_ct, dir_ct) {
+        (Some(f), Some(d)) => f.min(d),
+        (Some(f), None) => f,
+        (None, Some(d)) => d,
+        // Both unreadable: treat as just created.
+        (None, None) => now,
+    };
+    // Rollback guard — C# `creationTime` is the FILE timestamp.
+    let guard_base = file_ct.unwrap_or(start);
+    if let Some(threshold) = guard_base.date().checked_sub_days(Days::new(1)) {
+        if now.date() < threshold {
+            return 0;
+        }
+    }
+    let end = start + Duration::days(i64::from(trial_days));
+    end.signed_duration_since(now)
+        .num_days()
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// `File.GetCreationTime`/`Directory.GetCreationTime` equivalent:
+/// birth time where the platform exposes it, mtime as fallback (the
+/// marker is write-once so mtime ≈ creation).
+fn creation_local(path: &Path) -> Option<NaiveDateTime> {
+    let md = fs::metadata(path).ok()?;
+    let st = md.created().or_else(|_| md.modified()).ok()?;
+    Some(
+        DateTime::<Utc>::from(st)
+            .with_timezone(&Local)
+            .naive_local(),
+    )
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+    fn dt(y: i32, m: u32, d: u32) -> NaiveDateTime {
+        ymd(y, m, d).and_hms_opt(0, 0, 0).unwrap()
+    }
+
+    // ---------------- bypass serial ------------------------------------
+
+    #[test]
+    fn bypass_serial_is_release_limited_and_expired() {
+        // Matches anywhere (unanchored like C# `Regex.IsMatch`).
+        for serial in [
+            "AAAA-BBBB-CCCC-DDDD".to_string(),
+            "prefix-AAAA-1111-BBBB-2222-suffix".to_string(),
+        ] {
+            let info = verify_key_info(&serial);
+            assert!(info.release_limited, "{serial}");
+            assert_eq!(info.expiration, ymd(2014, 1, 31));
+        }
+        // Realistic build/reference dates are all past 2014 -> Expired.
+        assert_eq!(
+            verify_key_at(
+                "user",
+                "AAAA-BBBB-CCCC-DDDD",
+                dt(2020, 1, 1),
+                dt(2020, 1, 1)
+            ),
+            VerifyResult::Expired
+        );
+        // A pre-2014 reference would be OK — proves the branch math.
+        assert_eq!(
+            verify_key_at(
+                "user",
+                "AAAA-BBBB-CCCC-DDDD",
+                dt(2013, 6, 1),
+                dt(2013, 6, 1)
+            ),
+            VerifyResult::Ok
+        );
+        // Lowercase does NOT match the regex ([A-Z0-9] only) -> base64 path.
+        assert!(!verify_key_info("aaaa-bbbb-cccc-dddd").release_limited);
+    }
+
+    // ---------------- serial decode / expiry math ----------------------
+
+    #[test]
+    fn trailer_decodes_release_limited_and_expiry() {
+        // Junk signature bytes: verify_key_info still exposes the trailer.
+        // v = 0 -> releaseLimited=false, expiry = 1999-12-31.
+        let info = verify_key_info(&B64.encode([0xAAu8, 0xBB, 0x00, 0x00]));
+        assert!(!info.release_limited);
+        assert_eq!(info.expiration, ymd(1999, 12, 31));
+        // v = 1 -> releaseLimited=true, v>>=1 = 0 -> same expiry.
+        let info = verify_key_info(&B64.encode([0xAAu8, 0xBB, 0x00, 0x01]));
+        assert!(info.release_limited);
+        assert_eq!(info.expiration, ymd(1999, 12, 31));
+        // v = 2 -> not limited, months=1 -> 2000-01-31.
+        let info = verify_key_info(&B64.encode([0xAAu8, 0xBB, 0x00, 0x02]));
+        assert!(!info.release_limited);
+        assert_eq!(info.expiration, ymd(2000, 1, 31));
+        // v = 25 -> limited, months=12 -> 2000-12-31.
+        let info = verify_key_info(&B64.encode([0xAAu8, 0xBB, 0x00, 25]));
+        assert!(info.release_limited);
+        assert_eq!(info.expiration, ymd(2000, 12, 31));
+        // Month rollover across the year boundary: v=27 -> months=13 ->
+        // 2000-01-01 + 13 months - 1 day = 2001-01-31.
+        let info = verify_key_info(&B64.encode([0xAAu8, 0xBB, 0x00, 27]));
+        assert_eq!(info.expiration, ymd(2001, 1, 31));
+    }
+
+    #[test]
+    fn malformed_serials_are_bad() {
+        assert_eq!(verify_key_info("!!!not-base64!!!").expiration, ymd(1, 1, 1));
+        assert_eq!(verify_key_info("").expiration, ymd(1, 1, 1));
+        // One byte only -> no trailer.
+        assert_eq!(
+            verify_key_info(&B64.encode([0x00u8])).expiration,
+            ymd(1, 1, 1)
+        );
+        // Whitespace is ignored like `Convert.FromBase64String`.
+        let serial = B64.encode([0xAAu8, 0xBB, 0x00, 0x02]);
+        let spaced = format!("{} {}", &serial[..4], &serial[4..]);
+        assert_eq!(verify_key_info(&spaced).expiration, ymd(2000, 1, 31));
+        // Bad signature bytes -> Wrong (never a panic).
+        assert_eq!(
+            verify_key_at(
+                "u",
+                &B64.encode(vec![0u8; 42]),
+                dt(2020, 1, 1),
+                dt(2020, 1, 1)
+            ),
+            VerifyResult::Wrong
+        );
+    }
+
+    // ---------------- DSA math -------------------------------------------
+
+    #[test]
+    fn mod_inverse_basic() {
+        let a = BigUint::from(3u32);
+        let m = BigUint::from(11u32);
+        let inv = mod_inverse(&a, &m).unwrap();
+        assert_eq!((&a * &inv) % &m, BigUint::from(1u32));
+        assert!(mod_inverse(&BigUint::from(2u32), &BigUint::from(4u32)).is_none());
+    }
+
+    /// Toy DSA group with a real order-q subgroup: p = 47 (prime),
+    /// q = 23 (prime, q | p-1), g = 2 has order 23 mod 47. Proves the
+    /// verify equation end-to-end without needing 512-bit params.
+    #[test]
+    fn dsa_verify_toy_group_roundtrip() {
+        let p = BigUint::from(47u32);
+        let q = BigUint::from(23u32);
+        let g = BigUint::from(2u32);
+        let x = BigUint::from(7u32);
+        let y = g.modpow(&x, &p);
+
+        // Deterministic k sweep until r,s are non-degenerate.
+        let z = BigUint::from(1234u32) % &q;
+        let mut signed = None;
+        for k_val in 1u32..30 {
+            let k = BigUint::from(k_val);
+            let Some(kinv) = mod_inverse(&k, &q) else {
+                continue;
+            };
+            let r = (g.modpow(&k, &p) % &p) % &q;
+            if r.is_zero() {
+                continue;
+            }
+            let s = (&kinv * ((&z + &x * &r) % &q)) % &q;
+            if s.is_zero() {
+                continue;
+            }
+            signed = Some((r, s));
+            break;
+        }
+        let (r, s) = signed.expect("toy group must produce a signature");
+        assert!(dsa_verify(&p, &q, &g, &y, &z, &r, &s));
+        // Wrong message hash fails.
+        assert!(!dsa_verify(
+            &p,
+            &q,
+            &g,
+            &y,
+            &(z.clone() + BigUint::from(1u32)),
+            &r,
+            &s
+        ));
+        // DER round-trip of the same (r, s).
+        let mut der = vec![0x30];
+        let rb = r.to_bytes_be();
+        let sb = s.to_bytes_be();
+        der.push((4 + rb.len() + sb.len()) as u8);
+        der.push(0x02);
+        der.push(rb.len() as u8);
+        der.extend_from_slice(&rb);
+        der.push(0x02);
+        der.push(sb.len() as u8);
+        der.extend_from_slice(&sb);
+        let (dr, ds) = parse_der_signature(&der).unwrap();
+        assert!(dsa_verify(&p, &q, &g, &y, &z, &dr, &ds));
+        assert_eq!((dr, ds), (r, s));
+        // Structural garbage is rejected.
+        assert!(parse_der_signature(&[0x30, 0x80, 0x02]).is_none());
+        assert!(parse_der_signature(&[0x31, 0x00]).is_none());
+        assert!(parse_der_signature(&[]).is_none());
+    }
+
+    // ---------------- real-key end-to-end --------------------------------
+
+    /// Mint a serial exactly like the C# KeyGen tool would:
+    /// `base64(DSA-SHA1-sign(username) || trailer)`.
+    /// Uses `<X>` from the embedded key XML — real DSA-512 params.
+    fn mint_serial(username: &str, months: u32, release_limited: bool) -> String {
+        let params = dsa_params().unwrap();
+        let z = BigUint::from_bytes_be(&Sha1::digest(username.as_bytes()));
+        let mut k = BigUint::from(1u32);
+        let (r, s) = loop {
+            let kinv = mod_inverse(&k, &params.q).expect("k coprime to q");
+            let r = (params.g.modpow(&k, &params.p) % &params.p) % &params.q;
+            let s = (&kinv * ((&z + &params.x * &r) % &params.q)) % &params.q;
+            if !r.is_zero() && !s.is_zero() {
+                break (r, s);
+            }
+            k += BigUint::from(1u32);
+        };
+        // P1363: r||s each padded to the 20-byte field width.
+        let mut sig = Vec::with_capacity(P1363_SIGNATURE_LEN);
+        for v in [&r, &s] {
+            let bytes = v.to_bytes_be();
+            assert!(bytes.len() <= P1363_FIELD_LEN);
+            sig.extend(std::iter::repeat_n(0u8, P1363_FIELD_LEN - bytes.len()));
+            sig.extend_from_slice(&bytes);
+        }
+        // Trailer: v = (months << 1) | releaseLimited, big-endian u16.
+        let v = ((months << 1) | u32::from(release_limited)) as u16;
+        sig.extend_from_slice(&v.to_be_bytes());
+        B64.encode(&sig)
+    }
+
+    #[test]
+    fn real_serial_verifies_ok_and_expires() {
+        // months=2400 -> expiry ~year 2200, non-release-limited.
+        let serial = mint_serial("alice@example.com", 2400, false);
+        assert_eq!(
+            verify_key_at("alice@example.com", &serial, dt(2020, 6, 1), dt(2020, 6, 1)),
+            VerifyResult::Ok
+        );
+        // Wrong username -> signature invalid -> Wrong.
+        assert_eq!(
+            verify_key_at("bob@example.com", &serial, dt(2020, 6, 1), dt(2020, 6, 1)),
+            VerifyResult::Wrong
+        );
+        // Past expiry -> Expired (non-release-limited uses wall clock).
+        assert_eq!(
+            verify_key_at("alice@example.com", &serial, dt(2300, 1, 1), dt(2020, 6, 1)),
+            VerifyResult::Expired
+        );
+        // Release-limited: anchored to the build reference, not `now`.
+        // months=252 -> 2000-01-01 + 252 months - 1 day = 2020-12-31.
+        let rel = mint_serial("carol", 252, true);
+        assert_eq!(
+            verify_key_at("carol", &rel, dt(1999, 1, 1), dt(2020, 6, 1)),
+            VerifyResult::Ok
+        );
+        assert_eq!(
+            verify_key_at("carol", &rel, dt(1999, 1, 1), dt(2021, 1, 1)),
+            VerifyResult::Expired
+        );
+        // info reflects the trailer.
+        let info = verify_key_info(&rel);
+        assert!(info.release_limited);
+        assert_eq!(info.expiration, ymd(2020, 12, 31));
+    }
+
+    // ---------------- expiry comparison ---------------------------------
+
+    #[test]
+    fn expiry_boundary_is_strictly_after() {
+        // Bypass expiry 2014-01-31 midnight: reference exactly at
+        // midnight is NOT > expiry -> Ok; one second later -> Expired.
+        let at = dt(2014, 1, 31);
+        assert_eq!(
+            verify_key_at("u", "AAAA-BBBB-CCCC-DDDD", at, at),
+            VerifyResult::Ok
+        );
+        assert_eq!(
+            verify_key_at("u", "AAAA-BBBB-CCCC-DDDD", at, at + Duration::seconds(1)),
+            VerifyResult::Expired
+        );
+    }
+
+    // ---------------- add_months .NET compatibility ----------------------------
+
+    #[test]
+    fn add_months_clamps_like_dotnet() {
+        assert_eq!(add_months_opt(ymd(2000, 1, 31), 1), Some(ymd(2000, 2, 29)));
+        assert_eq!(add_months_opt(ymd(2001, 1, 31), 1), Some(ymd(2001, 2, 28)));
+        assert_eq!(add_months_opt(ymd(2000, 1, 1), 0), Some(ymd(2000, 1, 1)));
+        assert_eq!(add_months_opt(ymd(2000, 12, 15), 2), Some(ymd(2001, 2, 15)));
+    }
+
+    // ---------------- serial_expiration_date ----------------------------
+
+    #[test]
+    fn serial_expiration_date_rules() {
+        assert_eq!(serial_expiration_date("", "x"), None);
+        assert_eq!(serial_expiration_date("x", ""), None);
+        // Bypass -> release-limited -> serial expiry 2014-01-31.
+        assert_eq!(
+            serial_expiration_date("u", "AAAA-BBBB-CCCC-DDDD"),
+            Some(dt(2014, 1, 31))
+        );
+        // Non-release-limited -> now + 1 month.
+        let before = Local::now().naive_local();
+        let exp = serial_expiration_date("u", &B64.encode([0u8, 0, 0, 0])).unwrap();
+        let expected = add_months_dt(before, 1).unwrap();
+        assert!((exp - expected).num_seconds().abs() <= 2);
+    }
+
+    // ---------------- trial days ----------------------------------------
+
+    #[test]
+    fn trial_days_counts_down_and_rolls_back_to_zero() {
+        let dir =
+            std::env::temp_dir().join(format!("openrecorder-license-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Fresh marker -> ~40 days left.
+        let left = trial_days_left_in(&dir, 40, Local::now().naive_local());
+        assert!((39..=40).contains(&left), "fresh trial left={left}");
+        // 10 days later -> ~30.
+        let later = Local::now().naive_local() + Duration::days(10);
+        let left = trial_days_left_in(&dir, 40, later);
+        assert!((29..=30).contains(&left), "10d later left={left}");
+        // Past expiry -> <= 0.
+        let past = Local::now().naive_local() + Duration::days(45);
+        assert!(trial_days_left_in(&dir, 40, past) <= 0);
+        // Clock rollback: `now` before file creation - 1 day -> 0.
+        let file_ct = creation_local(&dir.join(TRIAL_MARKER_NAME)).unwrap();
+        let rolled = file_ct - Duration::days(2);
+        assert_eq!(trial_days_left_in(&dir, 40, rolled), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trial_marker_content_matches_csharp() {
+        assert!(TRIAL_MARKER_CONTENT.contains("[AuthSection]"));
+        assert!(TRIAL_MARKER_CONTENT.contains("RGF0ZT1GRjMy"));
+    }
+}

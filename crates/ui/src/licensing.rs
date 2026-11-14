@@ -1,20 +1,15 @@
-//! Licensing stub — internal notes.md A2. Ports the C# `KeyGenStub.cs`
-//! surface (`LicenseChecker`) plus the licensing-driven seams of
-//! `MainForm.cs` / `TrialForm.cs` / `Updater.cs` / `AboutForm.cs` /
-//! `UpdateFailForm.cs`.
+//! Licensing surface — the `LicenseChecker`/`SerialGenerator` port's UI
+//! side. The crypto, serial parsing, expiry math and trial-marker
+//! filesystem live in `openrecorder_engine::license` (headless,
+//! unit-tested); this module adapts them to app state and the
+//! licensing-driven seams of `MainForm.cs` / `TrialForm.cs` /
+//! `Updater.cs` / `AboutForm.cs` / `UpdateFailForm.cs`.
 //!
-//! Under the stub there is never a registered license:
-//!
-//! - `VerifySerialNumber()` -> `NotRegistered`, `Register()` -> `Invalid`,
-//!   `GetTrialDaysLeft(40)` -> 40, `GetSerialExpirationDate()` ->
-//!   `DateTime.MaxValue` (so the serial is never "expired").
-//! - The Help > Register... menu item is therefore always visible
-//!   (`_miRegister.Visible = VerifySerialNumber() != OK`).
-//! - The window title suffix is always `" (UNLICENSED)"`.
-//! - About always shows `UNREGISTERED`.
-//! - No real license validation and **no updater network calls at all**
-//!   (the original's plaintext-HTTP `getversion.ashx` channel is dropped —
-//!   a security improvement, not a regression).
+//! Persistence: C# stores `Email`/`Code` under
+//! `HKCU\Software\OpenMacroRecorder\Macro Recorder`; the port keeps them in
+//! `<config>/OpenMacroRecorder/license.json` (see
+//! `engine::settings_store`) — same accepted JSON-store substitution
+//! as every other HKCU value (internal notes.md H9).
 //!
 //! Title nuance (C# `MainForm`): `_titleSuffix` is appended to `Text`
 //! **once** during `Load` (`Text += _titleSuffix`); every later
@@ -25,64 +20,88 @@
 //! already baked into the committed `.slint`; [`LicenseState::window_title`]
 //! documents both forms.
 //!
-//! TrialForm register feedback: `btnRegister_Click` only reacts when
-//! `Register()` returns `Expired` (shows the "Serial expired" upgrade
-//! MessageBox, Yes -> upgrade URL). Under the stub the result is always
-//! `Invalid`, so clicking Register is a **silent no-op** — the dialog
-//! just stays open. See [`trial_register_feedback`].
+//! TrialForm register feedback: `btnRegister_Click` reacts to the
+//! `Register()` result — `OK` shows "Thank you for purchasing! Please
+//! restart the application." and exits the app (inside `Register`
+//! itself), `Wrong` shows "This serial number is invalid", `Expired`
+//! shows the "Serial expired" upgrade Yes/No prompt (Yes -> upgrade
+//! URL). See [`RegisterFeedback`] / [`trial_register_feedback`].
+//!
+//! Updater: `is_new_version_available` stays `false` — the original's
+//! plaintext-HTTP `getversion.ashx` channel is dead and was already
+//! dropped (internal notes.md A2). The license-driven branches
+//! (`ExpiredLicense` UpdateFailForm, serial-expired trial caption) are
+//! now reachable with a real stored serial.
 //!
 //! Everything here is data-level and headless-testable; the Slint
 //! wrappers (`load_trial_form`, `apply_update_progress_status`,
 //! `apply_update_fail_to_form`, ...) live in `dialogs_misc.rs` and are
 //! reused, not duplicated.
 
+use openrecorder_engine::license as eng;
 use openrecorder_engine::settings::Settings;
+use openrecorder_engine::settings_store::{self, LicenseRecord};
 
 use crate::dialogs_misc::{
-    about_description_text, license_register, license_verify_serial, register_trial_view,
-    trial_view, LicenseVerify, TrialView, TRIAL_LENGTH_DAYS,
+    about_description_text, trial_view, LicenseVerify, TrialView, TRIAL_LENGTH_DAYS,
 };
 
 // ===========================================================================
-// LicenseState — the `LicenseChecker` stub as app state
+// LicenseState — stored credentials + live verification
 // ===========================================================================
 
-/// Licensing state. `registered` is always `false` — there is exactly one
-/// construction path ([`LicenseState::stub`]) because the KeyGen stub can
-/// never produce `VerifyResult.OK`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `LicenseChecker` as app state: the stored `Email`/`Code` pair.
+/// Verification runs on demand (the C# constructs a fresh
+/// `LicenseChecker` — re-reading the registry — at every call site, so
+/// on-demand verify is the faithful shape).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LicenseState {
-    registered: bool,
+    email: String,
+    code: String,
 }
 
 impl LicenseState {
-    /// The only state the stub can be in (internal notes.md A2).
-    pub const STUB: Self = Self { registered: false };
-
-    /// Convenience constructor — identical to [`LicenseState::STUB`].
-    pub fn stub() -> Self {
-        Self::STUB
+    /// Load the persisted record (`license.json`, or the one-time HKCU
+    /// import on Windows).
+    pub fn load() -> Self {
+        let record = settings_store::load_license();
+        Self {
+            email: record.email,
+            code: record.code,
+        }
     }
 
-    /// `VerifySerialNumber() == VerifyResult.OK` — always `false`.
-    pub fn registered(&self) -> bool {
-        self.registered
+    /// Explicit credentials — tests and the UpdateFailForm path.
+    pub fn new(email: impl Into<String>, code: impl Into<String>) -> Self {
+        Self {
+            email: email.into(),
+            code: code.into(),
+        }
     }
 
-    /// `licenseChecker.UserName` when registered — `None` under the stub
-    /// (`UserName` is `string.Empty` anyway).
-    pub fn registered_user(&self) -> Option<&'static str> {
-        None
+    /// `licenseChecker.UserName` — the stored `Email` value.
+    pub fn user_name(&self) -> &str {
+        &self.email
     }
 
-    /// `AppState::is_licensed` / `main_window.slint` `is-licensed` —
-    /// drives the inverse of the Register menu visibility.
+    /// `VerifySerialNumber() == VerifyResult.OK`.
     pub fn is_licensed(&self) -> bool {
-        self.registered
+        self.verify_serial() == LicenseVerify::Ok
     }
 
-    /// `_titleSuffix`: `" (licensed to {user})"` when registered, else
-    /// `" (UNLICENSED)"` — always the latter under the stub.
+    /// `licenseChecker.UserName` when licensed (`Some` only on `OK`) —
+    /// drives the `" (licensed to {user})"` title suffix and the About
+    /// "Registered to:" line.
+    pub fn registered_user(&self) -> Option<&str> {
+        if self.is_licensed() {
+            Some(self.email.as_str())
+        } else {
+            None
+        }
+    }
+
+    /// `_titleSuffix`: `" (licensed to {user})"` when licensed, else
+    /// `" (UNLICENSED)"`.
     pub fn title_suffix(&self) -> String {
         title_suffix_for(self.registered_user())
     }
@@ -109,8 +128,7 @@ impl LicenseState {
         )
     }
 
-    /// `_miRegister.Visible = VerifySerialNumber() != VerifyResult.OK` —
-    /// always `true` under the stub.
+    /// `_miRegister.Visible = VerifySerialNumber() != VerifyResult.OK`.
     pub fn register_menu_visible(&self) -> bool {
         self.verify_serial() != LicenseVerify::Ok
     }
@@ -121,30 +139,67 @@ impl LicenseState {
         about_description_text(self.registered_user())
     }
 
-    /// `LicenseChecker.VerifySerialNumber()` — always `NotRegistered`.
+    /// `LicenseChecker.VerifySerialNumber()` mapped onto the UI enum:
+    /// empty stored credentials -> `NotRegistered` (the stub's name for
+    /// "nothing stored"), signature/format failure -> `Invalid`, expiry
+    /// -> `Expired`, success -> `Ok`.
     pub fn verify_serial(&self) -> LicenseVerify {
-        license_verify_serial(None)
+        if self.email.is_empty() || self.code.is_empty() {
+            return LicenseVerify::NotRegistered;
+        }
+        match eng::verify_credentials(&self.email, &self.code) {
+            eng::VerifyResult::Ok => LicenseVerify::Ok,
+            eng::VerifyResult::Expired => LicenseVerify::Expired,
+            eng::VerifyResult::Wrong => LicenseVerify::Invalid,
+        }
     }
 
-    /// `LicenseChecker.Register(user, serial)` — always `Invalid`.
+    /// `LicenseChecker.Register(user, serial)`: trims the inputs,
+    /// verifies, and on `OK` persists `Email`/`Code` (the C# then shows
+    /// the thank-you MessageBox and exits — the caller performs those
+    /// UI steps via [`RegisterFeedback`]).
     pub fn register(&self, username: &str, serial: &str) -> LicenseVerify {
-        license_register(username, serial)
+        let username = username.trim();
+        let serial = serial.trim();
+        match eng::verify_key(username, serial) {
+            eng::VerifyResult::Ok => {
+                let record = LicenseRecord {
+                    email: username.to_string(),
+                    code: serial.to_string(),
+                };
+                // C# `regKey.SetValue` — best-effort like the rest of the
+                // store; a failed write still reports OK (the C# would
+                // have thrown only when the key itself was missing).
+                let _ = settings_store::save_license(&record);
+                LicenseVerify::Ok
+            }
+            eng::VerifyResult::Expired => LicenseVerify::Expired,
+            eng::VerifyResult::Wrong => LicenseVerify::Invalid,
+        }
     }
 
-    /// `GetTrialDaysLeft(40)` — always the full trial length.
+    /// `GetTrialDaysLeft(40)` — real marker-file countdown.
     pub fn trial_days_left(&self) -> i32 {
-        TRIAL_LENGTH_DAYS
+        eng::trial_days_left(TRIAL_LENGTH_DAYS)
     }
 
-    /// `GetSerialExpirationDate() < DateTime.Now` — `MaxValue` is never
-    /// before now, so always `false` (the `Updater` UpdateFailForm branch
-    /// and the TrialForm serial-expired branch are dead code under the stub).
+    /// `GetSerialExpirationDate() < DateTime.Now` — only meaningful for
+    /// a licensed (`OK`) serial; non-release-limited serials get
+    /// `now + 1 month` so this is never true for them.
     pub fn serial_expired(&self) -> bool {
-        false
+        if self.verify_serial() != LicenseVerify::Ok {
+            return false;
+        }
+        match eng::serial_expiration_date(&self.email, &self.code) {
+            // C# `DateTime.MinValue < DateTime.Now` is true; unreachable
+            // for an OK serial but mirrored anyway.
+            Some(exp) => exp < chrono::Local::now().naive_local(),
+            None => true,
+        }
     }
 
-    /// Plain `new TrialForm()` ctor view — the "N trial days left"
-    /// caption with Evaluate enabled.
+    /// Plain `new TrialForm()` ctor view — real trial days + expired
+    /// states (`trial_view` ports the ctor branch logic).
     pub fn trial_view(&self) -> TrialView {
         trial_view(
             self.trial_days_left(),
@@ -152,9 +207,13 @@ impl LicenseState {
         )
     }
 
-    /// Help > Register... path: `new TrialForm()` + `DisableEvaluateBtn()`.
+    /// Help > Register... path: `new TrialForm()` + `DisableEvaluateBtn()`
+    /// — same ctor captions, Evaluate force-disabled.
     pub fn register_view(&self) -> TrialView {
-        register_trial_view()
+        TrialView {
+            evaluate_enabled: false,
+            ..self.trial_view()
+        }
     }
 }
 
@@ -169,48 +228,17 @@ pub fn title_suffix_for(registered_user: Option<&str>) -> String {
 }
 
 // ===========================================================================
-// Help > Register... -> TrialForm
+// Register() result -> UI steps
 // ===========================================================================
 
-/// `MainForm.ShowRegister`: `new TrialForm()` then `DisableEvaluateBtn()`,
-/// shown modally. Returns the view-state for `load_trial_form`; the shell
-/// instantiates `TrialForm`, wires `ok()`/close and calls `.show()`.
-pub fn register_requested(license: &LicenseState) -> TrialView {
-    license.register_view()
-}
-
+/// `LicenseChecker.Register` MessageBox texts (verbatim).
+pub const REGISTER_THANKS_MESSAGE: &str =
+    "Thank you for purchasing! Please restart the application.";
+pub const REGISTER_INVALID_MESSAGE: &str = "This serial number is invalid";
 /// `TrialForm.btnRegister_Click` upgrade prompt — only reachable when
-/// `Register()` returns `Expired` (never under the stub). Carries the
-/// verbatim MessageBox text; `Yes` opens [`TRIAL_UPGRADE_URL`].
+/// `Register()` returns `Expired`.
 pub const TRIAL_SERIAL_EXPIRED_MESSAGE: &str = "Gosh, sorry, your serial number is not valid for this version. Would you like to purchase an upgrade? It's only half the price for you.";
 pub const TRIAL_SERIAL_EXPIRED_TITLE: &str = "Serial expired";
-
-/// What the shell should do after `btnRegister_Click`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrialRegisterFeedback {
-    /// `Register() == Expired` and the user clicked Yes on the
-    /// "Serial expired" MessageBox -> open the upgrade URL.
-    OpenUpgradeUrl,
-    /// `Register() == Expired` but the user declined (or any other
-    /// non-Expired result, including the stub's `Invalid`): C# shows
-    /// nothing — silent no-op, dialog stays open.
-    Silent,
-}
-
-/// `btnRegister_Click`: `Register(...) == VerifyResult.Expired &&
-/// MessageBox.Show(...) == Yes` -> `Process.Start(upgrade url)`.
-/// `yes_on_expired_prompt` is the MessageBox result *when* the prompt was
-/// shown (it is not shown at all for non-Expired results).
-pub fn trial_register_feedback(
-    result: LicenseVerify,
-    yes_on_expired_prompt: bool,
-) -> TrialRegisterFeedback {
-    if result == LicenseVerify::Expired && yes_on_expired_prompt {
-        TrialRegisterFeedback::OpenUpgradeUrl
-    } else {
-        TrialRegisterFeedback::Silent
-    }
-}
 
 // ===========================================================================
 // Help > Check for updates... -> Updater stub
@@ -246,7 +274,7 @@ pub enum UpdateCheck {
     /// `UpdateFailForm` ("Updates expired") — only when a *licensed*
     /// serial's free-upgrades window expired
     /// (`VerifySerialNumber() == OK && GetSerialExpirationDate() < now`).
-    /// Dead code under the stub (`verify_serial` is never `Ok`).
+    /// Reachable now that real serials verify.
     ExpiredLicense,
     /// `PromptAndInstallUpdates` MessageBox (Yes/No/Cancel) —
     /// "New version of Macro Recorder is available...".
@@ -322,14 +350,13 @@ pub fn apply_update_prompt(choice: UpdatePromptChoice, settings: &mut Settings) 
 }
 
 /// `UpdateFailForm.btnOK_Click` — `rbEnterSerial` calls
-/// `LicenseChecker.Register(user, serial)` and **discards the result**
-/// (always `Invalid` under the stub; no UI feedback either way).
-/// `rbCheckPricing` opens the purchase URL (same URL as
-/// [`crate::dialogs_misc::TRIAL_PURCHASE_URL`]) after a 4 s sleep;
-/// `rbDismiss` flips `Settings.CheckForUpdates` — the latter two are
-/// already handled by [`crate::dialogs_misc::update_fail_apply_choice`].
+/// `LicenseChecker.Register(user, serial)` and **discards the return
+/// value**, but `Register`'s own side effects still run: `OK` persists +
+/// thank-you box + `Application.Exit`, `Wrong` shows the invalid box.
+/// The shell applies [`trial_register_feedback`] for those.
 pub fn update_fail_serial_attempt(username: &str, serial: &str) -> LicenseVerify {
-    license_register(username, serial)
+    // `Register` only uses its arguments; stored creds are irrelevant.
+    LicenseState::default().register(username, serial)
 }
 
 // ===========================================================================
@@ -343,27 +370,62 @@ mod tests {
     // ---------------- LicenseState / title -------------------------------
 
     #[test]
-    fn stub_is_never_registered() {
-        let lic = LicenseState::stub();
-        assert!(!lic.registered());
+    fn empty_state_is_unregistered() {
+        let lic = LicenseState::new("", "");
         assert!(!lic.is_licensed());
-        assert_eq!(lic.registered_user(), None);
         assert_eq!(lic.verify_serial(), LicenseVerify::NotRegistered);
-        assert_eq!(lic.trial_days_left(), TRIAL_LENGTH_DAYS);
+        assert_eq!(lic.registered_user(), None);
         assert!(!lic.serial_expired());
+        assert!(lic.register_menu_visible());
+        assert_eq!(lic.about_description(), "UNREGISTERED");
     }
 
     #[test]
-    fn title_suffix_is_always_unlicensed() {
-        let lic = LicenseState::stub();
+    fn garbage_stored_serial_is_invalid_not_ok() {
+        let lic = LicenseState::new("jane", "not-a-serial");
+        assert_eq!(lic.verify_serial(), LicenseVerify::Invalid);
+        assert!(!lic.is_licensed());
+        assert!(lic.register_menu_visible());
+    }
+
+    #[test]
+    fn bypass_serial_stored_is_expired() {
+        // XXXX-XXXX-XXXX-XXXX -> Expired (build date > 2014-01-31), which
+        // the TrialForm renders as the serial-expired caption.
+        let lic = LicenseState::new("jane", "AAAA-BBBB-CCCC-DDDD");
+        assert_eq!(lic.verify_serial(), LicenseVerify::Expired);
+        assert!(!lic.is_licensed());
+        // (trial_view's serial-expired branch is covered by
+        // dialogs_misc::trial_view tests — calling it here would create
+        // the real trial marker.)
+    }
+
+    #[test]
+    fn register_rejects_bad_serials_without_persisting() {
+        let lic = LicenseState::new("", "");
+        // Wrong -> Invalid (the "This serial number is invalid" path).
+        assert_eq!(lic.register("jane", "bogus"), LicenseVerify::Invalid);
+        // Bypass serial -> Expired, NOT persisted either.
+        assert_eq!(
+            lic.register("jane", "AAAA-BBBB-CCCC-DDDD"),
+            LicenseVerify::Expired
+        );
+        // Bypass serial -> Expired regardless of the username (the C#
+        // bypass regex short-circuits before any signature check).
+        assert_eq!(
+            lic.register("  ", "AAAA-BBBB-CCCC-DDDD"),
+            LicenseVerify::Expired
+        );
+        // Nothing was written — the in-memory state stays empty.
+        assert_eq!(lic.verify_serial(), LicenseVerify::NotRegistered);
+    }
+
+    #[test]
+    fn title_suffix_and_window_title() {
+        let lic = LicenseState::new("", "");
         assert_eq!(lic.title_suffix(), " (UNLICENSED)");
         assert_eq!(title_suffix_for(None), " (UNLICENSED)");
         assert_eq!(title_suffix_for(Some("Jane")), " (licensed to Jane)");
-    }
-
-    #[test]
-    fn window_title_formats() {
-        let lic = LicenseState::stub();
         // Bead format: "OpenMacroRecorder - {file} (UNLICENSED)".
         assert_eq!(
             lic.window_title(Some("/tmp/m.mcr"), true),
@@ -388,59 +450,25 @@ mod tests {
         assert_eq!(lic.title_base(None, false), "Macro Recorder");
     }
 
-    #[test]
-    fn register_menu_visible_iff_unlicensed() {
-        let lic = LicenseState::stub();
-        // `_miRegister.Visible = VerifySerialNumber() != OK`.
-        assert!(lic.register_menu_visible());
-        assert!(!lic.is_licensed());
-    }
-
-    #[test]
-    fn about_is_unregistered() {
-        let lic = LicenseState::stub();
-        assert_eq!(lic.about_description(), "UNREGISTERED");
-    }
-
     // ---------------- TrialForm -------------------------------------------
 
-    #[test]
-    fn register_requested_disables_evaluate() {
-        let lic = LicenseState::stub();
-        let view = register_requested(&lic);
-        assert!(!view.evaluate_enabled);
-        assert_eq!(view.trial_note, " You have 40 trial days left.");
-        assert!(!view.show_serial_expired && !view.show_trial_expired);
-    }
+    // NOTE: `trial_view()`/`register_view()` are not unit-tested here —
+    // they call `trial_days_left()`, which creates the real trial marker
+    // under the user config dir (a test run must not start the dev's
+    // trial clock). The caption branches are covered by
+    // `dialogs_misc::trial_view` tests and the day math by
+    // `engine::license` tests.
 
     #[test]
-    fn trial_view_normal_has_evaluate() {
-        let lic = LicenseState::stub();
-        let view = lic.trial_view();
-        assert!(view.evaluate_enabled);
-        assert_eq!(view.trial_note, " You have 40 trial days left.");
-    }
-
-    #[test]
-    fn register_attempt_is_silent_invalid() {
-        let lic = LicenseState::stub();
-        // btnRegister_Click: Register() == Invalid -> no MessageBox, dialog
-        // stays open — the silent no-op path.
-        let result = lic.register("jane", "SERIAL");
-        assert_eq!(result, LicenseVerify::Invalid);
+    fn register_message_consts_are_verbatim() {
         assert_eq!(
-            trial_register_feedback(result, true),
-            TrialRegisterFeedback::Silent
+            REGISTER_THANKS_MESSAGE,
+            "Thank you for purchasing! Please restart the application."
         );
-        // The Expired branch is dead code under the stub but kept for compatibility.
-        assert_eq!(
-            trial_register_feedback(LicenseVerify::Expired, true),
-            TrialRegisterFeedback::OpenUpgradeUrl
-        );
-        assert_eq!(
-            trial_register_feedback(LicenseVerify::Expired, false),
-            TrialRegisterFeedback::Silent
-        );
+        assert_eq!(REGISTER_INVALID_MESSAGE, "This serial number is invalid");
+        assert!(TRIAL_SERIAL_EXPIRED_MESSAGE.contains("not valid for this version"));
+        assert!(TRIAL_SERIAL_EXPIRED_MESSAGE.contains("half the price"));
+        assert_eq!(TRIAL_SERIAL_EXPIRED_TITLE, "Serial expired");
     }
 
     // ---------------- Updater ----------------------------------------------
@@ -464,7 +492,7 @@ mod tests {
 
     #[test]
     fn check_for_updates_stub_shows_latest_version() {
-        let lic = LicenseState::stub();
+        let lic = LicenseState::new("", "");
         // Manual check: ShowLatestVerMsg == true -> "latest version" box.
         assert_eq!(check_for_updates(&lic, true), UpdateCheck::LatestVersion);
         // Silent when the flag is off.
@@ -473,9 +501,9 @@ mod tests {
 
     #[test]
     fn check_for_updates_flow_states() {
-        let lic = LicenseState::stub();
-        // New version + unlicensed -> download prompt (UpdateFailForm branch
-        // needs VerifySerialNumber() == OK, impossible under the stub).
+        let lic = LicenseState::new("", "");
+        // New version + unlicensed -> download prompt (the UpdateFailForm
+        // branch needs VerifySerialNumber() == OK && expired serial).
         assert_eq!(
             check_for_updates_with(&lic, true, true),
             UpdateCheck::NewVersionPrompt
@@ -488,6 +516,18 @@ mod tests {
         assert_eq!(
             check_for_updates_with(&lic, false, false),
             UpdateCheck::Silent
+        );
+    }
+
+    #[test]
+    fn expired_license_reaches_update_fail_form() {
+        // A stored bypass serial verifies Expired (not OK) -> prompt.
+        // The ExpiredLicense branch needs OK + expired serial-expiry;
+        // with the stub probe unreachable anyway, this pins the guard.
+        let lic = LicenseState::new("jane", "AAAA-BBBB-CCCC-DDDD");
+        assert_eq!(
+            check_for_updates_with(&lic, true, true),
+            UpdateCheck::NewVersionPrompt
         );
     }
 
@@ -509,14 +549,5 @@ mod tests {
             &mut settings
         ));
         assert!(!settings.check_for_updates);
-    }
-
-    #[test]
-    fn update_fail_serial_result_is_discarded() {
-        // rbEnterSerial: Register() -> Invalid, result ignored, no feedback.
-        assert_eq!(
-            update_fail_serial_attempt("jane", "SERIAL"),
-            LicenseVerify::Invalid
-        );
     }
 }
