@@ -735,8 +735,12 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // ---------------- top toolbar (toolStrip1, height 39) --------
-            // Designer-exact (MainForm.cs InitializeComponent):
+            // ---------------- top toolbar (toolStrip1) ------------------
+            // Runtime height ~34px, NOT the designer-serialized 39 — same
+            // stale-AutoSize pattern as menuStrip1 (35->24): reference
+            // pixels put the list's top border at y95 only if the strip
+            // ends ~y89 (menubar 24 + toolbar 34 + 5px list margin).
+            // Designer-exact item metrics (MainForm.cs InitializeComponent):
             //   GripStyle=None, ImageScalingSize=32x32, Padding=(0,0,2,0),
             //   left-flow items: btnStartRec 120x36 "RECORD" (Segoe UI 9 bold),
             //   recordSpecialToolStripDropDownButton 18x36 (arrow only,
@@ -749,12 +753,12 @@ export component MainWindow inherits Window {
             //   docked right. Dropdown items carry no Image/Text — WinForms
             //   renders only the drop-down arrow glyph.
             toolbar := Rectangle {
-                height: 39px;
+                height: 34px;
                 width: 100%;
                 visible: root.standard-toolbar-visible;
                 // WinForms ToolStripProfessionalRenderer vertical gradient —
-                // real-app refs measure a smooth ~#fcfcfc top -> ~#f3f3f3
-                // bottom (much lighter than the nominal #f5/#f0/#e8 stops).
+                // reference 0.1.0 pixels: ~#fd-fdfdfd top easing to #f3f3f3
+                // bottom over the 34px strip.
                 background: @linear-gradient(180deg, #fcfcfc 0%, #f9f9f9 45%, #f3f3f3 100%);
 
                 // RECORD button. Designer Size=120x36 but ToolStripItem
@@ -763,9 +767,9 @@ export component MainWindow inherits Window {
                 // starts x~126, which is impossible with a 120px button).
                 rec-btn := Rectangle {
                     x: 0px;
-                    y: (parent.height - 36px) / 2;
+                    y: (parent.height - 32px) / 2;
                     width: 96px;
-                    height: 36px;
+                    height: 32px;
                     background: rec-touch.has-hover ? #d6d6d6 : transparent;
 
                     Image {
@@ -796,7 +800,7 @@ export component MainWindow inherits Window {
                     x: rec-btn.x + rec-btn.width + 1px;
                     y: rec-btn.y;
                     width: 18px;
-                    height: 36px;
+                    height: 32px;
                     background: caret-rec-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
 
                     Text {
@@ -822,7 +826,7 @@ export component MainWindow inherits Window {
                     x: rec-caret.x + rec-caret.width + 1px;
                     y: 0px;
                     width: 6px;
-                    height: 39px;
+                    height: 34px;
                     Rectangle {
                         x: (parent.width - 1px) / 2;
                         width: 1px;
@@ -835,9 +839,9 @@ export component MainWindow inherits Window {
                 // designer Size=91 is the design-time preferred size).
                 play-btn := Rectangle {
                     x: rec-caret.x + rec-caret.width + 7px; // 6px sep + ~1px margins
-                    y: (parent.height - 36px) / 2;
+                    y: (parent.height - 32px) / 2;
                     width: 73px;
-                    height: 36px;
+                    height: 32px;
                     background: play-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
 
                     Image {
@@ -868,7 +872,7 @@ export component MainWindow inherits Window {
                     x: play-btn.x + play-btn.width + 1px;
                     y: play-btn.y;
                     width: 18px;
-                    height: 36px;
+                    height: 32px;
                     background: caret-play-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
 
                     Text {
@@ -894,7 +898,7 @@ export component MainWindow inherits Window {
                     x: play-caret.x + play-caret.width + 1px;
                     y: 0px;
                     width: 6px;
-                    height: 39px;
+                    height: 34px;
                     Rectangle {
                         x: (parent.width - 1px) / 2;
                         width: 1px;
@@ -907,9 +911,9 @@ export component MainWindow inherits Window {
                 // Size=112 is design-time only), left-flowed after sep5.
                 settings-btn := Rectangle {
                     x: play-caret.x + play-caret.width + 7px; // 6px sep + ~1px margins
-                    y: (parent.height - 36px) / 2;
+                    y: (parent.height - 32px) / 2;
                     width: 79px;
-                    height: 36px;
+                    height: 32px;
                     background: settings-touch.has-hover ? #d6d6d6 : transparent;
 
                     Image {
@@ -958,11 +962,11 @@ export component MainWindow inherits Window {
                 // multi-select and a vertical scrollbar (command_list.slint).
                 // WinForms `listCommands.Margin=(4,5,4,5)` insets the
                 // Dock=Fill list inside the client area. The exposed ring
-                // shows the form background — measured #ffffff on
-                // reference_OpenMacroRecorder_com_macro_2011.png (an earlier #f0f0f0
-                // guess came from the Avalonia reference, not the real app).
+                // shows the form BackColor (Control) — reference 0.1.0 pixels
+                // measure ~#f5f5f5 in the top margin strip (an earlier
+                // #ffffff guess came from the 2011 website shot).
                 cmd-inset := Rectangle {
-                    background: #ffffff;
+                    background: #f5f5f5;
                     command-list := CommandList {
                         x: 4px;
                         y: 5px;
@@ -1011,7 +1015,7 @@ export component MainWindow inherits Window {
                             root.context-menu-x = 64px + x;
                             root.context-menu-y =
                                 24px
-                                + (root.standard-toolbar-visible ? 39px : 0px)
+                                + (root.standard-toolbar-visible ? 34px : 0px)
                                 + 5px + y;
                             // Fresh open: no keyboard highlight or open
                             // popups (WinForms right-click shows none).
@@ -1047,7 +1051,7 @@ export component MainWindow inherits Window {
         if root.open-menu == 0 : DropDownMenu {
             popup-width: 627px; // recordSpecial dropdown designer width
             x: rec-caret.x;
-            y: 24px + (root.standard-toolbar-visible ? 39px : 0px);
+            y: 24px + (root.standard-toolbar-visible ? 34px : 0px);
             items: [
                 { label: "Record at cursor (insert)", shortcut: "Ctrl+F4", action: "record.at-cursor", enabled: true, },
                 { label: "Record at the end (append to existing)", shortcut: "Ctrl+Shift+F4", action: "record.append", enabled: true, },
@@ -1059,7 +1063,7 @@ export component MainWindow inherits Window {
         if root.open-menu == 1 : DropDownMenu {
             popup-width: 614px; // playPartial dropdown designer width
             x: play-caret.x;
-            y: 24px + (root.standard-toolbar-visible ? 39px : 0px);
+            y: 24px + (root.standard-toolbar-visible ? 34px : 0px);
             items: [
                 { label: "Play X times...", shortcut: "Ctrl+Shift+F5", action: "play.x-times", enabled: true, },
                 { label: "Play selection", shortcut: "Ctrl+F5", action: "play.selection", enabled: true, },
@@ -1088,7 +1092,7 @@ export component MainWindow inherits Window {
         if root.palette-open-index >= 0 : PalettePopup {
             entry: root.palette-entries[root.palette-open-index];
             rail-y: 24px
-                + (root.standard-toolbar-visible ? 39px : 0px)
+                + (root.standard-toolbar-visible ? 34px : 0px)
                 + palette.popup-y;
             insert-command(cmd) => { root.insert-command(cmd); }
             dismiss => { root.palette-open-index = -1; }
