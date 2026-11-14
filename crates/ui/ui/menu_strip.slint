@@ -57,9 +57,15 @@
 
 // ---- item models (deepest first — see DEPTH note above) ---------------
 
+// `tip`: explicit `ToolTipText`; "" falls back to `label` at render time
+// (WinForms `ToolStripItem.AutoToolTip` defaults to true — the only
+// explicit menu ToolTipText values in MainForm.cs are on the Insert >
+// Pause/Break leaves: BREAKPOINT and PAUSE).
+
 /// Depth-2 rows: command leaves — no children, no submenus.
 export struct MenuLeafItem {
     label: string,
+    tip: string,
     action: string,          // dispatch id; "" for separators
     shortcut: string,        // right-aligned shortcut text ("" = none)
     icon: image,             // menu icon (_none.png = none)
@@ -74,6 +80,7 @@ export struct MenuLeafItem {
 /// `MenuLeafItem` rows rendered by `MenuLeafPanel`.
 export struct MenuNode2 {
     label: string,
+    tip: string,
     action: string,
     shortcut: string,
     icon: image,
@@ -92,6 +99,7 @@ export struct MenuNode2 {
 /// File > Recent row whose popup is the dynamic `MenuRecentPanel`.
 export struct MenuNode1 {
     label: string,
+    tip: string,
     action: string,
     shortcut: string,
     icon: image,
@@ -206,6 +214,11 @@ export component MenuLeafPanel inherits Rectangle {
                     color: lit ? #ffffff
                         : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
+                }
+
+                // AutoToolTip: explicit ToolTipText else the item text.
+                if item.label != "" : Tooltip {
+                    text: @markdown("\{item.tip != "" ? item.tip : item.label}");
                 }
 
                 ta := TouchArea {
@@ -331,6 +344,12 @@ export component MenuMidPanel inherits Rectangle {
                     font-size: 8px;
                 }
 
+                // AutoToolTip: explicit ToolTipText else the item text —
+                // submenu parents show it too (WinForms ToolStripItem).
+                if item.label != "" : Tooltip {
+                    text: @markdown("\{item.tip != "" ? item.tip : item.label}");
+                }
+
                 ta := TouchArea {
                     width: 100%;
                     height: 100%;
@@ -420,6 +439,10 @@ export component MenuRecentPanel inherits Rectangle {
                     font-size: 11px;
                     overflow: elide;
                 }
+                // AutoToolTip — the recent path is the item text.
+                if f != "" : Tooltip {
+                    text: @markdown("\{f}");
+                }
                 ta := TouchArea {
                     width: 100%;
                     height: 100%;
@@ -466,6 +489,9 @@ export component MenuRecentPanel inherits Rectangle {
                     color: lit ? #ffffff : #000000;
                     font-size: 11px;
                     overflow: elide;
+                }
+                Tooltip {
+                    text: @markdown("Clear recent items");
                 }
                 ta2 := TouchArea {
                     width: 100%;
@@ -596,6 +622,12 @@ export component MenuDropPanel inherits Rectangle {
                     color: lit ? #ffffff
                         : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 8px;
+                }
+
+                // AutoToolTip: explicit ToolTipText else the item text —
+                // submenu parents show it too (WinForms ToolStripItem).
+                if item.label != "" : Tooltip {
+                    text: @markdown("\{item.tip != "" ? item.tip : item.label}");
                 }
 
                 ta := TouchArea {
@@ -754,6 +786,12 @@ export component MenuStrip inherits Rectangle {
                 text: t;
                 color: lit ? #ffffff : #000000;
                 font-size: 11px;
+            }
+
+            // AutoToolTip on the top-level ToolStripMenuItems shows the
+            // menu title itself.
+            Tooltip {
+                text: @markdown("\{t}");
             }
 
             ta := TouchArea {

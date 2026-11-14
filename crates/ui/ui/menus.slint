@@ -7,9 +7,12 @@
 // `menu_strip.slint` (the Slint `MenuBar` it replaced rendered ~44px).
 
 // One dropdown row. `shortcut` is displayed right-aligned in grey, matching
-// the WinForms shortcut column (e.g. "Ctrl+Shift+F5").
+// the WinForms shortcut column (e.g. "Ctrl+Shift+F5"). `tip` is the explicit
+// `ToolTipText`; "" falls back to `label` (AutoToolTip — none of the caret
+// dropdown items set one in MainForm.cs).
 export struct MenuRow {
     label: string,
+    tip: string,
     shortcut: string,
     // Dispatch key forwarded through `item-activated`; empty = disabled row.
     action: string,
@@ -69,6 +72,11 @@ export component DropDownMenu inherits Rectangle {
             color: touch.has-hover && row.enabled ? #ffffff
                 : (row.enabled ? #000000 : #6d6d6d);
             font-size: 11px;
+        }
+
+        // AutoToolTip: explicit ToolTipText else the item text.
+        if row.label != "" : Tooltip {
+            text: @markdown("\{row.tip != "" ? row.tip : row.label}");
         }
 
         touch := TouchArea {

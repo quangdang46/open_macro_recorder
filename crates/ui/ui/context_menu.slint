@@ -166,6 +166,14 @@ export component ContextMenuLeafPanel inherits Rectangle {
                     font-size: 11px;
                 }
 
+                // AutoToolTip — no context-menu item sets an explicit
+                // ToolTipText (the Edit-menu clone sources have none and
+                // the Insert clone drops Pause/Break), so the tooltip is
+                // always the item text.
+                if item.label != "" : Tooltip {
+                    text: @markdown("\{item.label}");
+                }
+
                 ta := TouchArea {
                     width: 100%;
                     height: 100%;
@@ -285,6 +293,13 @@ export component ContextMenuSubPanel inherits Rectangle {
                     color: lit ? #ffffff
                         : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 8px;
+                }
+
+                // AutoToolTip — the item text (see ContextMenuLeafPanel:
+                // no context-menu item carries an explicit ToolTipText).
+                // Submenu parents show it too (WinForms ToolStripItem).
+                if item.label != "" : Tooltip {
+                    text: @markdown("\{item.label}");
                 }
 
                 ta := TouchArea {
@@ -443,6 +458,13 @@ export component ContextMenuPanel inherits Rectangle {
                     color: lit ? #ffffff
                         : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 8px;
+                }
+
+                // AutoToolTip — the item text (see ContextMenuLeafPanel:
+                // no context-menu item carries an explicit ToolTipText).
+                // Submenu parents show it too (WinForms ToolStripItem).
+                if item.label != "" : Tooltip {
+                    text: @markdown("\{item.label}");
                 }
 
                 ta := TouchArea {
