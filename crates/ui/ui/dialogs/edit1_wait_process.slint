@@ -4,7 +4,7 @@
 // checkbox, timeout (0 = infinite).
 //
 // process-names is fed by the Rust side; `refresh-list` refills it.
-import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo, ComboPopup } from "../edit_dialog_base.slint";
 import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditWaitProcessForm inherits EditDialogBase {
@@ -56,11 +56,39 @@ export component EditWaitProcessForm inherits EditDialogBase {
         }
     }
 
+    // C# TabIndex order verified: radio group in groupBox1 (rbExists 0 /
+    // rbNotExists 1 — ONE WinForms tab stop, approximated by keeping both
+    // focusable in order), then cmbProcesses(23), btnRefresh(24),
+    // cbTreatAsRegex(25), ntxPause(27). Focusable declarations below
+    // follow that order.
+
     // label1 "Process name:" @12,169
     Text {
         x: 12px;
         y: 169px;
         text: "Process name:";
+    }
+
+    // cmbProcesses @95,166 316x21 — declared before btnRefresh/regex/
+    // timeout for Tab order (C# TabIndex 23); its dropdown renders via
+    // the ComboPopup overlay at the end of dlg-keys (see below).
+    processes-combo := EditableCombo {
+        x: 95px;
+        y: 166px;
+        width: 316px;
+        external-popup: true;
+        values: root.process-names;
+        text <=> root.process-name-text;
+    }
+
+    // btnRefresh "refresh" @417,164 75x23 (TabIndex 24)
+    DlgButton {
+        x: 417px;
+        y: 164px;
+        width: 75px;
+        height: 23px;
+        text: "refresh";
+        clicked => { root.refresh-list(); }
     }
 
     // label2 wildcard NOTE @92,190 (ControlDarkDark, 2 lines)
@@ -74,7 +102,7 @@ export component EditWaitProcessForm inherits EditDialogBase {
         color: #696969;
     }
 
-    // cbTreatAsRegex @95,235
+    // cbTreatAsRegex @95,235 (TabIndex 25)
     regex-cb := DlgCheckBox {
         x: 95px;
         y: 235px;
@@ -82,7 +110,7 @@ export component EditWaitProcessForm inherits EditDialogBase {
         checked <=> root.treat-as-regex;
     }
 
-    // label3 "Wait timeout:" @13,277 + ntxPause @95,275 120x20
+    // label3 "Wait timeout:" @13,277 + ntxPause @95,275 120x20 (TabIndex 27)
     // + label4 "(milliseconds, 0 - infinite)" @221,277
     Text {
         x: 13px;
@@ -103,23 +131,18 @@ export component EditWaitProcessForm inherits EditDialogBase {
         text: "(milliseconds, 0 - infinite)";
     }
 
-    // btnRefresh "refresh" @417,164 75x23
-    DlgButton {
-        x: 417px;
-        y: 164px;
-        width: 75px;
-        height: 23px;
-        text: "refresh";
-        clicked => { root.refresh-list(); }
-    }
-
-    // cmbProcesses @95,166 316x21 — declared last so the dropdown overlays.
-    processes-combo := EditableCombo {
+    // Dropdown overlay — declared last so it paints above sibling
+    // controls (a WinForms ComboBox dropdown is a top-level window).
+    if processes-combo.open && processes-combo.values.length > 0 : ComboPopup {
         x: 95px;
-        y: 166px;
+        y: 187px;
         width: 316px;
-        values: root.process-names;
-        text <=> root.process-name-text;
+        values: processes-combo.values;
+        open <=> processes-combo.open;
+        highlighted-index <=> processes-combo.highlighted-index;
+        text <=> processes-combo.text;
+        current-index <=> processes-combo.current-index;
+        dd-max-height: processes-combo.dropdown-max-height;
     }
     } // dlg-keys
 

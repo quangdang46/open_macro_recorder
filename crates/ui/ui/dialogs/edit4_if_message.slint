@@ -21,6 +21,8 @@ export component EditIfMessageForm inherits EditDialogBase {
     title-text: "Displays a YES/NO message box that contains text, YES\nbutton and NO button. The result of this messagebox\n(user's choice) will be treated as an IF statement condition.";
 
     // label1 "Message:" at (13,98); txMessage multiline (16,114,476x104).
+    // C# TabIndex order (BaseEditIfForm OK=0, Cancel=1, lblHelp=3, btnTest=4
+    // first): txMessage(5).
     in-out property <string> message-text: "";
 
     dlg-keys := DialogKeyScope {

@@ -487,6 +487,9 @@ export component EditableCombo inherits Rectangle {
     in property <bool> read-only: false;
     // WinForms dropdown shows ~8-10 items; cap keeps it inside the dialog.
     in property <length> dropdown-max-height: 200px;
+    // When true the in-place dropdown is suppressed and the dialog must
+    // render a `ComboPopup` overlay instead (see ComboPopup below).
+    in property <bool> external-popup: false;
     height: 21px;
 
     in-out property <bool> open: false;
@@ -647,7 +650,7 @@ export component EditableCombo inherits Rectangle {
         visible: kb-scope.has-focus || ti.has-focus;
     }
 
-    if root.open && root.values.length > 0 : dd := Rectangle {
+    if root.open && !root.external-popup && root.values.length > 0 : dd := Rectangle {
         x: 0px;
         y: parent.height;
         width: parent.width;
@@ -694,6 +697,86 @@ export component EditableCombo inherits Rectangle {
                         root.open = false;
                         root.activated(item);
                     }
+                }
+            }
+        }
+    }
+
+    callback activated(string);
+}
+
+/// Dialog-level dropdown for an `EditableCombo` declared with
+/// `external-popup: true`. A WinForms ComboBox dropdown is a top-level
+/// window that always paints above sibling controls; Slint has no z-index
+/// and no way to read another element's position, so dialogs that declare
+/// combos early for C# TabIndex order render this overlay as the LAST
+/// child inside the dialog's key scope — it then paints above every
+/// sibling. The dialog sets x/y/width (combo x, combo y + 21px, combo
+/// width) and two-way binds `values`/`open`/`highlighted-index`/`text`/
+/// `current-index` to the owning combo, typically under
+/// `if combo.open : ComboPopup { ... }` (destroying it on close matches
+/// the internal dropdown's `if root.open` semantics).
+export component ComboPopup inherits Rectangle {
+    in property <[string]> values: [];
+    in-out property <bool> open: false;
+    in-out property <int> highlighted-index: -1;
+    in-out property <string> text: "";
+    in-out property <int> current-index: -1;
+    // Same cap as EditableCombo's `dropdown-max-height`.
+    in property <length> dd-max-height: 200px;
+
+    height: min(root.dd-max-height, max(0, root.values.length) * 22px);
+    background: #ffffff;
+    border-width: 1px;
+    border-color: #a0a0a0;
+
+    // Same as EditableCombo: opening highlights the current item.
+    // Bound to the same underlying props as the combo's own handler via
+    // two-way bindings — idempotent, no loop (it writes highlighted-index
+    // only, never open).
+    changed open => {
+        if (root.open) {
+            root.highlighted-index = root.current-index;
+        }
+    }
+
+    Flickable {
+        width: 100%;
+        height: 100%;
+        content-height: max(0, root.values.length) * 22px;
+
+        for item[i] in root.values : Rectangle {
+            x: 0px;
+            y: i * 22px;
+            width: 100%;
+            height: 22px;
+            background: (item-touch.has-hover || i == root.highlighted-index)
+                ? #316ac5 : transparent;
+
+            Text {
+                x: 6px;
+                y: (parent.height - self.height) / 2;
+                width: parent.width - 12px;
+                text: item;
+                color: (item-touch.has-hover || i == root.highlighted-index)
+                    ? #ffffff : #000000;
+                font-size: 11px;
+                overflow: elide;
+            }
+
+            item-touch := TouchArea {
+                // WinForms moves the keyboard highlight under the
+                // pointer so Enter commits the hovered row.
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.move) {
+                        root.highlighted-index = i;
+                    }
+                }
+                clicked => {
+                    root.text = item;
+                    root.current-index = i;
+                    root.open = false;
+                    root.activated(item);
                 }
             }
         }
@@ -799,16 +882,16 @@ export component EditDialogBase inherits DialogWindow {
         color: #000000;
     }
 
-    // lblHelp (BaseEditIfForm): underlined HotTrack LinkLabel in
-    // WinForms — focusable (Tab stop), Space activates, dotted focus
-    // rect on focus. Slint Text has no text-decoration, so the
-    // underline is approximated by a 1px rule under the caption text.
-    if root.show-if-chrome : lblHelpScope := WinKeyScope {
+    // lblHelp (BaseEditIfForm): underlined HotTrack label in WinForms.
+    // It is a plain Label with a Click handler — NOT a tab stop (C#
+    // TabIndex 3 is inert on Labels), so it stays mouse-only here.
+    // Slint Text has no text-decoration, so the underline is
+    // approximated by a 1px rule under the caption text.
+    if root.show-if-chrome : lblHelp := Rectangle {
         x: 343px;
         y: 9px;
         width: lblHelpTxt.preferred-width;
         height: lblHelpTxt.preferred-height + 1px;
-        space-pressed => { root.help(); }
 
         lblHelpTxt := Text {
             text: "more help about IF statements";
@@ -821,19 +904,13 @@ export component EditDialogBase inherits DialogWindow {
             height: 1px;
             background: #0066cc;
         }
-        if lblHelpScope.has-focus : WinFocusRect { }
-        TouchArea {
-            pointer-event(event) => {
-                if event.button == PointerEventButton.left {
-                    if event.kind == PointerEventKind.down {
-                        // WinForms focuses the LinkLabel on mouse-down.
-                        lblHelpScope.focus();
-                    } else if event.kind == PointerEventKind.up {
-                        root.help();
-                    }
-                }
-            }
-        }
+    }
+    if root.show-if-chrome : TouchArea {
+        x: 343px;
+        y: 9px;
+        width: 160px;
+        height: 15px;
+        clicked => { root.help(); }
     }
 
     btnOk := DlgButton {

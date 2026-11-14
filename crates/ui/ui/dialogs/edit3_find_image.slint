@@ -104,7 +104,12 @@ export component EditFindImageForm inherits EditDialogBase {
         text: "Similarity coefficient (\"0\" means \"identical\", and is recommended)";
     }
 
-    // rbAllScreen @15,207 / rbForegroundWindow @15,230 / rbSpecific @15,253
+    // C# TabIndex order (BaseEditForm OK=0, Cancel=1 first): btnCapture(0),
+    // numSimilarity(27), radio group(46 — WinForms treats the three region
+    // radios as ONE tab stop; approximated per-control in TabIndex order
+    // rbAllScreen=46, rbSpecific=47, rbForegroundWindow=56), tbLeft(48),
+    // tbTop(49), tbWidth(50), tbHeight(51), btnCaptureRect(57).
+    // rbAllScreen @15,207 / rbSpecific @15,253 / rbForegroundWindow @15,230
     rb-all := DlgRadioButton {
         x: 15px;
         y: 207px;
@@ -112,19 +117,19 @@ export component EditFindImageForm inherits EditDialogBase {
         checked: root.region-index == 0;
         clicked => { root.region-index = 0; }
     }
-    rb-fg := DlgRadioButton {
-        x: 15px;
-        y: 230px;
-        text: "Search in foreground window only";
-        checked: root.region-index == 1;
-        clicked => { root.region-index = 1; }
-    }
     rb-specific := DlgRadioButton {
         x: 15px;
         y: 253px;
         text: "Search specific region:";
         checked: root.region-index == 2;
         clicked => { root.region-index = 2; }
+    }
+    rb-fg := DlgRadioButton {
+        x: 15px;
+        y: 230px;
+        text: "Search in foreground window only";
+        checked: root.region-index == 1;
+        clicked => { root.region-index = 1; }
     }
 
     // Specific-region fields — single row, verbatim designer coords

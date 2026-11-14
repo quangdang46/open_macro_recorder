@@ -1,7 +1,7 @@
 // EditGotoForm — port of EditForms/EditGotoForm.cs.
 // GOTO label picker; `label-values` is filled by Rust with all LABEL commands.
 
-import { DialogKeyScope, EditDialogBase, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, EditableCombo, ComboPopup } from "../edit_dialog_base.slint";
 
 export component EditGotoForm inherits EditDialogBase {
 
@@ -20,6 +20,7 @@ export component EditGotoForm inherits EditDialogBase {
 
     // label1 "&Where to jump (label name):" at (32,137) — '&' is the WinForms
     // mnemonic marker, not displayed.
+    // C# TabIndex order (BaseEditForm OK=0, Cancel=1 first): cmbLabelName(3).
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;
@@ -31,15 +32,31 @@ export component EditGotoForm inherits EditDialogBase {
         text: "Where to jump (label name):";
         color: #000000;
     }
-    // cmbLabelName at (177,134,261x21).
+    // cmbLabelName at (177,134,261x21); its dropdown renders via the
+    // ComboPopup overlay at the end of dlg-keys (see below).
     label-combo := EditableCombo {
         x: 177px;
         y: 134px;
         width: 261px;
         height: 21px;
+        external-popup: true;
         values: root.label-values;
         text <=> root.label-name;
         current-index <=> root.label-index;
+    }
+
+    // Dropdown overlay — declared last so it paints above sibling
+    // controls (a WinForms ComboBox dropdown is a top-level window).
+    if label-combo.open && label-combo.values.length > 0 : ComboPopup {
+        x: 177px;
+        y: 155px;
+        width: 261px;
+        values: label-combo.values;
+        open <=> label-combo.open;
+        highlighted-index <=> label-combo.highlighted-index;
+        text <=> label-combo.text;
+        current-index <=> label-combo.current-index;
+        dd-max-height: label-combo.dropdown-max-height;
     }
     } // dlg-keys
 

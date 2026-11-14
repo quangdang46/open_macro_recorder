@@ -1,6 +1,6 @@
 // EditIfWindowExistsForm — port of EditIfWindowExistsForm.cs (BaseEditIfForm).
 // IF Window Exists: title dropdown, wildcard NOTE, regex cb, help+Test.
-import { DialogKeyScope, EditDialogBase, DlgButton, DlgCheckBox, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgButton, DlgCheckBox, EditableCombo, ComboPopup } from "../edit_dialog_base.slint";
 
 export component EditIfWindowExistsForm inherits EditDialogBase {
 
@@ -47,12 +47,19 @@ export component EditIfWindowExistsForm inherits EditDialogBase {
         color: #696969;
     }
 
-    // cbTreatAsRegex @87,222
-    regex-cb := DlgCheckBox {
+    // C# TabIndex order: cmbWindows(18) -> btnRefresh(19) ->
+    // cbTreatAsRegex(20) (btnOk=0, btnCancel=1, btnTest=4 come first from
+    // base chrome). The combo is no longer declared last for Tab-order
+    // fidelity; its dropdown renders via the ComboPopup overlay at the end
+    // of dlg-keys (see below).
+    // cmbWindows @87,134 324x21
+    windows-combo := EditableCombo {
         x: 87px;
-        y: 222px;
-        text: "Treat the above as a Regular Expression (for advanced users)";
-        checked <=> root.treat-as-regex;
+        y: 134px;
+        width: 324px;
+        external-popup: true;
+        values: root.window-titles;
+        text <=> root.window-title-text;
     }
 
     // btnRefresh "refresh" @417,132 75x22 (C# height 22)
@@ -65,13 +72,26 @@ export component EditIfWindowExistsForm inherits EditDialogBase {
         clicked => { root.refresh-list(); }
     }
 
-    // cmbWindows @87,134 324x21 — declared last so the dropdown overlays.
-    windows-combo := EditableCombo {
+    // cbTreatAsRegex @87,222
+    regex-cb := DlgCheckBox {
         x: 87px;
-        y: 134px;
+        y: 222px;
+        text: "Treat the above as a Regular Expression (for advanced users)";
+        checked <=> root.treat-as-regex;
+    }
+
+    // Dropdown overlay — declared last so it paints above sibling
+    // controls (a WinForms ComboBox dropdown is a top-level window).
+    if windows-combo.open && windows-combo.values.length > 0 : ComboPopup {
+        x: 87px;
+        y: 155px;
         width: 324px;
-        values: root.window-titles;
-        text <=> root.window-title-text;
+        values: windows-combo.values;
+        open <=> windows-combo.open;
+        highlighted-index <=> windows-combo.highlighted-index;
+        text <=> windows-combo.text;
+        current-index <=> windows-combo.current-index;
+        dd-max-height: windows-combo.dropdown-max-height;
     }
     } // dlg-keys
 

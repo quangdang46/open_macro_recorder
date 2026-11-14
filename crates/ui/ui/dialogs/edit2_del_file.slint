@@ -17,6 +17,8 @@ export component EditDelFileForm inherits EditDialogBase {
 
     callback browse-file();
 
+    // C# TabIndex order verified: txPath(7) -> btnBrowse(8);
+    // btnOk=0, btnCancel=1 come first from base chrome.
     // label1 "File path:" @12,113 + txPath @12,129 399x20 + btnBrowse @417,127
     dlg-keys := DialogKeyScope {
         width: 100%;

@@ -22,6 +22,8 @@ export component EditIfFileExistsForm inherits EditDialogBase {
 
     callback browse-file();
 
+    // C# TabIndex order verified: btnTest(4, base chrome) -> txPath(7) ->
+    // btnBrowse(8); btnOk=0, btnCancel=1 come first from base chrome.
     // label1 "File path:" @13,133 + txPath @16,149 395x20 + btnBrowse @417,147
     dlg-keys := DialogKeyScope {
         width: 100%;

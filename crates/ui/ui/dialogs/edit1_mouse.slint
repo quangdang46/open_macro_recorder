@@ -15,7 +15,7 @@
 //   cursor-x/cursor-y       — lblX/lblY live cursor readouts (timer1_Tick).
 // F2 (VK113) captures cursor pos into X/Y, F3 (VK114) hides the recorder —
 // WinForms KeyPreview/KeyUp; left for the host to wire (no key plumbing yet).
-import { EditDialogBase, GroupBoxPanel, DlgCheckBox, DlgRadioButton, EditableCombo, QuestionLink, DialogKeyScope } from "../edit_dialog_base.slint";
+import { EditDialogBase, GroupBoxPanel, DlgCheckBox, DlgRadioButton, EditableCombo, ComboPopup, QuestionLink, DialogKeyScope } from "../edit_dialog_base.slint";
 import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditMouseForm inherits EditDialogBase {
@@ -88,7 +88,31 @@ export component EditMouseForm inherits EditDialogBase {
         text: "Event type:";
     }
 
-    // groupBox1 "Coordinates" @79,82 407x215
+    // C# TabIndex order: cmbEventType(2) precedes the whole groupBox1
+    // subtree (its children run 21..33), so the combo is declared before
+    // grp; its dropdown renders via the ComboPopup overlay at the end of
+    // key-scope (see below).
+    // cmbEventType @79,35 206x21 (DropDownList=2, 11 items incl HorizontalWheel)
+    event-combo := EditableCombo {
+        x: 79px;
+        y: 35px;
+        width: 206px;
+        external-popup: true;
+        values: [
+            "Click", "RightClick", "Move", "LeftButtonDown", "LeftButtonUp",
+            "RightButtonDown", "RightButtonUp", "MiddleButtonDown",
+            "MiddleButtonUp", "Wheel", "HorizontalWheel"
+        ];
+        read-only: true;
+        text <=> root.event-text;
+        current-index <=> root.event-index;
+    }
+
+    // groupBox1 "Coordinates" @79,82 407x215 — children in C# TabIndex
+    // order: textX(21), textY(24), radio group(25-27, ONE WinForms tab
+    // stop — approximated by keeping each radio focusable in order),
+    // lnkRelativeCurrHelp(28), cbUseCurrentCoords(29), numRandomize(30),
+    // lblRandomizeHelp(33).
     grp := GroupBoxPanel {
         x: 79px;
         y: 82px;
@@ -211,24 +235,9 @@ export component EditMouseForm inherits EditDialogBase {
         }
     }
 
-    // label2 "Event type:" already declared above; combo declared LAST so its
-    // dropdown overlays the group box like the WinForms popup.
-    // cmbEventType @79,35 206x21 (DropDownList=2, 11 items incl HorizontalWheel)
-    event-combo := EditableCombo {
-        x: 79px;
-        y: 35px;
-        width: 206px;
-        values: [
-            "Click", "RightClick", "Move", "LeftButtonDown", "LeftButtonUp",
-            "RightButtonDown", "RightButtonUp", "MiddleButtonDown",
-            "MiddleButtonUp", "Wheel", "HorizontalWheel"
-        ];
-        read-only: true;
-        text <=> root.event-text;
-        current-index <=> root.event-index;
-    }
-
     // lblWheel "Wheel:" @12,305 + txWheelDelta @79,303 206x20
+    // txWheelDelta is a FORM-level control (TabIndex 30) sitting after
+    // groupBox1 (TabIndex 21), so wheel-edit stays declared last.
     Text {
         x: 12px;
         y: 305px;
@@ -244,6 +253,20 @@ export component EditMouseForm inherits EditDialogBase {
         min-value: -1000;
         max-value: 1000;
         enabled: root.is-wheel-event;
+    }
+
+    // Dropdown overlay — declared last so it paints above sibling
+    // controls (a WinForms ComboBox dropdown is a top-level window).
+    if event-combo.open && event-combo.values.length > 0 : ComboPopup {
+        x: 79px;
+        y: 56px;
+        width: 206px;
+        values: event-combo.values;
+        open <=> event-combo.open;
+        highlighted-index <=> event-combo.highlighted-index;
+        text <=> event-combo.text;
+        current-index <=> event-combo.current-index;
+        dd-max-height: event-combo.dropdown-max-height;
     }
     } // key-scope
 

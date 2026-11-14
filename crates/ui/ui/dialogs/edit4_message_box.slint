@@ -17,6 +17,7 @@ export component EditMessageBoxForm inherits EditDialogBase {
     in-out property <string> message-text: "";
 
     // label1 "Message:" at (16,86); txMessage multiline (16,105,476x74).
+    // C# TabIndex order (BaseEditForm OK=0, Cancel=1 first): txMessage(3).
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;

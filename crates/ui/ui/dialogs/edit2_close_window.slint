@@ -1,7 +1,7 @@
 // EditCloseWindowForm — port of EditCloseWindowForm.cs.
 // Close Window: window-title editable dropdown (live-filled), wildcard
 // NOTE, regex checkbox.
-import { DialogKeyScope, EditDialogBase, DlgButton, DlgCheckBox, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgButton, DlgCheckBox, EditableCombo, ComboPopup } from "../edit_dialog_base.slint";
 
 export component EditCloseWindowForm inherits EditDialogBase {
 
@@ -43,12 +43,18 @@ export component EditCloseWindowForm inherits EditDialogBase {
         color: #696969;
     }
 
-    // cbTreatAsRegex @86,238
-    regex-cb := DlgCheckBox {
+    // C# TabIndex order: cmbWindows(7) -> btnRefresh(8) -> cbTreatAsRegex(12)
+    // (btnOk=0, btnCancel=1 come first from EditDialogBase chrome). The combo
+    // is no longer declared last for Tab-order fidelity; its dropdown renders
+    // via the ComboPopup overlay at the end of dlg-keys (see below).
+    // cmbWindows @86,115 324x21
+    windows-combo := EditableCombo {
         x: 86px;
-        y: 238px;
-        text: "Treat the above as a Regular Expression (for advanced users)";
-        checked <=> root.treat-as-regex;
+        y: 115px;
+        width: 324px;
+        external-popup: true;
+        values: root.window-titles;
+        text <=> root.window-title-text;
     }
 
     // btnRefresh "refresh" @417,113 75x23
@@ -61,13 +67,26 @@ export component EditCloseWindowForm inherits EditDialogBase {
         clicked => { root.refresh-list(); }
     }
 
-    // cmbWindows @86,115 324x21 — declared last so the dropdown overlays.
-    windows-combo := EditableCombo {
+    // cbTreatAsRegex @86,238
+    regex-cb := DlgCheckBox {
         x: 86px;
-        y: 115px;
+        y: 238px;
+        text: "Treat the above as a Regular Expression (for advanced users)";
+        checked <=> root.treat-as-regex;
+    }
+
+    // Dropdown overlay — declared last so it paints above sibling
+    // controls (a WinForms ComboBox dropdown is a top-level window).
+    if windows-combo.open && windows-combo.values.length > 0 : ComboPopup {
+        x: 86px;
+        y: 136px;
         width: 324px;
-        values: root.window-titles;
-        text <=> root.window-title-text;
+        values: windows-combo.values;
+        open <=> windows-combo.open;
+        highlighted-index <=> windows-combo.highlighted-index;
+        text <=> windows-combo.text;
+        current-index <=> windows-combo.current-index;
+        dd-max-height: windows-combo.dropdown-max-height;
     }
     } // dlg-keys
 }

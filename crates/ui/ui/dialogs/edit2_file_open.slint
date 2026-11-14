@@ -22,6 +22,9 @@ export component EditFileOpenForm inherits EditDialogBase {
     callback browse-file();
     callback test-launch();
 
+    // C# TabIndex order: txPath(4) -> btnBrowse(5) -> txParameters(7) ->
+    // btnTest(8) -> cbRunAsAdmin(9); btnOk=0, btnCancel=1 come first from
+    // base chrome.
     // label1 "File/Program path:" @12,81
     dlg-keys := DialogKeyScope {
         width: 100%;
@@ -70,15 +73,7 @@ export component EditFileOpenForm inherits EditDialogBase {
         text <=> root.parameters-text;
     }
 
-    // cbRunAsAdmin @15,218
-    admin-cb := DlgCheckBox {
-        x: 15px;
-        y: 218px;
-        text: "Run as Administrator (suitable for programs only, won't work with files/documents)";
-        checked <=> root.run-as-admin;
-    }
-
-    // btnTest "Test launch" @15,340 75x23
+    // btnTest "Test launch" @15,340 75x23 (TabIndex 8, before cbRunAsAdmin)
     DlgButton {
         x: 15px;
         y: 340px;
@@ -86,6 +81,14 @@ export component EditFileOpenForm inherits EditDialogBase {
         height: 23px;
         text: "Test launch";
         clicked => { root.test-launch(); }
+    }
+
+    // cbRunAsAdmin @15,218 (TabIndex 9)
+    admin-cb := DlgCheckBox {
+        x: 15px;
+        y: 218px;
+        text: "Run as Administrator (suitable for programs only, won't work with files/documents)";
+        checked <=> root.run-as-admin;
     }
     } // dlg-keys
 

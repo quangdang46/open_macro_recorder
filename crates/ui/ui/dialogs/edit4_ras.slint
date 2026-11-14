@@ -2,7 +2,7 @@
 // RAS/VPN/dial-up connection picker; `ras-values` is filled by Rust from the
 // RAS entries file (sorted, editable combo in WinForms).
 
-import { DialogKeyScope, EditDialogBase, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, EditableCombo, ComboPopup } from "../edit_dialog_base.slint";
 
 export component EditRasForm inherits EditDialogBase {
 
@@ -20,6 +20,8 @@ export component EditRasForm inherits EditDialogBase {
     in-out property <int> connection-index: -1;
 
     // label1 at (12,102); lstRASConnections at (15,118,311x21).
+    // C# TabIndex order (BaseEditForm OK=0, Cancel=1 first):
+    // lstRASConnections(4).
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;
@@ -36,9 +38,24 @@ export component EditRasForm inherits EditDialogBase {
         y: 118px;
         width: 311px;
         height: 21px;
+        external-popup: true;
         values: root.ras-values;
         text <=> root.connection-name;
         current-index <=> root.connection-index;
+    }
+
+    // Dropdown overlay — declared last so it paints above sibling
+    // controls (a WinForms ComboBox dropdown is a top-level window).
+    if conn-combo.open && conn-combo.values.length > 0 : ComboPopup {
+        x: 15px;
+        y: 139px;
+        width: 311px;
+        values: conn-combo.values;
+        open <=> conn-combo.open;
+        highlighted-index <=> conn-combo.highlighted-index;
+        text <=> conn-combo.text;
+        current-index <=> conn-combo.current-index;
+        dd-max-height: conn-combo.dropdown-max-height;
     }
     } // dlg-keys
 

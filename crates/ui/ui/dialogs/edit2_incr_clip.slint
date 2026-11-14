@@ -16,6 +16,8 @@ export component EditIncrClipForm inherits EditDialogBase {
 
     in-out property <string> value-text;
 
+    // C# TabIndex order verified: nValue(4) is the only field;
+    // btnOk=0, btnCancel=1 come first from base chrome.
     // label1 "Increment by (can be negative):" @12,96 + nValue @175,94 120x20
     dlg-keys := DialogKeyScope {
         width: 100%;

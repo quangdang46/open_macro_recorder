@@ -24,6 +24,11 @@ export component EditWaitForUserForm inherits EditDialogBase {
     ok => { root.ok-pressed(); }
     cancel => { root.cancel-pressed(); }
 
+    // C# TabIndex order verified: rbWaitForAny(4)/rbWaitForHotkey(7) are
+    // ONE WinForms tab stop (approximated by keeping both focusable in
+    // order), then hkWait(8), ntxPause(9) — declaration order below
+    // already matches.
+
     // groupBox1 "Wait type" @12,68 480x121
     dlg-keys := DialogKeyScope {
         width: 100%;

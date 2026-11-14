@@ -1,7 +1,7 @@
 // EditIfProcessForm — port of EditIfProcessForm.cs (BaseEditIfForm).
 // IF Process Exists: process-name dropdown, wildcard NOTE, regex cb,
 // help link + Test button.
-import { DialogKeyScope, EditDialogBase, DlgButton, DlgCheckBox, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, DlgButton, DlgCheckBox, EditableCombo, ComboPopup } from "../edit_dialog_base.slint";
 
 export component EditIfProcessForm inherits EditDialogBase {
 
@@ -48,12 +48,19 @@ export component EditIfProcessForm inherits EditDialogBase {
         color: #696969;
     }
 
-    // cbTreatAsRegex @95,218
-    regex-cb := DlgCheckBox {
+    // C# TabIndex order: cmbProcesses(5) -> btnRefresh(6) ->
+    // cbTreatAsRegex(21) (btnOk=0, btnCancel=1, btnTest=4 come first from
+    // base chrome). The combo is no longer declared last for Tab-order
+    // fidelity; its dropdown renders via the ComboPopup overlay at the end
+    // of dlg-keys (see below).
+    // cmbProcesses @95,143 316x21
+    processes-combo := EditableCombo {
         x: 95px;
-        y: 218px;
-        text: "Treat the above as a Regular Expression (for advanced users)";
-        checked <=> root.treat-as-regex;
+        y: 143px;
+        width: 316px;
+        external-popup: true;
+        values: root.process-names;
+        text <=> root.process-name-text;
     }
 
     // btnRefresh "refresh" @417,141 75x23
@@ -66,13 +73,26 @@ export component EditIfProcessForm inherits EditDialogBase {
         clicked => { root.refresh-list(); }
     }
 
-    // cmbProcesses @95,143 316x21 — declared last so the dropdown overlays.
-    processes-combo := EditableCombo {
+    // cbTreatAsRegex @95,218
+    regex-cb := DlgCheckBox {
         x: 95px;
-        y: 143px;
+        y: 218px;
+        text: "Treat the above as a Regular Expression (for advanced users)";
+        checked <=> root.treat-as-regex;
+    }
+
+    // Dropdown overlay — declared last so it paints above sibling
+    // controls (a WinForms ComboBox dropdown is a top-level window).
+    if processes-combo.open && processes-combo.values.length > 0 : ComboPopup {
+        x: 95px;
+        y: 164px;
         width: 316px;
-        values: root.process-names;
-        text <=> root.process-name-text;
+        values: processes-combo.values;
+        open <=> processes-combo.open;
+        highlighted-index <=> processes-combo.highlighted-index;
+        text <=> processes-combo.text;
+        current-index <=> processes-combo.current-index;
+        dd-max-height: processes-combo.dropdown-max-height;
     }
     } // dlg-keys
 

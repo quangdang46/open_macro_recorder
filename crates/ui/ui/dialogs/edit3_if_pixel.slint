@@ -94,15 +94,10 @@ export component EditIfPixelForm inherits EditDialogBase {
         background: root.swatch-color;
     }
 
-    // btnCaptureColor "Capture..." @269,113 97x23
-    DlgButton {
-        x: 269px;
-        y: 113px;
-        width: 97px;
-        height: 23px;
-        text: "Capture...";
-        clicked => { root.pick-color(); }
-    }
+    // C# TabIndex order (BaseEditIfForm OK=0, Cancel=1, lblHelp=3,
+    // btnTest=4 first): tbX(5), tbY(6), tbRGBColor(10), cbRelativeCoords(14),
+    // cbNOTEquals(20), btnCaptureColor(21) — the Capture button is declared
+    // last to match; picColorShow is a non-focusable PictureBox.
 
     // cbRelativeCoords @15,181
     rel-cb := DlgCheckBox {
@@ -118,6 +113,16 @@ export component EditIfPixelForm inherits EditDialogBase {
         y: 205px;
         text: "Test if pixel color NOT equals the one above";
         checked <=> root.not-equals;
+    }
+
+    // btnCaptureColor "Capture..." @269,113 97x23
+    DlgButton {
+        x: 269px;
+        y: 113px;
+        width: 97px;
+        height: 23px;
+        text: "Capture...";
+        clicked => { root.pick-color(); }
     }
     } // dlg-keys
 

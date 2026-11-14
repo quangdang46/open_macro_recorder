@@ -103,6 +103,20 @@ export component EditIfImageForm inherits EditDialogBase {
         clicked => { root.capture-image(); }
     }
 
+    // C# TabIndex order (BaseEditIfForm OK=0, Cancel=1, lblHelp=3,
+    // btnTest=4 first): btnCapture(27), cbPositionMouseOnImg(32),
+    // numSimilarity(33), cbNOTFound(35), radio group(36 — WinForms treats
+    // rbAllScreen/rbSpecific as ONE tab stop; approximated per-control in
+    // TabIndex order), tbLeft(38), tbTop(39), tbWidth(40), tbHeight(41),
+    // btnCaptureRect(46).
+    // cbPositionMouseOnImg @15,195 "Position mouse on the image if image is found"
+    pos-cb := DlgCheckBox {
+        x: 15px;
+        y: 195px;
+        text: "Position mouse on the image if image is found";
+        checked <=> root.position-mouse;
+    }
+
     // numSimilarity @15,169 39x20 + label4 @60,171
     sim-edit := WinSpinInt {
         x: 15px;
@@ -117,14 +131,6 @@ export component EditIfImageForm inherits EditDialogBase {
         x: 60px;
         y: 171px;
         text: "Similarity coefficient (\"0\" means \"identical\", and is recommended)";
-    }
-
-    // cbPositionMouseOnImg @15,195 "Position mouse on the image if image is found"
-    pos-cb := DlgCheckBox {
-        x: 15px;
-        y: 195px;
-        text: "Position mouse on the image if image is found";
-        checked <=> root.position-mouse;
     }
 
     // cbNOTFound @15,218 "Test if image is NOT found on the screen"

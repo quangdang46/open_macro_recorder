@@ -4,7 +4,7 @@
 //
 // window-titles is fed by the Rust side (WinApi.GetDesktopWindowsTitles);
 // `refresh-list` asks for a refill (btnRefresh "refresh").
-import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo, ComboPopup } from "../edit_dialog_base.slint";
 import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditWaitForWindowForm inherits EditDialogBase {
@@ -56,6 +56,11 @@ export component EditWaitForWindowForm inherits EditDialogBase {
         }
     }
 
+    // C# TabIndex order verified: radio group in groupBox1 (rbExists 0 /
+    // rbNotExists 1 — ONE WinForms tab stop, approximated by keeping both
+    // focusable in order), then cmbWindows(5), btnRefresh(6), ntxPause(9),
+    // cbTreatAsRegex(11). Focusable declarations below follow that order.
+
     // label1 "Window title:" @13,167
     Text {
         x: 13px;
@@ -63,26 +68,29 @@ export component EditWaitForWindowForm inherits EditDialogBase {
         text: "Window title:";
     }
 
-    // label2 wildcard NOTE @84,188 (ControlDarkDark, 2 lines)
-    Text {
-        x: 84px;
-        y: 188px;
-        // AutoSize in C# — designer 326x26 is stale; rendered width is
-        // the text width, so no fixed width (kept 26px = 2 lines).
-        height: 26px;
-        text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
-        color: #696969;
-    }
-
-    // cbTreatAsRegex @87,240
-    regex-cb := DlgCheckBox {
+    // cmbWindows @87,164 324x21 — declared before btnRefresh/timeout/regex
+    // for Tab order (C# TabIndex 5); its dropdown renders via the
+    // ComboPopup overlay at the end of dlg-keys (see below).
+    windows-combo := EditableCombo {
         x: 87px;
-        y: 240px;
-        text: "Treat the above as a Regular Expression (for advanced users)";
-        checked <=> root.treat-as-regex;
+        y: 164px;
+        width: 324px;
+        external-popup: true;
+        values: root.window-titles;
+        text <=> root.window-title-text;
     }
 
-    // label3 "Wait timeout:" @12,288 + ntxPause @87,286 120x20
+    // btnRefresh "refresh" @417,162 75x23 (TabIndex 6)
+    DlgButton {
+        x: 417px;
+        y: 162px;
+        width: 75px;
+        height: 23px;
+        text: "refresh";
+        clicked => { root.refresh-list(); }
+    }
+
+    // label3 "Wait timeout:" @12,288 + ntxPause @87,286 120x20 (TabIndex 9)
     // + label4 "(milliseconds, 0 - infinite)" @213,288
     Text {
         x: 12px;
@@ -103,23 +111,37 @@ export component EditWaitForWindowForm inherits EditDialogBase {
         text: "(milliseconds, 0 - infinite)";
     }
 
-    // btnRefresh "refresh" @417,162 75x23
-    DlgButton {
-        x: 417px;
-        y: 162px;
-        width: 75px;
-        height: 23px;
-        text: "refresh";
-        clicked => { root.refresh-list(); }
+    // label2 wildcard NOTE @84,188 (ControlDarkDark, 2 lines)
+    Text {
+        x: 84px;
+        y: 188px;
+        // AutoSize in C# — designer 326x26 is stale; rendered width is
+        // the text width, so no fixed width (kept 26px = 2 lines).
+        height: 26px;
+        text: "NOTE: You can use asterisks (*) and question marks (?) as wildcard\ncharacters to specify a PATTERN rather than the exact match.";
+        color: #696969;
     }
 
-    // cmbWindows @87,164 324x21 — declared last so the dropdown overlays.
-    windows-combo := EditableCombo {
+    // cbTreatAsRegex @87,240 (TabIndex 11 — last field in C# order)
+    regex-cb := DlgCheckBox {
         x: 87px;
-        y: 164px;
+        y: 240px;
+        text: "Treat the above as a Regular Expression (for advanced users)";
+        checked <=> root.treat-as-regex;
+    }
+
+    // Dropdown overlay — declared last so it paints above sibling
+    // controls (a WinForms ComboBox dropdown is a top-level window).
+    if windows-combo.open && windows-combo.values.length > 0 : ComboPopup {
+        x: 87px;
+        y: 185px;
         width: 324px;
-        values: root.window-titles;
-        text <=> root.window-title-text;
+        values: windows-combo.values;
+        open <=> windows-combo.open;
+        highlighted-index <=> windows-combo.highlighted-index;
+        text <=> windows-combo.text;
+        current-index <=> windows-combo.current-index;
+        dd-max-height: windows-combo.dropdown-max-height;
     }
     } // dlg-keys
 }

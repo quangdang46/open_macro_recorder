@@ -57,8 +57,10 @@ export component UpdateFailForm inherits DialogWindow {
         wrap: word-wrap;
     }
 
-    // rbCheckPricing (125,100,150x17); rbDismiss (125,134,339x43);
-    // rbEnterSerial (125,193,172x17).
+    // Declared in C# TabIndex order (rbCheckPricing=2, rbEnterSerial=3,
+    // rbDismiss=4) — Slint tabs in declaration order. Positions:
+    // rbCheckPricing (125,100,150x17); rbEnterSerial (125,193,172x17);
+    // rbDismiss (125,134,339x43).
     WinRadioML {
         x: 125px;
         y: 100px;
@@ -69,20 +71,20 @@ export component UpdateFailForm inherits DialogWindow {
     }
     WinRadioML {
         x: 125px;
+        y: 193px;
+        width: 172px;
+        text: "Enter a new serial if you have it";
+        checked: root.choice == 2;
+        clicked => { root.choice = 2; }
+    }
+    WinRadioML {
+        x: 125px;
         y: 134px;
         width: 339px;
         height: 43px;
         text: "Dismiss this message and stop checking for updates for some time.\nIt's fine, you can continue using this version.\nWe still love you and will continue providing technical support!";
         checked: root.choice == 1;
         clicked => { root.choice = 1; }
-    }
-    WinRadioML {
-        x: 125px;
-        y: 193px;
-        width: 172px;
-        text: "Enter a new serial if you have it";
-        checked: root.choice == 2;
-        clicked => { root.choice = 2; }
     }
 
     // grpSerial (144,216,266x76) — no caption; children group coords:

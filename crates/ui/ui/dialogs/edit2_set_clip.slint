@@ -19,22 +19,18 @@ export component EditSetClipForm inherits EditDialogBase {
     in-out property <bool> prompt-for-value: false;
     in-out property <string> prompt-text;
 
-    // rbExplicit @15,90 "Store the following text/number in the clipboard:"
+    // C# TabIndex order: txClipboardText(7) -> rbExplicit(10) ->
+    // rbPromptForValue(11) -> tbPromptText(12); btnOk=0, btnCancel=1 come
+    // first from base chrome. rbExplicit+rbPromptForValue are one WinForms
+    // radio-group tab stop — approximated by keeping each radio focusable
+    // in order.
+    // txClipboardText @37,113 455x99 multiline (AcceptsReturn)
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
         enter-commits: !clip-edit.input-has-focus;
-    rb-explicit := DlgRadioButton {
-        x: 15px;
-        y: 90px;
-        text: "Store the following text/number in the clipboard:";
-        checked: !root.prompt-for-value;
-        clicked => { root.prompt-for-value = false; }
-    }
-
-    // txClipboardText @37,113 455x99 multiline (AcceptsReturn)
     clip-edit := DlgEdit {
         x: 37px;
         y: 113px;
@@ -43,6 +39,15 @@ export component EditSetClipForm inherits EditDialogBase {
         single-line: false;
         text <=> root.clip-text;
         enabled: !root.prompt-for-value;
+    }
+
+    // rbExplicit @15,90 "Store the following text/number in the clipboard:"
+    rb-explicit := DlgRadioButton {
+        x: 15px;
+        y: 90px;
+        text: "Store the following text/number in the clipboard:";
+        checked: !root.prompt-for-value;
+        clicked => { root.prompt-for-value = false; }
     }
 
     // rbPromptForValue @12,236 "Prompt the user for a value during playback"

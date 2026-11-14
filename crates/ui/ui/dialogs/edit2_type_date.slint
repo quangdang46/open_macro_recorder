@@ -15,6 +15,8 @@ export component EditTypeDateForm inherits EditDialogBase {
 
     in-out property <string> format-text: "dd/MM/yyyy hh:mm:ss";
 
+    // C# TabIndex order verified: txFormat(4) is the only field;
+    // btnOk=0, btnCancel=1 come first from base chrome.
     // label1 "Format string:" @12,141 + txFormat @88,138 323x20
     dlg-keys := DialogKeyScope {
         width: 100%;

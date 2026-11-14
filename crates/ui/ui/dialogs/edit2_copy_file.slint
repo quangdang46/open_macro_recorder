@@ -19,6 +19,8 @@ export component EditCopyFileForm inherits EditDialogBase {
     callback browse-from();
     callback browse-to();
 
+    // C# TabIndex order verified: txPath(10) -> btnBrowse(11) -> txPathTo(13)
+    // -> btnBrowseTo(14); btnOk=0, btnCancel=1 come first from base chrome.
     // label1 "From:" @12,95 + txPath @12,111 399x20 + btnBrowse @417,109
     dlg-keys := DialogKeyScope {
         width: 100%;

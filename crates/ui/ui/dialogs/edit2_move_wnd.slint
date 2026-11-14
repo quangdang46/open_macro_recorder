@@ -5,7 +5,7 @@
 //
 // get-size-text mirrors btnGetWndPos.Text which C# rebuilds on
 // cmbWindows_SelectedIndexChanged ('Get current size from "<first 45 chars>"').
-import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgButton, DlgCheckBox, DlgRadioButton, EditableCombo, ComboPopup } from "../edit_dialog_base.slint";
 import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditMoveWndForm inherits EditDialogBase {
@@ -57,6 +57,31 @@ export component EditMoveWndForm inherits EditDialogBase {
         color: #696969;
     }
 
+    // C# TabIndex order: cmbWindows(15) -> btnRefresh(16) ->
+    // cbTreatAsRegex(17) -> groupBox1 subtree (btnOk=0, btnCancel=1 come
+    // first from base chrome). The combo is no longer declared last for
+    // Tab-order fidelity; its dropdown renders via the ComboPopup overlay
+    // at the end of dlg-keys (see below).
+    // cmbWindows @86,66 324x21
+    windows-combo := EditableCombo {
+        x: 86px;
+        y: 66px;
+        width: 324px;
+        external-popup: true;
+        values: root.window-titles;
+        text <=> root.window-title-text;
+    }
+
+    // btnRefresh "refresh" @417,64 75x23
+    DlgButton {
+        x: 417px;
+        y: 64px;
+        width: 75px;
+        height: 23px;
+        text: "refresh";
+        clicked => { root.refresh-list(); }
+    }
+
     // cbTreatAsRegex @86,135
     regex-cb := DlgCheckBox {
         x: 86px;
@@ -65,7 +90,11 @@ export component EditMoveWndForm inherits EditDialogBase {
         checked <=> root.treat-as-regex;
     }
 
-    // groupBox1 "Move window to" @12,194 480x140
+    // groupBox1 "Move window to" @12,194 480x140 — children in C# TabIndex
+    // order: numX(2), numY(3), numHeight(4), numWidth(5), btnGetWndPos(8),
+    // then the rbMaximize(9)/rbMinimize(10)/rbNormal(11) radio group —
+    // WinForms treats a radio group as ONE tab stop; approximated by
+    // keeping each radio focusable in order.
     grp := GroupBoxPanel {
         x: 12px;
         y: 194px;
@@ -73,10 +102,10 @@ export component EditMoveWndForm inherits EditDialogBase {
         height: 140px;
         title: "Move window to";
 
-        // label3 "X:" @6,21 + numX @29,19 50x20
-        // label4 "Y:" @6,47 + numY @29,45
-        // label5 "Width:" @114,21 + numWidth @161,19
-        // label6 "Height:" @114,47 + numHeight @161,45
+        // label3 "X:" @6,21 + numX @29,19 50x20 (TabIndex 2)
+        // label4 "Y:" @6,47 + numY @29,45 (TabIndex 3)
+        // label6 "Height:" @114,47 + numHeight @161,45 (TabIndex 4)
+        // label5 "Width:" @114,21 + numWidth @161,19 (TabIndex 5)
         // (all four NumericUpDowns enabled only when rbNormal — C#
         // rbMaximize_CheckedChanged chain)
         Text {
@@ -111,20 +140,6 @@ export component EditMoveWndForm inherits EditDialogBase {
         }
         Text {
             x: 114px;
-            y: 21px;
-            text: "Width:";
-        }
-        w-edit := WinSpinInt {
-            x: 161px;
-            y: 19px;
-            width: 50px;
-            text <=> root.width-text;
-            min-value: 0;
-            max-value: 10000;
-            enabled: root.normal-state;
-        }
-        Text {
-            x: 114px;
             y: 47px;
             text: "Height:";
         }
@@ -137,8 +152,34 @@ export component EditMoveWndForm inherits EditDialogBase {
             max-value: 10000;
             enabled: root.normal-state;
         }
+        Text {
+            x: 114px;
+            y: 21px;
+            text: "Width:";
+        }
+        w-edit := WinSpinInt {
+            x: 161px;
+            y: 19px;
+            width: 50px;
+            text <=> root.width-text;
+            min-value: 0;
+            max-value: 10000;
+            enabled: root.normal-state;
+        }
+
+        // btnGetWndPos @3,101 468x23 (TabIndex 8) — label is dynamic
+        // (get-size-text)
+        DlgButton {
+            x: 3px;
+            y: 101px;
+            width: 468px;
+            height: 23px;
+            text: root.get-size-text;
+            clicked => { root.get-size(); }
+        }
 
         // rbMaximize @271,17 / rbMinimize @271,40 / rbNormal @271,64
+        // (TabIndex 9/10/11 — one WinForms tab stop for the radio group)
         rb-maximize := DlgRadioButton {
             x: 271px;
             y: 17px;
@@ -160,35 +201,20 @@ export component EditMoveWndForm inherits EditDialogBase {
             checked: root.window-state == 2;
             clicked => { root.window-state = 2; }
         }
-
-        // btnGetWndPos @3,101 468x23 — label is dynamic (get-size-text)
-        DlgButton {
-            x: 3px;
-            y: 101px;
-            width: 468px;
-            height: 23px;
-            text: root.get-size-text;
-            clicked => { root.get-size(); }
-        }
     }
 
-    // btnRefresh "refresh" @417,64 75x23
-    DlgButton {
-        x: 417px;
-        y: 64px;
-        width: 75px;
-        height: 23px;
-        text: "refresh";
-        clicked => { root.refresh-list(); }
-    }
-
-    // cmbWindows @86,66 324x21 — declared last so the dropdown overlays.
-    windows-combo := EditableCombo {
+    // Dropdown overlay — declared last so it paints above sibling
+    // controls (a WinForms ComboBox dropdown is a top-level window).
+    if windows-combo.open && windows-combo.values.length > 0 : ComboPopup {
         x: 86px;
-        y: 66px;
+        y: 87px;
         width: 324px;
-        values: root.window-titles;
-        text <=> root.window-title-text;
+        values: windows-combo.values;
+        open <=> windows-combo.open;
+        highlighted-index <=> windows-combo.highlighted-index;
+        text <=> windows-combo.text;
+        current-index <=> windows-combo.current-index;
+        dd-max-height: windows-combo.dropdown-max-height;
     }
     } // dlg-keys
 }

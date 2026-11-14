@@ -1,7 +1,7 @@
 // EditShutdownForm — port of EditForms/EditShutdownForm.cs.
 // SHUTDOWN command: Shutdown / Reboot / Log Off / Lock (DropDownList combo).
 
-import { DialogKeyScope, EditDialogBase, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, EditableCombo, ComboPopup } from "../edit_dialog_base.slint";
 
 export component EditShutdownForm inherits EditDialogBase {
 
@@ -21,6 +21,7 @@ export component EditShutdownForm inherits EditDialogBase {
 
     // label1 at (13,131); cmbType DropDownList at (211,128,281x21)
     // (EditableCombo `read-only` mirrors DropDownStyle=2).
+    // C# TabIndex order (BaseEditForm OK=0, Cancel=1 first): cmbType(4).
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;
@@ -32,15 +33,30 @@ export component EditShutdownForm inherits EditDialogBase {
         text: "What do you want the computer to do?";
         color: #000000;
     }
-    EditableCombo {
+    shut-combo := EditableCombo {
         x: 211px;
         y: 128px;
         width: 281px;
         height: 21px;
+        external-popup: true;
         values: root.shut-values;
         read-only: true;
         current-index <=> root.shut-index;
         text <=> root.shut-text;
+    }
+
+    // Dropdown overlay — declared last so it paints above sibling
+    // controls (a WinForms ComboBox dropdown is a top-level window).
+    if shut-combo.open && shut-combo.values.length > 0 : ComboPopup {
+        x: 211px;
+        y: 149px;
+        width: 281px;
+        values: shut-combo.values;
+        open <=> shut-combo.open;
+        highlighted-index <=> shut-combo.highlighted-index;
+        text <=> shut-combo.text;
+        current-index <=> shut-combo.current-index;
+        dd-max-height: shut-combo.dropdown-max-height;
     }
     } // dlg-keys
 }

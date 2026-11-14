@@ -2,7 +2,7 @@
 // Type Environment Variable: editable sorted dropdown of env var names
 // (live-filled by the Rust side from the process environment).
 // Verbatim typos kept: "evironment" in title, "variale" in label.
-import { DialogKeyScope, EditDialogBase, EditableCombo } from "../edit_dialog_base.slint";
+import { DialogKeyScope, EditDialogBase, EditableCombo, ComboPopup } from "../edit_dialog_base.slint";
 
 export component EditTypeEnvirForm inherits EditDialogBase {
 
@@ -18,6 +18,8 @@ export component EditTypeEnvirForm inherits EditDialogBase {
     in property <[string]> env-names: [];
     in-out property <string> var-name-text;
 
+    // C# TabIndex order verified: cmbVarName(3) is the only field;
+    // btnOk=0, btnCancel=1 come first from base chrome.
     // label1 "Environment variale name" @12,105 (sic, no colon)
     dlg-keys := DialogKeyScope {
         width: 100%;
@@ -30,13 +32,29 @@ export component EditTypeEnvirForm inherits EditDialogBase {
         text: "Environment variale name";
     }
 
-    // cmbVarName @15,121 477x21 — declared last so the dropdown overlays.
+    // cmbVarName @15,121 477x21; its dropdown renders via the ComboPopup
+    // overlay at the end of dlg-keys (see below).
     var-combo := EditableCombo {
         x: 15px;
         y: 121px;
         width: 477px;
+        external-popup: true;
         values: root.env-names;
         text <=> root.var-name-text;
+    }
+
+    // Dropdown overlay — declared last so it paints above sibling
+    // controls (a WinForms ComboBox dropdown is a top-level window).
+    if var-combo.open && var-combo.values.length > 0 : ComboPopup {
+        x: 15px;
+        y: 142px;
+        width: 477px;
+        values: var-combo.values;
+        open <=> var-combo.open;
+        highlighted-index <=> var-combo.highlighted-index;
+        text <=> var-combo.text;
+        current-index <=> var-combo.current-index;
+        dd-max-height: var-combo.dropdown-max-height;
     }
     } // dlg-keys
 

@@ -44,6 +44,10 @@ export component EditDelayForm inherits EditDialogBase {
         triggered => { root.poll(); }
     }
 
+    // C# TabIndex order verified: tbMilliseconds(2), tbHH(3), tbMM(4),
+    // tbSS(5), tbMSS(6), cbRandomize(7), tbRandomizeMS(8) — declaration
+    // order below already matches.
+
     // label1 "Milliseconds:" @112,63 + tbMilliseconds @185,61 120x20
     Text {
         x: 112px;

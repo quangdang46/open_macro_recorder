@@ -36,6 +36,11 @@ export component EditFindPixelForm inherits EditDialogBase {
     // Form KeyUp VK113 (F2): sample cursor pixel into the RGB field.
     callback f2-pick();
 
+    // C# TabIndex order (BaseEditForm OK=0, Cancel=1 first): tbRGBColor(0),
+    // btnCaptureColor(1), cbSearchIn(2), cbRectangle(3), then grpRect
+    // children by their own TabIndex tbTop(4), tbLeft(5), tbBottom(6),
+    // tbRight(7), btnCaptureRect(8). picColor is a non-focusable
+    // PictureBox. Declaration order below already matches.
     // label2 "RGB Color:" @12,60
     dlg-keys := DialogKeyScope {
         width: 100%;
