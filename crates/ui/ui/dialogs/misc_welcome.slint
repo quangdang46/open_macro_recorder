@@ -8,8 +8,12 @@ import { DialogWindow } from "../dialog_window.slint";
 export component WelcomeForm inherits DialogWindow {
     // Custom WinForms caption (no-frame): 32px bar + 137px client =
     // 169px outer for the C# ClientSize 386x137. C# FormBorderStyle
-    // stays Sizable (MinimumSize 402x175 outer ~ designer client) —
-    // resizable via the AppKit monitor, floored at the open size.
+    // stays Sizable (default 4), MaximizeBox=MinimizeBox=false ->
+    // close-only caption, resizable via the AppKit monitor.
+    // C# MinimumSize=402x175 is an OUTER floor incl. the WinForms
+    // frame (~16x38) — it equals the open outer size, so the window
+    // can grow but not shrink; our borderless outer floor is the
+    // open size itself (386x169).
     preferred-width: 386px;
     preferred-height: 169px;
     min-width: 386px;

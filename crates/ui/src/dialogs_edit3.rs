@@ -1208,9 +1208,10 @@ fn open_color_picker(
         });
     }
     {
-        // Custom caption min/max (SizableToolWindow keeps all three
-        // buttons): minimize -> winit minimize; maximize toggles zoom
-        // and feeds `caption-maximized` for the restore glyph.
+        // Custom caption min/max (FixedToolWindow keeps all three
+        // buttons — Min/MaxBox default true): minimize -> winit
+        // minimize; maximize toggles zoom and feeds
+        // `caption-maximized` for the restore glyph.
         let weak = picker.as_weak();
         picker.on_minimize(move || {
             if let Some(f) = weak.upgrade() {
@@ -1230,14 +1231,14 @@ fn open_color_picker(
             }
         });
     }
-    // ColorPickerForm is SizableToolWindow (FormBorderStyle=5) +
-    // StartPosition=CenterScreen + TopMost — resizable toolwindow
+    // ColorPickerForm is FixedToolWindow (FormBorderStyle=5) +
+    // StartPosition=CenterScreen + TopMost — fixed-size toolwindow
     // chrome with min/max/close caption buttons, centred on the
     // screen (not the parent).
     let shown = crate::dialog_shell::show_placed(
         &picker,
         true,
-        crate::dialog_shell::DialogChromePick::SizableToolWindow,
+        crate::dialog_shell::DialogChromePick::FixedToolWindow,
     );
     if shown.is_err() {
         if let Some(set) = &set_main_hidden {

@@ -387,15 +387,16 @@ pub(crate) fn show_centered<T: ComponentHandle + 'static>(
     Ok(())
 }
 
-/// FixedToolWindow variant of [`show_centered`] — `EditCSharpForm`
-/// (`FormBorderStyle.FixedToolWindow`): fixed size, toolwindow, min/max/
-/// close caption buttons. The only caller.
-pub(crate) fn show_centered_fixed_toolwindow<T: ComponentHandle + 'static>(
+/// `Sizable` variant of [`show_centered`] — `EditCSharpForm`
+/// (`FormBorderStyle.Sizable` = 4): resizable, standard 32px caption,
+/// min/max/close buttons, `ShowIcon=false`, resize floor from
+/// `MinimumSize = 769x607` (outer). The only caller.
+pub(crate) fn show_centered_resizable<T: ComponentHandle + 'static>(
     form: &T,
 ) -> Result<(), slint::PlatformError> {
     form.show()?;
     center_dialog(form);
-    crate::strips::install_fixed_toolwindow_dialog_chrome(form);
+    crate::strips::install_dialog_chrome(form);
     Ok(())
 }
 
@@ -406,8 +407,8 @@ pub(crate) enum DialogChromePick {
     Taskbar,
     /// Fixed dialog, taskbar entry, no topmost raise (UpdateProgress).
     TaskbarPlain,
-    /// `SizableToolWindow` (ColorPickerForm).
-    SizableToolWindow,
+    /// `FixedToolWindow` (ColorPickerForm).
+    FixedToolWindow,
 }
 
 /// `show()` + placement + chrome in one call. `center_screen` selects
@@ -430,8 +431,8 @@ pub(crate) fn show_placed<T: ComponentHandle + 'static>(
         DialogChromePick::TaskbarPlain => {
             crate::strips::install_fixed_taskbar_plain_dialog_chrome(form)
         }
-        DialogChromePick::SizableToolWindow => {
-            crate::strips::install_sizable_toolwindow_dialog_chrome(form)
+        DialogChromePick::FixedToolWindow => {
+            crate::strips::install_fixed_toolwindow_dialog_chrome(form)
         }
     }
     Ok(())

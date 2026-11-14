@@ -1,27 +1,27 @@
 // EditCSharpForm — port of EditForms/EditCSharpForm.cs.
 // RUN C# command editor. Unlike the other edit dialogs this one is a large
-// sizable form (ClientSize 756x577, MinimumSize 769x607 incl. chrome,
-// FormBorderStyle=SizableToolWindow, ShowIcon=false) and does NOT use the
-// 504x375 BaseEditForm metrics for its buttons — OK/Cancel are anchored
-// bottom-right (designer offsets: OK right-margin 93px, Cancel 12px,
-// bottom margin 12px from the 504x375 reference).
+// SIZABLE form (ClientSize 756x577, MinimumSize 769x607 outer,
+// FormBorderStyle=Sizable=4, MaximizeBox=true, MinimizeBox default true,
+// ShowIcon=false) and does NOT use the 504x375 BaseEditForm metrics for
+// its buttons — OK/Cancel are anchored bottom-right (designer offsets:
+// OK right-margin 93px, Cancel 12px, bottom margin 12px).
 
 import { DialogKeyScope, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
 import { DialogWindow } from "../dialog_window.slint";
 
 export component EditCSharpForm inherits DialogWindow {
-    // Custom WinForms caption (no-frame): tool caption + 577px client.
-    // C# FormBorderStyle=FixedToolWindow(4) — NOT sizable; MaximizeBox
-    // =true, MinimizeBox default true -> min/max/close buttons;
-    // ShowIcon=false -> no caption icon; tool caption is the smaller
-    // Windows variant.
+    // Custom WinForms caption (no-frame): standard 32px caption + 577px
+    // client = 609px outer. C# FormBorderStyle=Sizable(4) — resizable;
+    // MaximizeBox=true + MinimizeBox default true -> min/max/close
+    // buttons; ShowIcon=false -> no caption icon.
+    // C# MinimumSize=769x607 is an OUTER floor incl. the ~16x39px
+    // WinForms frame -> client floor ~753x568 -> our outer floor
+    // 753x600 (32px caption replaces the frame's ~39px).
     preferred-width: 756px;
-    preferred-height: 600px;
-    min-width: 756px;
-    max-width: 756px;
+    preferred-height: 609px;
+    min-width: 753px;
     min-height: 600px;
-    max-height: 600px;
-    caption-height: 23px;
+    caption-height: 32px;
     caption-show-icon: false;
     caption-show-min: true;
     caption-show-max: true;

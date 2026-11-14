@@ -1284,7 +1284,7 @@ pub fn open_edit_csharp(
             }
         });
     }
-    crate::dialog_shell::show_centered_fixed_toolwindow(&form)?;
+    crate::dialog_shell::show_centered_resizable(&form)?;
     // `EditCSharpForm_Load`: `ActiveControl = txCSharpCode` — focus the
     // editor and select the whole text (BaseEditForm.ActiveControl
     // selects TextBox contents).

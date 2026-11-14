@@ -832,8 +832,9 @@ fn apply_welcome_dialog_chrome_window(window: &slint::Window) -> bool {
     apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::Welcome)
 }
 
-/// `EditCSharpForm` chrome — `FormBorderStyle.FixedToolWindow`: fixed
-/// size, toolwindow, modal raise, min/max/close caption buttons.
+/// `ColorPickerForm` chrome — `FormBorderStyle.FixedToolWindow` (5):
+/// fixed size, toolwindow, modal raise, min/max/close caption buttons
+/// (`MinimizeBox`/`MaximizeBox` default true in C#).
 pub fn install_fixed_toolwindow_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
     schedule_chrome_attempt(
         form.as_weak(),
@@ -846,8 +847,9 @@ fn apply_fixed_toolwindow_dialog_chrome_window(window: &slint::Window) -> bool {
     apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::FixedToolWindow)
 }
 
-/// `ColorPickerForm` chrome — `FormBorderStyle.SizableToolWindow`:
-/// user-resizable, toolwindow, modal raise, min/max/close buttons.
+/// `FormBorderStyle.SizableToolWindow` (6) chrome — resizable,
+/// toolwindow, modal raise, min/max/close buttons. No C# form in 0.1.0
+/// uses this border style; kept for completeness.
 pub fn install_sizable_toolwindow_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
     schedule_chrome_attempt(
         form.as_weak(),
@@ -887,14 +889,14 @@ enum DialogChrome {
     /// and NO topmost/foreground raise.
     FixedTaskbarPlain,
     /// `FormBorderStyle.Sizable` — resizable with min/max buttons.
-    /// Kept for generic resizable dialogs.
+    /// Used by `EditCSharpForm` and generic resizable dialogs.
     Resizable,
-    /// `EditCSharpForm` — `FormBorderStyle.FixedToolWindow` (4):
-    /// fixed size, toolwindow, `MaximizeBox=true` + default
-    /// `MinimizeBox` -> min/max/close buttons, `ShowIcon=false`.
+    /// `ColorPickerForm` — `FormBorderStyle.FixedToolWindow` (5):
+    /// fixed size, tool caption, `MinimizeBox`/`MaximizeBox` default
+    /// true -> min/max/close buttons.
     FixedToolWindow,
-    /// `ColorPickerForm` — `FormBorderStyle.SizableToolWindow` (5):
-    /// resizable, toolwindow, default boxes -> min/max/close.
+    /// `FormBorderStyle.SizableToolWindow` (6) — resizable tool
+    /// window. No 0.1.0 form uses it.
     SizableToolWindow,
     /// `WelcomeForm` — `Sizable` but `MaximizeBox = MinimizeBox = false`.
     Welcome,
@@ -941,9 +943,9 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool
         //  - Fixed*/FixedDialog family: no sizing frame, no min/max.
         //  - WelcomeForm (Sizable, Max/MinBox=false): keeps thickframe,
         //    loses both boxes.
-        //  - FixedToolWindow (EditCSharpForm): no sizing frame; the
+        //  - FixedToolWindow (ColorPickerForm): no sizing frame; the
         //    caption buttons are ours (no-frame), so box bits are moot.
-        //  - SizableToolWindow (ColorPickerForm): keeps thickframe.
+        //  - SizableToolWindow: keeps thickframe.
         //  - Resizable: untouched.
         let drop = match mode {
             // UpdateProgressForm has `ControlBox=false`: no caption

@@ -6,9 +6,9 @@
 import { DialogWindow } from "../dialog_window.slint";
 
 export component ColorPickerForm inherits DialogWindow {
-    // C# FormBorderStyle=SizableToolWindow(5): user-resizable (no
-    // MinimumSize in the designer), tool caption, min/max/close
-    // buttons (boxes default true), TopMost, CenterScreen.
+    // C# FormBorderStyle=FixedToolWindow(5): fixed size (no
+    // MinimumSize, no resize), tool caption, min/max/close buttons
+    // (MinimizeBox/MaximizeBox default true), TopMost, CenterScreen.
     preferred-width: 284px;
     preferred-height: 145px;
     caption-height: 23px;
