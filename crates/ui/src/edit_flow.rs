@@ -643,6 +643,12 @@ pub struct AppState {
     // ---- deferred-flow state ----------------------------------------------
     pending_dialog: Option<PendingDialog>,
     pending_record_mode: Option<RecordMergeMode>,
+    /// WinForms `EnsureVisible` target — bulk ops (paste / import /
+    /// open / record-adopt) clear the selection, so the row to scroll
+    /// into view travels explicitly. Selection-driven reveals (nav /
+    /// type-ahead / Find / playback) share the same slot. The shell
+    /// tick forwards it to the list's `scroll-request`.
+    pending_ensure_visible: Option<usize>,
     /// `_recordMode == PlayThenRecord` while a play-then-record runs.
     play_then_record: bool,
     /// C# `MacroCommandsCollection.ShowMessage` — duplicate-LABEL
@@ -715,6 +721,7 @@ impl AppState {
             is_licensed: false,
             pending_dialog: None,
             pending_record_mode: None,
+            pending_ensure_visible: None,
             play_then_record: false,
             x_times_restore: None,
             pending_messages,
@@ -904,6 +911,17 @@ impl AppState {
     /// `command-current-index` — the focused row (Enter/Backspace target).
     pub fn current_index(&self) -> Option<usize> {
         self.current
+    }
+
+    /// Queue a WinForms `EnsureVisible(index)` — consumed by the shell
+    /// tick once the refreshed rows are published.
+    pub fn request_ensure_visible(&mut self, index: usize) {
+        self.pending_ensure_visible = Some(index);
+    }
+
+    /// Take the pending `EnsureVisible` target, if any.
+    pub fn take_ensure_visible(&mut self) -> Option<usize> {
+        self.pending_ensure_visible.take()
     }
 
     pub fn set_current_index(&mut self, index: Option<usize>) {
@@ -1574,6 +1592,12 @@ impl AppState {
         let payload = Self::serialize_commands(&parsed);
         self.undo.log(UndoActionKind::AddCommands, ins_at, payload);
         self.clear_list_view_state();
+        // C# `BulkAddCommands(list, num)` -> `EnsureVisible(num)` when the
+        // insert point isn't the last row (MainForm.cs:790) — fires even
+        // for an empty parse, like the unconditional C# call.
+        if ins_at < self.collection.len().saturating_sub(1) {
+            self.pending_ensure_visible = Some(ins_at);
+        }
         MenuOutcome::Handled
     }
 
@@ -1719,6 +1743,16 @@ impl AppState {
             Err(e) => return FileOutcome::ParseError(e.to_string()),
         };
         let count = parsed.len();
+        // C# `LoadFile` passes `num + 1` to `BulkAddCommands`: the first
+        // selected row + 1 for import, 0 (`num == -1`) for a fresh open.
+        let ensure_at = if insert {
+            self.selection
+                .first()
+                .map(|&i| (i + 1).min(self.collection.len()))
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
         if !insert {
             self.collection.clear();
@@ -1739,18 +1773,19 @@ impl AppState {
             self.play_then_record = false;
             self.x_times_restore = None;
         } else {
-            let at = self
-                .selection
-                .first()
-                .map(|&i| (i + 1).min(self.collection.len()))
-                .unwrap_or(0);
             for (offset, cmd) in parsed.iter().enumerate() {
-                self.collection.insert_at(at + offset, cmd.clone());
+                self.collection.insert_at(ensure_at + offset, cmd.clone());
             }
             self.dirty = true;
             let payload = Self::serialize_commands(&parsed);
-            self.undo.log(UndoActionKind::AddCommands, at, payload);
+            self.undo
+                .log(UndoActionKind::AddCommands, ensure_at, payload);
             self.clear_list_view_state();
+        }
+        // C# `BulkAddCommands` -> `EnsureVisible(index)` when the insert
+        // point isn't the last row (MainForm.cs:790).
+        if ensure_at < self.collection.len().saturating_sub(1) {
+            self.pending_ensure_visible = Some(ensure_at);
         }
         FileOutcome::Loaded { count }
     }
@@ -2164,6 +2199,12 @@ impl AppState {
         self.dirty = true;
         self.pending_record_mode = None;
         self.clear_list_view_state();
+        // C# `BulkAddCommands` -> `EnsureVisible(index)` when the insert
+        // point isn't the last row (MainForm.cs:790); `undo_index` is the
+        // resolved C# `index` for every record mode.
+        if undo_index < self.collection.len().saturating_sub(1) {
+            self.pending_ensure_visible = Some(undo_index);
+        }
     }
 
     // ---------- menu / toolbar dispatch ----------------------------------------------
@@ -3138,6 +3179,52 @@ mod tests {
         state2.select_none();
         let _ = state2.import_file(&inc_str);
         assert_eq!(names(&state2), vec!["COMMENT", "DELAY"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_visible_pending_matches_bulkaddcommands() {
+        // C# `BulkAddCommands` -> `EnsureVisible(index)` only when the
+        // insert point isn't the last row (MainForm.cs:790).
+        let dir = std::env::temp_dir().join(format!("orr-ef-ev-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let inc = dir.join("inc.mcr");
+        fs::write(&inc, "COMMENT : imported\n").unwrap();
+        let inc_str = inc.to_str().unwrap().to_string();
+
+        // Open: index 0 — fires only when the file has more than 1 row.
+        let mut opened = AppState::new();
+        let _ = opened.open_file(&inc_str);
+        assert_eq!(opened.take_ensure_visible(), None);
+        let two = dir.join("two.mcr");
+        fs::write(&two, "COMMENT : a\nCOMMENT : b\n").unwrap();
+        let _ = opened.open_file(two.to_str().unwrap());
+        assert_eq!(opened.take_ensure_visible(), Some(0));
+
+        // Import after selection row 0 of 2 -> index 1, final len 3.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
+        state.set_selection(&[0]);
+        let _ = state.import_file(&inc_str);
+        assert_eq!(state.take_ensure_visible(), Some(1));
+
+        // Import after the last row -> index == final len - 1 -> skip.
+        let mut state2 = state_with_commands(&["DELAY : 1"]);
+        state2.set_selection(&[0]);
+        let _ = state2.import_file(&inc_str);
+        assert_eq!(state2.take_ensure_visible(), None);
+
+        // Paste uses the same insert-point rule.
+        let mut p = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        p.set_selection(&[0]);
+        p.set_clipboard_text("COMMENT : x\n");
+        p.paste();
+        assert_eq!(p.take_ensure_visible(), Some(1));
+
+        // Record-adopt: `undo_index` is the resolved C# `index`.
+        let mut merged = p.collection().commands().to_vec();
+        merged.extend(mcr::parse_multiline("COMMENT : r1\nCOMMENT : r2").unwrap());
+        p.adopt_recording(merged, 1, String::new());
+        assert_eq!(p.take_ensure_visible(), Some(1));
         let _ = fs::remove_dir_all(&dir);
     }
 

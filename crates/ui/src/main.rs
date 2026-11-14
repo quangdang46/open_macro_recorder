@@ -924,7 +924,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         window.on_command_navigate_request(move |key, mods, page| {
             let Some(_win) = weak.upgrade() else { return };
-            state.borrow_mut().navigate_key(key, mods, page);
+            let mut s = state.borrow_mut();
+            s.navigate_key(key, mods, page);
+            // Native ListView keeps the focused row visible on arrow/Page/
+            // Home/End navigation (implicit EnsureVisible).
+            if let Some(i) = s.current_index() {
+                s.request_ensure_visible(i);
+            }
             refresh.set(true);
         });
     }
@@ -939,8 +945,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             let Some(_win) = weak.upgrade() else {
                 return false;
             };
-            let consumed = state.borrow_mut().type_ahead(&text);
+            let mut s = state.borrow_mut();
+            let consumed = s.type_ahead(&text);
             if consumed {
+                // Type-ahead jumps the focused item — keep it visible.
+                if let Some(i) = s.current_index() {
+                    s.request_ensure_visible(i);
+                }
                 refresh.set(true);
             }
             consumed
@@ -1369,6 +1380,12 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
 
             if refresh.replace(false) {
                 refresh_window(&win, &state.borrow(), &rows_sync);
+            }
+            // WinForms `EnsureVisible`: navigation / Find / post-playback /
+            // bulk-insert queue a row index on the state; scroll it into
+            // view now that `refresh_window` has republished the rows.
+            if let Some(idx) = state.borrow_mut().take_ensure_visible() {
+                win.set_command_scroll_request(idx as i32);
             }
         });
         tick

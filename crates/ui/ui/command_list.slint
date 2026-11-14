@@ -60,6 +60,10 @@ export component CommandList inherits Rectangle {
     /// Index of the row that receives Enter/keyboard actions — the last
     /// clicked row (WinForms focused item). Rust may overwrite it.
     in-out property <int> current-index: -1;
+    /// WinForms `EnsureVisible`: Rust sets this to a row index after
+    /// keyboard nav / type-ahead / Find / post-playback selection / bulk
+    /// insert; the component scrolls it into view then resets to -1.
+    in-out property <int> scroll-request: -1;
     /// While a MenuStrip menu is open or in keyboard menu mode, the
     /// list's Enter/Backspace/Escape bindings stand down so the menu's
     /// own key handling (MainWindow `kb` FocusScope) sees the keys —
@@ -125,6 +129,10 @@ export component CommandList inherits Rectangle {
     private property <bool> drag-started: false;
     private property <int> drop-row: -1;
     private property <bool> drop-after: false;
+    // Escape (or pointer cancel) aborted an in-progress drag — the next
+    // release is swallowed and further moves must NOT re-arm the drag
+    // (WinForms DoDragDrop: Esc cancels, there is no re-drag mid-gesture).
+    private property <bool> drag-cancelled: false;
 
     // Empty-area right-click: the C# `ContextMenuStrip` is assigned to
     // the whole ListView, so it opens below the last row and on the
@@ -309,11 +317,12 @@ export component CommandList inherits Rectangle {
                         root.press-x = row-ta.mouse-x;
                         root.press-y = row-ta.mouse-y;
                         root.drag-started = false;
+                        root.drag-cancelled = false;
                         root.drop-row = -1;
                     } else if (ev.kind == PointerEventKind.move
                                && row-ta.pressed
                                && ev.button == PointerEventButton.left) {
-                        if (!root.drag-started) {
+                        if (!root.drag-started && !root.drag-cancelled) {
                             // WinForms drag threshold = SM_CXDRAG/SM_CYDRAG
                             // (~4px per axis, leave the drag rect in ANY
                             // direction), not a Euclidean radius.
@@ -352,9 +361,23 @@ export component CommandList inherits Rectangle {
                     } else if (ev.kind == PointerEventKind.up
                                && ev.button == PointerEventButton.left) {
                         if (root.drag-started) {
-                            root.drag-drop(root.drop-row, root.drop-after);
+                            // WinForms DragDrop only fires when the drop
+                            // lands on the ListView. The pressed TouchArea
+                            // keeps pointer capture, so `up` arrives even
+                            // over other chrome — check list-local coords.
+                            let cy = i * root.row-h + row-ta.mouse-y;
+                            let ly = root.header-h + cy + flick.content-y;
+                            if (row-ta.mouse-x >= 0px
+                                && row-ta.mouse-x <= root.width
+                                && ly >= 0px && ly <= root.height) {
+                                root.drag-drop(root.drop-row, root.drop-after);
+                            }
                             root.drag-started = false;
                             root.drop-row = -1;
+                        } else if (root.drag-cancelled) {
+                            // Escape/pointer-cancel aborted the drag —
+                            // swallow this release without a click either.
+                            root.drag-cancelled = false;
                         } else {
                             root.current-index = i;
                             fs.focus();
@@ -362,6 +385,7 @@ export component CommandList inherits Rectangle {
                     } else if (ev.kind == PointerEventKind.cancel) {
                         root.drag-started = false;
                         root.drop-row = -1;
+                        root.drag-cancelled = true;
                     }
                     if (ev.kind == PointerEventKind.down
                         && ev.button == PointerEventButton.right) {
@@ -402,6 +426,29 @@ export component CommandList inherits Rectangle {
             width: root.list-w;
             height: 2px;
             background: #0078d7;
+        }
+
+        // EnsureVisible (WinForms scrolls the MINIMUM amount, unlike the
+        // launcher's centre-on-row). `scroll-req` mirrors the root
+        // property so `changed` fires in this element's id scope.
+        private property <int> scroll-req: root.scroll-request;
+        changed scroll-req => {
+            if (scroll-req >= 0 && scroll-req < root.rows.length) {
+                let row-top = scroll-req * root.row-h;
+                let row-bot = row-top + root.row-h;
+                // Visible content window: [-content-y, -content-y + view-h].
+                let view-top = -flick.content-y;
+                let view-bot = view-top + root.view-h;
+                if (row-top < view-top) {
+                    flick.content-y = -min(row-top, root.max-scroll);
+                } else if (row-bot > view-bot) {
+                    flick.content-y = max(
+                        root.view-h - row-bot, -root.max-scroll);
+                }
+                root.scroll-request = -1;
+            } else if (scroll-req >= 0) {
+                root.scroll-request = -1;
+            }
         }
     }
 
@@ -573,11 +620,20 @@ export component CommandList inherits Rectangle {
                 && root.current-index < root.rows.length;
             activated => { root.delete-request(); }
         }
-        // Escape dismisses an open context menu (handled by MainWindow).
+        // Escape dismisses an open context menu (handled by MainWindow);
+        // mid-drag it cancels the drag instead (DoDragDrop Esc = abort).
         KeyBinding {
             keys: @keys(Escape);
             enabled: !root.menu-modal;
-            activated => { root.escape-request(); }
+            activated => {
+                if (root.drag-started) {
+                    root.drag-started = false;
+                    root.drop-row = -1;
+                    root.drag-cancelled = true;
+                } else {
+                    root.escape-request();
+                }
+            }
         }
 
         // ---- ListView keyboard navigation -------------------------------
@@ -591,8 +647,12 @@ export component CommandList inherits Rectangle {
         KeyBinding { keys: @keys(PageDown); enabled: nav-on; activated => { root.navigate-request(3, 0, root.page-rows); } }
         KeyBinding { keys: @keys(Home); enabled: nav-on; activated => { root.navigate-request(4, 0, root.page-rows); } }
         KeyBinding { keys: @keys(End); enabled: nav-on; activated => { root.navigate-request(5, 0, root.page-rows); } }
-        KeyBinding { keys: @keys(Control+UpArrow); enabled: nav-on; activated => { root.navigate-request(0, 1, root.page-rows); } }
-        KeyBinding { keys: @keys(Control+DownArrow); enabled: nav-on; activated => { root.navigate-request(1, 1, root.page-rows); } }
+        // C# Ctrl+UpArrow/Ctrl+DownArrow are NOT ListView navigation: the
+        // Edit-menu accelerators "Move up/down" (ShortcutKeys=Control+Up/
+        // Down, MainForm.cs:3105,3111) resolve in ProcessCmdKey before the
+        // focused ListView sees the key, so they reorder the selection.
+        // Leaving them unbound here lets the keys bubble to the root kb
+        // scope (main_window.slint edit.move-up/down), same as Delete.
         KeyBinding { keys: @keys(Control+PageUp); enabled: nav-on; activated => { root.navigate-request(2, 1, root.page-rows); } }
         KeyBinding { keys: @keys(Control+PageDown); enabled: nav-on; activated => { root.navigate-request(3, 1, root.page-rows); } }
         KeyBinding { keys: @keys(Control+Home); enabled: nav-on; activated => { root.navigate-request(4, 1, root.page-rows); } }

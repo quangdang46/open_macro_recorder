@@ -2037,7 +2037,11 @@ fn open_find_prompt(ctx: &ShellCtx) {
         false,
         move |spec, ok| {
             if ok {
-                ctx.state.borrow_mut().find(&spec.string_result());
+                let found = ctx.state.borrow_mut().find(&spec.string_result());
+                // C# `Find` calls `listCommands.EnsureVisible` (:1224).
+                if let Some(idx) = found {
+                    ctx.state.borrow_mut().request_ensure_visible(idx);
+                }
                 ctx.refresh.set(true);
             }
         },
@@ -2736,6 +2740,12 @@ pub fn on_playback_finished(
         handle_menu_outcome(ctx, next, "play.play-then-record");
     }
     ctx.refresh.set(true);
+    // C# `frmPlay_PlaybackFinished` selects the last-played row and calls
+    // `listCommands.EnsureVisible` (:627) — `selected` is `None` on the
+    // PlayThenRecord path, which returns into `Record()` before reaching it.
+    if let Some(idx) = done.selected {
+        ctx.state.borrow_mut().request_ensure_visible(idx);
+    }
 
     // `frmPlay_PlaybackFinished` tail (`MainForm.cs:596-638`). `autoplay`
     // is the one-shot `_bAutoPlayAlreadyLaunched` (consumed by the caller
