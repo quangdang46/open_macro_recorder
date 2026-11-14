@@ -17,7 +17,7 @@
 //   * label1: verbatim hint text at (5,229), anchored bottom.
 //
 // Slint has no ListView or NotifyIcon, so like command_list.slint this is
-// a hand-rolled equivalent: fixed 20px rows in a Flickable, a 22px header
+// a hand-rolled equivalent: fixed 17px rows in a Flickable, a 21px header
 // row, 17px scrollbar when content overflows, and per-row TouchAreas.
 // Selection is OWNED BY RUST: clicks arrive via `selection-changed` and
 // the parent rewrites `rows` `selected` flags (multi-select needs
@@ -166,9 +166,9 @@ export component LauncherWindow inherits DialogWindow {
     // Keyboard nav scrolls the target row into view (WinForms ListView
     // EnsureVisible). Rust sets the row index; the Flickable recentres.
     in-out property <int> scroll-request: -1;
-    /// Rows viewport height (listview minus the 22px header) — Rust reads
+    /// Rows viewport height (listview minus the 21px header) — Rust reads
     /// this for PageUp/PageDown step size.
-    out property <length> list-viewport-h: listview.height - 22px;
+    out property <length> list-viewport-h: listview.height - 21px;
 
     /// C# `lstHotKeys` is TabIndex 1 — the first tabbable control, so it
     /// owns focus whenever the form is shown. Called by the bin after
@@ -297,8 +297,12 @@ export component LauncherWindow inherits DialogWindow {
             background: white;
 
             // ---- metrics (mirror command_list.slint) ----
-            private property <length> row-h: 20px;
-            private property <length> header-h: 22px;
+            // WinForms ListView item/header metrics are font-driven, not
+            // designer-set — same values as command_list.slint's measured
+            // listCommands (the Wine reference's ~14px pitch is its known
+            // font-metric distortion; see docs/WINE-REFERENCE.md).
+            private property <length> row-h: 17px;
+            private property <length> header-h: 21px;
             private property <length> scroll-w: 17px;
             private property <length> list-w: max(listview.width - listview.scroll-w, 0px);
             // Fixed column widths from the designer (columnHeader1/2) —
@@ -380,10 +384,14 @@ export component LauncherWindow inherits DialogWindow {
                     y: i * listview.row-h;
                     width: listview.list-w;
                     height: listview.row-h;
-                    // FullRowSelect highlight; `playing` rows get the same
-                    // selection tint (extension — C# has no playing state).
-                    background: row.selected ? #0078d7
-                        : (row-ta.has-hover ? #e5f1fb : transparent);
+                    // FullRowSelect: only the selection paints — WinForms
+                    // ListView has no hover highlight (HotTracking is a
+                    // ListBox property). HideSelection=false (the net48
+                    // default MainForm.cs leaves unset): an unfocused
+                    // selection shows the "3D" grey, not #0078d7.
+                    background: row.selected
+                        ? (list-fs.has-focus ? #0078d7 : #f0f0f0)
+                        : transparent;
 
                     // State-image checkbox (CheckBoxes = true). 13x13 box,
                     // checked = filled + check glyph.
@@ -393,17 +401,23 @@ export component LauncherWindow inherits DialogWindow {
                         width: 13px;
                         height: 13px;
                         border-width: 1px;
-                        border-color: row.selected ? white : #404040;
+                        // Selection chrome (white border/check) only while
+                        // the list holds focus — see the row background.
+                        border-color: row.selected && list-fs.has-focus
+                            ? white : #404040;
                         background: row.enabled
-                            ? (row.selected ? white : #0078d7)
-                            : (row.selected ? #0078d7 : white);
+                            ? (row.selected && list-fs.has-focus
+                                ? white : #0078d7)
+                            : (row.selected && list-fs.has-focus
+                                ? #0078d7 : white);
 
                         if row.enabled : Path {
                             width: 9px;
                             height: 7px;
                             x: 2px;
                             y: 3px;
-                            stroke: row.selected ? #0078d7 : #ffffff;
+                            stroke: row.selected && list-fs.has-focus
+                                ? #0078d7 : #ffffff;
                             stroke-width: 1.6px;
                             MoveTo { x: 0; y: 3; }
                             LineTo { x: 3; y: 6; }
@@ -418,7 +432,7 @@ export component LauncherWindow inherits DialogWindow {
                         width: max(listview.col0-w - 24px, 0px);
                         text: row.hotkey;
                         // `playing` tint: extension status indicator.
-                        color: row.selected ? white
+                        color: row.selected && list-fs.has-focus ? white
                             : (row.playing ? #008000 : #000000);
                         font-size: 11px;
                         overflow: elide;
@@ -429,23 +443,25 @@ export component LauncherWindow inherits DialogWindow {
                         y: (parent.height - 12px) / 2;
                         width: max(listview.col1-w - 8px, 0px);
                         text: row.macro-path;
-                        color: row.selected ? white : #000000;
+                        color: row.selected && list-fs.has-focus
+                            ? white : #000000;
                         font-size: 11px;
                         overflow: elide;
                     }
 
                     // Grid lines: column separator + row bottom.
+                    // Reference pixel colour: #f3f3f3 (same as command_list).
                     Rectangle {
                         x: listview.col0-w;
                         width: 1px;
                         height: parent.height;
-                        background: #f1f1f1;
+                        background: #f3f3f3;
                     }
                     Rectangle {
                         y: parent.height - 1px;
                         width: parent.width;
                         height: 1px;
-                        background: #f1f1f1;
+                        background: #f3f3f3;
                     }
 
                     // Checkbox hit-area: ItemChecked -> IsEnabled setter.
@@ -459,6 +475,11 @@ export component LauncherWindow inherits DialogWindow {
                         pointer-event(ev) => {
                             if (ev.kind == PointerEventKind.up
                                 && ev.button == PointerEventButton.left) {
+                                // Clicking the list focuses it (C#
+                                // lstHotKeys gets focus on click) so the
+                                // selection paints #0078d7, not the
+                                // unfocused grey.
+                                list-fs.focus();
                                 root.row-toggled(i, !row.enabled);
                                 root.selection-changed(i, ev.modifiers.control,
                                                        ev.modifiers.shift);
@@ -479,6 +500,7 @@ export component LauncherWindow inherits DialogWindow {
                         pointer-event(ev) => {
                             if (ev.kind == PointerEventKind.up
                                 && ev.button == PointerEventButton.left) {
+                                list-fs.focus();
                                 root.selection-changed(i, ev.modifiers.control,
                                                        ev.modifiers.shift);
                             }

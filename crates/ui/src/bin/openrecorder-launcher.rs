@@ -857,8 +857,9 @@ fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key
                     .find_map(|s| st.view_order.iter().position(|&e| e == *s))
             })
             .unwrap_or(0) as i32;
-        // Page step = visible rows (20px pitch).
-        let page = (window.get_list_viewport_h() / 20.0).floor().max(1.0) as i32;
+        // Page step = visible rows (17px pitch — WinForms ListView
+        // font-driven item height, same as command_list.slint).
+        let page = (window.get_list_viewport_h() / 17.0).floor().max(1.0) as i32;
         let len = st.view_order.len() as i32;
         let new = match key {
             0 => cur - 1,

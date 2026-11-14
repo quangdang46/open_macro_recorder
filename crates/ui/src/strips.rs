@@ -1630,8 +1630,8 @@ mod tests {
     #[test]
     fn record_tips_include_hotkeys() {
         let mut s = settings(); // record=Ctrl+R, abort_rec=Ctrl+Q
-        // Verbatim C# quirk: ToolTipText was null, so the tooltip is just
-        // " (<hotkey>)" — leading space, no button text.
+                                // Verbatim C# quirk: ToolTipText was null, so the tooltip is just
+                                // " (<hotkey>)" — leading space, no button text.
         let (pause, stop) = record_button_tips(&s);
         assert_eq!(pause, " (Ctrl+R)");
         assert_eq!(stop, " (Ctrl+Q)");
@@ -1664,8 +1664,8 @@ mod tests {
         assert!(!st.paused && !st.finished);
         assert_eq!(st.progress_value, 0);
         assert!(!st.visible); // HidePlayWnd
-        // New PlaybackForm per session: play count and sticky "Play" text
-        // reset to designer defaults.
+                              // New PlaybackForm per session: play count and sticky "Play" text
+                              // reset to designer defaults.
         assert_eq!(st.play_count, "-");
         assert!(!st.text_is_play);
     }
