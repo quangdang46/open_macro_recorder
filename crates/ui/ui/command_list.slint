@@ -157,11 +157,12 @@ export component CommandList inherits Rectangle {
             height: 1px;
             background: #a4a4a4;
         }
-        // Reference header face: subtle light gray-blue gradient
-        // (~250 top -> ~241 bottom, measured on OpenMacroRecorder.com screenshot),
-        // NOT white — WinForms ColumnHeader theme surface.
-        Rectangle { y: 0px; width: parent.width; height: parent.height / 2; background: #f7f8fa; }
-        Rectangle { y: parent.height / 2; width: parent.width; height: parent.height - parent.height / 2; background: #f0f1f4; }
+        // Reference header face (real-app screenshots, both eras): a
+        // white cap on top, then a light gray-blue gradient to ~#f1f2f4,
+        // then a distinctly darker 1px bottom border (#d5d5d5).
+        Rectangle { y: 0px; width: parent.width; height: parent.height * 0.42; background: #ffffff; }
+        Rectangle { y: parent.height * 0.42; width: parent.width; height: parent.height * 0.29; background: #f7f8fa; }
+        Rectangle { y: parent.height * 0.71; width: parent.width; height: parent.height - parent.height * 0.71; background: #f0f1f4; }
 
         Text {
             x: 4px;
@@ -180,12 +181,13 @@ export component CommandList inherits Rectangle {
             background: #d0d0d0;
         }
 
-        // Header bottom edge — same tone as the row gridlines (#f0f0f0).
+        // Header bottom edge — real app renders a dark ~#d5d5d5 rule
+        // under the ColumnHeader (measured on both reference shots).
         Rectangle {
             y: parent.height - 1px;
             width: parent.width;
             height: 1px;
-            background: #f0f0f0;
+            background: #d5d5d5;
         }
     }
 
