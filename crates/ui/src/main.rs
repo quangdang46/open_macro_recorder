@@ -133,6 +133,60 @@ fn push_menu_nav_state(win: &ui::MainWindow, ns: &ui::menu_nav::MenuNavState) {
     win.set_menu_sub2(ns.sub2);
 }
 
+/// Gather the `context_nav` inputs from the live window: current nav
+/// state, top-level rows, and sub/leaf rows for the open sub1/sub2
+/// popups. Shared by `context-nav-key` and `context-nav-char`.
+fn gather_context_nav_ctx(
+    win: &ui::MainWindow,
+) -> (
+    ui::context_nav::ContextNavState,
+    Vec<ui::menu_nav::NavRow>,
+    Vec<ui::menu_nav::NavRow>,
+    Vec<ui::menu_nav::NavRow>,
+) {
+    let st = ui::context_nav::ContextNavState {
+        sel_top: win.get_context_nav_sel_top(),
+        sel_sub: win.get_context_nav_sel_sub(),
+        sel_leaf: win.get_context_nav_sel_leaf(),
+        sub1: win.get_context_nav_sub1(),
+        sub2: win.get_context_nav_sub2(),
+    };
+    let items = win.get_context_menu_items();
+    let top = ui::context_nav::top_rows(&items);
+    // Sub/leaf rows for the currently open sub1/sub2 popups.
+    let (sub, leaf): (Vec<ui::menu_nav::NavRow>, Vec<ui::menu_nav::NavRow>) = if st.sub1 >= 0 {
+        match items.row_data(st.sub1 as usize) {
+            Some(node) => {
+                let sub_model = node.children;
+                let sub_rows = ui::context_nav::sub_rows(&sub_model);
+                let leaf_rows = if st.sub2 >= 0 {
+                    sub_model
+                        .row_data(st.sub2 as usize)
+                        .map(|m| ui::context_nav::leaf_rows(&m.children))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (sub_rows, leaf_rows)
+            }
+            None => (Vec::new(), Vec::new()),
+        }
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    (st, top, sub, leaf)
+}
+
+/// Push a `context_nav` result state back onto the window's
+/// `context-nav-*` properties.
+fn push_context_nav_state(win: &ui::MainWindow, ns: &ui::context_nav::ContextNavState) {
+    win.set_context_nav_sel_top(ns.sel_top);
+    win.set_context_nav_sel_sub(ns.sel_sub);
+    win.set_context_nav_sel_leaf(ns.sel_leaf);
+    win.set_context_nav_sub1(ns.sub1);
+    win.set_context_nav_sub2(ns.sub2);
+}
+
 fn main() -> ExitCode {
     // "Segoe UI" is not a macOS face; register any copies found on disk
     // (Wine prefixes etc.) so the toolbar RECORD/PLAY labels match the
@@ -702,13 +756,14 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // "sss" cycles S-items like WinForms.
         let type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
         window.on_menu_nav_char(move |text| {
-            let Some(win) = weak.upgrade() else { return };
-            let chars: Vec<char> = text
-                .chars()
-                .filter(|c| !c.is_control() && !c.is_whitespace())
-                .collect();
+            let Some(win) = weak.upgrade() else {
+                return false;
+            };
+            // ASCII graphic only — named keys arrive as PUA/control
+            // text and must fall through to other handlers.
+            let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
             if chars.is_empty() {
-                return;
+                return false;
             }
             let needle = {
                 let mut b = type_buf.borrow_mut();
@@ -717,8 +772,8 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 }
                 b.1 = std::time::Instant::now();
                 for c in chars {
-                    let lc = c.to_lowercase().next().unwrap_or(c);
-                    if b.0.chars().last() == Some(lc) && b.0.chars().count() > 1 {
+                    let lc = c.to_ascii_lowercase();
+                    if b.0.chars().all(|b| b == lc) {
                         b.0.clear();
                     }
                     b.0.push(lc);
@@ -733,6 +788,86 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             };
             let ns = ui::menu_nav::type_ahead(&st, &needle, &ctx);
             push_menu_nav_state(&win, &ns);
+            true
+        });
+    }
+
+    // ContextMenuStrip keyboard navigation (WinForms `lstContextMenu`):
+    // arrows move the highlight skipping separators/disabled rows,
+    // Right/Enter opens submenus, Left/Esc close innermost-first then
+    // dismiss, Enter on a leaf fires `context-menu-action` (the same
+    // callback a click uses — `is_edit_action` routes edit.* vs insert
+    // ids inside `on_context_menu_action`). The state machine is
+    // `ui::context_nav`; this block only gathers the `context-menu-items`
+    // model, applies the resulting `context-nav-*` properties and fires
+    // activation/dismissal.
+    {
+        let weak = window.as_weak();
+        window.on_context_nav_key(move |code| {
+            let Some(win) = weak.upgrade() else { return };
+            let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
+                return;
+            };
+            let (st, top, sub, leaf) = gather_context_nav_ctx(&win);
+            let ctx = ui::context_nav::ContextNavCtx {
+                top: &top,
+                sub: &sub,
+                leaf: &leaf,
+            };
+            let res = ui::context_nav::nav_key(&st, key, &ctx);
+            push_context_nav_state(&win, &res.state);
+            if res.dismiss {
+                win.set_context_menu_visible(false);
+            }
+            // Enter on a leaf fires the same callback a click would —
+            // `invoke_*` runs the `on_context_menu_action` handler
+            // registered below.
+            if let Some(action) = res.activate {
+                win.set_context_menu_visible(false);
+                win.invoke_context_menu_action(action.into());
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        // Incremental-search buffer: (text, last-keystroke). Resets after
+        // a 1s pause; a repeated final char restarts the buffer so
+        // "sss" cycles S-items like WinForms.
+        let type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
+        window.on_context_nav_char(move |text| {
+            let Some(win) = weak.upgrade() else {
+                return false;
+            };
+            // ASCII graphic only — named keys arrive as PUA/control
+            // text and must fall through to other handlers.
+            let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
+            if chars.is_empty() {
+                return false;
+            }
+            let needle = {
+                let mut b = type_buf.borrow_mut();
+                if b.1.elapsed() > Duration::from_millis(1000) {
+                    b.0.clear();
+                }
+                b.1 = std::time::Instant::now();
+                for c in chars {
+                    let lc = c.to_ascii_lowercase();
+                    if b.0.chars().all(|b| b == lc) {
+                        b.0.clear();
+                    }
+                    b.0.push(lc);
+                }
+                b.0.clone()
+            };
+            let (st, top, sub, leaf) = gather_context_nav_ctx(&win);
+            let ctx = ui::context_nav::ContextNavCtx {
+                top: &top,
+                sub: &sub,
+                leaf: &leaf,
+            };
+            let ns = ui::context_nav::type_ahead(&st, &needle, &ctx);
+            push_context_nav_state(&win, &ns);
+            true
         });
     }
 
@@ -791,6 +926,24 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             let Some(_win) = weak.upgrade() else { return };
             state.borrow_mut().navigate_key(key, mods, page);
             refresh.set(true);
+        });
+    }
+    // `command-type-ahead` — ListView incremental search on the command
+    // list; returns whether the key text was printable (Slint accepts
+    // the event only then, so named keys still reach KeyBindings).
+    {
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh);
+        let weak = window.as_weak();
+        window.on_command_type_ahead(move |text| {
+            let Some(_win) = weak.upgrade() else {
+                return false;
+            };
+            let consumed = state.borrow_mut().type_ahead(&text);
+            if consumed {
+                refresh.set(true);
+            }
+            consumed
         });
     }
     {

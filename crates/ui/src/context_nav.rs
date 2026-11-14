@@ -1,0 +1,729 @@
+//! WinForms `ContextMenuStrip` keyboard navigation — the state machine
+//! behind `MainWindow.context-nav-key` (the `lstContextMenu` popup's
+//! ToolStripMenuItem arrow/Enter/Esc/type-ahead behaviour).
+//!
+//! .slint cannot iterate a model (no loops in expressions, recursion is
+//! rejected as a binding loop), so the "next selectable row" scan lives
+//! here in Rust where the resolved `context-menu-items` tree is
+//! readable. The `.slint` side only routes keys and renders the
+//! `context-nav-*` state this module computes. Mirrors `menu_nav.rs`;
+//! the differences are the level shape (no menu-bar title level, no
+//! menu cycling) and that Left/Esc at the top level dismiss the whole
+//! menu (a context menu has no parent to return to).
+//!
+//! Level model (mirrors the panel stack in `context_menu.slint`):
+//!   Top   — `ContextMenuPanel` rows (`context-nav-sel-top`)
+//!   Sub   — the open `ContextMenuSubPanel` rows (`context-nav-sel-sub`)
+//!   Leaf  — the open `ContextMenuLeafPanel` rows (`context-nav-sel-leaf`)
+//!
+//! `sub1`/`sub2` are the open popup row indices (top->sub, sub->leaf).
+//! Selection never lands on `separator` or `enabled:false` rows —
+//! WinForms skips them entirely. There is no `visible` flag on the
+//! context-menu structs (every row renders).
+
+use crate::menu_nav::{NavKey, NavRow};
+use crate::{
+    ContextMenuItem as SlintItem, ContextMenuLeaf as SlintLeaf, ContextMenuSubItem as SlintSubItem,
+};
+use slint::{Model, ModelRc};
+
+/// Mirror of the `MainWindow` `context-nav-*` properties. `-1` = "none"
+/// for every index, matching the `.slint` property defaults.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextNavState {
+    /// Highlighted row per level.
+    pub sel_top: i32,
+    pub sel_sub: i32,
+    pub sel_leaf: i32,
+    /// Open popup row indices: top->sub1 (sub panel), sub->sub2 (leaf).
+    pub sub1: i32,
+    pub sub2: i32,
+}
+
+impl Default for ContextNavState {
+    fn default() -> Self {
+        Self {
+            sel_top: -1,
+            sel_sub: -1,
+            sel_leaf: -1,
+            sub1: -1,
+            sub2: -1,
+        }
+    }
+}
+
+/// Row sets for the levels BELOW the current one. `sub` describes the
+/// `ContextMenuSubPanel` open on top row `sub1` (empty when closed);
+/// `leaf` describes the `ContextMenuLeafPanel` open on sub row `sub2`.
+pub struct ContextNavCtx<'a> {
+    pub top: &'a [NavRow],
+    pub sub: &'a [NavRow],
+    pub leaf: &'a [NavRow],
+}
+
+pub struct ContextNavResult {
+    pub state: ContextNavState,
+    /// Action id to dispatch through `context-menu-action`, then close
+    /// the menu (same routing as a mouse click on the row).
+    pub activate: Option<String>,
+    /// `true` when the whole menu should close without activating —
+    /// WinForms Esc/Left on the top level of a context menu.
+    pub dismiss: bool,
+}
+
+/// Next selectable row after `from` in direction `dir` (+1/-1);
+/// -1 when the level ends (WinForms does not wrap vertically).
+fn step(rows: &[NavRow], from: i32, dir: i32) -> i32 {
+    let mut i = from + dir;
+    while i >= 0 && (i as usize) < rows.len() {
+        if rows[i as usize].selectable {
+            return i;
+        }
+        i += dir;
+    }
+    -1
+}
+
+fn get(rows: &[NavRow], i: i32) -> Option<&NavRow> {
+    if i >= 0 {
+        rows.get(i as usize)
+    } else {
+        None
+    }
+}
+
+/// Which keyboard level the state is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Level {
+    Top,
+    Sub,
+    Leaf,
+}
+
+fn level(st: &ContextNavState) -> Level {
+    if st.sub1 < 0 {
+        Level::Top
+    } else if st.sub2 < 0 {
+        Level::Sub
+    } else {
+        Level::Leaf
+    }
+}
+
+/// Open the sub panel on top row `sel_top`, highlighting its first
+/// selectable row.
+fn open_sub1(s: &mut ContextNavState, ctx: &ContextNavCtx) {
+    let Some(row) = get(ctx.top, s.sel_top) else {
+        return;
+    };
+    if !row.popup || row.sub_first < 0 {
+        return;
+    }
+    s.sub1 = s.sel_top;
+    s.sel_sub = row.sub_first;
+    s.sel_leaf = -1;
+    s.sub2 = -1;
+}
+
+/// Open the leaf popup on sub row `sel_sub`.
+fn open_sub2(s: &mut ContextNavState, ctx: &ContextNavCtx) {
+    let Some(row) = get(ctx.sub, s.sel_sub) else {
+        return;
+    };
+    if !row.popup || row.sub_first < 0 {
+        return;
+    }
+    s.sub2 = s.sel_sub;
+    s.sel_leaf = row.sub_first;
+}
+
+/// Enter/Right on a row: popup rows open their submenu, leaf rows with
+/// an action activate. Returns the action to fire, if any.
+fn enter_row(s: &mut ContextNavState, ctx: &ContextNavCtx, lvl: Level) -> Option<String> {
+    match lvl {
+        Level::Top => {
+            let row = get(ctx.top, s.sel_top);
+            match row {
+                Some(r) if r.popup && r.sub_first >= 0 => {
+                    open_sub1(s, ctx);
+                    None
+                }
+                Some(r) if r.selectable && !r.action.is_empty() => Some(r.action.clone()),
+                _ => None,
+            }
+        }
+        Level::Sub => {
+            let row = get(ctx.sub, s.sel_sub);
+            match row {
+                Some(r) if r.popup && r.sub_first >= 0 => {
+                    open_sub2(s, ctx);
+                    None
+                }
+                Some(r) if r.selectable && !r.action.is_empty() => Some(r.action.clone()),
+                _ => None,
+            }
+        }
+        Level::Leaf => {
+            let row = get(ctx.leaf, s.sel_leaf);
+            match row {
+                Some(r) if r.selectable && !r.action.is_empty() => Some(r.action.clone()),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Reset all selection/popup state (menu closed or item activated).
+fn reset(s: &mut ContextNavState) {
+    *s = ContextNavState::default();
+}
+
+/// Close the innermost popup only (WinForms Esc/Left inside a submenu).
+/// Returns `false` when nothing was open — the caller then dismisses
+/// the whole menu.
+fn close_innermost(s: &mut ContextNavState) -> bool {
+    if s.sub2 >= 0 {
+        s.sub2 = -1;
+        s.sel_leaf = -1;
+        true
+    } else if s.sub1 >= 0 {
+        s.sub1 = -1;
+        s.sel_sub = -1;
+        s.sel_leaf = -1;
+        s.sub2 = -1;
+        true
+    } else {
+        false
+    }
+}
+
+/// Left arrow: close the innermost popup; at the top level a context
+/// menu has no parent, so Left dismisses it (WinForms behaviour).
+fn left_key(s: &mut ContextNavState, lvl: Level) -> bool {
+    match lvl {
+        Level::Top => true, // dismiss
+        Level::Sub | Level::Leaf => {
+            close_innermost(s);
+            false
+        }
+    }
+}
+
+/// Right arrow: open the highlighted row's popup. Leaf rows have no
+/// popup — Right does nothing (a context menu never cycles menus).
+fn right_key(s: &mut ContextNavState, ctx: &ContextNavCtx, lvl: Level) {
+    match lvl {
+        Level::Top => {
+            let row = get(ctx.top, s.sel_top);
+            if let Some(r) = row {
+                if r.popup && r.sub_first >= 0 {
+                    open_sub1(s, ctx);
+                }
+            }
+        }
+        Level::Sub => {
+            let row = get(ctx.sub, s.sel_sub);
+            if let Some(r) = row {
+                if r.popup && r.sub_first >= 0 {
+                    open_sub2(s, ctx);
+                }
+            }
+        }
+        Level::Leaf => {}
+    }
+}
+
+/// Up/Down: move the level's highlight, skipping non-selectable rows.
+/// No wrap at the ends; with no highlight yet, Down selects the first
+/// selectable row and Up stays put (same rule as `menu_nav`).
+fn vertical_key(s: &mut ContextNavState, ctx: &ContextNavCtx, lvl: Level, dir: i32) {
+    let (rows, sel) = match lvl {
+        Level::Top => (ctx.top, &mut s.sel_top),
+        Level::Sub => (ctx.sub, &mut s.sel_sub),
+        Level::Leaf => (ctx.leaf, &mut s.sel_leaf),
+    };
+    let next = step(rows, *sel, dir);
+    if next >= 0 {
+        *sel = next;
+    }
+}
+
+/// Advance the context-menu navigation state machine by one key press.
+/// `key` is a `menu_nav::NavKey`; Alt/F10 are ignored (menu-strip only).
+pub fn nav_key(st: &ContextNavState, key: NavKey, ctx: &ContextNavCtx) -> ContextNavResult {
+    let mut s = st.clone();
+    let mut activate = None;
+    let mut dismiss = false;
+    let lvl = level(st);
+
+    match key {
+        NavKey::Esc => {
+            if !close_innermost(&mut s) {
+                reset(&mut s);
+                dismiss = true;
+            }
+        }
+        NavKey::Enter => {
+            // Enter on a leaf fires its action and closes the menu;
+            // on a popup row it opens the submenu (same as Right).
+            if let Some(action) = enter_row(&mut s, ctx, lvl) {
+                activate = Some(action);
+                reset(&mut s);
+                dismiss = true;
+            }
+        }
+        NavKey::Up => vertical_key(&mut s, ctx, lvl, -1),
+        NavKey::Down => vertical_key(&mut s, ctx, lvl, 1),
+        NavKey::Left => {
+            if left_key(&mut s, lvl) {
+                reset(&mut s);
+                dismiss = true;
+            }
+        }
+        NavKey::Right => right_key(&mut s, ctx, lvl),
+        NavKey::Alt | NavKey::F10 => {}
+    }
+
+    ContextNavResult {
+        state: s,
+        activate,
+        dismiss,
+    }
+}
+
+/// Index of the next selectable row whose `text` starts with `needle`
+/// (already lowercase), searching AFTER `from` and wrapping —
+/// WinForms menu/dropdown incremental search cycles. -1 when none.
+fn type_match(rows: &[NavRow], needle: &str, from: i32) -> i32 {
+    let n = rows.len() as i32;
+    if n == 0 {
+        return -1;
+    }
+    for off in 1..=n {
+        let i = (from + off).rem_euclid(n);
+        let r = &rows[i as usize];
+        if r.selectable && r.text.to_lowercase().starts_with(needle) {
+            return i;
+        }
+    }
+    -1
+}
+
+/// Context-menu incremental search (WinForms `ToolStripMenuItem`
+/// type-ahead). `needle` is the caller's accumulated lowercase buffer.
+/// Only moves the highlight — a matched row with a popup does NOT
+/// auto-open its submenu (same as arrow-key navigation, which requires
+/// Right/Enter to descend).
+pub fn type_ahead(st: &ContextNavState, needle: &str, ctx: &ContextNavCtx) -> ContextNavState {
+    let mut s = st.clone();
+    if needle.is_empty() {
+        return s;
+    }
+    match level(st) {
+        Level::Top => {
+            let hit = type_match(ctx.top, needle, s.sel_top);
+            if hit >= 0 {
+                s.sel_top = hit;
+                s.sel_sub = -1;
+                s.sel_leaf = -1;
+                s.sub1 = -1;
+                s.sub2 = -1;
+            }
+        }
+        Level::Sub => {
+            let hit = type_match(ctx.sub, needle, s.sel_sub);
+            if hit >= 0 {
+                s.sel_sub = hit;
+                s.sel_leaf = -1;
+                s.sub2 = -1;
+            }
+        }
+        Level::Leaf => {
+            let hit = type_match(ctx.leaf, needle, s.sel_leaf);
+            if hit >= 0 {
+                s.sel_leaf = hit;
+            }
+        }
+    }
+    s
+}
+
+// ---- NavRow builders (generated Slint structs -> pure data) -----------
+
+fn first_sel_idx(count: usize, selectable: impl Fn(usize) -> bool) -> i32 {
+    (0..count)
+        .find(|&i| selectable(i))
+        .map(|i| i as i32)
+        .unwrap_or(-1)
+}
+
+/// `ContextMenuItem` rows — the top level. `children` are
+/// `ContextMenuSubItem`s; `sub_first` is the first selectable row of
+/// that popup.
+pub fn top_rows(items: &ModelRc<SlintItem>) -> Vec<NavRow> {
+    (0..items.row_count())
+        .filter_map(|i| items.row_data(i))
+        .map(|n| {
+            let sub_first = if n.children.row_count() > 0 {
+                first_sel_idx(n.children.row_count(), |i| {
+                    n.children
+                        .row_data(i)
+                        .map(|c| !c.separator && c.enabled)
+                        .unwrap_or(false)
+                })
+            } else {
+                -1
+            };
+            NavRow {
+                selectable: !n.separator && n.enabled,
+                popup: n.children.row_count() > 0,
+                sub_first,
+                action: n.action.to_string(),
+                kind: 0,
+                text: n.label.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// `ContextMenuSubItem` rows — children of an open top-level row.
+/// `children` are `ContextMenuLeaf`s.
+pub fn sub_rows(items: &ModelRc<SlintSubItem>) -> Vec<NavRow> {
+    (0..items.row_count())
+        .filter_map(|i| items.row_data(i))
+        .map(|n| {
+            let sub_first = if n.children.row_count() > 0 {
+                first_sel_idx(n.children.row_count(), |i| {
+                    n.children
+                        .row_data(i)
+                        .map(|c| !c.separator && c.enabled)
+                        .unwrap_or(false)
+                })
+            } else {
+                -1
+            };
+            NavRow {
+                selectable: !n.separator && n.enabled,
+                popup: n.children.row_count() > 0,
+                sub_first,
+                action: n.action.to_string(),
+                kind: 0,
+                text: n.label.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// `ContextMenuLeaf` rows — grandchildren of a sub row. No children.
+pub fn leaf_rows(items: &ModelRc<SlintLeaf>) -> Vec<NavRow> {
+    (0..items.row_count())
+        .filter_map(|i| items.row_data(i))
+        .map(|n| NavRow {
+            selectable: !n.separator && n.enabled,
+            popup: false,
+            sub_first: -1,
+            action: n.action.to_string(),
+            kind: 0,
+            text: n.label.to_string(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(selectable: bool, popup: bool, sub_first: i32, action: &str) -> NavRow {
+        NavRow {
+            selectable,
+            popup,
+            sub_first,
+            action: action.to_string(),
+            kind: 0,
+            text: String::new(),
+        }
+    }
+
+    /// Top level shaped like BuildContextMenu: leaf, sep, popup(Insert),
+    /// leaf, leaf.
+    fn top() -> Vec<NavRow> {
+        vec![
+            row(true, false, -1, "edit.edit-selected"),
+            row(false, false, -1, ""), // separator
+            row(true, true, 0, ""),    // Insert -> sub level
+            row(true, false, -1, "edit.select-all"),
+            row(true, false, -1, "edit.delete-selected"),
+        ]
+    }
+
+    fn sub() -> Vec<NavRow> {
+        vec![
+            row(true, false, -1, "MouseCommand"),
+            row(false, false, -1, ""), // separator
+            row(true, true, 1, ""),    // group -> leaf level
+        ]
+    }
+
+    fn leaf() -> Vec<NavRow> {
+        vec![
+            row(true, false, -1, "l0"),
+            row(false, false, -1, ""),
+            row(true, false, -1, "ENDIF"),
+        ]
+    }
+
+    fn ctx<'a>(top: &'a [NavRow], sub: &'a [NavRow], leaf: &'a [NavRow]) -> ContextNavCtx<'a> {
+        ContextNavCtx { top, sub, leaf }
+    }
+
+    #[test]
+    fn down_from_nothing_selects_first_and_skips_separator() {
+        let st = ContextNavState::default();
+        let t = top();
+        let s = vec![];
+        let l = vec![];
+        let res = nav_key(&st, NavKey::Down, &ctx(&t, &s, &l));
+        assert_eq!(res.state.sel_top, 0);
+        // Up from 0 has nowhere to go (no wrap).
+        let res = nav_key(&res.state, NavKey::Up, &ctx(&t, &s, &l));
+        assert_eq!(res.state.sel_top, 0);
+        // Down crosses the separator at index 1 to the Insert row.
+        let res = nav_key(&res.state, NavKey::Down, &ctx(&t, &s, &l));
+        assert_eq!(res.state.sel_top, 2);
+    }
+
+    #[test]
+    fn right_opens_submenu_and_enter_descends() {
+        let st = ContextNavState {
+            sel_top: 2,
+            ..Default::default()
+        };
+        let t = top();
+        let s = sub();
+        let l = leaf();
+        let res = nav_key(&st, NavKey::Right, &ctx(&t, &s, &l));
+        assert_eq!(res.state.sub1, 2);
+        assert_eq!(res.state.sel_sub, 0);
+        assert_eq!(res.state.sub2, -1);
+        // Enter on sub row 2 (popup, sub_first=1) opens the leaf popup.
+        let st2 = ContextNavState {
+            sel_top: 2,
+            sel_sub: 2,
+            sub1: 2,
+            ..Default::default()
+        };
+        let res = nav_key(&st2, NavKey::Enter, &ctx(&t, &s, &l));
+        assert_eq!(res.state.sub2, 2);
+        assert_eq!(res.state.sel_leaf, 1);
+        assert!(res.activate.is_none());
+        assert!(!res.dismiss);
+    }
+
+    #[test]
+    fn enter_on_leaf_activates_and_dismisses() {
+        let st = ContextNavState {
+            sel_top: 0,
+            ..Default::default()
+        };
+        let t = top();
+        let s = vec![];
+        let l = vec![];
+        let res = nav_key(&st, NavKey::Enter, &ctx(&t, &s, &l));
+        assert_eq!(res.activate.as_deref(), Some("edit.edit-selected"));
+        assert!(res.dismiss);
+        assert_eq!(res.state, ContextNavState::default());
+    }
+
+    #[test]
+    fn enter_on_deep_leaf_activates() {
+        let st = ContextNavState {
+            sel_top: 2,
+            sel_sub: 2,
+            sel_leaf: 2,
+            sub1: 2,
+            sub2: 2,
+        };
+        let t = top();
+        let s = sub();
+        let l = leaf();
+        let res = nav_key(&st, NavKey::Enter, &ctx(&t, &s, &l));
+        assert_eq!(res.activate.as_deref(), Some("ENDIF"));
+        assert!(res.dismiss);
+    }
+
+    #[test]
+    fn esc_closes_innermost_first_then_dismisses() {
+        let st = ContextNavState {
+            sel_top: 2,
+            sel_sub: 2,
+            sel_leaf: 1,
+            sub1: 2,
+            sub2: 2,
+        };
+        let t = top();
+        let s = sub();
+        let l = leaf();
+        let c = ctx(&t, &s, &l);
+        // Esc at leaf level closes only sub2.
+        let res = nav_key(&st, NavKey::Esc, &c);
+        assert_eq!(res.state.sub2, -1);
+        assert_eq!(res.state.sel_leaf, -1);
+        assert_eq!(res.state.sub1, 2);
+        assert!(!res.dismiss);
+        // Esc at sub level closes sub1 -> back to top.
+        let res = nav_key(&res.state, NavKey::Esc, &c);
+        assert_eq!(res.state.sub1, -1);
+        assert_eq!(res.state.sel_sub, -1);
+        assert_eq!(res.state.sel_top, 2);
+        assert!(!res.dismiss);
+        // Esc at top level dismisses the whole menu.
+        let res = nav_key(&res.state, NavKey::Esc, &c);
+        assert!(res.dismiss);
+        assert_eq!(res.state, ContextNavState::default());
+    }
+
+    #[test]
+    fn left_closes_popup_then_dismisses_at_top() {
+        let st = ContextNavState {
+            sel_top: 2,
+            sel_sub: 0,
+            sub1: 2,
+            ..Default::default()
+        };
+        let t = top();
+        let s = sub();
+        let l = vec![];
+        let c = ctx(&t, &s, &l);
+        // Left inside the sub panel closes it, keeps top highlight.
+        let res = nav_key(&st, NavKey::Left, &c);
+        assert_eq!(res.state.sub1, -1);
+        assert_eq!(res.state.sel_top, 2);
+        assert!(!res.dismiss);
+        // Left at the top level dismisses (no parent menu to return to).
+        let res = nav_key(&res.state, NavKey::Left, &c);
+        assert!(res.dismiss);
+    }
+
+    #[test]
+    fn right_on_leaf_does_nothing() {
+        let st = ContextNavState {
+            sel_top: 0,
+            ..Default::default()
+        };
+        let t = top();
+        let s = vec![];
+        let l = vec![];
+        let res = nav_key(&st, NavKey::Right, &ctx(&t, &s, &l));
+        assert_eq!(res.state, st);
+        assert!(!res.dismiss);
+        assert!(res.activate.is_none());
+    }
+
+    #[test]
+    fn enter_on_separator_does_nothing() {
+        let st = ContextNavState {
+            sel_top: 1,
+            ..Default::default()
+        };
+        let t = top();
+        let s = vec![];
+        let l = vec![];
+        let res = nav_key(&st, NavKey::Enter, &ctx(&t, &s, &l));
+        assert!(res.activate.is_none());
+        assert!(!res.dismiss);
+        assert_eq!(res.state.sel_top, 1);
+    }
+
+    #[test]
+    fn vertical_inside_open_submenu_moves_sub_selection() {
+        // Once a popup is open, Up/Down navigate INSIDE it (WinForms:
+        // the submenu owns the arrows until Left closes it).
+        let st = ContextNavState {
+            sel_top: 2,
+            sel_sub: 0,
+            sub1: 2,
+            ..Default::default()
+        };
+        let t = top();
+        let s = sub();
+        let l = vec![];
+        let c = ctx(&t, &s, &l);
+        let res = nav_key(&st, NavKey::Down, &c);
+        assert_eq!(res.state.sel_sub, 2); // skips separator at 1
+        assert_eq!(res.state.sel_top, 2); // parent highlight unchanged
+    }
+
+    #[test]
+    fn type_ahead_on_top_moves_highlight_without_opening() {
+        let mut t = top();
+        for (i, r) in t.iter_mut().enumerate() {
+            r.text = ["Edit", "", "Insert", "Select all", "Delete"][i].to_string();
+        }
+        let st = ContextNavState::default();
+        let s = vec![];
+        let l = vec![];
+        let c = ctx(&t, &s, &l);
+        // "d" wraps to "Delete" at index 4.
+        let ns = type_ahead(&st, "d", &c);
+        assert_eq!(ns.sel_top, 4);
+        assert_eq!(ns.sub1, -1);
+        // "del" still matches index 4.
+        let ns = type_ahead(&ns, "del", &c);
+        assert_eq!(ns.sel_top, 4);
+    }
+
+    #[test]
+    fn type_ahead_no_match_keeps_state() {
+        let st = ContextNavState {
+            sel_top: 1,
+            ..Default::default()
+        };
+        let t = top();
+        let s = vec![];
+        let l = vec![];
+        let ns = type_ahead(&st, "zzz", &ctx(&t, &s, &l));
+        assert_eq!(ns, st);
+    }
+
+    #[test]
+    fn type_ahead_inside_submenu() {
+        let mut s = sub();
+        s[0].text = "Mouse command...".to_string();
+        s[2].text = "\"IF\" conditional statements".to_string();
+        let st = ContextNavState {
+            sel_top: 2,
+            sel_sub: 0,
+            sub1: 2,
+            ..Default::default()
+        };
+        let t = top();
+        let l = vec![];
+        let c = ctx(&t, &s, &l);
+        // 'i' does NOT match `"IF" ...` — the quote is part of the
+        // displayed text, so the literal prefix starts with '"'.
+        let ns = type_ahead(&st, "i", &c);
+        assert_eq!(ns.sel_sub, 0);
+        // '"' matches index 2 ("\"IF\" conditional statements").
+        let ns = type_ahead(&ns, "\"", &c);
+        assert_eq!(ns.sel_sub, 2);
+        assert_eq!(ns.sub2, -1);
+    }
+
+    #[test]
+    fn alt_and_f10_are_ignored() {
+        let st = ContextNavState {
+            sel_top: 3,
+            ..Default::default()
+        };
+        let t = top();
+        let s = vec![];
+        let l = vec![];
+        let c = ctx(&t, &s, &l);
+        for k in [NavKey::Alt, NavKey::F10] {
+            let res = nav_key(&st, k, &c);
+            assert_eq!(res.state, st);
+            assert!(!res.dismiss);
+            assert!(res.activate.is_none());
+        }
+    }
+}

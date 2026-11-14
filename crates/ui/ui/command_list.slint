@@ -90,6 +90,10 @@ export component CommandList inherits Rectangle {
     // the page size in rows (view height / row height). Rust owns the
     // selection semantics like `selection-changed`.
     callback navigate-request(int, int, float);
+    // ListView incremental search (type-ahead) — printable text while
+    // the list has focus. Returns true when consumed so named keys
+    // (arrows/Enter/Space arrive as PUA/control text) fall through.
+    callback type-ahead(string) -> bool;
 
     // ---- metrics (keep in sync with command_list.rs / MainForm.cs) ------
     private property <length> row-h: 17px;      // WinForms item height (16px image + 1px gridline, measured)
@@ -576,5 +580,16 @@ export component CommandList inherits Rectangle {
         KeyBinding { keys: @keys(Shift+PageDown); enabled: nav-on; activated => { root.navigate-request(3, 2, root.page-rows); } }
         KeyBinding { keys: @keys(Shift+Home); enabled: nav-on; activated => { root.navigate-request(4, 2, root.page-rows); } }
         KeyBinding { keys: @keys(Shift+End); enabled: nav-on; activated => { root.navigate-request(5, 2, root.page-rows); } }
+
+        // Type-ahead (WinForms ListView incremental search): Rust
+        // accepts only ASCII-graphic text, so named keys fall through
+        // to the KeyBindings above/below.
+        key-pressed(event) => {
+            if (!event.modifiers.control && !event.modifiers.alt
+                && !event.modifiers.meta && root.type-ahead(event.text)) {
+                return accept;
+            }
+            reject
+        }
     }
 }

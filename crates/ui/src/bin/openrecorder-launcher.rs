@@ -564,12 +564,12 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let weak_win = window.as_weak();
         window.on_type_ahead(move |text| {
             let Some(win) = weak_win.upgrade() else {
-                return;
+                return false;
             };
             if state.borrow().dialog_open {
-                return;
+                return false;
             }
-            type_ahead(&state, &win, &text);
+            type_ahead(&state, &win, &text)
         });
     }
 
@@ -901,18 +901,20 @@ fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
 /// prefix buffer that resets after a pause, and each keystroke selects the
 /// next row (wrapping, starting after the current item) whose Hotkey or
 /// Macro column text starts with the buffer, case-insensitively.
-fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text: &str) {
-    // Ignore control/format chars — Slint forwards any non-empty text.
-    let text: String = text
-        .chars()
-        .filter(|c| !c.is_control() && !c.is_whitespace())
-        .collect();
-    if text.is_empty() {
-        return;
+/// Returns true when the key text was printable and consumed — Slint
+/// only accepts the key event on true, so arrows/Space/Enter (which
+/// arrive as PUA/control text) still reach the KeyBindings.
+fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text: &str) -> bool {
+    // ASCII graphic only: item labels are English; this also rejects
+    // the private-use/control strings Slint emits for named keys.
+    let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
+    if chars.is_empty() {
+        return false;
     }
+    let text: String = chars.into_iter().collect();
     let mut st = state.borrow_mut();
     if st.view_order.is_empty() {
-        return;
+        return true;
     }
     if st.type_at.elapsed() > std::time::Duration::from_millis(1000) {
         st.type_buf.clear();
@@ -925,7 +927,7 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
         .next()
         .map(|c| c.to_lowercase().next().unwrap_or(c))
         .unwrap_or_default();
-    if st.type_buf.chars().last() == Some(ch) && st.type_buf.chars().count() > 1 {
+    if st.type_buf.chars().all(|b| b == ch) {
         st.type_buf.clear();
     }
     st.type_buf.push(ch);
@@ -951,9 +953,10 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
             drop(st);
             window.set_scroll_request(row as i32);
             selection_changed(state, window, row as i32, false, false);
-            return;
+            return true;
         }
     }
+    true
 }
 
 /// `btnDelete_Click`: one "Are you sure?" confirm for the whole

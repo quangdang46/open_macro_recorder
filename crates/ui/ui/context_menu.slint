@@ -82,6 +82,9 @@ export struct ContextMenuItem {
 /// Leaf rows — no children, no submenus.
 export component ContextMenuLeafPanel inherits Rectangle {
     in property <[ContextMenuLeaf]> items;
+    // `key-sel` is the keyboard-highlighted row (-1 = none) — owned by
+    // MainWindow's `context_nav` state machine; renders like hover.
+    in property <int> key-sel: -1;
 
     private property <length> item-row-h: 30px;
     private property <length> sep-row-h: 6px;
@@ -120,7 +123,11 @@ export component ContextMenuLeafPanel inherits Rectangle {
             if !item.separator : r := Rectangle {
                 width: 100%;
                 height: 100%;
-                background: item.enabled && ta.has-hover ? #316ac5 : transparent;
+                // Keyboard highlight is identical to hover (WinForms
+                // ToolStripMenuItem highlight); disabled rows never lit.
+                property <bool> lit: item.enabled
+                    && (ta.has-hover || root.key-sel == i);
+                background: lit ? #316ac5 : transparent;
 
                 // 24x24 icon slot (ImageScalingSize); 16px `main_*`
                 // assets are scaled by the toolkit — do NOT pre-scale.
@@ -138,9 +145,8 @@ export component ContextMenuLeafPanel inherits Rectangle {
                         - (item.shortcut != "" ? 72px : 0px);
                     text: item.label;
                     // WinForms dropdown highlight: white on #316ac5.
-                    color: item.enabled
-                        ? (ta.has-hover ? #ffffff : #000000)
-                        : #a0a0a0;
+                    color: lit ? #ffffff
+                        : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -148,9 +154,8 @@ export component ContextMenuLeafPanel inherits Rectangle {
                     x: parent.width - 20px - self.width;
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
-                    color: item.enabled
-                        ? (ta.has-hover ? #ffffff : #000000)
-                        : #a0a0a0;
+                    color: lit ? #ffffff
+                        : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 11px;
                 }
 
@@ -173,7 +178,15 @@ export component ContextMenuLeafPanel inherits Rectangle {
 /// spawn `ContextMenuLeafPanel` popups.
 export component ContextMenuSubPanel inherits Rectangle {
     in property <[ContextMenuSubItem]> items;
+    // `open-sub` is the index of the open leaf popup (-1 = none);
+    // two-way bound up to the top panel so mouse hover and keyboard
+    // Right/Left share the same popup state (MainWindow `context-nav-sub2`).
     in-out property <int> open-sub: -1;
+    // Keyboard highlights — this panel's rows (`context-nav-sel-sub`)
+    // plus the forwarded leaf selection for the popup
+    // (`context-nav-sel-leaf`). -1 = none.
+    in property <int> key-sel: -1;
+    in property <int> sel-leaf: -1;
 
     private property <length> item-row-h: 30px;
     private property <length> sep-row-h: 6px;
@@ -211,9 +224,13 @@ export component ContextMenuSubPanel inherits Rectangle {
             if !item.separator : r := Rectangle {
                 width: 100%;
                 height: 100%;
-                background: item.enabled
-                    && (ta.has-hover || (item.children.length > 0 && root.open-sub == i))
-                    ? #316ac5 : transparent;
+                property <bool> has-popup: item.children.length > 0;
+                // Keyboard highlight is identical to hover (WinForms
+                // ToolStripMenuItem highlight); disabled rows never lit.
+                property <bool> lit: item.enabled
+                    && (ta.has-hover || (has-popup && root.open-sub == i)
+                        || root.key-sel == i);
+                background: lit ? #316ac5 : transparent;
 
                 Image {
                     x: 5px;
@@ -227,37 +244,28 @@ export component ContextMenuSubPanel inherits Rectangle {
                     y: (parent.height - 12px) / 2;
                     width: parent.width - 34px - 12px
                         - (item.shortcut != "" ? 72px : 0px)
-                        - (item.children.length > 0 ? 20px : 0px);
+                        - (has-popup ? 20px : 0px);
                     text: item.label;
-                    color: item.enabled
-                        && (ta.has-hover
-                            || (item.children.length > 0 && root.open-sub == i))
-                        ? #ffffff
+                    color: lit ? #ffffff
                         : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 11px;
                     overflow: elide;
                 }
                 if item.shortcut != "" : Text {
                     x: parent.width - 20px - self.width
-                        - (item.children.length > 0 ? 18px : 0px);
+                        - (has-popup ? 18px : 0px);
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
-                    color: item.enabled
-                        ? ((ta.has-hover
-                            || (item.children.length > 0 && root.open-sub == i))
-                            ? #ffffff : #000000)
-                        : #a0a0a0;
+                    color: lit ? #ffffff
+                        : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 11px;
                 }
-                if item.children.length > 0 : Text {
+                if has-popup : Text {
                     x: parent.width - 16px;
                     y: (parent.height - 9px) / 2;
                     text: "►";
-                    color: item.enabled
-                        ? ((ta.has-hover
-                            || (item.children.length > 0 && root.open-sub == i))
-                            ? #ffffff : #000000)
-                        : #a0a0a0;
+                    color: lit ? #ffffff
+                        : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 8px;
                 }
 
@@ -295,6 +303,7 @@ export component ContextMenuSubPanel inherits Rectangle {
                 width: item.submenu-width * 1px;
                 height: item.submenu-height * 1px;
                 items: item.children;
+                key-sel: root.sel-leaf;
                 item-activated(a) => { root.item-activated(a); }
             }
         }
@@ -306,9 +315,22 @@ export component ContextMenuSubPanel inherits Rectangle {
 export component ContextMenuPanel inherits Rectangle {
     in property <[ContextMenuItem]> items;
     // `width`/`height` are assigned by the parent. `open-sub` is the index
-    // of the open child submenu (-1 = none); each panel level tracks its
-    // own so nested groups behave independently.
+    // of the open child submenu (-1 = none); `open-sub2` forwards the
+    // leaf-popup index into the open `ContextMenuSubPanel`. Both are
+    // two-way bound up to the `ContextMenu` overlay so mouse hover and
+    // keyboard Right/Left share the same popup state (MainWindow
+    // `context-nav-sub1`/`context-nav-sub2`).
     in-out property <int> open-sub: -1;
+    in-out property <int> open-sub2: -1;
+    // Keyboard highlights — this panel's rows (`context-nav-sel-top`)
+    // plus the forwarded sub/leaf selections for the open popups.
+    in property <int> key-sel: -1;
+    in property <int> sel-sub: -1;
+    in property <int> sel-leaf: -1;
+
+    // Switching the open submenu row closes its leaf popup — same as
+    // WinForms, where only one popup path stays open.
+    changed open-sub => { root.open-sub2 = -1; }
 
     private property <length> item-row-h: 30px;
     private property <length> sep-row-h: 6px;
@@ -346,9 +368,13 @@ export component ContextMenuPanel inherits Rectangle {
             if !item.separator : r := Rectangle {
                 width: 100%;
                 height: 100%;
-                background: item.enabled
-                    && (ta.has-hover || (item.children.length > 0 && root.open-sub == i))
-                    ? #316ac5 : transparent;
+                property <bool> has-popup: item.children.length > 0;
+                // Keyboard highlight is identical to hover (WinForms
+                // ToolStripMenuItem highlight); disabled rows never lit.
+                property <bool> lit: item.enabled
+                    && (ta.has-hover || (has-popup && root.open-sub == i)
+                        || root.key-sel == i);
+                background: lit ? #316ac5 : transparent;
 
                 Image {
                     x: 5px;
@@ -362,37 +388,28 @@ export component ContextMenuPanel inherits Rectangle {
                     y: (parent.height - 12px) / 2;
                     width: parent.width - 34px - 12px
                         - (item.shortcut != "" ? 72px : 0px)
-                        - (item.children.length > 0 ? 20px : 0px);
+                        - (has-popup ? 20px : 0px);
                     text: item.label;
-                    color: item.enabled
-                        && (ta.has-hover
-                            || (item.children.length > 0 && root.open-sub == i))
-                        ? #ffffff
+                    color: lit ? #ffffff
                         : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 11px;
                     overflow: elide;
                 }
                 if item.shortcut != "" : Text {
                     x: parent.width - 20px - self.width
-                        - (item.children.length > 0 ? 18px : 0px);
+                        - (has-popup ? 18px : 0px);
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
-                    color: item.enabled
-                        ? ((ta.has-hover
-                            || (item.children.length > 0 && root.open-sub == i))
-                            ? #ffffff : #000000)
-                        : #a0a0a0;
+                    color: lit ? #ffffff
+                        : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 11px;
                 }
-                if item.children.length > 0 : Text {
+                if has-popup : Text {
                     x: parent.width - 16px;
                     y: (parent.height - 9px) / 2;
                     text: "►";
-                    color: item.enabled
-                        ? ((ta.has-hover
-                            || (item.children.length > 0 && root.open-sub == i))
-                            ? #ffffff : #000000)
-                        : #a0a0a0;
+                    color: lit ? #ffffff
+                        : (item.enabled ? #000000 : #a0a0a0);
                     font-size: 8px;
                 }
 
@@ -424,6 +441,9 @@ export component ContextMenuPanel inherits Rectangle {
                 width: item.submenu-width * 1px;
                 height: item.submenu-height * 1px;
                 items: item.children;
+                open-sub <=> root.open-sub2;
+                key-sel: root.sel-sub;
+                sel-leaf: root.sel-leaf;
                 item-activated(a) => { root.item-activated(a); }
             }
         }
@@ -440,6 +460,15 @@ export component ContextMenu inherits Rectangle {
     in property <length> menu-y: 0px;
     in property <length> menu-width: 240px;
     in property <length> menu-height: 0px;
+    // Keyboard nav state (MainWindow `context-nav-*`): `open-sub1`/
+    // `open-sub2` are the two popup levels (top->sub, sub->leaf), two-way
+    // bound so mouse hover and keyboard Right/Left share popup state;
+    // `sel-*` are the highlighted row indices per level.
+    in-out property <int> open-sub1: -1;
+    in-out property <int> open-sub2: -1;
+    in property <int> sel-top: -1;
+    in property <int> sel-sub: -1;
+    in property <int> sel-leaf: -1;
 
     callback item-activated(string);
     // Any press outside the panel (any button) or programmatic close.
@@ -470,6 +499,11 @@ export component ContextMenu inherits Rectangle {
         width: root.menu-width;
         height: root.menu-height;
         items: root.items;
+        open-sub <=> root.open-sub1;
+        open-sub2 <=> root.open-sub2;
+        key-sel: root.sel-top;
+        sel-sub: root.sel-sub;
+        sel-leaf: root.sel-leaf;
         item-activated(a) => {
             root.item-activated(a);
             root.dismissed();

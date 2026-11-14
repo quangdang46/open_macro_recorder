@@ -401,6 +401,9 @@ export component MainWindow inherits Window {
     // Row click — parent recomputes selection via command_list::click_selection.
     callback command-selection-changed(int, bool, bool);
     callback command-navigate-request(int, int, float);
+    // ListView incremental search — returns true when the text was
+    // printable/consumed (named keys must fall through).
+    callback command-type-ahead(string) -> bool;
     // Enter or double-click — open the edit dialog (EditSelected).
     callback command-activate(int);
     // Backspace — delete the selection (DeleteSelected).
@@ -426,6 +429,27 @@ export component MainWindow inherits Window {
     // Insert subtree carries insert_spec action ids — see
     // context_menu::is_edit_action for the routing rule.
     callback context-menu-action(string);
+
+    // ---- context menu keyboard navigation (WinForms ContextMenuStrip)
+    // State machine lives in Rust (`context_nav.rs`): `kb.key-pressed`
+    // forwards nav keys via `context-nav-key` while `context-menu-visible`
+    // is set; Rust reads the `context-menu-items` tree and writes back the
+    // `context-nav-*` selection/popup state. `context-nav-sub1`/`sub2` are
+    // the open popup row indices (top->sub, sub->leaf; -1 = none) and are
+    // two-way bound into the panels so mouse hover and keyboard share
+    // popup state, exactly like `menu-sub1`/`menu-sub2` for the menu bar.
+    in-out property <int> context-nav-sel-top: -1;
+    in-out property <int> context-nav-sel-sub: -1;
+    in-out property <int> context-nav-sel-leaf: -1;
+    in-out property <int> context-nav-sub1: -1;
+    in-out property <int> context-nav-sub2: -1;
+    // Navigation key press — codes match `menu_nav::NavKey::from_code`
+    // (0=Up 1=Down 2=Left 3=Right 4=Enter 5=Esc; Alt/F10 unused here).
+    callback context-nav-key(int);
+    // Context-menu incremental search — printable text while the menu
+    // is open (WinForms ContextMenuStrip type-ahead). Returns true when
+    // consumed so non-printable keys fall through.
+    callback context-nav-char(string) -> bool;
 
     // Which toolbar caret dropdown is open: 0 = RECORD specials, 1 = PLAY
     // specials, -1 = none (WinForms ToolStripDropDownButton state).
@@ -456,7 +480,8 @@ export component MainWindow inherits Window {
     callback menu-nav-key(int);
     // Menu/dropdown incremental search — printable text while a menu is
     // open or menu mode is active (WinForms MenuStrip type-ahead).
-    callback menu-nav-char(string);
+    // Returns true when consumed so non-printable keys fall through.
+    callback menu-nav-char(string) -> bool;
 
     // C# `ShortcutKeys` fallback for the three configured app hotkeys —
     // returns the menu action id ("" = no match). Args: key text +
@@ -498,13 +523,57 @@ export component MainWindow inherits Window {
                 root.menu-action(chord);
                 return accept;
             }
-            if (event.text == Key.Alt) {
+            // Alt/F10 belong to the menu bar only — while the context
+            // menu is open it owns the keyboard (WinForms ContextMenuStrip
+            // is modal-ish), so menu mode must not toggle underneath it.
+            if (!root.context-menu-visible && event.text == Key.Alt) {
                 root.menu-nav-key(6);
                 return accept;
             }
-            if (event.text == Key.F10) {
+            if (!root.context-menu-visible && event.text == Key.F10) {
                 root.menu-nav-key(7);
                 return accept;
+            }
+            // ContextMenuStrip keyboard navigation: while the right-click
+            // menu is open it owns Up/Down/Left/Right/Enter/Esc and
+            // type-ahead; the menu bar and command list stand down (the
+            // list's `menu-modal` prop covers its own bindings).
+            if (root.context-menu-visible) {
+                if (event.modifiers.control || event.modifiers.alt
+                    || event.modifiers.meta || event.modifiers.shift) {
+                    return reject;
+                }
+                if (event.text == Key.UpArrow) {
+                    root.context-nav-key(0);
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    root.context-nav-key(1);
+                    return accept;
+                }
+                if (event.text == Key.LeftArrow) {
+                    root.context-nav-key(2);
+                    return accept;
+                }
+                if (event.text == Key.RightArrow) {
+                    root.context-nav-key(3);
+                    return accept;
+                }
+                if (event.text == Key.Return) {
+                    root.context-nav-key(4);
+                    return accept;
+                }
+                if (event.text == Key.Escape) {
+                    root.context-nav-key(5);
+                    return accept;
+                }
+                // Type-ahead: printable text feeds the incremental-search
+                // buffer (WinForms ContextMenuStrip letter-jump). Rust
+                // rejects non-printable key text so specials fall through.
+                if (root.context-nav-char(event.text)) {
+                    return accept;
+                }
+                return reject;
             }
             if (root.menu-open-index < 0 && !root.menu-kb) {
                 return reject;
@@ -537,11 +606,11 @@ export component MainWindow inherits Window {
                 root.menu-nav-key(5);
                 return accept;
             }
-            // Type-ahead: any remaining printable text while a menu is
-            // open / menu mode is active feeds the incremental-search
-            // buffer (WinForms MenuStrip letter-jump).
-            if (event.text != "" && event.text != " ") {
-                root.menu-nav-char(event.text);
+            // Type-ahead: remaining text while a menu is open / menu
+            // mode is active feeds the incremental-search buffer
+            // (WinForms MenuStrip letter-jump). Rust rejects
+            // non-printable key text so specials fall through.
+            if (root.menu-nav-char(event.text)) {
                 return accept;
             }
             reject
@@ -901,7 +970,13 @@ export component MainWindow inherits Window {
                         height: parent.height - 10px;
                         rows: root.command-rows;
                         current-index <=> root.command-current-index;
-                        menu-modal: root.menu-open-index >= 0 || root.menu-kb;
+                        // While ANY menu/popup owns the keyboard (menu
+                        // strip dropdown, menu mode, or the right-click
+                        // context menu) the list's Enter/Backspace/
+                        // Escape/arrows bindings stand down — WinForms
+                        // menus are modal-ish while open.
+                        menu-modal: root.menu-open-index >= 0 || root.menu-kb
+                            || root.context-menu-visible;
                         selection-changed(i, c, s) => {
                             root.command-selection-changed(i, c, s);
                         }
@@ -923,6 +998,12 @@ export component MainWindow inherits Window {
                                 root.command-navigate-request(k, m, p);
                             }
                         }
+                        type-ahead(t) => {
+                            if (!root.context-menu-visible) {
+                                return root.command-type-ahead(t);
+                            }
+                            false
+                        }
                         context-menu-request(x, y) => {
                             // List-local -> body coords: 24px MenuStrip +
                             // palette rail 60px + the 4px/5px Margin inset
@@ -932,9 +1013,23 @@ export component MainWindow inherits Window {
                                 24px
                                 + (root.standard-toolbar-visible ? 39px : 0px)
                                 + 5px + y;
+                            // Fresh open: no keyboard highlight or open
+                            // popups (WinForms right-click shows none).
+                            root.context-nav-sel-top = -1;
+                            root.context-nav-sel-sub = -1;
+                            root.context-nav-sel-leaf = -1;
+                            root.context-nav-sub1 = -1;
+                            root.context-nav-sub2 = -1;
                             root.context-menu-visible = true;
                         }
-                        escape-request() => { root.context-menu-visible = false; }
+                        escape-request() => {
+                            root.context-nav-sel-top = -1;
+                            root.context-nav-sel-sub = -1;
+                            root.context-nav-sel-leaf = -1;
+                            root.context-nav-sub1 = -1;
+                            root.context-nav-sub2 = -1;
+                            root.context-menu-visible = false;
+                        }
                     }
                 }
             }
@@ -1055,8 +1150,20 @@ export component MainWindow inherits Window {
             menu-y: root.context-menu-y;
             menu-height: root.context-menu-height;
             menu-width: root.context-menu-width;
+            open-sub1 <=> root.context-nav-sub1;
+            open-sub2 <=> root.context-nav-sub2;
+            sel-top: root.context-nav-sel-top;
+            sel-sub: root.context-nav-sel-sub;
+            sel-leaf: root.context-nav-sel-leaf;
             item-activated(a) => { root.context-menu-action(a); }
-            dismissed => { root.context-menu-visible = false; }
+            dismissed => {
+                root.context-nav-sel-top = -1;
+                root.context-nav-sel-sub = -1;
+                root.context-nav-sel-leaf = -1;
+                root.context-nav-sub1 = -1;
+                root.context-nav-sub2 = -1;
+                root.context-menu-visible = false;
+            }
         }
     }
 

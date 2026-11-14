@@ -157,7 +157,9 @@ export component LauncherWindow inherits DialogWindow {
     callback key-toggle();
     // Incremental search (WinForms ListView type-ahead): printable chars
     // accumulate in the parent and jump-select the matching row.
-    callback type-ahead(string);
+    // Returns true when the text was consumed (printable); false lets
+    // KeyBindings/arrows through.
+    callback type-ahead(string) -> bool;
     // Keyboard nav scrolls the target row into view (WinForms ListView
     // EnsureVisible). Rust sets the row index; the Flickable recentres.
     in-out property <int> scroll-request: -1;
@@ -621,14 +623,13 @@ export component LauncherWindow inherits DialogWindow {
                 // ListView CheckBoxes=true: Space toggles the focused item.
                 KeyBinding { keys: @keys(Space); activated => { root.key-toggle(); } }
 
-                // Type-ahead: forward printable chars (WinForms ListView
-                // incremental search). Reject everything else so KeyBindings
-                // and dialog-level keys still work.
+                // Type-ahead: forward text to Rust, which accepts only
+                // printable chars (special keys arrive as PUA/control
+                // text and must fall through to the KeyBindings).
                 key-pressed(event) => {
                     if (!event.modifiers.control && !event.modifiers.alt
-                        && !event.modifiers.meta && event.text != ""
-                        && event.text != " " && event.text != "\n") {
-                        root.type-ahead(event.text);
+                        && !event.modifiers.meta
+                        && root.type-ahead(event.text)) {
                         return accept;
                     }
                     reject

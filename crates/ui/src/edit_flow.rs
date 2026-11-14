@@ -651,6 +651,9 @@ pub struct AppState {
     pending_messages: Arc<Mutex<VecDeque<String>>>,
     /// `_tmpXTimesPlayback` — restores `NumberOfPlaybacks` on finish.
     x_times_restore: Option<i32>,
+    /// ListView incremental-search buffer + last keystroke (type-ahead).
+    type_buf: String,
+    type_at: std::time::Instant,
 }
 
 impl Default for AppState {
@@ -715,6 +718,8 @@ impl AppState {
             play_then_record: false,
             x_times_restore: None,
             pending_messages,
+            type_buf: String::new(),
+            type_at: std::time::Instant::now() - std::time::Duration::from_secs(60),
         }
     }
 
@@ -843,6 +848,57 @@ impl AppState {
         self.selection = vec![target];
         self.selection_anchor = Some(target);
         self.current = Some(target);
+    }
+
+    /// `listCommands` ListView incremental search (type-ahead): printable
+    /// chars build a prefix buffer (1s reset; a repeated final char
+    /// restarts so "mmm" cycles M-commands). Each keystroke moves
+    /// focus+selection to the next row — wrapping, searched after the
+    /// current item — whose CommandName starts with the buffer,
+    /// case-insensitively. Returns true when the key text was printable.
+    pub fn type_ahead(&mut self, text: &str) -> bool {
+        let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
+        if chars.is_empty() {
+            return false;
+        }
+        let len = self.collection.len();
+        if len == 0 {
+            return true;
+        }
+        if self.type_at.elapsed() > std::time::Duration::from_millis(1000) {
+            self.type_buf.clear();
+        }
+        self.type_at = std::time::Instant::now();
+        for c in chars {
+            let lc = c.to_ascii_lowercase();
+            // A run of the same char restarts the search so repeats
+            // cycle through matches ("ddd" -> next D* row each time).
+            if self.type_buf.chars().all(|b| b == lc) {
+                self.type_buf.clear();
+            }
+            self.type_buf.push(lc);
+        }
+        let needle = self.type_buf.clone();
+        let cur = self
+            .current
+            .or_else(|| self.selection.first().copied())
+            .unwrap_or(0);
+        for off in 1..=len {
+            let i = (cur + off) % len;
+            let name = self.collection.get(i).map(|c| {
+                c.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .command_name()
+                    .to_lowercase()
+            });
+            if name.is_some_and(|n| n.starts_with(&needle)) {
+                self.selection = vec![i];
+                self.selection_anchor = Some(i);
+                self.current = Some(i);
+                return true;
+            }
+        }
+        true
     }
 
     /// `command-current-index` — the focused row (Enter/Backspace target).
@@ -3351,6 +3407,42 @@ mod tests {
         let mut empty = AppState::new();
         empty.navigate_key(1, 0, 3.0);
         assert_eq!(empty.current_index(), None);
+    }
+
+    #[test]
+    fn type_ahead_jumps_to_matching_command_name() {
+        fn fixture() -> AppState {
+            state_with_commands(&[
+                "DELAY : 1",       // 0
+                "PASTE",           // 1
+                "DELAY : 2",       // 2
+                "CLEAR CLIPBOARD", // 3
+            ])
+        }
+        // 'p' -> PASTE at index 1.
+        let mut s = fixture();
+        assert!(s.type_ahead("p"));
+        assert_eq!(s.current_index(), Some(1));
+        assert_eq!(s.selection(), &[1]);
+        // 'c' -> CLEAR CLIPBOARD at index 3.
+        let mut s = fixture();
+        assert!(s.type_ahead("c"));
+        assert_eq!(s.current_index(), Some(3));
+        // 'd' -> first DELAY after the start (index 2); a repeated 'd'
+        // restarts the buffer and wraps to index 0 (cycling).
+        let mut s = fixture();
+        assert!(s.type_ahead("d"));
+        assert_eq!(s.current_index(), Some(2));
+        assert!(s.type_ahead("d"));
+        assert_eq!(s.current_index(), Some(0));
+        // Printable-but-unmatched still consumes the key.
+        let mut s = fixture();
+        assert!(s.type_ahead("z"));
+        assert_eq!(s.current_index(), None);
+        // Named-key text (PUA) is not printable -> rejected, no move.
+        let mut s = fixture();
+        assert!(!s.type_ahead("\u{f700}"));
+        assert_eq!(s.current_index(), None);
     }
 
     // ---------- misc outcomes ----------

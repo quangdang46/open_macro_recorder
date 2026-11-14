@@ -108,6 +108,7 @@ include!(concat!(env!("OUT_DIR"), "/launcher_settings.rs"));
 pub mod chrome_monitor;
 pub mod command_list;
 pub mod context_menu;
+pub mod context_nav;
 pub mod dialog_shell;
 pub mod dialogs_edit1;
 pub mod dialogs_edit2;
