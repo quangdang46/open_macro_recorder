@@ -118,19 +118,27 @@ export component RecordStrip inherits Window {
         }
     }
 
-    // toolStripSeparator1 — 6px slot, 1px centred line. The professional
-    // renderer insets the line vertically: reference_recordform.png shows it
-    // spanning y5-24 (20px), not the full 31px strip height.
+    // toolStripSeparator1 — 6px slot. ToolStripProfessionalRenderer draws
+    // separators two-tone (SeparatorDark then SeparatorLight, 1px apart):
+    // reference_recordform.png shows #b9b9b9 at slot offset 2 and #ffffff at
+    // offset 3 (abs x125-126), both inset y5-24 (20px), not full height.
     sep := Rectangle {
         x: 123px;
         width: 6px;
         height: parent.height;
         Rectangle {
-            x: (parent.width - 1px) / 2;
+            x: 2px;
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #a0a0a0;
+            background: #b9b9b9;
+        }
+        Rectangle {
+            x: 3px;
+            y: 5px;
+            width: 1px;
+            height: 20px;
+            background: #ffffff;
         }
     }
 

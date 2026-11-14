@@ -128,17 +128,27 @@ export component PlaybackStrip inherits Window {
         }
     }
 
-    // toolStripSeparator1 — 6px slot, 1px centred line.
+    // toolStripSeparator1 — 6px slot, two-tone like the record strip's:
+    // ToolStripProfessionalRenderer draws SeparatorDark + SeparatorLight
+    // 1px apart (reference_recordform.png: #b9b9b9 at offset 2, #ffffff at
+    // offset 3), both inset y5-24 — not the full 31px strip height.
     sep-1 := Rectangle {
         x: 35px;
         width: 6px;
         height: parent.height;
         Rectangle {
-            x: (parent.width - 1px) / 2;
+            x: 2px;
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #a0a0a0;
+            background: #b9b9b9;
+        }
+        Rectangle {
+            x: 3px;
+            y: 5px;
+            width: 1px;
+            height: 20px;
+            background: #ffffff;
         }
     }
 
@@ -176,12 +186,20 @@ export component PlaybackStrip inherits Window {
         x: 79px;
         width: 6px;
         height: parent.height;
+        // Same two-tone separator as sep-1.
         Rectangle {
-            x: (parent.width - 1px) / 2;
+            x: 2px;
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #a0a0a0;
+            background: #b9b9b9;
+        }
+        Rectangle {
+            x: 3px;
+            y: 5px;
+            width: 1px;
+            height: 20px;
+            background: #ffffff;
         }
     }
 
@@ -219,12 +237,20 @@ export component PlaybackStrip inherits Window {
         x: 123px;
         width: 6px;
         height: parent.height;
+        // Same two-tone separator as sep-1.
         Rectangle {
-            x: (parent.width - 1px) / 2;
+            x: 2px;
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #a0a0a0;
+            background: #b9b9b9;
+        }
+        Rectangle {
+            x: 3px;
+            y: 5px;
+            width: 1px;
+            height: 20px;
+            background: #ffffff;
         }
     }
 
@@ -252,12 +278,20 @@ export component PlaybackStrip inherits Window {
         x: 239px;
         width: 6px;
         height: parent.height;
+        // Same two-tone separator as sep-1.
         Rectangle {
-            x: (parent.width - 1px) / 2;
+            x: 2px;
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #a0a0a0;
+            background: #b9b9b9;
+        }
+        Rectangle {
+            x: 3px;
+            y: 5px;
+            width: 1px;
+            height: 20px;
+            background: #ffffff;
         }
     }
 
@@ -281,12 +315,20 @@ export component PlaybackStrip inherits Window {
         x: 258px + status-label.width;
         width: 6px;
         height: parent.height;
+        // Same two-tone separator as sep-1.
         Rectangle {
-            x: (parent.width - 1px) / 2;
+            x: 2px;
             y: 5px;
             width: 1px;
             height: 20px;
-            background: #a0a0a0;
+            background: #b9b9b9;
+        }
+        Rectangle {
+            x: 3px;
+            y: 5px;
+            width: 1px;
+            height: 20px;
+            background: #ffffff;
         }
     }
 
