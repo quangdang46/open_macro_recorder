@@ -307,6 +307,9 @@ export component LauncherWindow inherits DialogWindow {
                 (-flick.content-y / listview.max-scroll) * listview.thumb-range;
             private property <length> drag-start-y: 0px;
             private property <length> drag-start-scroll: 0px;
+            // lstHotKeys never sets ScrollBars -> WinForms default Both:
+            // the bar is always rendered, disabled when content fits.
+            private property <bool> scroll-enabled: listview.content-h > listview.view-h;
 
             // ---- header: "Hotkey" 120 + "Macro" 270, click-sort ------------
             header := Rectangle {
@@ -479,7 +482,7 @@ export component LauncherWindow inherits DialogWindow {
 
             // ---- vertical scrollbar (same pattern as command_list) ---------
             // Win32 scrollbar: arrow buttons + draggable thumb + track paging.
-            if listview.content-h > listview.view-h : scroll-track := Rectangle {
+            scroll-track := Rectangle {
                 x: listview.list-w;
                 y: listview.header-h;
                 width: listview.scroll-w;
@@ -492,7 +495,7 @@ export component LauncherWindow inherits DialogWindow {
                     width: parent.width;
                     height: max(listview.thumb-y, 0px);
                     pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down) {
+                        if (ev.kind == PointerEventKind.down && listview.scroll-enabled) {
                             flick.content-y = min(
                                 flick.content-y + (listview.view-h - listview.row-h), 0px);
                         }
@@ -505,7 +508,7 @@ export component LauncherWindow inherits DialogWindow {
                     height: max(listview.view-h - listview.arrow-h * 2
                                 - listview.thumb-y - listview.thumb-h, 0px);
                     pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down) {
+                        if (ev.kind == PointerEventKind.down && listview.scroll-enabled) {
                             flick.content-y = max(
                                 flick.content-y - (listview.view-h - listview.row-h),
                                 -listview.max-scroll);
@@ -520,14 +523,16 @@ export component LauncherWindow inherits DialogWindow {
                     y: listview.thumb-y + listview.arrow-h;
                     border-radius: 2px;
                     border-width: 1px;
-                    border-color: #c5c5c5;
-                    background: thumb-ta.pressed || thumb-ta.has-hover
+                    border-color: listview.scroll-enabled ? #c5c5c5 : #dcdcdc;
+                    background: !listview.scroll-enabled ? #e4e4e4
+                        : thumb-ta.pressed || thumb-ta.has-hover
                         ? #b8b8b8 : #d4d4d4;
 
                     thumb-ta := TouchArea {
                         width: 100%;
                         height: 100%;
                         pointer-event(ev) => {
+                            if (!listview.scroll-enabled) { return; }
                             if (ev.kind == PointerEventKind.down) {
                                 listview.drag-start-y = thumb-ta.mouse-y;
                                 listview.drag-start-scroll = -flick.content-y;
@@ -550,20 +555,22 @@ export component LauncherWindow inherits DialogWindow {
                     y: 0px;
                     width: parent.width;
                     height: listview.arrow-h;
-                    background: up-ta.has-hover ? #dcdcdc : #f0f0f0;
+                    background: listview.scroll-enabled && up-ta.has-hover ? #dcdcdc : #f0f0f0;
 
                     Text {
                         width: 100%;
                         height: 100%;
                         text: "▲";
-                        color: #404040;
+                        color: listview.scroll-enabled ? #404040 : #a0a0a0;
                         font-size: 8px;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
                     up-ta := TouchArea {
                         clicked => {
-                            flick.content-y = min(flick.content-y + listview.row-h, 0px);
+                            if (listview.scroll-enabled) {
+                                flick.content-y = min(flick.content-y + listview.row-h, 0px);
+                            }
                         }
                     }
                 }
@@ -572,21 +579,23 @@ export component LauncherWindow inherits DialogWindow {
                     y: parent.height - listview.arrow-h;
                     width: parent.width;
                     height: listview.arrow-h;
-                    background: down-ta.has-hover ? #dcdcdc : #f0f0f0;
+                    background: listview.scroll-enabled && down-ta.has-hover ? #dcdcdc : #f0f0f0;
 
                     Text {
                         width: 100%;
                         height: 100%;
                         text: "▼";
-                        color: #404040;
+                        color: listview.scroll-enabled ? #404040 : #a0a0a0;
                         font-size: 8px;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
                     down-ta := TouchArea {
                         clicked => {
-                            flick.content-y = max(flick.content-y - listview.row-h,
-                                                  -listview.max-scroll);
+                            if (listview.scroll-enabled) {
+                                flick.content-y = max(flick.content-y - listview.row-h,
+                                                      -listview.max-scroll);
+                            }
                         }
                     }
                 }
