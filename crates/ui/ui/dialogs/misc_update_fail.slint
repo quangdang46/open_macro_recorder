@@ -103,7 +103,8 @@ export component UpdateFailForm inherits DialogWindow {
             x: 6px;
             y: 22px;
             text: "Username:";
-            color: root.choice == 2 ? #000000 : #6D6D6D;
+            // WinForms Label.Enabled=false has no visual effect — stays black.
+            color: #000000;
         }
         DlgEdit {
             x: 70px;
@@ -117,7 +118,8 @@ export component UpdateFailForm inherits DialogWindow {
             x: 6px;
             y: 49px;
             text: "Serial:";
-            color: root.choice == 2 ? #000000 : #6D6D6D;
+            // WinForms Label.Enabled=false has no visual effect — stays black.
+            color: #000000;
         }
         DlgEdit {
             x: 70px;

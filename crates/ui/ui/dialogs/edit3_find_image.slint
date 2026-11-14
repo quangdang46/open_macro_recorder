@@ -143,7 +143,8 @@ export component EditFindImageForm inherits EditDialogBase {
         x: 12px;
         y: 277px;
         text: "Top:";
-        color: root.specific-region ? #000000 : #6d6d6d;
+        // WinForms Label.Enabled=false has no visual effect — stays black.
+        color: #000000;
     }
     left-edit := WinSpinInt {
         x: 44px;
@@ -158,7 +159,8 @@ export component EditFindImageForm inherits EditDialogBase {
         x: 89px;
         y: 277px;
         text: "Left:";
-        color: root.specific-region ? #000000 : #6d6d6d;
+        // WinForms Label.Enabled=false has no visual effect — stays black.
+        color: #000000;
     }
     top-edit := WinSpinInt {
         x: 120px;
@@ -173,7 +175,8 @@ export component EditFindImageForm inherits EditDialogBase {
         x: 165px;
         y: 277px;
         text: "Width:";
-        color: root.specific-region ? #000000 : #6d6d6d;
+        // WinForms Label.Enabled=false has no visual effect — stays black.
+        color: #000000;
     }
     w-edit := WinSpinInt {
         x: 206px;
@@ -188,7 +191,8 @@ export component EditFindImageForm inherits EditDialogBase {
         x: 251px;
         y: 277px;
         text: "Height:";
-        color: root.specific-region ? #000000 : #6d6d6d;
+        // WinForms Label.Enabled=false has no visual effect — stays black.
+        color: #000000;
     }
     h-edit := WinSpinInt {
         x: 296px;

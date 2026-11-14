@@ -129,7 +129,8 @@ export component WelcomeForm inherits DialogWindow {
         x: 197px;
         y: 12px;
         text: "Or open a recent macro:";
-        color: root.has-recent ? #000000 : #6D6D6D;
+        // WinForms Label.Enabled=false has no visual effect — stays black.
+        color: #000000;
     }
 
     // listRecent ListBox at (200,28,174x56), Anchor=15 (all sides):

@@ -242,7 +242,8 @@ export component EditMouseForm inherits EditDialogBase {
         x: 12px;
         y: 305px;
         text: "Wheel:";
-        color: root.is-wheel-event ? #000000 : #6D6D6D;
+        // WinForms Label.Enabled=false has no visual effect — stays black.
+        color: #000000;
     }
     wheel-edit := WinSpinInt {
         x: 79px;

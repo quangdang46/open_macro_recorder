@@ -64,7 +64,8 @@ export component EditWaitForUserForm inherits EditDialogBase {
             x: 22px;
             y: 86px;
             text: "Keyboard shortcut to wait for:";
-            color: root.wait-index == 1 ? #000000 : #6D6D6D;
+            // WinForms Label.Enabled=false has no visual effect — stays black.
+            color: #000000;
         }
 
         // hkWait HotkeyControl @173,83 160x20 (Text "None" default)

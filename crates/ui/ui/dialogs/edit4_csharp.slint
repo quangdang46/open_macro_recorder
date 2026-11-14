@@ -87,6 +87,9 @@ export component EditCSharpForm inherits DialogWindow {
         width: parent.width - 42px;
         height: parent.height - 173px;
         single-line: false;
+        // EditCSharpForm sets ScrollBars.Vertical — the only multiline
+        // editor in the app that draws a scrollbar.
+        show-scrollbar: true;
         text <=> root.code;
     }
 

@@ -114,7 +114,8 @@ export component EditIfPixelFoundForm inherits EditDialogBase {
             x: 6px;
             y: 16px;
             text: "Top:";
-            color: root.search-rect ? #000000 : #6d6d6d;
+            // WinForms Label.Enabled=false has no visual effect — stays black.
+            color: #000000;
         }
         top-edit := WinSpinInt {
             x: 55px;
@@ -129,7 +130,8 @@ export component EditIfPixelFoundForm inherits EditDialogBase {
             x: 113px;
             y: 16px;
             text: "Left:";
-            color: root.search-rect ? #000000 : #6d6d6d;
+            // WinForms Label.Enabled=false has no visual effect — stays black.
+            color: #000000;
         }
         left-edit := WinSpinInt {
             x: 154px;
@@ -144,7 +146,8 @@ export component EditIfPixelFoundForm inherits EditDialogBase {
             x: 6px;
             y: 42px;
             text: "Bottom:";
-            color: root.search-rect ? #000000 : #6d6d6d;
+            // WinForms Label.Enabled=false has no visual effect — stays black.
+            color: #000000;
         }
         bottom-edit := WinSpinInt {
             x: 55px;
@@ -159,7 +162,8 @@ export component EditIfPixelFoundForm inherits EditDialogBase {
             x: 113px;
             y: 42px;
             text: "Right:";
-            color: root.search-rect ? #000000 : #6d6d6d;
+            // WinForms Label.Enabled=false has no visual effect — stays black.
+            color: #000000;
         }
         right-edit := WinSpinInt {
             x: 154px;

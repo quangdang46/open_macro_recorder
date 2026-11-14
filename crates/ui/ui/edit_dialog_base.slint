@@ -206,6 +206,11 @@ export component DlgEdit inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> read-only: false;
     in property <bool> single-line: true;
+    // WinForms TextBox.ScrollBars: `None` (the default) draws no scrollbar
+    // even when multiline text overflows; `Vertical` always draws one.
+    // Only EditCSharpForm sets ScrollBars.Vertical — every other multiline
+    // editor leaves the default None.
+    in property <bool> show-scrollbar: false;
     in property <InputType> input-type: InputType.text;
     in property <color> text-color: #000000;
     // Mirrors the inner TextInput's has-focus so dialogs can tell whether
@@ -225,12 +230,16 @@ export component DlgEdit inherits Rectangle {
     // engine as TextInput, so `probe.height` is the full content height.
     probe := Text {
         visible: false;
-        width: parent.width - 21px;
+        width: parent.width - root.text-inset;
         text: root.text;
         font-size: 11px;
         wrap: TextWrap.word-wrap;
     }
 
+    // Right-side text inset: 21px reserves the 15px scrollbar gutter plus
+    // padding only when a vertical scrollbar is actually drawn.
+    private property <length> text-inset:
+        (!root.single-line && root.show-scrollbar) ? 21px : 6px;
     private property <length> scroll-pos: 0px;
     private property <bool> sb-drag: false;
     private property <length> sb-grab: 0px;
@@ -240,7 +249,7 @@ export component DlgEdit inherits Rectangle {
         y: root.single-line ? 0px
             : -Math.min(root.scroll-pos,
                 Math.max(0px, probe.height - (parent.height - 2px)));
-        width: parent.width - (root.single-line ? 6px : 21px);
+        width: parent.width - root.text-inset;
         height: root.single-line
             ? parent.height
             : Math.max(parent.height, probe.height);
@@ -258,11 +267,11 @@ export component DlgEdit inherits Rectangle {
         selection-foreground-color: #ffffff;
     }
 
-    // Vertical scrollbar — WinForms ScrollBars.Vertical: always drawn
-    // for multiline, inert when content fits. `view` is the track
-    // viewport height (scrollbar rect height); `max-scroll` is the
-    // wrapped content overflow measured by the invisible probe.
-    if !root.single-line : sb := Rectangle {
+    // Vertical scrollbar — WinForms ScrollBars.Vertical: drawn only when
+    // `show-scrollbar` is set (ScrollBars.None, the default, draws none even
+    // when content overflows). `view` is the track viewport height;
+    // `max-scroll` is the wrapped content overflow measured by the probe.
+    if !root.single-line && root.show-scrollbar : sb := Rectangle {
         x: parent.width - 16px;
         y: 1px;
         width: 15px;

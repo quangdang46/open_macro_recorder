@@ -420,19 +420,22 @@ export component SettingsForm inherits DialogWindow {
                 x: 116px;
                 y: 51px;
                 text: "Slow";
-                color: root.playback-ignore-timeouts ? #6D6D6D : #000000;
+                // WinForms Label.Enabled=false has no visual effect — stays black.
+                color: #000000;
             }
             Text {
                 x: 176px;
                 y: 51px;
                 text: "Normal";
-                color: root.playback-ignore-timeouts ? #6D6D6D : #000000;
+                // WinForms Label.Enabled=false has no visual effect — stays black.
+                color: #000000;
             }
             Text {
                 x: 248px;
                 y: 51px;
                 text: "Fast";
-                color: root.playback-ignore-timeouts ? #6D6D6D : #000000;
+                // WinForms Label.Enabled=false has no visual effect — stays black.
+                color: #000000;
             }
             WinCheckBox {
                 x: 65px;

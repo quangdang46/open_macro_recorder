@@ -138,7 +138,8 @@ export component ScheduleForm inherits DialogWindow {
             x: 100px;
             y: 113px;
             text: "hr";
-            color: root.frequency == 4 ? #000000 : #6D6D6D;
+            // WinForms Label.Enabled=false has no visual effect — stays black.
+            color: #000000;
         }
         WinSpinInt {
             x: 119px;
@@ -153,7 +154,8 @@ export component ScheduleForm inherits DialogWindow {
             x: 158px;
             y: 113px;
             text: "min";
-            color: root.frequency == 4 ? #000000 : #6D6D6D;
+            // WinForms Label.Enabled=false has no visual effect — stays black.
+            color: #000000;
         }
     }
 

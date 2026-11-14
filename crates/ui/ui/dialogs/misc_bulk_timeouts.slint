@@ -29,14 +29,15 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
     callback cancel();
 
     // label1 at (12,9) — 2-line caption.
-    // C# sets DialogResult on btnOk/btnCancel but NO AcceptButton and
-    // NO CancelButton, so Enter and Esc are both no-ops in WinForms —
-    // the key scope deliberately binds neither.
+    // BulkEditTimeoutsForm sets AcceptButton=btnOk and CancelButton=btnCancel
+    // (BulkEditTimeoutsForm.cs:151,154), so Enter commits and Esc cancels.
     dlg-keys := DialogKeyScope {
         x: 0px;
         y: 0px;
         width: 100%;
         height: parent.height;
+        ok => { root.ok(); }
+        cancel => { root.cancel(); }
     Text {
         x: 12px;
         y: 9px;
