@@ -32,9 +32,10 @@ export struct PaletteEntry {
 
 export component PaletteRail inherits Rectangle {
     // toolStrip2 Size.Width=60 is a DESIGN-pixel value; MainForm is the
-    // only form with AutoScaleDimensions 9x20 (~0.667 runtime scale), so
-    // the reference rail measures ~40px (separator pixel at x40).
-    width: 40px;
+    // only form with AutoScaleDimensions 9x20. The live Wine reference
+    // (892x698 window = 1476x1172 client * ~0.60 scale) puts the rail
+    // separator at x35, i.e. a ~36px rail — 60*0.6, not 60*0.667.
+    width: 36px;
     // height is set by the parent layout (rail fills the window height).
     // ToolStripProfessionalRenderer gradient on a vertical strip runs
     // left-to-right, darkening toward the list edge — measured on the
@@ -186,8 +187,8 @@ export component PalettePopup inherits Rectangle {
     callback insert-command(string);
     callback dismiss();
 
-    // Anchors to the rail's right edge — the autoscaled rail is ~40px.
-    x: 40px;
+    // Anchors to the rail's right edge — the autoscaled rail is ~36px.
+    x: 36px;
     y: rail-y;
     width: entry.menu-width * 1px;
     height: entry.menu-height * 1px;
