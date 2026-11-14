@@ -148,8 +148,8 @@ export component ContextMenuLeafPanel inherits Rectangle {
                 Text {
                     x: 34px;
                     y: (parent.height - 12px) / 2;
-                    width: parent.width - 34px - 12px
-                        - (item.shortcut != "" ? 72px : 0px);
+                    width: parent.width - 34px - 14px
+                        - (item.shortcut != "" ? 100px : 0px);
                     text: item.label;
                     // WinForms dropdown highlight: white on #316ac5.
                     color: lit ? #ffffff
@@ -158,7 +158,7 @@ export component ContextMenuLeafPanel inherits Rectangle {
                     overflow: elide;
                 }
                 if item.shortcut != "" : Text {
-                    x: parent.width - 20px - self.width;
+                    x: parent.width - 12px - self.width;
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
                     color: lit ? #ffffff
@@ -261,9 +261,9 @@ export component ContextMenuSubPanel inherits Rectangle {
                 Text {
                     x: 34px;
                     y: (parent.height - 12px) / 2;
-                    width: parent.width - 34px - 12px
-                        - (item.shortcut != "" ? 72px : 0px)
-                        - (has-popup ? 20px : 0px);
+                    width: parent.width - 34px - 14px
+                        - (item.shortcut != "" ? 100px : 0px)
+                        - (has-popup ? 16px : 0px);
                     text: item.label;
                     color: lit ? #ffffff
                         : (item.enabled ? #000000 : #6d6d6d);
@@ -271,8 +271,8 @@ export component ContextMenuSubPanel inherits Rectangle {
                     overflow: elide;
                 }
                 if item.shortcut != "" : Text {
-                    x: parent.width - 20px - self.width
-                        - (has-popup ? 18px : 0px);
+                    x: parent.width - 12px - self.width
+                        - (has-popup ? 14px : 0px);
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
                     color: lit ? #ffffff
@@ -280,7 +280,7 @@ export component ContextMenuSubPanel inherits Rectangle {
                     font-size: 11px;
                 }
                 if has-popup : Text {
-                    x: parent.width - 16px;
+                    x: parent.width - 14px;
                     y: (parent.height - 9px) / 2;
                     text: "►";
                     color: lit ? #ffffff
@@ -420,9 +420,9 @@ export component ContextMenuPanel inherits Rectangle {
                 Text {
                     x: 34px;
                     y: (parent.height - 12px) / 2;
-                    width: parent.width - 34px - 12px
-                        - (item.shortcut != "" ? 72px : 0px)
-                        - (has-popup ? 20px : 0px);
+                    width: parent.width - 34px - 14px
+                        - (item.shortcut != "" ? 100px : 0px)
+                        - (has-popup ? 16px : 0px);
                     text: item.label;
                     color: lit ? #ffffff
                         : (item.enabled ? #000000 : #6d6d6d);
@@ -430,8 +430,8 @@ export component ContextMenuPanel inherits Rectangle {
                     overflow: elide;
                 }
                 if item.shortcut != "" : Text {
-                    x: parent.width - 20px - self.width
-                        - (has-popup ? 18px : 0px);
+                    x: parent.width - 12px - self.width
+                        - (has-popup ? 14px : 0px);
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
                     color: lit ? #ffffff
@@ -439,7 +439,7 @@ export component ContextMenuPanel inherits Rectangle {
                     font-size: 11px;
                 }
                 if has-popup : Text {
-                    x: parent.width - 16px;
+                    x: parent.width - 14px;
                     y: (parent.height - 9px) / 2;
                     text: "►";
                     color: lit ? #ffffff

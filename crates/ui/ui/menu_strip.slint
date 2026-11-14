@@ -361,9 +361,9 @@ export component MenuMidPanel inherits Rectangle {
             // (WinForms ToolStripDropDown behaviour).
             if !item.sep && item.children.length > 0 && root.open-sub == i
                 : MenuLeafPanel {
-                property <bool> flip: root.abs-left + root.width
+                property <bool> flip: root.abs-left + root.width - 1px
                     + item.sub-w * 1px > root.vp-w;
-                x: flip ? 1px - item.sub-w * 1px : root.width;
+                x: flip ? 1px - item.sub-w * 1px : root.width - 1px;
                 y: 0px;
                 width: item.sub-w * 1px;
                 height: item.sub-h * 1px;
@@ -625,14 +625,14 @@ export component MenuDropPanel inherits Rectangle {
             // edge (WinForms ToolStripDropDown behaviour).
             if !item.sep && item.children.length > 0 && root.open-sub == i
                 : MenuMidPanel {
-                property <bool> flip: root.x + root.width
+                property <bool> flip: root.x + root.width - 1px
                     + item.sub-w * 1px > root.vp-w;
-                x: flip ? 1px - item.sub-w * 1px : root.width;
+                x: flip ? 1px - item.sub-w * 1px : root.width - 1px;
                 y: 0px;
                 width: item.sub-w * 1px;
                 height: item.sub-h * 1px;
                 items: item.children;
-                abs-left: root.x + (flip ? 1px - item.sub-w * 1px : root.width);
+                abs-left: root.x + (flip ? 1px - item.sub-w * 1px : root.width - 1px);
                 vp-w: root.vp-w;
                 open-sub <=> root.open-sub2;
                 key-sel: root.sel-mid;
@@ -642,9 +642,9 @@ export component MenuDropPanel inherits Rectangle {
             // File > Recent — dynamic paths, concrete panel. Same
             // right-edge flip as the submenu popups.
             if item.recent && root.open-sub == i : MenuRecentPanel {
-                property <bool> flip: root.x + root.width + root.recent-width
+                property <bool> flip: root.x + root.width - 1px + root.recent-width
                     > root.vp-w;
-                x: flip ? 1px - root.recent-width : root.width;
+                x: flip ? 1px - root.recent-width : root.width - 1px;
                 y: 0px;
                 width: root.recent-width;
                 height: root.recent-files.length * 30px + 38px;
