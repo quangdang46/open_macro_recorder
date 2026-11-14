@@ -1021,10 +1021,10 @@ export component MainWindow inherits Window {
                         }
                         context-menu-request(x, y) => {
                             // List-local -> body coords: 24px MenuStrip +
-                            // palette rail 36px (60 design * 0.6
+                            // palette rail 41px (60 design * ~0.68
                             // AutoScale) + the 4px/5px Margin inset
                             // (Margin is not autoscaled) + toolbar 34px.
-                            root.context-menu-x = 40px + x;
+                            root.context-menu-x = 45px + x;
                             root.context-menu-y =
                                 24px
                                 + (root.standard-toolbar-visible ? 34px : 0px)

@@ -33,9 +33,9 @@ export struct PaletteEntry {
 export component PaletteRail inherits Rectangle {
     // toolStrip2 Size.Width=60 is a DESIGN-pixel value; MainForm is the
     // only form with AutoScaleDimensions 9x20. The live Wine reference
-    // (892x698 window = 1476x1172 client * ~0.60 scale) puts the rail
-    // separator at x35, i.e. a ~36px rail — 60*0.6, not 60*0.667.
-    width: 36px;
+    // (892x698 window = 1476x1172 client) puts the rail/list boundary
+    // line at x40 -> a ~41px rail (60 * ~0.68 scale).
+    width: 41px;
     // height is set by the parent layout (rail fills the window height).
     // ToolStripProfessionalRenderer gradient on a vertical strip runs
     // left-to-right, darkening toward the list edge — measured on the
@@ -64,9 +64,15 @@ export component PaletteRail inherits Rectangle {
 
     // Clipped entry column — the C# Flow-layout ToolStrip shows only
     // what fits and clips the rest (no scroll, no overflow chevron).
+    // y:5px — the reference's toolStrip2 items are inset ~5px below the
+    // strip top (ToolStrip internal top padding / item margin), so the
+    // first icon and the right-edge rule align with the list header's
+    // top border (reference y95 vs strip top y90). The rail background
+    // still fills the whole strip.
     col := Rectangle {
+        y: 5px;
         width: 100%;
-        height: 100%;
+        height: parent.height - 5px;
         clip: true;
 
         // y:0px required — Slint auto-centers height-set elements lacking
@@ -137,7 +143,9 @@ export component PaletteRail inherits Rectangle {
                         clicked => {
                             if (entry.kind == 2) {
                                 root.open-index = i;
-                                root.open-y = palette-row.y;
+                                // +5px: col is inset 5px below the rail
+                                // top, so the row's rail-local y includes it.
+                                root.open-y = palette-row.y + 5px;
                             } else {
                                 root.insert-command(entry.action);
                             }
@@ -152,10 +160,13 @@ export component PaletteRail inherits Rectangle {
     // measures a 1px neutral-gray (164,164,164) = #a4a4a4 rule at the
     // rail/list boundary for the full list height. (The bluish #828790
     // in the older 2011 website shot is a different theme.)
+    // y:5px/height-5px: the reference's rule starts at the list header top
+    // border (y95), not at the strip top (y90) — same inset as `col`.
     Rectangle {
         x: parent.width - 1px;
+        y: 5px;
         width: 1px;
-        height: parent.height;
+        height: parent.height - 5px;
         background: #a4a4a4;
     }
 
@@ -187,8 +198,8 @@ export component PalettePopup inherits Rectangle {
     callback insert-command(string);
     callback dismiss();
 
-    // Anchors to the rail's right edge — the autoscaled rail is ~36px.
-    x: 36px;
+    // Anchors to the rail's right edge — the autoscaled rail is ~41px.
+    x: 41px;
     y: rail-y;
     width: entry.menu-width * 1px;
     height: entry.menu-height * 1px;
