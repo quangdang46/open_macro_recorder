@@ -50,6 +50,80 @@ export component GroupBoxPanel inherits Rectangle {
     }
 }
 
+/// WinForms `DrawFocusRect` approximation: a 1px dotted border drawn just
+/// inside the control bounds in the window text colour (black here).
+/// WinForms uses ~2px dash / ~2px gap dots; Slint borders are solid only,
+/// so the dashes are built from small rectangles. Place it as the last
+/// child of a focusable control, bound `visible:` to the scope's
+/// `has-focus` so it draws above the control face but below popups.
+export component WinFocusRect inherits Rectangle {
+    in property <color> line-color: #000000;
+    // WinForms draws the focus rectangle ~1px inside the control bounds.
+    in property <length> inset: 1px;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    dashes := Rectangle {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+
+        // 2px dash + 2px gap period, matching DrawFocusRect's dot spacing.
+        // `parent` here is this component's own bounds.
+        for i in Math.max(1, Math.round((parent.width - root.inset * 2) / 4px)) : Rectangle {
+            x: root.inset + i * 4px;
+            y: root.inset;
+            width: 2px;
+            height: 1px;
+            background: root.line-color;
+            // Matching dash on the bottom edge.
+            Rectangle {
+                x: 0px;
+                y: parent.height - root.inset * 2 - 1px;
+                width: 100%;
+                height: 1px;
+                background: root.line-color;
+            }
+        }
+        for i in Math.max(1, Math.round((parent.height - root.inset * 2) / 4px)) : Rectangle {
+            x: root.inset;
+            y: root.inset + i * 4px;
+            width: 1px;
+            height: 2px;
+            background: root.line-color;
+            // Matching dash on the right edge.
+            Rectangle {
+                x: parent.width - root.inset * 2 - 1px;
+                y: 0px;
+                width: 1px;
+                height: 100%;
+                background: root.line-color;
+            }
+        }
+    }
+}
+
+/// FocusScope for WinForms button-style controls (Button, CheckBox,
+/// RadioButton, LinkLabel): Space performs the same action as a mouse
+/// click (`space-pressed`); every other key is rejected so the dialog's
+/// DialogKeyScope still sees Enter/Escape. Keyboard focus and Tab
+/// traversal come from FocusScope itself — bind `enabled` to the
+/// control's and show `WinFocusRect` on `has-focus`.
+export component WinKeyScope inherits FocusScope {
+    /// WinForms: Space on a focused Button/CheckBox/RadioButton/LinkLabel
+    /// performs the control's click action.
+    callback space-pressed();
+
+    capture-key-pressed(event) => {
+        if (root.enabled && event.text == Key.Space) {
+            root.space-pressed();
+            return accept;
+        }
+        reject
+    }
+}
+
 /// WinForms Button approximation (75x23 default, UseVisualStyleBackColor).
 export component DlgButton inherits Rectangle {
     in property <string> text: "";
@@ -73,20 +147,50 @@ export component DlgButton inherits Rectangle {
                 ? @linear-gradient(180deg, #f4f9ff 0%, #dce9f7 100%)
                 : @linear-gradient(180deg, #ffffff 0%, #f2f2f2 55%, #e6e6e6 100%)));
 
-    Text {
+    // WinForms keyboard focus: the scope is the Tab stop, Space clicks,
+    // and the dotted focus rectangle shows while it has focus.
+    kb-scope := WinKeyScope {
         width: 100%;
         height: 100%;
-        text: root.text;
-        color: root.enabled ? #000000 : #808080;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        font-size: 11px;
-        font-weight: root.bold ? 700 : 400;
+        enabled: root.enabled;
+        space-pressed => { root.clicked(); }
+
+        Text {
+            width: 100%;
+            height: 100%;
+            text: root.text;
+            color: root.enabled ? #000000 : #808080;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 11px;
+            font-weight: root.bold ? 700 : 400;
+        }
+
+        ta := TouchArea {
+            enabled <=> root.enabled;
+            // WinForms gives a control focus on mouse-down, not on click.
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    kb-scope.focus();
+                }
+            }
+            clicked => { root.clicked(); }
+        }
+
+        // Themed buttons inset the focus rectangle a few px inside the face.
+        fr := WinFocusRect {
+            visible: parent.has-focus;
+            inset: 3px;
+        }
     }
 
-    ta := TouchArea {
-        enabled <=> root.enabled;
-        clicked => { root.clicked(); }
+    /// `Control.HasFocus` — true while this button owns keyboard focus.
+    out property <bool> has-focus: kb-scope.has-focus;
+
+    /// `Control.Focus()` — moves WinForms keyboard focus to this button.
+    /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
+    public function focus-control() {
+        kb-scope.focus();
     }
 
     callback clicked();
@@ -241,22 +345,54 @@ export component DlgCheckBox inherits Rectangle {
         }
     }
 
-    lbl := Text {
-        x: 18px;
-        y: (parent.height - self.height) / 2;
-        text: root.text;
-        color: root.enabled ? #000000 : #808080;
-        font-size: 11px;
-    }
-
-    ta := TouchArea {
-        enabled <=> root.enabled;
-        clicked => {
+    // WinForms keyboard focus: Space toggles like a click, Tab stops here,
+    // and the dotted focus rectangle shows while focused.
+    kb-scope := WinKeyScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        space-pressed => {
             if (root.enabled) {
                 root.checked = !root.checked;
                 root.toggled();
             }
         }
+
+        lbl := Text {
+            x: 18px;
+            y: (parent.height - self.height) / 2;
+            text: root.text;
+            color: root.enabled ? #000000 : #808080;
+            font-size: 11px;
+        }
+
+        ta := TouchArea {
+            enabled <=> root.enabled;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    kb-scope.focus();
+                }
+            }
+            clicked => {
+                if (root.enabled) {
+                    root.checked = !root.checked;
+                    root.toggled();
+                }
+            }
+        }
+
+        fr := WinFocusRect {
+            visible: parent.has-focus;
+        }
+    }
+
+    /// `Control.HasFocus` — true while this check box owns keyboard focus.
+    out property <bool> has-focus: kb-scope.has-focus;
+
+    /// `Control.Focus()` — moves WinForms keyboard focus to this check box.
+    /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
+    public function focus-control() {
+        kb-scope.focus();
     }
 
     callback toggled();
@@ -292,17 +428,47 @@ export component DlgRadioButton inherits Rectangle {
         }
     }
 
-    lbl := Text {
-        x: 20px;
-        y: (parent.height - self.height) / 2;
-        text: root.text;
-        color: root.enabled ? #000000 : #808080;
-        font-size: 11px;
+    // WinForms keyboard focus: Space selects like a click, Tab stops here,
+    // and the dotted focus rectangle shows while focused. NOTE: WinForms
+    // treats a radio GROUP as one tab stop (stops at the checked radio,
+    // arrows move within the group); each DlgRadioButton is currently its
+    // own tab stop — group semantics are a per-dialog wiring gap.
+    kb-scope := WinKeyScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        space-pressed => { root.clicked(); }
+
+        lbl := Text {
+            x: 20px;
+            y: (parent.height - self.height) / 2;
+            text: root.text;
+            color: root.enabled ? #000000 : #808080;
+            font-size: 11px;
+        }
+
+        ta := TouchArea {
+            enabled <=> root.enabled;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    kb-scope.focus();
+                }
+            }
+            clicked => { root.clicked(); }
+        }
+
+        fr := WinFocusRect {
+            visible: parent.has-focus;
+        }
     }
 
-    ta := TouchArea {
-        enabled <=> root.enabled;
-        clicked => { root.clicked(); }
+    /// `Control.HasFocus` — true while this radio button owns keyboard focus.
+    out property <bool> has-focus: kb-scope.has-focus;
+
+    /// `Control.Focus()` — moves WinForms keyboard focus to this radio button.
+    /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
+    public function focus-control() {
+        kb-scope.focus();
     }
 
     callback clicked();
@@ -360,15 +526,15 @@ export component EditableCombo inherits Rectangle {
     kb-scope := FocusScope {
         width: parent.width - 20px;
         height: parent.height;
+        // The tab stop is the inner TextInput `ti` (only it receives
+        // typed text); the scope exists for capture-key-pressed, which
+        // still runs as ti's ancestor. Skipping it here keeps the combo a
+        // single WinForms tab stop instead of two.
+        focus-on-tab-navigation: false;
 
         // WinForms closes the dropdown when focus leaves the ComboBox
-        // (clicking another field). TouchAreas don't take focus, so this
-        // only fires on real focus moves.
-        changed has-focus => {
-            if (!self.has-focus && root.open) {
-                root.open = false;
-            }
-        }
+        // (clicking another field). The scope itself is never the focus
+        // item (ti is the tab stop), so this watches ti.has-focus below.
 
         capture-key-pressed(event) => {
             if (root.open) {
@@ -420,8 +586,19 @@ export component EditableCombo inherits Rectangle {
             color: #000000;
             horizontal-alignment: left;
             vertical-alignment: center;
+
+            // WinForms closes the dropdown when focus leaves the ComboBox.
+            changed has-focus => {
+                if (!self.has-focus && root.open) {
+                    root.open = false;
+                }
+            }
         }
     }
+
+    /// `Control.HasFocus` — true while the combo (or its text field) owns
+    /// keyboard focus.
+    out property <bool> has-focus: kb-scope.has-focus || ti.has-focus;
 
     /// `ComboBox.Focus()` — C# `BaseEditForm.ActiveControl` focuses a
     /// ComboBox but does not select its text (only TextBox and
@@ -460,6 +637,14 @@ export component EditableCombo inherits Rectangle {
                 }
             }
         }
+    }
+
+    // WinForms ComboBox is a tab stop (kb-scope) and shows the dotted
+    // focus rectangle around the whole control incl. the caret button.
+    // `ti` can own focus directly (clicks land on the TextInput), so the
+    // rect shows for either.
+    fr := WinFocusRect {
+        visible: kb-scope.has-focus || ti.has-focus;
     }
 
     if root.open && root.values.length > 0 : dd := Rectangle {
@@ -523,26 +708,53 @@ export component QuestionLink inherits Rectangle {
     height: 13px;
     in property <bool> enabled: true;
 
-    Text {
+    // WinForms keyboard focus: LinkLabel is a tab stop, Space "clicks" the
+    // link, and the dotted focus rectangle shows while focused.
+    kb-scope := WinKeyScope {
         width: 100%;
         height: 100%;
-        text: "?";
-        color: root.enabled ? #0000ee : #6D6D6D;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        font-size: 11px;
-    }
-    // LinkLabel default LinkBehavior underlines the text.
-    Rectangle {
-        y: parent.height - 3px;
-        width: 100%;
-        height: 1px;
-        background: root.enabled ? #0000ee : #6D6D6D;
+        enabled: root.enabled;
+        space-pressed => { root.clicked(); }
+
+        Text {
+            width: 100%;
+            height: 100%;
+            text: "?";
+            color: root.enabled ? #0000ee : #6D6D6D;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            font-size: 11px;
+        }
+        // LinkLabel default LinkBehavior underlines the text.
+        Rectangle {
+            y: parent.height - 3px;
+            width: 100%;
+            height: 1px;
+            background: root.enabled ? #0000ee : #6D6D6D;
+        }
+
+        ta := TouchArea {
+            enabled <=> root.enabled;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    kb-scope.focus();
+                }
+            }
+            clicked => { root.clicked(); }
+        }
+
+        fr := WinFocusRect {
+            visible: parent.has-focus;
+        }
     }
 
-    ta := TouchArea {
-        enabled <=> root.enabled;
-        clicked => { root.clicked(); }
+    /// `Control.HasFocus` — true while this link owns keyboard focus.
+    out property <bool> has-focus: kb-scope.has-focus;
+
+    /// `Control.Focus()` — moves WinForms keyboard focus to this link.
+    /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
+    public function focus-control() {
+        kb-scope.focus();
     }
 
     callback clicked();
@@ -664,6 +876,10 @@ export component EditDialogBase inherits DialogWindow {
 export component DialogKeyScope inherits FocusScope {
     // No default size: percentages need a sized parent, which only exists
     // at the use site inside a Window — set `width/height: 100%` there.
+    // The scope is the dialog "form", not a control: WinForms has no tab
+    // stop for the form itself, so exclude it from Tab traversal (it stays
+    // focusable programmatically and on click for Enter/Escape handling).
+    focus-on-tab-navigation: false;
     in property <bool> enter-commits: true;
     // Set by a dialog's `focus-primary()` when C# `ActiveControl` points at
     // an editable field: the scope must not reclaim focus on open.

@@ -2,6 +2,8 @@
 // does not provide: NumericUpDown (WinSpinInt) and LinkLabel (WinLink).
 // Owned by the misc dialog batch.
 
+import { WinKeyScope, WinFocusRect } from "../edit_dialog_base.slint";
+
 // ---------------------------------------------------------------------------
 // NumericUpDown approximation: sunken edit field + up/down spinner buttons.
 // `value` is clamped to [min-value, max-value] and mirrored into `text`;
@@ -137,27 +139,60 @@ export component WinCheckBox inherits Rectangle {
         }
     }
 
-    lbl := Text {
-        x: 19px;
-        y: 0px;
-        width: parent.width - 19px;
-        height: parent.height;
-        text: root.text;
-        color: root.enabled ? #000000 : #6D6D6D;
-        font-size: 11px;
-        wrap: word-wrap;
-        overflow: elide;
-    }
-
-    TouchArea {
+    // WinForms keyboard focus: Space toggles like a click, Tab stops here,
+    // and the dotted focus rectangle shows while focused.
+    kb-scope := WinKeyScope {
+        width: 100%;
+        height: 100%;
         enabled: root.enabled;
-        clicked => {
+        space-pressed => {
             if (root.enabled) {
                 root.checked = !root.checked;
                 root.toggled();
             }
         }
+
+        lbl := Text {
+            x: 19px;
+            y: 0px;
+            width: parent.width - 19px;
+            height: parent.height;
+            text: root.text;
+            color: root.enabled ? #000000 : #6D6D6D;
+            font-size: 11px;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+
+        TouchArea {
+            enabled: root.enabled;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    kb-scope.focus();
+                }
+            }
+            clicked => {
+                if (root.enabled) {
+                    root.checked = !root.checked;
+                    root.toggled();
+                }
+            }
+        }
+
+        fr := WinFocusRect {
+            visible: parent.has-focus;
+        }
     }
+
+    /// `Control.HasFocus` — true while this check box owns keyboard focus.
+    out property <bool> has-focus: kb-scope.has-focus;
+
+    /// `Control.Focus()` — moves WinForms keyboard focus to this check box.
+    /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
+    public function focus-control() {
+        kb-scope.focus();
+    }
+
     callback toggled();
 }
 
@@ -192,22 +227,52 @@ export component WinRadioML inherits Rectangle {
         }
     }
 
-    lbl := Text {
-        x: 20px;
-        y: 0px;
-        width: parent.width - 20px;
-        height: parent.height;
-        text: root.text;
-        color: root.enabled ? #000000 : #6D6D6D;
-        font-size: 11px;
-        wrap: word-wrap;
-        overflow: elide;
+    // WinForms keyboard focus: Space selects like a click, Tab stops here,
+    // and the dotted focus rectangle shows while focused. NOTE: WinForms
+    // treats a radio GROUP as one tab stop; each WinRadioML is currently
+    // its own tab stop — group semantics are a per-dialog wiring gap.
+    kb-scope := WinKeyScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        space-pressed => { root.clicked(); }
+
+        lbl := Text {
+            x: 20px;
+            y: 0px;
+            width: parent.width - 20px;
+            height: parent.height;
+            text: root.text;
+            color: root.enabled ? #000000 : #6D6D6D;
+            font-size: 11px;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+
+        TouchArea {
+            enabled: root.enabled;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    kb-scope.focus();
+                }
+            }
+            clicked => { root.clicked(); }
+        }
+
+        fr := WinFocusRect {
+            visible: parent.has-focus;
+        }
     }
 
-    TouchArea {
-        enabled: root.enabled;
-        clicked => { root.clicked(); }
+    /// `Control.HasFocus` — true while this radio button owns keyboard focus.
+    out property <bool> has-focus: kb-scope.has-focus;
+
+    /// `Control.Focus()` — moves WinForms keyboard focus to this radio button.
+    /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
+    public function focus-control() {
+        kb-scope.focus();
     }
+
     callback clicked();
 }
 
@@ -221,28 +286,56 @@ export component WinLink inherits Rectangle {
     height: 15px;
     background: transparent;
 
-    Text {
+    // WinForms keyboard focus: LinkLabel is a tab stop, Space "clicks" the
+    // link, and the dotted focus rectangle shows while focused.
+    kb-scope := WinKeyScope {
         width: 100%;
         height: 100%;
-        text: root.text;
-        color: root.enabled ? #0066cc : #6D6D6D;
-        font-size: 11px;
-        horizontal-alignment: left;
-        vertical-alignment: center;
-        overflow: elide;
-    }
-    // LinkLabel default LinkBehavior underlines the text.
-    Rectangle {
-        y: parent.height - 3px;
-        width: 100%;
-        height: 1px;
-        background: root.enabled ? #0066cc : #6D6D6D;
-    }
-    TouchArea {
         enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.clicked-link(); }
+        space-pressed => { root.clicked-link(); }
+
+        Text {
+            width: 100%;
+            height: 100%;
+            text: root.text;
+            color: root.enabled ? #0066cc : #6D6D6D;
+            font-size: 11px;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        // LinkLabel default LinkBehavior underlines the text.
+        Rectangle {
+            y: parent.height - 3px;
+            width: 100%;
+            height: 1px;
+            background: root.enabled ? #0066cc : #6D6D6D;
+        }
+        TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: pointer;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    kb-scope.focus();
+                }
+            }
+            clicked => { root.clicked-link(); }
+        }
+
+        fr := WinFocusRect {
+            visible: parent.has-focus;
+        }
     }
+
+    /// `Control.HasFocus` — true while this link owns keyboard focus.
+    out property <bool> has-focus: kb-scope.has-focus;
+
+    /// `Control.Focus()` — moves WinForms keyboard focus to this link.
+    /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
+    public function focus-control() {
+        kb-scope.focus();
+    }
+
     callback clicked-link();
 }
 
@@ -268,52 +361,87 @@ export component WinTrackBar inherits Rectangle {
     background: transparent;
     opacity: root.enabled ? 1.0 : 0.5;
 
-    // Groove channel.
-    groove := Rectangle {
-        x: 5px;
-        y: (parent.height - root.groove-h) / 2;
-        width: parent.width - 10px;
-        height: root.groove-h;
-        background: #e4e1d5;
-        border-width: 1px;
-        border-color: #adadad;
-    }
-    // Tick marks below the groove (TickStyle.BottomRight).
-    for i in root.tick-count : Rectangle {
-        x: 5px + root.thumb-w / 2
-            + i * (parent.width - 10px - root.thumb-w) / (root.tick-count - 1);
-        y: groove.y + groove.height + 3px;
-        width: 1px;
-        height: 4px;
-        background: #6d6d6d;
-    }
-    // Thumb — raised Win7 block, centred on the groove.
-    Rectangle {
-        x: 5px + (root.value - root.minimum) / (root.maximum - root.minimum)
-            * (parent.width - 10px - root.thumb-w);
-        y: (parent.height - root.thumb-h) / 2;
-        width: root.thumb-w;
-        height: root.thumb-h;
-        background: @linear-gradient(180deg, #ffffff 0%, #f0f0f0 45%, #d4d0c8 100%);
-        border-width: 1px;
-        border-color: #6d6d6d;
-    }
-
-    ta := TouchArea {
+    // WinForms keyboard focus: TrackBar is a tab stop; arrow keys move the
+    // thumb by SmallChange (1) — Space does nothing on a TrackBar.
+    kb-scope := FocusScope {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
-        mouse-cursor: pointer;
-        pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down) {
-                root.dragging = true;
-                root.value = value-from-x(self.mouse-x, parent.width - 10px - root.thumb-w);
-            } else if (ev.kind == PointerEventKind.move && root.dragging) {
-                root.value = value-from-x(self.mouse-x, parent.width - 10px - root.thumb-w);
-            } else if (ev.kind == PointerEventKind.up) {
-                root.dragging = false;
+
+        capture-key-pressed(event) => {
+            if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {
+                root.value = Math.max(root.minimum, root.value - 1);
+                return accept;
+            }
+            if (event.text == Key.RightArrow || event.text == Key.UpArrow) {
+                root.value = Math.min(root.maximum, root.value + 1);
+                return accept;
+            }
+            reject
+        }
+
+        // Groove channel.
+        groove := Rectangle {
+            x: 5px;
+            y: (parent.height - root.groove-h) / 2;
+            width: parent.width - 10px;
+            height: root.groove-h;
+            background: #e4e1d5;
+            border-width: 1px;
+            border-color: #adadad;
+        }
+        // Tick marks below the groove (TickStyle.BottomRight).
+        for i in root.tick-count : Rectangle {
+            x: 5px + root.thumb-w / 2
+                + i * (parent.width - 10px - root.thumb-w) / (root.tick-count - 1);
+            y: groove.y + groove.height + 3px;
+            width: 1px;
+            height: 4px;
+            background: #6d6d6d;
+        }
+        // Thumb — raised Win7 block, centred on the groove.
+        Rectangle {
+            x: 5px + (root.value - root.minimum) / (root.maximum - root.minimum)
+                * (parent.width - 10px - root.thumb-w);
+            y: (parent.height - root.thumb-h) / 2;
+            width: root.thumb-w;
+            height: root.thumb-h;
+            background: @linear-gradient(180deg, #ffffff 0%, #f0f0f0 45%, #d4d0c8 100%);
+            border-width: 1px;
+            border-color: #6d6d6d;
+        }
+
+        ta := TouchArea {
+            width: 100%;
+            height: 100%;
+            enabled: root.enabled;
+            mouse-cursor: pointer;
+            pointer-event(ev) => {
+                if (ev.kind == PointerEventKind.down) {
+                    // WinForms gives a control focus on mouse-down.
+                    kb-scope.focus();
+                    root.dragging = true;
+                    root.value = value-from-x(self.mouse-x, parent.width - 10px - root.thumb-w);
+                } else if (ev.kind == PointerEventKind.move && root.dragging) {
+                    root.value = value-from-x(self.mouse-x, parent.width - 10px - root.thumb-w);
+                } else if (ev.kind == PointerEventKind.up) {
+                    root.dragging = false;
+                }
             }
         }
+
+        fr := WinFocusRect {
+            visible: parent.has-focus;
+        }
+    }
+
+    /// `Control.HasFocus` — true while this track bar owns keyboard focus.
+    out property <bool> has-focus: kb-scope.has-focus;
+
+    /// `Control.Focus()` — moves WinForms keyboard focus to this track bar.
+    /// (`focus()` is a reserved Slint function name, hence `focus-control`.)
+    public function focus-control() {
+        kb-scope.focus();
     }
 
     function value-from-x(x: length, travel: length) -> float {
