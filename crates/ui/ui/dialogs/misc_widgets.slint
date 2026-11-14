@@ -245,3 +245,80 @@ export component WinLink inherits Rectangle {
     }
     callback clicked-link();
 }
+
+// ---------------------------------------------------------------------------
+// TrackBar approximation (WinForms themed, TickStyle.BottomRight):
+// horizontal groove + raised rectangular thumb + tick marks below.
+// `value` snaps to whole steps like TickFrequency=1.
+// ---------------------------------------------------------------------------
+export component WinTrackBar inherits Rectangle {
+    in property <float> minimum: 0;
+    in property <float> maximum: 10;
+    in-out property <float> value: 0;
+    in property <bool> enabled: true;
+
+    private property <length> thumb-w: 11px;
+    private property <length> thumb-h: 17px;
+    private property <length> groove-h: 5px;
+    private property <int> tick-count: Math.round(root.maximum - root.minimum) + 1;
+    private property <bool> dragging: false;
+
+    width: 156px;
+    height: 45px;
+    background: transparent;
+    opacity: root.enabled ? 1.0 : 0.5;
+
+    // Groove channel.
+    groove := Rectangle {
+        x: 5px;
+        y: (parent.height - root.groove-h) / 2;
+        width: parent.width - 10px;
+        height: root.groove-h;
+        background: #e4e1d5;
+        border-width: 1px;
+        border-color: #adadad;
+    }
+    // Tick marks below the groove (TickStyle.BottomRight).
+    for i in root.tick-count : Rectangle {
+        x: 5px + root.thumb-w / 2
+            + i * (parent.width - 10px - root.thumb-w) / (root.tick-count - 1);
+        y: groove.y + groove.height + 3px;
+        width: 1px;
+        height: 4px;
+        background: #6d6d6d;
+    }
+    // Thumb — raised Win7 block, centred on the groove.
+    Rectangle {
+        x: 5px + (root.value - root.minimum) / (root.maximum - root.minimum)
+            * (parent.width - 10px - root.thumb-w);
+        y: (parent.height - root.thumb-h) / 2;
+        width: root.thumb-w;
+        height: root.thumb-h;
+        background: @linear-gradient(180deg, #ffffff 0%, #f0f0f0 45%, #d4d0c8 100%);
+        border-width: 1px;
+        border-color: #6d6d6d;
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.dragging = true;
+                root.value = value-from-x(self.mouse-x, parent.width - 10px - root.thumb-w);
+            } else if (ev.kind == PointerEventKind.move && root.dragging) {
+                root.value = value-from-x(self.mouse-x, parent.width - 10px - root.thumb-w);
+            } else if (ev.kind == PointerEventKind.up) {
+                root.dragging = false;
+            }
+        }
+    }
+
+    function value-from-x(x: length, travel: length) -> float {
+        return root.minimum + Math.round(
+            Math.max(0.0, Math.min(1.0, (x - 5px - root.thumb-w / 2) / travel))
+            * (root.maximum - root.minimum));
+    }
+}

@@ -10,9 +10,8 @@
 // the Rust side (ValidateHotkeys).
 
 import { DialogKeyScope, GroupBoxPanel, DlgButton } from "../edit_dialog_base.slint";
-import { WinCheckBox, WinRadioML, WinSpinInt, WinLink } from "misc_widgets.slint";
+import { WinCheckBox, WinRadioML, WinSpinInt, WinLink, WinTrackBar } from "misc_widgets.slint";
 import { HotkeyControl } from "../../src/hotkey_control.slint";
-import { Slider } from "std-widgets.slint";
 import { DialogWindow } from "../dialog_window.slint";
 
 // One tab header in the TabControl strip.
@@ -359,16 +358,15 @@ export component SettingsForm inherits DialogWindow {
             title: "Playback speed";
 
             // trackBar1 TransparentTrackBar (119,16,156x45) horizontal,
-            // Min=1 Max=9 Value=1.
-            Slider {
+            // Min=1 Max=9 Value=1, ticks at every value (TickFrequency=1,
+            // TickStyle.BottomRight).
+            WinTrackBar {
                 x: 119px;
                 y: 16px;
                 width: 156px;
                 height: 45px;
-                orientation: Orientation.horizontal;
                 minimum: 1;
                 maximum: 9;
-                step: 1;
                 value <=> root.speed-position;
                 enabled: !root.playback-ignore-timeouts;
             }
