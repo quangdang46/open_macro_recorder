@@ -60,7 +60,9 @@ export component SettingsForm inherits DialogWindow {
     background: #f0f0f0;
     title: "Settings";
 
-    caption-close => { root.cancel(); }
+    // C# SettingsForm_FormClosing cancels whenever DialogResult==None, so the
+    // caption X is inert — only OK/Cancel (which set DialogResult) dismiss.
+    caption-close => { }
 
     in-out property <int> current-tab: 0;
 

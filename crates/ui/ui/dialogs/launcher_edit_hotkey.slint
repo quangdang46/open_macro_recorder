@@ -21,8 +21,8 @@
 // has no Win bit) -> `allow-win-modifier: false`.
 //
 // internal notes:
-//   * AcceptButton/CancelButton (Enter/Esc) have no Slint equivalent — the
-//     host must forward them to `ok()`/`cancel()` if it wants compatibility.
+//   * DialogKeyScope already maps Enter -> `ok()` / Esc -> `cancel()`
+//     (AcceptButton/CancelButton equivalents).
 //   * OpenFileDialog ("Macro files|*.mcr") is a `browse()` callback; the
 //     host supplies the picker (rfd is not a ui dependency yet).
 
@@ -31,7 +31,7 @@ import { HotkeyControl } from "../../src/hotkey_control.slint";
 import { DialogWindow } from "../dialog_window.slint";
 
 export component LauncherEditHotkeyForm inherits DialogWindow {
-    // Native OS window chrome; size = C# ClientSize 363x136.
+    // Custom caption chrome (DialogWindow); size = C# ClientSize 363x136 + 32.
     preferred-width: 363px;
     preferred-height: 168px;
     min-width: 363px;

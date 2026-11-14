@@ -19,7 +19,8 @@
 // launcher-only. Persistence lives in `crate::launcher_dialogs`.
 //
 // internal notes:
-//   * AcceptButton/CancelButton (Enter/Esc) have no Slint equivalent.
+//   * DialogKeyScope maps Enter -> `ok()` / Esc -> `cancel()`; no other
+//     AcceptButton/CancelButton divergence.
 //   * The launcher HotkeyControl maps only Ctrl/Alt/Shift ->
 //     `allow-win-modifier: false` (HotkeyModifiersNative drops Win).
 
@@ -28,7 +29,7 @@ import { HotkeyControl } from "../../src/hotkey_control.slint";
 import { DialogWindow } from "../dialog_window.slint";
 
 export component LauncherSettingsForm inherits DialogWindow {
-    // Native OS window chrome; size = C# ClientSize 306x270.
+    // Custom caption chrome (DialogWindow); size = C# ClientSize 306x270 + 32.
     preferred-width: 306px;
     preferred-height: 302px;
     min-width: 306px;

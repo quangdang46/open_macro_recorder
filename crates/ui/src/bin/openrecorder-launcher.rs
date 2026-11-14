@@ -519,6 +519,24 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             st.refresh_rows(&win);
         });
     }
+    {
+        let weak = window.as_weak();
+        let state = Rc::clone(&state);
+        window.on_key_navigate(move |key, mods| {
+            let Some(win) = weak.upgrade() else { return };
+            if state.borrow().dialog_open { return; }
+            key_navigate(&state, &win, key, mods);
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let weak_win = window.as_weak();
+        window.on_key_toggle(move || {
+            let Some(win) = weak_win.upgrade() else { return };
+            if state.borrow().dialog_open { return; }
+            key_toggle(&state, &win);
+        });
+    }
 
     // ---- initial rows + start visibility -------------------------------------
     state.borrow_mut().refresh_rows(&window);
@@ -774,6 +792,84 @@ fn selection_changed(
         st.anchor = Some(idx);
     }
     st.refresh_rows(window);
+}
+
+/// C# `ListView` keyboard navigation (`lstHotKeys` has no KeyDown handler —
+/// the grid's native arrow/space processing applies): plain arrows collapse
+/// the selection onto the moved item, Shift extends the range from the
+/// anchor, Ctrl moves only the focus item. We have no separate focus rect,
+/// so Ctrl+arrow moves the anchor (selection untouched) — the closest
+/// observable equivalent. PageUp/PageDown step by the visible row count.
+fn key_navigate(
+    state: &Rc<RefCell<LauncherState>>,
+    window: &LauncherWindow,
+    key: i32,
+    mods: i32,
+) {
+    let (new_row, ctrl, shift) = {
+        let st = state.borrow();
+        if st.view_order.is_empty() {
+            return;
+        }
+        // Focus position = anchor, else first selected, else row 0.
+        let cur = st
+            .anchor
+            .and_then(|a| st.view_order.iter().position(|&e| e == a))
+            .or_else(|| {
+                st.selection
+                    .iter()
+                    .find_map(|s| st.view_order.iter().position(|&e| e == *s))
+            })
+            .unwrap_or(0) as i32;
+        // Page step = visible rows (20px pitch).
+        let page = (window.get_list_viewport_h() / 20.0).floor().max(1.0) as i32;
+        let len = st.view_order.len() as i32;
+        let new = match key {
+            0 => cur - 1,
+            1 => cur + 1,
+            2 => cur - page,
+            3 => cur + page,
+            4 => 0,
+            _ => len - 1,
+        }
+        .clamp(0, len - 1);
+        (new, mods == 1, mods == 2)
+    };
+    window.set_scroll_request(new_row);
+    if ctrl {
+        // Focus-rect-only move: shift the anchor, leave the selection alone.
+        let idx = state.borrow().view_order[new_row as usize];
+        state.borrow_mut().anchor = Some(idx);
+        return;
+    }
+    selection_changed(state, window, new_row, false, shift);
+}
+
+/// C# `ListView` with `CheckBoxes=true`: Space toggles the focused item's
+/// state image (`ItemChecked` -> `IsEnabled` setter).
+fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
+    let idx = {
+        let st = state.borrow();
+        let pos = st
+            .anchor
+            .and_then(|a| st.view_order.iter().position(|&e| e == a))
+            .or_else(|| {
+                st.selection
+                    .iter()
+                    .find_map(|s| st.view_order.iter().position(|&e| e == *s))
+            });
+        pos.and_then(|p| st.view_order.get(p).copied())
+    };
+    let Some(idx) = idx else { return };
+    let enabled = state
+        .borrow()
+        .runtime
+        .entries()
+        .get(idx)
+        .map(|e| e.enabled)
+        .unwrap_or(true);
+    state.borrow().runtime.set_enabled(idx, !enabled);
+    state.borrow_mut().refresh_rows(window);
 }
 
 /// `btnDelete_Click`: one "Are you sure?" confirm for the whole

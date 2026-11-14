@@ -607,7 +607,12 @@ export component DialogKeyScope inherits FocusScope {
             root.cancel();
             return accept;
         }
-        if (event.text == Key.Return && root.enter-commits) {
+        // WinForms IsDialogKey only matches bare Enter — Ctrl/Alt/Shift+Enter
+        // falls through to KeyDown (e.g. HotkeyControl rejects it as an
+        // invalid chord instead of committing the dialog).
+        if (event.text == Key.Return && root.enter-commits
+            && !event.modifiers.control && !event.modifiers.alt
+            && !event.modifiers.shift && !event.modifiers.meta) {
             root.ok();
             return accept;
         }

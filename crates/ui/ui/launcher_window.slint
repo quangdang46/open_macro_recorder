@@ -149,6 +149,19 @@ export component LauncherWindow inherits DialogWindow {
     // Column header click — (0 = Hotkey, 1 = Macro); parent re-sorts.
     callback sort-requested(int);
 
+    // ---- list keyboard (C# ListView native nav) --------------------------
+    // key-navigate(key, mods): key 0=Up 1=Down 2=PageUp 3=PageDown 4=Home
+    // 5=End; mods 0=plain 1=Ctrl 2=Shift (same encoding as command_list).
+    callback key-navigate(int, int);
+    // Space toggles the focused item's state-image checkbox.
+    callback key-toggle();
+    // Keyboard nav scrolls the target row into view (WinForms ListView
+    // EnsureVisible). Rust sets the row index; the Flickable recentres.
+    in-out property <int> scroll-request: -1;
+    /// Rows viewport height (listview minus the 22px header) — Rust reads
+    /// this for PageUp/PageDown step size.
+    out property <length> list-viewport-h: listview.height - 22px;
+
     // ---- tray callbacks (no real NotifyIcon — see header docs) -----------
     callback show-requested();
     callback exit-requested();
@@ -181,7 +194,7 @@ export component LauncherWindow inherits DialogWindow {
                 x: 2px;
                 y: 2px;
                 width: 60px;
-                height: 21px;
+                height: 22px;
                 text: "New...";
                 icon: @image-url("../../../assets/launcher/Icons/main_btnNew.png");
                 clicked => { root.new-hotkey(); }
@@ -191,7 +204,7 @@ export component LauncherWindow inherits DialogWindow {
                 x: tb-new.x + tb-new.width + 2px;
                 y: 2px;
                 width: 60px;
-                height: 21px;
+                height: 22px;
                 text: "Delete";
                 icon: @image-url("../../../assets/launcher/Icons/main_btnDelete.png");
                 clicked => { root.delete-request(); }
@@ -199,18 +212,22 @@ export component LauncherWindow inherits DialogWindow {
             // separator (6px) — toolStripSeparator1
             sep1 := Rectangle {
                 x: tb-del.x + tb-del.width + 1px;
-                y: 4px;
+                y: 0px;
                 width: 6px;
-                height: 17px;
-                border-width: 1px;
-                border-color: #c8c8c8;
+                height: 25px;
+                Rectangle {
+                    x: (parent.width - 1px) / 2;
+                    width: 1px;
+                    height: parent.height;
+                    background: #a0a0a0;
+                }
             }
             // Play 49x22 — btnPlay_Click replays the selected hotkey.
             tb-play := LauncherToolButton {
                 x: sep1.x + sep1.width + 1px;
                 y: 2px;
                 width: 49px;
-                height: 21px;
+                height: 22px;
                 text: "Play";
                 icon: @image-url("../../../assets/launcher/Icons/main_btnPlay.png");
                 clicked => { root.play-request(); }
@@ -218,18 +235,22 @@ export component LauncherWindow inherits DialogWindow {
             // separator — toolStripSeparator2
             sep2 := Rectangle {
                 x: tb-play.x + tb-play.width + 1px;
-                y: 4px;
+                y: 0px;
                 width: 6px;
-                height: 17px;
-                border-width: 1px;
-                border-color: #c8c8c8;
+                height: 25px;
+                Rectangle {
+                    x: (parent.width - 1px) / 2;
+                    width: 1px;
+                    height: parent.height;
+                    background: #a0a0a0;
+                }
             }
             // Settings... 78x22 — toolStripButton1_Click opens SettingsForm.
             tb-set := LauncherToolButton {
                 x: sep2.x + sep2.width + 1px;
                 y: 2px;
                 width: 78px;
-                height: 21px;
+                height: 22px;
                 text: "Settings...";
                 icon: @image-url("../../../assets/launcher/Icons/main_toolStripButton1.png");
                 clicked => { root.settings-request(); }
@@ -240,7 +261,7 @@ export component LauncherWindow inherits DialogWindow {
                 x: tb-set.x + tb-set.width + 1px;
                 y: 2px;
                 width: 113px;
-                height: 21px;
+                height: 22px;
                 text: "Minimize to tray";
                 icon: @image-url("../../../assets/launcher/Icons/main_btnMin.png");
                 clicked => {
@@ -425,6 +446,12 @@ export component LauncherWindow inherits DialogWindow {
                                                        ev.modifiers.shift);
                             }
                         }
+                        // C# lstHotKeys.DoubleClick is on the whole ListView —
+                        // double-clicking the checkbox zone still opens the
+                        // editor (the toggle fires twice, net no change).
+                        double-clicked => {
+                            root.edit-requested(i);
+                        }
                     }
 
                     row-ta := TouchArea {
@@ -557,6 +584,53 @@ export component LauncherWindow inherits DialogWindow {
                                                   -listview.max-scroll);
                         }
                     }
+                }
+            }
+
+            // ---- keyboard nav (C# ListView arrow/space handling) ----------
+            // Sits over the rows viewport; FocusScope does not intercept
+            // pointer events so row/scrollbar TouchAreas still win clicks.
+            list-fs := FocusScope {
+                x: 0px;
+                y: listview.header-h;
+                width: listview.list-w;
+                height: listview.view-h;
+                focus-on-click: true;
+
+                KeyBinding { keys: @keys(UpArrow); activated => { root.key-navigate(0, 0); } }
+                KeyBinding { keys: @keys(DownArrow); activated => { root.key-navigate(1, 0); } }
+                KeyBinding { keys: @keys(PageUp); activated => { root.key-navigate(2, 0); } }
+                KeyBinding { keys: @keys(PageDown); activated => { root.key-navigate(3, 0); } }
+                KeyBinding { keys: @keys(Home); activated => { root.key-navigate(4, 0); } }
+                KeyBinding { keys: @keys(End); activated => { root.key-navigate(5, 0); } }
+                KeyBinding { keys: @keys(Control+UpArrow); activated => { root.key-navigate(0, 1); } }
+                KeyBinding { keys: @keys(Control+DownArrow); activated => { root.key-navigate(1, 1); } }
+                KeyBinding { keys: @keys(Control+PageUp); activated => { root.key-navigate(2, 1); } }
+                KeyBinding { keys: @keys(Control+PageDown); activated => { root.key-navigate(3, 1); } }
+                KeyBinding { keys: @keys(Control+Home); activated => { root.key-navigate(4, 1); } }
+                KeyBinding { keys: @keys(Control+End); activated => { root.key-navigate(5, 1); } }
+                KeyBinding { keys: @keys(Shift+UpArrow); activated => { root.key-navigate(0, 2); } }
+                KeyBinding { keys: @keys(Shift+DownArrow); activated => { root.key-navigate(1, 2); } }
+                KeyBinding { keys: @keys(Shift+PageUp); activated => { root.key-navigate(2, 2); } }
+                KeyBinding { keys: @keys(Shift+PageDown); activated => { root.key-navigate(3, 2); } }
+                KeyBinding { keys: @keys(Shift+Home); activated => { root.key-navigate(4, 2); } }
+                KeyBinding { keys: @keys(Shift+End); activated => { root.key-navigate(5, 2); } }
+                // ListView CheckBoxes=true: Space toggles the focused item.
+                KeyBinding { keys: @keys(Space); activated => { root.key-toggle(); } }
+            }
+
+            // Keyboard nav scrolls the target row into view (WinForms
+            // EnsureVisible). `scroll-req` mirrors the root property so the
+            // `changed` handler fires inside this element's id scope.
+            private property <int> scroll-req: root.scroll-request;
+            changed scroll-req => {
+                if (scroll-req >= 0) {
+                    let target-y = scroll-req * listview.row-h;
+                    flick.content-y = -min(
+                        max(target-y - (listview.view-h - listview.row-h) / 2,
+                            0px),
+                        listview.max-scroll);
+                    root.scroll-request = -1;
                 }
             }
         }

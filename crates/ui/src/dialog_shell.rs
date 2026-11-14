@@ -1269,7 +1269,25 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                     create_scheduled_task(&spec, &form.get_macro_file_path().to_string());
                     let _ = form.hide();
                 }
-                Err(e) => eprintln!("openrecorder: cannot schedule macro: {e:?}"),
+                Err(e) => {
+                    eprintln!("openrecorder: cannot schedule macro: {e:?}");
+                    // C#'s DateTimePicker can't emit an invalid date; our
+                    // text field can — surface the failure instead of
+                    // silently swallowing it (dialog stays open).
+                    let detail = match e {
+                        dialogs_misc::ScheduleError::MissingMacroFile => {
+                            "no macro file selected".to_string()
+                        }
+                        dialogs_misc::ScheduleError::InvalidFirstRun => {
+                            "first run must be yyyy-MM-dd  HH:mm".to_string()
+                        }
+                    };
+                    message_dialog()
+                        .set_title("Schedule")
+                        .set_description(&detail)
+                        .set_level(rfd::MessageLevel::Warning)
+                        .show();
+                }
             }
         });
     }
