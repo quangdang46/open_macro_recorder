@@ -73,6 +73,27 @@ export component ScheduleForm inherits DialogWindow {
         color: #000000;
     }
 
+    // Tab order follows C# TabIndex: btnOK (0), btnCancel (1), then
+    // groupBox1's children, then dateTimePicker1 (4), then linkLabel1 (7).
+    // Declared first so Slint's declaration-order traversal matches.
+    // btnOK (257,214,75x23); btnCancel (338,215,75x21).
+    btn-ok := DlgButton {
+        x: 257px;
+        y: 214px;
+        width: 75px;
+        height: 23px;
+        text: "OK";
+        clicked => { root.ok(); }
+    }
+    DlgButton {
+        x: 338px;
+        y: 215px;
+        width: 75px;
+        height: 21px;
+        text: "Cancel";
+        clicked => { root.cancel(); }
+    }
+
     // groupBox1 "How often do you want it to start?" (15,46,198x136).
     GroupBoxPanel {
         x: 15px;
@@ -167,33 +188,6 @@ export component ScheduleForm inherits DialogWindow {
         text: "First run at:";
         color: #000000;
     }
-    // linkLabel1 "Open task schedulter..." (12,219) — sic typo verbatim.
-    WinLink {
-        x: 12px;
-        y: 219px;
-        width: 117px;
-        text: "Open task schedulter...";
-        clicked-link => { root.open-task-scheduler(); }
-    }
-
-    // btnOK (257,214,75x23); btnCancel (338,215,75x21).
-    btn-ok := DlgButton {
-        x: 257px;
-        y: 214px;
-        width: 75px;
-        height: 23px;
-        text: "OK";
-        clicked => { root.ok(); }
-    }
-    DlgButton {
-        x: 338px;
-        y: 215px;
-        width: 75px;
-        height: 21px;
-        text: "Cancel";
-        clicked => { root.cancel(); }
-    }
-
     // dateTimePicker1 — declared last inside dlg-keys so its calendar
     // popup overlay draws above every other control (it covers the OK /
     // Cancel buttons while open, like the real top-level dropdown).
@@ -221,6 +215,16 @@ export component ScheduleForm inherits DialogWindow {
         today-month: root.today-month;
         today-day: root.today-day;
         popup-open <=> root.cal-popup-open;
+    }
+
+    // linkLabel1 "Open task schedulter..." (12,219) — sic typo verbatim.
+    // C# TabIndex 7: last focusable control on the form.
+    WinLink {
+        x: 12px;
+        y: 219px;
+        width: 117px;
+        text: "Open task schedulter...";
+        clicked-link => { root.open-task-scheduler(); }
     }
     } // dlg-keys
 
