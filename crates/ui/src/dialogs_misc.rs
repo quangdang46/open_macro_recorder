@@ -663,6 +663,8 @@ impl FirstRunDateTime {
     }
 
     /// `DayOfWeek` as C# `DayName` expects it (0=Sunday..6=Saturday).
+    /// Test-only — production schedule code doesn't need the weekday.
+    #[cfg(test)]
     fn day_of_week(&self) -> u32 {
         // 1970-01-01 was a Thursday (4).
         let days = days_from_civil(self.year, self.month, self.day);
@@ -685,6 +687,7 @@ fn days_in_month(y: i32, m: u32) -> u32 {
 }
 
 /// Days since 1970-01-01 (Howard Hinnant's `days_from_civil`).
+#[cfg(test)]
 fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y } as i64;
     let era = if y >= 0 { y } else { y - 399 } / 400;

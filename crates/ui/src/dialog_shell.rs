@@ -504,10 +504,6 @@ fn notify_request(request: &NotifyRequest) {
 
 /// Yes/No `MessageBox` — `true` on Yes. `title` is the C# caption
 /// (`"Confirmation"` for the dirty/record prompts, app name elsewhere).
-fn confirm_yes_no(text: &str) -> bool {
-    confirm_yes_no_titled(text, "Macro Recorder")
-}
-
 fn confirm_yes_no_titled(text: &str, title: &str) -> bool {
     message_dialog()
         .set_title(title)
