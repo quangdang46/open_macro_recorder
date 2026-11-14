@@ -93,7 +93,7 @@ export component CommandList inherits Rectangle {
 
     // ---- metrics (keep in sync with command_list.rs / MainForm.cs) ------
     private property <length> row-h: 17px;      // WinForms item height (16px image + 1px gridline, measured)
-    private property <length> header-h: 19px;   // ColumnHeader height (measured)
+    private property <length> header-h: 22px;   // ColumnHeader height (measured ~23px band y97-119 on reference)
     private property <length> scroll-w: 17px;   // SystemInformation.VerticalScrollBarWidth
     private property <length> list-w: max(root.width - root.scroll-w, 0px);
     // MainForm.LayoutColumns: (Width - VerticalScrollBarWidth - 5) / 4, min 20.
@@ -153,10 +153,11 @@ export component CommandList inherits Rectangle {
             height: 1px;
             background: #a4a4a4;
         }
-        // Reference renders the ColumnHeader face white (measured
-        // 255,255,255 under Wine) with the same #f3f3f3 line as the
-        // row gridlines under it — no darker edge.
-        background: white;
+        // Reference header face: subtle light gray-blue gradient
+        // (~250 top -> ~241 bottom, measured on OpenMacroRecorder.com screenshot),
+        // NOT white — WinForms ColumnHeader theme surface.
+        Rectangle { y: 0px; width: parent.width; height: parent.height / 2; background: #f7f8fa; }
+        Rectangle { y: parent.height / 2; width: parent.width; height: parent.height - parent.height / 2; background: #f0f1f4; }
 
         Text {
             x: 4px;
