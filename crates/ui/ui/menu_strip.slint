@@ -122,6 +122,11 @@ export component MenuLeafPanel inherits Rectangle {
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
+    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    drop-shadow-color: #40000000;
+    drop-shadow-offset-x: 2px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-blur: 6px;
 
     callback item-activated(string, int);
 
@@ -175,7 +180,7 @@ export component MenuLeafPanel inherits Rectangle {
                     y: (parent.height - 12px) / 2;
                     text: "✓";
                     color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #a0a0a0);
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
                 }
                 Text {
@@ -186,7 +191,7 @@ export component MenuLeafPanel inherits Rectangle {
                     text: item.label;
                     // WinForms dropdown highlight: white on #316ac5.
                     color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #a0a0a0);
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -229,6 +234,11 @@ export component MenuMidPanel inherits Rectangle {
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
+    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    drop-shadow-color: #40000000;
+    drop-shadow-offset-x: 2px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-blur: 6px;
 
     callback item-activated(string, int);
 
@@ -277,7 +287,7 @@ export component MenuMidPanel inherits Rectangle {
                     x: 8px;
                     y: (parent.height - 12px) / 2;
                     text: "✓";
-                    color: lit ? #ffffff : (item.enabled ? #000000 : #a0a0a0);
+                    color: lit ? #ffffff : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
                 }
                 Text {
@@ -288,7 +298,7 @@ export component MenuMidPanel inherits Rectangle {
                         - (has-popup ? 16px : 0px);
                     text: item.label;
                     color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #a0a0a0);
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -361,6 +371,11 @@ export component MenuRecentPanel inherits Rectangle {
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
+    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    drop-shadow-color: #40000000;
+    drop-shadow-offset-x: 2px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-blur: 6px;
 
     callback item-activated(string, int);
 
@@ -473,6 +488,11 @@ export component MenuDropPanel inherits Rectangle {
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
+    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    drop-shadow-color: #40000000;
+    drop-shadow-offset-x: 2px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-blur: 6px;
 
     callback item-activated(string, int);
 
@@ -521,7 +541,7 @@ export component MenuDropPanel inherits Rectangle {
                     x: 8px;
                     y: (parent.height - 12px) / 2;
                     text: "✓";
-                    color: lit ? #ffffff : (item.enabled ? #000000 : #a0a0a0);
+                    color: lit ? #ffffff : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
                 }
                 Text {
@@ -532,7 +552,7 @@ export component MenuDropPanel inherits Rectangle {
                         - (has-popup ? 16px : 0px);
                     text: item.label;
                     color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #a0a0a0);
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
                     overflow: elide;
                 }

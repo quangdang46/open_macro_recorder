@@ -50,7 +50,7 @@ export component DropDownMenu inherits Rectangle {
             // WinForms ToolStripDropDown highlight: white text on #316ac5;
             // disabled items render grey text, not translucency.
             color: touch.has-hover && row.enabled ? #ffffff
-                : (row.enabled ? #000000 : #a0a0a0);
+                : (row.enabled ? #000000 : #6d6d6d);
             font-size: 11px;
             overflow: elide;
             width: parent.width - 34px - 14px - (row.shortcut != "" ? 100px : 0px);

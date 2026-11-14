@@ -92,6 +92,11 @@ export component ContextMenuLeafPanel inherits Rectangle {
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
+    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    drop-shadow-color: #40000000;
+    drop-shadow-offset-x: 2px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-blur: 6px;
 
     callback item-activated(string);
 
@@ -146,7 +151,7 @@ export component ContextMenuLeafPanel inherits Rectangle {
                     text: item.label;
                     // WinForms dropdown highlight: white on #316ac5.
                     color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #a0a0a0);
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -155,7 +160,7 @@ export component ContextMenuLeafPanel inherits Rectangle {
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
                     color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #a0a0a0);
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
                 }
 
@@ -194,6 +199,11 @@ export component ContextMenuSubPanel inherits Rectangle {
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
+    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    drop-shadow-color: #40000000;
+    drop-shadow-offset-x: 2px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-blur: 6px;
 
     callback item-activated(string);
 
@@ -247,7 +257,7 @@ export component ContextMenuSubPanel inherits Rectangle {
                         - (has-popup ? 20px : 0px);
                     text: item.label;
                     color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #a0a0a0);
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -257,7 +267,7 @@ export component ContextMenuSubPanel inherits Rectangle {
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
                     color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #a0a0a0);
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
                 }
                 if has-popup : Text {
@@ -265,7 +275,7 @@ export component ContextMenuSubPanel inherits Rectangle {
                     y: (parent.height - 9px) / 2;
                     text: "►";
                     color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #a0a0a0);
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 8px;
                 }
 
@@ -338,6 +348,11 @@ export component ContextMenuPanel inherits Rectangle {
     background: white;
     border-width: 1px;
     border-color: #a0a0a0;
+    // CS_DROPSHADOW — WinForms dropdowns cast a soft shadow down-right.
+    drop-shadow-color: #40000000;
+    drop-shadow-offset-x: 2px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-blur: 6px;
 
     callback item-activated(string);
 
@@ -391,7 +406,7 @@ export component ContextMenuPanel inherits Rectangle {
                         - (has-popup ? 20px : 0px);
                     text: item.label;
                     color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #a0a0a0);
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
                     overflow: elide;
                 }
@@ -401,7 +416,7 @@ export component ContextMenuPanel inherits Rectangle {
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
                     color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #a0a0a0);
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
                 }
                 if has-popup : Text {
@@ -409,7 +424,7 @@ export component ContextMenuPanel inherits Rectangle {
                     y: (parent.height - 9px) / 2;
                     text: "►";
                     color: lit ? #ffffff
-                        : (item.enabled ? #000000 : #a0a0a0);
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 8px;
                 }
 
