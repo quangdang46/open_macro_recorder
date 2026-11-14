@@ -313,10 +313,12 @@ pub fn record_strip_origin(
 /// which `PlaybackForm_Load` mutates to `"<verb>(<hotkey>)"` — NO space
 /// before the paren. The verb follows state: `"Pause"` while playing,
 /// `"Resume"` while paused, `"Play"` after StopPlayback's
-/// `Replace("Pause","Play")`.
+/// `Replace("Pause","Play")` — and STAYS `"Play"` forever after that,
+/// because no later code path writes `"Pause"` back into the text
+/// (`text_is_play` mirrors the sticky replace).
 pub fn playback_button_tips(settings: &Settings) -> (String, String) {
     (
-        playback_pause_tip(false, false, settings),
+        playback_pause_tip(false, false, false, settings),
         format!(
             "Stop({})",
             hotkey_string(settings.abort_play_key, settings.abort_play_key_mod)
@@ -325,9 +327,15 @@ pub fn playback_button_tips(settings: &Settings) -> (String, String) {
 }
 
 /// The play/pause button's tooltip for a given strip state — see
-/// [`playback_button_tips`].
-pub fn playback_pause_tip(paused: bool, finished: bool, settings: &Settings) -> String {
-    let verb = if finished {
+/// [`playback_button_tips`]. `text_is_play` is
+/// [`PlaybackStripState::text_is_play`].
+pub fn playback_pause_tip(
+    paused: bool,
+    finished: bool,
+    text_is_play: bool,
+    settings: &Settings,
+) -> String {
+    let verb = if text_is_play || finished {
         "Play"
     } else if paused {
         "Resume"
@@ -408,6 +416,12 @@ pub struct PlaybackStripState {
     /// click restarts playback (C# tbtnPlayPause_Click -> PauseResume ->
     /// Start). Cleared by `notify_started` / a fresh `StatusChanged`.
     pub finished: bool,
+    /// C# `StopPlayback` runs `Text.Replace("Pause","Play")` on the
+    /// button text ONCE; `StartPlayback`/`PausePlayback`/`ResumePlayback`
+    /// never write `"Pause"` back, so every later `Replace` is a no-op
+    /// and the AutoToolTip verb stays `"Play"` for the rest of the
+    /// form's life. Sticky once `Finished` fires.
+    pub text_is_play: bool,
     /// tbtnPlayPause.Enabled.
     pub pause_enabled: bool,
     /// tbtnAbort.Enabled.
@@ -428,6 +442,7 @@ impl Default for PlaybackStripState {
             play_count: "-".to_string(),
             paused: false,
             finished: false,
+            text_is_play: false,
             pause_enabled: true,
             abort_enabled: true,
             exit_enabled: true,
@@ -513,6 +528,8 @@ impl PlaybackStripState {
                 self.status_text = "Stopped.".to_string();
                 self.paused = false;
                 self.finished = true;
+                // C# Text.Replace("Pause","Play") — sticky, see field doc.
+                self.text_is_play = true;
                 self.exit_enabled = true;
                 self.visible = true;
             }
@@ -1605,6 +1622,33 @@ mod tests {
         // C# `Text + "(" + hk + ")"` — no space before the paren.
         assert_eq!(pause, "Pause(Ctrl+P)");
         assert_eq!(stop, "Stop(Ctrl+Q)");
+    }
+
+    #[test]
+    fn playback_tip_verb_stays_play_after_first_finish() {
+        // C# StopPlayback's Text.Replace("Pause","Play") is sticky:
+        // StartPlayback/PausePlayback/ResumePlayback never write "Pause"
+        // back, so the tooltip verb remains "Play" for the form's life.
+        let s = settings();
+        let mut st = PlaybackStripState::default();
+        let env = StripEnv {
+            is_stopped: true,
+            ..StripEnv::new(1)
+        };
+        st.apply_event(&PlaybackEvent::Finished { last_cmd_played: 0 }, &env);
+        assert!(st.text_is_play);
+        assert_eq!(
+            playback_pause_tip(st.paused, st.finished, st.text_is_play, &s),
+            "Play(Ctrl+P)"
+        );
+        // Restart + pause: C# Replace("Pause","Resume") finds no "Pause"
+        // in "Play(...)" — the verb still reads "Play".
+        st.notify_started("Playing...", false);
+        st.paused = true;
+        assert_eq!(
+            playback_pause_tip(st.paused, st.finished, st.text_is_play, &s),
+            "Play(Ctrl+P)"
+        );
     }
 
     #[test]

@@ -1163,6 +1163,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                             ui::strips::playback_pause_tip(
                                 state.paused,
                                 state.finished,
+                                state.text_is_play,
                                 &s,
                             )
                             .into(),

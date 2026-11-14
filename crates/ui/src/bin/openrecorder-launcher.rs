@@ -695,7 +695,13 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                         // recorder strip (Pause/Resume/Play verb).
                         let settings = st.runtime.engine_settings();
                         strip.set_pause_tip(
-                            strips::playback_pause_tip(s.paused, s.finished, &settings).into(),
+                            strips::playback_pause_tip(
+                                s.paused,
+                                s.finished,
+                                s.text_is_play,
+                                &settings,
+                            )
+                            .into(),
                         );
                         strip.set_stop_tip(
                             strips::playback_button_tips(&settings).1.into(),
