@@ -799,14 +799,16 @@ export component EditDialogBase inherits DialogWindow {
         color: #000000;
     }
 
-    // lblHelp (BaseEditIfForm): underlined HotTrack link in WinForms.
-    // Slint Text has no text-decoration, so the underline is approximated
-    // by a 1px rule under the caption text.
-    if root.show-if-chrome : lblHelp := Rectangle {
+    // lblHelp (BaseEditIfForm): underlined HotTrack LinkLabel in
+    // WinForms — focusable (Tab stop), Space activates, dotted focus
+    // rect on focus. Slint Text has no text-decoration, so the
+    // underline is approximated by a 1px rule under the caption text.
+    if root.show-if-chrome : lblHelpScope := WinKeyScope {
         x: 343px;
         y: 9px;
         width: lblHelpTxt.preferred-width;
         height: lblHelpTxt.preferred-height + 1px;
+        space-pressed => { root.help(); }
 
         lblHelpTxt := Text {
             text: "more help about IF statements";
@@ -819,13 +821,19 @@ export component EditDialogBase inherits DialogWindow {
             height: 1px;
             background: #0066cc;
         }
-    }
-    if root.show-if-chrome : TouchArea {
-        x: 343px;
-        y: 9px;
-        width: 160px;
-        height: 15px;
-        clicked => { root.help(); }
+        if lblHelpScope.has-focus : WinFocusRect { }
+        TouchArea {
+            pointer-event(event) => {
+                if event.button == PointerEventButton.left {
+                    if event.kind == PointerEventKind.down {
+                        // WinForms focuses the LinkLabel on mouse-down.
+                        lblHelpScope.focus();
+                    } else if event.kind == PointerEventKind.up {
+                        root.help();
+                    }
+                }
+            }
+        }
     }
 
     btnOk := DlgButton {

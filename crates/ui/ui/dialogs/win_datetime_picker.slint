@@ -1,0 +1,474 @@
+// WinDateTimePicker — WinForms `DateTimePicker` approximation for
+// `Format = DateTimePickerFormat.Custom` (8) + `CustomFormat =
+// "yyyy-MM-dd  HH:mm"` (ScheduleForm.cs:297-298; the C# format string
+// literally contains TWO spaces between the date and time parts).
+//
+// The value is kept as y/m/d/h/m ints, mirroring `dateTimePicker1.Value`
+// (`trigger.StartBoundary`, `DayOfWeek`, `Day` in ScheduleForm.cs:74-92).
+// The text part is display-only: the real control's editable text
+// reverts to a valid date on leave, and its dropdown button (shown for
+// Custom format without UpDown) opens a MonthCalendar popup — ours does
+// the same. `MinDate`/`MaxDate` stay at the .NET defaults
+// 1753-01-01 .. 9998-12-31 (ScheduleForm.cs never sets them), enforced
+// by `clamp-all` and the calendar's prev/next guards.
+//
+// Calendar popup: "< Month Year >" header with << prev-year,
+// < prev-month, > next-month, >> next-year; Su..Sa weekday header
+// (en-US `DayName` abbreviations); 6x7 grid; today and the selected day
+// highlighted; adjacent-month days greyed. Clicking a day commits it
+// and closes; clicking an adjacent-month day navigates first, like
+// WinForms. Known gap: no keyboard navigation inside the popup.
+
+export component WinDateTimePicker inherits Rectangle {
+    // `dateTimePicker1.Value` parts. `month` is 1..=12.
+    in-out property <int> year: 2024;
+    in-out property <int> month: 1;
+    in-out property <int> day: 1;
+    in-out property <int> hour: 0;
+    in-out property <int> minute: 0;
+    in property <bool> enabled: true;
+    // "Today" marker for the calendar — the real MonthCalendar asks the
+    // OS; Slint has no clock, so the host passes the local date in (the
+    // dialog sets it once from `FirstRunDateTime::now()`). 0 = unset.
+    in property <int> today-year: 0;
+    in property <int> today-month: 0;
+    in property <int> today-day: 0;
+    // `in-out` so the host dialog can bind a click-away layer — WinForms
+    // closes the dropdown when focus leaves the control.
+    in-out property <bool> popup-open: false;
+    height: 20px;
+
+    // ---- value helpers ---------------------------------------------------
+
+    function pad2(n: int) -> string {
+        return (n >= 0 && n < 10 ? "0" : "") + n.to-string-unlocalized();
+    }
+
+    // Leap-year rule (proleptic Gregorian, same as `FirstRunDateTime`).
+    function is-leap(y: int) -> bool {
+        return (Math.mod(y, 4) == 0 && Math.mod(y, 100) != 0)
+            || Math.mod(y, 400) == 0;
+    }
+    function days-in-month(y: int, m: int) -> int {
+        if (m == 2) {
+            return is-leap(y) ? 29 : 28;
+        }
+        if (m == 4 || m == 6 || m == 9 || m == 11) {
+            return 30;
+        }
+        return 31;
+    }
+    // Days since 1970-01-01 (Howard Hinnant's `days_from_civil`, same as
+    // the Rust `days_from_civil` test helper). All inputs are >= 1753 so
+    // every division operand is positive.
+    function days-from-civil(y: int, m: int, d: int) -> int {
+        let yy = m <= 2 ? y - 1 : y;
+        let era = Math.floor(yy / 400);
+        let yoe = yy - era * 400;
+        let mp = Math.mod(m + 9, 12);
+        let doy = Math.floor((153 * mp + 2) / 5) + d - 1;
+        let doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+        return era * 146097 + doe - 719468;
+    }
+
+    // Exactly `Value.ToString("yyyy-MM-dd  HH:mm")` — year is always four
+    // digits because clamp-all keeps it inside 1753..=9998.
+    property <string> display-text:
+        root.year.to-string-unlocalized() + "-" + pad2(root.month) + "-"
+        + pad2(root.day) + "  " + pad2(root.hour) + ":" + pad2(root.minute);
+
+    // MinDate/MaxDate defaults (1753-01-01 .. 9998-12-31).
+    function clamp-all() {
+        root.year = min(max(root.year, 1753), 9998);
+        root.month = min(max(root.month, 1), 12);
+        root.day = min(max(root.day, 1), days-in-month(root.year, root.month));
+        root.hour = min(max(root.hour, 0), 23);
+        root.minute = min(max(root.minute, 0), 59);
+    }
+    changed year => { clamp-all(); }
+    changed month => { clamp-all(); }
+    changed day => { clamp-all(); }
+    changed hour => { clamp-all(); }
+    changed minute => { clamp-all(); }
+
+    // ---- calendar state ----------------------------------------------------
+
+    private property <[string]> month-names: [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ];
+    // WinForms shows the OS short day names; en-US -> "Su".."Sa".
+    private property <[string]> dow-names: [
+        "Su", "Mo", "Tu", "We", "Th", "Fr", "Sa",
+    ];
+
+    // Month the popup is displaying — reset to the value's month on open.
+    private property <int> view-year: root.year;
+    private property <int> view-month: root.month;
+    changed popup-open => {
+        if (root.popup-open) {
+            root.view-year = root.year;
+            root.view-month = root.month;
+        }
+    }
+
+    // Sunday-first weekday of the viewed month's 1st (0=Sunday..6=Saturday,
+    // matching the Su..Sa header): 1970-01-01 was a Thursday (=4).
+    // +4000000 keeps the Math.mod argument positive for year 1753.
+    private property <int> start-offset: Math.mod(
+        days-from-civil(root.view-year, root.view-month, 1) + 4 + 4000000, 7);
+    private property <int> dim: days-in-month(root.view-year, root.view-month);
+    private property <int> prev-dim: days-in-month(
+        root.view-month == 1 ? root.view-year - 1 : root.view-year,
+        root.view-month == 1 ? 12 : root.view-month - 1);
+
+    private property <bool> can-prev-month:
+        root.view-year > 1753 || (root.view-year == 1753 && root.view-month > 1);
+    private property <bool> can-next-month:
+        root.view-year < 9998 || (root.view-year == 9998 && root.view-month < 12);
+    private property <bool> can-prev-year: root.view-year > 1753;
+    private property <bool> can-next-year: root.view-year < 9998;
+
+    // Compact grid: the ScheduleForm client area is only 248px tall and
+    // the popup opens at client y=94, so cells stay ~19px (WinForms' own
+    // cells are about that size anyway). 7*21 + 2px border = the 149px
+    // field width; total popup height is 151px -> bottom at 245 < 248.
+    private property <length> cell-w: 21px;
+    private property <length> cell-h: 19px;
+    private property <length> header-h: 19px;
+    private property <length> dow-h: 14px;
+
+    function nav-month(delta: int) {
+        if (delta < 0) {
+            if (root.view-month == 1) {
+                root.view-month = 12;
+                root.view-year -= 1;
+            } else {
+                root.view-month -= 1;
+            }
+        } else {
+            if (root.view-month == 12) {
+                root.view-month = 1;
+                root.view-year += 1;
+            } else {
+                root.view-month += 1;
+            }
+        }
+    }
+    function nav-year(delta: int) {
+        let ny = root.view-year + delta;
+        if (ny >= 1753 && ny <= 9998) {
+            root.view-year = ny;
+        }
+    }
+
+    // ---- field chrome (same as DlgEdit / EditableCombo caret zone) --------
+
+    background: root.enabled ? #ffffff : #f0f0f0;
+    border-width: 1px;
+    border-color: #a0a0a0;
+
+    Text {
+        x: 4px;
+        y: 0px;
+        width: parent.width - 26px;
+        height: parent.height;
+        text: root.display-text;
+        color: root.enabled ? #000000 : #6D6D6D;
+        font-size: 11px;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // Right-hand dropdown button with the WinForms calendar glyph
+    // (white page, dark header band, tiny day dots).
+    drop := Rectangle {
+        x: parent.width - 20px;
+        y: 0px;
+        width: 20px;
+        height: parent.height;
+        background: drop-touch.has-hover && root.enabled ? #dbe9f9
+            : root.popup-open ? #d6d6d6
+            : root.enabled ? #f0f0f0 : #e1e1e1;
+        border-width: 1px;
+        border-color: #a0a0a0;
+
+        glyph := Rectangle {
+            x: (parent.width - 11px) / 2;
+            y: (parent.height - 11px) / 2;
+            width: 11px;
+            height: 11px;
+            background: #ffffff;
+            border-width: 1px;
+            border-color: #404040;
+            // Header band.
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 3px;
+                background: #7a7a7a;
+            }
+            // Two rows of three 1px day dots.
+            for gr in 2 : Rectangle {
+                y: 5px + gr * 3px;
+                for gc in 3 : Rectangle {
+                    x: 2px + gc * 3px;
+                    width: 1px;
+                    height: 1px;
+                    background: #404040;
+                }
+            }
+        }
+
+        drop-touch := TouchArea {
+            enabled: root.enabled;
+            clicked => { root.popup-open = !root.popup-open; }
+        }
+    }
+
+    // ---- calendar popup -----------------------------------------------------
+    // Drawn as an in-window overlay (EditableCombo's dropdown does the
+    // same); the host dialog declares this picker after its other
+    // controls so the popup sits on top.
+
+    if root.popup-open && root.enabled : cal := Rectangle {
+        x: 0px;
+        y: parent.height;
+        width: parent.width;
+        height: 3px + root.header-h + 1px + root.dow-h + root.cell-h * 6;
+        background: #ffffff;
+        border-width: 1px;
+        border-color: #a0a0a0;
+
+        // Header: « prev-year, ‹ prev-month, "Month Year", ›, ».
+        header := Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: root.header-h;
+
+            py := Rectangle {
+                x: 2px;
+                y: 1px;
+                width: 15px;
+                height: parent.height - 2px;
+                background: py-touch.has-hover && root.can-prev-year
+                    ? #d6d6d6 : transparent;
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    text: "«";
+                    color: root.can-prev-year ? #000000 : #a0a0a0;
+                    font-size: 10px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                py-touch := TouchArea {
+                    enabled: root.enabled && root.can-prev-year;
+                    clicked => { root.nav-year(-1); }
+                }
+            }
+            pm := Rectangle {
+                x: 18px;
+                y: 1px;
+                width: 15px;
+                height: parent.height - 2px;
+                background: pm-touch.has-hover && root.can-prev-month
+                    ? #d6d6d6 : transparent;
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    text: "‹";
+                    color: root.can-prev-month ? #000000 : #a0a0a0;
+                    font-size: 10px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                pm-touch := TouchArea {
+                    enabled: root.enabled && root.can-prev-month;
+                    clicked => { root.nav-month(-1); }
+                }
+            }
+            nm := Rectangle {
+                x: parent.width - 33px;
+                y: 1px;
+                width: 15px;
+                height: parent.height - 2px;
+                background: nm-touch.has-hover && root.can-next-month
+                    ? #d6d6d6 : transparent;
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    text: "›";
+                    color: root.can-next-month ? #000000 : #a0a0a0;
+                    font-size: 10px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                nm-touch := TouchArea {
+                    enabled: root.enabled && root.can-next-month;
+                    clicked => { root.nav-month(1); }
+                }
+            }
+            ny := Rectangle {
+                x: parent.width - 17px;
+                y: 1px;
+                width: 15px;
+                height: parent.height - 2px;
+                background: ny-touch.has-hover && root.can-next-year
+                    ? #d6d6d6 : transparent;
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    text: "»";
+                    color: root.can-next-year ? #000000 : #a0a0a0;
+                    font-size: 10px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                ny-touch := TouchArea {
+                    enabled: root.enabled && root.can-next-year;
+                    clicked => { root.nav-year(1); }
+                }
+            }
+            Text {
+                x: 34px;
+                y: 0px;
+                width: parent.width - 68px;
+                height: parent.height;
+                text: root.month-names[root.view-month - 1]
+                    + " " + root.view-year.to-string-unlocalized();
+                color: #000000;
+                font-size: 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        // Separator under the header.
+        Rectangle {
+            x: 1px;
+            y: 1px + root.header-h;
+            width: parent.width - 2px;
+            height: 1px;
+            background: #e1e1e1;
+        }
+
+        // Weekday header — Su Mo Tu We Th Fr Sa.
+        dow := Rectangle {
+            x: 1px;
+            y: 2px + root.header-h;
+            width: parent.width - 2px;
+            height: root.dow-h;
+
+            for i in 7 : Text {
+                x: i * root.cell-w;
+                y: 0px;
+                width: root.cell-w;
+                height: parent.height;
+                text: root.dow-names[i];
+                color: #404040;
+                font-size: 10px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        // 6x7 day grid. `n` is the 1-based day-of-month in the viewed
+        // month (<=0 / >dim are adjacent-month spill cells); cy/cm/cd
+        // resolve the cell's real calendar date for today/selected marks
+        // and for spill-cell navigation on click.
+        for r in 6 : Rectangle {
+            x: 1px;
+            y: 3px + root.header-h + root.dow-h + r * root.cell-h;
+            width: parent.width - 2px;
+            height: root.cell-h;
+
+            for c in 7 : day-cell := Rectangle {
+                x: c * root.cell-w;
+                y: 0px;
+                width: root.cell-w;
+                height: parent.height;
+
+                property <int> n: r * 7 + c - root.start-offset + 1;
+                property <int> cy: n < 1
+                    ? (root.view-month == 1 ? root.view-year - 1 : root.view-year)
+                    : n > root.dim
+                        ? (root.view-month == 12 ? root.view-year + 1 : root.view-year)
+                        : root.view-year;
+                property <int> cm: n < 1
+                    ? (root.view-month == 1 ? 12 : root.view-month - 1)
+                    : n > root.dim
+                        ? (root.view-month == 12 ? 1 : root.view-month + 1)
+                        : root.view-month;
+                property <int> cd: n < 1
+                    ? root.prev-dim + n
+                    : n > root.dim ? n - root.dim : n;
+                property <bool> in-month: n >= 1 && n <= root.dim;
+                // Selected day stays highlighted even as a greyed spill
+                // cell, like WinForms MonthCalendar.
+                property <bool> sel:
+                    cy == root.year && cm == root.month && cd == root.day;
+                property <bool> today-mark:
+                    cy == root.today-year && cm == root.today-month
+                    && cd == root.today-day;
+
+                background: sel ? #0078d7
+                    : cell-touch.has-hover && root.enabled ? #dcebfa
+                    : today-mark ? #ffe1a8
+                    : transparent;
+
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    text: day-cell.cd.to-string-unlocalized();
+                    color: day-cell.sel ? #ffffff
+                        : !day-cell.in-month ? #8f8f8f
+                        : #000000;
+                    font-size: 10px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                cell-touch := TouchArea {
+                    enabled: root.enabled;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        // Commit the clicked cell's real y/m/d — spill
+                        // cells navigate to their month first, like
+                        // WinForms. All reads happen before any write so
+                        // `dim`/`prev-dim` still describe the viewed
+                        // month.
+                        let tn = day-cell.n;
+                        let tdim = root.dim;
+                        let tprev = root.prev-dim;
+                        let ty = tn < 1
+                            ? (root.view-month == 1 ? root.view-year - 1 : root.view-year)
+                            : tn > tdim
+                                ? (root.view-month == 12 ? root.view-year + 1 : root.view-year)
+                                : root.view-year;
+                        let tm = tn < 1
+                            ? (root.view-month == 1 ? 12 : root.view-month - 1)
+                            : tn > tdim
+                                ? (root.view-month == 12 ? 1 : root.view-month + 1)
+                                : root.view-month;
+                        let td = tn < 1 ? tprev + tn : tn > tdim ? tn - tdim : tn;
+                        // Stay inside MinDate/MaxDate (1753..9998); the
+                        // constructed month/day are always valid.
+                        if (ty >= 1753 && ty <= 9998) {
+                            root.year = ty;
+                            root.month = tm;
+                            root.day = td;
+                            root.view-year = ty;
+                            root.view-month = tm;
+                        }
+                        root.popup-open = false;
+                    }
+                }
+            }
+        }
+    }
+}

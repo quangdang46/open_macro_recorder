@@ -1,8 +1,9 @@
 // ScheduleForm — port of EditForms/ScheduleForm.cs (425x248 client).
 // Creates a scheduled task; requires a saved macro file (MacroFilePath).
 
-import { DialogKeyScope, GroupBoxPanel, DlgButton, DlgEdit } from "../edit_dialog_base.slint";
+import { DialogKeyScope, GroupBoxPanel, DlgButton } from "../edit_dialog_base.slint";
 import { WinRadioML, WinSpinInt, WinLink } from "misc_widgets.slint";
+import { WinDateTimePicker } from "win_datetime_picker.slint";
 import { DialogWindow } from "../dialog_window.slint";
 
 export component ScheduleForm inherits DialogWindow {
@@ -27,16 +28,29 @@ export component ScheduleForm inherits DialogWindow {
     // C# `dateTimePicker1`: WinForms DateTimePicker @ (242,74,149x20),
     // Format=Custom(8), CustomFormat="yyyy-MM-dd  HH:mm" (note the TWO
     // spaces between date and time). The C# control shows a dropdown
-    // calendar + up/down spinners; its Value feeds
-    // `trigger.StartBoundary` (all modes) plus `DayOfWeek` (Weekly) and
-    // `Day` (Monthly). Slint has no date-picker widget, so the port
-    // exposes the same CustomFormat string as editable text; Rust
-    // parses/formats it (FirstRunDateTime::parse, ScheduleError::
-    // InvalidFirstRun on failure — C# never validates because the
-    // picker guarantees a valid date). Known gaps vs the real control:
-    // no calendar dropdown, no spinner arrows, and free-text entry can
-    // produce values the picker could not (validated on OK instead).
-    in-out property <string> first-run-text: "";
+    // calendar button (no UpDown spinners for Custom format) and its
+    // Value feeds `trigger.StartBoundary` (all modes) plus `DayOfWeek`
+    // (Weekly) and `Day` (Monthly). The port keeps the value as
+    // y/m/d/h/m ints like `DateTimePicker.Value` — Slint can't parse the
+    // CustomFormat string, so Rust formats/parses it at the boundary
+    // (FirstRunDateTime). Known gap vs the real control: the text part
+    // is display-only (C# lets you type but reverts invalid input on
+    // leave; the calendar is the only input path here).
+    in-out property <int> first-run-year: 2024;
+    in-out property <int> first-run-month: 1;
+    in-out property <int> first-run-day: 1;
+    in-out property <int> first-run-hour: 0;
+    in-out property <int> first-run-minute: 0;
+    // Calendar popup visibility — internal to the dialog; the click-away
+    // layer below binds to this so a click outside closes the dropdown
+    // (WinForms focus-loss behaviour) without reaching the controls.
+    property <bool> cal-popup-open: false;
+    // "Today" for the picker's calendar highlight — Slint has no clock,
+    // so Rust sets the local date once (date part of
+    // `FirstRunDateTime::now()`); 0 = unset.
+    in property <int> today-year: 0;
+    in property <int> today-month: 0;
+    in property <int> today-day: 0;
     in property <string> macro-file-path: "";
 
     callback ok();
@@ -150,14 +164,6 @@ export component ScheduleForm inherits DialogWindow {
         text: "First run at:";
         color: #000000;
     }
-    DlgEdit {
-        x: 242px;
-        y: 74px;
-        width: 149px;
-        height: 20px;
-        text <=> root.first-run-text;
-    }
-
     // linkLabel1 "Open task schedulter..." (12,219) — sic typo verbatim.
     WinLink {
         x: 12px;
@@ -183,6 +189,35 @@ export component ScheduleForm inherits DialogWindow {
         height: 21px;
         text: "Cancel";
         clicked => { root.cancel(); }
+    }
+
+    // dateTimePicker1 — declared last inside dlg-keys so its calendar
+    // popup overlay draws above every other control (it covers the OK /
+    // Cancel buttons while open, like the real top-level dropdown).
+    // The click-away TouchArea sits between the buttons and the picker:
+    // live only while the popup is open, it swallows the dismissing
+    // click instead of activating the covered control.
+    if root.cal-popup-open : TouchArea {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        clicked => { root.cal-popup-open = false; }
+    }
+    WinDateTimePicker {
+        x: 242px;
+        y: 74px;
+        width: 149px;
+        height: 20px;
+        year <=> root.first-run-year;
+        month <=> root.first-run-month;
+        day <=> root.first-run-day;
+        hour <=> root.first-run-hour;
+        minute <=> root.first-run-minute;
+        today-year: root.today-year;
+        today-month: root.today-month;
+        today-day: root.today-day;
+        popup-open <=> root.cal-popup-open;
     }
     } // dlg-keys
 }

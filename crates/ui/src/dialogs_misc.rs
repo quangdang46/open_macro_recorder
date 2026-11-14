@@ -761,18 +761,21 @@ pub const OPEN_TASK_SCHEDULER_ARGS: &str = "schedtasks";
 pub enum ScheduleError {
     /// Dialog shown without a saved `.mcr` (menu guards this upstream).
     MissingMacroFile,
-    /// `first-run-text` did not parse as `yyyy-MM-dd  HH:mm`.
+    /// The schedule draft's first-run text did not parse as
+    /// `"yyyy-MM-dd  HH:mm"` (unreachable through the picker UI, kept as
+    /// a guard for programmatic drafts).
     InvalidFirstRun,
 }
 
-/// Form-facing draft: `first_run` stays text (the `.slint` has no date
-/// picker); convert with [`ScheduleSpec::try_from_draft`].
+/// Form-facing draft: `first_run` stays text at the Rust boundary (the
+/// `.slint` `WinDateTimePicker` speaks y/m/d/h/m ints — Slint can't parse
+/// the CustomFormat string); convert with [`ScheduleDraft::to_spec`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScheduleDraft {
     pub frequency: ScheduleFrequency,
     pub hours: i32,
     pub minutes: i32,
-    /// `first-run-text`, CustomFormat `"yyyy-MM-dd  HH:mm"`.
+    /// `dateTimePicker1.Value` as `"yyyy-MM-dd  HH:mm"`.
     pub first_run_text: String,
     pub macro_file_path: String,
 }
@@ -804,11 +807,21 @@ impl ScheduleDraft {
 // ---- Slint wrappers -------------------------------------------------------
 
 pub fn schedule_draft_from_form(form: &ScheduleForm) -> ScheduleDraft {
+    // `dateTimePicker1.Value` — the picker only emits clamped-valid
+    // dates, so `first_run_text` always round-trips through
+    // `FirstRunDateTime::parse` (C# never had to validate either).
+    let first_run = FirstRunDateTime {
+        year: form.get_first_run_year(),
+        month: form.get_first_run_month() as u32,
+        day: form.get_first_run_day() as u32,
+        hour: form.get_first_run_hour() as u32,
+        minute: form.get_first_run_minute() as u32,
+    };
     ScheduleDraft {
         frequency: ScheduleFrequency::from_i32(form.get_frequency()),
         hours: form.get_hours(),
         minutes: form.get_minutes(),
-        first_run_text: form.get_first_run_text().to_string(),
+        first_run_text: first_run.format(),
         macro_file_path: form.get_macro_file_path().to_string(),
     }
 }
@@ -817,7 +830,22 @@ pub fn apply_schedule_draft_to_form(draft: &ScheduleDraft, form: &ScheduleForm) 
     form.set_frequency(draft.frequency.to_i32());
     form.set_hours(draft.hours);
     form.set_minutes(draft.minutes);
-    form.set_first_run_text(draft.first_run_text.as_str().into());
+    // C# assigns `dateTimePicker1.Value` directly; the .slint picker takes
+    // the same y/m/d/h/m parts, so parse the draft text here. Draft text
+    // is always `format()` output, but fall back to `now()` (the C#
+    // default) rather than push an invalid date into the picker.
+    let dt = FirstRunDateTime::parse(&draft.first_run_text).unwrap_or_else(FirstRunDateTime::now);
+    form.set_first_run_year(dt.year);
+    form.set_first_run_month(dt.month as i32);
+    form.set_first_run_day(dt.day as i32);
+    form.set_first_run_hour(dt.hour as i32);
+    form.set_first_run_minute(dt.minute as i32);
+    // The picker's calendar highlights "today"; Slint has no clock, so
+    // pass the local date in (date part of `FirstRunDateTime::now()`).
+    let today = FirstRunDateTime::now();
+    form.set_today_year(today.year);
+    form.set_today_month(today.month as i32);
+    form.set_today_day(today.day as i32);
     form.set_macro_file_path(draft.macro_file_path.as_str().into());
 }
 

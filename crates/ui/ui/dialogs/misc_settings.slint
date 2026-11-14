@@ -9,7 +9,7 @@
 // plus callbacks for the link labels; duplicate-hotkey validation stays on
 // the Rust side (ValidateHotkeys).
 
-import { DialogKeyScope, GroupBoxPanel, DlgButton } from "../edit_dialog_base.slint";
+import { DialogKeyScope, GroupBoxPanel, DlgButton, WinFocusRect } from "../edit_dialog_base.slint";
 import { WinCheckBox, WinRadioML, WinSpinInt, WinLink, WinTrackBar } from "misc_widgets.slint";
 import { HotkeyControl } from "../../src/hotkey_control.slint";
 import { DialogWindow } from "../dialog_window.slint";
@@ -18,6 +18,9 @@ import { DialogWindow } from "../dialog_window.slint";
 component SettingsTabHeader inherits Rectangle {
     in property <string> title: "";
     in property <bool> selected: false;
+    // Set while the TabControl scope has keyboard focus — WinForms draws
+    // the focus rectangle around the selected tab header.
+    in property <bool> kb-focused: false;
     // WinForms TabControl SizeMode.Normal: each tab auto-sizes to its
     // text plus ~16px of themed padding and the strip does NOT stretch
     // to fill the control width.
@@ -44,6 +47,7 @@ component SettingsTabHeader inherits Rectangle {
     TouchArea {
         clicked => { root.activate(); }
     }
+    if root.selected && root.kb-focused : WinFocusRect { }
     callback activate();
 }
 
@@ -146,31 +150,76 @@ export component SettingsForm inherits DialogWindow {
         border-color: #a0a0a0;
         background: transparent;
     }
-    tab-strip := HorizontalLayout {
+    // btnOK (331,342) / btnCancel (412,342). Declared before the
+    // TabControl scope so Slint's declaration-order Tab traversal hits
+    // them first — C# TabIndex: btnOK=0, btnCancel=1, tabControl1=2.
+    DlgButton {
+        x: 331px;
+        y: 342px;
+        width: 75px;
+        height: 23px;
+        text: "OK";
+        clicked => { root.ok(); }
+    }
+    DlgButton {
+        x: 412px;
+        y: 342px;
+        width: 75px;
+        height: 23px;
+        text: "Cancel";
+        clicked => { root.cancel(); }
+    }
+
+    // WinForms TabControl is ONE tab stop: once focused, arrow keys move
+    // the selected tab (no wraparound). The scope wraps the header strip
+    // so Tab lands here once, not once per header.
+    tab-scope := FocusScope {
         x: 13px;
         y: 13px;
+        // Covers the header strip row; the scope itself is invisible.
+        width: 473px;
         height: 21px;
-        spacing: 0px;
+        capture-key-pressed(event) => {
+            if event.text == Key.RightArrow || event.text == Key.DownArrow {
+                if root.current-tab < 3 { root.current-tab += 1; }
+                accept
+            } else if event.text == Key.LeftArrow || event.text == Key.UpArrow {
+                if root.current-tab > 0 { root.current-tab -= 1; }
+                accept
+            } else {
+                reject
+            }
+        }
 
-        SettingsTabHeader {
-            title: "General";
-            selected: root.current-tab == 0;
-            activate => { root.current-tab = 0; }
-        }
-        SettingsTabHeader {
-            title: "Recording settings";
-            selected: root.current-tab == 1;
-            activate => { root.current-tab = 1; }
-        }
-        SettingsTabHeader {
-            title: "Playback settings";
-            selected: root.current-tab == 2;
-            activate => { root.current-tab = 2; }
-        }
-        SettingsTabHeader {
-            title: "Keyboard shortcuts (hotkeys)";
-            selected: root.current-tab == 3;
-            activate => { root.current-tab = 3; }
+        tab-strip := HorizontalLayout {
+            width: 100%;
+            height: 21px;
+            spacing: 0px;
+
+            SettingsTabHeader {
+                title: "General";
+                selected: root.current-tab == 0;
+                kb-focused: tab-scope.has-focus;
+                activate => { root.current-tab = 0; }
+            }
+            SettingsTabHeader {
+                title: "Recording settings";
+                selected: root.current-tab == 1;
+                kb-focused: tab-scope.has-focus;
+                activate => { root.current-tab = 1; }
+            }
+            SettingsTabHeader {
+                title: "Playback settings";
+                selected: root.current-tab == 2;
+                kb-focused: tab-scope.has-focus;
+                activate => { root.current-tab = 2; }
+            }
+            SettingsTabHeader {
+                title: "Keyboard shortcuts (hotkeys)";
+                selected: root.current-tab == 3;
+                kb-focused: tab-scope.has-focus;
+                activate => { root.current-tab = 3; }
+            }
         }
     }
 
@@ -556,22 +605,5 @@ export component SettingsForm inherits DialogWindow {
         }
     }
 
-    // btnOK (331,342) / btnCancel (412,342).
-    DlgButton {
-        x: 331px;
-        y: 342px;
-        width: 75px;
-        height: 23px;
-        text: "OK";
-        clicked => { root.ok(); }
-    }
-    DlgButton {
-        x: 412px;
-        y: 342px;
-        width: 75px;
-        height: 23px;
-        text: "Cancel";
-        clicked => { root.cancel(); }
-    }
     } // dlg-keys
 }

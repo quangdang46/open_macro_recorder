@@ -1260,8 +1260,8 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         }
     };
     // C# `DateTimePicker.Value` defaults to now and the radio defaults
-    // to One time — without this the empty `first-run-text` makes every
-    // OK click fail `to_spec` validation.
+    // to One time — without this the picker's 2024-01-01 defaults make
+    // every OK click schedule a stale date.
     let draft = dialogs_misc::ScheduleDraft::from_spec(
         &dialogs_misc::ScheduleSpec::new(),
         &file_path.clone().unwrap_or_default(),
