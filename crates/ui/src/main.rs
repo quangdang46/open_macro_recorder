@@ -47,6 +47,92 @@ use slint::{ComponentHandle, Model as _};
 /// autoplay->autoclose exit prompt enough without busy-polling.
 const SHELL_TICK: Duration = Duration::from_millis(50);
 
+/// Gather the `menu_nav` inputs from the live window: current nav state,
+/// drop-level rows for all seven titles, and mid/leaf rows for the open
+/// sub1/sub2 popups. Shared by `menu-nav-key` and `menu-nav-char`.
+fn gather_menu_nav_ctx(
+    win: &ui::MainWindow,
+) -> (
+    ui::menu_nav::MenuNavState,
+    Vec<Vec<ui::menu_nav::NavRow>>,
+    Vec<ui::menu_nav::NavRow>,
+    Vec<ui::menu_nav::NavRow>,
+) {
+    let recent: Vec<String> = {
+        let m = win.get_recent_files();
+        (0..m.row_count())
+            .filter_map(|i| m.row_data(i))
+            .map(|s| s.to_string())
+            .collect()
+    };
+    let st = ui::menu_nav::MenuNavState {
+        menu_kb: win.get_menu_kb(),
+        open_index: win.get_menu_open_index(),
+        sel_top: win.get_menu_sel_top(),
+        sel_drop: win.get_menu_sel_drop(),
+        sel_mid: win.get_menu_sel_mid(),
+        sel_leaf: win.get_menu_sel_leaf(),
+        sub1: win.get_menu_sub1(),
+        sub2: win.get_menu_sub2(),
+    };
+    // Drop-level row sets for all seven titles (menu cycling).
+    let models = [
+        win.get_menu_items_file(),
+        win.get_menu_items_edit(),
+        win.get_menu_items_view(),
+        win.get_menu_items_insert(),
+        win.get_menu_items_actions(),
+        win.get_menu_items_tools(),
+        win.get_menu_items_help(),
+    ];
+    let menus: Vec<Vec<ui::menu_nav::NavRow>> = models
+        .iter()
+        .map(|m| ui::menu_nav::drop_rows(m, &recent))
+        .collect();
+    // Mid/leaf rows for the currently open sub1/sub2 popups.
+    let drop_idx = if st.open_index >= 0 {
+        st.open_index
+    } else {
+        st.sel_top.max(0)
+    }
+    .clamp(0, ui::menu_nav::TITLES as i32 - 1) as usize;
+    let (mid, leaf): (Vec<ui::menu_nav::NavRow>, Vec<ui::menu_nav::NavRow>) = if st.sub1 >= 0 {
+        match models[drop_idx].row_data(st.sub1 as usize) {
+            Some(node) if node.recent => (ui::menu_nav::recent_rows(&recent), Vec::new()),
+            Some(node) => {
+                let mid_model = node.children;
+                let mid_rows = ui::menu_nav::mid_rows(&mid_model);
+                let leaf_rows = if st.sub2 >= 0 {
+                    mid_model
+                        .row_data(st.sub2 as usize)
+                        .map(|m| ui::menu_nav::leaf_rows(&m.children))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (mid_rows, leaf_rows)
+            }
+            None => (Vec::new(), Vec::new()),
+        }
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    (st, menus, mid, leaf)
+}
+
+/// Push a `menu_nav` result state back onto the window's `menu-*`
+/// properties.
+fn push_menu_nav_state(win: &ui::MainWindow, ns: &ui::menu_nav::MenuNavState) {
+    win.set_menu_kb(ns.menu_kb);
+    win.set_menu_open_index(ns.open_index);
+    win.set_menu_sel_top(ns.sel_top);
+    win.set_menu_sel_drop(ns.sel_drop);
+    win.set_menu_sel_mid(ns.sel_mid);
+    win.set_menu_sel_leaf(ns.sel_leaf);
+    win.set_menu_sub1(ns.sub1);
+    win.set_menu_sub2(ns.sub2);
+}
+
 fn main() -> ExitCode {
     // "Segoe UI" is not a macOS face; register any copies found on disk
     // (Wine prefixes etc.) so the toolbar RECORD/PLAY labels match the
@@ -589,82 +675,14 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
                 return;
             };
-            let recent: Vec<String> = {
-                let m = win.get_recent_files();
-                (0..m.row_count())
-                    .filter_map(|i| m.row_data(i))
-                    .map(|s| s.to_string())
-                    .collect()
-            };
-            let st = ui::menu_nav::MenuNavState {
-                menu_kb: win.get_menu_kb(),
-                open_index: win.get_menu_open_index(),
-                sel_top: win.get_menu_sel_top(),
-                sel_drop: win.get_menu_sel_drop(),
-                sel_mid: win.get_menu_sel_mid(),
-                sel_leaf: win.get_menu_sel_leaf(),
-                sub1: win.get_menu_sub1(),
-                sub2: win.get_menu_sub2(),
-            };
-            // Drop-level row sets for all seven titles (menu cycling).
-            let models = [
-                win.get_menu_items_file(),
-                win.get_menu_items_edit(),
-                win.get_menu_items_view(),
-                win.get_menu_items_insert(),
-                win.get_menu_items_actions(),
-                win.get_menu_items_tools(),
-                win.get_menu_items_help(),
-            ];
-            let menus: Vec<Vec<ui::menu_nav::NavRow>> = models
-                .iter()
-                .map(|m| ui::menu_nav::drop_rows(m, &recent))
-                .collect();
-            // Mid/leaf rows for the currently open sub1/sub2 popups.
-            let drop_idx = if st.open_index >= 0 {
-                st.open_index
-            } else {
-                st.sel_top.max(0)
-            }
-            .clamp(0, ui::menu_nav::TITLES as i32 - 1) as usize;
-            let (mid, leaf): (Vec<ui::menu_nav::NavRow>, Vec<ui::menu_nav::NavRow>) = if st.sub1
-                >= 0
-            {
-                match models[drop_idx].row_data(st.sub1 as usize) {
-                    Some(node) if node.recent => (ui::menu_nav::recent_rows(&recent), Vec::new()),
-                    Some(node) => {
-                        let mid_model = node.children;
-                        let mid_rows = ui::menu_nav::mid_rows(&mid_model);
-                        let leaf_rows = if st.sub2 >= 0 {
-                            mid_model
-                                .row_data(st.sub2 as usize)
-                                .map(|m| ui::menu_nav::leaf_rows(&m.children))
-                                .unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-                        (mid_rows, leaf_rows)
-                    }
-                    None => (Vec::new(), Vec::new()),
-                }
-            } else {
-                (Vec::new(), Vec::new())
-            };
+            let (st, menus, mid, leaf) = gather_menu_nav_ctx(&win);
             let ctx = ui::menu_nav::NavCtx {
                 menus: &menus,
                 mid: &mid,
                 leaf: &leaf,
             };
             let res = ui::menu_nav::nav_key(&st, key, &ctx);
-            let ns = res.state;
-            win.set_menu_kb(ns.menu_kb);
-            win.set_menu_open_index(ns.open_index);
-            win.set_menu_sel_top(ns.sel_top);
-            win.set_menu_sel_drop(ns.sel_drop);
-            win.set_menu_sel_mid(ns.sel_mid);
-            win.set_menu_sel_leaf(ns.sel_leaf);
-            win.set_menu_sub1(ns.sub1);
-            win.set_menu_sub2(ns.sub2);
+            push_menu_nav_state(&win, &res.state);
             // Enter on a leaf fires the same callback a click would —
             // `invoke_*` runs the `on_menu_action`/`on_insert_command`
             // handlers registered above.
@@ -675,6 +693,46 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     win.invoke_insert_command(action.into());
                 }
             }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        // Incremental-search buffer: (text, last-keystroke). Resets after
+        // a 1s pause; a repeated final char restarts the buffer so
+        // "sss" cycles S-items like WinForms.
+        let type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
+        window.on_menu_nav_char(move |text| {
+            let Some(win) = weak.upgrade() else { return };
+            let chars: Vec<char> = text
+                .chars()
+                .filter(|c| !c.is_control() && !c.is_whitespace())
+                .collect();
+            if chars.is_empty() {
+                return;
+            }
+            let needle = {
+                let mut b = type_buf.borrow_mut();
+                if b.1.elapsed() > Duration::from_millis(1000) {
+                    b.0.clear();
+                }
+                b.1 = std::time::Instant::now();
+                for c in chars {
+                    let lc = c.to_lowercase().next().unwrap_or(c);
+                    if b.0.chars().last() == Some(lc) && b.0.chars().count() > 1 {
+                        b.0.clear();
+                    }
+                    b.0.push(lc);
+                }
+                b.0.clone()
+            };
+            let (st, menus, mid, leaf) = gather_menu_nav_ctx(&win);
+            let ctx = ui::menu_nav::NavCtx {
+                menus: &menus,
+                mid: &mid,
+                leaf: &leaf,
+            };
+            let ns = ui::menu_nav::type_ahead(&st, &needle, &ctx);
+            push_menu_nav_state(&win, &ns);
         });
     }
 

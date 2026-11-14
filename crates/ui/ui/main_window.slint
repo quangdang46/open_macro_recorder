@@ -454,6 +454,9 @@ export component MainWindow inherits Window {
     // Navigation key press — codes match `menu_nav::NavKey::from_code`
     // (0=Up 1=Down 2=Left 3=Right 4=Enter 5=Esc 6=Alt 7=F10).
     callback menu-nav-key(int);
+    // Menu/dropdown incremental search — printable text while a menu is
+    // open or menu mode is active (WinForms MenuStrip type-ahead).
+    callback menu-nav-char(string);
 
     // C# `ShortcutKeys` fallback for the three configured app hotkeys —
     // returns the menu action id ("" = no match). Args: key text +
@@ -532,6 +535,13 @@ export component MainWindow inherits Window {
             }
             if (event.text == Key.Escape) {
                 root.menu-nav-key(5);
+                return accept;
+            }
+            // Type-ahead: any remaining printable text while a menu is
+            // open / menu mode is active feeds the incremental-search
+            // buffer (WinForms MenuStrip letter-jump).
+            if (event.text != "" && event.text != " ") {
+                root.menu-nav-char(event.text);
                 return accept;
             }
             reject

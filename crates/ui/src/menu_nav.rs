@@ -25,6 +25,11 @@ use slint::{Model, ModelRc};
 /// Number of top-level titles (File..Help) — `MenuStrip.titles`.
 pub const TITLES: usize = 7;
 
+/// Title labels for type-ahead on the menu bar — keep in sync with
+/// `menu_strip.slint` `MenuStrip.titles`.
+pub const TITLES_TEXT: [&str; TITLES] =
+    ["File", "Edit", "View", "Insert", "Actions", "Tools", "Help"];
+
 /// Navigation keys forwarded by `main_window.slint` `kb.key-pressed`.
 /// Codes are part of the .slint/Rust contract — keep in sync with the
 /// `menu-nav-key(...)` call sites there.
@@ -74,6 +79,9 @@ pub struct NavRow {
     /// `menu-action` (0) vs `insert-command` (1) callback.
     pub action: String,
     pub kind: i32,
+    /// Item label for incremental search (type-ahead); `""` on
+    /// separators. Matched case-insensitively as a prefix.
+    pub text: String,
 }
 
 /// Mirror of the `MainWindow` `menu-*` properties. `-1` = "none" for
@@ -465,6 +473,76 @@ pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
     NavResult { state: s, activate }
 }
 
+/// Index of the next selectable row whose `text` starts with `needle`
+/// (both already lowercase), searching AFTER `from` and wrapping —
+/// WinForms menu/dropdown incremental search cycles. -1 when none.
+fn type_match(rows: &[NavRow], needle: &str, from: i32) -> i32 {
+    let n = rows.len() as i32;
+    if n == 0 {
+        return -1;
+    }
+    for off in 1..=n {
+        let i = (from + off).rem_euclid(n);
+        let r = &rows[i as usize];
+        if r.selectable && r.text.to_lowercase().starts_with(needle) {
+            return i;
+        }
+    }
+    -1
+}
+
+/// Menu/dropdown incremental search (WinForms `ToolStrip`/`MenuStrip`
+/// type-ahead). `needle` is the caller's accumulated lowercase buffer.
+/// Only moves the highlight — a matched row with a popup does NOT
+/// auto-open its submenu (same as arrow-key navigation, which requires
+/// Right/Enter to descend).
+pub fn type_ahead(st: &MenuNavState, needle: &str, ctx: &NavCtx) -> MenuNavState {
+    let mut s = st.clone();
+    if needle.is_empty() || !(s.open_index >= 0 || s.menu_kb) {
+        return s;
+    }
+    match level(st) {
+        Level::Title => {
+            // Menu bar: pick the next title whose label starts with the
+            // needle and open its dropdown (WinForms opens the menu).
+            let n = TITLES_TEXT.len() as i32;
+            for off in 1..=n {
+                let i = (s.sel_top + off).rem_euclid(n);
+                if TITLES_TEXT[i as usize].to_lowercase().starts_with(needle) {
+                    open_dropdown(&mut s, ctx, i);
+                    return s;
+                }
+            }
+        }
+        Level::Drop => {
+            let rows = drop_rows_at(ctx, s.open_index);
+            let hit = type_match(rows, needle, s.sel_drop);
+            if hit >= 0 {
+                s.sel_drop = hit;
+                s.sel_mid = -1;
+                s.sel_leaf = -1;
+                s.sub1 = -1;
+                s.sub2 = -1;
+            }
+        }
+        Level::Sub1 => {
+            let hit = type_match(ctx.mid, needle, s.sel_mid);
+            if hit >= 0 {
+                s.sel_mid = hit;
+                s.sel_leaf = -1;
+                s.sub2 = -1;
+            }
+        }
+        Level::Leaf => {
+            let hit = type_match(ctx.leaf, needle, s.sel_leaf);
+            if hit >= 0 {
+                s.sel_leaf = hit;
+            }
+        }
+    }
+    s
+}
+
 // ---- NavRow builders (generated Slint structs -> pure data) -----------
 
 fn first_sel_idx(count: usize, selectable: impl Fn(usize) -> bool) -> i32 {
@@ -498,6 +576,7 @@ pub fn recent_rows(files: &[String]) -> Vec<NavRow> {
             sub_first: -1,
             action: format!("file.open-recent:{f}"),
             kind: 0,
+            text: f.clone(),
         })
         .collect();
     rows.push(NavRow {
@@ -506,6 +585,7 @@ pub fn recent_rows(files: &[String]) -> Vec<NavRow> {
         sub_first: -1,
         action: String::new(),
         kind: 0,
+        text: String::new(),
     });
     rows.push(NavRow {
         selectable: true,
@@ -513,6 +593,7 @@ pub fn recent_rows(files: &[String]) -> Vec<NavRow> {
         sub_first: -1,
         action: "file.clear-recent".to_string(),
         kind: 0,
+        text: "Clear recent items".to_string(),
     });
     rows
 }
@@ -541,6 +622,7 @@ pub fn drop_rows(items: &ModelRc<MenuNode1>, recent: &[String]) -> Vec<NavRow> {
                 sub_first,
                 action: n.action.to_string(),
                 kind: n.kind,
+                text: n.label.to_string(),
             }
         })
         .collect()
@@ -567,6 +649,7 @@ pub fn mid_rows(items: &ModelRc<MenuNode2>) -> Vec<NavRow> {
                 sub_first,
                 action: n.action.to_string(),
                 kind: n.kind,
+                text: n.label.to_string(),
             }
         })
         .collect()
@@ -582,6 +665,7 @@ pub fn leaf_rows(items: &ModelRc<MenuLeafItem>) -> Vec<NavRow> {
             sub_first: -1,
             action: n.action.to_string(),
             kind: n.kind,
+            text: n.label.to_string(),
         })
         .collect()
 }
@@ -597,6 +681,7 @@ mod tests {
             sub_first,
             action: action.to_string(),
             kind: 0,
+            text: String::new(),
         }
     }
 
@@ -904,5 +989,87 @@ mod tests {
         assert!(rows[1].selectable);
         assert!(!rows[2].selectable); // separator
         assert!(rows[3].selectable && rows[3].action == "file.clear-recent");
+    }
+
+    /// drop() with labels so type-ahead has something to match.
+    fn labeled_drop() -> Vec<NavRow> {
+        vec![
+            NavRow {
+                text: "Open".into(),
+                ..row(true, false, -1, "a")
+            },
+            NavRow {
+                text: "Save".into(),
+                ..row(true, false, -1, "b")
+            },
+            row(false, false, -1, ""),
+            NavRow {
+                text: "Recent".into(),
+                ..row(true, true, 0, "")
+            },
+            NavRow {
+                text: "Exit".into(),
+                ..row(true, false, -1, "c")
+            },
+        ]
+    }
+
+    #[test]
+    fn type_ahead_on_titles_opens_matching_menu() {
+        let st = MenuNavState {
+            menu_kb: true,
+            sel_top: 0,
+            ..Default::default()
+        };
+        let menus = seven_menus();
+        let m = vec![];
+        let l = vec![];
+        // "h" -> Help is index 6; search wraps past File..Tools.
+        let ns = type_ahead(&st, "h", &ctx(&menus, &m, &l));
+        assert_eq!(ns.open_index, 6);
+        assert!(ns.menu_kb);
+    }
+
+    #[test]
+    fn type_ahead_on_drop_moves_highlight_and_skips_separators() {
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: 0,
+            ..Default::default()
+        };
+        let mut menus = seven_menus();
+        menus[0] = labeled_drop();
+        let m = vec![];
+        let l = vec![];
+        let ns = type_ahead(&st, "e", &ctx(&menus, &m, &l));
+        // "e" matches "Exit" at index 4 (searched after sel_drop=0).
+        assert_eq!(ns.sel_drop, 4);
+        // Multi-char needle narrows further.
+        let ns = type_ahead(&ns, "ex", &ctx(&menus, &m, &l));
+        assert_eq!(ns.sel_drop, 4);
+    }
+
+    #[test]
+    fn type_ahead_no_match_keeps_state() {
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: 1,
+            ..Default::default()
+        };
+        let menus = seven_menus();
+        let m = vec![];
+        let l = vec![];
+        let ns = type_ahead(&st, "zzz", &ctx(&menus, &m, &l));
+        assert_eq!(ns, st);
+    }
+
+    #[test]
+    fn type_ahead_inactive_without_menu() {
+        let st = MenuNavState::default();
+        let menus = seven_menus();
+        let m = vec![];
+        let l = vec![];
+        let ns = type_ahead(&st, "f", &ctx(&menus, &m, &l));
+        assert_eq!(ns, st);
     }
 }

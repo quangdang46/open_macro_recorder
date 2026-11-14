@@ -918,7 +918,17 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
         st.type_buf.clear();
     }
     st.type_at = std::time::Instant::now();
-    st.type_buf.push_str(&text.to_lowercase());
+    // A repeated final char restarts the search so "sss" cycles
+    // S-items (WinForms incremental-search behaviour).
+    let ch = text
+        .chars()
+        .next()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .unwrap_or_default();
+    if st.type_buf.chars().last() == Some(ch) && st.type_buf.chars().count() > 1 {
+        st.type_buf.clear();
+    }
+    st.type_buf.push(ch);
     let needle = st.type_buf.clone();
     let entries = st.runtime.entries();
     // Start searching AFTER the focused/anchored row, wrap around.
