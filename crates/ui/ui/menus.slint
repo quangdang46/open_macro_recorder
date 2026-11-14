@@ -60,7 +60,8 @@ export component DropDownMenu inherits Rectangle {
             x: parent.width - 12px - self.width;
             y: (parent.height - 12px) / 2;
             text: row.shortcut;
-            color: touch.has-hover && row.enabled ? #ffffff : #606060;
+            color: touch.has-hover && row.enabled ? #ffffff
+                : (row.enabled ? #000000 : #6d6d6d);
             font-size: 11px;
         }
 

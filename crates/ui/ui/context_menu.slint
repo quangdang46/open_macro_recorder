@@ -115,7 +115,9 @@ export component ContextMenuLeafPanel inherits Rectangle {
                 // File-menu pixels), not nearly full-width.
                 x: 32px;
                 y: (parent.height - 1px) / 2;
-                width: parent.width - 40px;
+                // Reference File-menu pixels: the rule runs to ~2px of the
+                // inner right edge (only the left gutter is inset).
+                width: parent.width - 36px;
                 height: 1px;
                 background: #a0a0a0;
             }
@@ -192,6 +194,11 @@ export component ContextMenuSubPanel inherits Rectangle {
     // (`context-nav-sel-leaf`). -1 = none.
     in property <int> key-sel: -1;
     in property <int> sel-leaf: -1;
+    // Viewport width (body px) and this panel's absolute x — used to
+    // flip leaf popups left when they'd overflow the right edge
+    // (WinForms ContextMenuStrip behaviour).
+    in property <length> vp-w: 100000px;
+    in property <length> abs-left: 0px;
 
     private property <length> item-row-h: 30px;
     private property <length> sep-row-h: 6px;
@@ -222,7 +229,9 @@ export component ContextMenuSubPanel inherits Rectangle {
                 // File-menu pixels), not nearly full-width.
                 x: 32px;
                 y: (parent.height - 1px) / 2;
-                width: parent.width - 40px;
+                // Reference File-menu pixels: the rule runs to ~2px of the
+                // inner right edge (only the left gutter is inset).
+                width: parent.width - 36px;
                 height: 1px;
                 background: #a0a0a0;
             }
@@ -303,10 +312,14 @@ export component ContextMenuSubPanel inherits Rectangle {
 
             // Leaf popup — child of the row so it anchors to the row's
             // right edge; declared last so it paints on top. `if`
-            // destroys it when closed, resetting its state.
+            // destroys it when closed, resetting its state. Flips to the
+            // parent's left when it would overflow the body's right edge
+            // (WinForms ContextMenuStrip behaviour).
             if !item.separator && item.children.length > 0 && root.open-sub == i
                 : ContextMenuLeafPanel {
-                x: root.width - 1px;
+                property <bool> flip: root.abs-left + root.width - 1px
+                    + item.submenu-width * 1px > root.vp-w;
+                x: flip ? 1px - item.submenu-width * 1px : root.width - 1px;
                 y: 0px;
                 // WinForms auto-sizes each dropdown to its widest item —
                 // the designer `Size.Width` carried on `submenu-width`.
@@ -337,6 +350,10 @@ export component ContextMenuPanel inherits Rectangle {
     in property <int> key-sel: -1;
     in property <int> sel-sub: -1;
     in property <int> sel-leaf: -1;
+    // Viewport width (body px) — submenus flip left when they'd overflow
+    // the body's right edge (WinForms ContextMenuStrip behaviour). This
+    // panel's absolute x is `root.x` (direct child of `ContextMenu`).
+    in property <length> vp-w: 100000px;
 
     // Switching the open submenu row closes its leaf popup — same as
     // WinForms, where only one popup path stays open.
@@ -371,7 +388,9 @@ export component ContextMenuPanel inherits Rectangle {
                 // File-menu pixels), not nearly full-width.
                 x: 32px;
                 y: (parent.height - 1px) / 2;
-                width: parent.width - 40px;
+                // Reference File-menu pixels: the rule runs to ~2px of the
+                // inner right edge (only the left gutter is inset).
+                width: parent.width - 36px;
                 height: 1px;
                 background: #a0a0a0;
             }
@@ -448,14 +467,21 @@ export component ContextMenuPanel inherits Rectangle {
             }
 
             // Submenu popup — child of the row so it anchors to the
-            // row's right edge; declared last so it paints on top.
+            // row's right edge; declared last so it paints on top. Flips
+            // to the panel's left when it would overflow the body's right
+            // edge (WinForms ContextMenuStrip behaviour).
             if !item.separator && item.children.length > 0 && root.open-sub == i
                 : ContextMenuSubPanel {
-                x: root.width - 1px;
+                property <bool> flip: root.x + root.width - 1px
+                    + item.submenu-width * 1px > root.vp-w;
+                x: flip ? 1px - item.submenu-width * 1px : root.width - 1px;
                 y: 0px;
                 width: item.submenu-width * 1px;
                 height: item.submenu-height * 1px;
                 items: item.children;
+                abs-left: root.x + (flip ? 1px - item.submenu-width * 1px
+                    : root.width - 1px);
+                vp-w: root.vp-w;
                 open-sub <=> root.open-sub2;
                 key-sel: root.sel-sub;
                 sel-leaf: root.sel-leaf;
@@ -514,6 +540,7 @@ export component ContextMenu inherits Rectangle {
         width: root.menu-width;
         height: root.menu-height;
         items: root.items;
+        vp-w: root.width;
         open-sub <=> root.open-sub1;
         open-sub2 <=> root.open-sub2;
         key-sel: root.sel-top;

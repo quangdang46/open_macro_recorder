@@ -146,7 +146,9 @@ export component MenuLeafPanel inherits Rectangle {
                 // File-menu pixels), not nearly full-width.
                 x: 32px;
                 y: (parent.height - 1px) / 2;
-                width: parent.width - 40px;
+                // Reference File-menu pixels: the rule runs to ~2px of the
+                // inner right edge (only the left gutter is inset).
+                width: parent.width - 36px;
                 height: 1px;
                 background: #a0a0a0;
             }
@@ -199,7 +201,10 @@ export component MenuLeafPanel inherits Rectangle {
                     x: parent.width - 12px - self.width;
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
-                    color: lit ? #ffffff : #606060;
+                    // ForeColor like the label (reference File-menu pixels:
+                    // shortcut glyphs are pure black, not grey).
+                    color: lit ? #ffffff
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
                 }
 
@@ -230,6 +235,11 @@ export component MenuMidPanel inherits Rectangle {
     // selection for the `MenuLeafPanel` popup (MainWindow `menu-sel-*`).
     in property <int> key-sel: -1;
     in property <int> sel-leaf: -1;
+    // Viewport width (body px) and this panel's absolute x — used to
+    // flip leaf popups left when they'd overflow the right edge
+    // (WinForms ToolStripDropDown behaviour).
+    in property <length> vp-w: 100000px;
+    in property <length> abs-left: 0px;
 
     background: white;
     border-width: 1px;
@@ -258,7 +268,9 @@ export component MenuMidPanel inherits Rectangle {
                 // File-menu pixels), not nearly full-width.
                 x: 32px;
                 y: (parent.height - 1px) / 2;
-                width: parent.width - 40px;
+                // Reference File-menu pixels: the rule runs to ~2px of the
+                // inner right edge (only the left gutter is inset).
+                width: parent.width - 36px;
                 height: 1px;
                 background: #a0a0a0;
             }
@@ -307,14 +319,16 @@ export component MenuMidPanel inherits Rectangle {
                         - (has-popup ? 14px : 0px);
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
-                    color: lit ? #ffffff : #606060;
+                    color: lit ? #ffffff
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
                 }
                 if has-popup : Text {
                     x: parent.width - 14px;
                     y: (parent.height - 9px) / 2;
                     text: "►";
-                    color: lit ? #ffffff : #404040;
+                    color: lit ? #ffffff
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 8px;
                 }
 
@@ -342,10 +356,14 @@ export component MenuMidPanel inherits Rectangle {
 
             // Leaf popup — child of the row so it anchors to the row's
             // right edge; declared last so it paints on top. `if`
-            // destroys it when closed, resetting its state.
+            // destroys it when closed, resetting its state. Flips to the
+            // parent's left when it would overflow the body's right edge
+            // (WinForms ToolStripDropDown behaviour).
             if !item.sep && item.children.length > 0 && root.open-sub == i
                 : MenuLeafPanel {
-                x: root.width;
+                property <bool> flip: root.abs-left + root.width
+                    + item.sub-w * 1px > root.vp-w;
+                x: flip ? 1px - item.sub-w * 1px : root.width;
                 y: 0px;
                 width: item.sub-w * 1px;
                 height: item.sub-h * 1px;
@@ -423,7 +441,9 @@ export component MenuRecentPanel inherits Rectangle {
                 // File-menu pixels), not nearly full-width.
                 x: 32px;
                 y: (parent.height - 1px) / 2;
-                width: parent.width - 40px;
+                // Reference File-menu pixels: the rule runs to ~2px of the
+                // inner right edge (only the left gutter is inset).
+                width: parent.width - 36px;
                 height: 1px;
                 background: #a0a0a0;
             }
@@ -480,6 +500,10 @@ export component MenuDropPanel inherits Rectangle {
     in property <int> key-sel: -1;
     in property <int> sel-mid: -1;
     in property <int> sel-leaf: -1;
+    // Viewport width (body px) — submenus flip left when they'd overflow
+    // the body's right edge (WinForms ToolStripDropDown behaviour). This
+    // panel's absolute x is `root.x` (direct child of MenuDropOverlay).
+    in property <length> vp-w: 100000px;
 
     // Switching the open mid/recent row closes its leaf popup — same as
     // WinForms, where only one popup path stays open.
@@ -512,7 +536,9 @@ export component MenuDropPanel inherits Rectangle {
                 // File-menu pixels), not nearly full-width.
                 x: 32px;
                 y: (parent.height - 1px) / 2;
-                width: parent.width - 40px;
+                // Reference File-menu pixels: the rule runs to ~2px of the
+                // inner right edge (only the left gutter is inset).
+                width: parent.width - 36px;
                 height: 1px;
                 background: #a0a0a0;
             }
@@ -561,14 +587,16 @@ export component MenuDropPanel inherits Rectangle {
                         - (has-popup ? 14px : 0px);
                     y: (parent.height - 12px) / 2;
                     text: item.shortcut;
-                    color: lit ? #ffffff : #606060;
+                    color: lit ? #ffffff
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 11px;
                 }
                 if has-popup : Text {
                     x: parent.width - 14px;
                     y: (parent.height - 9px) / 2;
                     text: "►";
-                    color: lit ? #ffffff : #404040;
+                    color: lit ? #ffffff
+                        : (item.enabled ? #000000 : #6d6d6d);
                     font-size: 8px;
                 }
 
@@ -591,23 +619,32 @@ export component MenuDropPanel inherits Rectangle {
                 }
             }
 
-            // Submenu popup — child of the row so it anchors to the
-            // row's right edge; declared last so it paints on top.
+            // Submenu popup — child of the row so it anchors to the row's
+            // right edge; declared last so it paints on top. Flips to the
+            // dropdown's left when it would overflow the body's right
+            // edge (WinForms ToolStripDropDown behaviour).
             if !item.sep && item.children.length > 0 && root.open-sub == i
                 : MenuMidPanel {
-                x: root.width;
+                property <bool> flip: root.x + root.width
+                    + item.sub-w * 1px > root.vp-w;
+                x: flip ? 1px - item.sub-w * 1px : root.width;
                 y: 0px;
                 width: item.sub-w * 1px;
                 height: item.sub-h * 1px;
                 items: item.children;
+                abs-left: root.x + (flip ? 1px - item.sub-w * 1px : root.width);
+                vp-w: root.vp-w;
                 open-sub <=> root.open-sub2;
                 key-sel: root.sel-mid;
                 sel-leaf: root.sel-leaf;
                 item-activated(a, k) => { root.item-activated(a, k); }
             }
-            // File > Recent — dynamic paths, concrete panel.
+            // File > Recent — dynamic paths, concrete panel. Same
+            // right-edge flip as the submenu popups.
             if item.recent && root.open-sub == i : MenuRecentPanel {
-                x: root.width;
+                property <bool> flip: root.x + root.width + root.recent-width
+                    > root.vp-w;
+                x: flip ? 1px - root.recent-width : root.width;
                 y: 0px;
                 width: root.recent-width;
                 height: root.recent-files.length * 30px + 38px;
@@ -832,6 +869,7 @@ export component MenuDropOverlay inherits Rectangle {
         items: root.items-file;
         open-sub <=> root.open-sub;
         open-sub2 <=> root.open-sub2;
+        vp-w: root.width;
         key-sel: root.sel-drop;
         sel-mid: root.sel-mid;
         sel-leaf: root.sel-leaf;
@@ -852,6 +890,7 @@ export component MenuDropOverlay inherits Rectangle {
         items: root.items-edit;
         open-sub <=> root.open-sub;
         open-sub2 <=> root.open-sub2;
+        vp-w: root.width;
         key-sel: root.sel-drop;
         sel-mid: root.sel-mid;
         sel-leaf: root.sel-leaf;
@@ -872,6 +911,7 @@ export component MenuDropOverlay inherits Rectangle {
         items: root.items-view;
         open-sub <=> root.open-sub;
         open-sub2 <=> root.open-sub2;
+        vp-w: root.width;
         key-sel: root.sel-drop;
         sel-mid: root.sel-mid;
         sel-leaf: root.sel-leaf;
@@ -895,6 +935,7 @@ export component MenuDropOverlay inherits Rectangle {
         items: root.items-insert;
         open-sub <=> root.open-sub;
         open-sub2 <=> root.open-sub2;
+        vp-w: root.width;
         key-sel: root.sel-drop;
         sel-mid: root.sel-mid;
         sel-leaf: root.sel-leaf;
@@ -915,6 +956,7 @@ export component MenuDropOverlay inherits Rectangle {
         items: root.items-actions;
         open-sub <=> root.open-sub;
         open-sub2 <=> root.open-sub2;
+        vp-w: root.width;
         key-sel: root.sel-drop;
         sel-mid: root.sel-mid;
         sel-leaf: root.sel-leaf;
@@ -937,6 +979,7 @@ export component MenuDropOverlay inherits Rectangle {
         items: root.items-tools;
         open-sub <=> root.open-sub;
         open-sub2 <=> root.open-sub2;
+        vp-w: root.width;
         key-sel: root.sel-drop;
         sel-mid: root.sel-mid;
         sel-leaf: root.sel-leaf;
@@ -959,6 +1002,7 @@ export component MenuDropOverlay inherits Rectangle {
         items: root.items-help;
         open-sub <=> root.open-sub;
         open-sub2 <=> root.open-sub2;
+        vp-w: root.width;
         key-sel: root.sel-drop;
         sel-mid: root.sel-mid;
         sel-leaf: root.sel-leaf;
