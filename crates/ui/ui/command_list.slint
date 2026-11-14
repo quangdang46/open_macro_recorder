@@ -145,7 +145,11 @@ export component CommandList inherits Rectangle {
     }
 
     // ------------------------- header ----------------------------------
+    // x:0px is REQUIRED — Slint auto-centers any element that sets width
+    // but not x ((parent.w - elem.w)/2), which would push the list ~8px
+    // right of the palette rail.
     header := Rectangle {
+        x: 0px;
         y: 0px;
         width: root.list-w;
         height: root.header-h;
@@ -189,7 +193,9 @@ export component CommandList inherits Rectangle {
     }
 
     // ------------------------- rows ------------------------------------
+    // x:0px required — see `header` (Slint auto-centers width-set elements).
     flick := Flickable {
+        x: 0px;
         y: root.header-h;
         width: root.list-w;
         height: parent.height - root.header-h;
@@ -197,6 +203,8 @@ export component CommandList inherits Rectangle {
         content-height: root.content-h;
 
         for row[i] in root.rows : row-view := Rectangle {
+            // x:0px — Slint auto-centers width-set elements lacking x.
+            x: 0px;
             y: i * root.row-h;
             width: root.list-w;
             height: root.row-h;
@@ -461,6 +469,7 @@ export component CommandList inherits Rectangle {
             thumb-ta := TouchArea {
                 // Thumb spans track x1-16; the window resize border owns
                 // track x9-17, so the grabbable part is thumb-local 0-7.
+                x: 0px;
                 width: parent.width - 7px;
                 height: 100%;
                 pointer-event(ev) => {
@@ -502,6 +511,7 @@ export component CommandList inherits Rectangle {
                 vertical-alignment: center;
             }
             up-ta := TouchArea {
+                x: 0px;
                 width: parent.width - 8px;
                 clicked => {
                     if (root.scroll-enabled) {
@@ -527,6 +537,7 @@ export component CommandList inherits Rectangle {
                 vertical-alignment: center;
             }
             down-ta := TouchArea {
+                x: 0px;
                 width: parent.width - 8px;
                 clicked => {
                     if (root.scroll-enabled) {

@@ -537,6 +537,10 @@ export component EditableCombo inherits Rectangle {
     // where the ComboBox consumes them before the form's
     // ProcessDialogKey/AcceptButton logic.
     kb-scope := FocusScope {
+        // x:0px required — Slint auto-centers width-set elements lacking
+        // x; without it the scope (and the ti field filling it) shifts
+        // +10px right of the combo's left edge.
+        x: 0px;
         width: parent.width - 20px;
         height: parent.height;
         // The tab stop is the inner TextInput `ti` (only it receives

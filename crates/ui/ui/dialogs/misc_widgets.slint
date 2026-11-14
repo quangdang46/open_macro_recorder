@@ -60,6 +60,10 @@ export component WinSpinInt inherits Rectangle {
         border-color: root.enabled ? #7a7a7a : #a0a0a0;
 
         up := Rectangle {
+            // y:0px required — Slint auto-centers height-set elements
+            // lacking y ((parent.h - elem.h)/2 = 5px), which would
+            // overlap the `down` half.
+            y: 0px;
             width: 100%;
             height: parent.height / 2;
             background: up-touch.has-hover && root.enabled ? #d6d6d6 : transparent;

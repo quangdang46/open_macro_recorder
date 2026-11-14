@@ -68,7 +68,11 @@ export component PaletteRail inherits Rectangle {
         height: 100%;
         clip: true;
 
+        // y:0px required — Slint auto-centers height-set elements lacking
+        // y; the entry column must top-align like the C# Flow ToolStrip,
+        // not centre when it underfills the rail.
         vbox := VerticalLayout {
+            y: 0px;
             width: 100%;
             height: root.entries-height;
             spacing: 0px;
