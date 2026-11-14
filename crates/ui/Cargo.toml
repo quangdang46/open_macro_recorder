@@ -31,6 +31,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 objc2-app-kit.workspace = true
 objc2.workspace = true
 objc2-foundation = "0.3"

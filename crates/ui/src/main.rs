@@ -475,26 +475,70 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         });
     }
     // Borderless edge/corner resize: winit's drag_resize_window is
-    // NotSupported on macOS, so the .slint zones report drags here and we
-    // apply the frame math from NSEvent.mouseLocation (screen points,
-    // bottom-left origin -> converted to top-left px via the primary
-    // screen height and the window scale factor).
-    window.set_native_resize_zones(cfg!(target_os = "macos"));
+    // NotSupported on macOS, so an AppKit local monitor hit-tests the
+    // 8px edges / 16px corners itself and applies the frame math,
+    // consuming the events so nothing underneath also reacts.
+    #[cfg(target_os = "macos")]
     {
-        let weak_cap = window.as_weak();
-        let resize_drag = Rc::new(std::cell::RefCell::new(
-            None::<(f64, f64, slint::PhysicalPosition, slint::PhysicalSize)>,
+        use block2::RcBlock;
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSView, NSScreen};
+        use raw_window_handle::RawWindowHandle;
+        use std::cell::RefCell;
+        use std::ptr::NonNull;
+        use std::rc::Rc;
+
+        // Identity of the main NSWindow, resolved once through the
+        // winit handle (same path as the caption-drag handler).
+        let our_addr = match window.window().window_handle().window_handle()
+        {
+            Ok(rwh) => {
+                if let RawWindowHandle::AppKit(appkit) = rwh.as_raw() {
+                    unsafe {
+                        let view =
+                            &*(appkit.ns_view.as_ptr() as *const NSView);
+                        view.window()
+                            .map(|w| objc2::rc::Retained::as_ptr(&w) as usize)
+                            .unwrap_or(0)
+                    }
+                } else {
+                    0
+                }
+            }
+            Err(_) => 0,
+        };
+        let weak_rs = window.as_weak();
+        let resize_drag = Rc::new(RefCell::new(
+            None::<(i32, f64, f64, slint::PhysicalPosition, slint::PhysicalSize)>,
         ));
-        window.on_resize_event(move |dir: i32, phase: i32| {
-            #[cfg(target_os = "macos")]
-            {
-                use objc2::MainThreadMarker;
-                use objc2_app_kit::{NSEvent, NSScreen};
-                let Some(w) = weak_cap.upgrade() else { return };
+        let st = Rc::clone(&resize_drag);
+        let block: RcBlock<dyn Fn(NonNull<NSEvent>) -> *mut NSEvent> =
+            RcBlock::new(move |event: NonNull<NSEvent>| {
+                let pass = || event.as_ptr();
+                let ev = unsafe { event.as_ref() };
+                let et = ev.r#type();
+                if et != NSEventType::LeftMouseDown
+                    && et != NSEventType::LeftMouseDragged
+                    && et != NSEventType::LeftMouseUp
+                {
+                    return pass();
+                }
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return pass();
+                };
+                let Some(win_obj) = ev.window(mtm) else {
+                    return pass();
+                };
+                if objc2::rc::Retained::as_ptr(&win_obj) as usize != our_addr
+                {
+                    return pass();
+                }
+                let Some(w) = weak_rs.upgrade() else {
+                    return pass();
+                };
                 let win = w.window();
-                let Some(mtm) = MainThreadMarker::new() else { return };
                 let scale = f64::from(win.scale_factor());
-                let mouse = unsafe { NSEvent::mouseLocation() };
+                let mouse = NSEvent::mouseLocation();
                 let screen_h = NSScreen::screens(mtm)
                     .firstObject()
                     .map(|s| f64::from(s.frame().size.height))
@@ -503,56 +547,130 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // PhysicalPosition/PhysicalSize.
                 let mx = f64::from(mouse.x) * scale;
                 let my = (screen_h - f64::from(mouse.y)) * scale;
-                if phase == 0 {
-                    *resize_drag.borrow_mut() =
-                        Some((mx, my, win.position(), win.size()));
-                    return;
+
+                if et == NSEventType::LeftMouseDown {
+                    if st.borrow().is_some() {
+                        return pass();
+                    }
+                    let f = win_obj.frame();
+                    // Distances to each edge in screen points — the
+                    // frame origin is bottom-left and y grows upward.
+                    let dl = f64::from(mouse.x) - f64::from(f.origin.x);
+                    let dr = f64::from(f.origin.x)
+                        + f64::from(f.size.width)
+                        - f64::from(mouse.x);
+                    let db = f64::from(mouse.y) - f64::from(f.origin.y);
+                    let dt = f64::from(f.origin.y)
+                        + f64::from(f.size.height)
+                        - f64::from(mouse.y);
+                    const EDGE: f64 = 8.0;
+                    const CORNER: f64 = 16.0;
+                    let mut dir = 0i32;
+                    if dt <= CORNER && dl <= CORNER {
+                        dir |= 1 | 4;
+                    } else if dt <= CORNER && dr <= CORNER {
+                        dir |= 1 | 8;
+                    } else if db <= CORNER && dl <= CORNER {
+                        dir |= 2 | 4;
+                    } else if db <= CORNER && dr <= CORNER {
+                        dir |= 2 | 8;
+                    } else {
+                        if dt <= EDGE {
+                            dir |= 1;
+                        }
+                        if db <= EDGE {
+                            dir |= 2;
+                        }
+                        if dl <= EDGE {
+                            dir |= 4;
+                        }
+                        if dr <= EDGE {
+                            dir |= 8;
+                        }
+                    }
+                    if dir == 0 || win_obj.isZoomed() {
+                        return pass();
+                    }
+                    // The caption buttons own the top-right ~140x32pt —
+                    // presses there must reach them, not resize.
+                    if dt <= 32.0 && dr <= 140.0 {
+                        return pass();
+                    }
+                    *st.borrow_mut() = Some((
+                        dir,
+                        mx,
+                        my,
+                        win.position(),
+                        win.size(),
+                    ));
+                    return std::ptr::null_mut();
                 }
-                let Some((sx, sy, start_pos, start_size)) = *resize_drag.borrow()
-                else {
-                    return;
-                };
-                if phase == 2 {
-                    resize_drag.borrow_mut().take();
-                    return;
+                if et == NSEventType::LeftMouseDragged {
+                    let Some((dir, sx, sy, start_pos, start_size)) =
+                        *st.borrow()
+                    else {
+                        return pass();
+                    };
+                    let dx = mx - sx;
+                    let dy = my - sy;
+                    // C# MinimumSize 1114x848 (main_window.slint min-*).
+                    const MIN_W: u32 = 1114;
+                    const MIN_H: u32 = 848;
+                    let mut pos = start_pos;
+                    let mut size = start_size;
+                    if dir & 8 != 0 {
+                        size.width =
+                            start_size.width.saturating_add_signed(dx as i32);
+                    }
+                    if dir & 4 != 0 {
+                        let right = start_pos.x + start_size.width as i32;
+                        size.width =
+                            (right - (start_pos.x + dx as i32)).max(0) as u32;
+                        pos.x = right - size.width as i32;
+                    }
+                    if dir & 2 != 0 {
+                        size.height =
+                            start_size.height.saturating_add_signed(dy as i32);
+                    }
+                    if dir & 1 != 0 {
+                        let bottom = start_pos.y + start_size.height as i32;
+                        size.height =
+                            (bottom - (start_pos.y + dy as i32)).max(0) as u32;
+                        pos.y = bottom - size.height as i32;
+                    }
+                    size.width = size.width.max(MIN_W);
+                    size.height = size.height.max(MIN_H);
+                    if dir & 4 != 0 {
+                        pos.x =
+                            start_pos.x + start_size.width as i32 - size.width as i32;
+                    }
+                    if dir & 1 != 0 {
+                        pos.y = start_pos.y + start_size.height as i32
+                            - size.height as i32;
+                    }
+                    win.set_size(slint::WindowSize::Physical(size));
+                    win.set_position(pos);
+                    return std::ptr::null_mut();
                 }
-                let dx = mx - sx;
-                let dy = my - sy;
-                // C# MinimumSize 1114x848 (main_window.slint min-*).
-                const MIN_W: u32 = 1114;
-                const MIN_H: u32 = 848;
-                let mut pos = start_pos;
-                let mut size = start_size;
-                if dir & 8 != 0 {
-                    size.width = start_size.width.saturating_add_signed(dx as i32);
+                // LeftMouseUp
+                if st.borrow_mut().take().is_some() {
+                    return std::ptr::null_mut();
                 }
-                if dir & 4 != 0 {
-                    let right = start_pos.x + start_size.width as i32;
-                    size.width = (right - (start_pos.x + dx as i32)).max(0) as u32;
-                    pos.x = right - size.width as i32;
-                }
-                if dir & 2 != 0 {
-                    size.height = start_size.height.saturating_add_signed(dy as i32);
-                }
-                if dir & 1 != 0 {
-                    let bottom = start_pos.y + start_size.height as i32;
-                    size.height = (bottom - (start_pos.y + dy as i32)).max(0) as u32;
-                    pos.y = bottom - size.height as i32;
-                }
-                size.width = size.width.max(MIN_W);
-                size.height = size.height.max(MIN_H);
-                if dir & 4 != 0 {
-                    pos.x = start_pos.x + start_size.width as i32 - size.width as i32;
-                }
-                if dir & 1 != 0 {
-                    pos.y = start_pos.y + start_size.height as i32 - size.height as i32;
-                }
-                win.set_size(slint::WindowSize::Physical(size));
-                win.set_position(pos);
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (&weak_cap, dir, phase, &resize_drag);
-        });
+                pass()
+            });
+        unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                NSEventMask::LeftMouseDown
+                    | NSEventMask::LeftMouseDragged
+                    | NSEventMask::LeftMouseUp,
+                &block,
+            );
+        }
+        std::mem::forget(block);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = &window;
     }
 
     // Startup gate — C# `Program.Main` shows `TrialForm` before

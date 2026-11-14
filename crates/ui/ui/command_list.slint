@@ -404,7 +404,9 @@ export component CommandList inherits Rectangle {
         page-up := TouchArea {
             x: 0px;
             y: root.arrow-h;
-            width: parent.width;
+            // Rightmost 8px belongs to the window resize border
+            // (main_window.slint rz-e) — keep hit area clear of it.
+            width: parent.width - 8px;
             height: max(root.thumb-y, 0px);
             pointer-event(ev) => {
                 if (ev.kind == PointerEventKind.down) {
@@ -416,7 +418,7 @@ export component CommandList inherits Rectangle {
         page-down := TouchArea {
             x: 0px;
             y: root.arrow-h + root.thumb-y + root.thumb-h;
-            width: parent.width;
+            width: parent.width - 8px;
             height: max(root.view-h - root.arrow-h * 2
                         - root.thumb-y - root.thumb-h, 0px);
             pointer-event(ev) => {
@@ -440,7 +442,9 @@ export component CommandList inherits Rectangle {
                 ? #b8b8b8 : #d4d4d4;
 
             thumb-ta := TouchArea {
-                width: 100%;
+                // Thumb spans track x1-16; the window resize border owns
+                // track x9-17, so the grabbable part is thumb-local 0-7.
+                width: parent.width - 7px;
                 height: 100%;
                 pointer-event(ev) => {
                     if (ev.kind == PointerEventKind.down) {
@@ -480,6 +484,7 @@ export component CommandList inherits Rectangle {
                 vertical-alignment: center;
             }
             up-ta := TouchArea {
+                width: parent.width - 8px;
                 clicked => {
                     flick.content-y = min(flick.content-y + root.row-h, 0px);
                 }
@@ -502,6 +507,7 @@ export component CommandList inherits Rectangle {
                 vertical-alignment: center;
             }
             down-ta := TouchArea {
+                width: parent.width - 8px;
                 clicked => {
                     flick.content-y = max(flick.content-y - root.row-h,
                                           -root.max-scroll);

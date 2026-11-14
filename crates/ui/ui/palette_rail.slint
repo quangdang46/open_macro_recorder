@@ -111,7 +111,10 @@ export component PaletteRail inherits Rectangle {
                     }
 
                     touch := TouchArea {
-                        width: 100%;
+                        // Leftmost 8px of the rail belongs to the window
+                        // resize border (main_window.slint rz-w).
+                        x: 8px;
+                        width: parent.width - 8px;
                         height: 100%;
                         clicked => {
                             if (entry.kind == 2) {
