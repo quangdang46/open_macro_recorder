@@ -387,14 +387,15 @@ pub(crate) fn show_centered<T: ComponentHandle + 'static>(
     Ok(())
 }
 
-/// Resizable variant of [`show_centered`] — `EditCSharpForm` is the
-/// only C# `Sizable` dialog and the only caller.
-pub(crate) fn show_centered_resizable<T: ComponentHandle + 'static>(
+/// FixedToolWindow variant of [`show_centered`] — `EditCSharpForm`
+/// (`FormBorderStyle.FixedToolWindow`): fixed size, toolwindow, min/max/
+/// close caption buttons. The only caller.
+pub(crate) fn show_centered_fixed_toolwindow<T: ComponentHandle + 'static>(
     form: &T,
 ) -> Result<(), slint::PlatformError> {
     form.show()?;
     center_dialog(form);
-    crate::strips::install_dialog_chrome(form);
+    crate::strips::install_fixed_toolwindow_dialog_chrome(form);
     Ok(())
 }
 
@@ -407,7 +408,7 @@ pub(crate) enum DialogChromePick {
     Taskbar,
     /// Fixed dialog, taskbar entry, no topmost raise (UpdateProgress).
     TaskbarPlain,
-    /// `SizableToolWindow` (EditCSharpForm).
+    /// `SizableToolWindow` (ColorPickerForm).
     SizableToolWindow,
 }
 
@@ -432,7 +433,9 @@ pub(crate) fn show_placed<T: ComponentHandle + 'static>(
         DialogChromePick::TaskbarPlain => {
             crate::strips::install_fixed_taskbar_plain_dialog_chrome(form)
         }
-        DialogChromePick::SizableToolWindow => crate::strips::install_dialog_chrome(form),
+        DialogChromePick::SizableToolWindow => {
+            crate::strips::install_sizable_toolwindow_dialog_chrome(form)
+        }
     }
     Ok(())
 }

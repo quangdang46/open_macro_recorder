@@ -832,6 +832,45 @@ fn apply_welcome_dialog_chrome_window(window: &slint::Window) -> bool {
     apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::Welcome)
 }
 
+/// `EditCSharpForm` chrome — `FormBorderStyle.FixedToolWindow`: fixed
+/// size, toolwindow, modal raise, min/max/close caption buttons.
+pub fn install_fixed_toolwindow_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
+    schedule_chrome_attempt(
+        form.as_weak(),
+        apply_fixed_toolwindow_dialog_chrome_window,
+        std::rc::Rc::new(std::cell::Cell::new(0)),
+    );
+}
+
+fn apply_fixed_toolwindow_dialog_chrome_window(window: &slint::Window) -> bool {
+    apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::FixedToolWindow)
+}
+
+/// `ColorPickerForm` chrome — `FormBorderStyle.SizableToolWindow`:
+/// user-resizable, toolwindow, modal raise, min/max/close buttons.
+pub fn install_sizable_toolwindow_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
+    schedule_chrome_attempt(
+        form.as_weak(),
+        apply_sizable_toolwindow_dialog_chrome_window,
+        std::rc::Rc::new(std::cell::Cell::new(0)),
+    );
+}
+
+fn apply_sizable_toolwindow_dialog_chrome_window(window: &slint::Window) -> bool {
+    apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::SizableToolWindow)
+}
+
+/// Toggle zoom for a custom-caption window (dialog caption max button
+/// or double-click). Returns the new maximized state so the caller can
+/// update its `caption-maximized` property for the restore glyph.
+/// Same `is_maximized`-unreliable-on-borderless caveat as the main
+/// window — callers OR the OS query with their Slint-side flag.
+pub fn toggle_window_maximize(window: &slint::Window, was_maximized: bool) -> bool {
+    let maximized = !(was_maximized || window.is_maximized());
+    window.set_maximized(maximized);
+    maximized
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DialogChrome {
     /// `FormBorderStyle.FixedDialog` family — no sizing frame, no min/max.
@@ -850,8 +889,12 @@ enum DialogChrome {
     /// `FormBorderStyle.Sizable` — resizable with min/max buttons.
     /// Kept for generic resizable dialogs.
     Resizable,
-    /// `EditCSharpForm` — `FormBorderStyle.SizableToolWindow`:
-    /// resizable + maximize, `MinimizeBox=false`, `ShowInTaskbar=false`.
+    /// `EditCSharpForm` — `FormBorderStyle.FixedToolWindow` (4):
+    /// fixed size, toolwindow, `MaximizeBox=true` + default
+    /// `MinimizeBox` -> min/max/close buttons, `ShowIcon=false`.
+    FixedToolWindow,
+    /// `ColorPickerForm` — `FormBorderStyle.SizableToolWindow` (5):
+    /// resizable, toolwindow, default boxes -> min/max/close.
     SizableToolWindow,
     /// `WelcomeForm` — `Sizable` but `MaximizeBox = MinimizeBox = false`.
     Welcome,
@@ -898,8 +941,9 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool
         //  - Fixed*/FixedDialog family: no sizing frame, no min/max.
         //  - WelcomeForm (Sizable, Max/MinBox=false): keeps thickframe,
         //    loses both boxes.
-        //  - SizableToolWindow (EditCSharpForm): keeps thickframe AND
-        //    maximize, loses only the minimize box.
+        //  - FixedToolWindow (EditCSharpForm): no sizing frame; the
+        //    caption buttons are ours (no-frame), so box bits are moot.
+        //  - SizableToolWindow (ColorPickerForm): keeps thickframe.
         //  - Resizable: untouched.
         let drop = match mode {
             // UpdateProgressForm has `ControlBox=false`: no caption
@@ -907,12 +951,15 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool
             DialogChrome::FixedTaskbarPlain => {
                 WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU
             }
-            DialogChrome::Fixed | DialogChrome::FixedTaskbar => {
+            DialogChrome::Fixed
+            | DialogChrome::FixedTaskbar
+            | DialogChrome::FixedToolWindow => {
                 WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX
             }
             DialogChrome::Welcome => WS_MAXIMIZEBOX | WS_MINIMIZEBOX,
-            DialogChrome::SizableToolWindow => WS_MINIMIZEBOX,
-            DialogChrome::Resizable | DialogChrome::Raised => 0,
+            DialogChrome::SizableToolWindow
+            | DialogChrome::Resizable
+            | DialogChrome::Raised => 0,
         };
         if drop != 0 {
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
@@ -934,11 +981,13 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool
             let _ = SetForegroundWindow(hwnd);
         }
         // ShowInTaskbar=false -> tool window (Fixed family + Welcome +
-        // SizableToolWindow). The taskbar variants keep their entry.
+        // both ToolWindow border styles). The taskbar variants keep
+        // their entry.
         let toolwindow = matches!(
             mode,
             DialogChrome::Fixed
                 | DialogChrome::Welcome
+                | DialogChrome::FixedToolWindow
                 | DialogChrome::SizableToolWindow
         );
         if toolwindow {
@@ -969,8 +1018,15 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool
 pub struct DialogWindowChrome {
     /// Caption shows the close X (`ControlBox=false` → false).
     pub has_close: bool,
+    /// Caption shows the minimize button (C# MinimizeBox).
+    pub has_min: bool,
+    /// Caption shows the maximize/restore button (C# MaximizeBox).
+    pub has_max: bool,
     /// Sizable C# form — edges/corners resize via the monitor.
     pub sizable: bool,
+    /// Caption strip height in points — 32 for normal forms, ~23 for
+    /// the smaller Windows tool-window caption (Fixed/SizableToolWindow).
+    pub caption_h: f64,
     /// Resize floor in points; 0 = read `NSWindow.contentMinSize`.
     pub min_w: f64,
     pub min_h: f64,
@@ -999,17 +1055,28 @@ fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, mode: DialogChrome) -> 
         // Custom-chrome (no-frame) dialogs get caption drag/close from
         // the bin's NSEvent monitor; titled windows keep native chrome.
         // `Raised` is the fullscreen borderless overlay — no caption.
-        // Value = whether the caption shows a close button
-        // (`ControlBox=false` → FixedTaskbarPlain keeps title, no X).
+        // The button flags mirror the C# MinimizeBox/MaximizeBox/
+        // ControlBox settings so the monitor can tell caption drags
+        // apart from button presses (min/max fall through to Slint).
         if mode != DialogChrome::Raised
             && !window.styleMask().contains(NSWindowStyleMask::Titled)
         {
-            let sizable = matches!(
-                mode,
+            let (has_min, has_max, sizable) = match mode {
                 DialogChrome::Resizable
-                    | DialogChrome::SizableToolWindow
-                    | DialogChrome::Welcome
-            );
+                | DialogChrome::SizableToolWindow => (true, true, true),
+                DialogChrome::FixedToolWindow => (true, true, false),
+                DialogChrome::Welcome => (false, false, true),
+                _ => (false, false, false),
+            };
+            // Tool-window border styles use the smaller Windows caption.
+            let caption_h = if matches!(
+                mode,
+                DialogChrome::FixedToolWindow | DialogChrome::SizableToolWindow
+            ) {
+                23.0
+            } else {
+                32.0
+            };
             // winit mirrors Slint min-* into contentMinSize; keep a
             // copy so the monitor doesn't depend on it staying set.
             let cms = window.contentMinSize();
@@ -1017,7 +1084,10 @@ fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, mode: DialogChrome) -> 
                 &window,
                 DialogWindowChrome {
                     has_close: mode != DialogChrome::FixedTaskbarPlain,
+                    has_min,
+                    has_max,
                     sizable,
+                    caption_h,
                     min_w: cms.width,
                     min_h: cms.height,
                 },
@@ -1101,7 +1171,12 @@ fn apply_custom_caption_window(window: &slint::Window) -> bool {
             &ns_window,
             DialogWindowChrome {
                 has_close: true,
+                // Sizable FormBorderStyle + default boxes -> the full
+                // min/max/close set (launcher MainForm).
+                has_min: true,
+                has_max: true,
                 sizable: true,
+                caption_h: 32.0,
                 min_w: cms.width,
                 min_h: cms.height,
             },

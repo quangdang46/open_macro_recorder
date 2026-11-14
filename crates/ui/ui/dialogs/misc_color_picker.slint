@@ -6,13 +6,14 @@
 import { DialogWindow } from "../dialog_window.slint";
 
 export component ColorPickerForm inherits DialogWindow {
-    // Native OS window chrome; size = C# ClientSize 284x122.
+    // C# FormBorderStyle=SizableToolWindow(5): user-resizable (no
+    // MinimumSize in the designer), tool caption, min/max/close
+    // buttons (boxes default true), TopMost, CenterScreen.
     preferred-width: 284px;
-    preferred-height: 154px;
-    min-width: 284px;
-    max-width: 284px;
-    min-height: 154px;
-    max-height: 154px;
+    preferred-height: 145px;
+    caption-height: 23px;
+    caption-show-min: true;
+    caption-show-max: true;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -29,12 +30,22 @@ export component ColorPickerForm inherits DialogWindow {
     in-out property <int> last-y: 0;
     in-out property <int> last-rgb: 0;
 
+    // Rust-driven zoom state for the caption restore glyph.
+    in-out property <bool> window-maximized: false;
+    callback minimize();
+    callback maximize-toggle();
     // 100ms poll tick — Rust samples cursor pixel and writes the props above.
     callback poll();
     // F2 pressed (or Rust-driven confirm).
     callback confirm();
     // Caption X — C# FormClosing with no pick (PickColor returns null).
     callback closed();
+
+    // SizableToolWindow keeps all three caption buttons — forward the
+    // inherited DialogWindow caption callbacks to this form's API.
+    caption-minimize => { root.minimize(); }
+    caption-maximize-toggle => { root.maximize-toggle(); }
+    caption-maximized: root.window-maximized;
 
     poll-timer := Timer {
         // C# `timer1 = new Timer(components)` never sets Interval —

@@ -1207,13 +1207,37 @@ fn open_color_picker(
             }
         });
     }
-    // ColorPickerForm is FixedToolWindow (FormBorderStyle=5) +
-    // StartPosition=CenterScreen + TopMost — fixed size, toolwindow
-    // chrome, centred on the screen (not the parent).
+    {
+        // Custom caption min/max (SizableToolWindow keeps all three
+        // buttons): minimize -> winit minimize; maximize toggles zoom
+        // and feeds `caption-maximized` for the restore glyph.
+        let weak = picker.as_weak();
+        picker.on_minimize(move || {
+            if let Some(f) = weak.upgrade() {
+                f.window().set_minimized(true);
+            }
+        });
+    }
+    {
+        let weak = picker.as_weak();
+        picker.on_maximize_toggle(move || {
+            if let Some(f) = weak.upgrade() {
+                let maximized = crate::strips::toggle_window_maximize(
+                    &f.window(),
+                    f.get_window_maximized(),
+                );
+                f.set_window_maximized(maximized);
+            }
+        });
+    }
+    // ColorPickerForm is SizableToolWindow (FormBorderStyle=5) +
+    // StartPosition=CenterScreen + TopMost — resizable toolwindow
+    // chrome with min/max/close caption buttons, centred on the
+    // screen (not the parent).
     let shown = crate::dialog_shell::show_placed(
         &picker,
         true,
-        crate::dialog_shell::DialogChromePick::ToolWindow,
+        crate::dialog_shell::DialogChromePick::SizableToolWindow,
     );
     if shown.is_err() {
         if let Some(set) = &set_main_hidden {

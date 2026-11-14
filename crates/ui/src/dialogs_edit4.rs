@@ -1261,7 +1261,30 @@ pub fn open_edit_csharp(
             slint::CloseRequestResponse::HideWindow
         });
     }
-    crate::dialog_shell::show_centered_resizable(&form)?;
+    {
+        // Custom caption min/max (FixedToolWindow keeps all three
+        // buttons): minimize -> winit minimize; maximize toggles zoom
+        // and feeds `caption-maximized` for the restore glyph.
+        let weak = form.as_weak();
+        form.on_minimize(move || {
+            if let Some(f) = weak.upgrade() {
+                f.window().set_minimized(true);
+            }
+        });
+    }
+    {
+        let weak = form.as_weak();
+        form.on_maximize_toggle(move || {
+            if let Some(f) = weak.upgrade() {
+                let maximized = crate::strips::toggle_window_maximize(
+                    &f.window(),
+                    f.get_window_maximized(),
+                );
+                f.set_window_maximized(maximized);
+            }
+        });
+    }
+    crate::dialog_shell::show_centered_fixed_toolwindow(&form)?;
     // `EditCSharpForm_Load`: `ActiveControl = txCSharpCode` — focus the
     // editor and select the whole text (BaseEditForm.ActiveControl
     // selects TextBox contents).

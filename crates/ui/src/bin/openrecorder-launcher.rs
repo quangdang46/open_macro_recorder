@@ -251,6 +251,30 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         openrecorder_ui::chrome_monitor::install_caption_monitor(None);
     }
 
+    // Caption min/max (C# MainForm keeps all three buttons): the
+    // monitor only consumes close + drag; min/max reach these Slint
+    // callbacks on every platform.
+    {
+        let weak_cap = window.as_weak();
+        window.on_minimize(move || {
+            if let Some(w) = weak_cap.upgrade() {
+                w.window().set_minimized(true);
+            }
+        });
+    }
+    {
+        let weak_cap = window.as_weak();
+        window.on_maximize_toggle(move || {
+            if let Some(w) = weak_cap.upgrade() {
+                let maximized = strips::toggle_window_maximize(
+                    &w.window(),
+                    w.get_window_maximized(),
+                );
+                w.set_window_maximized(maximized);
+            }
+        });
+    }
+
     // ---- tray icon (NotifyIcon port) ---------------------------------------
     // `TrayIcon` is `!Send`: created and polled on this UI thread only.
     #[cfg(any(windows, target_os = "macos"))]

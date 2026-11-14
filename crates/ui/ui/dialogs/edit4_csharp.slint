@@ -10,17 +10,21 @@ import { DialogKeyScope, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
 import { DialogWindow } from "../dialog_window.slint";
 
 export component EditCSharpForm inherits DialogWindow {
-    // Custom WinForms caption (no-frame): 32px bar + 577px client =
-    // 609px outer for the C# ClientSize 756x577. C# MinimumSize
-    // 769x607 outer ~ the designer client, so the floor is the open
-    // size; resizable via the AppKit monitor (SizableToolWindow).
-    // NOTE: C# shows a maximize button here (MaximizeBox=true,
-    // MinimizeBox=false) — the shared caption draws only the close X,
-    // a documented approximation.
+    // Custom WinForms caption (no-frame): tool caption + 577px client.
+    // C# FormBorderStyle=FixedToolWindow(4) — NOT sizable; MaximizeBox
+    // =true, MinimizeBox default true -> min/max/close buttons;
+    // ShowIcon=false -> no caption icon; tool caption is the smaller
+    // Windows variant.
     preferred-width: 756px;
-    preferred-height: 609px;
+    preferred-height: 600px;
     min-width: 756px;
-    min-height: 609px;
+    max-width: 756px;
+    min-height: 600px;
+    max-height: 600px;
+    caption-height: 23px;
+    caption-show-icon: false;
+    caption-show-min: true;
+    caption-show-max: true;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
@@ -29,6 +33,8 @@ export component EditCSharpForm inherits DialogWindow {
     // CSharpCode (multiline, accepts tabs in WinForms — Slint TextInput has
     // no tab insertion, noted as a divergence).
     in-out property <string> code: "";
+    // Rust-driven zoom state for the caption restore glyph.
+    in-out property <bool> window-maximized: false;
     callback minimize();
     callback maximize-toggle();
 
@@ -102,6 +108,11 @@ export component EditCSharpForm inherits DialogWindow {
 
     // C# non-client X -> DialogResult.Cancel, same as btnCancel.
     caption-close => { root.cancel(); }
+    // FixedToolWindow keeps all three caption buttons — forward the
+    // inherited DialogWindow caption callbacks to this form's API.
+    caption-minimize => { root.minimize(); }
+    caption-maximize-toggle => { root.maximize-toggle(); }
+    caption-maximized: root.window-maximized;
 
     callback ok();
     callback cancel();

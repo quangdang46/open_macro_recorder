@@ -113,6 +113,10 @@ export component LauncherWindow inherits DialogWindow {
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     title: "Hotkey Macro Launcher utility";
+    // C# MainForm: FormBorderStyle.Sizable (default), MinimizeBox/
+    // MaximizeBox default true -> min/max/close caption buttons.
+    caption-show-min: true;
+    caption-show-max: true;
 
     in property <[LauncherRow]> rows;
 
@@ -127,6 +131,12 @@ export component LauncherWindow inherits DialogWindow {
     callback play-request();
     callback settings-request();
     callback minimize-to-tray();
+
+    // ---- caption callbacks (C# MainForm min/max/close) --------------------
+    // Rust-driven zoom state for the caption restore glyph.
+    in-out property <bool> window-maximized: false;
+    callback minimize();
+    callback maximize-toggle();
 
     // ---- list callbacks ---------------------------------------------------
     // Row click: (index, ctrl, shift) — parent recomputes multi-select.
@@ -146,6 +156,11 @@ export component LauncherWindow inherits DialogWindow {
     // Caption X -> same save+quit as the native window close
     // (MainForm_FormClosing does not cancel).
     caption-close => { root.exit-requested(); }
+    // Sizable MainForm keeps all three caption buttons — forward the
+    // inherited DialogWindow caption callbacks to this window's API.
+    caption-minimize => { root.minimize(); }
+    caption-maximize-toggle => { root.maximize-toggle(); }
+    caption-maximized: root.window-maximized;
 
     // NOTE: `visible` can't be set on the Window root — the parent maps
     // `hidden` to window show/hide itself (ComponentHandle::hide/show).

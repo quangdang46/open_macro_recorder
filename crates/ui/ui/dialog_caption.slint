@@ -1,17 +1,31 @@
 // WinForms dialog caption bar — 32px strip drawn inside no-frame
-// dialog windows: app icon + window title (elided) + optional close X.
+// dialog windows: app icon + window title (elided) + the caption
+// buttons the C# Form exposes (close always; min/max only when the
+// form's MinimizeBox/MaximizeBox allow them — sizable top-level forms
+// like the launcher MainForm and EditCSharpForm/ColorPickerForm).
 // `show-close: false` is the C# `ControlBox=false` case (title text
-// stays, buttons go — UpdateProgressForm).
+// stays, buttons go — UpdateProgressForm); `show-icon: false` is the
+// C# `ShowIcon=false` case (WelcomeForm, EditCSharpForm).
 //
 // Drag: WindowMoveArea covers the bar on platforms where winit's
 // borderless drag works; on macOS the bin's NSEvent monitor performs
-// the drag instead (same path as the main window caption).
+// the drag instead (same path as the main window caption). The
+// monitor also consumes the close button directly; min/max presses
+// fall through to these CaptionButtons so the Slint callbacks run.
 import { CaptionButton } from "caption_button.slint";
 
 export component DialogCaption inherits Rectangle {
     in property <string> title-text: "";
     in property <bool> show-close: true;
+    in property <bool> show-min: false;
+    in property <bool> show-max: false;
+    // MaximizeBox glyph state: Windows swaps the square for the
+    // restore glyph while the window is zoomed.
+    in property <bool> maximized: false;
+    in property <bool> show-icon: true;
     callback close-pressed();
+    callback min-pressed();
+    callback max-pressed();
 
     height: 32px;
     width: 100%;
@@ -20,7 +34,7 @@ export component DialogCaption inherits Rectangle {
     cap-drag := WindowMoveArea {
         width: 100%;
         height: 100%;
-        cap-icon := Image {
+        if root.show-icon : cap-icon := Image {
             source: @image-url("../../../assets/recorder/Icons/app_icon.png");
             width: 16px;
             height: 16px;
@@ -31,7 +45,7 @@ export component DialogCaption inherits Rectangle {
             text: root.title-text;
             color: #1f1f1f;
             font-size: 12px;
-            x: 34px;
+            x: root.show-icon ? 34px : 12px;
             y: 0px;
             width: parent.width - 90px;
             height: 100%;
@@ -40,10 +54,27 @@ export component DialogCaption inherits Rectangle {
         }
     }
 
-    // Sibling of WindowMoveArea so the close press never starts a drag.
-    if root.show-close : cap-close := CaptionButton {
-        kind: 3;
-        x: parent.width - 46px;
-        clicked => { root.close-pressed(); }
+    // Sibling of WindowMoveArea so button presses never start a drag.
+    // Windows caption order is min, max/restore, close right-aligned.
+    caption-buttons := HorizontalLayout {
+        width: parent.width;
+        height: parent.height;
+        alignment: end;
+        spacing: 0px;
+        if root.show-min : cap-min := CaptionButton {
+            height: parent.height;
+            kind: 0;
+            clicked => { root.min-pressed(); }
+        }
+        if root.show-max : cap-max := CaptionButton {
+            height: parent.height;
+            kind: root.maximized ? 2 : 1;
+            clicked => { root.max-pressed(); }
+        }
+        if root.show-close : cap-close := CaptionButton {
+            height: parent.height;
+            kind: 3;
+            clicked => { root.close-pressed(); }
+        }
     }
 }

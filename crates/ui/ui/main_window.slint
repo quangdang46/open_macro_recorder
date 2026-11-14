@@ -37,7 +37,7 @@ export component MainWindow inherits Window {
     // titlebar, and our caption now lives inside the window.
     preferred-height: 1204px;
     min-width: 1114px;
-    min-height: 848px;
+    min-height: 816px;
     // slint-backend-winit propagates `min-width` into the winit window's
     // MAX inner size on macOS (NSWindow.maxSize.width = 1114), which
     // clamps every programmatic resize. Explicit huge maxes override it.
@@ -607,17 +607,22 @@ export component MainWindow inherits Window {
                 // Sibling of WindowMoveArea (not a child) so presses on
                 // the buttons never start a window move — Win32 behavior.
                 caption-buttons := HorizontalLayout {
+                    width: parent.width;
+                    height: parent.height;
                     alignment: end;
                     spacing: 0px;
                     CaptionButton {
+                        height: parent.height;
                         kind: 0;
                         clicked => { root.caption-minimize(); }
                     }
                     CaptionButton {
+                        height: parent.height;
                         kind: root.window-maximized ? 2 : 1;
                         clicked => { root.caption-maximize-toggle(); }
                     }
                     CaptionButton {
+                        height: parent.height;
                         kind: 3;
                         clicked => { root.caption-close(); }
                     }

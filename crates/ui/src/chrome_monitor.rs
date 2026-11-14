@@ -40,9 +40,9 @@ const CAPTION_H: f64 = 32.0;
 const CLOSE_W: f64 = 46.0;
 /// Main-window caption button cluster width (min+max+close).
 const MAIN_CAPTION_W: f64 = 140.0;
-/// C# `MainForm.MinimumSize` 1114x848 physical px -> points via scale.
+/// C# `MainForm.MinimumSize` 1114x816 outer px -> points via scale.
 const MAIN_MIN_W_PX: f64 = 1114.0;
-const MAIN_MIN_H_PX: f64 = 848.0;
+const MAIN_MIN_H_PX: f64 = 816.0;
 
 /// dir bits shared by both resize paths: 1=top 2=bottom 4=left 8=right.
 fn edge_dir(dt: f64, db: f64, dl: f64, dr: f64) -> i32 {
@@ -270,8 +270,9 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
             }
 
             // Close button wins over everything (Windows gives the
-            // caption buttons their own hit rect).
-            if chrome.has_close && dt <= CAPTION_H && dr <= CLOSE_W {
+            // caption buttons their own hit rect). `caption_h` is 23pt
+            // for tool-window forms, 32pt otherwise.
+            if chrome.has_close && dt <= chrome.caption_h && dr <= CLOSE_W {
                 // Same path as the native X: winit CloseRequested ->
                 // on_close_requested.
                 win_obj.performClose(None);
@@ -292,7 +293,15 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
                     return std::ptr::null_mut();
                 }
             }
-            if dt <= CAPTION_H {
+            // Caption drag arms everywhere in the top 32pt EXCEPT the
+            // button cluster on the right — min/max presses must reach
+            // the Slint CaptionButtons (46pt each, Windows order
+            // min|max|close from the right edge).
+            let btn_w = CLOSE_W
+                * (chrome.has_close as u32
+                    + chrome.has_min as u32
+                    + chrome.has_max as u32) as f64;
+            if dt <= chrome.caption_h && dr > btn_w {
                 *cap.borrow_mut() = Some(win_ptr);
             }
             pass()

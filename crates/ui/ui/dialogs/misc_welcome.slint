@@ -18,6 +18,9 @@ export component WelcomeForm inherits DialogWindow {
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Welcome to Macro Recorder!";
+    // C# ShowIcon=false -> no caption icon (Max/MinBox=false already
+    // keep the caption to the close X only).
+    caption-show-icon: false;
 
     // RecentFiles (max 5); empty -> single disabled "none found" row,
     // matching WelcomeForm_Load.

@@ -14,8 +14,23 @@ export component DialogWindow inherits Window {
 
     // C# `ControlBox=false` forms keep the caption text but drop the X.
     in property <bool> caption-show-close: true;
+    // C# `ShowIcon=false` forms (WelcomeForm, EditCSharpForm) drop the
+    // caption icon; the title shifts left.
+    in property <bool> caption-show-icon: true;
+    // C# MinimizeBox/MaximizeBox — only the sizable top-level forms
+    // (launcher MainForm, EditCSharpForm, ColorPickerForm) show them.
+    in property <bool> caption-show-min: false;
+    in property <bool> caption-show-max: false;
+    // Restore-glyph state while the window is zoomed.
+    in-out property <bool> caption-maximized: false;
+    // Caption strip height — 32px for normal forms; FixedToolWindow /
+    // SizableToolWindow use the smaller Windows tool caption (~23px).
+    in property <length> caption-height: 32px;
     // Invoked by the caption X. Route to the dialog's cancel path.
     callback caption-close();
+    // Caption min/max buttons — route to window minimize/zoom toggles.
+    callback caption-minimize();
+    callback caption-maximize-toggle();
     // Client-area height (window height minus the 32px caption) — use
     // this instead of `root.height` for bottom-anchored client coords.
     out property <length> client-height: client.height;
@@ -25,15 +40,22 @@ export component DialogWindow inherits Window {
     // window instead of pinning it to the top.
     caption := DialogCaption {
         y: 0px;
+        height: root.caption-height;
         title-text: root.title;
         show-close: root.caption-show-close;
+        show-icon: root.caption-show-icon;
+        show-min: root.caption-show-min;
+        show-max: root.caption-show-max;
+        maximized: root.caption-maximized;
         close-pressed => { root.caption-close(); }
+        min-pressed => { root.caption-minimize(); }
+        max-pressed => { root.caption-maximize-toggle(); }
     }
 
     client := Rectangle {
-        y: 32px;
+        y: root.caption-height;
         width: 100%;
-        height: parent.height - 32px;
+        height: parent.height - root.caption-height;
 
         @children
     }
