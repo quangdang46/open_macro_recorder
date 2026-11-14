@@ -1262,9 +1262,9 @@ pub fn open_edit_csharp(
         });
     }
     {
-        // Custom caption min/max (FixedToolWindow keeps all three
-        // buttons): minimize -> winit minimize; maximize toggles zoom
-        // and feeds `caption-maximized` for the restore glyph.
+        // Custom caption min/max (Sizable keeps all three buttons):
+        // minimize -> winit minimize; maximize toggles zoom and feeds
+        // `caption-maximized` for the restore glyph.
         let weak = form.as_weak();
         form.on_minimize(move || {
             if let Some(f) = weak.upgrade() {
