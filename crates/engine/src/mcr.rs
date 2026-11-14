@@ -295,6 +295,11 @@ fn build_matched(
 /// Port of `CreateFromCommandString`: bare keywords -> `LABEL`/`COMMENT`
 /// prefixes -> trailing-`" :"` strip -> `" : "` split -> `fields[0]` dispatch.
 /// Returns `Ok(None)` for unknown commands (the C# `default: return null`).
+/// NOTE the deliberate divergence: C# `ReadCommandsFromFile` inserts that
+/// null into the command list and `BulkAddCommands` then NRE-crashes on
+/// `item.FormatListItem` — 0.1.0 cannot open a file with unknown lines at
+/// all. The port skips them (never-crash policy), so newer-version `.mcr`
+/// files still open partially.
 fn command_from_string(
     text: &str,
     factories: &[Box<dyn CommandParser>],
