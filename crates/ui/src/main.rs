@@ -48,6 +48,11 @@ use slint::{ComponentHandle, Model as _};
 const SHELL_TICK: Duration = Duration::from_millis(50);
 
 fn main() -> ExitCode {
+    // "Segoe UI" is not a macOS face; register any copies found on disk
+    // (Wine prefixes etc.) so the toolbar RECORD/PLAY labels match the
+    // Windows build instead of falling back to an arbitrary font.
+    openrecorder_ui::fonts::register_segoe_ui();
+
     // `Environment.GetCommandLineArgs` minus argv[0] — C# `CmdArgsList[1]`
     // is `raw[0]` here (see `app::cli` docs for the exact semantics).
     let cli = app::cli::parse_cli_args(std::env::args().skip(1));

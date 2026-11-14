@@ -23,7 +23,13 @@ directories = "6"
 # `raw-window-handle-06` exposes `slint::Window::window_handle()` so the
 # playback/record strips can apply their WinForms chrome
 # (FormBorderStyle.None/TopMost/ShowInTaskbar=false — internal notes.md F4).
-slint = { version = "1", features = ["raw-window-handle-06"] }
+slint = { version = "1", features = [
+    "raw-window-handle-06",
+    # Runtime font registration for "Segoe UI" (toolbar RECORD/PLAY
+    # labels) — the face ships with Windows but not macOS; we probe
+    # local font dirs (incl. Wine prefixes) and register what we find.
+    "unstable-fontique-011",
+] }
 raw-window-handle = "0.6"
 # Launcher NotifyIcon port (internal notes.md E6). 0.26.1 published
 # 2026-10-07 (>7 days before this pin). Only built on Windows/macOS —
