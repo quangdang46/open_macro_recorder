@@ -4,11 +4,11 @@
 // (~11px), app icon, title "OpenMacroRecorder - <file|Untitled>" +
 // licence suffix (" (UNLICENSED)" / " (licensed to X)").
 //
-// Layout (WinForms docking order): MenuStrip top (35px, custom-drawn —
+// Layout (WinForms docking order): MenuStrip top (24px runtime AutoSize height, custom-drawn —
 // see menu_strip.slint), ToolStrip "standard" toolbar (39px) below it,
 // ToolStrip palette rail (60px) docked left, ListView fills the rest.
 // `body` now spans the FULL client area (the old `MenuBar` used to lower
-// it), so the 35px `MenuStrip` is the first child of `col` and the
+// it), so the `MenuStrip` is the first child of `col` and the
 // dropdown overlay covers body y=35..bottom.
 //
 // All menu/toolbar/palette activations are routed to Rust callbacks with
@@ -410,7 +410,7 @@ export component MainWindow inherits Window {
     // `context-menu-items`/`context-menu-height` come from
     // context_menu.rs (`to_slint_items` + `menu_height_px`); height is
     // precomputed because Slint can't sum a model (slint#407).
-    // `context-menu-x/y` are BODY coords (body now includes the 35px
+    // `context-menu-x/y` are BODY coords (body now includes the 24px
     // MenuStrip): the command list reports list-local coords and the
     // handler below adds the strip/rail/toolbar offsets.
     in property <[ContextMenuItem]> context-menu-items;
@@ -908,12 +908,12 @@ export component MainWindow inherits Window {
                             }
                         }
                         context-menu-request(x, y) => {
-                            // List-local -> body coords: 35px MenuStrip +
+                            // List-local -> body coords: 24px MenuStrip +
                             // palette rail 60px + the 4px/5px Margin inset
                             // + toolbar 39px.
                             root.context-menu-x = 64px + x;
                             root.context-menu-y =
-                                35px
+                                24px
                                 + (root.standard-toolbar-visible ? 39px : 0px)
                                 + 5px + y;
                             root.context-menu-visible = true;
@@ -936,7 +936,7 @@ export component MainWindow inherits Window {
         if root.open-menu == 0 : DropDownMenu {
             popup-width: 627px; // recordSpecial dropdown designer width
             x: rec-caret.x;
-            y: 35px + (root.standard-toolbar-visible ? 39px : 0px);
+            y: 24px + (root.standard-toolbar-visible ? 39px : 0px);
             items: [
                 { label: "Record at cursor (insert)", shortcut: "Ctrl+F4", action: "record.at-cursor", enabled: true, },
                 { label: "Record at the end (append to existing)", shortcut: "Ctrl+Shift+F4", action: "record.append", enabled: true, },
@@ -948,7 +948,7 @@ export component MainWindow inherits Window {
         if root.open-menu == 1 : DropDownMenu {
             popup-width: 614px; // playPartial dropdown designer width
             x: play-caret.x;
-            y: 35px + (root.standard-toolbar-visible ? 39px : 0px);
+            y: 24px + (root.standard-toolbar-visible ? 39px : 0px);
             items: [
                 { label: "Play X times...", shortcut: "Ctrl+Shift+F5", action: "play.x-times", enabled: true, },
                 { label: "Play selection", shortcut: "Ctrl+F5", action: "play.selection", enabled: true, },
@@ -976,7 +976,7 @@ export component MainWindow inherits Window {
         // inside PalettePopup; y = menu+toolbar offset + rail-local popup-y.
         if root.palette-open-index >= 0 : PalettePopup {
             entry: root.palette-entries[root.palette-open-index];
-            rail-y: 35px
+            rail-y: 24px
                 + (root.standard-toolbar-visible ? 39px : 0px)
                 + palette.popup-y;
             insert-command(cmd) => { root.insert-command(cmd); }
@@ -984,7 +984,7 @@ export component MainWindow inherits Window {
         }
 
         // MenuStrip dropdown overlay (menuStrip1 popups): covers body
-        // below the strip (35px strip) so the titles
+        // below the strip (24px strip) so the titles
         // stay clickable for hover-switching; any outside press dismisses.
         if root.menu-open-index >= 0 : MenuDropOverlay {
             open-index <=> root.menu-open-index;

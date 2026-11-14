@@ -1,6 +1,8 @@
 // Custom menu strip — replaces Slint's `MenuBar` (which rendered ~44px
-// tall) with a hand-drawn strip EXACTLY 35px tall, matching the WinForms
-// `menuStrip1` (`Size = 1476x35`, `Padding = (9,3,0,3)`, items 29px).
+// tall) with a hand-drawn strip matching the WinForms `menuStrip1`
+// runtime height (~24px via AutoSize; designer `Size` says 35 but the
+// real render is 24 — verified on the OpenMacroRecorder.com screenshot and the
+// Wine reference). `Padding = (9,3,0,3)`.
 //
 // Verbatim port of `MainForm.BuildMenus` (MainForm.cs L156-263) — same
 // seven top-level menus (File/Edit/View/Insert/Actions/Tools/Help), same
@@ -582,16 +584,21 @@ export component MenuDropPanel inherits Rectangle {
     }
 }
 
-// ---- the 35px strip -----------------------------------------------------
+// ---- the 24px strip -----------------------------------------------------
 
-/// The MenuStrip itself: 35px tall (menuStrip1 `Size.Height`; AutoSize
-/// keeps it — 29px items + 3px vertical padding each side), titles
+/// The MenuStrip itself: 24px tall (AutoSize re-measure of menuStrip1 —
+/// designer `Size.Height=35` is stale; real render y33-56 under caption),
+/// titles
 /// left-aligned from x=9 (`Padding.Left`), ~29px item height centred,
 /// WinForms hover/open highlight approximated with the app's #316ac5
 /// dropdown-highlight language (white text on #316ac5).
 export component MenuStrip inherits Rectangle {
     width: 100%;
-    height: 35px;
+    // menuStrip1 `Size.Height` says 35, but `AutoSize` re-measures the
+    // strip to its items at runtime: real render (OpenMacroRecorder.com screenshot +
+    // Wine reference) is ~24px — menu text band y33-56 under the 32px
+    // caption, toolbar gradient starts y57.
+    height: 24px;
     background: #f8f8f8;
 
     // Index of the open dropdown (-1 = none) and its anchor x in body
@@ -700,16 +707,16 @@ export component MenuStrip inherits Rectangle {
 
 // ---- dropdown overlay ----------------------------------------------------
 
-/// Full-body overlay (below the 35px strip) shown while a dropdown is
+/// Full-body overlay (below the 24px strip) shown while a dropdown is
 /// open. The first TouchArea is the click-catcher that dismisses the
 /// whole menu on any outside press; each `if` instantiates the open
 /// menu's `MenuDropPanel` anchored under its title.
 export component MenuDropOverlay inherits Rectangle {
-    // Covers body below the 35px menu strip — the strip itself stays
+    // Covers body below the 24px menu strip — the strip itself stays
     // interactive. `height: 100%` overflows the parent's bottom by the
     // same amount; that region is outside the window and never
     // receives events.
-    y: 35px;
+    y: 24px;
     height: 100%;
     width: 100%;
 
