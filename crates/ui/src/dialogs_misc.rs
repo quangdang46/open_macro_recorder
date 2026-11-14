@@ -1,8 +1,8 @@
 //! Glue for the misc dialogs (`ui/dialogs/misc_*.slint`) — ports of
 //! `EditForms/{SettingsForm,ScheduleForm,WelcomeForm,AboutForm,TrialForm,
 //! PromptForm,BulkEditTimeoutsForm,ExceptionForm,ColorPickerForm,
-//! ImageOverlayForm,UpdateProgress,UpdateFailForm}.cs` and
-//! `MiscDialogs.cs` (`Ui.InputBox`, `HotkeyBindDialog`).
+//! ImageOverlayForm,UpdateProgress,UpdateFailForm}.cs`. `HotkeyBindDialog`
+//! is a port invention (the C# menu item launches MacroLauncher.exe).
 //!
 //! All logic is data-level and headless-testable: each dialog gets a
 //! plain-Rust draft/spec type plus `apply_*`/`from_*` Slint wrappers, so
@@ -42,7 +42,7 @@ use crate::edit_flow::DelayResetMode;
 use crate::hotkey::{key_name, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
 use crate::{
     AboutForm, BulkEditTimeoutsForm, ColorPickerForm, ExceptionForm, HotkeyBindDialog,
-    HotkeyBindRow, ImageOverlayForm, InputBoxForm, PromptForm, ScheduleForm, SettingsForm,
+    HotkeyBindRow, ImageOverlayForm, PromptForm, ScheduleForm, SettingsForm,
     TrialForm, UpdateFailForm, UpdateProgressForm, WelcomeForm,
 };
 
@@ -1282,62 +1282,6 @@ pub fn apply_hotkey_bind_rows(form: &HotkeyBindDialog, entries: &[HotkeyBindEntr
 }
 
 // ===========================================================================
-// Ui.InputBox (380x130, MiscDialogs.cs) — generic text prompt
-// ===========================================================================
-
-/// `Interaction.InputBox` replacement state.
-#[derive(Debug, Clone, PartialEq)]
-pub struct InputBoxDraft {
-    pub prompt_text: String,
-    pub input_text: String,
-    /// `def` argument — seeds `input_text`; kept as its own prop for compatibility
-    /// (note: `default-text` is currently unbound in `misc_input_box.slint`,
-    /// the edit binds `input-text` — set both).
-    pub default_text: String,
-    pub ok_text: String,
-    pub cancel_text: String,
-}
-
-impl InputBoxDraft {
-    /// `Ui.InputBox(owner, prompt, title, def)` — title is the window
-    /// caption (set by the shell; the slint title is static "Input").
-    pub fn new(prompt: &str, default: &str) -> Self {
-        Self {
-            prompt_text: prompt.to_string(),
-            input_text: default.to_string(),
-            default_text: default.to_string(),
-            ok_text: "OK".to_string(),
-            cancel_text: "Cancel".to_string(),
-        }
-    }
-}
-
-/// `dlg.ShowDialog() == DialogResult.OK ? tb.Text : null`.
-pub fn input_box_result(accepted: bool, text: String) -> Option<String> {
-    accepted.then_some(text)
-}
-
-// ---- Slint wrappers -------------------------------------------------------
-
-pub fn input_box_draft_from_form(form: &InputBoxForm) -> InputBoxDraft {
-    InputBoxDraft {
-        prompt_text: form.get_prompt_text().to_string(),
-        input_text: form.get_input_text().to_string(),
-        default_text: form.get_default_text().to_string(),
-        ok_text: form.get_ok_text().to_string(),
-        cancel_text: form.get_cancel_text().to_string(),
-    }
-}
-
-pub fn apply_input_box_draft_to_form(draft: &InputBoxDraft, form: &InputBoxForm) {
-    form.set_prompt_text(draft.prompt_text.as_str().into());
-    form.set_input_text(draft.input_text.as_str().into());
-    form.set_default_text(draft.default_text.as_str().into());
-    form.set_ok_text(draft.ok_text.as_str().into());
-    form.set_cancel_text(draft.cancel_text.as_str().into());
-}
-
-// ===========================================================================
 // UpdateProgress / UpdateFailForm — updater dialogs (no network here)
 // ===========================================================================
 
@@ -1803,7 +1747,7 @@ mod tests {
         assert_eq!(OverlayRegion::empty().width, 0.0);
     }
 
-    // ---------------- HotkeyBind / InputBox --------------------------------
+    // ---------------- HotkeyBind ----------------------------------------
 
     #[test]
     fn hotkey_bind_rows_format_columns() {
@@ -1825,16 +1769,6 @@ mod tests {
         assert_eq!(rows[1].hotkey.as_str(), "None");
         assert_eq!(rows[1].modifiers.as_str(), "None");
         assert_eq!(modifiers_display(MOD_SHIFT | MOD_WIN), "Shift+Windows");
-    }
-
-    #[test]
-    fn input_box_result_and_defaults() {
-        let d = InputBoxDraft::new("prompt", "def");
-        assert_eq!(d.input_text, "def");
-        assert_eq!(d.ok_text, "OK");
-        assert_eq!(d.cancel_text, "Cancel");
-        assert_eq!(input_box_result(true, "v".into()), Some("v".into()));
-        assert_eq!(input_box_result(false, "v".into()), None);
     }
 
     // ---------------- Update dialogs --------------------------------------

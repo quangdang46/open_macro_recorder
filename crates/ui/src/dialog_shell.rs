@@ -33,7 +33,7 @@
 //!   `rfd::FileDialog`. On a headless Linux without GTK/portal the rfd
 //!   calls degrade to `None`/`false`.
 //! - Playback `UiRequest::ConfirmYesNo` uses the same rfd Yes/No dialog;
-//!   `PromptString`/`PromptInt` show the non-blocking `InputBoxForm`/
+//!   `PromptString`/`PromptInt` show the non-blocking
 //!   `PromptForm` and answer the worker's channel on OK/cancel.
 //! - `EditMoveWndForm.btnGetWndPos` has no `PlatformHost` GetSize
 //!   equivalent, so `Edit2DialogHooks::window_probe` stays `None` (the

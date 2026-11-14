@@ -1,5 +1,6 @@
-// HotkeyBindDialog — port of MiscDialogs.cs (520x400): grid listing macro
-// file / hotkey / modifiers rows fed by Rust + Close button.
+// HotkeyBindDialog — port invention (520x400, no C# counterpart: the C#
+// Tools > "Bind macros to hotkeys" item launches MacroLauncher.exe). Grid
+// listing macro file / hotkey / modifiers rows fed by Rust + Close button.
 
 import { DialogKeyScope, DlgButton } from "../edit_dialog_base.slint";
 import { DialogWindow } from "../dialog_window.slint";
@@ -12,15 +13,13 @@ export struct HotkeyBindRow {
 }
 
 export component HotkeyBindDialog inherits DialogWindow {
-    // C# MiscDialogs.cs HotkeyBindDialog: default FormBorderStyle.Sizable,
-    // outer Width=520/Height=400 (includes the OS frame) -> our no-frame
-    // window is the same outer size; default Min/Max/Close boxes.
+    // Port-invented spec: sizable window, 520x400 outer, min/max/close.
     preferred-width: 520px;
     preferred-height: 400px;
     min-width: 200px;
     min-height: 150px;
     default-font-size: 11px;
-    // C# sets Font = new Font("Arial", 8.25f) on the whole form.
+    // Port-invented font choice (Arial matches the C# dialogs' face).
     default-font-family: "Arial";
     background: #f0f0f0;
     title: "Bind macros to hotkeys";

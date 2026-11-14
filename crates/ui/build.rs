@@ -94,7 +94,6 @@ fn main() {
     slint_build::compile("ui/dialogs/misc_color_picker.slint").unwrap();
     slint_build::compile("ui/dialogs/misc_image_overlay.slint").unwrap();
     slint_build::compile("ui/dialogs/misc_hotkey_bind.slint").unwrap();
-    slint_build::compile("ui/dialogs/misc_input_box.slint").unwrap();
 
     // Hotkey Macro Launcher window (bead launcher-window). Exports
     // LauncherWindow/LauncherRow — unique names, no module wrapper needed.
