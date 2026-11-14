@@ -18,6 +18,10 @@ import { DialogWindow } from "../dialog_window.slint";
 component SettingsTabHeader inherits Rectangle {
     in property <string> title: "";
     in property <bool> selected: false;
+    // WinForms TabControl SizeMode.Normal: each tab auto-sizes to its
+    // text plus ~16px of themed padding and the strip does NOT stretch
+    // to fill the control width.
+    width: label.width + 16px;
     height: 21px;
     background: root.selected ? #ffffff : #e1e1e1;
     border-width: 1px;
@@ -30,15 +34,12 @@ component SettingsTabHeader inherits Rectangle {
         height: 2px;
         background: #ffffff;
     }
-    Text {
-        width: 100%;
-        height: 100%;
+    label := Text {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
         text: root.title;
         color: #000000;
         font-size: 11px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        overflow: elide;
     }
     TouchArea {
         clicked => { root.activate(); }
@@ -154,25 +155,21 @@ export component SettingsForm inherits DialogWindow {
         SettingsTabHeader {
             title: "General";
             selected: root.current-tab == 0;
-            horizontal-stretch: 57;
             activate => { root.current-tab = 0; }
         }
         SettingsTabHeader {
             title: "Recording settings";
             selected: root.current-tab == 1;
-            horizontal-stretch: 136;
             activate => { root.current-tab = 1; }
         }
         SettingsTabHeader {
             title: "Playback settings";
             selected: root.current-tab == 2;
-            horizontal-stretch: 129;
             activate => { root.current-tab = 2; }
         }
         SettingsTabHeader {
             title: "Keyboard shortcuts (hotkeys)";
             selected: root.current-tab == 3;
-            horizontal-stretch: 200;
             activate => { root.current-tab = 3; }
         }
     }
