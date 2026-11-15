@@ -33,6 +33,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
 
+use openrecorder_engine::clipboard;
 use openrecorder_engine::collection::{FileMacroParser, MacroCommandsCollection};
 use openrecorder_engine::command::{MacroCommand, SharedCommand};
 use openrecorder_engine::commands::flow::{
@@ -62,6 +63,7 @@ use openrecorder_engine::recording::{merge_recorded, RecordMergeMode};
 use openrecorder_engine::settings::Settings;
 use openrecorder_engine::settings_store;
 use openrecorder_engine::HotkeyModifiers;
+use openrecorder_engine::PlatformHost;
 
 use crate::command_list::click_selection;
 
@@ -444,16 +446,18 @@ pub struct PlayRequest {
     pub start_index: usize,
     /// Step-by-step (`PlayAtCursorStep`) — `isCurrent` in C#.
     pub is_current: bool,
+    /// `PlayThenRecord` — the shell plays via
+    /// `RecorderApp::play_all_then_record` (`PlayMode::PlayAllThenRecord`,
+    /// which chains into Append recording on finish) instead of Play All.
+    pub play_then_record: bool,
 }
 
 /// Result of [`AppState::playback_finished`] — the C# `OnPlaybackBarClosed`
-/// tail: selection restore plus a possible deferred record start.
+/// tail: the selection restore.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaybackFinished {
     /// Row to select/focus/ensure-visible after playback, if any.
     pub selected: Option<usize>,
-    /// `PlayThenRecord`: app should call `begin_record(mode)` now.
-    pub record_mode: Option<RecordMergeMode>,
 }
 
 /// Result of [`AppState::open_file`]/[`AppState::import_file`].
@@ -622,10 +626,14 @@ pub struct AppState {
     /// `InitFileSystemWatcher` — armed on the last real `.mcr` path;
     /// `New` leaves it running (C# quirk).
     file_watch: Option<crate::file_watch::FileWatch>,
-    /// Internal clipboard for cut/copy/paste — the C# uses the OS
-    /// clipboard via `ClipboardHelper`; the app shell syncs this buffer
-    /// with the real clipboard (engine clipboard fns need a host).
+    /// Fallback clipboard buffer for cut/copy/paste when no OS clipboard
+    /// host is installed (tests). The C# uses the OS clipboard via
+    /// `ClipboardHelper`; production installs `clipboard_host`.
     clipboard_text: String,
+    /// OS clipboard backing for cut/copy/paste — C# `Clipboard.Clear()` /
+    /// `ClipboardHelper.SetClipboardValue` / `Clipboard.GetText()`. `None`
+    /// in tests, where the internal `clipboard_text` buffer stands in.
+    clipboard_host: Option<Arc<dyn PlatformHost>>,
     recent_files: Vec<String>,
     /// Whether recent-file changes are written through to
     /// `settings_store::save_recent_files` (off in tests).
@@ -652,8 +660,6 @@ pub struct AppState {
     /// type-ahead / Find / playback) share the same slot. The shell
     /// tick forwards it to the list's `scroll-request`.
     pending_ensure_visible: Option<usize>,
-    /// `_recordMode == PlayThenRecord` while a play-then-record runs.
-    play_then_record: bool,
     /// C# `MacroCommandsCollection.ShowMessage` — duplicate-LABEL
     /// warnings queue here for the shell tick to pop as a
     /// `MessageBox.Show(text, "Warning", OK, Information)`.
@@ -717,6 +723,7 @@ impl AppState {
             dirty: false,
             file_watch: None,
             clipboard_text: String::new(),
+            clipboard_host: None,
             recent_files: Vec::new(),
             persist_recent: false,
             persist_settings: false,
@@ -726,7 +733,6 @@ impl AppState {
             pending_dialog: None,
             pending_record_mode: None,
             pending_ensure_visible: None,
-            play_then_record: false,
             x_times_restore: None,
             pending_messages,
             type_buf: String::new(),
@@ -940,9 +946,16 @@ impl AppState {
         &self.clipboard_text
     }
 
-    /// Seed the internal clipboard buffer (app syncs OS clipboard -> here).
+    /// Seed the internal clipboard buffer (test fallback only — the OS
+    /// clipboard host takes precedence when installed).
     pub fn set_clipboard_text(&mut self, text: impl Into<String>) {
         self.clipboard_text = text.into();
+    }
+
+    /// Install the OS clipboard backing used by cut/copy/paste — the app
+    /// passes `RecorderApp::host()`; tests leave it `None`.
+    pub fn set_clipboard_host(&mut self, host: Arc<dyn PlatformHost>) {
+        self.clipboard_host = Some(host);
     }
 
     pub fn recent_files(&self) -> &[String] {
@@ -1536,7 +1549,8 @@ impl AppState {
     // ---------- clipboard (cut/copy/paste) -------------------------------------
 
     /// `OnCopy` — selected commands' `ToString()` + `"\r\n"` each (trailing
-    /// CRLF) into the internal clipboard buffer.
+    /// CRLF) to the OS clipboard: `Clipboard.Clear()` then
+    /// `ClipboardHelper.SetClipboardValue(text, preserveAfterExit: true)`.
     pub fn copy(&mut self) {
         if self.selection.is_empty() {
             return;
@@ -1549,6 +1563,10 @@ impl AppState {
                     text.push_str("\r\n");
                 }
             }
+        }
+        if let Some(host) = &self.clipboard_host {
+            host.clipboard_clear();
+            clipboard::set_clipboard_value(&text, host.as_ref());
         }
         self.clipboard_text = text;
     }
@@ -1566,11 +1584,23 @@ impl AppState {
     /// replaces a multi-selection first, and logs `AddCommands` even for
     /// an empty parse like the C#.
     pub fn paste(&mut self) -> MenuOutcome {
-        if self.clipboard_text.is_empty() {
-            return MenuOutcome::Handled;
-        }
+        // C# `Clipboard.GetText()` — null/empty aborts before parsing.
+        // With an OS clipboard host the internal buffer is bypassed
+        // entirely (command text copied from any app pastes too).
+        let clipboard_text = match &self.clipboard_host {
+            Some(host) => match host.clipboard_get_text() {
+                Some(text) if !text.is_empty() => text,
+                _ => return MenuOutcome::Handled,
+            },
+            None => {
+                if self.clipboard_text.is_empty() {
+                    return MenuOutcome::Handled;
+                }
+                self.clipboard_text.clone()
+            }
+        };
         let mut parsed: Vec<SharedCommand> = Vec::new();
-        for line in self.clipboard_text.split('\n') {
+        for line in clipboard_text.split('\n') {
             // C# `Split("\n", RemoveEmptyEntries)` drops only "" entries.
             if line.is_empty() {
                 continue;
@@ -1710,7 +1740,6 @@ impl AppState {
         self.clear_list_view_state();
         self.pending_dialog = None;
         self.pending_record_mode = None;
-        self.play_then_record = false;
         self.x_times_restore = None;
     }
 
@@ -1779,7 +1808,6 @@ impl AppState {
             self.clear_list_view_state();
             self.pending_dialog = None;
             self.pending_record_mode = None;
-            self.play_then_record = false;
             self.x_times_restore = None;
         } else {
             for (offset, cmd) in parsed.iter().enumerate() {
@@ -1973,18 +2001,17 @@ impl AppState {
             commands: self.collection.commands().to_vec(),
             start_index: 0,
             is_current: false,
+            play_then_record: false,
         })
     }
 
     /// `OnPlayClick` — play the whole list.
     pub fn play_all(&mut self) -> MenuOutcome {
-        self.play_then_record = false;
         self.play_all_request()
     }
 
     /// `PlaySelection`.
     pub fn play_selection(&mut self) -> MenuOutcome {
-        self.play_then_record = false;
         if self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
@@ -1994,12 +2021,12 @@ impl AppState {
             commands,
             start_index,
             is_current: false,
+            play_then_record: false,
         })
     }
 
     /// `PlayFromCursor` — `Skip(start)`, start = first selected or 1.
     pub fn play_from_cursor(&mut self) -> MenuOutcome {
-        self.play_then_record = false;
         if self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
@@ -2008,12 +2035,12 @@ impl AppState {
             commands: self.collection.skip(start),
             start_index: start,
             is_current: false,
+            play_then_record: false,
         })
     }
 
     /// `PlayToCursor` — `Take(end + 1)`, end = first selected or last row.
     pub fn play_to_cursor(&mut self) -> MenuOutcome {
-        self.play_then_record = false;
         if self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
@@ -2026,6 +2053,7 @@ impl AppState {
             commands: self.collection.take(end),
             start_index: 0,
             is_current: false,
+            play_then_record: false,
         })
     }
 
@@ -2035,7 +2063,6 @@ impl AppState {
     /// selection plays nothing — routed via `PlayStep` to share the
     /// hotkey path (`play_at_cursor` -> "No cursor position").
     pub fn play_step(&mut self) -> MenuOutcome {
-        self.play_then_record = false;
         if self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
@@ -2049,19 +2076,30 @@ impl AppState {
         self.x_times_restore = Some(self.settings.number_of_playbacks);
         self.settings.number_of_playbacks = times;
         self.persist_settings_now();
-        self.play_then_record = false;
         self.play_all_request()
     }
 
-    /// `PlayThenRecord` — play all, then record-append on finish.
+    /// `PlayThenRecord` — play all via `PlayMode::PlayAllThenRecord`,
+    /// which starts Append recording the moment playback finishes (C#
+    /// `AutoCloseAfterPlayback` + `Record(count)` in
+    /// `frmPlay_PlaybackFinished`).
     pub fn play_then_record(&mut self) -> MenuOutcome {
-        self.play_then_record = true;
-        self.play_all_request()
+        match self.play_all_request() {
+            MenuOutcome::Play(mut request) => {
+                request.play_then_record = true;
+                MenuOutcome::Play(request)
+            }
+            other => other,
+        }
     }
 
-    /// `OnPlaybackBarClosed` — restores the X-times setting, computes the
-    /// post-playback selection (`startIdx + lastPlayed - 1`, `+1` when
-    /// step-by-step) and reports a deferred `PlayThenRecord` start.
+    /// `OnPlaybackBarClosed` — restores the X-times setting and computes
+    /// the post-playback selection (`startIdx + lastPlayed - 1`, `+1`
+    /// when step-by-step). PlayThenRecord never reaches this: the
+    /// recorder's `PlayMode::PlayAllThenRecord` starts recording at
+    /// finish and returns before latching a playback result (C#
+    /// `frmPlay_PlaybackFinished` early-returns before the selection
+    /// restore too).
     pub fn playback_finished(
         &mut self,
         last_played: isize,
@@ -2071,21 +2109,6 @@ impl AppState {
         if let Some(restore) = self.x_times_restore.take() {
             self.settings.number_of_playbacks = restore;
             self.persist_settings_now();
-        }
-        let mut record_mode = None;
-        if self.play_then_record {
-            self.play_then_record = false;
-            // C# converts PlayThenRecord -> Append when playback finishes.
-            record_mode = Some(RecordMergeMode::Append);
-        }
-        // C# `frmPlay_PlaybackFinished` returns early for
-        // PlayAllThenRecord — BEFORE the selection restore — so the
-        // selection is left untouched in that mode.
-        if record_mode.is_some() {
-            return PlaybackFinished {
-                selected: None,
-                record_mode,
-            };
         }
         // C# int math: idx = startIdx + lastPlayed - 1 (+1 for current).
         let idx = start_index as i64 + last_played as i64 - 1 + i64::from(is_current);
@@ -2098,10 +2121,7 @@ impl AppState {
         } else {
             None
         };
-        PlaybackFinished {
-            selected,
-            record_mode,
-        }
+        PlaybackFinished { selected }
     }
 
     // ---------- recording merge -----------------------------------------------------
@@ -3304,15 +3324,16 @@ mod tests {
         let done = state.playback_finished(1, 0, false);
         assert_eq!(state.settings.number_of_playbacks, 3);
         assert_eq!(done.selected, Some(0));
-        assert_eq!(done.record_mode, None);
 
-        // Play-then-record defers an Append record start.
+        // Play-then-record rides the whole-list Play request with its
+        // flag set — the shell routes it to `play_all_then_record`
+        // (`PlayMode::PlayAllThenRecord`), which chains into Append
+        // recording inside `finish_playback`; `playback_finished` is
+        // never consulted for that mode.
         match state.play_then_record() {
-            MenuOutcome::Play(_) => {}
+            MenuOutcome::Play(request) => assert!(request.play_then_record),
             _ => panic!("expected Play"),
         }
-        let done = state.playback_finished(1, 0, false);
-        assert_eq!(done.record_mode, Some(RecordMergeMode::Append));
     }
 
     // ---------- recording merge ----------

@@ -2551,12 +2551,17 @@ fn dispatch_play(ctx: &ShellCtx, request: &PlayRequest) {
         }
         return;
     }
-    // Whole list -> Play All (also covers PlayThenRecord: the deferred
-    // record start comes back through `playback_finished`).
+    // Whole list -> Play All (PlayThenRecord rides the same request with
+    // its flag set -> `PlayMode::PlayAllThenRecord`, which chains into
+    // Append recording on finish like C# `AutoCloseAfterPlayback`).
     if coll.len() == request.commands.len()
         && coll.iter().zip(&request.commands).all(|(a, b)| same(a, b))
     {
-        ctx.recorder.play_all();
+        if request.play_then_record {
+            ctx.recorder.play_all_then_record();
+        } else {
+            ctx.recorder.play_all();
+        }
         return;
     }
     // Suffix -> Play From Cursor.
@@ -2796,15 +2801,11 @@ pub fn on_playback_finished(
         .state
         .borrow_mut()
         .playback_finished(last_cmd_played, start_index, is_current);
-    if let Some(record_mode) = done.record_mode {
-        // PlayThenRecord -> Append (the C# converts the mode on finish).
-        let next = ctx.state.borrow_mut().begin_record(record_mode);
-        handle_menu_outcome(ctx, next, "play.play-then-record");
-    }
     ctx.refresh.set(true);
     // C# `frmPlay_PlaybackFinished` selects the last-played row and calls
-    // `listCommands.EnsureVisible` (:627) — `selected` is `None` on the
-    // PlayThenRecord path, which returns into `Record()` before reaching it.
+    // `listCommands.EnsureVisible` (:627). PlayThenRecord never reaches
+    // here — `PlayMode::PlayAllThenRecord` chains into recording inside
+    // `finish_playback` and returns before latching a result.
     if let Some(idx) = done.selected {
         ctx.state.borrow_mut().request_ensure_visible(idx);
     }
@@ -2812,11 +2813,6 @@ pub fn on_playback_finished(
     // `frmPlay_PlaybackFinished` tail (`MainForm.cs:596-638`). `autoplay`
     // is the one-shot `_bAutoPlayAlreadyLaunched` (consumed by the caller
     // on the first finish), `autoclose` is `_bAutoClose`.
-    if done.record_mode.is_some() {
-        // `Record(count); return;` — BeginRecording keeps the main
-        // window hidden behind the RecordForm; no Show/BringToFront.
-        return;
-    }
     if autoplay && autoclose {
         // `PostMessage(WM_CLOSE)` — runs `FormClosing`: the dirty
         // prompt, geometry save and exit all apply. A cancelled close

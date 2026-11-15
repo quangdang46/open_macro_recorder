@@ -427,8 +427,10 @@ impl PlatformHost for MacosHost {
         let (Some(owner), Ok(name)) = (w.app_name().ok(), w.title()) else {
             return;
         };
-        let Some(r) = rect else { return };
+        // C# `SetWindowRect` activates the owning app before checking
+        // `rect.HasValue` — a state-only MOVE WINDOW still raises it.
         activate_app(&owner);
+        let Some(r) = rect else { return };
         apple_script(&format!(
             "tell application \"System Events\" to tell (first process whose name is {}) \
              to tell window {} to set {{position, size}} to {{{{{}, {}}}, {{{}, {}}}}}",
@@ -444,8 +446,9 @@ impl PlatformHost for MacosHost {
     // ---- processes ----
 
     /// `IfProcessExistsCommand.FindProcessByName` — libproc enumeration +
-    /// the shared three-stage matcher (the C# MacOSBackend never
-    /// registered `Host.ProcessExists`, but the engine-level command is
+    /// the shared three-stage matcher (the xplat C# registers
+    /// `Host.ProcessExists` for all OSes in `PlatformHost.Register`, so
+    /// macOS gets the same coverage; the engine-level command is
     /// cross-platform so the port implements it for real).
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
         process::process_exists(name, treat_as_regex)

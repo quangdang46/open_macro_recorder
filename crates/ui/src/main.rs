@@ -371,6 +371,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // Environment.GetCommandLineArgs().Length > 1` — `Length > 1` counts
     // argv[0], so any user argument (`/sched`, `/c`, `/a`, a file) arms it.
     recorder.set_launched_with_args(std::env::args().len() > 1);
+    // C# cut/copy/paste go through the OS clipboard (`Clipboard.Clear` /
+    // `ClipboardHelper.SetClipboardValue` / `Clipboard.GetText`).
+    state
+        .borrow_mut()
+        .set_clipboard_host(recorder.host().clone());
 
     // Record strip (RecordForm port): the borderless topmost strip shown
     // while `RecorderApp::record_strip_visible()` — pause/resume and

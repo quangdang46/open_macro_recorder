@@ -260,14 +260,11 @@ impl PlaybackHost for AppPlaybackHost {
     }
 
     /// `ResumeWaitRequested`: `_engine?.RegisterPlaybackHotkeys()` +
-    /// `WaitForUser(false)` — status restored to `PlayStatus`.
+    /// `WaitForUser(false)` — status restored to `PlayStatus`. C# has no
+    /// `BlockInput` call here, so `BlockInputOnPlayback` stays blocked
+    /// for the rest of the playback.
     fn resume_play_wait_for_user(&mut self) {
         if let Some(inner) = self.upgrade() {
-            // C# `ResumePlayWaitForUser` runs `BlockInput(false)`
-            // unconditionally — input stays unblocked for the REST of the
-            // playback even when `BlockInputOnPlayback` is set (nothing
-            // re-blocks it; faithful quirk, not a bug to fix).
-            inner.host.block_input(false);
             if let Some(engine) = inner.engine() {
                 engine.register_playback_hotkeys();
                 engine.restart_mouse_pause_polling();
