@@ -231,7 +231,9 @@ export component SettingsForm inherits DialogWindow {
         width: 467px;
         height: 298px;
         visible: root.current-tab == 0;
-        background: #f0f0f0;
+        // TabPage.UseVisualStyleBackColor -> the page face is Window white,
+        // not the form's #f0f0f0 Control gray (reference pixels confirm).
+        background: #ffffff;
         clip: true;
 
         // All coords are tabPage-local (designer values).
@@ -282,7 +284,7 @@ export component SettingsForm inherits DialogWindow {
         width: 467px;
         height: 298px;
         visible: root.current-tab == 1;
-        background: #f0f0f0;
+        background: #ffffff;
         clip: true;
 
         // Declaration order = WinForms Tab order: cbEnableMouseRec (TI 0),
@@ -408,7 +410,7 @@ export component SettingsForm inherits DialogWindow {
         width: 467px;
         height: 298px;
         visible: root.current-tab == 2;
-        background: #f0f0f0;
+        background: #ffffff;
         clip: true;
 
         // Declaration order = WinForms Tab order: cbHidePlayWnd (TI 11),
@@ -543,7 +545,7 @@ export component SettingsForm inherits DialogWindow {
         width: 467px;
         height: 298px;
         visible: root.current-tab == 3;
-        background: #f0f0f0;
+        background: #ffffff;
         clip: true;
 
         // label9 at (59,21) — system-wide note.
