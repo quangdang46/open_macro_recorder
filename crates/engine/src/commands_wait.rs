@@ -100,10 +100,18 @@ impl MacroCommand for RepeatCommand {
                 }
             }
         } else if self.random_number_repeats {
-            // Next(0, upper + 1) == inclusive 0..=upper. Clamp avoids a panic
-            // on a negative upper where the C# would throw.
-            let upper = self.random_repeats_upper_limit.max(0);
-            self.repeat_count = rand::rng().random_range(0..=upper);
+            // C# `new Random().Next(0, upper + 1)` throws
+            // ArgumentOutOfRangeException for upper < -1 -> engine error
+            // message and NO repeater push; upper == -1 yields 0.
+            let upper = self.random_repeats_upper_limit;
+            if upper < -1 {
+                ctx.playback.show_message(&format!(
+                    "Error executing command '{}':\nrandom upper limit {upper} is less than -1",
+                    self.command_name()
+                ));
+                return None;
+            }
+            self.repeat_count = rand::rng().random_range(0..=upper.max(0));
         }
         ctx.repeaters
             .push(RepeatState::new(ctx.index, self.repeat_count));

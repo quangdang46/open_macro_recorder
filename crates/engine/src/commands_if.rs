@@ -343,6 +343,33 @@ impl IfWindowInFocusCommand {
 
 impl MacroCommand for IfWindowInFocusCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
+        if self.treat_as_regex {
+            // C# `new Regex(name, IgnoreCase)` throws on an invalid
+            // pattern -> PlaybackEngine catch -> ShowMessage -> jump=null
+            // -> the THEN-branch executes. Mirror that without panicking.
+            if let Some(title) = ctx.host.foreground_window_title() {
+                if !title.is_empty() {
+                    match Regex::new(&format!("(?i){}", self.window_name)) {
+                        Ok(re) => {
+                            return if re.is_match(&title) {
+                                None
+                            } else {
+                                Some(skip_to_else_or_endif(ctx))
+                            };
+                        }
+                        Err(e) => {
+                            ctx.playback.show_message(&format!(
+                                "Error executing command '{}':\n{}",
+                                self.command_name(),
+                                e
+                            ));
+                            return None;
+                        }
+                    }
+                }
+            }
+            return Some(skip_to_else_or_endif(ctx));
+        }
         if_process(self.evaluate(ctx.host), ctx)
     }
     fn command_name(&self) -> &'static str {
@@ -715,13 +742,11 @@ impl MacroCommand for IfImageCommand {
 
 impl IfImageCommand {
     fn evaluate(&self, ctx: &mut CommandContext) -> bool {
-        // C# `IfImageCommand.EvaluateCondition` has NO null check — a null
-        // `ImageToFind` (empty image field in the .mcr) dies inside
-        // `SearchBitmap` with a NullReferenceException, killing the
-        // process. Rust panics into the engine's catch_unwind ->
-        // ShowMessage -> continue path (deliberate divergence).
+        // C# `IfImageCommand.EvaluateCondition` returns `NOTFound` when
+        // `ImageBytes == null` — an empty image field takes the
+        // else-branch, NOT a crash.
         let Some(bytes) = &self.image_bytes else {
-            panic!("IfImageCommand.EvaluateCondition: ImageToFind is null");
+            return self.not_found;
         };
         // C# IfImageCommand uses SearchRegion ?? full screen with NO
         // clamping, captured via `FindImageCommand.GetScreenshotFromRect`

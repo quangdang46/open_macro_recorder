@@ -151,12 +151,10 @@ pub fn find_pixel(
     // Inclusive edge semantics exactly like the C# (x1/y1 are the last
     // scanned pixel; the capture rect is x1+1/y1+1).
     let (mut x0, mut y0, mut x1, mut y1) = if foreground_window_only {
-        // C# `GetWindowRect(GetForegroundWindow(), out lpRect)` is
-        // unchecked: no foreground window (or a failed query) leaves
-        // lpRect = (0,0,0,0), so only pixel (0,0) is scanned.
-        let fg = host
-            .get_foreground_window_rect()
-            .unwrap_or(Rect::new(0, 0, 0, 0));
+        // C# `if (!fg.HasValue) return null` — no foreground window means
+        // the command never matches (the original's unchecked
+        // `GetWindowRect` scanned pixel (0,0) instead; the reference fixed it).
+        let fg = host.get_foreground_window_rect()?;
         (fg.left, fg.top, fg.right, fg.bottom)
     } else if search_in_rect {
         (
@@ -280,25 +278,33 @@ pub fn capture_with_cursor_park(
 }
 
 /// Port of the `FindImageCommand.ProcessCommand` region selection:
-/// foreground-window rect as `Rectangle(l, t, r-l+1, b-t+1)` (the C#
-/// `+1` makes the search cover one pixel past the exclusive rect edge;
-/// the unchecked `GetWindowRect` yields a 1x1 region at the origin when
-/// there is no foreground window), else `SearchRegion` verbatim — the C#
-/// does NOT clamp it — or the full primary screen.
-/// Right/bottom are exclusive bounds matching `Rect.Width`/`Height`.
+/// foreground-window rect, else `SearchRegion` or the full primary
+/// screen — then CLAMPED to `[0, screen]` for both paths exactly like
+/// the reference (`Math.Max(0, …)`/`Math.Min(…, ScreenWidth/Height)`).
+/// `None` mirrors the C# early `return null`: no foreground window, or
+/// a region that clamps to empty. Right/bottom are exclusive bounds
+/// matching `Rect.Width`/`Height`.
 pub fn image_search_region(
     foreground_window_only: bool,
     search_region: Option<Rect>,
     host: &dyn PlatformHost,
-) -> Rect {
-    if foreground_window_only {
-        let r = host
-            .get_foreground_window_rect()
-            .unwrap_or(Rect::new(0, 0, 0, 0));
+) -> Option<Rect> {
+    let region = if foreground_window_only {
+        // C# `if (!fg.HasValue) return null` — no foreground window means
+        // the command no-ops before any capture.
+        let r = host.get_foreground_window_rect()?;
         Rect::new(r.left, r.top, r.right + 1, r.bottom + 1)
     } else {
         search_region.unwrap_or_else(|| Rect::new(0, 0, host.screen_width(), host.screen_height()))
+    };
+    let left = region.left.max(0);
+    let top = region.top.max(0);
+    let right = region.right.min(host.screen_width());
+    let bottom = region.bottom.min(host.screen_height());
+    if right <= left || bottom <= top {
+        return None;
     }
+    Some(Rect::new(left, top, right, bottom))
 }
 
 /// Absolute screen position for the cursor-to-match move shared by FIND
@@ -590,21 +596,38 @@ mod tests {
             inner: MockHost::new(100, 80, 0),
             fg: Some(Rect::new(-5, -5, 500, 500)),
         };
-        // C# `Rectangle(l, t, r-l+1, b-t+1)` — verbatim, +1 edges, no clamp.
+        // fg rect +1 edges then clamped to the screen (reference
+        // `Math.Max/Min` pass) -> the whole 100x80 screen.
         assert_eq!(
             image_search_region(true, None, &host),
-            Rect::new(-5, -5, 501, 501)
+            Some(Rect::new(0, 0, 100, 80))
         );
-        // explicit region, no fg flag -> explicit wins, verbatim.
+        // explicit region inside the screen -> verbatim.
         assert_eq!(
             image_search_region(false, Some(Rect::new(10, 10, 90, 70)), &host),
-            Rect::new(10, 10, 90, 70)
+            Some(Rect::new(10, 10, 90, 70))
+        );
+        // explicit region hanging off-screen -> clamped.
+        assert_eq!(
+            image_search_region(false, Some(Rect::new(-20, -20, 50, 200)), &host),
+            Some(Rect::new(0, 0, 50, 80))
+        );
+        // region fully off-screen -> None (C# `return null`).
+        assert_eq!(
+            image_search_region(false, Some(Rect::new(500, 500, 600, 600)), &host),
+            None
         );
         // no region -> fullscreen.
         assert_eq!(
             image_search_region(false, None, &host),
-            Rect::new(0, 0, 100, 80)
+            Some(Rect::new(0, 0, 100, 80))
         );
+        // no foreground window -> None (C# `if (!fg.HasValue) return null`).
+        let no_fg = FgHost {
+            inner: MockHost::new(100, 80, 0),
+            fg: None,
+        };
+        assert_eq!(image_search_region(true, None, &no_fg), None);
     }
 
     #[test]

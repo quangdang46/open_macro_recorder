@@ -654,11 +654,17 @@ impl MacroCommand for FindImageCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         let bytes = self.image_bytes.as_deref()?;
         // Region per `FindImageCommand.ProcessCommand`: foreground-window
-        // rect (+1 C# width/height, 1x1-at-origin fallback), else the
-        // explicit region verbatim or full screen — `image_search_region`.
-        let region = image_search_region(self.foreground_window_only, self.search_region, ctx.host);
-        let small = decode_to_rgb24(bytes)?;
+        // rect or explicit region/full screen, clamped to the screen —
+        // `image_search_region` returns None like the C# `return null`.
+        let region =
+            image_search_region(self.foreground_window_only, self.search_region, ctx.host)?;
+        // C# captures via `CaptureWithCursorPark` BEFORE checking the
+        // decoded payload — an undecodable image still parks the cursor,
+        // waits 200 ms and captures, then no-ops.
         let cap = capture_with_cursor_park(region, ctx.host)?;
+        let Some(small) = decode_to_rgb24(bytes) else {
+            return None;
+        };
         if let Some(found) = search_bitmap(&small, &cap, self.similarity, Some(&*ctx.playback)) {
             set_cursor_to_match(found, region, ctx.host);
         }

@@ -13,8 +13,11 @@ use crate::command::like;
 /// `Host.ProcessExists` core: exact match on the stripped name first, then
 /// `Regex(processName)` (case-sensitive, like the C# `new Regex(name)`)
 /// or `Like(processName)` over every process name. C#
-/// `IfProcessExistsCommand.FindProcessByName` strips a trailing `.exe`
-/// ONCE up front and uses the stripped name for ALL THREE passes.
+/// `IfProcessExistsCommand.FindProcessByName` / `WindowsBackend.
+/// ProcessExists` strip a trailing `.exe` ONLY for the exact-name pass
+/// (`GetProcessesByName`/`comm.Equals`) — the regex and wildcard passes
+/// use the RAW `processName`, so `foo.exe` stays a literal `.exe`
+/// pattern there.
 pub(crate) fn process_name_matches(
     names: &[String],
     process_name: &str,
@@ -25,14 +28,14 @@ pub(crate) fn process_name_matches(
         return true;
     }
     if treat_as_regex {
-        // C# `new Regex(processName)` — case-sensitive; invalid pattern ->
-        // the whole check fails (outer catch).
-        let Ok(re) = Regex::new(stripped) else {
+        // C# `new Regex(processName)` — case-sensitive, unstripped;
+        // invalid pattern -> the whole check fails (outer catch).
+        let Ok(re) = Regex::new(process_name) else {
             return false;
         };
         names.iter().any(|n| re.is_match(n))
     } else {
-        names.iter().any(|n| like(n, stripped))
+        names.iter().any(|n| like(n, process_name))
     }
 }
 
