@@ -700,24 +700,34 @@ impl Inner {
             RecordedInputEvent::MouseButton { button, down, x, y } => {
                 self.record_mouse_button(x, y, button.event_code(down))
             }
-            RecordedInputEvent::Scroll { delta_y } => {
+            RecordedInputEvent::Scroll { delta_y, delta_x } => {
                 // C# `RecordScroll`: `round(delta / 3)` notches with
                 // `UseCurrentPositionIgnoreXY`. The shared
                 // `wheel_delta_units` truncates, so pre-round to a whole
                 // number of notches — a multiple of `units_per_notch`
-                // divides exactly.
-                let notches =
-                    (f64::from(delta_y) / f64::from(MACOS_SCROLL_UNITS_PER_NOTCH)).round() as i32;
-                self.record_mouse_wheel(
-                    0,
-                    0,
-                    WheelScroll {
-                        code: MouseEventCodes::Wheel,
-                        raw_delta: notches * MACOS_SCROLL_UNITS_PER_NOTCH,
-                        units_per_notch: MACOS_SCROLL_UNITS_PER_NOTCH,
-                        use_current_position: true,
-                    },
-                );
+                // divides exactly. Windows records horizontal scrolls as
+                // a separate WM_MOUSEHWHEEL → `HorizontalWheel` command;
+                // emit one wheel record per nonzero axis.
+                for (delta, code) in [
+                    (delta_y, MouseEventCodes::Wheel),
+                    (delta_x, MouseEventCodes::HorizontalWheel),
+                ] {
+                    if delta == 0 {
+                        continue;
+                    }
+                    let notches =
+                        (f64::from(delta) / f64::from(MACOS_SCROLL_UNITS_PER_NOTCH)).round() as i32;
+                    self.record_mouse_wheel(
+                        0,
+                        0,
+                        WheelScroll {
+                            code,
+                            raw_delta: notches * MACOS_SCROLL_UNITS_PER_NOTCH,
+                            units_per_notch: MACOS_SCROLL_UNITS_PER_NOTCH,
+                            use_current_position: true,
+                        },
+                    );
+                }
             }
         }
     }
@@ -2479,8 +2489,10 @@ mod tests {
             vk: 0xA0,
             down: true,
         });
-        app.inner
-            .feed_recorded_event(RecordedInputEvent::Scroll { delta_y: 6 });
+        app.inner.feed_recorded_event(RecordedInputEvent::Scroll {
+            delta_y: 6,
+            delta_x: 0,
+        });
         // Hotkey stop trims the trailing KEY event (the pause/stop chord),
         // not mouse clicks — the strip stop would trim the two clicks.
         app.record_stop_from_hotkey();

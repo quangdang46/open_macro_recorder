@@ -15,7 +15,7 @@
 //! - `MouseMove { x, y }` -> `Recorder::on_mouse_move`
 //! - `MouseButton { button, down, x, y }` -> `Recorder::on_mouse_button`
 //!   with `LeftButtonDown/Up`, `RightButtonDown/Up`, `MiddleButtonDown/Up`
-//! - `Scroll { delta_y }` -> `Recorder::on_mouse_wheel` with
+//! - `Scroll { delta_y, delta_x }` -> `Recorder::on_mouse_wheel` with
 //!   `WheelScroll { code: Wheel, raw_delta: delta_y,
 //!   units_per_notch: MACOS_SCROLL_UNITS_PER_NOTCH, use_current_position: true }`
 //!   (note the C# `Math.Round` vs truncating `wheel_delta_units` caveat on
@@ -88,11 +88,14 @@ pub enum RecordedInputEvent {
         x: i32,
         y: i32,
     },
-    /// Vertical scroll wheel. `delta_y` is the raw
-    /// `kCGScrollWheelEventDeltaAxis1` value; convert with
-    /// `round(delta_y / MACOS_SCROLL_UNITS_PER_NOTCH)` and record with
+    /// Scroll wheel. `delta_y`/`delta_x` are the raw
+    /// `kCGScrollWheelEventDeltaAxis1`/`Axis2` values; convert each with
+    /// `round(delta / MACOS_SCROLL_UNITS_PER_NOTCH)` and record with
     /// `UseCurrentPositionIgnoreXY` semantics (C# `RecordScroll`).
-    Scroll { delta_y: i32 },
+    /// Windows records horizontal scrolls as a separate
+    /// `WM_MOUSEHWHEEL` message → `HorizontalWheel` command; emit one
+    /// wheel record per nonzero axis.
+    Scroll { delta_y: i32, delta_x: i32 },
 }
 
 /// CGEventFlags bit for a modifier VK. Left and right variants share the
@@ -160,9 +163,13 @@ fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEve
             })
         }
         CGEventType::ScrollWheel => {
-            let delta = event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1);
+            let delta_y =
+                event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1);
+            let delta_x =
+                event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2);
             Some(RecordedInputEvent::Scroll {
-                delta_y: delta as i32,
+                delta_y: delta_y as i32,
+                delta_x: delta_x as i32,
             })
         }
         _ => None,
