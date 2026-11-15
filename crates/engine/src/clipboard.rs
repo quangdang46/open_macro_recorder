@@ -13,14 +13,11 @@ use crate::command::{parse_integer, parse_numeric, pause_execution};
 use crate::host::{PlatformHost, PlaybackHost};
 use crate::primitives::{ClipboardCompareType, KeyboardEventType};
 
-/// Total budget for `set_clipboard_value`'s verify-and-retry loop — the
-/// C# `Clipboard.SetDataObject(value, preserve, retryTimes: 20,
-/// retryDelay: 150)` window (~3 s) on top of the ~1 s contention gate the
-/// backend already performs inside each `clipboard_set_text`.
-const SET_CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(3000);
-/// Delay between write retries — C# `retryDelay: 150`.
-const SET_CLIPBOARD_RETRY: Duration = Duration::from_millis(150);
-/// Poll slice between read-back checks.
+/// Total budget for `set_clipboard_value`'s read-back poll — the C#
+/// `SetClipboardValue` `deadline = TickCount64 + 1000` window
+/// (`ClipboardHelper.cs:32`).
+const SET_CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Poll interval — C# `Thread.Sleep(10)` inside the verify loop.
 const SET_CLIPBOARD_POLL: Duration = Duration::from_millis(10);
 
 /// Opaque clipboard snapshot — port of the `object` returned by
@@ -56,39 +53,27 @@ pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
     }
 }
 
-/// Port of `ClipboardHelper.SetClipboardValue`: the C# waits for the
-/// clipboard to be free (the backend's `clipboard_set_text` already does
-/// the 20 × 50 ms `GetOpenClipboardWindow` gate), then calls
-/// `Clipboard.SetDataObject(value, preserveAfterExit, retryTimes: 20,
-/// retryDelay: 150)` inside an empty `catch` — it retries the *write* on
-/// failure and never verifies by read-back.
-///
-/// The trait's `clipboard_set_text` returns `()`, so the read-back is
-/// used as the failure signal: while the clipboard doesn't reflect the
-/// text, re-issue the set every ~150 ms until the ~3 s retry window
-/// closes, then give up silently — same net effect as the C# retry loop.
-/// Hosts that can't read the clipboard back at all (`None`, e.g. the
-/// headless default) return right after the set, like the C#'s
-/// fire-and-forget `SetDataObject`.
+/// Port of `ClipboardHelper.SetClipboardValue`
+/// (`ClipboardHelper.cs:24-37`): write the text ONCE, then poll
+/// `GetText()` every 10 ms for up to 1 s and return as soon as the
+/// clipboard reflects it. The C# never re-issues the write — a
+/// mismatched read just burns the deadline. Hosts that can't read the
+/// clipboard back at all (`None`, e.g. the headless default) return
+/// right after the set, like the C#'s `ClipboardGetText == null` early
+/// return.
 pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) {
     host.clipboard_set_text(text);
     if host.clipboard_get_text().is_none() {
         return;
     }
     let deadline = Instant::now() + SET_CLIPBOARD_TIMEOUT;
-    let mut next_retry = Instant::now();
     loop {
         // `(GetText() ?? "") == (text ?? "")`
         if host.clipboard_get_text().unwrap_or_default() == text {
             return;
         }
-        let now = Instant::now();
-        if now >= deadline {
+        if Instant::now() >= deadline {
             return;
-        }
-        if now >= next_retry {
-            host.clipboard_set_text(text);
-            next_retry = now + SET_CLIPBOARD_RETRY;
         }
         std::thread::sleep(SET_CLIPBOARD_POLL);
     }
@@ -397,21 +382,18 @@ mod tests {
     }
 
     #[test]
-    fn set_clipboard_value_retries_write_until_window_closes() {
+    fn set_clipboard_value_polls_once_without_rewriting() {
         let host = MockHost::new(false).not_updating();
         let start = Instant::now();
         set_clipboard_value("never lands", &host);
         let elapsed = start.elapsed();
-        // ~3 s SetDataObject retry window, then silent give-up.
+        // 1 s read-back deadline, then silent give-up — the C# writes
+        // ONCE and only polls GetText; it never re-issues the set.
+        assert!(elapsed >= Duration::from_millis(900), "elapsed {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1600), "elapsed {elapsed:?}");
+        // ~100 reads at 10ms, exactly ONE set call.
         assert!(
-            elapsed >= Duration::from_millis(2900),
-            "elapsed {elapsed:?}"
-        );
-        assert!(elapsed < Duration::from_millis(3600), "elapsed {elapsed:?}");
-        // It kept polling (~300 reads at 10ms) and re-issued the set on
-        // the ~150 ms retry cadence rather than giving up after one try.
-        assert!(
-            host.reads.load(Ordering::Relaxed) > 100,
+            host.reads.load(Ordering::Relaxed) > 50,
             "reads {}",
             host.reads.load(Ordering::Relaxed)
         );
@@ -420,7 +402,7 @@ mod tests {
             .iter()
             .filter(|e| e.starts_with("set_text("))
             .count();
-        assert!(sets >= 10, "set attempts {sets}");
+        assert_eq!(sets, 1, "set attempts {sets}");
     }
 
     #[test]

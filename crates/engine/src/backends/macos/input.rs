@@ -17,12 +17,11 @@ use std::time::Duration;
 use core_foundation::runloop::CFRunLoop;
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
-    CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+    CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
     CGEventTapProxy, CGEventType, CGMouseButton, CallbackResult, EventField,
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
-use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes};
 
@@ -392,186 +391,6 @@ pub fn mac_keycode_to_vk(keycode: u16) -> Option<i32> {
     Some(vk)
 }
 
-// ------------------------------------------------------------- hotkeys --
-
-/// `HotkeyModifiers` (Win=8) -> `global_hotkey` modifiers. Win maps to
-/// Command/Super on macOS, matching `MacKeyMap.FlagsToModifiers` where
-/// `kCGEventFlagCommand -> HotkeyModifiers.Win`.
-pub fn hotkey_modifiers(mods: HotkeyModifiers) -> Modifiers {
-    let mut out = Modifiers::empty();
-    if mods.contains(HotkeyModifiers::SHIFT) {
-        out |= Modifiers::SHIFT;
-    }
-    if mods.contains(HotkeyModifiers::CONTROL) {
-        out |= Modifiers::CONTROL;
-    }
-    if mods.contains(HotkeyModifiers::ALT) {
-        out |= Modifiers::ALT;
-    }
-    if mods.contains(HotkeyModifiers::WIN) {
-        out |= Modifiers::SUPER;
-    }
-    out
-}
-
-/// VK code -> `global_hotkey` `Code` for hotkey registration. Covers the
-/// same key set as `vk_to_mac_keycode` minus pure modifiers (a hotkey
-/// needs a non-modifier key). `None` -> registration fails, like the C#
-/// `TryRegister` returning false for unmappable chords.
-pub fn code_by_vk(vk: i32) -> Option<Code> {
-    let code = match vk {
-        0x08 => Code::Backspace,
-        0x09 => Code::Tab,
-        0x0D => Code::Enter,
-        0x1B => Code::Escape,
-        0x20 => Code::Space,
-        0x21 => Code::PageUp,
-        0x22 => Code::PageDown,
-        0x23 => Code::End,
-        0x24 => Code::Home,
-        0x25 => Code::ArrowLeft,
-        0x26 => Code::ArrowUp,
-        0x27 => Code::ArrowRight,
-        0x28 => Code::ArrowDown,
-        0x2D => Code::Insert,
-        0x2E => Code::Delete, // Del -> forward delete ~ Delete on macOS kbd model
-        0x14 => Code::CapsLock,
-        0x13 => Code::Pause,
-        0x30 => Code::Digit0,
-        0x31 => Code::Digit1,
-        0x32 => Code::Digit2,
-        0x33 => Code::Digit3,
-        0x34 => Code::Digit4,
-        0x35 => Code::Digit5,
-        0x36 => Code::Digit6,
-        0x37 => Code::Digit7,
-        0x38 => Code::Digit8,
-        0x39 => Code::Digit9,
-        _ => {
-            if (0x41..=0x5A).contains(&vk) {
-                return letter_code(vk);
-            }
-            if (0x70..=0x87).contains(&vk) {
-                return f_key_code(vk);
-            }
-            if (0x60..=0x6F).contains(&vk) {
-                return numpad_code(vk);
-            }
-            return oem_code(vk);
-        }
-    };
-    Some(code)
-}
-
-fn letter_code(vk: i32) -> Option<Code> {
-    Some(match vk {
-        0x41 => Code::KeyA,
-        0x42 => Code::KeyB,
-        0x43 => Code::KeyC,
-        0x44 => Code::KeyD,
-        0x45 => Code::KeyE,
-        0x46 => Code::KeyF,
-        0x47 => Code::KeyG,
-        0x48 => Code::KeyH,
-        0x49 => Code::KeyI,
-        0x4A => Code::KeyJ,
-        0x4B => Code::KeyK,
-        0x4C => Code::KeyL,
-        0x4D => Code::KeyM,
-        0x4E => Code::KeyN,
-        0x4F => Code::KeyO,
-        0x50 => Code::KeyP,
-        0x51 => Code::KeyQ,
-        0x52 => Code::KeyR,
-        0x53 => Code::KeyS,
-        0x54 => Code::KeyT,
-        0x55 => Code::KeyU,
-        0x56 => Code::KeyV,
-        0x57 => Code::KeyW,
-        0x58 => Code::KeyX,
-        0x59 => Code::KeyY,
-        0x5A => Code::KeyZ,
-        _ => return None,
-    })
-}
-
-fn f_key_code(vk: i32) -> Option<Code> {
-    // VK_F1..F24 (0x70..=0x87).
-    const F: [Code; 24] = [
-        Code::F1,
-        Code::F2,
-        Code::F3,
-        Code::F4,
-        Code::F5,
-        Code::F6,
-        Code::F7,
-        Code::F8,
-        Code::F9,
-        Code::F10,
-        Code::F11,
-        Code::F12,
-        Code::F13,
-        Code::F14,
-        Code::F15,
-        Code::F16,
-        Code::F17,
-        Code::F18,
-        Code::F19,
-        Code::F20,
-        Code::F21,
-        Code::F22,
-        Code::F23,
-        Code::F24,
-    ];
-    F.get((vk - 0x70) as usize).copied()
-}
-
-fn numpad_code(vk: i32) -> Option<Code> {
-    Some(match vk {
-        0x60 => Code::Numpad0,
-        0x61 => Code::Numpad1,
-        0x62 => Code::Numpad2,
-        0x63 => Code::Numpad3,
-        0x64 => Code::Numpad4,
-        0x65 => Code::Numpad5,
-        0x66 => Code::Numpad6,
-        0x67 => Code::Numpad7,
-        0x68 => Code::Numpad8,
-        0x69 => Code::Numpad9,
-        0x6A => Code::NumpadMultiply,
-        0x6B => Code::NumpadAdd,
-        0x6C => Code::NumpadComma, // VK_SEPARATOR -> numpad comma
-        0x6D => Code::NumpadSubtract,
-        0x6E => Code::NumpadDecimal,
-        0x6F => Code::NumpadDivide,
-        _ => return None,
-    })
-}
-
-fn oem_code(vk: i32) -> Option<Code> {
-    Some(match vk {
-        0xBA => Code::Semicolon,
-        0xBB => Code::Equal,
-        0xBC => Code::Comma,
-        0xBD => Code::Minus,
-        0xBE => Code::Period,
-        0xBF => Code::Slash,
-        0xC0 => Code::Backquote,
-        0xDB => Code::BracketLeft,
-        0xDC => Code::Backslash,
-        0xDD => Code::BracketRight,
-        0xDE => Code::Quote,
-        0x90 => Code::NumpadDecimal, // VK_DECIMAL
-        _ => return None,
-    })
-}
-
-/// Build the `global_hotkey::HotKey` for a (vk, modifiers) chord.
-pub fn hotkey_for(vk: i32, mods: HotkeyModifiers) -> Option<HotKey> {
-    let key = code_by_vk(vk)?;
-    Some(HotKey::new(Some(hotkey_modifiers(mods)), key))
-}
-
 // --------------------------------------------------------- event tap -----
 
 /// All event types the recorder / `watch_any_input` care about.
@@ -621,6 +440,28 @@ impl Drop for InputTap {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// `CGEventFlags` → `HotkeyModifiers` — port of
+/// `MacKeyMap.FlagsToModifiers` (Shift/Control/Alternate/Command bits;
+/// CapsLock's `CGEventFlagAlphaShift` is intentionally not mapped, so
+/// CapsLock never participates in hotkey matching, like the C#).
+pub fn flags_to_hotkey_modifiers(flags: CGEventFlags) -> HotkeyModifiers {
+    let bits = flags.bits();
+    let mut m = HotkeyModifiers::NONE;
+    if bits & 0x0002_0000 != 0 {
+        m |= HotkeyModifiers::SHIFT;
+    }
+    if bits & 0x0004_0000 != 0 {
+        m |= HotkeyModifiers::CONTROL;
+    }
+    if bits & 0x0008_0000 != 0 {
+        m |= HotkeyModifiers::ALT;
+    }
+    if bits & 0x0010_0000 != 0 {
+        m |= HotkeyModifiers::WIN;
+    }
+    m
 }
 
 /// Spawn a `CGEventTap` listener on a dedicated thread with its own
@@ -674,6 +515,61 @@ where
 
     // Wait until the tap thread has installed the tap and published its
     // runloop (or died trying — tx drops -> RecvError/timeout).
+    match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(runloop) => Ok(InputTap {
+            runloop: Some(runloop),
+            handle: Some(handle),
+        }),
+        Err(e) => {
+            let _ = handle.join();
+            Err(format!(
+                "CGEventTap setup failed: {e} (Accessibility/Input Monitoring permission?)"
+            ))
+        }
+    }
+}
+
+/// Spawn an ACTIVE `CGEventTap` for global hotkeys — port of
+/// `MacHotkeyManager.EnsureTap` (`MacInput.cs:56-62`). Listens to
+/// `keyDown` only (the C# mask also includes keyUp/flagsChanged but its
+/// `OnEvent` returns the event untouched for anything but keyDown, so a
+/// keyDown-only mask is equivalent). `on_event` returns `true` to
+/// SWALLOW the event — the C# `return IntPtr.Zero` — and `false` to let
+/// it pass through.
+pub fn spawn_hotkey_tap<F>(on_event: F) -> Result<InputTap, String>
+where
+    F: FnMut(&CGEvent) -> bool + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel::<CFRunLoop>();
+    let on_event = std::sync::Mutex::new(on_event);
+    let callback = move |_: CGEventTapProxy, etype: CGEventType, event: &CGEvent| {
+        if etype as u32 != CGEventType::KeyDown as u32 {
+            return CallbackResult::Keep;
+        }
+        let swallow = on_event.lock().map(|mut f| f(event)).unwrap_or(false);
+        if swallow {
+            CallbackResult::Drop
+        } else {
+            CallbackResult::Keep
+        }
+    };
+    let handle = std::thread::spawn(move || {
+        // Active tap (Default, not ListenOnly) so matched hotkeys can be
+        // swallowed like the C# `return IntPtr.Zero`.
+        let _ = CGEventTap::with_enabled(
+            CGEventTapLocation::HID,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::Default,
+            vec![CGEventType::KeyDown],
+            callback,
+            || {
+                let rl = CFRunLoop::get_current();
+                let _ = tx.send(rl);
+                CFRunLoop::run_current();
+            },
+        );
+    });
+
     match rx.recv_timeout(Duration::from_secs(3)) {
         Ok(runloop) => Ok(InputTap {
             runloop: Some(runloop),
@@ -760,33 +656,5 @@ mod tests {
         assert_eq!(mac_keycode_to_vk(0x24), Some(0x0D)); // Return
         assert_eq!(mac_keycode_to_vk(0x7A), Some(0x70)); // F1
         assert_eq!(mac_keycode_to_vk(0xFFFF), None);
-    }
-
-    #[test]
-    fn hotkey_modifiers_win_maps_to_super() {
-        let m = hotkey_modifiers(HotkeyModifiers::WIN | HotkeyModifiers::CONTROL);
-        assert!(m.contains(Modifiers::SUPER));
-        assert!(m.contains(Modifiers::CONTROL));
-        assert!(!m.contains(Modifiers::ALT));
-    }
-
-    #[test]
-    fn code_by_vk_common() {
-        assert_eq!(code_by_vk(0x4B), Some(Code::KeyK));
-        assert_eq!(code_by_vk(0x30), Some(Code::Digit0));
-        assert_eq!(code_by_vk(0x70), Some(Code::F1));
-        assert_eq!(code_by_vk(0x0D), Some(Code::Enter));
-        assert_eq!(code_by_vk(0x25), Some(Code::ArrowLeft));
-        assert_eq!(code_by_vk(0xA0), None); // pure modifier: no hotkey
-        assert_eq!(code_by_vk(0x00), None);
-    }
-
-    #[test]
-    fn hotkey_for_builds() {
-        let hk = hotkey_for(0x4B, HotkeyModifiers::CONTROL | HotkeyModifiers::ALT).unwrap();
-        assert!(hk.mods.contains(Modifiers::CONTROL));
-        assert!(hk.mods.contains(Modifiers::ALT));
-        assert_eq!(hk.key, Code::KeyK);
-        assert!(hotkey_for(0xA0, HotkeyModifiers::NONE).is_none());
     }
 }

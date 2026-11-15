@@ -685,6 +685,15 @@ impl Inner {
         });
     }
 
+    /// macOS tap feed — `Recorder::on_key_event_macos` (the C#
+    /// `MacInputRecorder` keyup-skip clears `_justResumed`).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn record_key_event_macos(&self, vk: i32, event: KeyboardEventType) {
+        let settings = self.settings();
+        let host = self.host.clone();
+        let _ = self.with_recorder(|rec| rec.on_key_event_macos(vk, event, &*host, &settings));
+    }
+
     /// `Recorder::on_mouse_move` — see [`Self::record_key_event`].
     pub(crate) fn record_mouse_move(&self, x: i32, y: i32) {
         let settings = self.settings();
@@ -715,7 +724,10 @@ impl Inner {
             RecordedInputEvent::Key { vk, down } | RecordedInputEvent::Modifier { vk, down } => {
                 // C# `RecordModifier` emits a plain KeyboardCommand —
                 // flagsChanged inference already happened in the tap.
-                self.record_key_event(
+                // macOS `MacInputRecorder` clears `_justResumed` even on
+                // a skipped keyup — only the Windows SysHook path keeps
+                // it set, so route through the macOS variant.
+                self.record_key_event_macos(
                     vk,
                     if down {
                         KeyboardEventType::KeyDown

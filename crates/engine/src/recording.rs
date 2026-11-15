@@ -368,7 +368,7 @@ impl Recorder {
         host: &dyn PlatformHost,
         settings: &Settings,
     ) {
-        self.on_key_event_inner(vk, event, false, host, settings);
+        self.on_key_event_inner(vk, event, false, false, host, settings);
     }
 
     /// `SysHook_KeyboardEvent` keyEventCode 260/261 path — C# only applies
@@ -381,7 +381,21 @@ impl Recorder {
         host: &dyn PlatformHost,
         settings: &Settings,
     ) {
-        self.on_key_event_inner(vk, event, true, host, settings);
+        self.on_key_event_inner(vk, event, true, false, host, settings);
+    }
+
+    /// macOS `MacInputRecorder.OnEvent` path — unlike the Windows SysHook
+    /// glue, C# clears `_justResumed` even when the keyup is SKIPPED
+    /// (`if (_justResumed || _commands.Count == 0) { _justResumed =
+    /// false; return; }`), so only the first keyup after resume drops.
+    pub fn on_key_event_macos(
+        &mut self,
+        vk: i32,
+        event: KeyboardEventType,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        self.on_key_event_inner(vk, event, false, true, host, settings);
     }
 
     fn on_key_event_inner(
@@ -389,6 +403,7 @@ impl Recorder {
         vk: i32,
         event: KeyboardEventType,
         is_sys: bool,
+        clear_just_resumed_on_skip: bool,
         host: &dyn PlatformHost,
         settings: &Settings,
     ) {
@@ -407,6 +422,9 @@ impl Recorder {
             && !is_sys
             && (self.just_resumed || self.commands.is_empty())
         {
+            if clear_just_resumed_on_skip {
+                self.just_resumed = false;
+            }
             return;
         }
         self.just_resumed = false;

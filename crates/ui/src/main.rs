@@ -201,7 +201,13 @@ fn main() -> ExitCode {
     // reference-design `Program.Main` order; scheduled tasks must work while
     // the UI instance is up.
     if let Some(path) = &cli.headless_play {
-        let path = path.trim_matches('"');
+        // C# `Environment.GetCommandLineArgs` strips ONE surrounding
+        // quote pair per arg — mirror that, not `trim_matches` (which
+        // would eat literal quote chars inside the name).
+        let path = path
+            .strip_prefix('"')
+            .and_then(|p| p.strip_suffix('"'))
+            .unwrap_or(path);
         return ExitCode::from(app::cli::play_file_headless(Path::new(path)) as u8);
     }
 
@@ -1013,7 +1019,6 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         timer.start(slint::TimerMode::Repeated, SHELL_TICK * 4, move || {
             if fired.load(std::sync::atomic::Ordering::SeqCst)
                 || dialog_shell::welcome_dialog_open()
-                || dialog_shell::trial_dialog_open()
             {
                 return;
             }

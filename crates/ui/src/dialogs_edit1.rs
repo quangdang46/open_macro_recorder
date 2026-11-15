@@ -955,9 +955,13 @@ pub fn window_titles_for_dialog(host: &dyn PlatformHost) -> Vec<String> {
     sort_titles(host.window_titles())
 }
 
-/// `FillProcList` — sorted process names for the combo.
+/// `FillProcList` — sorted process names for the combo. C#
+/// `ProcessNames()` is `Distinct().OrderBy(...)`, so identical comm
+/// names (e.g. per-process helpers) appear once.
 pub fn process_names_for_dialog(host: &dyn PlatformHost) -> Vec<String> {
-    sort_titles(host.process_names())
+    let mut items = sort_titles(host.process_names());
+    items.dedup();
+    items
 }
 
 /// `EditWaitForWindowForm` field state (the title list itself is an

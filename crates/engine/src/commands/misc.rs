@@ -662,9 +662,7 @@ impl MacroCommand for FindImageCommand {
         // decoded payload — an undecodable image still parks the cursor,
         // waits 200 ms and captures, then no-ops.
         let cap = capture_with_cursor_park(region, ctx.host)?;
-        let Some(small) = decode_to_rgb24(bytes) else {
-            return None;
-        };
+        let small = decode_to_rgb24(bytes)?;
         if let Some(found) = search_bitmap(&small, &cap, self.similarity, Some(&*ctx.playback)) {
             set_cursor_to_match(found, region, ctx.host);
         }

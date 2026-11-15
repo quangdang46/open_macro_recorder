@@ -739,6 +739,10 @@ fn launcher_engine_settings(base: &Settings) -> Settings {
     s.auto_close_shell_open = false; // AutoCloseShellOpen => false
     s.playback_speed = 5; // PlaybackSpeed => 5
     s.number_of_playbacks = 1; // NumberOfPlaybacks => 1
+                               // PlaybackIgnoreTimeouts => false (reference Settings.cs:60) — the
+                               // launcher never honours the recorder's "ignore timeouts" flag, so
+                               // speed_coefficient() must stay at the 1.0-equivalent path.
+    s.playback_ignore_timeouts = false;
     s
 }
 

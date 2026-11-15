@@ -998,9 +998,9 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
     if positions.is_empty() {
         return;
     }
-    // `MessageBox.Show("Are you sure?", "Confirm", YesNo, Warning)` —
-    // icon 32 is Warning (the port already used the right level; the
-    // old comment said Question).
+    // `MessageBox.Show("Are you sure?", "Confirm", YesNo, Question)` —
+    // the C# icon is Question (32); rfd has no Question level, so
+    // Warning is the closest available (internal notes.md).
     let confirmed = openrecorder_ui::dialog_shell::message_dialog()
         .set_title("Confirm")
         .set_description("Are you sure?")

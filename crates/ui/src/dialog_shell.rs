@@ -246,9 +246,6 @@ thread_local! {
     /// wait for the dialog to close. Modeless Slint can't block, so the
     /// scheduler timer polls this flag instead.
     static WELCOME_OPEN: Cell<bool> = const { Cell::new(false) };
-    /// The startup `TrialForm.ShowDialog` precedes `MainForm` entirely —
-    /// `MainForm_Shown` (and thus `/sched`) cannot fire while it is up.
-    static TRIAL_OPEN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Register the recorder main window as the `CenterParent` anchor —
@@ -267,11 +264,6 @@ pub fn set_launcher_dialog_parent(window: &LauncherWindow) {
 /// Whether the startup Welcome dialog is currently open.
 pub fn welcome_dialog_open() -> bool {
     WELCOME_OPEN.with(Cell::get)
-}
-
-/// Whether the startup TrialForm gate is currently open.
-pub fn trial_dialog_open() -> bool {
-    TRIAL_OPEN.with(Cell::get)
 }
 
 /// `rfd::MessageDialog` parented to the app window. rfd's parentless
@@ -297,10 +289,6 @@ pub fn message_dialog() -> rfd::MessageDialog {
 
 fn set_welcome_open(open: bool) {
     WELCOME_OPEN.with(|f| f.set(open));
-}
-
-fn set_trial_open(open: bool) {
-    TRIAL_OPEN.with(|f| f.set(open));
 }
 
 /// `FormStartPosition.CenterParent` compatibility: move `form`'s window to the
@@ -1708,16 +1696,6 @@ pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
     }
 }
 
-/// `Program.Main`: `if (!IsAutoPlayFileOnStart) new Updater().UpdateApplicationAsync()`
-/// — the startup probe. Under the licensing stub this always resolves
-/// to `Silent` (probe=false, `ShowLatestVerMsg=false`), but the gate,
-/// skip logic and prompt paths are wired for a real backend.
-pub fn maybe_run_startup_update_check(ctx: &ShellCtx, autoplay: bool) {
-    if !autoplay {
-        run_update_check(ctx, false);
-    }
-}
-
 /// `help.check-updates` — `Settings.CheckForUpdates = true` then
 /// `Updater{ShowLatestVerMsg=true}.UpdateApplication()`.
 fn open_check_updates_dialog(ctx: &ShellCtx) {
@@ -1823,122 +1801,17 @@ fn release_main_window(ctx: &ShellCtx) {
     }
 }
 
-/// C# `Program.Main` startup gate (`Program.cs:52-67`): while
-/// `VerifySerialNumber() != OK` a modal `TrialForm` precedes `MainForm`
-/// — only `DialogResult.OK` ("Evaluate") continues into the normal
-/// startup (Welcome etc.); closing it any other way exits the app
-/// (`Application.Exit` before `Application.Run`). Licensed builds skip
-/// the gate. `is_licensed` on `AppState` is set from the real
-/// `LicenseState` at startup (`main.rs`), so a valid stored serial
-/// skips the trial dialog entirely.
+/// Startup gate. The xplat reference's `Program.Main` goes straight to
+/// `Application.Run(new MainForm())` — it dropped BOTH the original's
+/// startup `TrialForm.ShowDialog()` gate AND the `UpdateApplicationAsync`
+/// probe (the reference original had both; `TrialForm` survives only
+/// via Help -> Register with Evaluate disabled). Match the reference: no
+/// startup dialog, no startup update check — Welcome/autoplay still
+/// run from `MainForm_Shown` semantics.
 pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
-    if ctx.state.borrow().is_licensed {
-        // C# licensed path: `UpdateApplicationAsync` thread starts
-        // before `Application.Run(new MainForm())`.
-        maybe_run_startup_update_check(ctx, ctx.pending_autoplay.get());
-        release_main_window(ctx);
-        launch_pending_autoplay(ctx);
-        maybe_show_welcome(ctx);
-        return;
-    }
-    // C# `Program.Main`: `TrialForm.ShowDialog()` precedes `MainForm` —
-    // only "Evaluate" continues, so the main window must not appear
-    // behind the trial dialog.
-    ctx.recorder.set_main_window_visible(false);
-    ctx.refresh.set(true);
-    if let Some(win) = ctx.window.upgrade() {
-        let _ = win.window().hide();
-    }
-    let form = match TrialForm::new() {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("openrecorder: cannot create trial dialog: {e}");
-            release_main_window(ctx);
-            launch_pending_autoplay(ctx);
-            maybe_show_welcome(ctx);
-            return;
-        }
-    };
-    // Real trial state: "N trial days left" / serial-expired /
-    // trial-expired captions from `LicenseChecker` equivalents.
-    let view = crate::licensing::LicenseState::load().trial_view();
-    dialogs_misc::load_trial_form(&form, &view);
-
-    {
-        let weak = form.as_weak();
-        let host = ctx.recorder.host().clone();
-        form.on_purchase(move || {
-            // `btnPurchase_Click` opens the URL; the dialog stays open.
-            host.open_url(dialogs_misc::TRIAL_PURCHASE_URL);
-            let _ = weak.upgrade();
-        });
-    }
-    {
-        let weak = form.as_weak();
-        let ctx2 = ctx.clone();
-        form.on_register(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let draft = dialogs_misc::trial_draft_from_form(&f);
-            let result =
-                crate::licensing::LicenseState::load().register(&draft.username, &draft.serial);
-            apply_register_result(&ctx2, result, true);
-        });
-    }
-    {
-        let weak = form.as_weak();
-        let ctx2 = ctx.clone();
-        form.on_evaluate(move || {
-            // DialogResult.OK — the only result that continues startup.
-            if let Some(f) = weak.upgrade() {
-                let _ = f.hide();
-            }
-            set_trial_open(false);
-            // C# `TrialForm.ShowDialog()` returns -> `UpdateApplicationAsync`
-            // starts -> `MainForm` is created+shown; `MainForm_Shown`
-            // fires the pending autoplay, then Welcome overlays it.
-            maybe_run_startup_update_check(&ctx2, ctx2.pending_autoplay.get());
-            release_main_window(&ctx2);
-            launch_pending_autoplay(&ctx2);
-            maybe_show_welcome(&ctx2);
-        });
-    }
-    {
-        // Any other close (caption X / native window close) ->
-        // `ShowDialog() != OK` -> `Application.Exit` before MainForm
-        // ever runs.
-        let weak = form.as_weak();
-        form.on_closed(move || {
-            set_trial_open(false);
-            if let Some(f) = weak.upgrade() {
-                let _ = f.hide();
-            }
-            let _ = slint::quit_event_loop();
-        });
-    }
-    {
-        // Native window close (traffic-light X / WM_CLOSE / Alt+F4) takes
-        // the same path as the caption X: non-OK -> Application.Exit.
-        let weak = form.as_weak();
-        form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                let _ = slint::quit_event_loop();
-            }
-            slint::CloseRequestResponse::HideWindow
-        });
-    }
-    set_trial_open(true);
-    if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
-        set_trial_open(false);
-        eprintln!("openrecorder: cannot show trial dialog: {e}");
-        release_main_window(ctx);
-        launch_pending_autoplay(ctx);
-        maybe_show_welcome(ctx);
-    } else {
-        // `ActiveControl` = btnEvaluate.
-        form.invoke_focus_primary();
-    }
+    release_main_window(ctx);
+    launch_pending_autoplay(ctx);
+    maybe_show_welcome(ctx);
 }
 
 /// `WelcomeForm_FormClosed` tail shared by the Close button, Esc and the
@@ -2474,7 +2347,7 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
                         eprintln!("openrecorder: cannot load {}: {e}", path.display());
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
-                            .set_description(&format!("Cannot load {}:\n{e}", path.display()))
+                            .set_description(format!("Cannot load {}:\n{e}", path.display()))
                             .show();
                         ctx.refresh.set(true);
                     }
@@ -2499,7 +2372,7 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
                         eprintln!("openrecorder: cannot import {}: {e}", path.display());
                         message_dialog()
                             .set_level(rfd::MessageLevel::Error)
-                            .set_description(&format!("Cannot import {}:\n{e}", path.display()))
+                            .set_description(format!("Cannot import {}:\n{e}", path.display()))
                             .show();
                         ctx.refresh.set(true);
                     }

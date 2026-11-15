@@ -28,7 +28,6 @@ pub use recorder::{
     MacInputRecorder, RecordedInputEvent, RecordedMouseButton, MACOS_SCROLL_UNITS_PER_NOTCH,
 };
 
-use std::collections::HashMap;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,12 +37,11 @@ use core_graphics::base::{kCGBitmapByteOrder32Big, kCGImageAlphaPremultipliedLas
 use core_graphics::color_space::CGColorSpace;
 use core_graphics::context::CGContext;
 use core_graphics::display::CGDisplay;
+use core_graphics::event::EventField;
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
 use core_graphics::window::{
     kCGNullWindowID, kCGWindowImageDefault, kCGWindowListOptionOnScreenOnly,
 };
-use global_hotkey::hotkey::HotKey;
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use xcap::Monitor;
 
 use crate::command::like;
@@ -59,10 +57,15 @@ fn tick_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Hotkey press callback stored per `HotKey::id`.
-type HotkeyCallback = Box<dyn FnMut() + Send>;
-/// Shared map the single `GlobalHotKeyEvent` handler dispatches through.
-type HotkeyCallbacks = Arc<Mutex<HashMap<u32, HotkeyCallback>>>;
+/// One registered global hotkey — port of `MacHotkeyManager.Hotkey`
+/// (`MacInput.cs:15-20`). The callback is shared so the event-tap thread
+/// can invoke it while `try_register_hotkey`/`unregister_*` mutate the
+/// list from the UI thread.
+struct HotkeyEntry {
+    vk: i32,
+    mods: HotkeyModifiers,
+    callback: Arc<Mutex<Box<dyn FnMut() + Send>>>,
+}
 
 /// macOS `PlatformHost` (port of `MacOSBackend.Register`).
 ///
@@ -73,22 +76,20 @@ type HotkeyCallbacks = Arc<Mutex<HashMap<u32, HotkeyCallback>>>;
 pub struct MacosHost {
     /// Tick count of the last event WE injected (pause-on-mouse poller).
     last_injected_input_ms: AtomicI64,
-    hotkey_manager: Mutex<Option<GlobalHotKeyManager>>,
-    /// (vk, modifiers) -> registered HotKey, for unregister.
-    hotkeys: Mutex<HashMap<(i32, HotkeyModifiers), HotKey>>,
-    /// HotKey.id -> press callback, dispatched by the single global handler.
-    hotkey_callbacks: HotkeyCallbacks,
-    hotkey_handler_installed: AtomicBool,
+    /// The active `CGEventTap` created lazily by the first hotkey
+    /// registration (`MacHotkeyManager._tap`).
+    hotkey_tap: Mutex<Option<input::InputTap>>,
+    /// Registered hotkeys, in registration order — C# `List<Hotkey>`;
+    /// first match wins on keyDown.
+    hotkeys: Arc<Mutex<Vec<HotkeyEntry>>>,
 }
 
 impl MacosHost {
     pub fn new() -> Self {
         Self {
             last_injected_input_ms: AtomicI64::new(0),
-            hotkey_manager: Mutex::new(None),
-            hotkeys: Mutex::new(HashMap::new()),
-            hotkey_callbacks: Arc::new(Mutex::new(HashMap::new())),
-            hotkey_handler_installed: AtomicBool::new(false),
+            hotkey_tap: Mutex::new(None),
+            hotkeys: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -97,22 +98,59 @@ impl MacosHost {
             .store(tick_ms(), Ordering::Relaxed);
     }
 
-    fn ensure_hotkey_handler(&self) -> bool {
-        if self.hotkey_handler_installed.load(Ordering::Acquire) {
+    /// `MacHotkeyManager.EnsureTap` — create the active keyDown tap once.
+    /// On failure the C# clears `_hotkeys` and reports false.
+    fn ensure_hotkey_tap(&self) -> bool {
+        if self.hotkey_tap.lock().unwrap().is_some() {
             return true;
         }
-        let callbacks = Arc::clone(&self.hotkey_callbacks);
-        GlobalHotKeyEvent::set_event_handler(Some(Box::new(move |event: GlobalHotKeyEvent| {
-            if event.state() != HotKeyState::Pressed {
-                return;
+        let entries = Arc::clone(&self.hotkeys);
+        let tap = input::spawn_hotkey_tap(move |event| Self::hotkey_tap_event(&entries, event));
+        match tap {
+            Ok(t) => {
+                *self.hotkey_tap.lock().unwrap() = Some(t);
+                true
             }
-            if let Ok(mut map) = callbacks.lock() {
-                if let Some(cb) = map.get_mut(&event.id()) {
-                    cb();
+            Err(_) => {
+                if let Ok(mut list) = self.hotkeys.lock() {
+                    list.clear();
                 }
+                false
             }
-        })));
-        self.hotkey_handler_installed.store(true, Ordering::Release);
+        }
+    }
+
+    /// `MacHotkeyManager.OnEvent` — keyDown only; match
+    /// `(current & h.Mods) == h.Mods` (required-modifier SUBSET, extras
+    /// allowed) plus `h.Vk == vk`; fire the callback and swallow.
+    /// Returns true when the event was consumed.
+    fn hotkey_tap_event(
+        entries: &Arc<Mutex<Vec<HotkeyEntry>>>,
+        event: &core_graphics::event::CGEvent,
+    ) -> bool {
+        let keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
+        let Some(vk) = input::mac_keycode_to_vk(keycode as u16) else {
+            return false;
+        };
+        let current = input::flags_to_hotkey_modifiers(event.get_flags());
+        let callback = {
+            let list = match entries.lock() {
+                Ok(l) => l,
+                Err(_) => return false,
+            };
+            list.iter()
+                .find(|h| h.vk == vk && (current & h.mods) == h.mods)
+                .map(|h| Arc::clone(&h.callback))
+        };
+        let Some(callback) = callback else {
+            return false;
+        };
+        // C# `try { matched.Callback?.Invoke(); } catch { }`.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Ok(mut cb) = callback.lock() {
+                cb();
+            }
+        }));
         true
     }
 }
@@ -158,71 +196,47 @@ impl PlatformHost for MacosHost {
         0x5B // VK_LWIN
     }
 
+    /// `MacHotkeyManager.TryRegister` — accepts ANY vk (dead keys and
+    /// unmapped VKs register fine; they just never match a real
+    /// keycode). Re-registering the same `(vk, mods)` replaces the
+    /// existing entry. Returns false only when the tap itself cannot be
+    /// created (missing Accessibility/Input Monitoring permission).
     fn try_register_hotkey(
         &self,
         vk: i32,
         mods: HotkeyModifiers,
         on_press: Box<dyn FnMut() + Send>,
     ) -> bool {
-        let Some(hotkey) = input::hotkey_for(vk, mods) else {
-            return false;
-        };
         {
-            let mut manager_slot = self.hotkey_manager.lock().unwrap();
-            if manager_slot.is_none() {
-                match GlobalHotKeyManager::new() {
-                    Ok(m) => *manager_slot = Some(m),
-                    Err(_) => return false,
-                }
-            }
+            let mut list = match self.hotkeys.lock() {
+                Ok(l) => l,
+                Err(_) => return false,
+            };
+            list.retain(|h| !(h.vk == vk && h.mods == mods));
+            list.push(HotkeyEntry {
+                vk,
+                mods,
+                callback: Arc::new(Mutex::new(on_press)),
+            });
         }
-        if !self.ensure_hotkey_handler() {
-            return false;
-        }
-        let manager_guard = self.hotkey_manager.lock().unwrap();
-        let manager = match manager_guard.as_ref() {
-            Some(m) => m,
-            None => return false,
-        };
-        if manager.register(hotkey).is_err() {
-            return false;
-        }
-        if let Ok(mut map) = self.hotkey_callbacks.lock() {
-            map.insert(hotkey.id(), on_press);
-        }
-        self.hotkeys.lock().unwrap().insert((vk, mods), hotkey);
-        true
+        self.ensure_hotkey_tap()
     }
 
+    /// `MacHotkeyManager.Unregister` — remove every entry with this
+    /// `(vk, mods)`; the tap stays alive while other hotkeys remain.
     fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
-        let hotkey = self.hotkeys.lock().unwrap().remove(&(vk, mods));
-        if let Some(hotkey) = hotkey {
-            let id = hotkey.id();
-            if let Some(m) = self.hotkey_manager.lock().unwrap().as_ref() {
-                let _ = m.unregister(hotkey);
-            }
-            if let Ok(mut map) = self.hotkey_callbacks.lock() {
-                map.remove(&id);
-            }
+        if let Ok(mut list) = self.hotkeys.lock() {
+            list.retain(|h| !(h.vk == vk && h.mods == mods));
         }
     }
 
+    /// `MacHotkeyManager.UnregisterAll` — clear the list AND dispose the
+    /// tap (`_tap?.Dispose(); _tap = null`).
     fn unregister_hotkeys(&self) {
-        let keys: Vec<HotKey> = self
-            .hotkeys
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, h)| h)
-            .collect();
-        if let Some(m) = self.hotkey_manager.lock().unwrap().as_ref() {
-            let _ = m.unregister_all(&keys);
+        if let Ok(mut list) = self.hotkeys.lock() {
+            list.clear();
         }
-        if let Ok(mut map) = self.hotkey_callbacks.lock() {
-            for h in &keys {
-                map.remove(&h.id());
-            }
-        }
+        *self.hotkey_tap.lock().unwrap() = None;
     }
 
     /// Watch for any user input; fires once on the first event. Backed by

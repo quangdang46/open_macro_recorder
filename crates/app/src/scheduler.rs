@@ -393,7 +393,8 @@ impl ScheduledMacros {
 
     /// C# `Apply(m)`: skip missing files, then dispatch per-OS.
     pub fn apply(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> ApplyOutcome {
-        if !Path::new(&m.file).exists() {
+        // C# `File.Exists` — false for directories, unlike `Path::exists`.
+        if !Path::new(&m.file).is_file() {
             return ApplyOutcome::SkippedMissingFile;
         }
         let (hh, mm) = parse_time(&m.time);
