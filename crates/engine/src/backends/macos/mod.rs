@@ -854,7 +854,9 @@ impl PlaybackHost for MacOsPlaybackHost {
 
 #[cfg(test)]
 mod tests {
-    use super::{split_arguments, window_title_matches};
+    use super::{split_arguments, window_title_matches, MacosHost};
+    use crate::host::PlatformHost;
+    use crate::primitives::Rect;
 
     #[test]
     fn split_arguments_matches_dotnet_unix_parsing() {
@@ -892,5 +894,22 @@ mod tests {
             false
         ));
         assert!(!window_title_matches("Other", "Notepad", false));
+    }
+
+    /// Live smoke test for the direct `CGWindowListCreateImage` capture
+    /// path. Without Screen Recording permission the API still returns
+    /// a desktop-only image, so `None` is tolerated (CI/headless); a
+    /// `Some` must have consistent dims and buffer length.
+    #[test]
+    fn capture_region_produces_rgb24() {
+        let host = MacosHost::new();
+        let Some(cap) = host.capture_screen_rgb24(Rect::new(0, 0, 64, 64)) else {
+            return;
+        };
+        assert!(cap.width > 0 && cap.height > 0);
+        assert_eq!(
+            cap.rgb24.len(),
+            cap.width as usize * cap.height as usize * 3
+        );
     }
 }
