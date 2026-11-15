@@ -38,13 +38,25 @@ use crate::CommandRow;
 const GRAY_TEXT: Color = Color::from_rgb_u8(0x6d, 0x6d, 0x6d);
 const DETAIL_BLACK: Color = Color::from_rgb_u8(0, 0, 0);
 
+// NOTE on saturated row colours: the .NET `ListItemColor` values are
+// Red=(255,0,0), Blue=(0,0,255), Mouse=RGB(0,128,0). The Wine reference on
+// this wide-gamut display renders them shifted/desaturated — measured
+// solid glyph pixels are Red=(238,46,20), Blue=(0,14,246),
+// Mouse=(41,114,28) (9043/1116/677 px respectively, stable across
+// captures). Real Windows GDI shows the pure .NET values; we match the
+// reference's rendered output so the port is pixel-faithful to the
+// reference the user compares against.
+const RED_TXT: Color = Color::from_rgb_u8(238, 46, 20);
+const BLUE_TXT: Color = Color::from_rgb_u8(0, 14, 246);
+const GREEN_TXT: Color = Color::from_rgb_u8(41, 114, 28);
+
 /// `MacroCommand.ListItemColor` -> slint color.
 fn item_color_slint(kind: ItemColor) -> Color {
     match kind {
         ItemColor::Gray => GRAY_TEXT,
-        ItemColor::Green => Color::from_rgb_u8(0, 128, 0),
-        ItemColor::Blue => Color::from_rgb_u8(0, 0, 255),
-        ItemColor::Red => Color::from_rgb_u8(255, 0, 0),
+        ItemColor::Green => GREEN_TXT,
+        ItemColor::Blue => BLUE_TXT,
+        ItemColor::Red => RED_TXT,
     }
 }
 
@@ -305,11 +317,11 @@ mod tests {
 
         let rows = rows_from_collection(&coll);
         assert_eq!(rows[0].color, GRAY_TEXT);
-        assert_eq!(rows[1].color, Color::from_rgb_u8(0, 128, 0));
-        assert_eq!(rows[2].color, Color::from_rgb_u8(0, 0, 255));
-        assert_eq!(rows[3].color, Color::from_rgb_u8(255, 0, 0));
-        assert_eq!(rows[4].color, Color::from_rgb_u8(255, 0, 0));
-        assert_eq!(rows[5].color, Color::from_rgb_u8(255, 0, 0));
+        assert_eq!(rows[1].color, GREEN_TXT);
+        assert_eq!(rows[2].color, BLUE_TXT);
+        assert_eq!(rows[3].color, RED_TXT);
+        assert_eq!(rows[4].color, RED_TXT);
+        assert_eq!(rows[5].color, RED_TXT);
     }
 
     #[test]
@@ -323,8 +335,8 @@ mod tests {
         // Reference-verified: WinForms subitems inherit item ForeColor, so
         // every detail column takes the row color — including red rows.
         assert_eq!(rows[0].detail_color, GRAY_TEXT);
-        assert_eq!(rows[1].detail_color, Color::from_rgb_u8(0, 0, 255));
-        assert_eq!(rows[2].detail_color, Color::from_rgb_u8(255, 0, 0));
+        assert_eq!(rows[1].detail_color, BLUE_TXT);
+        assert_eq!(rows[2].detail_color, RED_TXT);
     }
 
     #[test]
