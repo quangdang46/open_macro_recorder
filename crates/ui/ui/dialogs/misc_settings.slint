@@ -314,7 +314,6 @@ export component SettingsForm inherits DialogWindow {
             width: 331px;
             height: 215px;
             title: "Mouse recording";
-            opacity: root.enable-mouse-rec ? 1.0 : 0.55;
 
             // WinForms Tab order inside grpMouse: cbRecordMouseRelativeCoords
             // (TI 9) precedes the radio buttons (TI 10/11) and cbInvertedMouse
@@ -333,7 +332,6 @@ export component SettingsForm inherits DialogWindow {
                 width: 254px;
                 height: 95px;
                 title: "Advanced";
-                opacity: root.enable-mouse-rec ? 1.0 : 0.55;
 
                 WinCheckBox {
                     x: 9px;
