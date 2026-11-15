@@ -187,12 +187,31 @@ pub fn run_headless_playback(
 
 /// `--play` on already-parsed command text: tolerant per-line parse (the
 /// `MacroCommand.ReadCommandsFromFile` port used by reference-design
-/// `RunHeadless`), persisted settings, `HeadlessHost` for both host roles.
+/// `RunHeadless`), persisted settings.
+///
+/// The PLATFORM host is the real OS backend ([`backends::create_host`]) —
+/// matching C# `PlatformHost.Register()` before `RunHeadless`, so input
+/// injection / screen capture / clipboard / hotkeys / `WAIT FOR USER` all
+/// work under `--play`. Only the playback-PROMPT role stays headless
+/// (`HeadlessHost`), exactly like reference-design.
 ///
 /// Exit-code contract (matches reference-design `RunHeadless`): `1` when the
 /// macro parses to zero commands (missing/unreadable/empty), `0` after
 /// `Finished`.
 pub fn play_text_headless(text: &str) -> i32 {
+    play_text_headless_platform(text, eng::backends::create_host)
+}
+
+/// Injectable variant of [`play_text_headless`] — tests pass a headless or
+/// mock platform host so no real OS backend is touched.
+pub fn play_text_headless_with(text: &str, platform: Box<dyn eng::PlatformHost>) -> i32 {
+    play_text_headless_platform(text, || platform)
+}
+
+fn play_text_headless_platform(
+    text: &str,
+    make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
+) -> i32 {
     let commands = crate::parse_commands_tolerant(text);
     if commands.is_empty() {
         eprintln!("Empty macro.");
@@ -208,7 +227,7 @@ pub fn play_text_headless(text: &str) -> i32 {
     run_headless_playback(
         commands,
         eng::load_settings(),
-        Box::new(eng::HeadlessHost::new()),
+        make_platform(),
         Box::new(playback_host),
     );
     0
@@ -218,9 +237,22 @@ pub fn play_text_headless(text: &str) -> i32 {
 /// Unreadable files exit `1` like an empty macro (C# `ReadCommandsFromFile`
 /// returns an empty list for a missing file -> `cmds.Count == 0` -> 1).
 pub fn play_file_headless(path: &Path) -> i32 {
+    play_file_headless_platform(path, eng::backends::create_host)
+}
+
+/// Injectable variant of [`play_file_headless`] — see
+/// [`play_text_headless_with`].
+pub fn play_file_headless_with(path: &Path, platform: Box<dyn eng::PlatformHost>) -> i32 {
+    play_file_headless_platform(path, || platform)
+}
+
+fn play_file_headless_platform(
+    path: &Path,
+    make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
+) -> i32 {
     // `File.OpenText` semantics (BOM sniff + lone-\r line splitting).
     match eng::mcr::read_text_csharp(&path.to_string_lossy()) {
-        Ok(text) => play_text_headless(&text),
+        Ok(text) => play_text_headless_platform(&text, make_platform),
         Err(e) => {
             eprintln!("openrecorder: cannot read {}: {e}", path.display());
             1
@@ -437,7 +469,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mcr = dir.join("tiny.mcr");
         std::fs::write(&mcr, "DELAY : 1\nCOMMENT : hi\nDELAY : 1\n").unwrap();
-        assert_eq!(play_file_headless(&mcr), 0);
+        // Inject a headless platform host — the public entry points use the
+        // real OS backend, which a unit test must not touch.
+        assert_eq!(
+            play_file_headless_with(&mcr, Box::new(eng::HeadlessHost::new())),
+            0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
