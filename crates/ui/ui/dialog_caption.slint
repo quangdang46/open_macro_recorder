@@ -32,10 +32,14 @@ export component DialogCaption inherits Rectangle {
 
     height: 32px;
     width: 100%;
-    // Win7-Aero light-blue caption — matches the real OpenMacroRecorder references
-    // (vertical gradient ~(157,182,207)→(189,210,232)), dark title text.
-    background: @linear-gradient(180deg,
-        #9db6cf 0%, #a4bcd4 25%, #abc2da 50%, #b5cae2 75%, #bdd2e8 100%);
+    // Win10/11 light caption — real OpenMacroRecorder uses the native Windows
+    // caption, which on modern Windows is a flat white titlebar.
+    background: #ffffff;
+    caption-edge := Rectangle {
+        x: 0px; y: parent.height - 1px;
+        width: 100%; height: 1px;
+        background: #e5e5e5;
+    }
 
     cap-drag := WindowMoveArea {
         width: 100%;

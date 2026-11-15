@@ -1,5 +1,5 @@
-// Win7-Aero light-blue caption button — 46x32, glyph primitives, hover
-// pale-blue highlight, close hover Windows red (#C42B1C).
+// Win10/11 light caption button — 46x32, glyph primitives, hover light
+// gray (#e5e5e5), close hover Windows red (#C42B1C).
 // `kind`: 0=min 1=max 2=restore 3=close.
 export component CaptionButton inherits Rectangle {
 
@@ -9,7 +9,7 @@ export component CaptionButton inherits Rectangle {
     width: 46px;
     height: 32px;
     background: btn.has-hover
-        ? (kind == 3 ? #c42b1c : #dcebf7)
+        ? (kind == 3 ? #c42b1c : #e5e5e5)
         : #00000000;
 
     btn := TouchArea {
@@ -42,9 +42,9 @@ export component CaptionButton inherits Rectangle {
         y: (parent.height - self.height) / 2 - 2px;
         border-width: 1.5px;
         border-color: root.glyph-color;
-        // front square must occlude the back one — fill with the caption's
-        // mid-gradient blue so it blends into the Aero titlebar.
-        background: #b5cae2;
+        // front square must occlude the back one — fill with the caption
+        // face colour so it blends into the titlebar.
+        background: #ffffff;
     }
     if (kind == 2) : Rectangle {
         width: 8px; height: 8px;
