@@ -509,10 +509,11 @@ impl Inner {
                     "Warning: Failed to register {name} hotkey. Might be taken by another app.\nPlease consider assigning a different key in 'Settings'."
                 );
                 *lock(&self.hotkey_warning) = Some(warning.clone());
-                // C# `MessageBox.Show(text)` single-arg -> app caption.
+                // C# `MessageBox.Show(text)` single-arg -> empty caption,
+                // no icon (rfd has no icon-less level; Info is closest).
                 lock(&self.ui_requests).push(UiRequest::ShowMessageTitled {
                     text: warning,
-                    title: "Macro Recorder".to_string(),
+                    title: String::new(),
                 });
             }
             self.notify();

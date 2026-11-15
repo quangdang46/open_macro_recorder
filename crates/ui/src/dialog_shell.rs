@@ -2437,8 +2437,9 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
         MenuOutcome::Unhandled => {}
         MenuOutcome::Notify(msg) => {
             // C# callers use `MessageBox.Show` — a modal box, not a log.
+            // Untitled = the single-arg overload -> empty caption.
             let mut dialog = message_dialog()
-                .set_title(msg.title.as_deref().unwrap_or("Macro Recorder"))
+                .set_title(msg.title.as_deref().unwrap_or(""))
                 .set_description(&msg.text);
             if msg.warning {
                 dialog = dialog.set_level(rfd::MessageLevel::Warning);

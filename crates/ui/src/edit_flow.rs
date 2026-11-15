@@ -483,7 +483,9 @@ pub struct NotifyMsg {
 }
 
 impl NotifyMsg {
-    /// `MessageBox.Show(text)` — caption defaults to the app name.
+    /// `MessageBox.Show(text)` — the single-arg overload passes
+    /// `String.Empty` as the caption (and `MessageBoxIcon.None`, which
+    /// rfd cannot express; Info is used as the closest level).
     pub fn plain(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),

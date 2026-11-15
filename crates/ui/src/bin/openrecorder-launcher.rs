@@ -998,7 +998,9 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
     if positions.is_empty() {
         return;
     }
-    // `MessageBox.Show("Are you sure?", "Confirm", YesNo, Question)`.
+    // `MessageBox.Show("Are you sure?", "Confirm", YesNo, Warning)` —
+    // icon 32 is Warning (the port already used the right level; the
+    // old comment said Question).
     let confirmed = openrecorder_ui::dialog_shell::message_dialog()
         .set_title("Confirm")
         .set_description("Are you sure?")
@@ -1087,10 +1089,12 @@ fn open_edit_dialog(
                     let mut mutated = runtime.entries().get(index).cloned().unwrap_or_default();
                     draft.apply_unchecked(&mut mutated);
                     runtime.store_entry(index, mutated);
-                    // `MessageBox.Show("Please enter a valid path.")` +
-                    // `_tbPath.Focus()` — dialog stays open.
+                    // `MessageBox.Show("Please enter a valid path.")` —
+                    // the single-arg overload: empty caption, no icon,
+                    // OK only. rfd has no icon-less level, so Warning is
+                    // the closest available (internal notes.md).
                     openrecorder_ui::dialog_shell::message_dialog()
-                        .set_title("Hotkey Macro Launcher utility")
+                        .set_title("")
                         .set_description(message)
                         .set_level(rfd::MessageLevel::Warning)
                         .show();
