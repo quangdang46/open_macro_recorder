@@ -48,10 +48,12 @@ export component MainWindow inherits Window {
     max-width: 100000px;
     max-height: 100000px;
     default-font-size: 11px;
-    // WinForms default face is Microsoft Sans Serif 8.25pt — metric-
-    // identical to Tahoma, which macOS ships natively and Wine substitutes
-    // for MSSansSerif; Segoe UI only on the two toolbar buttons.
-    default-font-family: "Tahoma";
+    // WinForms Control.DefaultFont is Microsoft Sans Serif 8.25pt — the
+    // reference renders the real face (Wine maps it to macOS
+    // Supplemental/Microsoft Sans Serif.ttf). MS Sans Serif is optically
+    // smaller/lighter than Tahoma; using Tahoma here rendered our text
+    // visibly bolder than the reference. Segoe UI only on toolbar buttons.
+    default-font-family: "Microsoft Sans Serif";
     icon: @image-url("../../../assets/recorder/Icons/app_icon.png");
 
     // C# title lifecycle: designer text "Macro Recorder" + license suffix
