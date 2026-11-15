@@ -244,12 +244,21 @@ impl PlaybackHost for AppPlaybackHost {
         }
     }
 
-    /// `PauseWaitRequested`: `Host.UnregisterHotkeys()` +
+    /// `PauseWaitRequested`: unregister the playback abort/pause chords +
     /// `_playbackWindow?.WaitForUser(true)` — status "Waiting for user...",
-    /// pause button disabled.
+    /// pause button disabled. C# `PausePlayWaitForUser` drops only
+    /// `_hkAbort`/`_hkPause`; the main-window hotkeys stay armed.
     fn pause_play_wait_for_user(&mut self) {
         if let Some(inner) = self.upgrade() {
-            inner.clear_armed_hotkeys();
+            let s = inner.settings();
+            for (vk, mods) in [
+                (s.abort_play_key, s.abort_play_key_mod),
+                (s.pause_play_key, s.pause_play_key_mod),
+            ] {
+                if vk != 0 {
+                    inner.host.unregister_hotkey(vk, mods);
+                }
+            }
             // C# also uninstalls the PauseOnMouse hook while waiting.
             if let Some(engine) = inner.engine() {
                 engine.stop_mouse_pause_polling();
