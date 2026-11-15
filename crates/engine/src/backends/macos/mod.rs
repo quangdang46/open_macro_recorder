@@ -22,6 +22,7 @@
 mod input;
 mod process;
 mod recorder;
+mod window_list;
 
 pub use recorder::{
     MacInputRecorder, RecordedInputEvent, RecordedMouseButton, MACOS_SCROLL_UNITS_PER_NOTCH,
@@ -33,10 +34,17 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arboard::Clipboard;
+use core_graphics::base::{kCGBitmapByteOrder32Big, kCGImageAlphaPremultipliedLast};
+use core_graphics::color_space::CGColorSpace;
+use core_graphics::context::CGContext;
 use core_graphics::display::CGDisplay;
+use core_graphics::geometry::{CGPoint, CGRect, CGSize};
+use core_graphics::window::{
+    kCGNullWindowID, kCGWindowImageDefault, kCGWindowListOptionOnScreenOnly,
+};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use xcap::{Monitor, Window};
+use xcap::Monitor;
 
 use crate::command::like;
 use crate::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
@@ -263,12 +271,15 @@ impl PlatformHost for MacosHost {
         CGDisplay::main().bounds().size.height as i32
     }
 
-    /// Capture `rect` (global points, exclusive right/bottom) to RGB24.
+    /// Capture `rect` (global points, exclusive right/bottom) to RGB24 —
+    /// a port of xplat `MacOSBackend.CaptureRegion`: one
+    /// `CGWindowListCreateImage` call with `kCGWindowListOptionOnScreenOnly`
+    /// over the global rect, drawn into an RGBA bitmap context.
     ///
-    /// Divergence: `xcap::Monitor::capture_region` is per-monitor, so a
-    /// rect spanning multiple displays is clamped to the monitor
-    /// containing the rect origin. The C# `CGWindowListCreateImage`
-    /// captured the whole global rect in one call.
+    /// Divergence: the C# clamps to the MAIN display bounds; the port
+    /// clamps to the union of all active monitors instead (the internal notes
+    /// C6 improvement — `CGWindowListCreateImage` handles multi-monitor
+    /// rects natively).
     ///
     /// Pixel dims may exceed point dims on Retina displays (native
     /// resolution), same as the C# backend returning raw `CGImage` pixels.
@@ -276,37 +287,63 @@ impl PlatformHost for MacosHost {
         if rect.width() <= 0 || rect.height() <= 0 {
             return None;
         }
-        // Clamp to the union of monitor bounds like the C# clamp to
-        // screen_width/height, but per-monitor.
-        let monitor = Monitor::from_point(rect.left, rect.top)
-            .ok()
-            .or_else(|| Monitor::all().ok()?.into_iter().next())?;
-        let (mx, my) = (monitor.x().ok()?, monitor.y().ok()?);
-        let (mw, mh) = (monitor.width().ok()? as i64, monitor.height().ok()? as i64);
-
-        let left = (rect.left as i64 - mx as i64).clamp(0, mw);
-        let top = (rect.top as i64 - my as i64).clamp(0, mh);
-        let right = ((rect.right as i64) - mx as i64).clamp(0, mw);
-        let bottom = ((rect.bottom as i64) - my as i64).clamp(0, mh);
+        // Intersect with the union of all monitor bounds.
+        let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        for m in Monitor::all().ok()? {
+            let (mx, my) = (m.x().ok()? as i64, m.y().ok()? as i64);
+            let (mw, mh) = (m.width().ok()? as i64, m.height().ok()? as i64);
+            x0 = x0.min(mx);
+            y0 = y0.min(my);
+            x1 = x1.max(mx + mw);
+            y1 = y1.max(my + mh);
+        }
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let left = (rect.left as i64).clamp(x0, x1);
+        let top = (rect.top as i64).clamp(y0, y1);
+        let right = (rect.right as i64).clamp(x0, x1);
+        let bottom = (rect.bottom as i64).clamp(y0, y1);
         if right <= left || bottom <= top {
             return None;
         }
-        let img = monitor
-            .capture_region(
-                left as u32,
-                top as u32,
-                (right - left) as u32,
-                (bottom - top) as u32,
-            )
-            .ok()?;
-        let (w, h) = (img.width() as usize, img.height() as usize);
-        let rgba = img.into_raw();
+        let img = CGDisplay::screenshot(
+            CGRect::new(
+                &CGPoint::new(left as f64, top as f64),
+                &CGSize::new((right - left) as f64, (bottom - top) as f64),
+            ),
+            kCGWindowListOptionOnScreenOnly,
+            kCGNullWindowID,
+            kCGWindowImageDefault,
+        )?;
+        // C# draws the CGImage into a `kCGBitmapByteOrder32Big |
+        // kCGImageAlphaPremultipliedLast` context and reads RGBA quads.
+        let (w, h) = (img.width(), img.height());
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let space = CGColorSpace::create_device_rgb();
+        let mut ctx = CGContext::create_bitmap_context(
+            None,
+            w,
+            h,
+            8,
+            w * 4,
+            &space,
+            kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast,
+        );
+        ctx.draw_image(
+            CGRect::new(&CGPoint::new(0.0, 0.0), &CGSize::new(w as f64, h as f64)),
+            &img,
+        );
+        ctx.flush();
+        let rgba = ctx.data();
         if rgba.len() < w * h * 4 {
             return None;
         }
         let mut rgb24 = Vec::with_capacity(w * h * 3);
-        for &[r, g, b, _] in rgba.as_chunks::<4>().0 {
-            rgb24.extend_from_slice(&[r, g, b]);
+        for px in rgba.as_chunks::<4>().0 {
+            rgb24.extend_from_slice(&[px[0], px[1], px[2]]);
         }
         Some(ScreenCaptureRgb24 {
             width: w as i32,
@@ -325,24 +362,23 @@ impl PlatformHost for MacosHost {
         Some(((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32)
     }
 
-    // ---- windows (xcap::Window wraps CGWindowListCopyWindowInfo) ----
+    // ---- windows (`CGWindowListCopyWindowInfo` via `window_list`) ----
 
     fn foreground_window_title(&self) -> Option<String> {
-        front_window()
-            .and_then(|w| w.title().ok())
-            .filter(|t| !t.is_empty())
+        // C# `GetFrontWindow()?.Name` — layer-0 named, z-order first.
+        window_list::front_window().map(|w| w.name)
     }
 
     /// C# `IsForegroundWindowSpecial`: no front window, or the front
     /// window belongs to this process.
     fn is_foreground_window_special(&self) -> bool {
-        match front_window() {
+        match window_list::front_window() {
             None => true,
             Some(w) => {
                 let self_name = std::env::current_exe()
                     .ok()
                     .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
-                match (w.app_name().ok(), self_name) {
+                match (Some(w.owner), self_name) {
                     (Some(owner), Some(me)) => owner.eq_ignore_ascii_case(&me),
                     _ => false,
                 }
@@ -351,37 +387,19 @@ impl PlatformHost for MacosHost {
     }
 
     fn get_foreground_window_rect(&self) -> Option<Rect> {
-        let w = front_window()?;
-        Some(Rect::new(
-            w.x().ok()?,
-            w.y().ok()?,
-            w.x().ok()? + w.width().ok()? as i32,
-            w.y().ok()? + w.height().ok()? as i32,
-        ))
+        window_list::front_window().map(|w| w.bounds_rect())
     }
 
     fn foreground_window_rect_strict(&self) -> Option<Option<Rect>> {
-        let w = front_window()?;
-        // Any failed AX attribute ~ C# `GetWindowRect` returning false.
-        match (w.x(), w.y(), w.width(), w.height()) {
-            (Ok(x), Ok(y), Ok(wid), Ok(hei)) => {
-                Some(Some(Rect::new(x, y, x + wid as i32, y + hei as i32)))
-            }
-            _ => Some(None),
-        }
+        // `GetFrontWindowBounds` can't fail once a front window exists —
+        // a missing bounds dict yields the all-zero rect like the C#
+        // `WindowInfo` defaults.
+        window_list::front_window().map(|w| Some(w.bounds_rect()))
     }
 
-    /// Layer-0 titled windows, topmost first; distinct titles.
+    /// `GetWindowTitles` — layer-0 titled windows, distinct, z-order.
     fn window_titles(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for w in titled_windows() {
-            if let Ok(t) = w.title() {
-                if !t.is_empty() && !out.iter().any(|e| e == &t) {
-                    out.push(t);
-                }
-            }
-        }
-        out
+        window_list::window_titles()
     }
 
     fn window_exists(&self, title: &str, treat_as_regex: bool) -> bool {
@@ -393,27 +411,28 @@ impl PlatformHost for MacosHost {
         let Some(w) = find_window(title, treat_as_regex) else {
             return;
         };
-        let Some(owner) = w.app_name().ok() else {
+        if w.owner.is_empty() {
             return;
-        };
-        activate_app(&owner);
+        }
+        activate_app(&w.owner);
         apple_script(&format!(
             "tell application \"System Events\" to tell (first process whose name is {}) to keystroke \"w\" using command down",
-            quote(&owner)
+            quote(&w.owner)
         ));
     }
 
     fn switch_to_window_by_title(&self, title: &str, treat_as_regex: bool) {
         // Port of MacOSBackend.SwitchToWindow.
         if let Some(w) = find_window(title, treat_as_regex) {
-            if let Ok(owner) = w.app_name() {
-                activate_app(&owner);
+            if !w.owner.is_empty() {
+                activate_app(&w.owner);
             }
         }
     }
 
-    /// Port of MacOSBackend.SetWindowRect — only acts when `rect` is
-    /// `Some` (the C# original ignores `state` entirely on macOS).
+    /// Port of MacOSBackend.SetWindowRect — activates the owning app even
+    /// when `rect` is `None` (the C# checks `rect.HasValue` only after
+    /// `ActivateApp`); `state` is ignored on both sides.
     fn set_window_rect_by_title(
         &self,
         title: &str,
@@ -424,18 +443,16 @@ impl PlatformHost for MacosHost {
         let Some(w) = find_window(title, treat_as_regex) else {
             return;
         };
-        let (Some(owner), Ok(name)) = (w.app_name().ok(), w.title()) else {
+        if w.owner.is_empty() || w.name.is_empty() {
             return;
-        };
-        // C# `SetWindowRect` activates the owning app before checking
-        // `rect.HasValue` — a state-only MOVE WINDOW still raises it.
-        activate_app(&owner);
+        }
+        activate_app(&w.owner);
         let Some(r) = rect else { return };
         apple_script(&format!(
             "tell application \"System Events\" to tell (first process whose name is {}) \
              to tell window {} to set {{position, size}} to {{{{{}, {}}}, {{{}, {}}}}}",
-            quote(&owner),
-            quote(&name),
+            quote(&w.owner),
+            quote(&w.name),
             r.left,
             r.top,
             r.width(),
@@ -524,33 +541,6 @@ impl PlatformHost for MacosHost {
 
 // ----------------------------------------------------------- windows -----
 
-/// On-screen windows with a non-empty title, topmost first (xcap returns
-/// CGWindowList order, which is z-order top->bottom).
-fn titled_windows() -> Vec<Window> {
-    Window::all()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|w| w.title().map(|t| !t.is_empty()).unwrap_or(false))
-        .collect()
-}
-
-/// The front window: the focused titled window if the WindowServer
-/// reports one, else the topmost titled window — matching the C#
-/// `GetFrontWindow` (first layer-0 window with a name in z-order).
-/// `xcap::Window` is not `Clone`, so each probe re-queries the window
-/// list (cheap relative to a capture).
-fn front_window() -> Option<Window> {
-    Window::all()
-        .ok()?
-        .into_iter()
-        .find(|w| w.is_focused().unwrap_or(false) && has_title(w))
-        .or_else(|| Window::all().ok()?.into_iter().find(has_title))
-}
-
-fn has_title(w: &Window) -> bool {
-    w.title().map(|t| !t.is_empty()).unwrap_or(false)
-}
-
 /// xplat `WindowTitleExists`/`FindWindow` shared matcher: regex is
 /// `RegexOptions.IgnoreCase` (invalid pattern -> no match, the C#
 /// `catch {}`), otherwise `Equals(OrdinalIgnoreCase) || Like` — no
@@ -567,14 +557,13 @@ fn window_title_matches(title: &str, candidate: &str, treat_as_regex: bool) -> b
     }
 }
 
-/// Port of `MacOSBackend.FindWindow` — first titled window whose name
-/// equals (case-insensitive), wildcard-`like`s, or regex-matches `title`.
-fn find_window(title: &str, treat_as_regex: bool) -> Option<Window> {
-    Window::all().ok()?.into_iter().find(|w| {
-        w.title()
-            .map(|name| !name.is_empty() && window_title_matches(title, &name, treat_as_regex))
-            .unwrap_or(false)
-    })
+/// Port of `MacOSBackend.FindWindow` — first on-screen window (any
+/// layer, like the C# `GetOnscreenWindows` scan) whose name equals
+/// (case-insensitive), wildcard-`like`s, or regex-matches `title`.
+fn find_window(title: &str, treat_as_regex: bool) -> Option<window_list::WindowEntry> {
+    window_list::onscreen_windows()
+        .into_iter()
+        .find(|w| !w.name.is_empty() && window_title_matches(title, &w.name, treat_as_regex))
 }
 
 // ------------------------------------------------------------ osascript ---
