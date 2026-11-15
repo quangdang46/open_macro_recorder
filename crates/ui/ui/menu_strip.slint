@@ -733,6 +733,8 @@ export component MenuStrip inherits Rectangle {
     // as the strip height. Pitches from reference_OpenMacroRecorder_com_macro_2011
     // (content coords): File 37, Edit 38, View 44, Insert 48, Actions 59,
     // Tools 49; Help ~44 (text + padding, nothing follows it).
+    // NOTE: the Wine reference is the xplat port with ~0.67x AutoScale
+    // distortion — do NOT re-measure absolute widths from it (WINE-REFERENCE.md).
     private property <[length]> title-w: [37px, 38px, 44px, 48px, 59px, 49px, 44px];
     private property <length> tx0: 9px;
     private property <length> tx1: 46px;

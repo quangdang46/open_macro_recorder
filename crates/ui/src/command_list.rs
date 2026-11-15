@@ -38,17 +38,15 @@ use crate::CommandRow;
 const GRAY_TEXT: Color = Color::from_rgb_u8(0x6d, 0x6d, 0x6d);
 const DETAIL_BLACK: Color = Color::from_rgb_u8(0, 0, 0);
 
-// NOTE on saturated row colours: the .NET `ListItemColor` values are
-// Red=(255,0,0), Blue=(0,0,255), Mouse=RGB(0,128,0). The Wine reference on
-// this wide-gamut display renders them shifted/desaturated — measured
-// solid glyph pixels are Red=(238,46,20), Blue=(0,14,246),
-// Mouse=(41,114,28) (9043/1116/677 px respectively, stable across
-// captures). Real Windows GDI shows the pure .NET values; we match the
-// reference's rendered output so the port is pixel-faithful to the
-// reference the user compares against.
-const RED_TXT: Color = Color::from_rgb_u8(238, 46, 20);
-const BLUE_TXT: Color = Color::from_rgb_u8(0, 14, 246);
-const GREEN_TXT: Color = Color::from_rgb_u8(41, 114, 28);
+// `MacroCommand.ListItemColor` returns the pure .NET values — Color.Red
+// (255,0,0), Color.Blue (0,0,255), Color.FromArgb(0,128,0). Wine's display
+// pipeline shifts these on a wide-gamut panel (measured reference glyph
+// pixels read 238,46,20 / 0,14,246 / 41,114,28), but that is a Wine render
+// artifact, not the app's colour: real Windows GDI and the xplat port
+// both use the pure values, so we do too.
+const RED_TXT: Color = Color::from_rgb_u8(255, 0, 0);
+const BLUE_TXT: Color = Color::from_rgb_u8(0, 0, 255);
+const GREEN_TXT: Color = Color::from_rgb_u8(0, 128, 0);
 
 /// `MacroCommand.ListItemColor` -> slint color.
 fn item_color_slint(kind: ItemColor) -> Color {
