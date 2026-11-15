@@ -1326,6 +1326,37 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         });
     }
     {
+        // C# `dateTimePicker1` validates its text on leave/Enter and
+        // reverts to the last valid value when it doesn't parse. The
+        // picker's `commit-edit` carries the raw buffer here; a good
+        // parse writes the five value properties (the picker's own
+        // sync then restores the canonical text), a bad one restores
+        // `first-run-edit-text` directly.
+        let weak = form.as_weak();
+        form.on_first_run_commit(move |text| {
+            let Some(form) = weak.upgrade() else { return };
+            match dialogs_misc::FirstRunDateTime::parse(&text) {
+                Some(dt) => {
+                    form.set_first_run_year(dt.year);
+                    form.set_first_run_month(dt.month as i32);
+                    form.set_first_run_day(dt.day as i32);
+                    form.set_first_run_hour(dt.hour as i32);
+                    form.set_first_run_minute(dt.minute as i32);
+                }
+                None => {
+                    let current = dialogs_misc::FirstRunDateTime {
+                        year: form.get_first_run_year(),
+                        month: form.get_first_run_month() as u32,
+                        day: form.get_first_run_day() as u32,
+                        hour: form.get_first_run_hour() as u32,
+                        minute: form.get_first_run_minute() as u32,
+                    };
+                    form.set_first_run_edit_text(current.format().into());
+                }
+            }
+        });
+    }
+    {
         form.on_open_task_scheduler(move || {
             // C# `Process.Start("control.exe", "schedtasks")` /
             // xplat `open -a 'System Settings'` on macOS.

@@ -510,9 +510,12 @@ impl RecordedInput {
 /// `on_event` on a separate dispatcher thread so hook callbacks stay fast.
 ///
 /// Compatibility notes vs the C# `WinInputHook`:
-/// - Keyboard: `LLKHF_INJECTED` events are NOT delivered (self-recording
-///   guard); up/down from `LLKHF_UP`. The C# recording/pause gating and
-///   delay-command insertion are recorder concerns, not hook concerns.
+/// - Keyboard: EVERY event is delivered, `LLKHF_INJECTED` included — the
+///   C# `KeyboardCallback` reads only `VirtualKeyCode` and never checks
+///   `flags`, so playback-injected keys record mid-session just like the
+///   original. Up/down comes from `LLKHF_UP`. The C# recording/pause
+///   gating and delay-command insertion are recorder concerns, not hook
+///   concerns.
 /// - Mouse: EVERY hook message is delivered verbatim (the C# default branch
 ///   records unknown messages as raw codes); zero-delta wheel messages are
 ///   still delivered and the consumer decides (see `mouse_event_code`).

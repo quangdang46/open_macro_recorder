@@ -5,10 +5,11 @@
 //
 // The value is kept as y/m/d/h/m ints, mirroring `dateTimePicker1.Value`
 // (`trigger.StartBoundary`, `DayOfWeek`, `Day` in ScheduleForm.cs:74-92).
-// The text part is display-only: the real control's editable text
-// reverts to a valid date on leave, and its dropdown button (shown for
-// Custom format without UpDown) opens a MonthCalendar popup — ours does
-// the same. `MinDate`/`MaxDate` stay at the .NET defaults
+// The text part is editable like the real control: it commits the
+// CustomFormat text on Enter/focus-loss and reverts invalid input; the
+// dropdown button (shown for Custom format without UpDown) opens a
+// MonthCalendar popup — ours does the same. `MinDate`/`MaxDate` stay at
+// the .NET defaults
 // 1753-01-01 .. 9998-12-31 (ScheduleForm.cs never sets them), enforced
 // by `clamp-all` and the calendar's prev/next guards.
 //
@@ -85,11 +86,11 @@ export component WinDateTimePicker inherits Rectangle {
         root.hour = min(max(root.hour, 0), 23);
         root.minute = min(max(root.minute, 0), 59);
     }
-    changed year => { clamp-all(); }
-    changed month => { clamp-all(); }
-    changed day => { clamp-all(); }
-    changed hour => { clamp-all(); }
-    changed minute => { clamp-all(); }
+    changed year => { clamp-all(); sync-edit-text(); }
+    changed month => { clamp-all(); sync-edit-text(); }
+    changed day => { clamp-all(); sync-edit-text(); }
+    changed hour => { clamp-all(); sync-edit-text(); }
+    changed minute => { clamp-all(); sync-edit-text(); }
 
     // ---- calendar state ----------------------------------------------------
 
@@ -162,23 +163,55 @@ export component WinDateTimePicker inherits Rectangle {
         }
     }
 
+    // ---- editable text -----------------------------------------------------
+    // WinForms `DateTimePicker` Custom format is a real editable field:
+    // the text part accepts typed input and commits on leave/Enter,
+    // reverting to the last valid value when the text doesn't parse
+    // (ScheduleForm's dateTimePicker1 is a normal tab stop, TabIndex 4).
+    // `edit-text` is the in-progress buffer; it resyncs from the value
+    // properties whenever they change while the field is unfocused.
+    // Parsing lives in Rust (`FirstRunDateTime::parse`) — Slint has no
+    // string scanning — and reports back through `commit-edit`.
+
+    in-out property <string> edit-text: root.display-text;
+    // Fired with the raw buffer on Enter and on focus loss; the host
+    // parses it and either writes the value properties (which resyncs
+    // `edit-text` via `sync-edit-text`) or restores `edit-text` itself.
+    callback commit-edit(string);
+
+    function sync-edit-text() {
+        if (!edit-input.has-focus) {
+            root.edit-text = root.display-text;
+        }
+    }
+
     // ---- field chrome (same as DlgEdit / EditableCombo caret zone) --------
 
     background: root.enabled ? #ffffff : #f0f0f0;
     border-width: 1px;
     border-color: #a0a0a0;
 
-    Text {
+    edit-input := TextInput {
         x: 4px;
         y: 0px;
         width: parent.width - 26px;
         height: parent.height;
-        text: root.display-text;
+        text <=> root.edit-text;
         color: root.enabled ? #000000 : #6D6D6D;
         font-size: 11px;
         horizontal-alignment: left;
         vertical-alignment: center;
-        overflow: elide;
+        enabled: root.enabled;
+        // Enter commits like WinForms' validation-on-leave; focus loss
+        // commits too (clicking the dropdown button or tabbing away).
+        accepted => { root.commit-edit(root.edit-text); }
+        changed has-focus => {
+            if (edit-input.has-focus) {
+                root.edit-text = root.display-text;
+            } else {
+                root.commit-edit(root.edit-text);
+            }
+        }
     }
 
     // Right-hand dropdown button with the WinForms calendar glyph

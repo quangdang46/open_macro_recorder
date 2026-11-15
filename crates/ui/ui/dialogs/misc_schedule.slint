@@ -33,14 +33,22 @@ export component ScheduleForm inherits DialogWindow {
     // (Weekly) and `Day` (Monthly). The port keeps the value as
     // y/m/d/h/m ints like `DateTimePicker.Value` — Slint can't parse the
     // CustomFormat string, so Rust formats/parses it at the boundary
-    // (FirstRunDateTime). Known gap vs the real control: the text part
-    // is display-only (C# lets you type but reverts invalid input on
-    // leave; the calendar is the only input path here).
+    // (FirstRunDateTime). The picker's text is editable: it commits on
+    // Enter/focus-loss and reverts invalid input, like the C# control;
+    // per-section caret editing remains a known gap.
     in-out property <int> first-run-year: 2024;
     in-out property <int> first-run-month: 1;
     in-out property <int> first-run-day: 1;
     in-out property <int> first-run-hour: 0;
     in-out property <int> first-run-minute: 0;
+    // The picker's editable text buffer — two-way bound so Rust can
+    // restore the canonical text when a commit fails to parse (the C#
+    // DateTimePicker reverts invalid input on leave).
+    in-out property <string> first-run-edit-text: "";
+    // Picker text commit (Enter / focus loss) — Rust parses via
+    // `FirstRunDateTime::parse` and either writes the five value
+    // properties or restores `first-run-edit-text`.
+    callback first-run-commit(string);
     // Calendar popup visibility — internal to the dialog; the click-away
     // layer below binds to this so a click outside closes the dropdown
     // (WinForms focus-loss behaviour) without reaching the controls.
@@ -216,6 +224,8 @@ export component ScheduleForm inherits DialogWindow {
         day <=> root.first-run-day;
         hour <=> root.first-run-hour;
         minute <=> root.first-run-minute;
+        edit-text <=> root.first-run-edit-text;
+        commit-edit(t) => { root.first-run-commit(t); }
         today-year: root.today-year;
         today-month: root.today-month;
         today-day: root.today-day;
