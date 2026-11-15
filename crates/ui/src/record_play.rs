@@ -467,6 +467,19 @@ impl Inner {
     /// register; a failed `try_register_hotkey` is recorded in
     /// `hotkey_warning` (the C# shows a message box).
     fn register_hotkey(&self, vk: i32, mods: HotkeyModifiers, name: &str, action: HotkeyAction) {
+        self.register_hotkey_inner(vk, mods, name, action, true);
+    }
+
+    /// `warn_on_fail` mirrors C# `MainForm.RegisterHotKeys` (warns for
+    /// PLAY/RECORD/STEP) vs `RecordForm_Load` (silent `_hkAbort`/`_hkPause`).
+    fn register_hotkey_inner(
+        &self,
+        vk: i32,
+        mods: HotkeyModifiers,
+        name: &str,
+        action: HotkeyAction,
+        warn_on_fail: bool,
+    ) {
         // C# `MainForm.RegisterHotKeys` skips `KeyCode == 0` outright —
         // an empty hotkey is "not bound", not a registration failure. A
         // negative VK is NOT skipped: it reaches `RegisterHotKey`, fails,
@@ -501,10 +514,12 @@ impl Inner {
             // C# `MainForm.cs:828-850` warns only for the three main
             // hotkeys (PLAY/RECORD/STEP PLAYBACK); recording/playback
             // hotkey failures are silent.
-            if matches!(
-                action,
-                HotkeyAction::PlayAll | HotkeyAction::RecordToggle | HotkeyAction::StepPlayback
-            ) {
+            if warn_on_fail
+                && matches!(
+                    action,
+                    HotkeyAction::PlayAll | HotkeyAction::RecordToggle | HotkeyAction::StepPlayback
+                )
+            {
                 let warning = format!(
                     "Warning: Failed to register {name} hotkey. Might be taken by another app.\nPlease consider assigning a different key in 'Settings'."
                 );
@@ -911,17 +926,31 @@ impl Inner {
         // resolution for the recording session (no-op off Windows).
         self.host.time_begin_period(2);
 
-        // Original RecordForm_Load: playback hotkeys are suspended while
-        // recording (RecordKey stays — it toggles pause/resume; AbortRecKey
-        // is registered separately).
+        // Original RecordForm_Load: `UnregisterHotKeys()` (ALL main
+        // hotkeys), then `_hkAbort` registers BEFORE `_hkPause` on
+        // RecordKey — a chord collision keeps the ABORT hotkey and
+        // drops pause, the inverse of keeping the idle RECORD binding.
+        // Re-arming RecordToggle after abort also restores the pause
+        // hotkey when RecordKey lost idle registration to PLAY.
         let s = self.settings();
-        self.host
-            .unregister_hotkey(s.pause_play_key, s.pause_play_key_mod);
-        self.host
-            .unregister_hotkey(s.step_by_step_play_key, s.step_by_step_play_key_mod);
-        self.disarm_chord(s.pause_play_key, s.pause_play_key_mod);
-        self.disarm_chord(s.step_by_step_play_key, s.step_by_step_play_key_mod);
+        for (vk, m) in [
+            (s.pause_play_key, s.pause_play_key_mod),
+            (s.step_by_step_play_key, s.step_by_step_play_key_mod),
+            (s.record_key, s.record_key_mod),
+        ] {
+            self.host.unregister_hotkey(vk, m);
+            self.disarm_chord(vk, m);
+        }
         self.register_recording_hotkeys();
+        // `_hkPause` registers silently after `_hkAbort` — a lost
+        // chord race drops pause, never abort (and never warns).
+        self.register_hotkey_inner(
+            s.record_key,
+            s.record_key_mod,
+            "RECORD",
+            HotkeyAction::RecordToggle,
+            false,
+        );
 
         // C# BeginRecording: main window hides; RecordForm shows unless
         // SpyMode (visibility computed by `record_strip_visible`).
@@ -961,10 +990,6 @@ impl Inner {
         // begin/end pairing).
         self.host.time_end_period(2);
         let recorded_len = recorded.len();
-
-        self.unregister_recording_hotkeys();
-        // Original RecordForm_FormClosing: _mainForm.RegisterHotKeys().
-        self.register_main_hotkeys();
 
         let mode = *lock(&self.record_mode);
         let at = *lock(&self.pending_record_at);
@@ -1032,7 +1057,12 @@ impl Inner {
         }
 
         lock(&self.record_state).paused = false;
-        // Original RecordForm_FormClosing: _mainForm.Show() + Focus().
+        // Original RecordForm_FormClosing order: `BulkAddCommands`
+        // (the merge above) runs first, THEN `RegisterHotKeys()` +
+        // `_mainForm.Show()` — no window exists where main hotkeys are
+        // live but the collection is still unmerged.
+        self.unregister_recording_hotkeys();
+        self.register_main_hotkeys();
         self.main_window_visible.store(true, Ordering::SeqCst);
         self.set_status(format!("Recorded {recorded_len} commands"));
     }
@@ -1177,7 +1207,22 @@ impl Inner {
         // a fresh collection that `Add`s each sliced command, inlining PLAY
         // MACRO children with `#ext` suffixes. The document collection keeps
         // PLAY MACRO as one row — expansion happens here, per play.
-        let playback = self.with_collection(|c| c.playback_collection(&commands));
+        let mut playback = self.with_collection(|c| c.playback_collection(&commands));
+        // C# `MacroCommandsCollection.ShowMessage` fires ONLY inside the
+        // playback collection (`Add` -> duplicate LABEL warning) — the
+        // document `_commands` list never warns. Route through the UI
+        // request queue like the other playback dialogs.
+        {
+            let weak_inner = self.weak();
+            playback.set_message_handler(move |msg| {
+                if let Some(inner) = weak_inner.upgrade() {
+                    lock(&inner.ui_requests).push(UiRequest::ShowMessageTitled {
+                        text: msg.to_string(),
+                        title: "Warning".to_string(),
+                    });
+                }
+            });
+        }
         engine.load_collection(&playback);
 
         // Event handler — fires on the engine worker thread. Captures a

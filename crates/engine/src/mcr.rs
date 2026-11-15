@@ -664,13 +664,13 @@ pub fn parse_multiline_with(
     let mut out = Vec::new();
     for (i, segment) in text.split('\n').enumerate() {
         // C# `ReadCommandsFromMultilineString`: `IsNullOrWhiteSpace`
-        // segment check on the RAW segment — no `TrimEnd('\n')`/`'\r'`
-        // strip (a `\r` survives into `CreateFromCommandString` and fails
-        // the keyword switch, same as a garbage suffix).
+        // segment check on the RAW segment, then
+        // `CreateFromCommandString(text.TrimEnd('\r'))` — trailing `\r`
+        // IS stripped before the keyword switch.
         if segment.trim().is_empty() {
             continue;
         }
-        let line = segment;
+        let line = segment.trim_end_matches('\r');
         let ctx = LineCtx {
             number: i + 1,
             raw: line,
@@ -1088,18 +1088,17 @@ mod tests {
     // -- multiline variant ----------------------------------------------------
 
     #[test]
-    fn multiline_has_no_delay_prefix_and_keeps_cr() {
+    fn multiline_trims_cr_and_has_no_delay_prefix() {
         let log = new_log();
         let f = std_factories(&log);
         // `100 : GOTO : x` stays a single unknown line (no prefix strip);
-        // `\r` is NOT trimmed (C# `ReadCommandsFromMultilineString` passes
-        // the raw segment) — it survives into the last field; `DELAY : 5`
-        // still parses as a field command.
+        // C# `TrimEnd('\r')` strips the segment's trailing `\r` before the
+        // keyword switch; `DELAY : 5` still parses as a field command.
         let cmds = parse_multiline_with("100 : GOTO : x\nGOTO : y\r\nDELAY : 5\n", &f).unwrap();
         assert_eq!(cmds.len(), 2);
         assert_eq!(
             dump(&log),
-            vec!["fields:GOTO:GOTO|y\r", "fields:DELAY:DELAY|5"]
+            vec!["fields:GOTO:GOTO|y", "fields:DELAY:DELAY|5"]
         );
     }
 
@@ -1107,10 +1106,10 @@ mod tests {
     fn multiline_skips_whitespace_segments() {
         let log = new_log();
         let f = std_factories(&log);
-        // `\r` survives: `ENDIF\r` fails the bare-keyword switch like C#.
+        // `ENDIF\r` parses after `TrimEnd('\r')` — both segments match.
         let cmds = parse_multiline_with("\n   \nENDIF\r\nENDIF\n", &f).unwrap();
-        assert_eq!(cmds.len(), 1);
-        assert_eq!(dump(&log), vec!["bare:ENDIF"]);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(dump(&log), vec!["bare:ENDIF", "bare:ENDIF"]);
     }
 
     // -- fixture corpus smoke tests -------------------------------------------

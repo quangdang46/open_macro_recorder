@@ -29,7 +29,6 @@
 //!   parses each trimmed line with `CreateFromCommandString`.
 //! - `AddRecent`'s MoveToTop SWAPS slots 0 and idx (settings_store port).
 
-use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -662,10 +661,6 @@ pub struct AppState {
     /// type-ahead / Find / playback) share the same slot. The shell
     /// tick forwards it to the list's `scroll-request`.
     pending_ensure_visible: Option<usize>,
-    /// C# `MacroCommandsCollection.ShowMessage` — duplicate-LABEL
-    /// warnings queue here for the shell tick to pop as a
-    /// `MessageBox.Show(text, "Warning", OK, Information)`.
-    pending_messages: Arc<Mutex<VecDeque<String>>>,
     /// `_tmpXTimesPlayback` — restores `NumberOfPlaybacks` on finish.
     x_times_restore: Option<i32>,
     /// ListView incremental-search buffer + last keystroke (type-ahead).
@@ -697,18 +692,11 @@ impl AppState {
         collection.set_parser(FileMacroParser::new(|text: &str| {
             mcr::parse_commands(text).unwrap_or_default()
         }));
-        // C# ctor takes the owner form and `ShowMessage`s duplicate
-        // LABEL warnings; the shell drains `pending_messages` each tick.
-        let pending_messages = Arc::new(Mutex::new(VecDeque::new()));
-        collection.set_message_handler({
-            let pending_messages = Arc::clone(&pending_messages);
-            move |msg| {
-                pending_messages
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push_back(msg.to_string())
-            }
-        });
+        // C# `_commands` is a plain `List<MacroCommand>` — the document
+        // collection has NO `MacroCommandsCollection` message handler, so
+        // duplicate LABELs never warn on open/import/record/paste. The
+        // warning exists only inside the per-play `playback_collection`
+        // (wired in `record_play::start_playback`).
         let settings = Settings::default();
         Self {
             collection,
@@ -736,7 +724,6 @@ impl AppState {
             pending_record_mode: None,
             pending_ensure_visible: None,
             x_times_restore: None,
-            pending_messages,
             type_buf: String::new(),
             type_at: std::time::Instant::now() - std::time::Duration::from_secs(60),
         }
@@ -1863,11 +1850,13 @@ impl AppState {
     /// path as current (SaveAs semantics). Returns the I/O error like a
     /// failed `StreamWriter`.
     pub fn save_file(&mut self, path: &str) -> io::Result<()> {
-        // C# `StreamWriter.WriteLine` emits `Environment.NewLine` = CRLF on
-        // Windows; command `to_line()` text never contains a raw '\n' (all
-        // embedded newlines are `{#crlf#}`-escaped), so the byte replace is
-        // exact. `File.CreateText` is UTF-8 without BOM — `fs::write` too.
-        let text = self.collection.to_lines().replace('\n', "\r\n");
+        // C# `StreamWriter.WriteLine` emits `Environment.NewLine` — CRLF
+        // on Windows, LF on macOS/Linux. Command `to_line()` text never
+        // contains a raw '\n' (all embedded newlines are
+        // `{#crlf#}`-escaped), so the byte replace is exact.
+        // `File.CreateText` is UTF-8 without BOM — `fs::write` too.
+        let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+        let text = self.collection.to_lines().replace('\n', newline);
         std::fs::write(path, text)?;
         self.file_path = Some(path.to_string());
         self.title_set = true;
@@ -1939,16 +1928,6 @@ impl AppState {
         } else {
             None
         }
-    }
-
-    /// Drain queued `MacroCommandsCollection.ShowMessage` texts — each
-    /// becomes `MessageBox.Show(text, "Warning", OK, Information)`.
-    pub fn take_pending_messages(&self) -> Vec<String> {
-        self.pending_messages
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect()
     }
 
     /// C# `Settings` property setters write the registry on every
@@ -3167,9 +3146,12 @@ mod tests {
         assert_eq!(state.file_path(), Some(path_str.as_str()));
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("DELAY"));
-        // C# `StreamWriter.WriteLine` -> CRLF on Windows.
-        assert!(text.ends_with("\r\n"));
-        assert!(!text.contains("\n\r"));
+        // C# `StreamWriter.WriteLine` -> `Environment.NewLine`.
+        let expected_nl = if cfg!(windows) { "\r\n" } else { "\n" };
+        assert!(text.ends_with(expected_nl));
+        if cfg!(windows) {
+            assert!(!text.contains("\n\r"));
+        }
 
         // save() on a named file writes directly.
         state.touch();

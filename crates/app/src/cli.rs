@@ -185,9 +185,9 @@ pub fn run_headless_playback(
     }
 }
 
-/// `--play` on already-parsed command text: tolerant per-line parse (the
-/// `MacroCommand.ReadCommandsFromFile` port used by reference-design
-/// `RunHeadless`), persisted settings.
+/// `--play` on already-parsed command text: strict `ReadCommandsFromFile`
+/// semantics ([`eng::mcr::parse_commands`] — `<int> : ` delay prefixes,
+/// first malformed line aborts), persisted settings.
 ///
 /// The PLATFORM host is the real OS backend ([`backends::create_host`]) —
 /// matching C# `PlatformHost.Register()` before `RunHeadless`, so input
@@ -212,7 +212,15 @@ fn play_text_headless_platform(
     text: &str,
     make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
 ) -> i32 {
-    let commands = crate::parse_commands_tolerant(text);
+    // `ReadCommandsFromFile`: delay-prefix aware, first malformed line
+    // aborts the whole parse (the C# throw surfaces as a nonzero exit).
+    let commands = match eng::mcr::parse_commands(text) {
+        Ok(cmds) => cmds,
+        Err(e) => {
+            eprintln!("openrecorder: {e}");
+            return 1;
+        }
+    };
     if commands.is_empty() {
         eprintln!("Empty macro.");
         return 1;

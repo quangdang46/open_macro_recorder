@@ -137,8 +137,12 @@ fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEve
             // modifier flags (same approach as the C# MacInputRecorder).
             let keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
             let vk = mac_keycode_to_vk(keycode)?;
-            let flag = modifier_flag_for_vk(vk)?;
-            let down = event.get_flags().contains(flag);
+            // Reference `IsModifierDown` defaults `false` for unmapped
+            // keycodes (e.g. Caps Lock) — a `flagsChanged` there records
+            // a KeyUp, not a dropped event.
+            let down = modifier_flag_for_vk(vk)
+                .map(|flag| event.get_flags().contains(flag))
+                .unwrap_or(false);
             Some(RecordedInputEvent::Modifier { vk, down })
         }
         CGEventType::MouseMoved
@@ -165,30 +169,29 @@ fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEve
             })
         }
         CGEventType::OtherMouseDown | CGEventType::OtherMouseUp => {
-            // kCGMouseEventButtonNumber: 3 is the center button; 4+ are
-            // extra buttons (back/forward) — Windows records those as
-            // raw XBUTTON message ids (`Other(523/524)`).
-            let button_number =
-                event.get_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER);
+            // Reference `MacInput.RecordMouseButton`: EVERY `OtherMouse*`
+            // event maps to `MiddleButtonDown/Up` unconditionally — no
+            // `kCGMouseEventButtonNumber` check. CG button 2 is center;
+            // 3+ are extras, but the reference records them as Middle too.
             Some(RecordedInputEvent::MouseButton {
-                button: if button_number == 3 {
-                    RecordedMouseButton::Middle
-                } else {
-                    RecordedMouseButton::Extra
-                },
+                button: RecordedMouseButton::Middle,
                 down: matches!(etype, CGEventType::OtherMouseDown),
                 x: pos.x.round() as i32,
                 y: pos.y.round() as i32,
             })
         }
         CGEventType::ScrollWheel => {
+            // Reference `MacInput.RecordScroll` reads ONLY
+            // `kCGScrollWheelEventDeltaAxis1` and returns when it is 0 —
+            // horizontal scroll (Axis2) is never recorded.
             let delta_y =
                 event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1);
-            let delta_x =
-                event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2);
+            if delta_y == 0 {
+                return None;
+            }
             Some(RecordedInputEvent::Scroll {
                 delta_y: delta_y as i32,
-                delta_x: delta_x as i32,
+                delta_x: 0,
             })
         }
         _ => None,

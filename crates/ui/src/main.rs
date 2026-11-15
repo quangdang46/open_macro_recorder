@@ -1137,16 +1137,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 refresh.set(true);
             }
 
-            // `MacroCommandsCollection.ShowMessage` (duplicate LABEL
-            // warning) — C# `MessageBox.Show(text, "Warning", OK, 64)`.
-            for msg in ctx.state.borrow().take_pending_messages() {
-                dialog_shell::message_dialog()
-                    .set_title("Warning")
-                    .set_description(&msg)
-                    .show();
-            }
-
-            // Playback-host UI requests — real dialogs via dialog_shell.
+            // Playback-host UI requests — real dialogs via dialog_shell
+            // (incl. the duplicate-LABEL `ShowMessage` from the playback
+            // collection, C# `MessageBox.Show(text, "Warning", OK, 64)`).
             for req in recorder.take_ui_requests() {
                 dialog_shell::service_ui_request(&ctx, req);
             }

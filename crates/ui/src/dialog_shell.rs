@@ -2467,7 +2467,15 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
                     FileOutcome::Loaded { .. } => post_dialog(ctx),
                     FileOutcome::NotFound => ctx.refresh.set(true),
                     FileOutcome::ParseError(e) => {
+                        // C# `ReadCommandsFromFile` throws out of
+                        // `LoadFile` -> unhandled-exception dialog. The
+                        // port can't reproduce the .NET crash box; an
+                        // error dialog is the closest surface.
                         eprintln!("openrecorder: cannot parse {}: {e}", path.display());
+                        message_dialog()
+                            .set_level(rfd::MessageLevel::Error)
+                            .set_description(&format!("Cannot parse {}:\n{e}", path.display()))
+                            .show();
                         ctx.refresh.set(true);
                     }
                 }
@@ -2489,6 +2497,10 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
                     FileOutcome::NotFound => ctx.refresh.set(true),
                     FileOutcome::ParseError(e) => {
                         eprintln!("openrecorder: cannot import {}: {e}", path.display());
+                        message_dialog()
+                            .set_level(rfd::MessageLevel::Error)
+                            .set_description(&format!("Cannot import {}:\n{e}", path.display()))
+                            .show();
                         ctx.refresh.set(true);
                     }
                 }

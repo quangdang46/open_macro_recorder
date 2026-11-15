@@ -163,12 +163,22 @@ pub fn sorted_combo_values(mut items: Vec<String>) -> Vec<String> {
     items
 }
 
-/// `EditGotoForm_Load`: every `LabelCommand`'s `LabelName` becomes a
-/// combo item (`ComboBox.Sorted`). The C# iterates `listCommands` so
-/// duplicate labels appear twice; `label_commands()` is a name->index
-/// map, so duplicates collapse here (documented divergence).
+/// `EditGotoForm_Load`/`FindAllLabels`: iterates `listCommands.Items`
+/// and adds EVERY `LabelCommand.LabelName` — labels added via
+/// import/paste/undo-insert appear too (the document has no label map),
+/// and duplicate names produce duplicate combo rows like the C#.
 pub fn label_values_for_dialog(collection: &MacroCommandsCollection) -> Vec<String> {
-    sorted_combo_values(collection.label_commands().keys().cloned().collect())
+    sorted_combo_values(
+        collection
+            .commands()
+            .iter()
+            .filter_map(|c| {
+                c.lock()
+                    .ok()
+                    .and_then(|k| k.label_name().map(str::to_string))
+            })
+            .collect(),
+    )
 }
 
 struct DialogSession {
@@ -2299,7 +2309,7 @@ mod tests {
     }
 
     #[test]
-    fn goto_label_values_sorted_and_deduped() {
+    fn goto_label_values_sorted_with_duplicates() {
         let mut collection = MacroCommandsCollection::new();
         for name in ["zebra", "Apple", "mango", "Apple"] {
             collection.add(mcr::shared_command(LabelCommand {
@@ -2307,10 +2317,9 @@ mod tests {
             }));
         }
         let values = label_values_for_dialog(&collection);
-        // Sorted case-insensitively; the exact-duplicate "Apple"
-        // collapses in the name->index map (the C# adds one combo item
-        // per LabelCommand row — documented divergence).
-        assert_eq!(values, vec!["Apple", "mango", "zebra"]);
+        // C# `FindAllLabels` adds one combo item PER LabelCommand row —
+        // duplicates survive (ComboBox.Sorted orders, never dedupes).
+        assert_eq!(values, vec!["Apple", "Apple", "mango", "zebra"]);
     }
 
     // -- IF CLIPBOARD ------------------------------------------------------

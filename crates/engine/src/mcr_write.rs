@@ -83,13 +83,15 @@ pub fn serialize_commands_with_delay_prefixes(commands: &[SharedCommand]) -> Str
 }
 
 /// Write `commands` to `path` as `.mcr` text — [`serialize_commands`]
-/// output verbatim (LF newlines, UTF-8, no BOM). Mirrors the C#
-/// `StreamWriter(path)` + `WriteLine` save; IO errors propagate.
+/// output with `Environment.NewLine` line endings (CRLF on Windows, LF
+/// elsewhere), UTF-8, no BOM. Mirrors the C# `StreamWriter(path)` +
+/// `WriteLine` save; IO errors propagate.
 pub fn write_commands_to_file(
     path: impl AsRef<Path>,
     commands: &[SharedCommand],
 ) -> io::Result<()> {
-    std::fs::write(path, serialize_commands(commands))
+    let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+    std::fs::write(path, serialize_commands(commands).replace('\n', newline))
 }
 
 // ---------------------------------------------------------------------------
