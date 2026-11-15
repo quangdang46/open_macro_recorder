@@ -6,6 +6,8 @@
 import { DialogWindow } from "../dialog_window.slint";
 
 export component ColorPickerForm inherits DialogWindow {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     // C# FormBorderStyle=FixedToolWindow(5): fixed size (no
     // MinimumSize, no resize), tool caption, TopMost, CenterScreen.
     // WS_EX_TOOLWINDOW captions carry ONLY the close button — the

@@ -7,6 +7,8 @@ import { WinDateTimePicker } from "win_datetime_picker.slint";
 import { DialogWindow } from "../dialog_window.slint";
 
 export component ScheduleForm inherits DialogWindow {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     // Native OS window chrome; size = C# ClientSize 425x248.
     preferred-width: 425px;
     preferred-height: 280px;

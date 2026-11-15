@@ -6,6 +6,8 @@ import { DialogKeyScope, DlgButton, DlgCheckBox, WinFocusRect, WinKeyScope } fro
 import { DialogWindow } from "../dialog_window.slint";
 
 export component WelcomeForm inherits DialogWindow {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     // Custom WinForms caption (no-frame): 32px bar + 137px client =
     // 169px outer for the C# ClientSize 386x137. C# FormBorderStyle
     // stays Sizable (default 4), MaximizeBox=MinimizeBox=false ->

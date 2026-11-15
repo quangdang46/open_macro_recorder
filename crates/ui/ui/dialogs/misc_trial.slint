@@ -6,6 +6,8 @@ import { DialogKeyScope, GroupBoxPanel, DlgButton, DlgEdit, DlgCheckBox } from "
 import { DialogWindow } from "../dialog_window.slint";
 
 export component TrialForm inherits DialogWindow {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     // Native OS window chrome; size = C# ClientSize 305x217.
     preferred-width: 305px;
     preferred-height: 249px;

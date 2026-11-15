@@ -37,6 +37,10 @@ export component DialogWindow inherits Window {
     // Client-area height (window height minus the 32px caption) — use
     // this instead of `root.height` for bottom-anchored client coords.
     out property <length> client-height: client.height;
+    // System dark mode — forwarded to the caption chrome. Set from Rust
+    // (`set_dark_chrome`) at window creation; defaults to the Win10
+    // light titlebar.
+    in property <bool> dark-chrome: false;
 
     // NOTE: `y: 0px` is required — without an explicit y Slint's
     // Window child layout vertically centers the caption inside the
@@ -51,6 +55,7 @@ export component DialogWindow inherits Window {
         show-max: root.caption-show-max;
         icon-source: root.caption-icon;
         maximized: root.caption-maximized;
+        dark: root.dark-chrome;
         close-pressed => { root.caption-close(); }
         min-pressed => { root.caption-minimize(); }
         max-pressed => { root.caption-maximize-toggle(); }

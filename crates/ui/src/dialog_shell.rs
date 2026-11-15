@@ -1177,6 +1177,7 @@ fn open_settings_dialog(ctx: &ShellCtx) {
             return;
         }
     };
+    form.set_chrome_dark(crate::strips::chrome_dark());
     dialogs_misc::load_settings_form(&form, ctx.state.borrow().settings());
 
     {
@@ -1262,6 +1263,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
             return;
         }
     };
+    form.set_chrome_dark(crate::strips::chrome_dark());
     // C# `DateTimePicker.Value` defaults to now and the radio defaults
     // to One time — without this the picker's 2024-01-01 defaults make
     // every OK click schedule a stale date.
@@ -1473,6 +1475,7 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
             return;
         }
     };
+    form.set_chrome_dark(crate::strips::chrome_dark());
     dialogs_misc::apply_hotkey_bind_rows(&form, &entries);
     {
         let weak = form.as_weak();
@@ -1559,6 +1562,7 @@ fn open_about_dialog() {
             return;
         }
     };
+    form.set_chrome_dark(crate::strips::chrome_dark());
     let license = crate::licensing::LicenseState::load();
     dialogs_misc::load_about_form(&form, license.registered_user());
     {
@@ -1587,6 +1591,7 @@ fn open_register_dialog(ctx: &ShellCtx) {
             return;
         }
     };
+    form.set_chrome_dark(crate::strips::chrome_dark());
     let view = crate::licensing::LicenseState::load().register_view();
     dialogs_misc::load_trial_form(&form, &view);
 
@@ -1679,6 +1684,7 @@ pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
                         return;
                     }
                 };
+                form.set_chrome_dark(crate::strips::chrome_dark());
                 dialogs_misc::apply_update_progress_status(
                     &form,
                     dialogs_misc::UPDATE_PROGRESS_DEFAULT_STATUS,
@@ -1721,6 +1727,7 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
             return;
         }
     };
+    form.set_chrome_dark(crate::strips::chrome_dark());
     dialogs_misc::apply_update_fail_to_form(&form, UpdateFailChoice::CheckPricing, "", "");
     {
         // Caption X — C# `Updater` ignores `ShowDialog()`'s result, so
@@ -1849,6 +1856,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
             return;
         }
     };
+    form.set_chrome_dark(crate::strips::chrome_dark());
     let recent = ctx.state.borrow().recent_files().to_vec();
     let draft = dialogs_misc::WelcomeDraft::from_recent_files(&recent);
     dialogs_misc::apply_welcome_draft_to_form(&draft, &form);
@@ -1955,6 +1963,7 @@ fn show_prompt_form(
             return;
         }
     };
+    form.set_chrome_dark(crate::strips::chrome_dark());
     dialogs_misc::apply_prompt_spec_to_form(spec, &form);
     let on_result = std::sync::Arc::new(on_result);
     {
@@ -2026,6 +2035,7 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
             return;
         }
     };
+    form.set_chrome_dark(crate::strips::chrome_dark());
     dialogs_misc::apply_bulk_draft_to_form(
         &dialogs_misc::BulkTimeoutsDraft {
             mode: 0,
@@ -2109,6 +2119,7 @@ pub fn show_exception_dialog(text: &str) {
             return;
         }
     };
+    form.set_chrome_dark(crate::strips::chrome_dark());
     dialogs_misc::apply_exception_to_form(&form, text);
     {
         let weak = form.as_weak();

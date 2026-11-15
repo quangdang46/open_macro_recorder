@@ -6,6 +6,8 @@ import { WinRadioML } from "misc_widgets.slint";
 import { DialogWindow } from "../dialog_window.slint";
 
 export component UpdateFailForm inherits DialogWindow {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     // Native OS window chrome; size = C# ClientSize 516x392.
     preferred-width: 516px;
     preferred-height: 424px;

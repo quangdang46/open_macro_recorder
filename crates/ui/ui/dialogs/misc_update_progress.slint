@@ -7,6 +7,8 @@
 import { DialogWindow } from "../dialog_window.slint";
 
 export component UpdateProgressForm inherits DialogWindow {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     // Native OS window chrome; size = C# ClientSize 284x101.
     preferred-width: 284px;
     preferred-height: 133px;

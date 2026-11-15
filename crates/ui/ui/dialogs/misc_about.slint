@@ -5,6 +5,8 @@ import { DialogKeyScope, DlgButton } from "../edit_dialog_base.slint";
 import { DialogWindow } from "../dialog_window.slint";
 
 export component AboutForm inherits DialogWindow {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     // Native OS window chrome; size = C# ClientSize 379x198.
     preferred-width: 379px;
     preferred-height: 230px;

@@ -10,6 +10,8 @@ import { WinSpinInt } from "misc_widgets.slint";
 import { HotkeyControl } from "../../src/hotkey_control.slint";
 
 export component EditWaitForUserForm inherits EditDialogBase {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     title-text: "This command suspends macro execution and waits for\nuser to press a hotkey (keyboard shortcut) to resume\nmacro execution";
 
     in-out property <int> wait-index: 0;   // 0 = any activity, 1 = hotkey

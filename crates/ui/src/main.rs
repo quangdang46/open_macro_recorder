@@ -188,6 +188,11 @@ fn push_context_nav_state(win: &ui::MainWindow, ns: &ui::context_nav::ContextNav
 }
 
 fn main() -> ExitCode {
+    // Snapshot the OS dark-mode flag before `force_light_appearance`
+    // pins the app to Aqua — the custom caption chrome follows the
+    // system appearance (dark titlebar under macOS dark mode).
+    ui::strips::init_chrome_dark();
+
     // "Segoe UI" is not a macOS face; register any copies found on disk
     // (Wine prefixes etc.) so the toolbar RECORD/PLAY labels match the
     // Windows build instead of falling back to an arbitrary font.
@@ -457,6 +462,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             return ExitCode::FAILURE;
         }
     };
+    window.set_dark_chrome(ui::strips::chrome_dark());
 
     // Context menu tree is static (BuildContextMenu — every item enabled
     // in the C#), so populate it once alongside the palette rail.

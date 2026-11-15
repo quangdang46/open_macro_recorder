@@ -13,6 +13,8 @@ export struct HotkeyBindRow {
 }
 
 export component HotkeyBindDialog inherits DialogWindow {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     // Port-invented spec: sizable window, 520x400 outer, min/max/close.
     preferred-width: 520px;
     preferred-height: 400px;

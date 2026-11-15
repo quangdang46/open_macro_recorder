@@ -31,6 +31,8 @@ import { HotkeyControl } from "../../src/hotkey_control.slint";
 import { DialogWindow } from "../dialog_window.slint";
 
 export component LauncherEditHotkeyForm inherits DialogWindow {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     // Custom caption chrome (DialogWindow); size = C# ClientSize 363x136 + 32.
     preferred-width: 363px;
     preferred-height: 168px;

@@ -1172,6 +1172,7 @@ pub fn open_edit_comment(
         }
     };
     let form = EditCommentForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {
@@ -1291,6 +1292,7 @@ pub fn open_edit_csharp(
         }
     };
     let form = EditCSharpForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     // `EditCSharpForm_Load`: restore the persisted outer size.
     restore_csharp_form_size(&form);
@@ -1386,6 +1388,7 @@ pub fn open_edit_goto(
         }
     };
     let form = EditGotoForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     form.set_label_values(string_model(label_values.clone()));
     // ComboBox semantics: preselect the item matching the stored text.
     let mut draft = draft;
@@ -1459,6 +1462,7 @@ pub fn open_edit_if_clip(
         }
     };
     let form = EditIfClipForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {
@@ -1544,6 +1548,7 @@ pub fn open_edit_if_cur_iter(
         }
     };
     let form = EditIfCurIterForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {
@@ -1630,6 +1635,7 @@ pub fn open_edit_if_message(
         }
     };
     let form = EditIfMessageForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {
@@ -1715,6 +1721,7 @@ pub fn open_edit_label(
         }
     };
     let form = EditLabelForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {
@@ -1778,6 +1785,7 @@ pub fn open_edit_message_box(
         }
     };
     let form = EditMessageBoxForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {
@@ -1846,6 +1854,7 @@ pub fn open_edit_play_macro(
         }
     };
     let form = EditPlayMacroForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {
@@ -1923,6 +1932,7 @@ pub fn open_edit_ras(
         }
     };
     let form = EditRasForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     let values = sorted_combo_values(ras_values);
     form.set_ras_values(string_model(values.clone()));
     // ComboBox semantics: preselect the item matching the stored text.
@@ -1995,6 +2005,7 @@ pub fn open_edit_repeat(
         }
     };
     let form = EditRepeatForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {
@@ -2058,6 +2069,7 @@ pub fn open_edit_shutdown(
         }
     };
     let form = EditShutdownForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {
@@ -2123,6 +2135,7 @@ pub fn open_edit_url(
         }
     };
     let form = EditURLForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {

@@ -10,6 +10,8 @@ import {
 import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditIfCurIterForm inherits EditDialogBase {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
 
     // EditDialogBase's ok/cancel are not re-exported on the child handle —
     // forward them to child-declared callbacks for the Rust glue.

@@ -1169,6 +1169,7 @@ fn open_color_picker(
         set(true);
     }
     let picker = ColorPickerForm::new()?;
+    picker.set_chrome_dark(crate::strips::chrome_dark());
     {
         let weak = picker.as_weak();
         let host = host.clone();
@@ -1345,6 +1346,7 @@ pub fn open_edit_find_pixel(
         }
     };
     let form = EditFindPixelForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_find_pixel_form(&form);
     let session = new_session(on_closed);
     {
@@ -1486,6 +1488,7 @@ pub fn open_edit_if_pixel_found(
         }
     };
     let form = EditIfPixelFoundForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_if_pixel_found_form(&form);
     let session = new_session(on_closed);
     {
@@ -1658,6 +1661,7 @@ pub fn open_edit_if_pixel(
         }
     };
     let form = EditIfPixelForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {
@@ -1801,6 +1805,7 @@ pub fn open_edit_find_image(
     };
     let image_bytes = Rc::new(RefCell::new(draft.image_bytes.clone()));
     let form = EditFindImageForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {
@@ -1938,6 +1943,7 @@ pub fn open_edit_if_image(
     };
     let image_bytes = Rc::new(RefCell::new(draft.image_bytes.clone()));
     let form = EditIfImageForm::new()?;
+    form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
     {

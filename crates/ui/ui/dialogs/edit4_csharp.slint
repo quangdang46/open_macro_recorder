@@ -10,6 +10,8 @@ import { DialogKeyScope, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
 import { DialogWindow } from "../dialog_window.slint";
 
 export component EditCSharpForm inherits DialogWindow {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     // Custom WinForms caption (no-frame): standard 32px caption + 577px
     // client = 609px outer. C# FormBorderStyle=Sizable(4) — resizable;
     // MaximizeBox=true + MinimizeBox default true -> min/max/close

@@ -94,6 +94,8 @@ export struct LauncherRow {
 }
 
 export component LauncherWindow inherits DialogWindow {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     preferred-width: 417px;
     // Custom WinForms caption (no-frame): 32px bar + 262px client =
     // 294px outer — identical to the old native-chrome outer size the

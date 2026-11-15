@@ -8,6 +8,8 @@ import { DialogKeyScope, EditDialogBase, GroupBoxPanel, DlgButton, DlgCheckBox, 
 import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditWaitProcessForm inherits EditDialogBase {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     title-text: "By adding a WAIT FOR PROCESS statement you instruct the macro engine\nto wait for a particular process to appear or disappear.";
 
     in property <[string]> process-names: [];

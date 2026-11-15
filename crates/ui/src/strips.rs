@@ -25,6 +25,46 @@ use openrecorder_engine::{hotkey_string, PlaybackEvent, Settings};
 pub static CAPTION_MAXIMIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Snapshot of the OS dark-mode flag, taken at startup BEFORE
+/// `force_light_appearance` pins the app to Aqua. The custom caption
+/// chrome follows the SYSTEM appearance — the Wine reference's titlebar
+/// goes dark under macOS dark mode even though its client stays light.
+static CHROME_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Call once at startup on the main thread, before
+/// `force_light_appearance`. No-op off macOS (always light there).
+pub fn init_chrome_dark() {
+    CHROME_DARK.store(detect_dark_mode(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether custom caption chrome should render dark (system dark mode).
+pub fn chrome_dark() -> bool {
+    CHROME_DARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn detect_dark_mode() -> bool {
+    detect_dark_mode_inner()
+}
+
+#[cfg(target_os = "macos")]
+fn detect_dark_mode_inner() -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSAppearanceNameDarkAqua, NSApplication};
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let name = app.effectiveAppearance().name();
+    // `NSAppearanceNameDarkAqua` is an extern static — reading it is unsafe.
+    let dark = unsafe { NSAppearanceNameDarkAqua };
+    name.isEqualToString(dark)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_dark_mode_inner() -> bool {
+    false
+}
+
 /// `playbackProgress.Maximum = 50` (PlaybackForm designer).
 pub const PLAYBACK_PROGRESS_MAX: i32 = 50;
 /// PlaybackForm: `ClientSize 547x44`, `Height = toolStrip1.Height` (31) on

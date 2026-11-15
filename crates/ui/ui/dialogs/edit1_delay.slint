@@ -10,6 +10,8 @@ import { DialogKeyScope, EditDialogBase, DlgCheckBox } from "../edit_dialog_base
 import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditDelayForm inherits EditDialogBase {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     title-text: "Delay command suspends the execution of the current\nmacro for a specified interval, expressed in milliseconds.";
 
     in-out property <string> ms-text;

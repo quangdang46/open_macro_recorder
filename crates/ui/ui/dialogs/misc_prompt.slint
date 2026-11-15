@@ -7,6 +7,8 @@ import { WinSpinInt } from "misc_widgets.slint";
 import { DialogWindow } from "../dialog_window.slint";
 
 export component PromptForm inherits DialogWindow {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     // Native OS window chrome; size = C# ClientSize 292x120.
     preferred-width: 292px;
     preferred-height: 152px;

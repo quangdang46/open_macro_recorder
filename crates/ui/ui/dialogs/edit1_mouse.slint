@@ -19,6 +19,8 @@ import { EditDialogBase, GroupBoxPanel, DlgCheckBox, DlgRadioButton, EditableCom
 import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditMouseForm inherits EditDialogBase {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     title-text: "Mouse Command moves the mouse cursor to the specified coordinates";
 
     in-out property <string> event-text;

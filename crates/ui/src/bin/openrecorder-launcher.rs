@@ -156,6 +156,10 @@ impl LauncherState {
 }
 
 fn main() -> ExitCode {
+    // Snapshot the OS dark-mode flag before any appearance override —
+    // caption chrome follows the system appearance.
+    openrecorder_ui::strips::init_chrome_dark();
+
     // `Program.Main`: only `nominimize` is meaningful (checked as
     // `GetCommandLineArgs()[1]` in C# — first real arg here).
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -231,6 +235,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    window.set_chrome_dark(openrecorder_ui::strips::chrome_dark());
 
     // `.mcr` parse failure inside `Replay` -> C# `Program.Main` catch ->
     // modal `ExceptionForm` -> process exit. Replay can fire on the
@@ -1037,6 +1042,7 @@ fn open_edit_dialog(
             return;
         }
     };
+    form.set_chrome_dark(openrecorder_ui::strips::chrome_dark());
     let entry = state
         .borrow()
         .runtime
@@ -1192,6 +1198,7 @@ fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
             return;
         }
     };
+    form.set_chrome_dark(openrecorder_ui::strips::chrome_dark());
     let draft = launcher_dialogs::settings_draft_for_runtime(&state.borrow().runtime);
     launcher_dialogs::apply_settings_draft_to_form(&draft, &form);
 

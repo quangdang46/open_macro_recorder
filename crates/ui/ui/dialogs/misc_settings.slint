@@ -52,6 +52,8 @@ component SettingsTabHeader inherits Rectangle {
 }
 
 export component SettingsForm inherits DialogWindow {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
     // Native OS window chrome; size = C# ClientSize 499x377.
     preferred-width: 499px;
     preferred-height: 409px;

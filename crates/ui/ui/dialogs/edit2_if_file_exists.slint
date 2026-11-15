@@ -3,6 +3,8 @@
 import { DialogKeyScope, EditDialogBase, DlgEdit, DlgButton } from "../edit_dialog_base.slint";
 
 export component EditIfFileExistsForm inherits EditDialogBase {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
 
     // EditDialogBase's ok/cancel/test/help are not re-exported on the
     // child handle — forward them for the Rust glue.

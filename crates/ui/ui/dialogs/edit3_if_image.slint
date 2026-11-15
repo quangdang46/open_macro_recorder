@@ -8,6 +8,8 @@ import { DialogKeyScope, EditDialogBase, DlgButton, DlgCheckBox, DlgRadioButton 
 import { WinSpinInt } from "misc_widgets.slint";
 
 export component EditIfImageForm inherits EditDialogBase {
+    in property <bool> chrome-dark: false;
+    dark-chrome: chrome-dark;
 
     // EditDialogBase's ok/cancel/test/help are not re-exported on the
     // child handle — forward them for the Rust glue.

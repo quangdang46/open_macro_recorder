@@ -75,6 +75,9 @@ export component MainWindow inherits Window {
     // Custom caption state: maximize glyph swaps square <-> restore, and
     // the buttons report through the callbacks below.
     in property <bool> window-maximized: false;
+    // System dark mode — the Wine reference's caption goes #212527 under
+    // macOS dark mode; set from Rust (`set_dark_chrome`) at creation.
+    in property <bool> dark-chrome: false;
     private property <bool> cap-press-armed: false;
     callback caption-minimize();
     callback caption-maximize-toggle();
@@ -679,11 +682,11 @@ export component MainWindow inherits Window {
             // draggable region; its children stay clickable.
             caption := Rectangle {
                 height: 32px;
-                background: #ffffff;
+                background: root.dark-chrome ? #212527 : #ffffff;
                 caption-edge := Rectangle {
                     x: 0px; y: parent.height - 1px;
                     width: 100%; height: 1px;
-                    background: #e5e5e5;
+                    background: root.dark-chrome ? #202020 : #e5e5e5;
                 }
 
                 caption-drag := WindowMoveArea {
@@ -696,7 +699,7 @@ export component MainWindow inherits Window {
                     }
                     caption-label := Text {
                         text: root.window-caption-text;
-                        color: #1b1b1b;
+                        color: root.dark-chrome ? #5a5e60 : #1b1b1b;
                         font-size: 12px;
                         x: 36px;
                         y: 0px;
@@ -743,16 +746,19 @@ export component MainWindow inherits Window {
                     CaptionButton {
                         height: parent.height;
                         kind: 0;
+                        dark: root.dark-chrome;
                         clicked => { root.caption-minimize(); }
                     }
                     CaptionButton {
                         height: parent.height;
                         kind: root.window-maximized ? 2 : 1;
+                        dark: root.dark-chrome;
                         clicked => { root.caption-maximize-toggle(); }
                     }
                     CaptionButton {
                         height: parent.height;
                         kind: 3;
+                        dark: root.dark-chrome;
                         clicked => { root.caption-close(); }
                     }
                 }
