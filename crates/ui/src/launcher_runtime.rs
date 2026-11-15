@@ -60,6 +60,7 @@ use openrecorder_engine::single_instance::{
 };
 
 use crate::launcher::{rows_from_entries, LauncherStore};
+use crate::record_play::UiRequest;
 use crate::LauncherRow;
 
 /// `on_message` sink — posts a status line to the UI thread.
@@ -98,6 +99,10 @@ struct Inner {
     /// Engine events queued for the UI thread (the PlaybackForm strip
     /// consumes them like `RecorderApp::on_playback_event` does).
     playback_events: Mutex<Vec<PlaybackEvent>>,
+    /// `IPlaybackHost` UI requests (message boxes, Yes/No, prompts) queued
+    /// by [`LauncherPlaybackHost`] for the launcher binary to drain and
+    /// service with real dialogs — the launcher's `PlaybackForm`.
+    ui_requests: Mutex<Vec<UiRequest>>,
     /// Entries deleted while their hotkey was still registered. C#
     /// `HotkeyCollection.RemoveAt` never calls `UnregisterHotkey`, so
     /// the OS hotkey keeps firing the removed `MacroHotkey` (and
@@ -138,6 +143,153 @@ impl Inner {
     }
 }
 
+/// Shared slot that lets [`LauncherPlaybackHost`] reach `Inner` (engine +
+/// UI-request queue) without forming an `Arc` cycle. The engine — and thus
+/// the host — is built BEFORE `Inner` exists, so the back-reference is a
+/// `Weak` filled in by [`LauncherRuntime::new`] after `with_hosts` returns.
+#[derive(Default)]
+struct PlaybackLink {
+    inner: Mutex<Option<Weak<Inner>>>,
+}
+
+/// `IPlaybackHost` for launcher playback — the port of the launcher's
+/// `PlaybackForm`. Mirrors the recorder's `AppPlaybackHost`
+/// (`record_play.rs`): engine control methods delegate to `inner.engine`,
+/// and UI-bound prompts/messages are queued as [`UiRequest`]s for the
+/// launcher binary to service with real dialogs.
+///
+/// This replaces `backends::create_playback_host()` (`HeadlessHost` /
+/// `MacOsPlaybackHost`), whose `is_stopped()` defaulted to `true` on
+/// non-macOS — silently skipping every DELAY/WAIT — and whose prompt
+/// callbacks returned empty defaults instead of showing dialogs.
+struct LauncherPlaybackHost {
+    link: Arc<PlaybackLink>,
+}
+
+impl LauncherPlaybackHost {
+    fn inner(&self) -> Option<Arc<Inner>> {
+        self.link
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()?
+            .upgrade()
+    }
+
+    fn push(&self, request: UiRequest) {
+        if let Some(inner) = self.inner() {
+            inner
+                .ui_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(request);
+        }
+    }
+}
+
+impl PlaybackHost for LauncherPlaybackHost {
+    /// `PlaybackForm.IsStopped => _engine.IsStopped`.
+    fn is_stopped(&self) -> bool {
+        match self.inner() {
+            Some(inner) => inner.engine.is_stopped(),
+            None => true,
+        }
+    }
+
+    /// `PauseRequested => _engine.Pause()`.
+    fn pause_playback(&mut self) {
+        if let Some(inner) = self.inner() {
+            inner.engine.pause();
+        }
+    }
+
+    /// `ResumeRequested => _engine.Resume()`.
+    fn resume_playback(&mut self) {
+        if let Some(inner) = self.inner() {
+            inner.engine.resume();
+        }
+    }
+
+    /// `StopRequested => _engine.Stop()`.
+    fn stop_playback(&mut self) {
+        if let Some(inner) = self.inner() {
+            inner.engine.stop();
+        }
+    }
+
+    /// `PausePlayWaitForUser`: unregister the playback abort/pause chords +
+    /// stop the PauseOnMouse poll — same contract as `AppPlaybackHost`.
+    fn pause_play_wait_for_user(&mut self) {
+        if let Some(inner) = self.inner() {
+            let s = inner.engine.settings();
+            for (vk, mods) in [
+                (s.abort_play_key, s.abort_play_key_mod),
+                (s.pause_play_key, s.pause_play_key_mod),
+            ] {
+                if vk != 0 {
+                    inner.host.unregister_hotkey(vk, mods);
+                }
+            }
+            inner.engine.stop_mouse_pause_polling();
+        }
+    }
+
+    /// `ResumePlayWaitForUser`: `_engine.RegisterPlaybackHotkeys()` +
+    /// restart the mouse poll.
+    fn resume_play_wait_for_user(&mut self) {
+        if let Some(inner) = self.inner() {
+            inner.engine.register_playback_hotkeys();
+            inner.engine.restart_mouse_pause_polling();
+        }
+    }
+
+    fn show_message(&self, text: &str) {
+        self.push(UiRequest::ShowMessage(text.to_string()));
+    }
+
+    fn show_message_captioned(&self, text: &str, caption: &str) {
+        self.push(UiRequest::ShowMessageTitled {
+            text: text.to_string(),
+            title: caption.to_string(),
+        });
+    }
+
+    /// `ConfirmRequested` — modal Yes/No; `false` when the UI never answers.
+    fn confirm_yes_no(&self, text: &str) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.push(UiRequest::ConfirmYesNo {
+            text: text.to_string(),
+            reply: tx,
+        });
+        rx.recv().unwrap_or(false)
+    }
+
+    fn prompt_string(&self, text: &str, multiline: bool) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.push(UiRequest::PromptString {
+            text: text.to_string(),
+            multiline,
+            reply: tx,
+        });
+        rx.recv().unwrap_or_default()
+    }
+
+    fn prompt_int(&self, text: &str, default_value: i32) -> i32 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.push(UiRequest::PromptInt {
+            text: text.to_string(),
+            default_value,
+            reply: tx,
+        });
+        rx.recv().unwrap_or(default_value)
+    }
+
+    /// `RunOnUiThread` — the launcher binary drains and runs it.
+    fn run_on_ui_thread(&self, action: Box<dyn FnOnce() + Send>) {
+        self.push(UiRequest::RunOnUiThread(action));
+    }
+}
+
 /// Cheap-cloneable handle to the launcher runtime (all state is `Arc`).
 #[derive(Clone)]
 pub struct LauncherRuntime {
@@ -146,14 +298,22 @@ pub struct LauncherRuntime {
 
 impl LauncherRuntime {
     /// Production constructor: platform backend via
-    /// [`backends::create_host`], playback host via
-    /// [`backends::create_playback_host`], settings/hotkeys from the JSON
-    /// stores. Panics on OSes without a backend (same as the recorder).
+    /// [`backends::create_host`], playback host = [`LauncherPlaybackHost`]
+    /// (the launcher's `PlaybackForm` port — real engine control + UI
+    /// prompts), settings/hotkeys from the JSON stores. Panics on OSes
+    /// without a backend (same as the recorder).
     pub fn new() -> Self {
         let host: Arc<dyn PlatformHost> = Arc::from(backends::create_host());
-        let playback = backends::create_playback_host();
+        let link = Arc::new(PlaybackLink::default());
+        let playback = Box::new(LauncherPlaybackHost {
+            link: Arc::clone(&link),
+        });
         let settings = launcher_engine_settings(&settings_store::load_settings());
-        Self::with_hosts(LauncherStore::load(), host, playback, settings)
+        let runtime = Self::with_hosts(LauncherStore::load(), host, playback, settings);
+        // The engine (and its playback host) was built before `Inner`
+        // existed — hand the host its `Weak<Inner>` back-reference now.
+        *link.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(runtime.inner.weak());
+        runtime
     }
 
     /// Test/injection constructor — same shape as `PlaybackEngine::new`
@@ -178,6 +338,7 @@ impl LauncherRuntime {
             on_show: Mutex::new(None),
             on_exit: Mutex::new(None),
             playback_events: Mutex::new(Vec::new()),
+            ui_requests: Mutex::new(Vec::new()),
             ghosts: Mutex::new(Vec::new()),
         });
         *inner.me.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&inner);
@@ -370,6 +531,19 @@ impl LauncherRuntime {
             &mut *self
                 .inner
                 .playback_events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// Drain `IPlaybackHost` UI requests (message boxes, Yes/No, prompts)
+    /// queued by [`LauncherPlaybackHost`] — the launcher binary services
+    /// them with real dialogs each tick, like `RecorderApp::take_ui_requests`.
+    pub fn drain_ui_requests(&self) -> Vec<UiRequest> {
+        std::mem::take(
+            &mut *self
+                .inner
+                .ui_requests
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         )

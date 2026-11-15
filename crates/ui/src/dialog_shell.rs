@@ -2307,6 +2307,63 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
     }
 }
 
+/// Service a playback [`UiRequest`] WITHOUT a recorder [`ShellCtx`] — used
+/// by the Macro Launcher binary, whose `PlaybackForm` supplies the same
+/// `IPlaybackHost` dialogs but has no command list / recorder state.
+/// `StepPlayback` is recorder-only and ignored here (the launcher exposes
+/// no step-by-step control).
+pub fn service_playback_ui_request(req: UiRequest) {
+    match req {
+        UiRequest::ShowMessage(text) => {
+            message_dialog()
+                .set_title("Message")
+                .set_description(&text)
+                .set_level(rfd::MessageLevel::Info)
+                .show();
+        }
+        UiRequest::ShowMessageTitled { text, title } => {
+            message_dialog()
+                .set_title(&title)
+                .set_description(&text)
+                .set_level(rfd::MessageLevel::Info)
+                .show();
+        }
+        UiRequest::RunOnUiThread(action) => action(),
+        UiRequest::StepPlayback => {}
+        UiRequest::ConfirmYesNo { text, reply } => {
+            let _ = reply.send(
+                message_dialog()
+                    .set_title("Question")
+                    .set_description(&text)
+                    .set_level(rfd::MessageLevel::Info)
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    == rfd::MessageDialogResult::Yes,
+            );
+        }
+        UiRequest::PromptString {
+            text,
+            multiline,
+            reply,
+        } => {
+            let spec = dialogs_misc::PromptSpec::for_playback_string(&text, multiline);
+            show_prompt_form(&spec, true, true, move |spec, _ok| {
+                let _ = reply.send(spec.string_result());
+            });
+        }
+        UiRequest::PromptInt {
+            text,
+            default_value,
+            reply,
+        } => {
+            let spec = dialogs_misc::PromptSpec::for_playback_int(&text, default_value);
+            show_prompt_form(&spec, true, true, move |spec, _ok| {
+                let _ = reply.send(spec.int_result());
+            });
+        }
+    }
+}
+
 // ===========================================================================
 // MenuOutcome dispatch
 // ===========================================================================
