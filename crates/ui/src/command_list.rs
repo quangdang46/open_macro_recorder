@@ -33,9 +33,9 @@ use slint::{Color, SharedString};
 use crate::palette::icon_path;
 use crate::CommandRow;
 
-/// `SystemColors.GrayText` — WinForms default is RGB(109,109,109) (#696969),
+/// `SystemColors.GrayText` — WinForms default is RGB(109,109,109) (#6d6d6d).
 /// darker than `Color::Gray` (#808080) which the Avalonia port approximated.
-const GRAY_TEXT: Color = Color::from_rgb_u8(0x69, 0x69, 0x69);
+const GRAY_TEXT: Color = Color::from_rgb_u8(0x6d, 0x6d, 0x6d);
 const DETAIL_BLACK: Color = Color::from_rgb_u8(0, 0, 0);
 
 /// `MacroCommand.ListItemColor` -> slint color.
