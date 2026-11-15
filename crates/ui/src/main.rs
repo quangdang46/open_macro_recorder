@@ -343,7 +343,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         match state.open_file_startup(file) {
             // C# `LoadFile` returns silently on a missing file.
             FileOutcome::Loaded { .. } | FileOutcome::NotFound => {}
-            FileOutcome::ParseError(e) => {
+            FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
                 // C# `LoadFile` throws out of `MainForm_Load` into
                 // `Program.Main`'s catch -> modal `ExceptionForm` ->
                 // process exits. (Ordering note: C# reaches this only

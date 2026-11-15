@@ -464,8 +464,11 @@ pub struct PlaybackFinished {
 pub enum FileOutcome {
     /// Commands loaded/inserted; carries the parsed command count.
     Loaded { count: usize },
-    /// Missing/unreadable file — C# `LoadFile` returns silently.
+    /// Missing file — C# `LoadFile` returns silently on `!File.Exists`.
     NotFound,
+    /// Non-NotFound read failure (permissions etc.) — C# `File.ReadLines`
+    /// throws out of `LoadFile` like a parse error.
+    ReadError(String),
     /// `.mcr` parse failure (first malformed line).
     ParseError(String),
 }
@@ -1761,8 +1764,12 @@ impl AppState {
 
     fn load_file(&mut self, path: &str, insert: bool) -> FileOutcome {
         let resolved = resolve_path(path);
-        let Ok(text) = mcr::read_text_csharp(&resolved) else {
-            return FileOutcome::NotFound;
+        let text = match mcr::read_text_csharp(&resolved) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return FileOutcome::NotFound;
+            }
+            Err(e) => return FileOutcome::ReadError(e.to_string()),
         };
         // C# AddRecent runs before parsing, right after the exists check.
         self.record_recent(&resolved);
@@ -2278,7 +2285,9 @@ impl AppState {
         if let Some(path) = action.strip_prefix("file.open-recent:") {
             return match self.open_file(path) {
                 FileOutcome::Loaded { .. } => MenuOutcome::Handled,
-                FileOutcome::NotFound | FileOutcome::ParseError(_) => MenuOutcome::Handled,
+                FileOutcome::NotFound | FileOutcome::ReadError(_) | FileOutcome::ParseError(_) => {
+                    MenuOutcome::Handled
+                }
             };
         }
         match action {
