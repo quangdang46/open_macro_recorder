@@ -700,6 +700,10 @@ export component MainWindow inherits Window {
                     caption-label := Text {
                         text: root.window-caption-text;
                         color: root.dark-chrome ? #5a5e60 : #1b1b1b;
+                        // Win10/11 caption text is Segoe UI, not the form's
+                        // Microsoft Sans Serif default — reference pixels show
+                        // the lighter Segoe glyphs.
+                        font-family: "Segoe UI";
                         font-size: 12px;
                         x: 36px;
                         y: 0px;

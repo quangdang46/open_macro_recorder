@@ -190,9 +190,11 @@ pub fn icon_path(icon_name: &str) -> PathBuf {
         .join(format!("{icon_name}.png"))
 }
 
-/// Rail-only icon path: prefers a pre-scaled `<name>_rail24.png` (24x24,
-/// GDI+-matched resample of the 16x16 source) when present, else the 16px
-/// source. Menus/toolbar/command list keep using [`icon_path`] directly.
+/// Rail icon path: prefers a pre-scaled `<name>_rail24.png` (24x24,
+/// GDI+-matched resample of the 16x16 source) when present. The reference
+/// pipeline is source16 -> GDI+ upscale to ImageScalingSize=24 -> display
+/// at ~18-20px, so the 24px asset downscaled by Slint tracks it closest.
+/// Menus/toolbar/command list keep using [`icon_path`] directly.
 fn rail_icon_path(icon_name: &str) -> PathBuf {
     let rail = icon_path(icon_name).with_file_name(format!("{icon_name}_rail24.png"));
     if rail.is_file() {

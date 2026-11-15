@@ -229,11 +229,12 @@ export component CommandList inherits Rectangle {
             // FullRowSelect: highlight spans the whole client width.
             // WinForms ListView has no hover highlight (HotTracking is a
             // ListBox property) — only the selection paints.
-            // HideSelection=false: focused -> Highlight #0078d7 + white
-            // text; unfocused -> the "3D" selection colour
+            // HideSelection=false: focused -> the reference's selection
+            // blue #3e89f3 (Wine-rendered Highlight) + white text;
+            // unfocused -> the "3D" selection colour
             // (SystemColors.Control ~= #f0f0f0) with normal text colours.
             background: row.selected
-                ? (fs.has-focus ? #0078d7 : #f0f0f0)
+                ? (fs.has-focus ? #3e89f3 : #f0f0f0)
                 : transparent;
 
             // Column separators + horizontal grid line.

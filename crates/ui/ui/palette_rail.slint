@@ -143,21 +143,15 @@ export component PaletteRail inherits Rectangle {
                     property <bool> lit: touch.has-hover || i == root.open-index;
                     background: lit ? #316ac5 : transparent;
 
-                    // 24x24 icon. WinForms does not centre the image in
-                    // the full button: ToolStripDropDownButton centres it
-                    // in the area LEFT of the drop-down caret (~5px left
-                    // of a plain button's centre), and plain buttons sit
-                    // ~2px left of geometric centre — box positions
-                    // measured on the reference rail (dropdown x~4, plain
-                    // x~7 vs our centred x~9).
+                    // Rail icon. Reference ink measures ~17px wide x ~20px
+                    // tall centred near x21 — the 24px ImageScalingSize
+                    // design px lands at ~20px on screen.
                     Image {
                         source: entry.icon;
-                        x: entry.kind == 2
-                            ? (parent.width - 24px) / 2 - 5px
-                            : (parent.width - 24px) / 2 - 2px;
-                        y: (parent.height - 24px) / 2;
-                        width: 24px;
-                        height: 24px;
+                        x: (parent.width - 20px) / 2 + 1px;
+                        y: (parent.height - 20px) / 2;
+                        width: 20px;
+                        height: 20px;
                     }
 
                     // Dropdown caret — Wine reference shows a small down-arrow
