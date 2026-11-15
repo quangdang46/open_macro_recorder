@@ -14,7 +14,9 @@
 //!   KeyboardCommand; `flagsChanged` inference already done here)
 //! - `MouseMove { x, y }` -> `Recorder::on_mouse_move`
 //! - `MouseButton { button, down, x, y }` -> `Recorder::on_mouse_button`
-//!   with `LeftButtonDown/Up`, `RightButtonDown/Up`, `MiddleButtonDown/Up`
+//!   with `LeftButtonDown/Up`, `RightButtonDown/Up`, `MiddleButtonDown/Up`;
+//!   `button_number >= 4` maps to `Other(523/524)` (the raw
+//!   `WM_XBUTTONDOWN/UP` ids Windows records for XBUTTON1/2)
 //! - `Scroll { delta_y, delta_x }` -> `Recorder::on_mouse_wheel` with
 //!   `WheelScroll { code: Wheel, raw_delta: delta_y,
 //!   units_per_notch: MACOS_SCROLL_UNITS_PER_NOTCH, use_current_position: true }`
@@ -42,6 +44,11 @@ pub enum RecordedMouseButton {
     Left,
     Right,
     Middle,
+    /// `OtherMouseDown/Up` with `button_number >= 4` (buttons beyond
+    /// center). Windows has no dedicated enum member for XBUTTON1/2 —
+    /// its hook records the raw `WM_XBUTTONDOWN`/`UP` message ids as
+    /// `MouseEventCodes::Other`, which is what this maps to.
+    Extra,
 }
 
 impl RecordedMouseButton {
@@ -55,6 +62,9 @@ impl RecordedMouseButton {
             (Self::Right, false) => MouseEventCodes::RightButtonUp,
             (Self::Middle, true) => MouseEventCodes::MiddleButtonDown,
             (Self::Middle, false) => MouseEventCodes::MiddleButtonUp,
+            // WM_XBUTTONDOWN = 523 / WM_XBUTTONUP = 524.
+            (Self::Extra, true) => MouseEventCodes::Other(523),
+            (Self::Extra, false) => MouseEventCodes::Other(524),
         }
     }
 }
@@ -155,8 +165,17 @@ fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEve
             })
         }
         CGEventType::OtherMouseDown | CGEventType::OtherMouseUp => {
+            // kCGMouseEventButtonNumber: 3 is the center button; 4+ are
+            // extra buttons (back/forward) — Windows records those as
+            // raw XBUTTON message ids (`Other(523/524)`).
+            let button_number =
+                event.get_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER);
             Some(RecordedInputEvent::MouseButton {
-                button: RecordedMouseButton::Middle,
+                button: if button_number == 3 {
+                    RecordedMouseButton::Middle
+                } else {
+                    RecordedMouseButton::Extra
+                },
                 down: matches!(etype, CGEventType::OtherMouseDown),
                 x: pos.x.round() as i32,
                 y: pos.y.round() as i32,
@@ -306,5 +325,23 @@ mod tests {
     fn drain_empty_recorder() {
         let rec = MacInputRecorder::new();
         assert!(rec.drain_events().is_empty());
+    }
+
+    #[test]
+    fn extra_button_maps_to_xbutton_message_ids() {
+        assert_eq!(
+            RecordedMouseButton::Extra.event_code(true),
+            MouseEventCodes::Other(523)
+        );
+        assert_eq!(
+            RecordedMouseButton::Extra.event_code(false),
+            MouseEventCodes::Other(524)
+        );
+        // .mcr round-trip: `name()` renders the decimal discriminant and
+        // `from_event_name` parses it back to the same `Other` code.
+        assert_eq!(
+            MouseEventCodes::from_event_name("523").unwrap(),
+            MouseEventCodes::Other(523)
+        );
     }
 }
