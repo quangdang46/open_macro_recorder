@@ -1071,6 +1071,7 @@ impl AppState {
                 if count > 0 && action.index + count <= self.collection.len() {
                     self.collection
                         .remove_range(action.index, action.index + count);
+                    self.remap_after_remove(action.index, count);
                 }
             }
             // Undo of a delete = UndoBulkAdd: re-parse + insert at index.
@@ -1078,14 +1079,33 @@ impl AppState {
             UndoActionKind::DeleteCommands => {
                 let cmds = Self::deserialize_commands(&action.commands_str);
                 let at = action.index.min(self.collection.len());
+                let n = cmds.len();
                 for (offset, cmd) in cmds.into_iter().enumerate() {
                     self.collection.insert_at(at + offset, cmd);
                 }
                 self.dirty = true;
+                // `BulkAddCommands` re-adds the SAME ListViewItem objects —
+                // the deleted rows were the selection, so they return
+                // selected; a surviving focus shifts past the insert.
+                if n > 0 {
+                    if let Some(c) = self.current {
+                        if c >= at {
+                            self.current = Some(c + n);
+                        }
+                    }
+                    self.selection = (at..at + n).collect();
+                    self.selection_anchor = Some(at);
+                    if self.current.is_none() {
+                        self.current = Some(at);
+                    }
+                }
+                // `BulkAddCommands` -> `EnsureVisible(index)` when the
+                // insert point isn't the last row (MainForm.cs:790).
+                if at < self.collection.len().saturating_sub(1) {
+                    self.pending_ensure_visible = Some(at);
+                }
             }
         }
-        // RefreshGrid clears the ListView selection.
-        self.clear_list_view_state();
         true
     }
 
@@ -1100,27 +1120,86 @@ impl AppState {
                 if count > 0 && action.index + count <= self.collection.len() {
                     self.collection
                         .remove_range(action.index, action.index + count);
+                    self.remap_after_remove(action.index, count);
                 }
             }
             UndoActionKind::AddCommands => {
                 let cmds = Self::deserialize_commands(&action.commands_str);
                 let at = action.index.min(self.collection.len());
+                let n = cmds.len();
                 for (offset, cmd) in cmds.into_iter().enumerate() {
                     self.collection.insert_at(at + offset, cmd);
                 }
                 self.dirty = true;
+                // Re-added items were never selected in C# — only the
+                // surviving rows' selection/focus shift past the insert.
+                self.remap_after_insert(at, n);
+                if at < self.collection.len().saturating_sub(1) {
+                    self.pending_ensure_visible = Some(at);
+                }
             }
         }
-        self.clear_list_view_state();
         true
     }
 
     /// `RefreshGrid` side effect: `_list.Items.Clear()` wipes selection
-    /// and focus.
+    /// and focus — only used where the C# actually rebuilds the whole
+    /// ListView (new/open/record-adopt), NOT `BulkAddCommands`/`DeleteAt`
+    /// which preserve `ListViewItem` selection and focus.
     fn clear_list_view_state(&mut self) {
         self.selection.clear();
         self.selection_anchor = None;
         self.current = None;
+    }
+
+    /// C# `BulkAddCommands` keeps the same `ListViewItem` objects, so
+    /// selection/focus indices at or past the insert point shift by the
+    /// inserted count instead of clearing.
+    fn remap_after_insert(&mut self, at: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        for i in self
+            .selection
+            .iter_mut()
+            .chain(self.selection_anchor.iter_mut())
+            .chain(self.current.iter_mut())
+        {
+            if *i >= at {
+                *i += count;
+            }
+        }
+    }
+
+    /// C# `DeleteAt`/`DeleteSelected` remove only the target items —
+    /// surviving selection indices shift down, indices inside the removed
+    /// range drop out, and a focus/anchor on a removed row is lost like
+    /// `FocusedItem`.
+    fn remap_after_remove(&mut self, at: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let end = at + count;
+        self.selection.retain(|&i| i < at || i >= end);
+        for i in self.selection.iter_mut() {
+            if *i >= end {
+                *i -= count;
+            }
+        }
+        Self::remap_slot_remove(&mut self.selection_anchor, at, end, count);
+        Self::remap_slot_remove(&mut self.current, at, end, count);
+    }
+
+    fn remap_slot_remove(slot: &mut Option<usize>, at: usize, end: usize, count: usize) {
+        if let Some(i) = *slot {
+            *slot = if i >= end {
+                Some(i - count)
+            } else if i >= at {
+                None
+            } else {
+                Some(i)
+            };
+        }
     }
 
     // ---------- insert / edit ------------------------------------------------
@@ -1203,11 +1282,9 @@ impl AppState {
             .and_then(|c| dialog_kind_for_name(c.command_name()));
         match kind {
             None => {
-                // CommandEdit.Show returns the command unchanged — the
-                // caller still refreshes + selects the row.
-                self.selection = vec![index];
-                self.selection_anchor = Some(index);
-                self.current = Some(index);
+                // CommandEdit.Show returns the command unchanged.
+                // C# `OpenSelectedItemForEditing` never touches
+                // `SelectedItems` — a multi-selection stays intact.
                 MenuOutcome::Handled
             }
             Some(kind) => {
@@ -1257,10 +1334,9 @@ impl AppState {
                 self.finish_insert(index, &command);
             }
             PendingDialog::Edit { index } => {
+                // C# `EditCommandAt` marks dirty only — the ListView
+                // selection is untouched (a multi-selection survives).
                 if index < self.collection.len() {
-                    self.selection = vec![index];
-                    self.selection_anchor = Some(index);
-                    self.current = Some(index);
                     self.dirty = true;
                 }
             }
@@ -1400,10 +1476,12 @@ impl AppState {
         for &i in sel.iter().rev() {
             if i < self.collection.len() {
                 self.collection.remove_at(i);
+                // C# `DeleteAt` removes only the target items — a
+                // surviving `FocusedItem` keeps focus (remapped below).
+                self.remap_after_remove(i, 1);
             }
         }
         self.dirty = true;
-        self.clear_list_view_state();
     }
 
     /// `MoveSelected(delta)` — swaps the continuous selected block with
@@ -1470,9 +1548,12 @@ impl AppState {
     /// - Does NOT set `_dirty` and is NOT undoable (the C# bypasses both).
     /// - Afterwards the moved rows stay selected, first one focused.
     pub fn reorder_drag(&mut self, row: i32, after: bool) {
-        if self.selection.is_empty() || row < 0 {
+        if self.selection.is_empty() {
             return;
         }
+        // C# `num = Index; if (AppearsAfterItem) num++; if (num == -1)
+        // return;` — the after-bump happens BEFORE the -1 check, so a
+        // stale `AppearsAfterItem` with `Index == -1` drops at 0.
         let mut num = row + i32::from(after);
         if num > self.selection[0] as i32 {
             num -= 1;
@@ -1622,7 +1703,10 @@ impl AppState {
         self.dirty = true;
         let payload = Self::serialize_commands(&parsed);
         self.undo.log(UndoActionKind::AddCommands, ins_at, payload);
-        self.clear_list_view_state();
+        // `BulkAddCommands` preserves surviving `ListViewItem` selection
+        // and focus — they shift past the insert (the deleted selection
+        // is already gone).
+        self.remap_after_insert(ins_at, parsed.len());
         // C# `BulkAddCommands(list, num)` -> `EnsureVisible(num)` when the
         // insert point isn't the last row (MainForm.cs:790) — fires even
         // for an empty parse, like the unconditional C# call.
@@ -1764,12 +1848,22 @@ impl AppState {
 
     fn load_file(&mut self, path: &str, insert: bool) -> FileOutcome {
         let resolved = resolve_path(path);
+        // C# `File.Exists(dir)` is false -> the open is a silent no-op,
+        // same outcome as a missing file.
+        if std::path::Path::new(&resolved).is_dir() {
+            return FileOutcome::NotFound;
+        }
         let text = match mcr::read_text_csharp(&resolved) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return FileOutcome::NotFound;
             }
-            Err(e) => return FileOutcome::ReadError(e.to_string()),
+            Err(e) => {
+                // C# `AddRecent` runs before the read attempt — an IO
+                // failure on an existing file still lands in Recent.
+                self.record_recent(&resolved);
+                return FileOutcome::ReadError(e.to_string());
+            }
         };
         // C# AddRecent runs before parsing, right after the exists check.
         self.record_recent(&resolved);
@@ -1814,7 +1908,9 @@ impl AppState {
             let payload = Self::serialize_commands(&parsed);
             self.undo
                 .log(UndoActionKind::AddCommands, ensure_at, payload);
-            self.clear_list_view_state();
+            // `BulkAddCommands` preserves the existing rows' selection —
+            // indices at/past the insert point shift by the added count.
+            self.remap_after_insert(ensure_at, parsed.len());
         }
         // C# `BulkAddCommands` -> `EnsureVisible(index)` when the insert
         // point isn't the last row (MainForm.cs:790).
@@ -2752,9 +2848,10 @@ mod tests {
     fn edit_selected_uses_first_selected_and_non_editable_is_noop() {
         let mut state = state_with_commands(&["ENDIF", "DELAY : 5"]);
         state.set_selection(&[0, 1]);
-        // sel[0] = END IF — non-editable: selects row, no dialog.
+        // sel[0] = END IF — non-editable: no dialog, selection intact
+        // (C# `OpenSelectedItemForEditing` never touches SelectedItems).
         assert!(matches!(state.edit_selected(), MenuOutcome::Handled));
-        assert_eq!(state.selection(), &[0]);
+        assert_eq!(state.selection(), &[0, 1]);
         // DELAY opens its dialog.
         state.set_selection(&[1]);
         assert!(matches!(
@@ -2779,7 +2876,8 @@ mod tests {
         let mut state = state_with_commands(&["ENDIF", "DELAY : 5"]);
         state.set_selection(&[0, 1]);
         assert!(matches!(state.activate_command(1), MenuOutcome::Handled));
-        assert_eq!(state.selection(), &[0]);
+        // Editing never collapses the multi-selection in C#.
+        assert_eq!(state.selection(), &[0, 1]);
         // C# `OpenSelectedItemForEditing` early-returns on empty
         // SelectedItems — a focused-but-unselected row is not edited.
         let mut state = state_with_commands(&["DELAY : 5"]);
@@ -2970,12 +3068,59 @@ mod tests {
     }
 
     #[test]
+    fn undo_delete_restores_selection_on_readded_rows() {
+        // C# `BulkAddCommands` re-adds the SAME ListViewItem objects —
+        // the deleted (selected) rows return selected.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[0, 2]);
+        state.delete_selected(false);
+        assert!(state.selection().is_empty());
+        assert!(state.undo());
+        // Restored items reinsert contiguously at sel[0]=0 -> rows 0,1.
+        assert_eq!(state.selection(), &[0, 1]);
+        // Redo re-deletes: the restored selection drops with the rows.
+        assert!(state.redo());
+        assert!(state.selection().is_empty());
+    }
+
+    #[test]
+    fn import_insert_shifts_surviving_selection() {
+        // C# `BulkAddCommands` keeps pre-existing ListViewItems — a
+        // selection at/past the insert point shifts by the added count.
+        let dir = std::env::temp_dir().join(format!("or-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("imp.mcr");
+        std::fs::write(&path, "DELAY : 9\nDELAY : 8\n").unwrap();
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[1]);
+        let outcome = state.import_file(path.to_str().unwrap());
+        assert!(matches!(outcome, FileOutcome::Loaded { count: 2 }));
+        // Insert lands after sel[0]=1 -> new rows at 2,3; row 1 stays put.
+        assert_eq!(state.selection(), &[1]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn undo_of_add_preserves_shifted_selection() {
+        // Undo-of-add = C# `DeleteAt`: survivors keep selection/focus.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        let _ = state.insert_command("ENDIF"); // non-editable -> appended at 3
+                                               // Insert selects the new row; move selection to a survivor.
+        state.set_selection(&[2]);
+        assert_eq!(names(&state).len(), 4);
+        assert!(state.undo());
+        assert_eq!(names(&state).len(), 3);
+        // The selected row 2 was untouched by the remove at index 3.
+        assert_eq!(state.selection(), &[2]);
+    }
+
+    #[test]
     fn reorder_drag_self_drop_is_noop() {
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
         state.set_selection(&[1]);
         state.reorder_drag(1, false);
         state.reorder_drag(1, true);
-        state.reorder_drag(-1, true);
+        state.reorder_drag(-1, false);
         let delays: Vec<i32> = state
             .collection()
             .commands()
@@ -2984,6 +3129,16 @@ mod tests {
             .collect();
         assert_eq!(delays, vec![1, 2, 3]);
         assert_eq!(state.selection(), &[1]);
+        // C# quirk: `Index == -1` + stale `AppearsAfterItem` bumps num to
+        // 0 BEFORE the -1 check — the drop proceeds at the top.
+        state.reorder_drag(-1, true);
+        let delays: Vec<i32> = state
+            .collection()
+            .commands()
+            .iter()
+            .map(|c| c.lock().unwrap().delay_milliseconds().unwrap())
+            .collect();
+        assert_eq!(delays, vec![2, 1, 3]);
     }
 
     #[test]
