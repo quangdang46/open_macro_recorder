@@ -2317,10 +2317,15 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
             }
         }
         // C# `ReplayCurrent()`: `Skip(SelectedItems[0].Index)` then play
-        // that one command (`PlaybackModes.Current`).
+        // that one command (`PlaybackModes.Current`). An empty selection
+        // still runs `OnPlaybackBarClosed(0)` -> selects row 0.
         UiRequest::StepPlayback => {
             let sel = ctx.state.borrow().selection().to_vec();
-            ctx.recorder.play_at_cursor(&sel);
+            if sel.is_empty() {
+                playback_finished_empty(ctx, 0, true);
+            } else {
+                ctx.recorder.play_at_cursor(&sel);
+            }
         }
         UiRequest::ConfirmYesNo { text, reply } => {
             // C# `IfMessageCommand` -> `TopMostMessageBox(text, form,
@@ -2501,7 +2506,11 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
         // (lowest) selected index and plays that one command.
         MenuOutcome::PlayStep => {
             let sel = ctx.state.borrow().selection().to_vec();
-            ctx.recorder.play_at_cursor(&sel);
+            if sel.is_empty() {
+                playback_finished_empty(ctx, 0, true);
+            } else {
+                ctx.recorder.play_at_cursor(&sel);
+            }
         }
         MenuOutcome::Record(mode) => start_record(ctx, mode),
         MenuOutcome::ConfirmRecordOverwrite(mode) => {
@@ -2649,12 +2658,28 @@ pub fn close_app(ctx: &ShellCtx, window: &slint::Window, autoclose: bool) -> boo
     true
 }
 
+/// C# `Replay` empty-slice path: `UnregisterHotkeys()` +
+/// `OnPlaybackBarClosed(0)` — no playback bar opens, but the finish
+/// handler still runs (X-times restore, `startIdx - 1 (+1 current)`
+/// re-selection, PlayThenRecord -> Append chain).
+fn playback_finished_empty(ctx: &ShellCtx, start_index: usize, is_current: bool) {
+    let done = ctx
+        .state
+        .borrow_mut()
+        .playback_finished(0, start_index, is_current);
+    ctx.refresh.set(true);
+    if let Some(idx) = done.selected {
+        ctx.state.borrow_mut().request_ensure_visible(idx);
+    }
+}
+
 /// `MenuOutcome::Play` -> the matching `RecorderApp::play_*` entry.
 /// `PlayRequest` carries only the sliced command list, so the variant
 /// is recovered by comparing `Arc` identities against the document
 /// collection (the slices share the same `SharedCommand`s).
 fn dispatch_play(ctx: &ShellCtx, request: &PlayRequest) {
     if request.commands.is_empty() {
+        playback_finished_empty(ctx, request.start_index, request.is_current);
         return;
     }
     // X-times / settings mutations live on `AppState`; keep the
