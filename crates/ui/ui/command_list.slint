@@ -246,12 +246,12 @@ export component CommandList inherits Rectangle {
             }
 
             // Column 0: 16x16 icon + CommandName. C# ListViewItem.IndentCount
-            // indents in SMALL-IMAGE widths (16px each) and shifts only the
-            // first column's TEXT — reference pixels show the icon stays at the
-            // column origin on every row while text moves right per level;
+            // indents in SMALL-IMAGE widths (16px each) and shifts the whole
+            // first-column cell — reference pixels show the icon stepping
+            // 16px per level right of the list edge while text moves with it;
             // subitems keep their column positions.
             Image {
-                x: 4px;
+                x: row.indent * 16px + 4px;
                 y: (parent.height - 16px) / 2;
                 width: 16px;
                 height: 16px;
