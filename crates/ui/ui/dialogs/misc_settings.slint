@@ -26,7 +26,9 @@ component SettingsTabHeader inherits Rectangle {
     // to fill the control width.
     width: label.width + 16px;
     height: 21px;
-    background: root.selected ? #ffffff : #e1e1e1;
+    // Unselected tab face samples #f0f0f0 (themed Control gray) on the
+    // reference, not the darker #e1e1e1 previously used.
+    background: root.selected ? #ffffff : #f0f0f0;
     border-width: 1px;
     border-color: #a0a0a0;
 
