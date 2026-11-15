@@ -2498,14 +2498,17 @@ pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window) {
     // Maximized`; the Top/Left/Width/Height write-back only happens in
     // the else branch. With native chrome `is_maximized()` is the real
     // OS state and `position()`/`size()` are outer-origin/client-size —
-    // C# Width/Height are outer dims, so add the frame extras back.
+    // C# Width/Height are outer dims, so add the frame extras back,
+    // including the emulated Windows non-client frame our borderless
+    // window does not have (`WIN_FRAME_EMU`, see `apply_startup_geometry`).
     let maximized = window.is_maximized();
     if !maximized {
         let (ex, ey) = crate::strips::native_frame_extra(window);
+        let (emu_w, emu_h) = crate::strips::WIN_FRAME_EMU;
         settings.window_left = (pos.x as f32 / sf) as i32;
         settings.window_top = (pos.y as f32 / sf) as i32;
-        settings.window_width = ((size.width as f32 + ex) / sf) as i32;
-        settings.window_height = (((size.height as f32 + ey) / sf) as i32).max(1);
+        settings.window_width = ((size.width as f32 + ex) / sf + emu_w) as i32;
+        settings.window_height = (((size.height as f32 + ey) / sf) + emu_h).max(1.0) as i32;
     }
     settings.start_maximized = maximized;
     if let Err(e) = eng::save_settings(&settings) {

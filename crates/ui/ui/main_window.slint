@@ -25,7 +25,7 @@ import { CaptionButton } from "caption_button.slint";
 
 export component MainWindow inherits Window {
     // Windows-style custom chrome: the original is a WinForms app, so on
-    // macOS we draw the Win10/11 caption ourselves instead of showing
+    // macOS we draw the Win11-dark caption ourselves instead of showing
     // traffic lights. `no-frame` drops the native frame; Slint's
     // WindowMoveArea + resize-border-width restore drag/resize, and
     // `native_frame_extra` already measures ~0 for borderless windows.
@@ -654,13 +654,15 @@ export component MainWindow inherits Window {
             spacing: 0px;
 
 
-            // ---------------- custom caption (Win10/11 style) ----
-            // no-frame window: white active caption, LEFT-aligned title
-            // 46px min/max/close buttons, red close-hover. WindowMoveArea
-            // wraps the draggable region; its children stay clickable.
+            // ---------------- custom caption (Win11 dark style) --
+            // no-frame window: dark active caption (#212528, matching the
+            // Wine/Win11 reference), LEFT-aligned title, 46px min/max/close
+            // buttons, red close-hover. WindowMoveArea wraps the
+            // draggable region; its children stay clickable.
             caption := Rectangle {
                 height: 32px;
-                background: #ffffff;
+                // Win11 dark-mode caption — reference renders #212528.
+                background: #212528;
 
                 caption-drag := WindowMoveArea {
                     caption-icon := Image {
@@ -672,7 +674,7 @@ export component MainWindow inherits Window {
                     }
                     caption-label := Text {
                         text: root.window-caption-text;
-                        color: #1f1f1f;
+                        color: #f0f0f0;
                         font-size: 12px;
                         x: 36px;
                         y: 0px;
@@ -780,9 +782,12 @@ export component MainWindow inherits Window {
                 width: 100%;
                 visible: root.standard-toolbar-visible;
                 // WinForms ToolStripProfessionalRenderer vertical gradient —
-                // reference 0.1.0 pixels: ~#fd-fdfdfd top easing to #f3f3f3
-                // bottom over the 34px strip.
-                background: @linear-gradient(180deg, #fcfcfc 0%, #f9f9f9 45%, #f3f3f3 100%);
+                // reference 0.1.0 pixels: 252 top, flat ~249 through the upper
+                // ~2/3, easing to 243 at the bottom edge. Button faces are
+                // transparent so this strip gradient shows through (reference
+                // buttons measure the same ~249 as the strip, not a lighter
+                // face).
+                background: @linear-gradient(180deg, #fcfcfc 0%, #f9f9f9 17%, #f9f9f9 67%, #f3f3f3 100%);
 
                 // RECORD button. Designer Size=120x36 but ToolStripItem
                 // AutoSize re-measures to content: 32px image + "RECORD"
@@ -793,7 +798,7 @@ export component MainWindow inherits Window {
                     y: (parent.height - 32px) / 2;
                     width: 96px;
                     height: 32px;
-                    background: rec-touch.has-hover ? #d6d6d6 : #fefefe;
+                    background: rec-touch.has-hover ? #d6d6d6 : transparent;
 
                     Image {
                         source: @image-url("../../../assets/recorder/Icons/main_btnStartRec.png");
@@ -828,7 +833,7 @@ export component MainWindow inherits Window {
                     y: rec-btn.y;
                     width: 18px;
                     height: 32px;
-                    background: caret-rec-touch.has-hover && root.has-commands ? #d6d6d6 : #fefefe;
+                    background: caret-rec-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
 
                     Text {
                         // C# ToolStripDropDownButton arrow: 5x3px,
@@ -874,7 +879,7 @@ export component MainWindow inherits Window {
                     y: (parent.height - 32px) / 2;
                     width: 73px;
                     height: 32px;
-                    background: play-touch.has-hover && root.has-commands ? #d6d6d6 : #fefefe;
+                    background: play-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
 
                     Image {
                         source: @image-url("../../../assets/recorder/Icons/main_playAllToolStripButton7.png");
@@ -909,7 +914,7 @@ export component MainWindow inherits Window {
                     y: play-btn.y;
                     width: 18px;
                     height: 32px;
-                    background: caret-play-touch.has-hover && root.has-commands ? #d6d6d6 : #fefefe;
+                    background: caret-play-touch.has-hover && root.has-commands ? #d6d6d6 : transparent;
 
                     Text {
                         // C# ToolStripDropDownButton arrow: 5x3px,
@@ -955,7 +960,7 @@ export component MainWindow inherits Window {
                     y: (parent.height - 32px) / 2;
                     width: 79px;
                     height: 32px;
-                    background: settings-touch.has-hover ? #d6d6d6 : #fefefe;
+                    background: settings-touch.has-hover ? #d6d6d6 : transparent;
 
                     Image {
                         source: @image-url("../../../assets/recorder/Icons/main_toolStripButton8.png");

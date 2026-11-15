@@ -1550,13 +1550,17 @@ fn apply_startup_geometry(
     } else {
         700
     };
-    // C# `Width`/`Height` are OUTER dims (frame included); Slint
-    // `set_size` is the client area, so subtract the native frame
-    // (titlebar + borders) measured from the realised NSWindow.
+    // C# `Width`/`Height` are OUTER dims including the Windows
+    // non-client frame (~4px side borders each, ~31px caption + ~3px
+    // bottom). Our borderless window's client IS its outer, so the
+    // saved outer dims are reduced by that emulated frame for the
+    // CONTENT area to match — measured reference delta: stored 900x700
+    // renders 892x698 under Wine, i.e. (-8,-2). `native_frame_extra`
+    // still applies on top for any real NSWindow frame.
     let sf = window.scale_factor();
     let (ex, ey) = openrecorder_ui::strips::native_frame_extra(window);
-    let client_w = (w as f32 - ex / sf).max(1.0);
-    let client_h = (h as f32 - ey / sf).max(1.0);
+    let client_w = (w as f32 - openrecorder_ui::strips::WIN_FRAME_EMU.0 - ex / sf).max(1.0);
+    let client_h = (h as f32 - openrecorder_ui::strips::WIN_FRAME_EMU.1 - ey / sf).max(1.0);
     window.set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
         client_w, client_h,
     )));

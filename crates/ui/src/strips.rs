@@ -1274,6 +1274,16 @@ fn native_window_minimized_handle(_handle: &slint::WindowHandle) -> bool {
     false
 }
 
+/// Emulated Windows non-client frame (logical px) that C#
+/// `Form.Width`/`Height` include but our borderless window does not:
+/// ~4px side borders each (+8 width) and ~31px caption + ~3px bottom
+/// vs our in-window 32px caption (+2 height net). Measured against the
+/// Wine reference: stored `WindowWidth/Height` 900x700 renders 892x698.
+/// Applied symmetrically in `apply_startup_geometry` (subtract) and
+/// `save_window_geometry` (add) so persisted values stay in C#'s
+/// outer-dims semantics.
+pub const WIN_FRAME_EMU: (f32, f32) = (8.0, 2.0);
+
 /// Non-client chrome (titlebar + borders) of a window in *physical* px.
 /// `slint::Window::size()` reports the content size for natively-framed
 /// windows but the whole rect for `no-frame` ones, so CenterParent-style
