@@ -12,6 +12,10 @@ export component EditWaitForWindowForm inherits EditDialogBase {
 
     in property <[string]> window-titles: [];
     in-out property <string> window-title-text;
+    /// Mirrors `cmbWindows.SelectedIndex`: the Rust side sets it to the
+    /// item index when the loaded caption exactly matches a listed
+    /// title (C# `ComboBox.Text` selects the matching item), else -1.
+    in-out property <int> window-title-index: -1;
     in-out property <int> wait-index: 0;   // 0 = appear (rbExists), 1 = disappear
     in-out property <bool> treat-as-regex: false;
     in-out property <string> timeout-text;
@@ -44,6 +48,7 @@ export component EditWaitForWindowForm inherits EditDialogBase {
             y: 27px;
             text: "Wait for window to appear";
             checked: root.wait-index == 0;
+            tab-stop: root.wait-index == 0;
             clicked => { root.wait-index = 0; }
         }
         // rbNotExists @6,56 "Wait for window to disappear"
@@ -52,6 +57,7 @@ export component EditWaitForWindowForm inherits EditDialogBase {
             y: 56px;
             text: "Wait for window to disappear";
             checked: root.wait-index == 1;
+            tab-stop: root.wait-index == 1;
             clicked => { root.wait-index = 1; }
         }
     }
@@ -78,6 +84,7 @@ export component EditWaitForWindowForm inherits EditDialogBase {
         external-popup: true;
         values: root.window-titles;
         text <=> root.window-title-text;
+        current-index <=> root.window-title-index;
     }
 
     // btnRefresh "refresh" @417,162 75x23 (TabIndex 6)

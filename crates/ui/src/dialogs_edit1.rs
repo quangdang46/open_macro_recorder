@@ -1459,7 +1459,17 @@ pub fn open_edit_wait_for_window(
     };
     let form = EditWaitForWindowForm::new()?;
     draft.apply_to_form(&form);
-    form.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+    let titles = window_titles_for_dialog(&*host);
+    // C# `cmbWindows.Text = caption` selects the matching item — mirror
+    // `SelectedIndex` (WinForms text matching ignores case) so the
+    // dropdown highlights it on open.
+    let idx = titles
+        .iter()
+        .position(|t| t.to_lowercase() == draft.window_title_text.to_lowercase())
+        .map(|i| i as i32)
+        .unwrap_or(-1);
+    form.set_window_titles(string_model(titles));
+    form.set_window_title_index(idx);
     let session = Rc::new(RefCell::new(DialogSession {
         finished: false,
         on_closed: Some(Box::new(on_closed)),
@@ -1611,7 +1621,15 @@ pub fn open_edit_wait_process(
     };
     let form = EditWaitProcessForm::new()?;
     draft.apply_to_form(&form);
-    form.set_process_names(string_model(process_names_for_dialog(&*host)));
+    let names = process_names_for_dialog(&*host);
+    // Same `ComboBox.Text` -> `SelectedIndex` mirror as wait-for-window.
+    let idx = names
+        .iter()
+        .position(|t| t.to_lowercase() == draft.process_name_text.to_lowercase())
+        .map(|i| i as i32)
+        .unwrap_or(-1);
+    form.set_process_names(string_model(names));
+    form.set_process_name_index(idx);
     let session = Rc::new(RefCell::new(DialogSession {
         finished: false,
         on_closed: Some(Box::new(on_closed)),

@@ -75,6 +75,7 @@ export component EditIfClipForm inherits EditDialogBase {
             y: 20px;
             text: "Clipboard equals the above";
             checked: root.compare-mode == 0;
+            tab-stop: root.compare-mode == 0;
             clicked => { root.compare-mode = 0; }
         }
         DlgRadioButton {
@@ -82,6 +83,7 @@ export component EditIfClipForm inherits EditDialogBase {
             y: 44px;
             text: "Clipboard contains the above";
             checked: root.compare-mode == 1;
+            tab-stop: root.compare-mode == 1;
             clicked => { root.compare-mode = 1; }
         }
         DlgRadioButton {
@@ -89,6 +91,7 @@ export component EditIfClipForm inherits EditDialogBase {
             y: 67px;
             text: "Clipboard is greater than the above (works with numeric values only)";
             checked: root.compare-mode == 2;
+            tab-stop: root.compare-mode == 2;
             clicked => { root.compare-mode = 2; }
         }
         DlgRadioButton {
@@ -96,6 +99,7 @@ export component EditIfClipForm inherits EditDialogBase {
             y: 90px;
             text: "Clipboard is EMPTY";
             checked: root.compare-mode == 3;
+            tab-stop: root.compare-mode == 3;
             clicked => { root.compare-mode = 3; }
         }
     }

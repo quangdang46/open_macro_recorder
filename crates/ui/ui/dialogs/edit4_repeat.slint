@@ -55,6 +55,7 @@ export component EditRepeatForm inherits EditDialogBase {
         y: 152px;
         text: "Use the number from clipboard (should be numeric)";
         checked: root.repeat-mode == 2;
+        tab-stop: root.repeat-mode == 2;
         clicked => { root.repeat-mode = 2; }
     }
     DlgRadioButton {
@@ -62,6 +63,7 @@ export component EditRepeatForm inherits EditDialogBase {
         y: 98px;
         text: "Number of times to repeat:";
         checked: root.repeat-mode == 0;
+        tab-stop: root.repeat-mode == 0;
         clicked => { root.repeat-mode = 0; }
     }
     DlgRadioButton {
@@ -69,6 +71,7 @@ export component EditRepeatForm inherits EditDialogBase {
         y: 125px;
         text: "Prompt the user for how many times to repeat";
         checked: root.repeat-mode == 1;
+        tab-stop: root.repeat-mode == 1;
         clicked => { root.repeat-mode = 1; }
     }
     DlgRadioButton {
@@ -76,6 +79,7 @@ export component EditRepeatForm inherits EditDialogBase {
         y: 179px;
         text: "Repeat random number of times between 0 and ";
         checked: root.repeat-mode == 3;
+        tab-stop: root.repeat-mode == 3;
         clicked => { root.repeat-mode = 3; }
     }
     // tbPromptText (255,124,187x20) — enabled only in prompt mode.

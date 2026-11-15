@@ -48,6 +48,7 @@ export component EditWaitForUserForm inherits EditDialogBase {
             y: 29px;
             text: "Wait for ANY activity (keypress or mouse move)";
             checked: root.wait-index == 0;
+            tab-stop: root.wait-index == 0;
             clicked => { root.wait-index = 0; }
         }
         // rbWaitForHotkey @6,60 "Wait for particular keyboard shortcut"
@@ -56,6 +57,7 @@ export component EditWaitForUserForm inherits EditDialogBase {
             y: 60px;
             text: "Wait for particular keyboard shortcut";
             checked: root.wait-index == 1;
+            tab-stop: root.wait-index == 1;
             clicked => { root.wait-index = 1; }
         }
 

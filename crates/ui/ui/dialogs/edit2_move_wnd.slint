@@ -195,6 +195,7 @@ export component EditMoveWndForm inherits EditDialogBase {
             y: 17px;
             text: "Maximize";
             checked: root.window-state == 0;
+            tab-stop: root.window-state == 0;
             clicked => { root.window-state = 0; }
         }
         rb-minimize := DlgRadioButton {
@@ -202,6 +203,7 @@ export component EditMoveWndForm inherits EditDialogBase {
             y: 40px;
             text: "Minimize";
             checked: root.window-state == 1;
+            tab-stop: root.window-state == 1;
             clicked => { root.window-state = 1; }
         }
         rb-normal := DlgRadioButton {
@@ -209,6 +211,7 @@ export component EditMoveWndForm inherits EditDialogBase {
             y: 64px;
             text: "Normal";
             checked: root.window-state == 2;
+            tab-stop: root.window-state == 2;
             clicked => { root.window-state = 2; }
         }
     }

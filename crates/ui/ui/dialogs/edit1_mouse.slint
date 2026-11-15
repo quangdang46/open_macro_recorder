@@ -171,6 +171,7 @@ export component EditMouseForm inherits EditDialogBase {
             y: 76px;
             text: "The above coordinates are absolute (screen-based)";
             checked: root.coords-mode == 0;
+            tab-stop: root.coords-mode == 0;
             enabled: !root.use-current-coords;
             clicked => { root.coords-mode = 0; }
         }
@@ -179,6 +180,7 @@ export component EditMouseForm inherits EditDialogBase {
             y: 99px;
             text: "The above coordinates are relative to the active (foreground) window";
             checked: root.coords-mode == 1;
+            tab-stop: root.coords-mode == 1;
             enabled: !root.use-current-coords;
             clicked => { root.coords-mode = 1; }
         }
@@ -187,6 +189,7 @@ export component EditMouseForm inherits EditDialogBase {
             y: 122px;
             text: "The above coordinates are offset to the previous mouse position";
             checked: root.coords-mode == 2;
+            tab-stop: root.coords-mode == 2;
             enabled: !root.use-current-coords;
             clicked => { root.coords-mode = 2; }
         }

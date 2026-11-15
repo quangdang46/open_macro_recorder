@@ -47,6 +47,7 @@ export component EditSetClipForm inherits EditDialogBase {
         y: 90px;
         text: "Store the following text/number in the clipboard:";
         checked: !root.prompt-for-value;
+        tab-stop: !root.prompt-for-value;
         clicked => { root.prompt-for-value = false; }
     }
 
@@ -56,6 +57,7 @@ export component EditSetClipForm inherits EditDialogBase {
         y: 236px;
         text: "Prompt the user for a value during playback";
         checked: root.prompt-for-value;
+        tab-stop: root.prompt-for-value;
         clicked => { root.prompt-for-value = true; }
     }
 

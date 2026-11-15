@@ -12,6 +12,10 @@ export component EditWaitProcessForm inherits EditDialogBase {
 
     in property <[string]> process-names: [];
     in-out property <string> process-name-text;
+    /// Mirrors `cmbProcesses.SelectedIndex` — set by Rust to the item
+    /// index on an exact caption match (C# `ComboBox.Text` selects the
+    /// matching item), else -1.
+    in-out property <int> process-name-index: -1;
     in-out property <int> wait-index: 0;   // 0 = appear (rbExists), 1 = disappear
     in-out property <bool> treat-as-regex: false;
     in-out property <string> timeout-text;
@@ -44,6 +48,7 @@ export component EditWaitProcessForm inherits EditDialogBase {
             y: 27px;
             text: "Wait for process to appear";
             checked: root.wait-index == 0;
+            tab-stop: root.wait-index == 0;
             clicked => { root.wait-index = 0; }
         }
         // rbNotExists @6,56 "Wait for process to disappear"
@@ -52,6 +57,7 @@ export component EditWaitProcessForm inherits EditDialogBase {
             y: 56px;
             text: "Wait for process to disappear";
             checked: root.wait-index == 1;
+            tab-stop: root.wait-index == 1;
             clicked => { root.wait-index = 1; }
         }
     }
@@ -79,6 +85,7 @@ export component EditWaitProcessForm inherits EditDialogBase {
         external-popup: true;
         values: root.process-names;
         text <=> root.process-name-text;
+        current-index <=> root.process-name-index;
     }
 
     // btnRefresh "refresh" @417,164 75x23 (TabIndex 24)

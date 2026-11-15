@@ -115,6 +115,7 @@ export component EditFindImageForm inherits EditDialogBase {
         y: 207px;
         text: "Search the whole screen";
         checked: root.region-index == 0;
+        tab-stop: root.region-index == 0;
         clicked => { root.region-index = 0; }
     }
     rb-specific := DlgRadioButton {
@@ -122,6 +123,7 @@ export component EditFindImageForm inherits EditDialogBase {
         y: 253px;
         text: "Search specific region:";
         checked: root.region-index == 2;
+        tab-stop: root.region-index == 2;
         clicked => { root.region-index = 2; }
     }
     rb-fg := DlgRadioButton {
@@ -129,6 +131,7 @@ export component EditFindImageForm inherits EditDialogBase {
         y: 230px;
         text: "Search in foreground window only";
         checked: root.region-index == 1;
+        tab-stop: root.region-index == 1;
         clicked => { root.region-index = 1; }
     }
 

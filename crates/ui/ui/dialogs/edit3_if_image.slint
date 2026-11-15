@@ -148,6 +148,7 @@ export component EditIfImageForm inherits EditDialogBase {
         y: 241px;
         text: "Search the whole screen";
         checked: root.region-index == 0;
+        tab-stop: root.region-index == 0;
         clicked => { root.region-index = 0; }
     }
     rb-specific := DlgRadioButton {
@@ -155,6 +156,7 @@ export component EditIfImageForm inherits EditDialogBase {
         y: 264px;
         text: "Search specific region:";
         checked: root.region-index == 1;
+        tab-stop: root.region-index == 1;
         clicked => { root.region-index = 1; }
     }
 
