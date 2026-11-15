@@ -105,6 +105,12 @@ pub enum UiRequest {
     /// Step-by-step hotkey — needs the UI-side list selection, so it is
     /// routed through the request queue like the other UI-touching work.
     StepPlayback,
+    /// `record_start` Replace-mode overwrite prompt reached from a path
+    /// that cannot show the dialog synchronously (the RECORD hotkey).
+    /// The service re-checks `pending_record_confirm` — callers that
+    /// already resolved it inline (menu/toolbar `start_record`) leave a
+    /// stale request that must no-op.
+    ConfirmRecordOverwrite,
 }
 
 // ---------- public enums ----------
@@ -850,6 +856,7 @@ impl Inner {
         {
             *lock(&self.pending_record_confirm) = Some((mode, at_index));
             self.notify();
+            lock(&self.ui_requests).push(UiRequest::ConfirmRecordOverwrite);
             return RecordStartOutcome::AwaitingConfirmation;
         }
         self.begin_recording(mode, at_index)
@@ -1725,6 +1732,13 @@ impl RecorderApp {
     pub fn cancel_record_start(&self) {
         lock(&self.inner.pending_record_confirm).take();
         self.inner.notify();
+    }
+
+    /// Whether a Replace-mode overwrite confirm is still pending — the
+    /// `UiRequest::ConfirmRecordOverwrite` service checks this so a
+    /// request queued before an inline `start_record` resolution no-ops.
+    pub fn has_pending_record_confirm(&self) -> bool {
+        lock(&self.inner.pending_record_confirm).is_some()
     }
 
     /// Feed a recorded key event — what a platform input backend (e.g. the

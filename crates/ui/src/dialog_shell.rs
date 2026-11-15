@@ -2272,6 +2272,19 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
                 .show();
         }
         UiRequest::RunOnUiThread(action) => action(),
+        // C# `BeginRecording(Replace)` overwrite prompt reached via the
+        // RECORD hotkey — same Yes/No as the menu path. Re-check the
+        // pending slot: `start_record` may already have resolved it
+        // inline before this queued request drained.
+        UiRequest::ConfirmRecordOverwrite => {
+            if ctx.recorder.has_pending_record_confirm() {
+                if confirm_yes_no_titled(RECORD_OVERWRITE_MESSAGE, "Confirmation") {
+                    ctx.recorder.confirm_record_start();
+                } else {
+                    ctx.recorder.cancel_record_start();
+                }
+            }
+        }
         // C# `ReplayCurrent()`: `Skip(SelectedItems[0].Index)` then play
         // that one command (`PlaybackModes.Current`).
         UiRequest::StepPlayback => {
@@ -2337,7 +2350,8 @@ pub fn service_playback_ui_request(req: UiRequest) {
                 .show();
         }
         UiRequest::RunOnUiThread(action) => action(),
-        UiRequest::StepPlayback => {}
+        // Recorder-only request — the launcher has no command list.
+        UiRequest::ConfirmRecordOverwrite | UiRequest::StepPlayback => {}
         UiRequest::ConfirmYesNo { text, reply } => {
             let _ = reply.send(
                 message_dialog()
@@ -2460,9 +2474,14 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
         MenuOutcome::Record(mode) => start_record(ctx, mode),
         MenuOutcome::ConfirmRecordOverwrite(mode) => {
             // C# "recording will overwrite your existing macro!" —
-            // Yes -> `begin_record_confirmed`, No -> stay idle.
+            // Yes -> `begin_record_confirmed`, No -> stay idle (the C#
+            // returns before `_commands.Clear()`, so a No keeps the doc).
             if confirm_yes_no_titled(RECORD_OVERWRITE_MESSAGE, "Confirmation") {
                 let next = ctx.state.borrow_mut().begin_record_confirmed(mode);
+                // The document was just cleared — re-sync so the
+                // recorder's collection is empty and `record_start`
+                // doesn't raise its own second overwrite prompt.
+                sync_recorder_collection(&ctx.state, &ctx.recorder);
                 handle_menu_outcome(ctx, next, _action);
             }
         }
