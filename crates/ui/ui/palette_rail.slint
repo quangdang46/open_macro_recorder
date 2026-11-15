@@ -34,8 +34,10 @@ export component PaletteRail inherits Rectangle {
     // toolStrip2 Size.Width=60 is a DESIGN-pixel value; MainForm is the
     // only form with AutoScaleDimensions 9x20. The live Wine reference
     // (892x698 window = 1476x1172 client) puts the rail/list boundary
-    // line at x40 -> a ~41px rail (60 * ~0.68 scale).
-    width: 41px;
+    // line at x40 -> a ~41px rail (60 * ~0.68 scale). When the rail is
+    // hidden the slot must collapse to 0 so the list Dock=Fill expands
+    // to the left edge like the C# toolStrip2.Visible=false path.
+    width: insert-toolbar-visible ? 41px : 0px;
     // height is set by the parent layout (rail fills the window height).
     // ToolStripProfessionalRenderer gradient on a vertical strip runs
     // left-to-right, darkening toward the list edge — measured on the
