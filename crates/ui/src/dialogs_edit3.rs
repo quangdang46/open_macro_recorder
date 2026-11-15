@@ -1915,6 +1915,9 @@ pub fn open_edit_find_image(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditFindImageForm_Load` sets no ActiveControl — WinForms focuses
+    // btnOk (first tab stop / AcceptButton).
+    form.invoke_focus_primary();
     Ok(())
 }
 

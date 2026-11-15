@@ -1519,6 +1519,9 @@ pub fn open_edit_wait_for_window(
         });
     }
     crate::dialog_shell::show_centered(&form)?;
+    // `EditWaitForWindowForm_Load` sets no ActiveControl — WinForms
+    // focuses btnOk (first tab stop / AcceptButton).
+    form.invoke_focus_primary();
     Ok(())
 }
 

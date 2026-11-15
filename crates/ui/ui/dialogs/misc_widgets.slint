@@ -35,19 +35,42 @@ export component WinSpinInt inherits Rectangle {
         }
     }
 
-    field := TextInput {
-        x: 3px;
-        y: 0px;
-        width: parent.width - 22px;
-        height: parent.height;
-        text <=> root.text;
-        enabled: root.enabled;
-        single-line: true;
-        font-size: 11px;
-        horizontal-alignment: left;
-        vertical-alignment: center;
-        selection-background-color: #3e89f3;
-        selection-foreground-color: #ffffff;
+    // WinForms NumericUpDown intercepts Up/Down in its WndProc — the
+    // arrows step the value even while the edit text is being edited.
+    // Same FocusScope wrapper as EditableCombo: capture runs before the
+    // dialog's DialogKeyScope, `focus-on-tab-navigation: false` keeps
+    // `field` the single tab stop.
+    kb-scope := FocusScope {
+        width: 100%;
+        height: 100%;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if (!root.enabled) { return reject; }
+            if (event.text == Key.UpArrow) {
+                root.value += 1;
+                return accept;
+            }
+            if (event.text == Key.DownArrow) {
+                root.value -= 1;
+                return accept;
+            }
+            reject
+        }
+
+        field := TextInput {
+            x: 3px;
+            y: 0px;
+            width: parent.width - 22px;
+            height: parent.height;
+            text <=> root.text;
+            enabled: root.enabled;
+            single-line: true;
+            font-size: 11px;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            selection-background-color: #3e89f3;
+            selection-foreground-color: #ffffff;
+        }
     }
 
     spin := Rectangle {
@@ -78,7 +101,12 @@ export component WinSpinInt inherits Rectangle {
             }
             up-touch := TouchArea {
                 enabled: root.enabled;
-                clicked => { root.value += 1; }
+                clicked => {
+                    root.value += 1;
+                    // WinForms focuses the NumericUpDown when its spinner
+                    // buttons are clicked — keeps arrows live too.
+                    field.focus();
+                }
             }
         }
         down := Rectangle {
@@ -97,7 +125,10 @@ export component WinSpinInt inherits Rectangle {
             }
             down-touch := TouchArea {
                 enabled: root.enabled;
-                clicked => { root.value -= 1; }
+                clicked => {
+                    root.value -= 1;
+                    field.focus();
+                }
             }
         }
     }
@@ -112,6 +143,12 @@ export component WinSpinInt inherits Rectangle {
     /// the whole contents of a NumericUpDown on open.
     public function select-all-input() {
         field.select-all();
+    }
+
+    // WinForms draws the dotted focus rectangle around the whole
+    // NumericUpDown (edit + spinner) when the control is focused.
+    fr := WinFocusRect {
+        visible: field.has-focus || kb-scope.has-focus;
     }
 }
 

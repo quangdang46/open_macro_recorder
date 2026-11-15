@@ -138,9 +138,10 @@ export component EditDelayForm inherits EditDialogBase {
         x: 128px;
         y: 279px;
         text: "Add random milliseconds between 0 and:";
-        // C# lblRandomizeMilliseconds.Enabled=false greys nothing — a
-        // WinForms Label has no disabled visual state (stays black).
-        color: #000000;
+        // C# cbRandomize_CheckedChanged sets lblRandomizeMilliseconds
+        // .Enabled = cbRandomize.Checked — a disabled WinForms Label
+        // renders GrayText.
+        color: root.rand-enabled ? #000000 : #6d6d6d;
     }
     rand-ms-edit := WinSpinInt {
         x: 334px;

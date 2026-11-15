@@ -225,6 +225,13 @@ export component EditFindImageForm inherits EditDialogBase {
     }
     } // dlg-keys
 
+    /// `EditFindImageForm_Load` sets no `ActiveControl` — WinForms
+    /// focuses the first tab stop, `btnOk` (AcceptButton, TabIndex 0).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        root.focus-ok-button();
+    }
+
     /// C# `SaveCommand` validation rejections call `Control.Focus()`
     /// on the offending field (plain focus, no SelectAll) — `focus-field`
     /// maps the reject key to that control.
