@@ -54,12 +54,13 @@
 //! - `ComboBox.Sorted = true` is approximated by the case-insensitive
 //!   sort inside `dialogs_edit1::window_titles_for_dialog` /
 //!   `process_names_for_dialog`.
-//! - `EditMoveWndForm.btnGetWndPos` needs `WinApi.GetHWndByCaption` +
-//!   `GetWindowState` + `GetWndPosition`, which have no `PlatformHost`
-//!   equivalent yet — [`MoveWndDraft::apply_window_probe`] applies the
-//!   result data-side; the shell wires the host query when it lands.
-//!   The dynamic `Get current size from "<45 chars>"` button label is
-//!   [`move_wnd_get_size_text`].
+//! - `EditMoveWndForm.btnGetWndPos` resolves the caption through
+//!   `PlatformHost::window_info_by_title` (`WinApi.GetHWndByCaption` +
+//!   `GetWindowState` + `GetWndPosition`); [`MoveWndDraft::
+//!   apply_window_probe`] applies the result data-side. The dynamic
+//!   `Get current size from "<45 chars>"` button label is
+//!   [`move_wnd_get_size_text`], rebuilt on `title-picked` (the C#
+//!   `cmbWindows_SelectedIndexChanged`).
 //! - `EditDialogBase`'s `ok`/`cancel`/`test`/`help` callbacks are NOT
 //!   re-exported on the child component handles (Slint `inherits`), same
 //!   as documented in `dialogs_edit3` — the `.slint` files need the
@@ -213,6 +214,11 @@ pub fn move_wnd_get_size_text(title: &str) -> String {
     let head: String = title.chars().take(45).collect();
     format!("Get current size from \"{head}\"")
 }
+
+/// `btnGetWndPos` designer text — kept when `WindowCaption` matches no
+/// combo item, because `ComboBox.Text = <non-match>` leaves
+/// `SelectedIndex = -1` and never fires `SelectedIndexChanged`.
+const MOVE_WND_GET_SIZE_DEFAULT: &str = "Get current size from ";
 
 // ===========================================================================
 // NumericUpDown read-back (free-text port)
@@ -863,12 +869,9 @@ impl MoveWndDraft {
         form.set_y_text(self.y_text.as_str().into());
         form.set_width_text(self.width_text.as_str().into());
         form.set_height_text(self.height_text.as_str().into());
-        // `btnGetWndPos` caption follows the combo text (Left 45).
-        form.set_get_size_text(
-            move_wnd_get_size_text(&self.window_title_text)
-                .as_str()
-                .into(),
-        );
+        // `btnGetWndPos` caption is NOT touched here: C# rebuilds it only
+        // in `cmbWindows_SelectedIndexChanged` — `open_edit_move_wnd`
+        // sets the initial value and `title-picked` keeps it live.
     }
 }
 
@@ -1311,9 +1314,9 @@ pub struct Edit2DialogHooks {
     /// it untouched (picker cancelled).
     pub pick_file: Option<Rc<dyn Fn(BrowseTarget) -> Option<String>>>,
     /// `EditMoveWndForm.btnGetWndPos` — resolves the window caption to
-    /// its state + rect (the C# `WinApi.GetHWndByCaption` +
-    /// `GetWindowState` + `GetWndPosition` chain, which has no
-    /// `PlatformHost` equivalent yet). `None` leaves the fields alone.
+    /// its state + rect via `PlatformHost::window_info_by_title`
+    /// (`WinApi.GetHWndByCaption` + `GetWindowState` +
+    /// `GetWndPosition`). `None` leaves the fields alone.
     pub window_probe: Option<Rc<WindowProbeHook>>,
     /// See [`EditDialogHooks::mark_dirty`] — same `WasChanged`-before-
     /// validation quirk, forwarded through [`Self::as_edit1_hooks`].
@@ -1616,13 +1619,41 @@ pub fn open_edit_move_wnd(
     };
     let form = EditMoveWndForm::new()?;
     draft.apply_to_form(&form);
-    form.set_window_titles(string_model(window_titles_for_dialog(&**host)));
+    let titles = window_titles_for_dialog(&**host);
+    // `EditMoveWndForm_Load`: `cmbWindows.Text = WindowCaption` sets
+    // `SelectedIndex` — and fires the `btnGetWndPos` caption rebuild —
+    // ONLY when the caption exactly matches a listed window (WinForms
+    // `ComboBox.Text` matching is case-insensitive). A non-match keeps
+    // the designer text.
+    let matched = titles
+        .iter()
+        .any(|t| t.to_lowercase() == draft.window_title_text.to_lowercase());
+    form.set_get_size_text(
+        (if matched {
+            move_wnd_get_size_text(&draft.window_title_text)
+        } else {
+            MOVE_WND_GET_SIZE_DEFAULT.to_string()
+        })
+        .as_str()
+        .into(),
+    );
+    form.set_window_titles(string_model(titles));
     {
         let weak = form.as_weak();
         let host = host.clone();
         form.on_refresh_list(move || {
             if let Some(f) = weak.upgrade() {
                 f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+            }
+        });
+    }
+    {
+        // `cmbWindows_SelectedIndexChanged` — dropdown pick (mouse or
+        // Enter) rebuilds the `btnGetWndPos` caption from the item text.
+        let weak = form.as_weak();
+        form.on_title_picked(move |title| {
+            if let Some(f) = weak.upgrade() {
+                f.set_get_size_text(move_wnd_get_size_text(title.as_str()).as_str().into());
             }
         });
     }

@@ -6,12 +6,12 @@
 use regex::Regex;
 
 use windows::core::{BOOL, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetDesktopWindow, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, GWLP_HWNDPARENT, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SW_SHOWNORMAL,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, GWLP_HWNDPARENT, SWP_SHOWWINDOW,
+    SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL,
 };
 
 use crate::command::like;
@@ -307,5 +307,33 @@ pub fn set_window_rect_by_title(title: &str, treat_as_regex: bool, state: i32, r
                 SWP_SHOWWINDOW,
             );
         }
+    }
+}
+
+/// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition` —
+/// `EditMoveWndForm.btnGetWndPos`. The button hardcodes
+/// `treatAsRegex: false`, so the non-regex matcher applies.
+/// `GetWindowState` maps `GetWindowPlacement.showCmd` 2->Minimized,
+/// 3->Maximized, else Normal — `IsIconic`/`IsZoomed` report the same
+/// states in the stored `MoveWindowCommand.state` codes (0/1/2).
+/// `GetWndPosition` is `GetWindowRect` as (left, top, right, bottom)
+/// edges. `None` when no window matches or the rect query fails.
+pub fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
+    let hwnd = find_window_by_title(caption, false)?;
+    // SAFETY: `hwnd` is a live top-level window from EnumWindows; all
+    // three queries are plain Win32 reads.
+    unsafe {
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return None;
+        }
+        let state = if IsIconic(hwnd).as_bool() {
+            1
+        } else if IsZoomed(hwnd).as_bool() {
+            2
+        } else {
+            0
+        };
+        Some((state, Rect::new(rc.left, rc.top, rc.right, rc.bottom)))
     }
 }

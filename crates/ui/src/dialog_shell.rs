@@ -35,9 +35,10 @@
 //! - Playback `UiRequest::ConfirmYesNo` uses the same rfd Yes/No dialog;
 //!   `PromptString`/`PromptInt` show the non-blocking
 //!   `PromptForm` and answer the worker's channel on OK/cancel.
-//! - `EditMoveWndForm.btnGetWndPos` has no `PlatformHost` GetSize
-//!   equivalent, so `Edit2DialogHooks::window_probe` stays `None` (the
-//!   button is a no-op until the engine grows a window-rect query).
+//! - `EditMoveWndForm.btnGetWndPos` resolves the caption through
+//!   `PlatformHost::window_info_by_title` (`WinApi.GetHWndByCaption` +
+//!   `GetWindowState` + `GetWndPosition`); platforms without a window
+//!   query leave the button a no-op.
 //! - `EditRasForm`'s connection list is Windows-only
 //!   (`RASHelper.GetRASConnectionsFromFile`); `ras_values` is empty.
 //! - `help.check-updates` has no updater backend (`is_new_version_available`
@@ -589,13 +590,20 @@ fn edit1_hooks(ctx: &ShellCtx) -> EditDialogHooks {
     }
 }
 
-/// Batch-2 hooks: notify + the browse file picker. `window_probe` stays
-/// `None` — no `PlatformHost` window-rect query exists yet.
-fn edit2_hooks(ctx: &ShellCtx) -> Edit2DialogHooks {
+/// Batch-2 hooks: notify + the browse file picker + the MOVE WINDOW
+/// get-size probe (`PlatformHost::window_info_by_title` —
+/// `WinApi.GetHWndByCaption`/`GetWindowState`/`GetWndPosition`).
+fn edit2_hooks(ctx: &ShellCtx, host: &Arc<dyn eng::PlatformHost>) -> Edit2DialogHooks {
     Edit2DialogHooks {
         notify: Some(Rc::new(|req| notify_request(&req))),
         pick_file: Some(Rc::new(pick_browse_file)),
-        window_probe: None,
+        window_probe: Some(Rc::new({
+            let host = host.clone();
+            move |caption| {
+                host.window_info_by_title(caption)
+                    .map(|(state, rect)| dialogs_edit2::move_wnd_probe(state, rect))
+            }
+        })),
         mark_dirty: Some(dirty_mark(ctx)),
     }
 }
@@ -842,7 +850,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
     };
     let host = ctx.recorder.host().clone();
     let hooks1 = edit1_hooks(ctx);
-    let hooks2 = edit2_hooks(ctx);
+    let hooks2 = edit2_hooks(ctx, &host);
     let closed = closed_cb(ctx);
     let notify = hooks2.notify.clone();
 

@@ -275,6 +275,10 @@ impl PlatformHost for WindowsHost {
     ) {
         window::set_window_rect_by_title(title, treat_as_regex, state, rect);
     }
+    /// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition`.
+    fn window_info_by_title(&self, caption: &str) -> Option<(i32, Rect)> {
+        window::window_info_by_title(caption)
+    }
 
     // ---- processes ----
 

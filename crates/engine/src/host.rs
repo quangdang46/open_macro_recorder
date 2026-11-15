@@ -138,6 +138,18 @@ pub trait PlatformHost: Send + Sync {
         _rect: Option<Rect>,
     ) {
     }
+    /// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition` —
+    /// the `EditMoveWndForm.btnGetWndPos` probe. `caption` uses the
+    /// button's hardcoded non-regex match (OrdinalIgnoreCase equality or
+    /// `Like` wildcard — NOT the dialog's TreatAsRegex checkbox).
+    /// Returns `(state, rect)` with `state` in the stored
+    /// `MoveWindowCommand.state` codes (0 normal, 1 minimized,
+    /// 2 maximized); `rect` is the window bounds and is only applied
+    /// for the normal state, like the C# early returns.
+    /// `None` = no matching window.
+    fn window_info_by_title(&self, _caption: &str) -> Option<(i32, Rect)> {
+        None
+    }
 
     // ---- processes ----
     fn process_exists(&self, _name: &str, _treat_as_regex: bool) -> bool {

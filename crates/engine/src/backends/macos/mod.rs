@@ -460,6 +460,12 @@ impl PlatformHost for MacosHost {
         ));
     }
 
+    /// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition`
+    /// (`EditMoveWndForm.btnGetWndPos`).
+    fn window_info_by_title(&self, caption: &str) -> Option<(i32, Rect)> {
+        window_info_by_title(caption)
+    }
+
     // ---- processes ----
 
     /// `IfProcessExistsCommand.FindProcessByName` — libproc enumeration +
@@ -564,6 +570,58 @@ fn find_window(title: &str, treat_as_regex: bool) -> Option<window_list::WindowE
     window_list::onscreen_windows()
         .into_iter()
         .find(|w| !w.name.is_empty() && window_title_matches(title, &w.name, treat_as_regex))
+}
+
+/// `WinApi.GetHWndByCaption` (the button's hardcoded non-regex arm:
+/// `Equals(OrdinalIgnoreCase) || Like`) + `GetWindowState` +
+/// `GetWndPosition`. Only layer-0 named windows are candidates — the
+/// top-level desktop windows `EnumDesktopWindows` enumerates, and the
+/// same set the title combo lists. Minimized windows are absent from
+/// the on-screen `CGWindowList`, so they can't be probed here even
+/// though `EnumDesktopWindows` sees iconic windows (documented gap).
+fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
+    let w = window_list::onscreen_windows().into_iter().find(|w| {
+        w.layer == 0 && !w.name.is_empty() && window_title_matches(caption, &w.name, false)
+    })?;
+    Some((window_ax_state(&w), w.bounds_rect()))
+}
+
+/// `WinApi.GetWindowState` on macOS — System Events exposes
+/// `AXMinimized`/`AXFullScreen`, mapped onto the stored
+/// `MoveWindowCommand.state` codes (1 minimized, 2 maximized).
+/// Any query failure reports Normal (0), the C# `switch` default.
+fn window_ax_state(w: &window_list::WindowEntry) -> i32 {
+    if w.owner.is_empty() || w.name.is_empty() {
+        return 0;
+    }
+    let script = format!(
+        "tell application \"System Events\" to tell (first process whose name is {}) \
+         to tell window {} to get {{value of attribute \"AXMinimized\", \
+         value of attribute \"AXFullScreen\"}}",
+        quote(&w.owner),
+        quote(&w.name),
+    );
+    let Ok(out) = Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.split(',');
+    let minimized = parts.next().is_some_and(|p| p.trim() == "true");
+    let fullscreen = parts.next().is_some_and(|p| p.trim() == "true");
+    if minimized {
+        1
+    } else if fullscreen {
+        2
+    } else {
+        0
+    }
 }
 
 // ------------------------------------------------------------ osascript ---
