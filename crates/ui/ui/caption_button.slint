@@ -1,5 +1,5 @@
-// Win11 dark caption button — 46x32, glyph primitives, hover lighter
-// dark (#3a3a3a), close hover Windows red (#C42B1C — Win11 dark red).
+// Win11 light caption button — 46x32, glyph primitives, hover light
+// gray (#e5e5e5), close hover Windows red (#C42B1C — Win11 red).
 // `kind`: 0=min 1=max 2=restore 3=close.
 export component CaptionButton inherits Rectangle {
 
@@ -9,15 +9,15 @@ export component CaptionButton inherits Rectangle {
     width: 46px;
     height: 32px;
     background: btn.has-hover
-        ? (kind == 3 ? #c42b1c : #3a3a3a)
+        ? (kind == 3 ? #c42b1c : #e5e5e5)
         : #00000000;
 
     btn := TouchArea {
         clicked => { root.clicked(); }
     }
 
-    // glyph color: white on red close-hover, else light caption ink.
-    property <color> glyph-color: (kind == 3 && btn.has-hover) ? #ffffff : #f0f0f0;
+    // glyph color: white on red close-hover, else dark caption ink.
+    property <color> glyph-color: (kind == 3 && btn.has-hover) ? #ffffff : #1b1b1b;
 
     // minimize — 10x2 centered line
     if (kind == 0) : Rectangle {
@@ -42,7 +42,7 @@ export component CaptionButton inherits Rectangle {
         y: (parent.height - self.height) / 2 - 2px;
         border-width: 1.5px;
         border-color: root.glyph-color;
-        background: #212528;
+        background: #ffffff;
     }
     if (kind == 2) : Rectangle {
         width: 8px; height: 8px;

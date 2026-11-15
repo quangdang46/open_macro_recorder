@@ -25,7 +25,7 @@ import { CaptionButton } from "caption_button.slint";
 
 export component MainWindow inherits Window {
     // Windows-style custom chrome: the original is a WinForms app, so on
-    // macOS we draw the Win11-dark caption ourselves instead of showing
+    // macOS we draw the Win11-light caption ourselves instead of showing
     // traffic lights. `no-frame` drops the native frame; Slint's
     // WindowMoveArea + resize-border-width restore drag/resize, and
     // `native_frame_extra` already measures ~0 for borderless windows.
@@ -656,15 +656,22 @@ export component MainWindow inherits Window {
             spacing: 0px;
 
 
-            // ---------------- custom caption (Win11 dark style) --
-            // no-frame window: dark active caption (#212528, matching the
-            // Wine/Win11 reference), LEFT-aligned title, 46px min/max/close
-            // buttons, red close-hover. WindowMoveArea wraps the
-            // draggable region; its children stay clickable.
+            // ---------------- custom caption (Win11 light style) --
+            // no-frame window: light active caption (#ffffff, matching the
+            // standard Windows 10/11 light titlebar real OpenMacroRecorder uses),
+            // LEFT-aligned dark title, 46px min/max/close buttons, red
+            // close-hover. WindowMoveArea wraps the draggable region;
+            // its children stay clickable.
             caption := Rectangle {
                 height: 32px;
-                // Win11 dark-mode caption — reference renders #212528.
-                background: #212528;
+                // Win11 light-mode caption — white titlebar.
+                background: #ffffff;
+                // hairline bottom edge separating caption from menubar
+                caption-edge := Rectangle {
+                    x: 0px; y: parent.height - 1px;
+                    width: 100%; height: 1px;
+                    background: #e5e5e5;
+                }
 
                 caption-drag := WindowMoveArea {
                     caption-icon := Image {
@@ -676,7 +683,7 @@ export component MainWindow inherits Window {
                     }
                     caption-label := Text {
                         text: root.window-caption-text;
-                        color: #f0f0f0;
+                        color: #1b1b1b;
                         font-size: 12px;
                         x: 36px;
                         y: 0px;

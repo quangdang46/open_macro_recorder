@@ -32,8 +32,14 @@ export component DialogCaption inherits Rectangle {
 
     height: 32px;
     width: 100%;
-    // Win11 dark-mode caption — reference renders #212528 (RGB 33,37,40).
-    background: #212528;
+    // Win11 light-mode caption — white titlebar, dark title text.
+    background: #ffffff;
+    // hairline bottom edge separating caption from dialog body
+    caption-edge := Rectangle {
+        x: 0px; y: parent.height - 1px;
+        width: 100%; height: 1px;
+        background: #e5e5e5;
+    }
 
     cap-drag := WindowMoveArea {
         width: 100%;
@@ -47,7 +53,7 @@ export component DialogCaption inherits Rectangle {
         }
         cap-title := Text {
             text: root.title-text;
-            color: #f0f0f0;
+            color: #1b1b1b;
             font-size: 12px;
             x: root.show-icon ? 34px : 12px;
             y: 0px;
