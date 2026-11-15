@@ -220,13 +220,10 @@ pub fn move_wnd_get_size_text(title: &str) -> String {
 
 /// Parse a NumericUpDown-equivalent field: decimals allowed (the C#
 /// `(int)` casts truncate toward zero), unparseable -> `InvalidNumber`.
+/// Uses the shared `decimal.Parse`-style parser — raw `f64::parse`
+/// wrongly accepted `1e3`/`NaN`/`inf` that NumericUpDown rejects.
 fn parse_num(text: &str, field: &'static str) -> Result<f64, DialogReject> {
-    let t = text.trim();
-    if t.is_empty() {
-        return Err(DialogReject::InvalidNumber(field));
-    }
-    t.parse::<f64>()
-        .map_err(|_| DialogReject::InvalidNumber(field))
+    crate::dialogs_edit1::parse_updown_decimal(text).ok_or(DialogReject::InvalidNumber(field))
 }
 
 /// `numX.Value` semantics: truncate to integer, clamp to the control's

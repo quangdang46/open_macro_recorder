@@ -716,10 +716,19 @@ pub fn parse_numeric(s: &str) -> Option<f64> {
         "nan" => return Some(f64::NAN),
         "infinity" | "+infinity" => return Some(f64::INFINITY),
         "-infinity" => return Some(f64::NEG_INFINITY),
+        // `f64::parse` accepts "inf"/"+inf"/"-inf"; .NET's Float style
+        // only accepts the "Infinity" literal — reject the short forms.
+        "inf" | "+inf" | "-inf" => return None,
         _ => {}
     }
     // `,` is the en-US group separator; .NET accepts it loosely, so strip
-    // all occurrences before the float parse.
+    // all occurrences before the float parse. A `.` BEFORE a `,`
+    // ("1.234,5") is invalid under every culture — the old
+    // strip-everything produced 1.2345, wrong on both en-US (reject) and
+    // de-DE (1234.5).
+    if t.find('.').is_some_and(|d| t[d..].contains(',')) {
+        return None;
+    }
     let cleaned: String = t.chars().filter(|&c| c != ',').collect();
     cleaned.parse::<f64>().ok()
 }
@@ -905,6 +914,13 @@ mod tests {
         assert!(is_numeric("1e3"));
         assert!(!is_numeric("abc"));
         assert_eq!(parse_numeric("1,000"), Some(1000.0));
+        // f64::parse-only literals .NET rejects; mixed separators are
+        // invalid under every culture (was 1.2345 before the guard).
+        assert!(!is_numeric("inf"));
+        assert!(!is_numeric("-inf"));
+        assert!(!is_numeric("1.234,5"));
+        assert!(is_numeric("Infinity"));
+        assert_eq!(parse_numeric("1,234.5"), Some(1234.5));
     }
 
     #[test]

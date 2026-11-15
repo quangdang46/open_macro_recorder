@@ -152,10 +152,15 @@ pub fn rgb_swatch(text: &str) -> Option<slint::Color> {
 // ---------------------------------------------------------------------------
 
 /// NumericUpDown.Value semantics: the control only holds decimals inside
-/// `[min, max]`. Free text that doesn't parse falls back to 0 before the
-/// clamp (DIVERGENCE — see module docs).
+/// `[min, max]`. Free text parses like `decimal.Parse` (fraction
+/// truncates, `,` group separators) and unparseable input falls back to
+/// 0 before the clamp — C# reverts to the previous value instead
+/// (DIVERGENCE — see module docs).
 fn updown_value(text: &str, min: i32, max: i32) -> i32 {
-    text.trim().parse::<i32>().unwrap_or(0).clamp(min, max)
+    crate::dialogs_edit1::parse_updown_decimal(text)
+        .unwrap_or(0.0)
+        .trunc()
+        .clamp(min as f64, max as f64) as i32
 }
 
 /// The rect NumericUpDowns (`tbTop`/`tbLeft`/`tbBottom`/`tbRight`) all use

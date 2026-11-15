@@ -209,15 +209,37 @@ pub struct EditDialogHooks {
     pub mark_dirty: Option<Rc<dyn Fn()>>,
 }
 
-/// WinForms NumericUpDown can never hold invalid text; the free-text
-/// port parses on commit. `Ok` is clamped to the control's
-/// Minimum/Maximum, `Err` keeps the dialog open.
-fn parse_num(text: &str) -> Option<i64> {
+/// WinForms `NumericUpDown` text parse (en-US assumption, like the rest
+/// of the port): optional sign, digits, `,` group separators before the
+/// `.` decimal point. Rejects exponent/`NaN`/`inf` — `decimal.Parse`
+/// (`NumberStyles.Number`) takes none of those, unlike `f64::parse`.
+pub(crate) fn parse_updown_decimal(text: &str) -> Option<f64> {
     let t = text.trim();
-    if t.is_empty() {
+    if t.is_empty()
+        || !t
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | ','))
+    {
         return None;
     }
-    t.parse::<i64>().ok()
+    // en-US: group separators may precede the decimal point only —
+    // "1,234.5" ok, "1.234,5" invalid (same rule as `parse_numeric`).
+    if t.find('.').is_some_and(|d| t[d..].contains(',')) {
+        return None;
+    }
+    t.chars()
+        .filter(|&c| c != ',')
+        .collect::<String>()
+        .parse::<f64>()
+        .ok()
+}
+
+/// WinForms NumericUpDown can never hold invalid text; the free-text
+/// port parses on commit. `Ok` is clamped to the control's
+/// Minimum/Maximum, `Err` keeps the dialog open. The C# reads
+/// `(int)numX.Value` — decimal input truncates toward zero.
+fn parse_num(text: &str) -> Option<i64> {
+    parse_updown_decimal(text).map(|v| v.trunc() as i64)
 }
 
 fn parse_clamped(text: &str, min: i64, max: i64, field: &'static str) -> Result<i64, DialogReject> {
