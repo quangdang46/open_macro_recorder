@@ -25,8 +25,8 @@ import { CaptionButton } from "caption_button.slint";
 
 export component MainWindow inherits Window {
     // Windows-style custom chrome: the original is a WinForms app, so on
-    // macOS we draw the Win11-light caption ourselves instead of showing
-    // traffic lights. `no-frame` drops the native frame; Slint's
+    // macOS we draw the Win7-Aero light-blue caption ourselves instead of
+    // showing traffic lights. `no-frame` drops the native frame; Slint's
     // WindowMoveArea + resize-border-width restore drag/resize, and
     // `native_frame_extra` already measures ~0 for borderless windows.
     no-frame: true;
@@ -656,22 +656,18 @@ export component MainWindow inherits Window {
             spacing: 0px;
 
 
-            // ---------------- custom caption (Win11 light style) --
-            // no-frame window: light active caption (#ffffff, matching the
-            // standard Windows 10/11 light titlebar real OpenMacroRecorder uses),
-            // LEFT-aligned dark title, 46px min/max/close buttons, red
+            // ---------------- custom caption (Win7-Aero light blue) --
+            // no-frame window: the real OpenMacroRecorder references
+            // (reference_OpenMacroRecorder_com_macro*.png) show the classic light-blue
+            // Aero caption — a vertical gradient ~(157,182,207) top to
+            // ~(189,210,232) bottom, dark title text, icon left, min/max/
+            // close right. LEFT-aligned dark title, 46px buttons, red
             // close-hover. WindowMoveArea wraps the draggable region;
             // its children stay clickable.
             caption := Rectangle {
                 height: 32px;
-                // Win11 light-mode caption — white titlebar.
-                background: #ffffff;
-                // hairline bottom edge separating caption from menubar
-                caption-edge := Rectangle {
-                    x: 0px; y: parent.height - 1px;
-                    width: 100%; height: 1px;
-                    background: #e5e5e5;
-                }
+                background: @linear-gradient(180deg,
+                    #9db6cf 0%, #a4bcd4 25%, #abc2da 50%, #b5cae2 75%, #bdd2e8 100%);
 
                 caption-drag := WindowMoveArea {
                     caption-icon := Image {
