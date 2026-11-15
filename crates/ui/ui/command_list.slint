@@ -251,16 +251,16 @@ export component CommandList inherits Rectangle {
             // 16px per level right of the list edge while text moves with it;
             // subitems keep their column positions.
             Image {
-                x: row.indent * 16px + 4px;
+                x: row.indent * 16px + 3px;
                 y: (parent.height - 16px) / 2;
                 width: 16px;
                 height: 16px;
                 source: row.icon;
             }
             Text {
-                x: row.indent * 16px + 24px;
+                x: row.indent * 16px + 22px;
                 y: (parent.height - 12px) / 2;
-                width: max(root.col-w - row.indent * 16px - 28px, 0px);
+                width: max(root.col-w - row.indent * 16px - 26px, 0px);
                 text: row.name;
                 color: row.selected && fs.has-focus ? white : row.color;
                 font-size: 11px;
