@@ -314,35 +314,16 @@ export component SettingsForm inherits DialogWindow {
             width: 331px;
             height: 215px;
             title: "Mouse recording";
+            enabled: root.enable-mouse-rec;
 
-            // WinForms Tab order inside grpMouse: cbRecordMouseRelativeCoords
-            // (TI 9) precedes the radio buttons (TI 10/11) and cbInvertedMouse
-            // (TI 12); grpAdvanced itself is TI 13, so its children
-            // (cbRecordOffsets TI 11, lnkSmartRec TI 12, scoped inside the
-            // group) tab last. Slint tabs in declaration order, so the
-            // "Advanced" box is declared first holding only the
-            // relative-coords check box; the offsets check box and the link
-            // are declared as grpMouse siblings below (coords translated by
-            // the group's 35,114 offset) — they still paint inside the box.
-
-            // grpAdvanced "Advanced" (35,114,254x95).
-            GroupBoxPanel {
-                x: 35px;
-                y: 114px;
-                width: 254px;
-                height: 95px;
-                title: "Advanced";
-
-                WinCheckBox {
-                    x: 9px;
-                    y: 19px;
-                    width: 229px;
-                    height: 30px;
-                    text: "Record window-relative mouse coordinates\n(\"SMART-Rec\")";
-                    checked <=> root.record-mouse-relative-coords;
-                    enabled: root.enable-mouse-rec;
-                }
-            }
+            // WinForms Tab order inside grpMouse follows each control's
+            // TabIndex within its OWN container: grpMouse children are
+            // rbNoRecMouse (TI 10), rbRecMouse (TI 11), cbInvertedMouse
+            // (TI 12), grpAdvanced (TI 13) — the radio pair collapses to
+            // one stop — and only then does focus dive into grpAdvanced,
+            // whose children tab as cbRecordMouseRelativeCoords (TI 9),
+            // cbRecordOffsets (TI 11), lnkSmartRec (TI 12). Slint tabs in
+            // declaration order, so grpAdvanced is declared LAST.
 
             // rbNoRecMouse (42,19,~219x30) / rbRecMouse (42,55,~221x30),
             // 2-line captions; record-mouse-moves == rbRecMouse.Checked.
@@ -355,6 +336,7 @@ export component SettingsForm inherits DialogWindow {
                 height: 30px;
                 text: "Record mouse clicks only (recommended\nto record fast resource-intensive scripts)";
                 checked: !root.record-mouse-moves;
+                tab-stop: !root.record-mouse-moves;
                 enabled: root.enable-mouse-rec;
                 clicked => { root.record-mouse-moves = false; }
             }
@@ -365,6 +347,7 @@ export component SettingsForm inherits DialogWindow {
                 height: 30px;
                 text: "Record mouse movement also\n(recommended for tutorials, presentations)";
                 checked: root.record-mouse-moves;
+                tab-stop: root.record-mouse-moves;
                 enabled: root.enable-mouse-rec;
                 clicked => { root.record-mouse-moves = true; }
             }
@@ -377,26 +360,41 @@ export component SettingsForm inherits DialogWindow {
                 enabled: root.enable-mouse-rec;
             }
 
-            // grpAdvanced's remaining designer children, re-declared in
-            // grpMouse space (designer coords + 35,114) so their tab order
-            // lands after cbInvertedMouse. They paint above the group box
-            // because they are declared later.
-            WinCheckBox {
-                x: 44px;
-                y: 169px;
-                width: 229px;
-                height: 30px;
-                text: "Record offsets to previous mouse positions\ninstead of recording coordinates";
-                checked <=> root.record-mouse-offsets;
+            // grpAdvanced "Advanced" (35,114,254x95) — TI 13, tabs last.
+            GroupBoxPanel {
+                x: 35px;
+                y: 114px;
+                width: 254px;
+                height: 95px;
+                title: "Advanced";
                 enabled: root.enable-mouse-rec;
-            }
-            WinLink {
-                x: 209px;
-                y: 146px;
-                width: 60px;
-                text: "more info...";
-                enabled: root.enable-mouse-rec;
-                clicked-link => { root.smart-rec-info(); }
+
+                WinCheckBox {
+                    x: 9px;
+                    y: 19px;
+                    width: 229px;
+                    height: 30px;
+                    text: "Record window-relative mouse coordinates\n(\"SMART-Rec\")";
+                    checked <=> root.record-mouse-relative-coords;
+                    enabled: root.enable-mouse-rec;
+                }
+                WinCheckBox {
+                    x: 9px;
+                    y: 55px;
+                    width: 229px;
+                    height: 30px;
+                    text: "Record offsets to previous mouse positions\ninstead of recording coordinates";
+                    checked <=> root.record-mouse-offsets;
+                    enabled: root.enable-mouse-rec;
+                }
+                WinLink {
+                    x: 174px;
+                    y: 32px;
+                    width: 60px;
+                    text: "more info...";
+                    enabled: root.enable-mouse-rec;
+                    clicked-link => { root.smart-rec-info(); }
+                }
             }
         }
     }

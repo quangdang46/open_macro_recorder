@@ -353,15 +353,16 @@ pub fn apply_settings_draft_to_form(draft: &SettingsDraft, form: &SettingsForm) 
     form.set_hk_step_by_step_vk(draft.step_by_step.vk);
     form.set_hk_step_by_step_mods(draft.step_by_step.mods_i32());
     // C# SettingsForm_Load order: `cbAutoPlayShellOpen.Checked` is set
-    // first and its CheckedChanged fires during Load — disabling
-    // autoplay clears+disables autoclose — then
-    // `cbAutoCloseShellOpen.Checked = Settings.AutoCloseShellOpen`
-    // restores the stored check. Net state after Load:
-    // `auto-close-enabled == auto_play_shell_open`,
-    // `auto-close-shell-open == settings.auto_close_shell_open`.
+    // first and its CheckedChanged fires during Load only when the stored
+    // value is true (designer default is false) — in that case the handler
+    // sets `cbAutoCloseShellOpen.Enabled = true` anyway. When autoplay is
+    // false the handler never fires, so `Enabled` keeps its designer
+    // default `true`. Either way `cbAutoCloseShellOpen` is ENABLED after
+    // Load regardless of `AutoPlayShellOpen`, while its Checked state is
+    // whatever `Settings.AutoCloseShellOpen` holds (line 132 runs last).
     // The slint `changed auto-play-shell-open` handler may already have
     // run while the draft was applied, so set the final value last.
-    form.set_auto_close_enabled(draft.auto_play_shell_open);
+    form.set_auto_close_enabled(true);
 }
 
 /// `SettingsForm_Load` + `btnOK_Click` in one: load `settings` into the

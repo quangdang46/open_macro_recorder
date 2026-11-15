@@ -250,6 +250,10 @@ export component WinRadioML inherits Rectangle {
     in property <bool> checked: false;
     in property <bool> enabled: true;
     in property <string> text: "";
+    /// WinForms treats a radio GROUP as one tab stop that lands on the
+    /// checked radio. Bind this to the same expression as `checked` so
+    /// exactly one radio per group stays in the Tab order.
+    in property <bool> tab-stop: true;
     height: 17px;
 
     circle := Rectangle {
@@ -273,14 +277,16 @@ export component WinRadioML inherits Rectangle {
         }
     }
 
-    // WinForms keyboard focus: Space selects like a click, Tab stops here,
+    // WinForms keyboard focus: Space selects like a click, Tab stops here
+    // only when this radio is its group's representative (`tab-stop`),
     // and the dotted focus rectangle shows while focused. NOTE: WinForms
-    // treats a radio GROUP as one tab stop; each WinRadioML is currently
-    // its own tab stop — group semantics are a per-dialog wiring gap.
+    // also moves the selection with arrow keys inside a focused group;
+    // that per-dialog wiring is still a gap.
     kb-scope := WinKeyScope {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
+        focus-on-tab-navigation: root.tab-stop;
         space-pressed => { root.clicked(); }
 
         lbl := Text {

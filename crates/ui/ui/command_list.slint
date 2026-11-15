@@ -22,7 +22,8 @@
 //     (Slint can't iterate a model to recompute multi-select itself.)
 //
 // Keyboard (FocusScope, like the WinForms listCommands_KeyPress):
-//   Enter -> activate(current-index)   (EditSelected)
+//   Enter -> activate(current-index)   (EditSelected — gated on
+//     has-selection like C# SelectedItems, not the focused row)
 //   Backspace -> delete-request        (DeleteSelected)
 //   Delete is intentionally NOT bound — WinForms KeyPress never sees it.
 //
@@ -60,6 +61,11 @@ export component CommandList inherits Rectangle {
     /// Index of the row that receives Enter/keyboard actions — the last
     /// clicked row (WinForms focused item). Rust may overwrite it.
     in-out property <int> current-index: -1;
+    /// C# `listCommands_KeyPress` gates Enter/Backspace on
+    /// `SelectedItems.Count != 0`, NOT on a focused row — Select All
+    /// leaves `current-index` at -1 yet Enter must still edit
+    /// `SelectedItems[0]`. Rust owns the selection, so it pushes this.
+    in property <bool> has-selection: false;
     /// WinForms `EnsureVisible`: Rust sets this to a row index after
     /// keyboard nav / type-ahead / Find / post-playback selection / bulk
     /// insert; the component scrolls it into view then resets to -1.
@@ -632,16 +638,12 @@ export component CommandList inherits Rectangle {
 
         KeyBinding {
             keys: @keys(Return);
-            enabled: !root.menu-modal
-                && root.current-index >= 0
-                && root.current-index < root.rows.length;
+            enabled: !root.menu-modal && root.has-selection;
             activated => { root.activate(root.current-index); }
         }
         KeyBinding {
             keys: @keys(Backspace);
-            enabled: !root.menu-modal
-                && root.current-index >= 0
-                && root.current-index < root.rows.length;
+            enabled: !root.menu-modal && root.has-selection;
             activated => { root.delete-request(); }
         }
         // Escape dismisses an open context menu (handled by MainWindow);

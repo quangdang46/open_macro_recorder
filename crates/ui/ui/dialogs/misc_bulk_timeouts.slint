@@ -70,6 +70,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         width: 277px;
         text: "Reset all delays in the selection to the value specified";
         checked: root.mode == 0;
+        tab-stop: root.mode == 0;
         clicked => { root.mode = 0; }
     }
     WinRadioML {
@@ -79,6 +80,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         height: 30px;
         text: "Make delays NOT LESS than the specified value\n(i.e. only lesser timeouts will be affected)";
         checked: root.mode == 1;
+        tab-stop: root.mode == 1;
         clicked => { root.mode = 1; }
     }
     WinRadioML {
@@ -88,6 +90,7 @@ export component BulkEditTimeoutsForm inherits DialogWindow {
         height: 30px;
         text: "Make delays NOT GREATER than the specified value\n(i.e. only greater timeouts will be affected)";
         checked: root.mode == 2;
+        tab-stop: root.mode == 2;
         clicked => { root.mode = 2; }
     }
 

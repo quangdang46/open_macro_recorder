@@ -1643,8 +1643,11 @@ impl AppState {
     // ---------- find / bulk ops / misc edit --------------------------------------
 
     /// `FindCommand` — searches the `.mcr` serialization case-insensitively
-    /// and selects the first matching command's row. Returns the selected
-    /// index (app should EnsureVisible).
+    /// and selects the first matching command's row. C# calls
+    /// `SelectNone()` + `Selected = true` + `EnsureVisible` only — it never
+    /// touches `FocusedItem`, so the focused row (`current`) and the
+    /// shift-select anchor survive unchanged. Returns the selected index
+    /// (app should EnsureVisible).
     pub fn find(&mut self, text: &str) -> Option<usize> {
         let all = self.collection.to_lines();
         let haystack = all.to_lowercase();
@@ -1657,14 +1660,15 @@ impl AppState {
             return None;
         }
         self.selection = vec![idx];
-        self.selection_anchor = Some(idx);
-        self.current = Some(idx);
         Some(idx)
     }
 
     /// `BulkEditDelays` apply step — the dialog already ran; `mode`/`value`
-    /// come from `BulkEditTimeoutsForm`. Sets delays on the selection,
-    /// marks dirty, clears the list view.
+    /// come from `BulkEditTimeoutsForm`. The C# handler only calls
+    /// `FormatListItem` per row: it never sets `WasChanged` and never
+    /// rebuilds the ListView, so the selection/focus survive and the
+    /// document is NOT marked dirty (closing afterwards skips the
+    /// "Changes are not saved!" prompt — verbatim quirk).
     pub fn bulk_set_delays(&mut self, mode: DelayResetMode, value: i32) {
         let sel = self.selection.clone();
         for i in sel {
@@ -1685,13 +1689,12 @@ impl AppState {
                 }
             }
         }
-        self.dirty = true;
-        self.clear_list_view_state();
     }
 
     /// `BulkEditCoordsViaPrompt` apply step — shifts mouse X or Y by
     /// `delta` on the selection (RelativeToCurrentMousePosition commands
-    /// are skipped inside `shift_coordinates`).
+    /// are skipped inside `shift_coordinates`). Same C# quirk as
+    /// [`Self::bulk_set_delays`]: no `WasChanged`, selection retained.
     pub fn bulk_shift_coords(&mut self, is_x: bool, delta: i32) {
         let sel = self.selection.clone();
         for i in sel {
@@ -1703,8 +1706,6 @@ impl AppState {
             };
             c.shift_coordinates(if is_x { delta } else { 0 }, if is_x { 0 } else { delta });
         }
-        self.dirty = true;
-        self.clear_list_view_state();
     }
 
     /// `CalcDuration` — total milliseconds of DELAY commands in the
@@ -3058,8 +3059,19 @@ mod tests {
             .filter_map(|c| c.lock().unwrap().delay_milliseconds())
             .collect();
         assert_eq!(delays, vec![100, 50]);
-        // bulk_set_delays cleared the list view (RefreshGrid) — re-select.
-        state.set_selection(&[0, 1, 2, 3]);
+        // C# bulk edits never set WasChanged and never rebuild the list —
+        // the selection survives and a clean document stays clean.
+        assert_eq!(state.selection(), &[0, 1, 2, 3]);
+        let mut clean = AppState::new();
+        for line in ["DELAY : 100", "DELAY : 5"] {
+            for cmd in mcr::parse_multiline(line).unwrap() {
+                clean.collection_mut().add(cmd);
+            }
+        }
+        clean.set_selection(&[0, 1]);
+        clean.bulk_set_delays(DelayResetMode::All, 50);
+        assert!(!clean.dirty());
+        assert_eq!(clean.selection(), &[0, 1]);
         state.bulk_shift_coords(true, 7);
         // Mouse row 2 shifted +7 X; row 3 is RelativeToCurrentMousePosition -> skipped.
         let mouse_x: Vec<i32> = state

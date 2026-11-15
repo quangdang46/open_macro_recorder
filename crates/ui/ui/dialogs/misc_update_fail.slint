@@ -67,6 +67,7 @@ export component UpdateFailForm inherits DialogWindow {
         width: 150px;
         text: "Check the upgrade pricing";
         checked: root.choice == 0;
+        tab-stop: root.choice == 0;
         clicked => { root.choice = 0; }
     }
     WinRadioML {
@@ -75,6 +76,7 @@ export component UpdateFailForm inherits DialogWindow {
         width: 172px;
         text: "Enter a new serial if you have it";
         checked: root.choice == 2;
+        tab-stop: root.choice == 2;
         clicked => { root.choice = 2; }
     }
     WinRadioML {
@@ -84,6 +86,7 @@ export component UpdateFailForm inherits DialogWindow {
         height: 43px;
         text: "Dismiss this message and stop checking for updates for some time.\nIt's fine, you can continue using this version.\nWe still love you and will continue providing technical support!";
         checked: root.choice == 1;
+        tab-stop: root.choice == 1;
         clicked => { root.choice = 1; }
     }
 

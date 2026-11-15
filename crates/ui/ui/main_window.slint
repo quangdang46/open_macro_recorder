@@ -416,6 +416,9 @@ export component MainWindow inherits Window {
     in property <[CommandRow]> command-rows;
     // Keyboard "cursor" — the row Enter/Backspace act on (last clicked row).
     in-out property <int> command-current-index: -1;
+    /// Mirrors `!selection.is_empty()` — C# gates listCommands Enter/
+    /// Backspace on SelectedItems, not the focused row.
+    in-out property <bool> command-has-selection: false;
     // WinForms EnsureVisible — Rust sets a row index to scroll into view.
     in-out property <int> command-scroll-request: -1;
     // Row click — parent recomputes selection via command_list::click_selection.
@@ -1052,6 +1055,7 @@ export component MainWindow inherits Window {
                         height: parent.height - 8px;
                         rows: root.command-rows;
                         current-index <=> root.command-current-index;
+                        has-selection: root.command-has-selection;
                         scroll-request <=> root.command-scroll-request;
                         // While ANY menu/popup owns the keyboard (menu
                         // strip dropdown, menu mode, or the right-click

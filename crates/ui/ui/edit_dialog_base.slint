@@ -23,6 +23,9 @@ import { DialogWindow } from "dialog_window.slint";
 /// placed in designer coords relative to the group box's top-left corner.
 export component GroupBoxPanel inherits Rectangle {
     in property <string> title: "";
+    /// WinForms `GroupBox.Enabled`: disabling keeps the frame/border
+    /// identical but draws the caption text in GrayText.
+    in property <bool> enabled: true;
     border-width: 1px;
     border-color: #a0a0a0;
     background: #f0f0f0;
@@ -38,7 +41,7 @@ export component GroupBoxPanel inherits Rectangle {
             x: 3px;
             y: 1px;
             text: root.title;
-            color: #000000;
+            color: root.enabled ? #000000 : #6d6d6d;
         }
     }
 

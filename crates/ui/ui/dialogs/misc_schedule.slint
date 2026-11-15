@@ -110,6 +110,7 @@ export component ScheduleForm inherits DialogWindow {
             width: 48px;
             text: "Daily";
             checked: root.frequency == 0;
+            tab-stop: root.frequency == 0;
             clicked => { root.frequency = 0; }
         }
         WinRadioML {
@@ -118,6 +119,7 @@ export component ScheduleForm inherits DialogWindow {
             width: 61px;
             text: "Weekly";
             checked: root.frequency == 1;
+            tab-stop: root.frequency == 1;
             clicked => { root.frequency = 1; }
         }
         WinRadioML {
@@ -126,6 +128,7 @@ export component ScheduleForm inherits DialogWindow {
             width: 62px;
             text: "Monthly";
             checked: root.frequency == 2;
+            tab-stop: root.frequency == 2;
             clicked => { root.frequency = 2; }
         }
         WinRadioML {
@@ -134,6 +137,7 @@ export component ScheduleForm inherits DialogWindow {
             width: 67px;
             text: "One time";
             checked: root.frequency == 3;
+            tab-stop: root.frequency == 3;
             clicked => { root.frequency = 3; }
         }
         WinRadioML {
@@ -142,6 +146,7 @@ export component ScheduleForm inherits DialogWindow {
             width: 52px;
             text: "Every";
             checked: root.frequency == 4;
+            tab-stop: root.frequency == 4;
             clicked => { root.frequency = 4; }
         }
         // hours NumericUpDown (62,110,36x20) max 23; "hr" (100,113);

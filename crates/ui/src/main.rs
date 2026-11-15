@@ -1505,6 +1505,7 @@ fn refresh_window(window: &ui::MainWindow, state: &AppState, rows_sync: &RefCell
     }
     sync.rows = rows;
     window.set_command_current_index(state.current_index().map(|i| i as i32).unwrap_or(-1));
+    window.set_command_has_selection(!state.selection().is_empty());
 }
 
 // ---------------------------------------------------------------------------
