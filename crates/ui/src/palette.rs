@@ -48,6 +48,13 @@ pub struct PaletteEntryRow {
     /// Dropdown popup width in px — estimated from the longest child
     /// label (WinForms auto-sizes `ToolStripDropDownMenu` to content).
     pub menu_width: i32,
+    /// Cumulative y-offset of this row's top edge within the rail column,
+    /// in px — assigned by [`palette_rows`] for the `VerticalStackWithOverflow`
+    /// fit test. Unused (0) for the clone/context-menu rows.
+    pub top_offset: i32,
+    /// Index into `view_insert_spec()` — lets an overflowed submenu map back
+    /// to `palette-open-index` for the shared `PalettePopup`.
+    pub spec_index: i32,
     pub children: Vec<PaletteChildRow>,
 }
 
@@ -125,14 +132,33 @@ fn entry_row(e: &PaletteEntry) -> PaletteEntryRow {
         action: e.action_id.unwrap_or_default().to_string(),
         menu_height: menu_height(e.children),
         menu_width: menu_width(e),
+        top_offset: 0,
+        spec_index: 0,
         children: e.children.iter().map(child_row).collect(),
+    }
+}
+
+fn row_height(kind: i32) -> i32 {
+    if kind == KIND_SEPARATOR {
+        RAIL_SEPARATOR_HEIGHT
+    } else {
+        RAIL_ROW_HEIGHT
     }
 }
 
 /// Rows for the palette rail — `GetViewInsertSpec` (the rail shows the full
 /// spec, including Image commands / Run C# code / Pause-Break).
 pub fn palette_rows() -> Vec<PaletteEntryRow> {
-    view_insert_spec().iter().map(entry_row).collect()
+    let mut rows: Vec<PaletteEntryRow> = view_insert_spec().iter().map(entry_row).collect();
+    // Cumulative top offsets for the rail's overflow fit test — mirrors the
+    // y each row would occupy in the unclipped Flow/VerticalStack column.
+    let mut y = 0;
+    for (i, r) in rows.iter_mut().enumerate() {
+        r.top_offset = y;
+        r.spec_index = i as i32;
+        y += row_height(r.kind);
+    }
+    rows
 }
 
 /// Rows for the Edit > Insert clone / context menu (`GetCloneInsertSpec`).
@@ -176,39 +202,101 @@ fn rail_icon_path(icon_name: &str) -> PathBuf {
     }
 }
 
+fn row_to_slint(r: &PaletteEntryRow) -> crate::PaletteEntry {
+    crate::PaletteEntry {
+        kind: r.kind,
+        label: r.label.as_str().into(),
+        icon: if r.icon_name.is_empty() {
+            slint::Image::default()
+        } else {
+            slint::Image::load_from_path(&rail_icon_path(&r.icon_name)).unwrap_or_default()
+        },
+        tip: r.tip.as_str().into(),
+        action: r.action.as_str().into(),
+        menu_height: r.menu_height,
+        menu_width: r.menu_width,
+        top_offset: r.top_offset,
+        spec_index: r.spec_index,
+        children: slint::ModelRc::new(slint::VecModel::from(
+            r.children
+                .iter()
+                .map(|c| crate::PaletteChild {
+                    kind: c.kind,
+                    label: c.label.as_str().into(),
+                    tip: c.tip.as_str().into(),
+                    action: c.action.as_str().into(),
+                })
+                .collect::<Vec<_>>(),
+        )),
+    }
+}
+
 /// `MainWindow.palette-entries` model — the generated Slint `PaletteEntry`
 /// structs with `main_*` icons decoded from `assets/recorder/Icons`. The
 /// 24x24 `ImageScalingSize` equivalent happens in `palette_rail.slint`.
 /// Icons are loaded once per call; callers should build this model once
 /// and reuse the `ModelRc` rather than rebuilding per refresh.
 pub fn palette_slint_entries() -> Vec<crate::PaletteEntry> {
+    palette_rows().iter().map(row_to_slint).collect()
+}
+
+/// Rail row bottom edge in px — must match `palette_rail.slint`'s
+/// `entry.top-offset * 1px + height <= item-avail` visibility test.
+fn row_bottom_px(r: &PaletteEntryRow) -> i32 {
+    r.top_offset + row_height(r.kind)
+}
+
+/// `VerticalStackWithOverflow`: entries whose bottom edge exceeds the
+/// (overflow-button-reserved) column height move into the "»" dropdown.
+/// `cutoff_px` is the rail's `item-avail` in px — the same value the Slint
+/// rail uses for per-row visibility, so the two stay consistent.
+pub fn palette_overflow_rows(cutoff_px: i32) -> Vec<PaletteEntryRow> {
     palette_rows()
-        .iter()
-        .map(|r| crate::PaletteEntry {
-            kind: r.kind,
-            label: r.label.as_str().into(),
-            icon: if r.icon_name.is_empty() {
-                slint::Image::default()
-            } else {
-                slint::Image::load_from_path(&rail_icon_path(&r.icon_name)).unwrap_or_default()
-            },
-            tip: r.tip.as_str().into(),
-            action: r.action.as_str().into(),
-            menu_height: r.menu_height,
-            menu_width: r.menu_width,
-            children: slint::ModelRc::new(slint::VecModel::from(
-                r.children
-                    .iter()
-                    .map(|c| crate::PaletteChild {
-                        kind: c.kind,
-                        label: c.label.as_str().into(),
-                        tip: c.tip.as_str().into(),
-                        action: c.action.as_str().into(),
-                    })
-                    .collect::<Vec<_>>(),
-            )),
-        })
+        .into_iter()
+        .filter(|r| row_bottom_px(r) > cutoff_px)
         .collect()
+}
+
+/// `MainWindow.palette-overflow-entries` — the hidden rail entries as Slint
+/// models (same shape as [`palette_slint_entries`], pre-filtered).
+pub fn palette_overflow_slint_entries(cutoff_px: i32) -> Vec<crate::PaletteEntry> {
+    palette_overflow_rows(cutoff_px)
+        .iter()
+        .map(row_to_slint)
+        .collect()
+}
+
+/// Content height of the overflow dropdown in px (WinForms auto-sizes the
+/// `ToolStripDropDownMenu`): hidden entries render at menu-item metrics
+/// (30px items / 6px separators, same as [`PalettePopup`] children) + 2px
+/// border, matching `menu_height`'s border-box convention. The hidden SET is
+/// still decided by rail-space `top_offset`/`row_height` — only the popup's
+/// own row metrics differ.
+pub fn palette_overflow_height(cutoff_px: i32) -> i32 {
+    palette_overflow_rows(cutoff_px)
+        .iter()
+        .map(|r| {
+            if r.kind == KIND_SEPARATOR {
+                MENU_SEPARATOR_HEIGHT
+            } else {
+                MENU_ITEM_HEIGHT
+            }
+        })
+        .sum::<i32>()
+        + 2
+}
+
+/// Width of the overflow dropdown in px — same char-count estimate as
+/// [`menu_width`] but over the hidden entries' own labels (rail entries
+/// carry no `popup_w`).
+pub fn palette_overflow_width(cutoff_px: i32) -> i32 {
+    palette_overflow_rows(cutoff_px)
+        .iter()
+        .filter(|r| r.kind != KIND_SEPARATOR)
+        .map(|r| r.label.chars().count() as i32 * 7 + 52)
+        .max()
+        .unwrap_or(120)
+        .clamp(120, 560)
 }
 
 #[cfg(test)]

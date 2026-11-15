@@ -1063,11 +1063,28 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // winit has created the OS window, so poll it across ticks.
         let mut geometry_attempts = 0u8;
         let mut geometry_applied = false;
+        // Insert-rail overflow split: the rail's `item-avail` cutoff moves
+        // with window height, so rebuild the hidden-entry model + popup size
+        // whenever it changes (VerticalStackWithOverflow compatibility).
+        let mut last_overflow_cutoff: Option<i32> = None;
         let screen_w = recorder.host().screen_width();
         let screen_h = recorder.host().screen_height();
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, SHELL_TICK, move || {
             let Some(win) = weak.upgrade() else { return };
+            let cutoff_px = win.get_palette_overflow_cutoff().round() as i32;
+            if last_overflow_cutoff != Some(cutoff_px) {
+                last_overflow_cutoff = Some(cutoff_px);
+                win.set_palette_overflow_entries(slint::ModelRc::new(slint::VecModel::from(
+                    ui::palette::palette_overflow_slint_entries(cutoff_px),
+                )));
+                win.set_palette_overflow_height(
+                    ui::palette::palette_overflow_height(cutoff_px) as f32
+                );
+                win.set_palette_overflow_width(
+                    ui::palette::palette_overflow_width(cutoff_px) as f32
+                );
+            }
             if !geometry_applied {
                 geometry_attempts += 1;
                 let handle = win.window().window_handle();

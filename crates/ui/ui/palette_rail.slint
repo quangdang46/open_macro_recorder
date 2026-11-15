@@ -2,8 +2,10 @@
 // ToolStrip in MainForm.cs (Dock=Left, 60px wide, LayoutStyle=Flow(2),
 // ImageScalingSize 24x24, buttons 57x28 image-only, dropdown carets,
 // ToolStripSeparators, ToolTipText tooltips, Visible = Settings.InsertToolbar).
-// Flow layout has no overflow button and no scrolling: items past the
-// strip's height are simply clipped (reference shows no ">>" chevron).
+// The xplat reference's `_toolPalette` uses `VerticalStackWithOverflow`: rows
+// that fit stay top-aligned and the rest collapse into a "»" overflow
+// dropdown (`PaletteOverflowPopup`). (The reference original used Flow —
+// a hard clip with no affordance — but the Wine reference is the xplat rewrite.)
 //
 // The entry tree is data-driven: `entries` is fed from
 // crates/ui/src/insert_spec.rs (GetViewInsertSpec port) via palette.rs glue.
@@ -27,6 +29,8 @@ export struct PaletteEntry {
     action: string,
     menu-height: int,   // popup height in px; only meaningful for kind == 2
     menu-width: int,    // popup width in px; only meaningful for kind == 2
+    top-offset: int,    // cumulative y of this row's top in px (overflow fit)
+    spec-index: int,    // index into the full rail spec (overflow submenu -> palette-open-index)
     children: [PaletteChild],
 }
 
@@ -53,7 +57,7 @@ export component PaletteRail inherits Rectangle {
     // Total height of the entry column in px — the clipped column needs
     // an explicit height because layouts can't auto-measure `for`
     // delegates (slint#407). palette.rs computes this via
-    // `rail_content_height()` (28px per button/submenu, 6px per
+    // `rail_content_height()` (31px per button/submenu, 6px per
     // separator). Required: palette.rs `rail_content_height()` feeds it.
     in property <length> entries-height;
 
@@ -61,6 +65,29 @@ export component PaletteRail inherits Rectangle {
     in-out property <int> open-index: -1;
     // content-space y of the clicked dropdown button (for popup placement)
     in-out property <length> open-y: 0px;
+
+    // ---- VerticalStackWithOverflow (xplat reference `_toolPalette`) ----
+    // The reference rail uses ToolStripLayoutStyle.VerticalStackWithOverflow:
+    // entries that fit stay top-aligned and the rest collapse into a "»"
+    // overflow dropdown pinned at the bottom of the visible strip. The
+    // reference original used Flow (hard clip); the Wine reference is the
+    // xplat rewrite, so overflow is the compatibility target.
+    // `viewport` = entry-column height (rail height minus the 5px top
+    // inset). `item-avail` reserves one row for the overflow button when
+    // the column overflows; each row shows only if its bottom edge fits.
+    private property <length> viewport: root.height - 5px;
+    private property <bool> need-overflow: root.entries-height > viewport;
+    private property <length> item-avail: need-overflow
+        ? viewport - 31px : viewport;
+    // Whether the "»" overflow button is showing.
+    out property <bool> overflow-shown: root.need-overflow;
+    // rail-local y of the overflow button's top edge (for popup anchor).
+    out property <length> overflow-y: 5px + root.item-avail;
+    // item-avail px cutoff: entries whose bottom edge exceeds this are
+    // hidden in the rail AND listed in the overflow dropdown.
+    out property <length> overflow-cutoff: root.item-avail;
+    // Whether the overflow dropdown is open (owned by main_window).
+    in-out property <bool> overflow-open: false;
 
     callback insert-command(string);
 
@@ -91,6 +118,12 @@ export component PaletteRail inherits Rectangle {
                 // ~30-33px): 24px ImageScalingSize + ToolStrip padding.
                 height: entry.kind == 1 ? 6px : 31px;
                 width: 100%;
+                // VerticalStackWithOverflow: only rows whose bottom edge
+                // fits the (overflow-button-reserved) column stay visible;
+                // the rest move into the "»" dropdown. top-offset is
+                // monotonic so this is always a top-aligned prefix.
+                visible: entry.top-offset * 1px + palette-row.height
+                    <= root.item-avail;
 
                 // ToolStripSeparator: 1px line centred in the row.
                 if entry.kind == 1 : Rectangle {
@@ -164,6 +197,33 @@ export component PaletteRail inherits Rectangle {
                 }
             }
         }
+
+        // ToolStripOverflowButton "»" — pinned to the bottom slot reserved
+        // by `item-avail` when the column overflows. Clicking toggles the
+        // overflow dropdown (owned by main_window, like PalettePopup).
+        if root.need-overflow : overflow-btn := Rectangle {
+            y: root.item-avail;
+            width: 100%;
+            height: 31px;
+            property <bool> lit: ov-touch.has-hover || root.overflow-open;
+            background: lit ? #316ac5 : transparent;
+
+            Text {
+                x: (parent.width - 12px) / 2;
+                y: (parent.height - 11px) / 2;
+                text: "»";
+                color: overflow-btn.lit ? #ffffff : #404040;
+                font-size: 11px;
+            }
+
+            ov-touch := TouchArea {
+                // Same left-edge resize-border exclusion as the rows.
+                x: 8px;
+                width: parent.width - 8px;
+                height: 100%;
+                clicked => { root.overflow-open = !root.overflow-open; }
+            }
+        }
     }
 
     // Right-edge separator — reference 0.1.0 (screenshots/cmp/reference_main.png)
@@ -186,6 +246,11 @@ export component PaletteRail inherits Rectangle {
         width: 100%;
         height: 100%;
         clicked => { root.open-index = -1; }
+    }
+    if root.overflow-open : TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.overflow-open = false; }
     }
 
     // Popup geometry for the hoisted `PalettePopup` in main_window.slint.
@@ -273,6 +338,100 @@ export component PalettePopup inherits Rectangle {
                     clicked => {
                         root.insert-command(child.action);
                         root.dismiss();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Overflow dropdown — the rail entries that did not fit the
+// `VerticalStackWithOverflow` column, listed as a `ToolStripDropDownMenu`.
+// `entries` is pre-filtered by Rust (`palette_overflow_slint_entries`)
+// using the same `item-avail` cutoff the rail uses for row visibility, so
+// the two stay consistent across window resizes. Submenu entries delegate
+// back to the shared `palette-open-index`/`PalettePopup` path via their
+// `spec-index`, exactly like a visible rail dropdown.
+export component PaletteOverflowPopup inherits Rectangle {
+    in property <[PaletteEntry]> entries;
+    // Rust-computed popup content size (`palette_overflow_height/width`).
+    in property <length> popup-height;
+    in property <length> popup-width;
+    // body-coord y of the popup's top edge (24 + toolbar + rail.overflow-y).
+    in property <length> rail-y;
+    in property <length> popup-x: 41px;
+
+    callback insert-command(string);
+    // spec-index of an overflowed submenu -> main_window opens PalettePopup.
+    callback open-submenu(int);
+    callback dismiss();
+
+    x: popup-x;
+    y: rail-y;
+    width: popup-width;
+    height: popup-height;
+    background: white;
+    border-width: 1px;
+    border-color: #a0a0a0;
+    drop-shadow-color: #40000000;
+    drop-shadow-offset-x: 2px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-blur: 6px;
+
+    vbox-menu := VerticalLayout {
+        spacing: 0px;
+
+        for e in root.entries : Rectangle {
+            // Menu metrics, same as PalettePopup children: 30px items,
+            // 6px separators.
+            height: e.kind == 1 ? 6px : 30px;
+            width: 100%;
+
+            if e.kind == 1 : Rectangle {
+                x: 32px;
+                y: (parent.height - 1px) / 2;
+                width: parent.width - 36px;
+                height: 1px;
+                background: #a0a0a0;
+            }
+
+            if e.kind != 1 : menu-btn := Rectangle {
+                background: ov-touch.has-hover ? #316ac5 : transparent;
+
+                Text {
+                    x: 34px;
+                    y: (parent.height - 12px) / 2;
+                    text: e.label;
+                    color: ov-touch.has-hover ? #ffffff : #000000;
+                    font-size: 11px;
+                    overflow: elide;
+                    width: parent.width - 34px - (e.kind == 2 ? 22px : 14px);
+                }
+
+                // Submenu affordance — WinForms dropdowns mark items that
+                // own a dropdown with a right chevron.
+                if e.kind == 2 : Text {
+                    x: parent.width - 16px;
+                    y: (parent.height - 10px) / 2;
+                    text: "›";
+                    color: ov-touch.has-hover ? #ffffff : #404040;
+                    font-size: 10px;
+                }
+
+                if e.tip != "" : Tooltip {
+                    text: @markdown("\{e.tip}");
+                }
+
+                ov-touch := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    clicked => {
+                        if (e.kind == 2) {
+                            root.open-submenu(e.spec-index);
+                        } else {
+                            root.insert-command(e.action);
+                            root.dismiss();
+                        }
                     }
                 }
             }
