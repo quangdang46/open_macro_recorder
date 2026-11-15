@@ -27,6 +27,10 @@ export component ImageOverlayForm inherits Window {
     in-out property <length> drag-cur-x: 0px;
     in-out property <length> drag-cur-y: 0px;
     in-out property <bool> dragging: false;
+    // C# `_currentTopLeft`/`_currentBottomRight` only update in MouseMove
+    // while the button is down; a click with no move leaves them (0,0),
+    // so SelectedRectangle stays (0,0,0,0) — not a rect at the click.
+    in-out property <bool> moved: false;
 
     // #ffffc0 @ 0.3 opacity over the window background.
     Rectangle {
@@ -74,6 +78,7 @@ export component ImageOverlayForm inherits Window {
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down) {
                 root.dragging = true;
+                root.moved = false;
                 root.drag-start-x = self.mouse-x;
                 root.drag-start-y = self.mouse-y;
                 root.drag-cur-x = self.mouse-x;
@@ -82,14 +87,15 @@ export component ImageOverlayForm inherits Window {
                 if (root.dragging) {
                     root.dragging = false;
                     root.region-selected(
-                        min(root.drag-start-x, root.drag-cur-x) / 1px,
-                        min(root.drag-start-y, root.drag-cur-y) / 1px,
-                        abs(root.drag-cur-x - root.drag-start-x) / 1px,
-                        abs(root.drag-cur-y - root.drag-start-y) / 1px
+                        root.moved ? min(root.drag-start-x, root.drag-cur-x) / 1px : 0,
+                        root.moved ? min(root.drag-start-y, root.drag-cur-y) / 1px : 0,
+                        root.moved ? abs(root.drag-cur-x - root.drag-start-x) / 1px : 0,
+                        root.moved ? abs(root.drag-cur-y - root.drag-start-y) / 1px : 0
                     );
                 }
             } else if (event.kind == PointerEventKind.move) {
                 if (root.dragging) {
+                    root.moved = true;
                     root.drag-cur-x = self.mouse-x;
                     root.drag-cur-y = self.mouse-y;
                 }

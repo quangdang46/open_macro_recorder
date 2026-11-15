@@ -26,7 +26,9 @@ export component ColorPickerForm inherits DialogWindow {
     in-out property <string> cursor-x: "";
     in-out property <string> cursor-y: "";
     in-out property <color> sampled-color: #ffffff;
-    // F2 confirms (KeyUp KeyCode==113); Escape is ignored by the original.
+    // C# `ColorPickerForm_KeyUp` — F2 confirms on key RELEASE (KeyCode 113),
+    // sampling cursor pos/pixel at that moment; Escape is ignored.
+    in-out property <bool> f2-down: false;
     in-out property <int> last-x: 0;
     in-out property <int> last-y: 0;
     in-out property <int> last-rgb: 0;
@@ -60,6 +62,14 @@ export component ColorPickerForm inherits DialogWindow {
         height: 100%;
         key-pressed(event) => {
             if (event.text == Key.F2) {
+                root.f2-down = true;
+                return accept;
+            }
+            reject
+        }
+        key-released(event) => {
+            if (event.text == Key.F2 && root.f2-down) {
+                root.f2-down = false;
                 root.confirm();
                 return accept;
             }

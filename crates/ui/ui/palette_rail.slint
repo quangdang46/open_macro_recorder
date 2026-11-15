@@ -198,9 +198,12 @@ export component PaletteRail inherits Rectangle {
             }
         }
 
-        // ToolStripOverflowButton "»" — pinned to the bottom slot reserved
-        // by `item-avail` when the column overflows. Clicking toggles the
+        // ToolStripOverflowButton — pinned to the bottom slot reserved by
+        // `item-avail` when the column overflows. Clicking toggles the
         // overflow dropdown (owned by main_window, like PalettePopup).
+        // Reference pixels (reference_main.png x29-38,y687-697): the WinForms
+        // renderer draws only a small right-pointing chevron at the
+        // button's bottom-right — NOT a centred "»" glyph.
         if root.need-overflow : overflow-btn := Rectangle {
             y: root.item-avail;
             width: 100%;
@@ -209,11 +212,11 @@ export component PaletteRail inherits Rectangle {
             background: lit ? #316ac5 : transparent;
 
             Text {
-                x: (parent.width - 12px) / 2;
-                y: (parent.height - 11px) / 2;
-                text: "»";
+                x: parent.width - 12px;
+                y: parent.height - 12px;
+                text: "›";
                 color: overflow-btn.lit ? #ffffff : #404040;
-                font-size: 11px;
+                font-size: 10px;
             }
 
             ov-touch := TouchArea {
