@@ -335,11 +335,12 @@ impl Shared {
         let status = this.play_status();
         this.emit(PlaybackEvent::StatusChanged(status));
 
-        spawn_worker(this);
-
+        // C# `PlaybackForm_Load`: BlockInput BEFORE the worker thread
+        // starts, so the first commands cannot inject in the gap.
         if this.block_input_enabled() {
             this.host.block_input(true);
         }
+        spawn_worker(this);
         if this.settings_lock().pause_on_mouse {
             this.mouse_poll_stop.store(false, Ordering::SeqCst);
             spawn_mouse_poll(this);
@@ -375,13 +376,16 @@ impl Shared {
                 self.host.set_cursor_pos(x, y);
             }
         }
+        // C# order: BlockInput(false) BEFORE the modifier KeyUps —
+        // `PlaybackForm.StopPlayback` releases the input block first so
+        // the KeyUp events are not swallowed by the block itself.
+        if block_input {
+            self.host.block_input(false);
+        }
         // Release any stuck modifiers.
         self.host.send_key(0xA2, KeyboardEventType::KeyUp); // LCONTROL
         self.host.send_key(0xA0, KeyboardEventType::KeyUp); // LSHIFT
         self.host.send_key(0xA4, KeyboardEventType::KeyUp); // LMENU
-        if block_input {
-            self.host.block_input(false);
-        }
 
         // If the worker already exited (e.g. paused when Stop was called),
         // nobody will run Finish() — do it here so Finished still fires.
@@ -566,12 +570,14 @@ impl Shared {
                 self.host.set_cursor_pos(x, y);
             }
         }
-        self.host.send_key(0xA2, KeyboardEventType::KeyUp); // LCONTROL
-        self.host.send_key(0xA0, KeyboardEventType::KeyUp); // LSHIFT
-        self.host.send_key(0xA4, KeyboardEventType::KeyUp); // LMENU
+        // C# order: BlockInput(false) BEFORE the modifier KeyUps (same
+        // as `stop()` — the KeyUps must not be swallowed by the block).
         if self.block_input_enabled() {
             self.host.block_input(false);
         }
+        self.host.send_key(0xA2, KeyboardEventType::KeyUp); // LCONTROL
+        self.host.send_key(0xA0, KeyboardEventType::KeyUp); // LSHIFT
+        self.host.send_key(0xA4, KeyboardEventType::KeyUp); // LMENU
         // C# `PlaybackForm` unregisters _hkAbort/_hkPause only in
         // FormClosing — after a finished run they stay live so the pause
         // hotkey can restart playback (`PauseResumePlayback` ->

@@ -200,11 +200,21 @@ impl LicenseState {
 
     /// Plain `new TrialForm()` ctor view — real trial days + expired
     /// states (`trial_view` ports the ctor branch logic).
+    ///
+    /// C# `TrialForm` ctor calls `GetTrialDaysLeft(40)` only in the
+    /// non-`Expired` branches (`TrialForm.cs:47-63`): a stored serial
+    /// that verifies `Expired` never touches the trial marker, so an
+    /// expired serial must not create `.trial/config.ini` on first
+    /// run. `days_left` is unused on that branch, so a placeholder 0
+    /// is passed without calling [`Self::trial_days_left`].
     pub fn trial_view(&self) -> TrialView {
-        trial_view(
-            self.trial_days_left(),
-            self.verify_serial() == LicenseVerify::Expired,
-        )
+        let serial_expired = self.verify_serial() == LicenseVerify::Expired;
+        let days_left = if serial_expired {
+            0
+        } else {
+            self.trial_days_left()
+        };
+        trial_view(days_left, serial_expired)
     }
 
     /// Help > Register... path: `new TrialForm()` + `DisableEvaluateBtn()`

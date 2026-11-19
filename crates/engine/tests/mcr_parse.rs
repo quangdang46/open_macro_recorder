@@ -28,7 +28,7 @@ fn all_valid_fixtures_parse() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|e| e == "mcr") {
             let name = path.file_name().unwrap().to_string_lossy().to_string();
-            if name == "16-malformed-edge.mcr" {
+            if name == "16-malformed-edge.mcr" || name == "21-edge-errors.mcr" {
                 continue;
             }
             let cmds = parse(path.to_str().unwrap())
@@ -46,7 +46,10 @@ fn corpus_covers_all_command_types() {
     for entry in std::fs::read_dir(FIXTURE_DIR).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|e| e == "mcr")
-            && path.file_name().unwrap().to_string_lossy() != "16-malformed-edge.mcr"
+            && !matches!(
+                path.file_name().unwrap().to_string_lossy().as_ref(),
+                "16-malformed-edge.mcr" | "21-edge-errors.mcr"
+            )
         {
             for n in names(&parse(path.to_str().unwrap()).unwrap()) {
                 seen.insert(n);
@@ -119,6 +122,19 @@ fn malformed_edge_aborts_at_first_bad_line() {
     assert_eq!(err.line_text, "DELAY");
 }
 
+/// `21-edge-errors.mcr`: the first factory error is the `FIND IMAGE`
+/// line (line 2) — `Qk1G` is valid base64 but not a decodable image, and
+/// the C# ctor has no try/catch so the whole file parse aborts.
+#[test]
+fn edge_errors_fixture_aborts_at_line_2() {
+    let err = match parse(&format!("{FIXTURE_DIR}/21-edge-errors.mcr")) {
+        Err(e) => e,
+        Ok(_) => panic!("expected parse error"),
+    };
+    assert_eq!(err.line, 2);
+    assert_eq!(err.line_text, "FIND IMAGE : Qk1G : 0");
+}
+
 /// Line-level outcomes for the malformed fixture, one line at a time via
 /// `parse_commands` on single-line input.
 #[test]
@@ -157,6 +173,12 @@ fn malformed_lines_behave_per_manifest() {
         "IF PIXEL COLOR EQUALS : 10 : 20 : notanumber : 0",
         "REPEAT : x : 0 : 0 :  : 0 : 0",
         "DELAY : 50 : 1",
+        // `21-edge-errors.mcr` lines — image payload decode failures and
+        // missing-field / coordinate-prefix `int.Parse` errors.
+        "FIND IMAGE : Qk1G : 0",
+        "IF IMAGE : Qk1G : 1",
+        "Keyboard : SystemKeyUp",
+        "Mouse : 10 : R20 : Click : 0 : 0 : 0",
     ] {
         assert!(mcr::parse_commands(line).is_err(), "{line} should error");
     }

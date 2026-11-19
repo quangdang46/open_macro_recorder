@@ -2367,7 +2367,9 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
         }
         MenuOutcome::PickSaveFile => {
             if let Some(path) = pick_save_file() {
-                match ctx.state.borrow_mut().save_file(&path.to_string_lossy()) {
+                // C# `SaveAS` tail — rewrites `Text` (drops the license
+                // suffix) before `SaveFile` writes the bytes.
+                match ctx.state.borrow_mut().save_as_file(&path.to_string_lossy()) {
                     Ok(()) => post_dialog(ctx),
                     Err(e) => eprintln!("openrecorder: cannot save {}: {e}", path.display()),
                 }
@@ -2500,8 +2502,10 @@ fn save_for_close(ctx: &ShellCtx) {
     if let Some(path) = named {
         let _ = ctx.state.borrow_mut().save_file(&path);
     } else if !empty {
+        // Untitled `Save()` routes through C# `SaveAS` — the picked
+        // path rewrites `Text`, dropping the license suffix.
         if let Some(path) = pick_save_file() {
-            let _ = ctx.state.borrow_mut().save_file(&path.to_string_lossy());
+            let _ = ctx.state.borrow_mut().save_as_file(&path.to_string_lossy());
         }
     }
 }

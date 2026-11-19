@@ -1950,8 +1950,14 @@ impl AppState {
     }
 
     /// `SaveFile(path)` — writes `.mcr` lines, clears dirty, records the
-    /// path as current (SaveAs semantics). Returns the I/O error like a
-    /// failed `StreamWriter`.
+    /// path as current. Returns the I/O error like a failed
+    /// `StreamWriter`.
+    ///
+    /// C# `SaveFile` (`MainForm.cs:1228-1244`) writes bytes ONLY — it
+    /// never touches `Text`, so a plain `Save` keeps whatever title
+    /// suffix the last `Text` rewrite left (the startup `_titleSuffix`
+    /// survives). Only `SaveAS`/`NewFile`/`LoadFile` rewrite `Text`;
+    /// see [`AppState::save_as_file`] for the SaveAs tail.
     pub fn save_file(&mut self, path: &str) -> io::Result<()> {
         // C# `StreamWriter.WriteLine` emits `Environment.NewLine` — CRLF
         // on Windows, LF on macOS/Linux. Command `to_line()` text never
@@ -1963,7 +1969,6 @@ impl AppState {
         std::fs::write(path, text)?;
         self.file_path = Some(path.to_string());
         self.title_set = true;
-        self.title_license_suffix = false;
         self.sync_file_watch(path);
         // `EnableRaisingEvents = false` around the C# write — record the
         // post-write mtime so the watcher drops its own save echo.
@@ -1972,6 +1977,19 @@ impl AppState {
         }
         self.dirty = false;
         Ok(())
+    }
+
+    /// `SaveAS` post-dialog tail (`MainForm.cs:1255-1258`): assigns
+    /// `_strCurrentFile` and rewrites `Text` to
+    /// `"OpenMacroRecorder - {file}"` — permanently dropping the
+    /// startup `_titleSuffix` — BEFORE calling `SaveFile`. C# sets the
+    /// title even when the subsequent write fails, so the flag clears
+    /// up front here too.
+    pub fn save_as_file(&mut self, path: &str) -> io::Result<()> {
+        self.file_path = Some(path.to_string());
+        self.title_set = true;
+        self.title_license_suffix = false;
+        self.save_file(path)
     }
 
     /// `InitFileSystemWatcher` — (re)arm on `path`; a watcher already on
@@ -3598,6 +3616,35 @@ mod tests {
         state.new_macro();
         let ms = state.menu_state();
         assert!(ms.title_set && !ms.title_license_suffix && ms.file_path.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_save_keeps_suffix_saveas_drops_it() {
+        // C# `SaveFile` writes bytes only — `Text` is untouched, so a
+        // plain `Save` keeps the startup `_titleSuffix`; only `SaveAS`
+        // rewrites `Text` (`MainForm.cs:1228-1258`).
+        let dir = std::env::temp_dir().join(format!("mrsave{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+
+        let mut state = AppState::new();
+        assert!(matches!(
+            state.open_file_startup(file.to_str().unwrap()),
+            FileOutcome::Loaded { .. }
+        ));
+        assert!(state.menu_state().title_license_suffix);
+
+        // Plain `Save` (named file -> `save_file`) keeps the suffix.
+        state.save_file(file.to_str().unwrap()).unwrap();
+        assert!(state.menu_state().title_license_suffix);
+
+        // `SaveAS` to a new path drops it permanently.
+        let file2 = dir.join("b.mcr");
+        state.save_as_file(file2.to_str().unwrap()).unwrap();
+        assert!(!state.menu_state().title_license_suffix);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

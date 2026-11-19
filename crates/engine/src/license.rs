@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use chrono::{DateTime, Datelike, Days, Duration, Local, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, Zero};
 use regex::Regex;
@@ -527,9 +527,10 @@ pub fn trial_days_left(trial_days: i32) -> i32 {
 /// C# quirks preserved:
 /// - the marker `config.ini` (+ its hidden dir) is created on first
 ///   call; trial start = `min(file creation, dir creation)`;
-/// - the clock-rollback guard compares `Now.Date` against the FILE
-///   creation minus one day (the C# uses `creationTime`, the file
-///   timestamp — not the min — here);
+/// - the clock-rollback guard compares `Now.Date` (today at midnight)
+///   against the FILE creation minus one day WITH time-of-day kept
+///   (the C# uses `creationTime`, the file timestamp — not the min —
+///   here);
 /// - remaining days = whole days of `(start + trialDays) - Now`
 ///   (`TimeSpan.Days` truncation == `num_days`).
 fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
@@ -549,10 +550,13 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
     };
     // Rollback guard — C# `creationTime` is the FILE timestamp.
     let guard_base = file_ct.unwrap_or(start);
-    if let Some(threshold) = guard_base.date().checked_sub_days(Days::new(1)) {
-        if now.date() < threshold {
-            return 0;
-        }
+    // C# `DateTime.Now.Date < creationTime.AddDays(-1.0)`: the left side
+    // is today at 00:00; the right side is the file timestamp minus
+    // 24h WITH its time-of-day preserved, so the threshold sits up to
+    // ~24h earlier than a date-only comparison would place it.
+    let today_midnight = now.date().and_time(NaiveTime::MIN);
+    if today_midnight < guard_base - Duration::days(1) {
+        return 0;
     }
     let end = start + Duration::days(i64::from(trial_days));
     end.signed_duration_since(now)

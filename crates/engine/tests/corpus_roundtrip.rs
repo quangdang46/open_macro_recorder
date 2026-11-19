@@ -38,33 +38,47 @@ fn parse_fixture(name: &str) -> Vec<SharedCommand> {
     mcr::parse_commands(&text).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
-/// Fixtures containing `SET CLIPBOARD` payloads whose UNESCAPED text
-/// contains a literal `" : "` (written in the file as the ` :: ` escape).
-/// C# parses with the full unescape chain
-/// (`MacroCommand.cs:355-360` reference: `{#crlf#}` -> CRLF, then
-/// ` :: ` -> ` : `) but `ToString` writes the payload RAW with no
-/// re-escaping (`SetClipboardCommand.cs` `ToString`), so `serialize ->
-/// parse` is genuinely NOT idempotent for
-/// exactly those commands — the emitted `" : "` re-splits the fields on
-/// the next parse. Verified C#-faithful; these commands are excluded from
-/// the round-trip signature comparison (by index — order and count are
-/// still asserted) and the fixpoint is checked from the SECOND
-/// serialization onward, where the cascade has settled.
-const NON_IDEMPOTENT_FIXTURES: &[&str] = &["04-text-clipboard.mcr", "14-escapes.mcr"];
+/// Fixtures containing payloads whose UNESCAPED text contains a literal
+/// `" : "` that `to_line` emits RAW (no ` :: ` re-escape), so
+/// `serialize -> parse` is genuinely NOT idempotent for exactly those
+/// commands — the emitted `" : "` re-splits the fields on the next parse.
+/// Verified C#-faithful; these commands are excluded from the round-trip
+/// signature comparison (by index — order and count are still asserted)
+/// and the fixpoint is checked from the SECOND serialization onward,
+/// where the cascade has settled.
+///
+/// Two raw-emission shapes exist:
+/// * `SET CLIPBOARD` — `ToString` writes the text raw while the parser
+///   applies the FULL unescape (`{#crlf#}` -> CRLF, then ` :: ` -> ` : `;
+///   `MacroCommand.cs:355-360` reference vs `SetClipboardCommand.cs`
+///   `ToString`).
+/// * `IF WINDOW EXISTS` — `IfWindowExistsCommand.ToString`
+///   (`ControlFlow.cs:70`) concatenates `Windowname` with NO
+///   `.Replace(" : ", " :: ")`, unlike `IF WINDOW IN FOCUS`/`IF PROCESS
+///   EXISTS` which do escape. The parser DOES unescape ` :: ` -> ` : `
+///   (`mcr::unescape_title`), so a caption containing `" : "` re-splits.
+///   (`IF CLIPBOARD EQUALS` is excluded: its `ToString` re-escapes
+///   `" : "` -> `" :: "` like `escape_text`, so it stays idempotent —
+///   `IfClipboardCommand.cs:29`.)
+const NON_IDEMPOTENT_FIXTURES: &[&str] = &[
+    "04-text-clipboard.mcr",
+    "14-escapes.mcr",
+    "20-edge-fields.mcr",
+];
 
-/// Indices of commands whose stored text contains `" : "` after unescape —
-/// the only payloads `to_line` emits raw enough to re-split on parse.
-/// (`IF CLIPBOARD EQUALS` is excluded: its `ToString` re-escapes
-/// `" : "` -> `" :: "` like `escape_text`, so it stays idempotent —
-/// `IfClipboardCommand.cs:29`.)
-fn unstable_clipboard_indices(cmds: &[SharedCommand]) -> Vec<usize> {
+/// Indices of commands whose stored payload contains `" : "` after
+/// unescape AND whose `to_line` emits it raw enough to re-split on parse.
+fn unstable_payload_indices(cmds: &[SharedCommand]) -> Vec<usize> {
     cmds.iter()
         .enumerate()
         .filter_map(|(i, c)| {
             let c = c.lock().unwrap();
-            let clipboard = c.command_name() == "SET CLIPBOARD";
+            let raw_emit = matches!(
+                c.command_name(),
+                "SET CLIPBOARD" | "IF WINDOW EXISTS"
+            );
             let has_colon_sep = c.describe().get(1).is_some_and(|t| t.contains(" : "));
-            (clipboard && has_colon_sep).then_some(i)
+            (raw_emit && has_colon_sep).then_some(i)
         })
         .collect()
 }
@@ -77,13 +91,13 @@ fn every_fixture_round_trips_through_both_serializers() {
     openrecorder_engine::register_command_parsers();
     let mut checked = 0;
     for name in fixture_names() {
-        if name == "16-malformed-edge.mcr" {
-            continue; // covered by malformed_edge_fixture_aborts_at_line_12
+        if name == "16-malformed-edge.mcr" || name == "21-edge-errors.mcr" {
+            continue; // covered by the malformed/edge-errors abort tests
         }
         let cmds = parse_fixture(&name);
         assert!(!cmds.is_empty(), "{name} produced no commands");
         let unstable = if NON_IDEMPOTENT_FIXTURES.contains(&name.as_str()) {
-            unstable_clipboard_indices(&cmds)
+            unstable_payload_indices(&cmds)
         } else {
             Vec::new()
         };
@@ -156,7 +170,7 @@ fn every_fixture_round_trips_through_both_serializers() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 18, "expected 18 valid fixtures");
+    assert_eq!(checked, 19, "expected 19 valid fixtures");
 }
 
 /// `16-malformed-edge.mcr` aborts the whole-file parse at the first bad
@@ -189,8 +203,9 @@ fn documented_serialization_normalizations() {
     // delay-prefix variant folds a delay into the next command's prefix.
     // `0 : DELAY` / `-5 : DELAY` produced no commands at all, and the
     // `100 : NOT A REAL COMMAND` quirk yields a lone `DelayCommand(100)`.
+    // Line 5 `100 : Mouse : ...` yields `DelayCommand(100)` + `Mouse`.
     let cmds = parse_fixture("01-delays.mcr");
-    assert_eq!(cmds.len(), 11);
+    assert_eq!(cmds.len(), 12);
     let plain = serialize_commands(&cmds);
     assert!(plain.contains("DELAY : 500\n"), "{plain}");
     assert!(plain.contains("DELAY : 250 : 1 : 100\n"), "{plain}");
@@ -275,10 +290,12 @@ fn documented_serialization_normalizations() {
     // `17-kitchen-sink.mcr` / `18-recorded-sample.mcr` / `19-verify-test.mcr`:
     // representative multi-type macros — covered by the generic round-trip
     // test; here we pin command counts so a parser regression that silently
-    // drops a line is caught.
+    // drops a line is caught. `20-edge-fields.mcr` yields 25 commands:
+    // 24 lines, with ` 250 : DELAY : 10` producing TWO DelayCommands.
     assert_eq!(parse_fixture("17-kitchen-sink.mcr").len(), 52);
     assert_eq!(parse_fixture("18-recorded-sample.mcr").len(), 3);
     assert_eq!(parse_fixture("19-verify-test.mcr").len(), 3);
+    assert_eq!(parse_fixture("20-edge-fields.mcr").len(), 25);
 }
 
 /// The in-crate `tests/fixtures/mcr/playmacro_*.mcr` pair: parent inlines

@@ -501,6 +501,20 @@ export component MainWindow inherits Window {
     in-out property <int> menu-sel-leaf: -1;
     in-out property <int> menu-sub1: -1;
     in-out property <int> menu-sub2: -1;
+
+    // WinForms ProcessCmdKey suppression: ToolStripMenuItem.ShortcutKeys
+    // are dead while ANY dropdown/menu owns the keyboard — the menu-strip
+    // dropdown or Alt menu mode, the toolbar caret dropdowns
+    // (`open-menu` = ToolStripDropDownButton), the palette entry popup and
+    // its overflow popup (ToolStripDropDown equivalents), and the
+    // right-click ContextMenuStrip. The three configured global hotkeys
+    // (`chord-action`) intentionally stay ungated — C# RegisterHotKey is
+    // OS-global.
+    in-out property <bool> menu-owns-keys:
+        menu-open-index >= 0 || menu-kb
+        || context-menu-visible || open-menu >= 0
+        || palette-open-index >= 0 || palette-overflow-open;
+
     // Navigation key press — codes match `menu_nav::NavKey::from_code`
     // (0=Up 1=Down 2=Left 3=Right 4=Enter 5=Esc 6=Alt 7=F10).
     callback menu-nav-key(int);
@@ -513,6 +527,14 @@ export component MainWindow inherits Window {
     // returns the menu action id ("" = no match). Args: key text +
     // Ctrl/Alt/Shift/Meta modifier flags.
     callback chord-action(string, bool, bool, bool, bool) -> string;
+
+    // ProcessCmdKey suppression for the designer `.ShortcutKeys` below:
+    // dead while any menu/dropdown owns the keyboard (`menu-owns-keys`).
+    public function menu-shortcut(key: string) {
+        if (!menu-owns-keys) {
+            menu-action(key);
+        }
+    }
 
     // Keyboard accelerators — the custom MenuStrip lost the native
     // MenuBar's ShortcutKeys handling, so menu shortcuts are rebound
@@ -1302,27 +1324,31 @@ export component MainWindow inherits Window {
     }
 
         // ---- menu ShortcutKeys (MainForm.cs designer `.ShortcutKeys`) --
-        KeyBinding { keys: @keys(Control + N); activated => { root.menu-action("file.new"); } }
-        KeyBinding { keys: @keys(Control + O); activated => { root.menu-action("file.open"); } }
-        KeyBinding { keys: @keys(Control + S); activated => { root.menu-action("file.save"); } }
-        KeyBinding { keys: @keys(Control + Shift + S); activated => { root.menu-action("file.save-as"); } }
-        KeyBinding { keys: @keys(Alt + F4); activated => { root.menu-action("file.exit"); } }
-        KeyBinding { keys: @keys(Control + Z); activated => { root.menu-action("edit.undo"); } }
-        KeyBinding { keys: @keys(Control + Y); activated => { root.menu-action("edit.redo"); } }
-        KeyBinding { keys: @keys(Control + X); activated => { root.menu-action("edit.cut"); } }
-        KeyBinding { keys: @keys(Control + C); activated => { root.menu-action("edit.copy"); } }
-        KeyBinding { keys: @keys(Control + V); activated => { root.menu-action("edit.paste"); } }
-        KeyBinding { keys: @keys(Control + UpArrow); activated => { root.menu-action("edit.move-up"); } }
-        KeyBinding { keys: @keys(Control + DownArrow); activated => { root.menu-action("edit.move-down"); } }
-        KeyBinding { keys: @keys(Control + F); activated => { root.menu-action("edit.find"); } }
-        KeyBinding { keys: @keys(Control + A); activated => { root.menu-action("edit.select-all"); } }
-        KeyBinding { keys: @keys(Delete); activated => { root.menu-action("edit.delete-selected"); } }
-        KeyBinding { keys: @keys(Control + F4); activated => { root.menu-action("actions.record.at-cursor"); } }
-        KeyBinding { keys: @keys(Control + Shift + F4); activated => { root.menu-action("actions.record.append"); } }
-        KeyBinding { keys: @keys(Control + Alt + Shift + F4); activated => { root.menu-action("actions.record.play-then-record"); } }
-        KeyBinding { keys: @keys(Control + Shift + F5); activated => { root.menu-action("actions.play.x-times"); } }
-        KeyBinding { keys: @keys(Control + F5); activated => { root.menu-action("actions.play.selection"); } }
-        KeyBinding { keys: @keys(Shift + F5); activated => { root.menu-action("actions.play.from-cursor"); } }
+        // ProcessCmdKey suppression: these designer shortcuts are dead
+        // while any menu/dropdown owns the keyboard (`menu-owns-keys`).
+        // The three configured global hotkeys go through `chord-action`
+        // and stay ungated (C# RegisterHotKey is OS-global).
+        KeyBinding { keys: @keys(Control + N); activated => { root.menu-shortcut("file.new"); } }
+        KeyBinding { keys: @keys(Control + O); activated => { root.menu-shortcut("file.open"); } }
+        KeyBinding { keys: @keys(Control + S); activated => { root.menu-shortcut("file.save"); } }
+        KeyBinding { keys: @keys(Control + Shift + S); activated => { root.menu-shortcut("file.save-as"); } }
+        KeyBinding { keys: @keys(Alt + F4); activated => { root.menu-shortcut("file.exit"); } }
+        KeyBinding { keys: @keys(Control + Z); activated => { root.menu-shortcut("edit.undo"); } }
+        KeyBinding { keys: @keys(Control + Y); activated => { root.menu-shortcut("edit.redo"); } }
+        KeyBinding { keys: @keys(Control + X); activated => { root.menu-shortcut("edit.cut"); } }
+        KeyBinding { keys: @keys(Control + C); activated => { root.menu-shortcut("edit.copy"); } }
+        KeyBinding { keys: @keys(Control + V); activated => { root.menu-shortcut("edit.paste"); } }
+        KeyBinding { keys: @keys(Control + UpArrow); activated => { root.menu-shortcut("edit.move-up"); } }
+        KeyBinding { keys: @keys(Control + DownArrow); activated => { root.menu-shortcut("edit.move-down"); } }
+        KeyBinding { keys: @keys(Control + F); activated => { root.menu-shortcut("edit.find"); } }
+        KeyBinding { keys: @keys(Control + A); activated => { root.menu-shortcut("edit.select-all"); } }
+        KeyBinding { keys: @keys(Delete); activated => { root.menu-shortcut("edit.delete-selected"); } }
+        KeyBinding { keys: @keys(Control + F4); activated => { root.menu-shortcut("actions.record.at-cursor"); } }
+        KeyBinding { keys: @keys(Control + Shift + F4); activated => { root.menu-shortcut("actions.record.append"); } }
+        KeyBinding { keys: @keys(Control + Alt + Shift + F4); activated => { root.menu-shortcut("actions.record.play-then-record"); } }
+        KeyBinding { keys: @keys(Control + Shift + F5); activated => { root.menu-shortcut("actions.play.x-times"); } }
+        KeyBinding { keys: @keys(Control + F5); activated => { root.menu-shortcut("actions.play.selection"); } }
+        KeyBinding { keys: @keys(Shift + F5); activated => { root.menu-shortcut("actions.play.from-cursor"); } }
     }
 
 }

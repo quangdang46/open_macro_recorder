@@ -52,7 +52,11 @@ verified C# port parser at
 - `DELAY : 250 : 1 : 100` randomize form (`randomize flag : ms`);
   `DELAY : 1000 : 0 : 0` flag 0 still requires the 4th field to parse.
 - Delay prefixes: `100 : Mouse ...`, `250 : Keyboard ...` produce a
-  `DelayCommand(100/250)` + the command.
+  `DelayCommand(100/250)` + the command. (Line 5 previously read
+  `100 : MOUSE : ...` — the uppercase keyword matched nothing, so only
+  the delay was emitted; fixed to `Mouse` for the intended coverage. The
+  case-mismatch behaviour itself is probed by `MOUSE :` in
+  `16-malformed-edge.mcr` and by `100 : NOT A REAL COMMAND` below.)
 - `500 : DELAY` -> single `DelayCommand(500)`; `0 : DELAY` and `-5 : DELAY`
   -> **no commands at all** (prefix consumed, `DELAY` remainder skipped).
 - `0 : TYPE TEXT : ...` -> no delay but command still parses (prefix strip
@@ -214,6 +218,48 @@ sequence.
 ### `19-verify-test.mcr` — real-world sample
 Verbatim copy of `OpenMacroRecorder-verify/test/test.mcr` (the only real `.mcr`
 found on disk).
+
+### `20-edge-fields.mcr` — field-value edge cases (all valid)
+Per-line expectations (24 lines -> 25 commands):
+
+| Line | Expected |
+|---|---|
+| `Mouse : 1 : 2 : 512 : 0 : 0 : 0` | `Move` — numeric event name resolves to discriminant 512 |
+| `Mouse : 3 : 4 : -1 : 0 : 0 : 0` | `Click` — discriminant -1 |
+| `Mouse : 5 : 6 : 999 : 0 : 0 : 0` | `Other(999)` — undefined discriminant; `to_line` re-emits `999` |
+| `Mouse : R10 : 20 : Click : 0 : 0 : 0` | `R` prefix read from X only; Y loses its first char blindly -> y = `0` (`ys.Substring(1)` on `"20"`) |
+| ` 250 : DELAY : 10` (leading space) | `DelayCommand(250)` + `DelayCommand(10)` — the `<int> : ` prefix is found and `int.TryParse(" 250")` succeeds BEFORE any command-name matching, so leading whitespace does not block the prefix |
+| `DELAY : -50` | negative delay parses fine (only the `<int> : ` PREFIX path requires `> 0` to emit) |
+| `DELAY : 5 : 0 : 999` | randomize flag `0` still requires/parses `array[3]`; `to_line` drops the rand field because `randomize` is false |
+| `WAIT FOR USER : x : y : 1 : 0` | `anything=1` -> key/modifier fields are present but NOT parsed (`x`/`y` would fail `int.Parse` otherwise); defaults 88/Alt+Ctrl kept |
+| `WAIT FOR : t : appear` | minimal tail — missing `array[3]`/`array[4]` leave ms=0/regex=false inside the C# try |
+| `WAIT FOR : t : appear : -5000 : 0` | `Math.Abs(-5000)` = 5000 stored |
+| `REPEAT : 5 : 0 : 0 : p : 1` | 6 fields -> `array.Length > 6` guard fails, random flag/upper NOT read; `prompt_text` = `p` |
+| `IF PIXEL COLOR EQUALS : R10 : 20 : 255 : 0` | `R` prefix: Y `"20"` -> `Substring(1)` -> `0`; relative_coordinates = true |
+| `IF PIXEL COLOR EQUALS : 10 : 20 : 255 : 1` | absolute coords, not_equals = 1 |
+| `OPEN FILE : app.exe` | only `array[1]` required; arguments default `""`, admin flag false |
+| `SET CLIPBOARD : text` | prompt flag/prompt text optional; `prompt_text` keeps the constructor default |
+| `IF CLIPBOARD EQUALS : x : 1` | `array[2]` present -> not_equals; missing `array[3]` leaves compare_type = Equals |
+| `SHUTDOWN : 0` / `SHUTDOWN : 99` | raw `int.Parse` discriminant — out-of-range values parse and are inert at playback |
+| `MOVE WINDOW : X : 0 : 9 : 0 : 0 : 100 : 100` | StateCode `9` -> `set_state_code` maps anything not 1/2 to Normal(0); rect `L:T:W:H` = 0:0:100:100 |
+| `IF WINDOW EXISTS : a :: b : 1` | ` :: ` unescapes to caption `a : b`, regex = 1 — **non-idempotent**: `IfWindowExistsCommand.ToString` writes the caption RAW (no ` :: ` re-escape, unlike `IF WINDOW IN FOCUS`), so re-parse sees caption `a` + stray field `b`. See `NON_IDEMPOTENT_FIXTURES` in `corpus_roundtrip.rs`. |
+| `GOTO : my label` | label with a space |
+| `Keyboard : A : BogusEvent` | unknown event name -> `KeyUp` (only `KeyDown`/`SystemKeyDown`/`KeyPress` recognised) |
+| `Keyboard : Back : KeyPress` | named key + KeyPress |
+| `Keyboard : a : KeyPress` | lowercase `a` is not in `GetCodeByKey` -> code 0 -> `to_line` emits `none` (round-trips to 0) |
+
+### `21-edge-errors.mcr` — lines that must abort the file parse
+`DELAY : 1` parses, then the FIRST error aborts the whole-file parse at
+line 2. Each line is also covered individually via `parse_commands` in
+`malformed_lines_behave_per_manifest`:
+
+| Line | Expected error |
+|---|---|
+| `FIND IMAGE : Qk1G : 0` | `Qk1G` is valid base64 (3 bytes `BM\x1A`) but not a decodable image — `FindImageCommand` ctor has no try/catch, `image::load_from_memory` fails -> ParseError |
+| `IF IMAGE : Qk1G : 1` | same payload failure via `IfImageCommand::try_from_base64` |
+| `Keyboard : SystemKeyUp` | only 2 fields — `array[2]` (event name) missing -> ParseError |
+| `Mouse : 10 : R20 : Click : 0 : 0 : 0` | `R`/`C` prefix is read from X only; Y `R20` hits `int.Parse` -> ParseError |
+
 
 ## Command-type coverage checklist
 

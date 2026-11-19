@@ -14,8 +14,8 @@
 //! ```
 //!
 //! [`compile_macro`] is the `CompileMacro.cs` port (30-command trial cap
-//! included — the Rust port has no licence check, so the cap always applies,
-//! matching the C# unlicensed/stub path). [`play_payload`] is the
+//! included — gated on the `licensed` flag like the C# `verifyResult`
+//! check). [`play_payload`] is the
 //! `MacroRunner/Program.cs` port: split the trailer, parse the commands,
 //! play through [`PlaybackEngine`] on the real OS backend (only the
 //! playback-prompt role is headless).
@@ -39,8 +39,8 @@ pub const PAYLOAD_MAGIC: &[u8] = b"\n-- openrecorder-rs compiled macro payload v
 const PAYLOAD_LEN_SIZE: usize = 8;
 
 /// Trial-build command cap — `CompileMacro.cs:37-42` truncates to the first
-/// 30 commands when unlicensed. The Rust port has no licence system, so the
-/// cap applies unconditionally (documented in internal notes.md E5).
+/// 30 commands when unlicensed. [`compile_commands`] applies it only when
+/// `licensed == false` (the C# `verifyResult != OK` gate).
 pub const TRIAL_COMMAND_LIMIT: usize = 30;
 
 /// C# `MessageBox` text for the trial cap, surfaced on stderr instead.
@@ -136,8 +136,8 @@ pub fn parse_commands_tolerant(text: &str) -> Vec<eng::SharedCommand> {
 /// `CompileMacro.cs` resource layout), and append the payload to the
 /// `openrecorder-run` template binary.
 ///
-/// The Rust port has no licence check, so the 30-command trial cap always
-/// applies ([`TRIAL_COMMAND_LIMIT`]); the truncation is reported via
+/// The standalone CLI path has no licence state, so the 30-command trial
+/// cap applies ([`TRIAL_COMMAND_LIMIT`]); the truncation is reported via
 /// [`CompileReport::truncated`] for the CLI to surface.
 pub fn compile_macro(
     input: &Path,
@@ -164,6 +164,7 @@ pub fn compile_macro(
 ///
 /// `licensed` mirrors the C# `verifyResult != VerifyResult.OK` gate:
 /// the 30-command cap and reminder only apply to unlicensed builds.
+/// (Standalone CLI compiles pass `false` — no licence state.)
 pub fn compile_commands(
     commands: &[eng::SharedCommand],
     output: &Path,
@@ -225,9 +226,20 @@ fn play_payload_with(payload: &str, platform_host: Box<dyn eng::PlatformHost>) -
         (text, eng::compiled_exe_trailer_line(payload))
     };
 
-    // C# `Settings.Load()` then `ApplySettings(trailer)` — only keys
-    // present in the trailer overwrite the loaded settings.
-    let mut settings = eng::load_settings();
+    // Original `extp_etl` `Settings`: every playback field is a fixed
+    // const/default EXCEPT `SpeedCoefficient`, which the static ctor
+    // computes from the registry `PlaybackSpeed` +
+    // `PlaybackIgnoreTimeouts` values only. The Rust equivalent of that
+    // registry read is `settings.json`, so copy just those two keys onto
+    // a default `Settings` — the recorder's other mutable settings
+    // (NumberOfPlaybacks, PauseOnMouse, DontRestore…) must NOT leak into
+    // a compiled exe.
+    let user = eng::load_settings();
+    let mut settings = eng::Settings {
+        playback_speed: user.playback_speed,
+        playback_ignore_timeouts: user.playback_ignore_timeouts,
+        ..Default::default()
+    };
     if let Some(line) = &trailer_line {
         eng::apply_compiled_exe_trailer(&mut settings, line);
     }
