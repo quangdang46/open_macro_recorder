@@ -55,6 +55,11 @@ impl Rect {
         }
     }
 
+    /// Inclusive on ALL edges including right/bottom — deliberate: both
+    /// C# call sites hand-roll `x <= rect.Right && y <= rect.Bottom`
+    /// (`FindImageCommand.IsPointWihtinRect`, `RecordForm` relative-coords)
+    /// against exclusive-edge bounds, so the one-past-edge pixel counts
+    /// as inside. Do NOT "fix" to `<`.
     pub const fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
     }
@@ -766,6 +771,19 @@ pub fn vk_by_key_name(key: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rect_contains_includes_exclusive_edges() {
+        // `IsPointWihtinRect`/`RecordForm` both use `<= Right/Bottom`
+        // against exclusive-edge bounds — the one-past-edge pixel is
+        // inside. Pins the quirk against a well-meaning `<` "fix".
+        let r = Rect::new(10, 20, 30, 40); // pixels x:10..29, y:20..39
+        assert!(r.contains(10, 20));
+        assert!(r.contains(30, 40)); // one past the last pixel — inside
+        assert!(!r.contains(31, 20));
+        assert!(!r.contains(10, 41));
+        assert!(!r.contains(9, 20));
+    }
 
     #[test]
     fn keys_enum_name_matches_enum_getname() {
