@@ -162,7 +162,7 @@ fn main() -> ExitCode {
 
     // `Program.Main`: only `nominimize` is meaningful (checked as
     // `GetCommandLineArgs()[1]` in C# — first real arg here).
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
 
     let runtime = LauncherRuntime::new();
 

@@ -244,14 +244,18 @@ fn delay_prefix(text: &str) -> Option<(usize, i32)> {
     Some((idx + " : ".len(), ms))
 }
 
-/// `Substring(start)` in chars, like the C# `Substring(8)`/`Substring(10)`
-/// used for `LABEL`/`COMMENT`. Returns `None` when the line has fewer than
-/// `start` chars — the C# out-of-range throw.
-fn substring_chars(s: &str, start: usize) -> Option<String> {
-    if s.chars().count() < start {
+/// `Substring(start)` counting UTF-16 code units, like the C#
+/// `Substring(8)`/`Substring(10)` used for `LABEL`/`COMMENT` — non-BMP
+/// chars count as 2 units. Returns `None` when the line has fewer than
+/// `start` UTF-16 units — the C# out-of-range throw. A boundary that
+/// splits a surrogate pair yields a lone surrogate in C#; Rust `String`
+/// can't hold one, so `from_utf16_lossy` emits U+FFFD instead.
+pub(crate) fn substring_utf16(s: &str, start: usize) -> Option<String> {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    if units.len() < start {
         return None;
     }
-    Some(s.chars().skip(start).collect())
+    Some(String::from_utf16_lossy(&units[start..]))
 }
 
 /// Build a `DelayCommand` for the `<int> : ` prefix path by dispatching a
@@ -316,7 +320,7 @@ fn command_from_string(
     for f in factories {
         for &(prefix, offset) in f.line_prefixes() {
             if text.starts_with(prefix) {
-                let payload = substring_chars(text, offset).ok_or_else(|| {
+                let payload = substring_utf16(text, offset).ok_or_else(|| {
                     ParseError::new(
                         ctx,
                         format!(
@@ -472,6 +476,14 @@ pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, Pa
 pub fn read_text_csharp(path: &str) -> std::io::Result<String> {
     let bytes = std::fs::read(path)?;
     Ok(decode_stream_reader(&bytes))
+}
+
+/// `StreamReader` decode for in-memory bytes — same BOM sniff + lossy
+/// fallback as [`read_text_csharp`]. Used by the compiled-runner payload
+/// path, where the original `new StreamReader(stream)` never fails on
+/// byte content either.
+pub fn decode_csharp_bytes(bytes: &[u8]) -> String {
+    decode_stream_reader(bytes)
 }
 
 fn decode_stream_reader(bytes: &[u8]) -> String {

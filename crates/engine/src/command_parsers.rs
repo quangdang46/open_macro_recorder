@@ -48,7 +48,10 @@ fn fields<'a>(matched: MatchedLine<'a>) -> Result<(&'a str, Vec<&'a str>), Strin
 /// malformed/overflow input. Otherwise the key-name table, unknown → 0.
 fn key_code_strict(key: &str) -> Result<i32, String> {
     if key.contains("KeyCode") {
-        let tail: String = key.chars().skip(7).collect();
+        // C# `key.Substring(7)` counts UTF-16 code units.
+        let tail = String::from_utf16_lossy(
+            &key.encode_utf16().skip(7).collect::<Vec<u16>>(),
+        );
         return tail
             .trim()
             .parse::<i32>()
@@ -169,13 +172,12 @@ impl CommandParser for FlowParser {
 pub struct InputParser;
 
 /// C# `s.Substring(1)` for the coordinate-prefix path: drops the first
-/// char unconditionally; an empty string is the `ArgumentOutOfRange`
-/// throw (a parse error here).
+/// UTF-16 code unit unconditionally; an empty string (or a string with
+/// fewer than 1 unit — same thing) is the `ArgumentOutOfRange` throw
+/// (a parse error here). Splitting a surrogate pair leaves a lone
+/// surrogate in C#, U+FFFD here — both fail downstream `int.Parse`.
 fn substring1(s: &str) -> Result<String, String> {
-    if s.is_empty() {
-        return Err("Substring(1) out of range".to_string());
-    }
-    Ok(s.chars().skip(1).collect())
+    mcr::substring_utf16(s, 1).ok_or_else(|| "Substring(1) out of range".to_string())
 }
 
 /// `Mouse : X : Y : Event : WheelDelta : useCurXY : randCoords`.
@@ -544,7 +546,9 @@ impl CommandParser for IfParser {
             }
             "IF PIXEL FOUND" => mcr::shared_command(IfPixelFoundCommand {
                 color: parse_uint(field(&fields, 1)?)?,
-                foreground_window_only: flag_field(&fields, 2),
+                // C# reads `array[2]` unguarded in the object initializer —
+                // a 2-field line throws IndexOutOfRange and aborts the load.
+                foreground_window_only: field(&fields, 2)? == "1",
                 search_in_rect: flag_field(&fields, 3),
                 rectangle_to_search_in: pixel_rect(&fields)?,
             }),

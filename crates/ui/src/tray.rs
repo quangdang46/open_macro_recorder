@@ -107,7 +107,7 @@ mod imp {
     use super::{default_icon_path, icon_rgba, TrayEvent, TrayMenuItem, TRAY_TOOLTIP};
     use std::path::Path;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
     /// Live `NotifyIcon` equivalent. `!Send` — create, poll and drop it
     /// on the UI thread only.
@@ -190,14 +190,12 @@ mod imp {
         /// one `LauncherRuntime::request_show`/`request_exit`.
         pub fn poll_events(&self) -> Vec<TrayEvent> {
             let mut events = Vec::new();
-            // `notifyIcon1_DoubleClick` — left button only (C#
-            // DoubleClick fires for the primary button).
+            // `notifyIcon1_DoubleClick` — WinForms `NotifyIcon.WndProc`
+            // routes WM_L/R/MBUTTONDBLCLK to `WmMouseDown(_, 2)` ->
+            // `OnDoubleClick` for ANY button, so right/middle
+            // double-clicks restore the window too.
             while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-                if let TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                } = event
-                {
+                if matches!(event, TrayIconEvent::DoubleClick { .. }) {
                     events.push(TrayEvent::ShowWindow);
                 }
             }

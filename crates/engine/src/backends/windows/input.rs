@@ -131,7 +131,10 @@ pub fn send_key(vk: i32, event: KeyboardEventType) {
 
 /// Extra surface (not in `PlatformHost`): type `text` as UTF-16
 /// `KEYEVENTF_UNICODE` key events — the C# original has no equivalent (it
-/// always pastes via clipboard), provided for future use.
+/// always pastes via clipboard), provided for future use. NOTE: emits one
+/// down+up pair per UTF-16 code unit, so surrogate pairs are NOT paired
+/// downs-then-ups — unverified against any reference; do not wire up
+/// without checking.
 pub fn send_text(text: &str) {
     let units: Vec<u16> = text.encode_utf16().collect();
     if units.is_empty() {

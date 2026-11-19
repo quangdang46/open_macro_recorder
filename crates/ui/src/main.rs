@@ -203,7 +203,20 @@ fn main() -> ExitCode {
 
     // `Environment.GetCommandLineArgs` minus argv[0] — C# `CmdArgsList[1]`
     // is `raw[0]` here (see `app::cli` docs for the exact semantics).
-    let cli = app::cli::parse_cli_args(std::env::args().skip(1));
+    let cli = app::cli::parse_cli_args(app::cli::env_args_lossy().skip(1));
+
+    // macOS TCC prompts (platform addition — Windows needs none): the
+    // request_* helpers trigger the async system prompts; the app works
+    // without them but RECORD/PLAY/screen commands silently fail.
+    // Hoisted above the `--play` early-return so scheduled/headless
+    // playback still gets the prompts on a fresh install.
+    #[cfg(target_os = "macos")]
+    {
+        use eng::backends::macos::permissions;
+        permissions::request_accessibility();
+        permissions::request_input_monitoring();
+        permissions::request_screen_recording();
+    }
 
     // Headless `--play file.mcr` runs BEFORE the single-instance check —
     // reference-design `Program.Main` order; scheduled tasks must work while
@@ -338,16 +351,6 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     let license = ui::licensing::LicenseState::load();
     state.is_licensed = license.is_licensed();
     state.license_title_suffix = license.title_suffix();
-    // macOS TCC prompts (platform addition — Windows needs none): the
-    // request_* helpers trigger the async system prompts; the app works
-    // without them but RECORD/PLAY/screen commands silently fail.
-    #[cfg(target_os = "macos")]
-    {
-        use eng::backends::macos::permissions;
-        permissions::request_accessibility();
-        permissions::request_input_monitoring();
-        permissions::request_screen_recording();
-    }
     if let Some(file) = &launch.file {
         match state.open_file_startup(file) {
             // C# `LoadFile` returns silently on a missing file.
@@ -381,7 +384,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // `PlaybackForm.StopPlayback`: `Settings.AutoCloseShellOpen &&
     // Environment.GetCommandLineArgs().Length > 1` — `Length > 1` counts
     // argv[0], so any user argument (`/sched`, `/c`, `/a`, a file) arms it.
-    recorder.set_launched_with_args(std::env::args().len() > 1);
+    recorder.set_launched_with_args(app::cli::env_args_lossy().count() > 1);
     // C# cut/copy/paste go through the OS clipboard (`Clipboard.Clear` /
     // `ClipboardHelper.SetClipboardValue` / `Clipboard.GetText`).
     state
@@ -655,13 +658,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let _ = &window;
     }
 
-    // Startup gate — C# `Program.Main` shows `TrialForm` before
-    // `MainForm` while unlicensed (only "Evaluate" continues; any other
-    // close exits). Licensed builds fall through to the Welcome screen,
-    // which is the C# `MainForm_Shown` branch. The startup update probe
-    // (`Program.Main`: `if (!IsAutoPlayFileOnStart)
-    // new Updater().UpdateApplicationAsync()`) fires inside the gate's
-    // resolve paths — after TrialForm closes, before MainForm runs.
+    // Startup gate — per the xplat reference `Program.Main` goes straight to
+    // `Application.Run(new MainForm())`: NO TrialForm and NO startup
+    // update probe (both exist only in the reference ORIGINAL's
+    // `Program.cs`; see internal notes H22). `maybe_show_startup_gate`
+    // performs the release/pending-autoplay/Welcome resolution only.
     dialog_shell::maybe_show_startup_gate(&ctx);
 
     // `menu-action` — the shell's single dispatch point; every
@@ -1549,9 +1550,23 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
         let proceed = !ctx.state.borrow().dirty() || dialog_shell::confirm_discard_open();
         if proceed {
             let outcome = ctx.state.borrow_mut().open_file(&path);
-            if matches!(outcome, FileOutcome::Loaded { .. }) {
-                dialog_shell::sync_recorder_collection(&ctx.state, &ctx.recorder);
-                ctx.refresh.set(true);
+            match outcome {
+                FileOutcome::Loaded { .. } => {
+                    dialog_shell::sync_recorder_collection(&ctx.state, &ctx.recorder);
+                    ctx.refresh.set(true);
+                }
+                // C# `ShowMe`->`OpenFile`->`LoadFile` throws out of
+                // `ReadCommandsFromFile` into the unhandled-exception
+                // path; surface it like every other open path instead of
+                // dropping it silently.
+                FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
+                    eprintln!("openrecorder: cannot load {path}: {e}");
+                    dialog_shell::message_dialog()
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_description(format!("Cannot load {path}:\n{e}"))
+                        .show();
+                }
+                FileOutcome::NotFound => {}
             }
         }
     }

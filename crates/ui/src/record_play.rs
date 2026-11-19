@@ -481,9 +481,9 @@ impl Inner {
 
     // ---------- hotkey registration ----------
 
-    /// Port of `RegisterHotkey`/`RegisterHotkeyWarn`: unregister-then-
-    /// register; a failed `try_register_hotkey` is recorded in
-    /// `hotkey_warning` (the C# shows a message box).
+    /// Port of `RegisterHotkey`/`RegisterHotkeyWarn`: register without
+    /// unregistering first; a failed `try_register_hotkey` is recorded
+    /// in `hotkey_warning` (the C# shows a message box).
     fn register_hotkey(&self, vk: i32, mods: HotkeyModifiers, name: &str, action: HotkeyAction) {
         self.register_hotkey_inner(vk, mods, name, action, true);
     }
@@ -1115,13 +1115,15 @@ impl Inner {
             if rec.is_paused() {
                 rec.resume(&*host);
             } else if hotkey_path {
-                // `_hkPause_Pressed`: PauseRecording + RemoveLastKeyEvent.
+                // `_hkPause_Pressed`: PauseRecording FIRST (bPause +
+                // unhook), THEN RemoveLastKeyEvent (RecordForm.cs:294-303).
+                rec.pause();
                 rec.trim_last_key_event(&settings);
-                rec.pause();
             } else {
-                // `RecordForm.TogglePause` (button): trims mouse clicks.
-                rec.trim_last_mouse_clicks(&*host, &settings);
+                // `RecordForm.TogglePause` (button): PauseRecording,
+                // then RemoveLastMouseClicks.
                 rec.pause();
+                rec.trim_last_mouse_clicks(&*host, &settings);
             }
         });
         self.sync_record_state();

@@ -604,8 +604,12 @@ impl MacroCommand for MouseCommand {
                 ctx.host.send_mouse_button(self.mouse_event_code, 0);
             }
             MouseEventCodes::Wheel => {
-                ctx.host
-                    .send_mouse_button(MouseEventCodes::Wheel, self.wheel_delta * WHEEL_DELTA);
+                // C# `wheelDelta * 120` is unchecked — wrap like it does
+                // (release mode wraps; keep debug builds panic-free too).
+                ctx.host.send_mouse_button(
+                    MouseEventCodes::Wheel,
+                    self.wheel_delta.wrapping_mul(WHEEL_DELTA),
+                );
             }
             MouseEventCodes::Click | MouseEventCodes::RightClick => {
                 let swapped = ctx.host.mouse_buttons_swapped();

@@ -548,11 +548,17 @@ impl InputRecorder for Recorder {
     }
 
     /// C# `Start`: resets the delay clock and the delta-mode last point.
-    /// (`_paused`/`_justResumed` are intentionally left alone — the original
-    /// doesn't reset them either; backends install their hooks around this.)
+    /// The original builds a fresh `RecordForm` per session, so a reused
+    /// `Recorder` must also drop the previous session's pause/just-resumed
+    /// flags and command list — otherwise a pause→stop→start cycle via the
+    /// `InputRecorder` API would record nothing (`paused` stuck) and
+    /// accumulate stale commands.
     fn start(&mut self, host: &dyn PlatformHost) -> bool {
         self.last_event_ms = host.tick_count();
         self.mouse.clear();
+        self.paused = false;
+        self.just_resumed = false;
+        self.commands.clear();
         self.recording = true;
         true
     }

@@ -13,10 +13,9 @@
 //! - `Modifier { vk, down }` -> same (C# `RecordModifier` emits a plain
 //!   KeyboardCommand; `flagsChanged` inference already done here)
 //! - `MouseMove { x, y }` -> `Recorder::on_mouse_move`
-//! - `MouseButton { button, down, x, y }` -> `Recorder::on_mouse_button`
-//!   with `LeftButtonDown/Up`, `RightButtonDown/Up`, `MiddleButtonDown/Up`;
-//!   `button_number >= 4` maps to `Other(523/524)` (the raw
-//!   `WM_XBUTTONDOWN/UP` ids Windows records for XBUTTON1/2)
+//! - `MouseButton { button, down, x, y }` -> `Recorder::on_mouse_button`;
+//!   EVERY `OtherMouse*` event maps to `Middle` unconditionally (the
+//!   reference `MacInput.RecordMouseButton` has no button-number check)
 //! - `Scroll { delta_y, delta_x }` -> `Recorder::on_mouse_wheel` with
 //!   `WheelScroll { code: Wheel, raw_delta: delta_y,
 //!   units_per_notch: MACOS_SCROLL_UNITS_PER_NOTCH, use_current_position: true }`
@@ -44,10 +43,10 @@ pub enum RecordedMouseButton {
     Left,
     Right,
     Middle,
-    /// `OtherMouseDown/Up` with `button_number >= 4` (buttons beyond
-    /// center). Windows has no dedicated enum member for XBUTTON1/2 —
-    /// its hook records the raw `WM_XBUTTONDOWN`/`UP` message ids as
-    /// `MouseEventCodes::Other`, which is what this maps to.
+    /// Currently unreachable — `convert_event` maps every
+    /// `OtherMouse*` to `Middle` like the reference. Retained because its
+    /// `event_code` documents the Windows `WM_XBUTTONDOWN/UP` ids
+    /// (523/524) that `MouseEventCodes::Other` would carry on Windows.
     Extra,
 }
 
@@ -98,13 +97,12 @@ pub enum RecordedInputEvent {
         x: i32,
         y: i32,
     },
-    /// Scroll wheel. `delta_y`/`delta_x` are the raw
-    /// `kCGScrollWheelEventDeltaAxis1`/`Axis2` values; convert each with
+    /// Scroll wheel. `delta_y` is the raw
+    /// `kCGScrollWheelEventDeltaAxis1` value; convert with
     /// `round(delta / MACOS_SCROLL_UNITS_PER_NOTCH)` and record with
     /// `UseCurrentPositionIgnoreXY` semantics (C# `RecordScroll`).
-    /// Windows records horizontal scrolls as a separate
-    /// `WM_MOUSEHWHEEL` message → `HorizontalWheel` command; emit one
-    /// wheel record per nonzero axis.
+    /// Only Axis1 is read — horizontal scroll (Axis2) is never
+    /// recorded, matching the reference (`delta_x` is always 0).
     Scroll { delta_y: i32, delta_x: i32 },
 }
 

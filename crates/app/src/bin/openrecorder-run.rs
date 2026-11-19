@@ -19,7 +19,9 @@ use openrecorder_app as app;
 const USAGE: &str = "usage: openrecorder-run [file.mcrpack|file.exe|file.mcr]";
 
 fn payload_arg() -> Result<Option<String>> {
-    let mut positional = std::env::args().skip(1).filter(|a| !a.starts_with('-'));
+    let mut positional = openrecorder_app::cli::env_args_lossy()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'));
     let Some(path) = positional.next() else {
         return Ok(None);
     };
@@ -34,9 +36,7 @@ fn payload_self() -> Result<String> {
     let bytes = std::fs::read(&exe)
         .with_context(|| format!("cannot read own executable {}", exe.display()))?;
     match app::extract_embedded_payload(&bytes) {
-        Some(payload) => {
-            String::from_utf8(payload.to_vec()).context("embedded payload is not valid UTF-8")
-        }
+        Some(payload) => Ok(openrecorder_engine::mcr::decode_csharp_bytes(payload)),
         None => anyhow::bail!("No embedded macro found."),
     }
 }
@@ -69,7 +69,7 @@ fn run() -> Result<i32> {
 }
 
 fn main() -> ExitCode {
-    if std::env::args().any(|a| a == "-h" || a == "--help") {
+    if openrecorder_app::cli::env_args_lossy().any(|a| a == "-h" || a == "--help") {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }

@@ -294,6 +294,51 @@ fn invalid_utf8_is_lossy_not_fatal() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `decode_csharp_bytes` is the in-memory twin of `read_text_csharp`
+/// (compiled-runner payloads): BOM sniff + lossy fallback, never fails.
+#[test]
+fn decode_csharp_bytes_bom_variants() {
+    // UTF-16LE BOM.
+    let mut le = vec![0xFF, 0xFE];
+    for u in "DELAY : 1".encode_utf16() {
+        le.extend_from_slice(&u.to_le_bytes());
+    }
+    assert_eq!(mcr::decode_csharp_bytes(&le), "DELAY : 1");
+
+    // UTF-16BE BOM.
+    let mut be = vec![0xFE, 0xFF];
+    for u in "DELAY : 1".encode_utf16() {
+        be.extend_from_slice(&u.to_be_bytes());
+    }
+    assert_eq!(mcr::decode_csharp_bytes(&be), "DELAY : 1");
+
+    // UTF-32LE BOM takes precedence over the UTF-16LE prefix.
+    let mut u32le = vec![0xFF, 0xFE, 0x00, 0x00];
+    for c in "DELAY : 1".chars() {
+        u32le.extend_from_slice(&(c as u32).to_le_bytes());
+    }
+    assert_eq!(mcr::decode_csharp_bytes(&u32le), "DELAY : 1");
+
+    // UTF-8 BOM stripped; bare UTF-8 passes through.
+    assert_eq!(
+        mcr::decode_csharp_bytes(&[0xEF, 0xBB, 0xBF, b'D', b'E', b'L']),
+        "DEL"
+    );
+    assert_eq!(mcr::decode_csharp_bytes(b"DELAY : 1"), "DELAY : 1");
+}
+
+/// Invalid bytes decode lossily (U+FFFD) instead of erroring — the
+/// compiled runner's `new StreamReader(stream)` never fails either.
+#[test]
+fn decode_csharp_bytes_invalid_utf8_is_lossy() {
+    let out = mcr::decode_csharp_bytes(&[b'D', b'E', 0xE9, b'L']);
+    assert_eq!(out, "DE\u{FFFD}L");
+    // Odd-length UTF-16 tail gets one replacement char.
+    let mut odd = vec![0xFF, 0xFE];
+    odd.extend_from_slice(&[0x41, 0x00, 0x42]);
+    assert_eq!(mcr::decode_csharp_bytes(&odd), "A\u{FFFD}");
+}
+
 /// C# `GetCodeByKey`: `IndexOf("KeyCode") > -1` → `int.Parse(Substring(7))`
 /// throws on malformed input — the whole file parse aborts.
 #[test]

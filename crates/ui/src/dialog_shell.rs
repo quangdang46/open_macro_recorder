@@ -2575,7 +2575,17 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
                 // suffix) before `SaveFile` writes the bytes.
                 match ctx.state.borrow_mut().save_as_file(&path.to_string_lossy()) {
                     Ok(()) => post_dialog(ctx),
-                    Err(e) => eprintln!("openrecorder: cannot save {}: {e}", path.display()),
+                    // Reference `SaveFile` catch -> `MessageBox.Show(ex.Message,
+                    // "Error")`; the original crashes (no try/catch). Surface
+                    // the io error instead of only logging it.
+                    Err(e) => {
+                        eprintln!("openrecorder: cannot save {}: {e}", path.display());
+                        message_dialog()
+                            .set_level(rfd::MessageLevel::Error)
+                            .set_title("Error")
+                            .set_description(e.to_string())
+                            .show();
+                    }
                 }
             }
         }
@@ -2755,7 +2765,7 @@ pub fn close_app(ctx: &ShellCtx, window: &slint::Window, autoclose: bool) -> boo
     if !confirm_app_close(ctx) {
         return false;
     }
-    if std::env::args().count() == 1 || !autoclose {
+    if app::cli::env_args_lossy().count() == 1 || !autoclose {
         save_window_geometry(ctx, window);
     }
     let _ = slint::quit_event_loop();

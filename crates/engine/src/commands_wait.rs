@@ -214,6 +214,10 @@ impl MacroCommand for WaitForUserCommand {
         ctx.playback.pause_play_wait_for_user();
 
         let mut watch = None;
+        // `(resume_registered, abort_registered)` for the
+        // non-WaitForAnything branch — C# guards each tail unregister
+        // with the Hotkey's own `Registered` flag.
+        let mut registered = None;
         if self.wait_for_anything {
             let flag = return_flow.clone();
             watch = ctx.host.watch_any_input(Box::new(move || {
@@ -240,7 +244,7 @@ impl MacroCommand for WaitForUserCommand {
             // failed to register.
             let abort_flag = abort_macro.clone();
             let resume_flag = return_flow.clone();
-            ctx.host.try_register_hotkey(
+            let abort_registered = ctx.host.try_register_hotkey(
                 ctx.settings.abort_play_key,
                 ctx.settings.abort_play_key_mod,
                 Box::new(move || {
@@ -248,6 +252,7 @@ impl MacroCommand for WaitForUserCommand {
                     resume_flag.store(true, Ordering::SeqCst);
                 }),
             );
+            registered = Some((ok, abort_registered));
         }
 
         // C# reads `PauseInMilliseconds` raw here — a negative value makes
@@ -266,10 +271,21 @@ impl MacroCommand for WaitForUserCommand {
         drop(watch);
         // Original unregisters only its own wait hotkeys; the playback
         // abort/pause hotkeys are restored by ResumePlayWaitForUser.
+        // C# guards each with `if (_hotkey.Registered)` — unregistering
+        // a chord we failed to register could remove ANOTHER owner's
+        // hotkey (unregister is chord-scoped, not per-instance).
         if !self.wait_for_anything {
-            ctx.host.unregister_hotkey(self.key, self.modifiers);
-            ctx.host
-                .unregister_hotkey(ctx.settings.abort_play_key, ctx.settings.abort_play_key_mod);
+            if let Some((resume_ok, abort_ok)) = registered {
+                if resume_ok {
+                    ctx.host.unregister_hotkey(self.key, self.modifiers);
+                }
+                if abort_ok {
+                    ctx.host.unregister_hotkey(
+                        ctx.settings.abort_play_key,
+                        ctx.settings.abort_play_key_mod,
+                    );
+                }
+            }
         }
         // C# calls PauseExecution(100) without a playback host: no stop check.
         pause_execution(100, 0, None);
@@ -894,10 +910,9 @@ mod tests {
         // C# still attempts the abort hotkey even when the resume chord
         // fails — two registration attempts total.
         assert_eq!(f.host.registered.lock().unwrap().len(), 2);
-        // C# falls through to the unregister tail even on registration
-        // failure — both unregistrations still happen (no-ops on the
-        // host side for keys that were never registered).
-        assert_eq!(f.host.unregistered.lock().unwrap().len(), 2);
+        // C# guards each tail unregister with the Hotkey's `Registered`
+        // flag — both registrations failed, so nothing is unregistered.
+        assert_eq!(f.host.unregistered.lock().unwrap().len(), 0);
         assert_eq!(f.playback.pause_wait_calls.get(), 1);
         assert_eq!(f.playback.resume_wait_calls.get(), 1);
     }

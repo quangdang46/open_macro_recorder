@@ -19,8 +19,8 @@ const CF_UNICODETEXT: u32 = 13;
 /// `CF_TEXT` — the ANSI (system codepage) rendering .NET's
 /// `Clipboard.SetDataObject(string)` exposes alongside CF_UNICODETEXT.
 const CF_TEXT: u32 = 1;
-/// `GMEM_MOVEABLE | GMEM_ZEROINIT` — the flags the C# `GlobalAlloc(0x2002)`
-/// used for clipboard payloads.
+/// `GMEM_MOVEABLE | GMEM_DDESHARE` — 0x2002, the flags the C#
+/// `GlobalAlloc(8194)` used for clipboard payloads (not ZEROINIT).
 const GMEM_FLAGS: u32 = 0x2002;
 /// GDI-handle clipboard formats that cannot round-trip through HGLOBAL
 /// memory — skipped by the snapshot. C# `ClipboardHelper.GetClipboard`

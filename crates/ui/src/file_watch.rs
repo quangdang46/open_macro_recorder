@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use notify::event::ModifyKind;
 use notify::{EventKind, RecursiveMode, Watcher};
 
 /// Canonicalize so watcher event paths, `note_self_write` keys and the
@@ -65,8 +66,17 @@ impl FileWatch {
             // C# `MainForm.InitFileSystemWatcher` subscribes ONLY
             // `Changed` — Created/Deleted/Renamed produce no prompt,
             // so an atomic delete+recreate or rename-over is silently
-            // missed there too. Match that exactly.
-            if !matches!(event.kind, EventKind::Modify(_)) {
+            // missed there too. Match that exactly. Within Modify,
+            // FSW `Changed` covers data/size/timestamp writes; notify's
+            // `Name` (rename-to/from) and `Metadata` (chmod/attrib)
+            // kinds have no FSW `Changed` counterpart — a rename-over
+            // or attribute touch must not prompt.
+            if !matches!(
+                event.kind,
+                EventKind::Modify(
+                    ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Other
+                )
+            ) {
                 return;
             }
             for p in event.paths {

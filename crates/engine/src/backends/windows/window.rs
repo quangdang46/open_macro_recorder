@@ -39,6 +39,13 @@ struct EnumCtx {
     /// `EnumRegexWindowsProc` always returns true and keeps overwriting
     /// the field, so enumeration never stops early.
     found: HWND,
+    /// Set when the callback hits the first non-empty titled window with
+    /// an invalid regex — the C# `ArgumentException` propagates out of
+    /// `EnumWindows`, so we stop the enumeration and panic AFTER it
+    /// returns (a panic inside the `extern "system"` callback would
+    /// abort the process across the FFI boundary instead of reaching the
+    /// playback engine's `catch_unwind`).
+    invalid_regex_hit: bool,
     /// C# `EnumWindowsProc`/`EnumRegexWindowsProc` exclusions, resolved
     /// once per enumeration: the `Progman` "Program Manager" window, the
     /// desktop window, and any window parented to `Shell_TrayWnd`.
@@ -64,9 +71,6 @@ impl TitleMatcher {
     /// `Equals(OrdinalIgnoreCase) || Like` (Like is itself
     /// case-insensitive).
     fn is_match(&self, title: &str) -> bool {
-        if self.invalid_regex {
-            panic!("Invalid regular expression: {}", self.pattern);
-        }
         if let Some(re) = &self.regex {
             return re.is_match(title);
         }
@@ -124,6 +128,14 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
             return BOOL(1);
         }
         if let Some(m) = &ctx.matcher {
+            // C# `Regex.IsMatch` throws `ArgumentException` on the first
+            // non-empty titled window; the exception unwinds through
+            // `EnumWindows`. Flag it and stop — the panic is re-thrown
+            // by the caller after `enum_windows` returns.
+            if m.invalid_regex {
+                ctx.invalid_regex_hit = true;
+                return BOOL(0);
+            }
             if m.is_match(&title) {
                 // EnumRegexWindowsProc returns true unconditionally and
                 // overwrites _foundHwd on every match — the last match
@@ -174,6 +186,7 @@ pub fn window_titles() -> Vec<String> {
         matcher: None,
         titles: Vec::new(),
         found: HWND::default(),
+        invalid_regex_hit: false,
         progman: HWND::default(),
         desktop: HWND::default(),
         tray: HWND::default(),
@@ -252,6 +265,7 @@ pub fn window_exists(title: &str, treat_as_regex: bool) -> bool {
         matcher: None,
         titles: Vec::new(),
         found: HWND::default(),
+        invalid_regex_hit: false,
         progman: HWND::default(),
         desktop: HWND::default(),
         tray: HWND::default(),
@@ -268,11 +282,18 @@ pub fn find_window_by_title(title: &str, treat_as_regex: bool) -> Option<HWND> {
         matcher: Some(build_matcher(title, treat_as_regex)),
         titles: Vec::new(),
         found: HWND::default(),
+        invalid_regex_hit: false,
         progman: HWND::default(),
         desktop: HWND::default(),
         tray: HWND::default(),
     };
     enum_windows(&mut ctx);
+    // C# `Regex.IsMatch` throws `ArgumentException` on the first
+    // non-empty titled window — surface it here (outside the FFI
+    // callback) so it reaches the playback engine's `catch_unwind`.
+    if ctx.invalid_regex_hit {
+        panic!("Invalid regular expression: {title}");
+    }
     if ctx.found.is_invalid() {
         None
     } else {

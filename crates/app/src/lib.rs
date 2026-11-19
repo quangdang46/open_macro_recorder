@@ -104,10 +104,13 @@ fn find_magic(haystack: &[u8]) -> Option<usize> {
 /// the appended section; anything else -> the bytes ARE the payload text
 /// (a `.mcrpack` / plain `.mcr`).
 pub fn payload_from_bytes(bytes: &[u8]) -> Result<String> {
+    // The original `new StreamReader(stream)` decodes UTF-8 with U+FFFD
+    // replacement and never fails on byte content — same for the
+    // non-compiled file branch.
     if let Some(payload) = extract_embedded_payload(bytes) {
-        return String::from_utf8(payload.to_vec()).context("embedded payload is not valid UTF-8");
+        return Ok(eng::mcr::decode_csharp_bytes(payload));
     }
-    String::from_utf8(bytes.to_vec()).context("payload file is not valid UTF-8")
+    Ok(eng::mcr::decode_csharp_bytes(bytes))
 }
 
 /// Tolerant per-line parse — the `MacroRunner/Program.cs` contract

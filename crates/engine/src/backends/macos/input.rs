@@ -1,6 +1,6 @@
 //! Low-level macOS input primitives: VK<->macOS keycode mapping (port of
-//! `MacKeyMap.cs`), `CGEvent` injection, a `CGEventTap` listener thread and
-//! `global-hotkey` chord conversion.
+//! `MacKeyMap.cs`), `CGEvent` injection, `CGEventTap` listeners and the
+//! `MacHotkeyManager` chord conversion (`spawn_hotkey_tap`).
 //!
 //! Unlike the enigo spike path, everything here posts `CGEvent`s directly —
 //! the same mechanism as the C# `MacOSBackend`. `CGEventPost`,

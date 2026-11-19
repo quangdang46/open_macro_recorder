@@ -59,6 +59,16 @@ pub struct CliArgs {
     pub raw: Vec<String>,
 }
 
+/// `std::env::args()` panics on non-UTF-8 argv; C#
+/// `Environment.GetCommandLineArgs()` is lossless UTF-16. Decode via
+/// `args_os` + `to_string_lossy` (unpaired surrogates become U+FFFD —
+/// the closest a Rust `String` can get) so a weird filename arg can't
+/// crash the process before any handling.
+pub fn env_args_lossy() -> impl Iterator<Item = String> {
+    std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+}
+
 /// Parse `args` (typically `std::env::args().skip(1)`).
 pub fn parse_cli_args<I, S>(args: I) -> CliArgs
 where

@@ -68,10 +68,14 @@ pub const SCHEDULED_FILE: &str = "scheduled.json";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduledMacro {
     /// Absolute path of the `.mcr` file to play.
-    #[serde(rename = "File", default)]
+    #[serde(rename = "File", default, deserialize_with = "de_string_empty")]
     pub file: String,
     /// `"HH:mm"` start time (parsed leniently by [`parse_time`]).
-    #[serde(rename = "Time", default = "default_time")]
+    #[serde(
+        rename = "Time",
+        default = "default_time",
+        deserialize_with = "de_string_time"
+    )]
     pub time: String,
     /// `Daily` | `Weekly` | `Monthly` | `OneTime` | `Hourly`.
     #[serde(rename = "Frequency", default)]
@@ -90,8 +94,19 @@ pub struct ScheduledMacro {
     pub interval_minutes: i32,
     /// ISO datetime used for the OneTime calendar keys / schtasks `/sd`
     /// (empty -> "now + 5 minutes", the C# `FirstRunDate` fallback).
-    #[serde(rename = "FirstRun", default)]
+    #[serde(rename = "FirstRun", default, deserialize_with = "de_string_empty")]
     pub first_run: String,
+}
+
+/// STJ accepts `null` for reference-type fields — map it to the same
+/// value the C# consumers see for a null string (`""` file/first_run;
+/// `ParseTime` has `t ?? "09:00"` for `Time`).
+fn de_string_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
+fn de_string_time<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(default_time))
 }
 
 fn default_time() -> String {
@@ -157,7 +172,14 @@ impl Default for ScheduledMacro {
 }
 
 /// `ScheduledMacro.Frequency` — the five C# string values verbatim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+///
+/// The C# field is a plain `string`, so `JsonSerializer` accepts ANY
+/// value (unknown names, `null`, non-strings serialize-fail only for
+/// truly wrong JSON types); every consumer's `switch` falls through
+/// `_` to the Daily-ish arm. Deserialize mirrors that tolerance:
+/// anything unrecognized becomes `Daily` instead of failing the whole
+/// `scheduled.json` load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 pub enum Frequency {
     #[serde(rename = "Daily")]
     #[default]
@@ -170,6 +192,19 @@ pub enum Frequency {
     OneTime,
     #[serde(rename = "Hourly")]
     Hourly,
+}
+
+impl<'de> Deserialize<'de> for Frequency {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = Option::<String>::deserialize(d)?;
+        Ok(match s.as_deref() {
+            Some("Weekly") => Self::Weekly,
+            Some("Monthly") => Self::Monthly,
+            Some("OneTime") => Self::OneTime,
+            Some("Hourly") => Self::Hourly,
+            _ => Self::Daily,
+        })
+    }
 }
 
 impl Frequency {
@@ -509,13 +544,14 @@ pub fn parse_time(t: &str) -> (i32, i32) {
     let parts: Vec<&str> = (if t.is_empty() { "09:00" } else { t })
         .split(':')
         .collect();
+    // `int.TryParse` allows surrounding whitespace — trim first.
     let h = parts
         .first()
-        .and_then(|s| s.parse::<i32>().ok())
+        .and_then(|s| s.trim().parse::<i32>().ok())
         .unwrap_or(9);
     let m = parts
         .get(1)
-        .and_then(|s| s.parse::<i32>().ok())
+        .and_then(|s| s.trim().parse::<i32>().ok())
         .unwrap_or(0);
     (h.clamp(0, 23), m.clamp(0, 59))
 }
@@ -866,10 +902,13 @@ mod tests {
         store.load();
         assert!(store.all.is_empty());
 
-        // One bad frequency string fails the whole array like STJ.
+        // STJ accepts any Frequency string (the C# field is a plain
+        // string) — an unknown value falls through to Daily, so the
+        // entry still loads.
         fs::write(&path, r#"[{"File":"x","Frequency":"Fortnightly"}]"#).unwrap();
         store.load();
-        assert!(store.all.is_empty());
+        assert_eq!(store.all.len(), 1);
+        assert_eq!(store.all[0].frequency, Frequency::Daily);
         let _ = fs::remove_dir_all(&dir);
     }
 

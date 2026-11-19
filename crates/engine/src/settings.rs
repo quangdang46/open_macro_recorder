@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::primitives::HotkeyModifiers;
 
-/// Port of the `Settings` static class field set (Settings.cs) — all ~36
+/// Port of the `Settings` static class field set (Settings.cs) — all 37
 /// values with the original defaults, including the preserved typos in the
 /// JSON names (`StandartToolbar`, `HideRecordingConfimation`). Persistence is
 /// a separate bead; this is the in-memory model only.

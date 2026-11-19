@@ -879,7 +879,9 @@ impl CommandParser for MiscCommandParser {
             "MOVE WINDOW" => {
                 let mut c = MoveWindowCommand {
                     window_caption: mcr::unescape_title(field(&fields, 1)?),
-                    treat_as_regex: flag_field(&fields, 2),
+                    // C# reads `array[2]` unguarded in the object
+                    // initializer — a 2-field line throws and aborts.
+                    treat_as_regex: field(&fields, 2)? == "1",
                     state: 0,
                     rect: Rect::EMPTY,
                 };

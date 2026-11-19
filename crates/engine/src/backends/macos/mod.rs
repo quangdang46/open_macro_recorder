@@ -1,6 +1,8 @@
 //! macOS backend: `PlatformHost` + `PlaybackHost` implemented on top of
 //! CoreGraphics (`CGEvent` injection/taps, `CGWindowList` via xcap),
-//! `xcap` screen capture, `arboard` clipboard and `global-hotkey`.
+//! `xcap` screen capture, `arboard` clipboard and a `CGEventTap`-based
+//! hotkey manager (`input.rs` — the `global-hotkey` crate was dropped,
+//! see internal notes H17).
 //!
 //! Port of `MacOSBackend.cs` / `MacInput.cs`. All input injection goes
 //! through `CGEventPost` on the HID event tap and is therefore safe to
@@ -11,7 +13,8 @@
 //! ## Required macOS permissions (System Settings → Privacy & Security)
 //!
 //! - **Accessibility** — `CGEventPost` injection, `CGEventTap` listeners
-//!   (hotkeys via global-hotkey, `watch_any_input`, `MacInputRecorder`).
+//!   (hotkeys via the `MacHotkeyManager` tap, `watch_any_input`,
+//!   `MacInputRecorder`).
 //! - **Input Monitoring** — may additionally be prompted for `CGEventTap`
 //!   listeners on newer macOS.
 //! - **Screen Recording** — `xcap`/`CGWindowListCreateImage` capture;
@@ -31,6 +34,7 @@ pub use recorder::{
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arboard::Clipboard;
 use core_graphics::base::{kCGBitmapByteOrder32Big, kCGImageAlphaPremultipliedLast};
@@ -212,7 +216,12 @@ impl PlatformHost for MacosHost {
                 Ok(l) => l,
                 Err(_) => return false,
             };
-            list.retain(|h| !(h.vk == vk && h.mods == mods));
+            // Win32 `RegisterHotKey` fails on a duplicate chord —
+            // first-wins. Mirror that instead of replacing the
+            // callback so colliding registrations resolve like C#.
+            if list.iter().any(|h| h.vk == vk && h.mods == mods) {
+                return false;
+            }
             list.push(HotkeyEntry {
                 vk,
                 mods,
@@ -525,7 +534,9 @@ impl PlatformHost for MacosHost {
         // itself, honouring double quotes — `split_whitespace` would break
         // arguments containing spaces.
         cmd.args(split_arguments(arguments));
-        let _ = cmd.output();
+        // C# `Process.Start` is fire-and-forget — spawn and detach rather
+        // than `output()`, which would block the caller until `open` exits.
+        let _ = cmd.spawn();
     }
 
     /// Port of MacOSBackend.Shutdown: 2 -> restart, 0 -> log out, else shut down.
@@ -623,11 +634,10 @@ fn window_ax_state(w: &window_list::WindowEntry) -> i32 {
         quote(&w.owner),
         quote(&w.name),
     );
-    let Ok(out) = Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(script)
-        .output()
-    else {
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.arg("-e").arg(script);
+    let out = output_with_timeout(cmd, Duration::from_secs(5));
+    let Some(out) = out else {
         return 0;
     };
     if !out.status.success() {
@@ -652,11 +662,16 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Fire-and-forget like the C# `Process.Start` calls these port — the
+/// child is spawned detached (dropping `Child` does not kill it) so a
+/// wedged `osascript`/`open`/`scutil`/`CGSession` can never stall the
+/// calling thread. The xplat reference bounded its waits at 3-5 s; spawn
+/// is strictly better (no wait at all) and matches `Process.Start`.
 fn apple_script(script: &str) {
     let _ = Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg(script)
-        .output();
+        .spawn();
 }
 
 fn activate_app(owner: &str) {
@@ -667,7 +682,30 @@ fn activate_app(owner: &str) {
 }
 
 fn run_tool(exe: &str, args: &[&str]) {
-    let _ = Command::new(exe).args(args).output();
+    let _ = Command::new(exe).args(args).spawn();
+}
+
+/// `output()` with a hard timeout — used where stdout is actually
+/// needed (`window_ax_state`). A process that hasn't exited by the
+/// deadline is killed and `None` is returned (the C# callers treat a
+/// failed query as "no match"/default anyway).
+fn output_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// .NET on Unix splits `ProcessStartInfo.Arguments` itself
@@ -747,7 +785,7 @@ pub mod permissions {
     }
 
     /// Input Monitoring trust — required by `CGEventTap` listeners on
-    /// macOS 10.15+ (rdev/global-hotkey taps).
+    /// macOS 10.15+ (hotkey/recording/watch taps).
     pub fn preflight_input_monitoring() -> bool {
         unsafe { CGPreflightListenEventAccess() }
     }

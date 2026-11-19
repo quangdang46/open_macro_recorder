@@ -57,9 +57,13 @@ fn parse_args() -> Result<Args> {
         input: PathBuf::new(),
         output: None,
         runner: None,
-        settings: eng::CompiledExeSettings::default(),
+        // The original embeds the LIVE Settings hotkeys/flags
+        // (`MainForm.CompileToEXE` reads `Settings.AbortPlayKey` etc.), so
+        // seed from the user's settings.json rather than bare defaults —
+        // explicit --* flags still override below.
+        settings: eng::CompiledExeSettings::from(&eng::load_settings()),
     };
-    let mut iter = std::env::args().skip(1);
+    let mut iter = openrecorder_app::cli::env_args_lossy().skip(1);
     let mut positional: Vec<String> = Vec::new();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
