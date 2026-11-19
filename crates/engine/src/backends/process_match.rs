@@ -58,6 +58,33 @@ pub(crate) fn process_name_matches(
     }
 }
 
+/// `btnTest_Click`-facing variant of [`process_name_matches`]: `None`
+/// where the C# `FindProcessByName` throws — an empty stripped name
+/// (`Process.GetProcessesByName("")` ArgumentException) or an invalid
+/// regex pattern (`new Regex` ArgumentException, reached only after
+/// the exact-match pass fails, like the original ordering). The edit
+/// dialog maps `None` to "Error. Could not test the IF command." —
+/// `BaseEditIfForm.btnTest_Click`'s catch-all.
+pub(crate) fn process_name_matches_checked(
+    names: &[String],
+    process_name: &str,
+    treat_as_regex: bool,
+) -> Option<bool> {
+    let stripped = strip_exe_suffix(process_name);
+    if stripped.is_empty() {
+        return None;
+    }
+    if names.iter().any(|n| n.eq_ignore_ascii_case(stripped)) {
+        return Some(true);
+    }
+    if treat_as_regex {
+        let re = Regex::new(stripped).ok()?;
+        Some(names.iter().any(|n| re.is_match(n)))
+    } else {
+        Some(names.iter().any(|n| like(n, stripped)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

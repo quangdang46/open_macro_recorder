@@ -1,0 +1,24 @@
+TYPE DATE : d
+TYPE DATE : D
+TYPE DATE : t
+TYPE DATE : T
+TYPE DATE : f
+TYPE DATE : F
+TYPE DATE : g
+TYPE DATE : G
+TYPE DATE : m
+TYPE DATE : M
+TYPE DATE : s
+TYPE DATE : u
+TYPE DATE : U
+TYPE DATE : y
+TYPE DATE : Y
+TYPE DATE : R
+TYPE DATE : r
+TYPE DATE : o
+TYPE DATE : O
+TYPE DATE : MM/dd/yyyy hh:mm:ss
+TYPE DATE : yyyy-MM-dd
+TYPE DATE : dd/MM/yyyy hh:mm:ss tt
+TYPE DATE : h:mm:ss.fff
+TYPE DATE : yyyy-MM-ddTHH:mm:sszzz

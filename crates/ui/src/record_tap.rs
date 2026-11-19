@@ -128,12 +128,18 @@ pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, Stri
 pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, String> {
     use openrecorder_engine::backends::InputHook;
 
+    let ready_inner = inner.clone();
     let hook = InputHook::start(move |ev| {
         if let Some(inner) = inner.upgrade() {
             inner.feed_windows_input(ev);
         }
     })
     .map_err(|e| e.to_string())?;
+    // C# `RecordForm_Load` stamps `_timeHolder` only after the hooks
+    // install — re-arm the delay clock now that events can flow.
+    if let Some(inner) = ready_inner.upgrade() {
+        inner.note_input_source_ready();
+    }
     Ok(InputTapHandle { hook: Some(hook) })
 }
 

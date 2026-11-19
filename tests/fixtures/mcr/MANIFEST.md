@@ -276,3 +276,29 @@ All 48 parser command types appear in valid serialized form:
 `BREAKPOINT`, `PAUSE PLAYBACK`, `LABEL`, `COMMENT`, `GOTO`, `FIND PIXEL`,
 `IF PIXEL FOUND`, `IF PIXEL COLOR EQUALS`, `FIND IMAGE`, `IF IMAGE`,
 `RUN CSHARP`.
+
+## Fixtures 22-37 — per-command-family edge corpus (wave expansion)
+
+Sixty fixtures added covering every command family's field edges, escapes,
+flow nesting, and realistic macro flows. All parse cleanly and round-trip
+through both serializers (verified by `corpus_roundtrip.rs`, whose valid
+count is now derived from the directory rather than hardcoded).
+
+| Series | Coverage |
+|---|---|
+| `22-wait-window-*` | `WAIT FOR` timeout tail (abs/overflow/non-numeric ms discards BOTH tail fields inside the C# try; `appear` is case-sensitive), caption escapes, `WAIT FOR PROCESS` name matching, `WAIT FOR CURSOR` bare-only quirk, `WAIT FOR USER` modifier matrix + `anything=1` skip-parse. Two null-producing lines document keyword quirks (`WAIT FOR CURSOR : 1`, `WAIT FOR WINDOW` is not an on-disk token). |
+| `23-wait-for-*` | Additional WAIT FOR CURSOR/USER/WINDOW/PROCESS edge variants. |
+| `24-if-pixel-*` | `IF PIXEL FOUND` / `IF PIXEL COLOR EQUALS` / `FIND PIXEL` rect (T:L:B:R), flags, `R`/`C` coord prefixes. |
+| `25-if-image-*` | `IF IMAGE` / `FIND IMAGE` field edges and payload quirks (valid base64 BMP payloads). |
+| `26-flow-nest-*` | `REPEAT`/`IF`/`GOTO`/`LABEL` nesting, random repeat, depth edges. |
+| `27-type-formats-*` | `TYPE DATE` single-char standard + custom formats, `TYPE ENVIRONMENT` app/env modes and literal edges. |
+| `28-keyboard-*` | `Keyboard` chords, event names, keycodes, named keys. |
+| `29-mouse-*` | `Mouse` coords/events/recorded/wheel field edges. |
+| `30-file-cmds-*` | `OPEN FILE`, `IF FILE EXISTS`, `DELETE FILE`, `COPY FILE`, `RUN CSHARP`. |
+| `31-process-cmds-*` | `WAIT FOR PROCESS`, `IF PROCESS EXISTS` name/regex/wildcard edges. |
+| `32-window-cmds-*` | `CLOSE WINDOW`, `SWITCH TO WINDOW`, `MOVE WINDOW`, `IF WINDOW *` families. |
+| `33-playmacro-*` | `PLAY MACRO` basic/child/edge/parent nesting (`.mcrpack` pair fixture). |
+| `34-delay-prefix-*` | `<int> : ` prefix values, whitespace, quirks across command types. |
+| `35-escapes-*` | `{#crlf#}` / ` :: ` escapes in text payloads, clipboard/C# payloads, window titles, and raw (non-unescaped) fields (`COMMENT`, `LABEL`, `GOTO`, `TYPE DATE`, `TYPE ENVIRONMENT`, `OPEN WEBSITE`, `DELETE FILE`, `COPY FILE`, `RASCONNECT`). |
+| `36-field-edge-*` | Empty-middle, numeric, trailing, and value edge fields across commands. |
+| `37-realworld-*` | Realistic end-to-end macro flows (daily report, file backup, game macro, login form, notepad note). |

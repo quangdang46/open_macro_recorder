@@ -965,6 +965,15 @@ impl IfProcessExistsCommand {
     pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
         host.process_exists(&self.process_name, self.treat_as_regex)
     }
+
+    /// `btnTest_Click`-facing variant: `None` where the C#
+    /// `FindProcessByName` throws (empty name →
+    /// `GetProcessesByName("")` ArgumentException; invalid pattern →
+    /// `new Regex` ArgumentException) — `BaseEditIfForm.btnTest_Click`'s
+    /// catch-all shows "Error. Could not test the IF command." for it.
+    pub fn eval_condition_checked(&self, host: &dyn crate::host::PlatformHost) -> Option<bool> {
+        host.process_exists_checked(&self.process_name, self.treat_as_regex)
+    }
 }
 
 // ---------- tests ----------

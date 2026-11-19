@@ -16,6 +16,9 @@ export component EditSwitchToWindowForm inherits EditDialogBase {
     title-text: "Switch to a window with a specified title";
 
     in property <[string]> window-titles: [];
+    // C# `Items.Clear()` on refresh -> SelectedIndex = -1; the
+    // editable combo's Text persists (CB_RESETCONTENT keeps edit text).
+    changed window-titles => { windows-combo.current-index = -1; }
     in-out property <string> window-title-text;
     in-out property <bool> treat-as-regex: false;
 

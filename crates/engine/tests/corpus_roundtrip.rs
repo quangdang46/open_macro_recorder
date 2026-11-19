@@ -167,7 +167,11 @@ fn every_fixture_round_trips_through_both_serializers() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 19, "expected 19 valid fixtures");
+    // Every `.mcr` except the two abort-at-first-bad-line fixtures is a
+    // valid corpus member — derive the count so new fixtures don't need
+    // a test edit.
+    let total = fixture_names().len();
+    assert_eq!(checked, total - 2, "valid-fixture count drifted");
 }
 
 /// `16-malformed-edge.mcr` aborts the whole-file parse at the first bad

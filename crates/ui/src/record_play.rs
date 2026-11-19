@@ -792,6 +792,15 @@ impl Inner {
         }
     }
 
+    /// Windows tap reports ready — re-arm the delay clock like
+    /// `RecordForm_Load`'s post-`InstallHooks` `_timeHolder` stamp so
+    /// hook-install latency isn't absorbed into the first DELAY.
+    #[cfg(windows)]
+    pub(crate) fn note_input_source_ready(&self) {
+        let host = self.host.clone();
+        let _ = self.with_recorder(|rec| rec.input_source_ready(&*host));
+    }
+
     /// Windows tap drain entry point — the same `RecordedInput` →
     /// `Recorder::on_*` translation as `WinInputRecorder::dispatch_event`,
     /// but feeding this session's `Recorder` instead of the backend's own.

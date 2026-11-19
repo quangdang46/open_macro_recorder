@@ -12,7 +12,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 
-use crate::backends::process_match::process_name_matches;
+use crate::backends::process_match::{process_name_matches, process_name_matches_checked};
 use crate::backends::windows_pure::strip_process_name_extension;
 
 /// All process names (without the ".exe" extension), like
@@ -64,4 +64,10 @@ pub(crate) fn process_names() -> Vec<String> {
 /// `PlatformHost::process_exists`.
 pub fn process_exists(process_name: &str, treat_as_regex: bool) -> bool {
     process_name_matches(&process_names(), process_name, treat_as_regex)
+}
+
+/// `PlatformHost::process_exists_checked` — the non-panicking variant
+/// for the edit dialog's Test button (`btnTest_Click` catch-all).
+pub fn process_exists_checked(process_name: &str, treat_as_regex: bool) -> Option<bool> {
+    process_name_matches_checked(&process_names(), process_name, treat_as_regex)
 }

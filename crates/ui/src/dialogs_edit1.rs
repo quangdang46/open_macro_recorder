@@ -955,13 +955,13 @@ pub fn window_titles_for_dialog(host: &dyn PlatformHost) -> Vec<String> {
     sort_titles(host.window_titles())
 }
 
-/// `FillProcList` — sorted process names for the combo. C#
-/// `ProcessNames()` is `Distinct().OrderBy(...)`, so identical comm
-/// names (e.g. per-process helpers) appear once.
+/// `FillProcList` — sorted process names for the combo. The WinForms
+/// `EditWaitProcessForm` adds every `Process.GetProcesses()` entry —
+/// duplicates remain (many `svchost`); `Sorted = true` sorts but does
+/// NOT dedup. (The `Distinct().OrderBy` helper belongs to the Avalonia
+/// reference, not the shipped WinForms form.)
 pub fn process_names_for_dialog(host: &dyn PlatformHost) -> Vec<String> {
-    let mut items = sort_titles(host.process_names());
-    items.dedup();
-    items
+    sort_titles(host.process_names())
 }
 
 /// `EditWaitForWindowForm` field state (the title list itself is an

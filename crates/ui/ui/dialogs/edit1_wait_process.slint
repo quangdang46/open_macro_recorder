@@ -13,6 +13,9 @@ export component EditWaitProcessForm inherits EditDialogBase {
     title-text: "By adding a WAIT FOR PROCESS statement you instruct the macro engine\nto wait for a particular process to appear or disappear.";
 
     in property <[string]> process-names: [];
+    // C# `Items.Clear()` on refresh -> SelectedIndex = -1; the
+    // editable combo's Text persists (CB_RESETCONTENT keeps edit text).
+    changed process-names => { processes-combo.current-index = -1; }
     in-out property <string> process-name-text;
     /// Mirrors `cmbProcesses.SelectedIndex` — set by Rust to the item
     /// index on an exact caption match (C# `ComboBox.Text` selects the

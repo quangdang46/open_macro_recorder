@@ -104,6 +104,9 @@ impl InputRecorder for WinInputRecorder {
                 // `WinInputHook.Start` / RecordForm_Load:
                 // `WinApi.TimeBeginPeriod(2)` once hooks are installed.
                 host.time_begin_period(2);
+                // RecordForm_Load then arms `_timeHolder` — re-stamp the
+                // delay clock so hook-install latency isn't recorded.
+                lock(&self.shared.recorder).input_source_ready(host);
                 true
             }
             Err(_) => {

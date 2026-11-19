@@ -1650,6 +1650,18 @@ fn open_register_dialog(ctx: &ShellCtx) {
             let _ = weak.upgrade();
         });
     }
+    {
+        // Drawn caption X + native close — C# TrialForm's X just closes
+        // the form (DialogResult.Cancel); no state is applied.
+        let weak = form.as_weak();
+        form.on_closed(move || {
+            if let Some(f) = weak.upgrade() {
+                let _ = f.hide();
+            }
+        });
+        form.window()
+            .on_close_requested(move || slint::CloseRequestResponse::HideWindow);
+    }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show register dialog: {e}");
     } else {
@@ -2177,6 +2189,25 @@ fn show_prompt_form(
             let spec = dialogs_misc::prompt_spec_from_form(&f);
             let _ = f.hide();
             on_result(spec, true);
+        });
+    }
+    {
+        // Drawn caption X — same semantics as the native close path:
+        // C# PromptForm has no CancelButton, so X is a Cancel that still
+        // yields the form values to playback callers.
+        let weak = form.as_weak();
+        let on_result = on_result.clone();
+        form.on_dismissed(move || {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            if respond_on_close {
+                let spec = dialogs_misc::prompt_spec_from_form(&f);
+                let _ = f.hide();
+                on_result(spec, false);
+            } else {
+                let _ = f.hide();
+            }
         });
     }
     // C# PromptForm defaults to CenterScreen + TopMost + taskbar entry;

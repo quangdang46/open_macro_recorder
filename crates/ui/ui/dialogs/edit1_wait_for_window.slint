@@ -13,6 +13,9 @@ export component EditWaitForWindowForm inherits EditDialogBase {
     title-text: "By adding a WAIT FOR WINDOW statement you instruct the macro engine to\nwait for a particular window to appear or disappear.";
 
     in property <[string]> window-titles: [];
+    // C# `Items.Clear()` on refresh -> SelectedIndex = -1; the
+    // editable combo's Text persists (CB_RESETCONTENT keeps edit text).
+    changed window-titles => { windows-combo.current-index = -1; }
     in-out property <string> window-title-text;
     /// Mirrors `cmbWindows.SelectedIndex`: the Rust side sets it to the
     /// item index when the loaded caption exactly matches a listed

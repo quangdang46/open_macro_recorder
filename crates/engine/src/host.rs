@@ -155,6 +155,19 @@ pub trait PlatformHost: Send + Sync {
     fn process_exists(&self, _name: &str, _treat_as_regex: bool) -> bool {
         false
     }
+    /// `btnTest_Click`-safe variant of [`process_exists`](Self::process_exists):
+    /// `None` where the C# `FindProcessByName` throws (empty stripped
+    /// name / invalid regex) — `BaseEditIfForm.btnTest_Click`'s
+    /// catch-all maps it to "Error. Could not test the IF command."
+    /// The default wraps `process_exists` in `catch_unwind`; the real
+    /// backends override with the non-panicking matcher so the
+    /// panic hook stays silent.
+    fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.process_exists(name, treat_as_regex)
+        }))
+        .ok()
+    }
     /// Running process names without the ".exe" suffix — feeds the
     /// EditWaitProcessForm dropdown (C# `Process.GetProcesses().Select(
     /// p => p.ProcessName)`). Default empty like the other unsupported ops.

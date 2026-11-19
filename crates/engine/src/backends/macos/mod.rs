@@ -513,6 +513,11 @@ impl PlatformHost for MacosHost {
         process::process_exists(name, treat_as_regex)
     }
 
+    /// `btnTest_Click` variant — `None` on the C# throw paths.
+    fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
+        process::process_exists_checked(name, treat_as_regex)
+    }
+
     /// `Process.GetProcesses().Select(p => p.ProcessName)` — EditWaitProcessForm.
     fn process_names(&self) -> Vec<String> {
         process::process_names()

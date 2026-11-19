@@ -604,6 +604,20 @@ impl Shared {
         slot.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Guarded unregister of the tracked playback chords — the
+    /// `PlaybackForm_FormClosing` `_hkAbort`/`_hkPause` `Registered`-flag
+    /// cleanup. `None` slots (failed registration or already-unregistered
+    /// WAIT FOR USER chords) are skipped, so a foreign hotkey squatting
+    /// the settings chord is never touched.
+    fn unregister_playback_hotkeys(&self) {
+        for slot in [&self.playback_abort_chord, &self.playback_pause_chord] {
+            let chord = self.playback_lock_chord(slot).take();
+            if let Some((vk, mods)) = chord {
+                self.host.unregister_hotkey(vk, mods);
+            }
+        }
+    }
+
     /// Port of `PlaybackEngine.PausePlayWaitForUser`'s engine side —
     /// the UI calls this (via its PlaybackHost impl) to stop mouse polling
     /// during WAIT FOR USER.
@@ -1134,6 +1148,12 @@ impl PlaybackEngine {
     /// Port of `PlaybackEngine.RegisterPlaybackHotkeys`.
     pub fn register_playback_hotkeys(&self) {
         self.shared.register_playback_hotkeys();
+    }
+    /// Guarded unregister of the tracked playback chords — the
+    /// `PlaybackForm_FormClosing` cleanup the launcher needs since it
+    /// has no strip-close path of its own.
+    pub fn unregister_playback_hotkeys(&self) {
+        self.shared.unregister_playback_hotkeys();
     }
     /// Port of `PlaybackEngine.StopMousePausePolling` — the UI calls this
     /// from its `PlaybackHost::pause_play_wait_for_user` implementation.

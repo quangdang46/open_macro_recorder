@@ -939,13 +939,13 @@ impl IfProcessDraft {
         let EditDialogFields::ProcessName(f) = guard.edit_dialog_fields()? else {
             return None;
         };
-        Some(
-            IfProcessExistsCommand {
-                process_name: f.process_name,
-                treat_as_regex: f.treat_as_regex,
-            }
-            .eval_condition(host),
-        )
+        // `btnTest_Click` catch-all: `None` on the C# throw paths
+        // (empty name, invalid regex) -> "Error. Could not test...".
+        IfProcessExistsCommand {
+            process_name: f.process_name,
+            treat_as_regex: f.treat_as_regex,
+        }
+        .eval_condition_checked(host)
     }
 
     pub fn from_form(form: &EditIfProcessForm) -> Self {

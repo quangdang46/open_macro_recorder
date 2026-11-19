@@ -22,6 +22,9 @@ export component EditMoveWndForm inherits EditDialogBase {
     title-text: "Macro recorder will attempt to move/resize a window with the specified title";
 
     in property <[string]> window-titles: [];
+    // C# `Items.Clear()` on refresh -> SelectedIndex = -1; the
+    // editable combo's Text persists (CB_RESETCONTENT keeps edit text).
+    changed window-titles => { windows-combo.current-index = -1; }
     in-out property <string> window-title-text;
     in-out property <bool> treat-as-regex: false;
     in-out property <int> window-state: 2;   // 0 maximize, 1 minimize, 2 normal

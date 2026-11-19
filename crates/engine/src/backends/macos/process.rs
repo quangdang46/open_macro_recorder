@@ -17,7 +17,7 @@
 
 use std::mem::{offset_of, size_of};
 
-use crate::backends::process_match::process_name_matches;
+use crate::backends::process_match::{process_name_matches, process_name_matches_checked};
 
 /// Mirror of XNU `struct extern_proc` (bsd/sys/proc.h) — only the
 /// layout matters; we never dereference the pointer fields. Field order
@@ -163,6 +163,12 @@ fn comm_name(field: &[u8]) -> String {
 /// ALL THREE passes.
 pub fn process_exists(process_name: &str, treat_as_regex: bool) -> bool {
     process_name_matches(&process_names(), process_name, treat_as_regex)
+}
+
+/// `PlatformHost::process_exists_checked` — the non-panicking variant
+/// for the edit dialog's Test button (`btnTest_Click` catch-all).
+pub fn process_exists_checked(process_name: &str, treat_as_regex: bool) -> Option<bool> {
+    process_name_matches_checked(&process_names(), process_name, treat_as_regex)
 }
 
 #[cfg(test)]

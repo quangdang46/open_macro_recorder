@@ -1,0 +1,31 @@
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+IF ITERATION EQUALS : 1 : 0
+MESSAGE BOX : outer first pass
+ELSE
+MESSAGE BOX : outer later pass
+ENDIF
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+IF ITERATION EQUALS : 2 : 1
+MESSAGE BOX : inner every second iteration
+ENDIF
+REPEAT : 4 : 0 : 0 :  : 0 : 0
+IF ITERATION EQUALS : 3 : 0
+EXIT LOOP
+ENDIF
+ENDREPEAT
+PAUSE PLAYBACK
+ENDREPEAT
+IF ITERATION EQUALS : 2 : 0
+MESSAGE BOX : third outer iteration
+ENDIF
+BREAKPOINT
+ENDREPEAT
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+IF ITERATION EQUALS : 1 : 1
+MESSAGE BOX : depth three modulo hit
+ENDIF
+ENDREPEAT
+ENDREPEAT
+ENDREPEAT

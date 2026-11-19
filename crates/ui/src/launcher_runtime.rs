@@ -217,19 +217,14 @@ impl PlaybackHost for LauncherPlaybackHost {
         }
     }
 
-    /// `PausePlayWaitForUser`: unregister the playback abort/pause chords +
-    /// stop the PauseOnMouse poll — same contract as `AppPlaybackHost`.
+    /// `PausePlayWaitForUser`: the engine proxy already performs the
+    /// guarded per-chord unregister (`PlaybackForm.PausePlayWaitForUser`
+    /// unregisters `_hkAbort`/`_hkPause` by their `Registered` flags) —
+    /// unregistering the *settings* chords here would kill a foreign
+    /// hotkey when registration failed or the settings changed
+    /// mid-playback. Only the mouse poll needs the host call.
     fn pause_play_wait_for_user(&mut self) {
         if let Some(inner) = self.inner() {
-            let s = inner.engine.settings();
-            for (vk, mods) in [
-                (s.abort_play_key, s.abort_play_key_mod),
-                (s.pause_play_key, s.pause_play_key_mod),
-            ] {
-                if vk != 0 {
-                    inner.host.unregister_hotkey(vk, mods);
-                }
-            }
             inner.engine.stop_mouse_pause_polling();
         }
     }
@@ -955,10 +950,16 @@ impl Inner {
         Ok(collection)
     }
 
-    /// `frmPlay_PlaybackFinished`: dispose form + `RegisterAllHotkeys`.
+    /// `frmPlay_PlaybackFinished`: `PlaybackForm_FormClosing` unregisters
+    /// the playback abort/pause chords (guarded by their `Registered`
+    /// flags — the engine's tracked-chord slots), then dispose +
+    /// `RegisterAllHotkeys`. Without the unregister the chords stayed
+    /// live after playback: pause could silently restart the macro and
+    /// the chords squatted against launcher entries.
     fn playback_finished(&self) {
         self.playing.store(false, Ordering::SeqCst);
         self.playing_index.store(-1, Ordering::SeqCst);
+        self.engine.unregister_playback_hotkeys();
         self.register_all();
     }
 }
