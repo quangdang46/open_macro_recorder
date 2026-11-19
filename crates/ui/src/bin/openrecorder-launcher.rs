@@ -189,6 +189,11 @@ fn main() -> ExitCode {
 }
 
 fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
+    // `StartMinimized && arg[1] != "nominimize"` — computed before the
+    // tray icon exists so `NotifyIcon.Visible` starts hidden instead of
+    // flashing visible until the post-window `set_visible` below.
+    let minimized = runtime.starts_minimized(&args);
+
     // Bare binaries get the generic executable icon in the Dock /
     // Cmd-Tab — the C# launcher shows its own `MainForm.ico`.
     #[cfg(target_os = "macos")]
@@ -295,7 +300,12 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     // `TrayIcon` is `!Send`: created and polled on this UI thread only.
     #[cfg(any(windows, target_os = "macos"))]
     let tray_inner: PlatformTray = match openrecorder_ui::tray::LauncherTray::new() {
-        Ok(t) => Some(t),
+        Ok(t) => {
+            // `MainForm_Resize` compatibility applied at construction: the
+            // NotifyIcon starts `Visible = minimized` — no visible flash.
+            t.set_visible(minimized);
+            Some(t)
+        }
         Err(e) => {
             eprintln!("openrecorder-launcher: tray icon unavailable: {e}");
             None
@@ -597,7 +607,6 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
 
     // ---- initial rows + start visibility -------------------------------------
     state.borrow_mut().refresh_rows(&window);
-    let minimized = state.borrow().runtime.starts_minimized(&args);
     #[cfg(any(windows, target_os = "macos"))]
     {
         // MainForm_Resize compatibility: icon visible iff the form is hidden.
