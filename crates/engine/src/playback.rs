@@ -121,6 +121,10 @@ struct PlaybackProxy<'a> {
     platform: &'a dyn PlatformHost,
     abort_chord: &'a Mutex<Option<(i32, HotkeyModifiers)>>,
     pause_chord: &'a Mutex<Option<(i32, HotkeyModifiers)>>,
+    /// The owning `Shared`, so `resume_play_wait_for_user` can re-arm the
+    /// playback chords engine-side (C# `ResumePlayWaitForUser` calls
+    /// `RegisterPlaybackHotkeys`) for hosts that don't do it themselves.
+    shared: &'a Shared,
 }
 
 impl PlaybackHost for PlaybackProxy<'_> {
@@ -179,6 +183,13 @@ impl PlaybackHost for PlaybackProxy<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .resume_play_wait_for_user();
+        // C# `ResumePlayWaitForUser` re-registers `_hkAbort`/`_hkPause`
+        // after the wait. UI hosts do this via
+        // `engine.register_playback_hotkeys()`; doing it engine-side too
+        // keeps headless/UI-less hosts (compiled runner, `--play`,
+        // scheduler) armed — idempotent, so the UI host's own re-arm is
+        // a no-op.
+        self.shared.register_playback_hotkeys();
     }
     fn show_message(&self, text: &str) {
         self.inner
@@ -264,6 +275,11 @@ struct Shared {
     /// thread is still tearing down — without it, resume could skip the
     /// spawn and strand the engine in "Playing" with no worker.
     worker_done: AtomicBool,
+    /// Claimed for the duration of `spawn_worker` so a `start()` racing
+    /// a `resume()` (or two `start()`s on different threads) can't both
+    /// pass the liveness guard and spawn two workers — C# serializes
+    /// this on the UI thread; the port needs the claim.
+    starting: AtomicBool,
     mouse_poll_stop: AtomicBool,
     /// Bumped on every `spawn_mouse_poll`; a poll thread exits when its
     /// captured generation goes stale, so a stop→restart inside one
@@ -516,6 +532,12 @@ impl Shared {
 
     /// Port of `PlaybackEngine.Resume`.
     fn resume(this: &Arc<Self>) {
+        // C# `ResumePlayback` is only reachable while paused mid-play;
+        // a bare `resume()` on a never-started engine must not boot a
+        // worker (no cursor save, no hotkeys, unpaired time_end_period).
+        if !this.has_started.load(Ordering::SeqCst) {
+            return;
+        }
         // Only resume an actual pause — prevents a duplicate worker when
         // called while already running (C# would spawn a second thread).
         if !this.is_paused.load(Ordering::SeqCst) {
@@ -536,6 +558,26 @@ impl Shared {
         // Claim the resume atomically after the re-block: a concurrent
         // resume that already cleared the flag must not double-spawn.
         if !this.is_paused.swap(false, Ordering::SeqCst) {
+            // Lost the claim. If `stop()` cleared the flag it also ran
+            // `block_input(false)` — but our `block_input(true)` may
+            // have landed AFTER it (stop completed between our flag
+            // checks and the claim). Undo our block or input stays
+            // blocked forever.
+            if this.is_stopped.load(Ordering::SeqCst) && this.block_input_enabled() {
+                this.quiet(|| {
+                    this.host.block_input(false);
+                });
+            }
+            return;
+        }
+        // We won the claim, but `stop()` may have completed between the
+        // flag checks and the swap — same undo needed before bailing.
+        if this.is_stopped.load(Ordering::SeqCst) {
+            if this.block_input_enabled() {
+                this.quiet(|| {
+                    this.host.block_input(false);
+                });
+            }
             return;
         }
         let status = this.play_status();
@@ -748,6 +790,14 @@ impl Shared {
 }
 
 fn spawn_worker(this: &Arc<Shared>) {
+    // Serialize the spawn: `start()`'s liveness guard runs ~40 lines
+    // before this call, so two callers can both observe "no worker" and
+    // reach here. Only the claim winner spawns; the loser returns —
+    // its flag mutations (`is_paused = false`, fresh counters) are
+    // compatible with the winner's worker.
+    if this.starting.swap(true, Ordering::SeqCst) {
+        return;
+    }
     // Clear `worker_done` BEFORE spawning: a pause hotkey landing in
     // the gap could otherwise let the new worker's pause-exit path
     // store `true` and have this `store(false)` clobber it, leaving
@@ -768,6 +818,7 @@ fn spawn_worker(this: &Arc<Shared>) {
             this.finish();
         }
     }
+    this.starting.store(false, Ordering::SeqCst);
 }
 
 fn spawn_mouse_poll(this: &Arc<Shared>) {
@@ -910,6 +961,7 @@ fn worker_main_inner(this: Arc<Shared>) {
                     platform: &*this.host,
                     abort_chord: &this.playback_abort_chord,
                     pause_chord: &this.playback_pause_chord,
+                    shared: &*this,
                 };
                 let mut repeaters = this.repeaters_lock();
                 let mut cmd = loaded
@@ -952,7 +1004,14 @@ fn worker_main_inner(this: Arc<Shared>) {
             };
 
             match outcome {
-                Ok(Some(jump)) => curr = jump,
+                // C# `ProcessCommand` applies the jump only when
+                // `!IsStopped` — a stop landing mid-command discards it
+                // (the `_currCmdNumber++` below still runs).
+                Ok(Some(jump)) => {
+                    if !this.is_stopped.load(Ordering::SeqCst) {
+                        curr = jump;
+                    }
+                }
                 Ok(None) => {}
                 Err(message) => {
                     this.playback_lock().show_message(&message);
@@ -960,16 +1019,18 @@ fn worker_main_inner(this: Arc<Shared>) {
             }
             curr += 1;
             this.curr_cmd_number.store(curr, Ordering::SeqCst);
-            if this.is_stopped.load(Ordering::SeqCst) {
-                // C# SetProgeressBar early-returns on IsStopped, so the
-                // aborted command does not tick the bar.
-                this.finish();
-                return;
-            }
+            // C# calls `SetProgeressBar()` unconditionally after
+            // `_currCmdNumber++` — the call fires even for the aborted
+            // command (it early-returns internally on IsStopped). Emit
+            // the event first so subscribers see the same sequence.
             this.emit(PlaybackEvent::ProgressChanged {
                 current: curr,
                 total: cmd_len,
             });
+            if this.is_stopped.load(Ordering::SeqCst) {
+                this.finish();
+                return;
+            }
         }
 
         count += 1;
@@ -1099,6 +1160,7 @@ impl PlaybackEngine {
             playback_pause_chord: Mutex::new(None),
             worker: Mutex::new(None),
             worker_done: AtomicBool::new(true),
+            starting: AtomicBool::new(false),
             mouse_poll_stop: AtomicBool::new(true),
             mouse_poll_gen: AtomicU64::new(0),
             mouse_move_counter: AtomicI64::new(0),
