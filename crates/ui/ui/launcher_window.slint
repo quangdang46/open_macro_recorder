@@ -487,10 +487,13 @@ export component LauncherWindow inherits DialogWindow {
                     // Checkbox hit-area: ItemChecked -> IsEnabled setter.
                     // Declared before row-ta so it wins the click; it also
                     // reports the selection click like a normal row click.
+                    // 16px = the drawn checkbox's right edge (x:3 w:13) —
+                    // WinForms ItemChecked only fires on the state image;
+                    // clicks at x>=16 select the row without toggling.
                     check-ta := TouchArea {
                         x: 0px;
                         y: 0px;
-                        width: 20px;
+                        width: 16px;
                         height: parent.height;
                         pointer-event(ev) => {
                             if (ev.kind == PointerEventKind.up
@@ -713,11 +716,17 @@ export component LauncherWindow inherits DialogWindow {
             private property <int> scroll-req: root.scroll-request;
             changed scroll-req => {
                 if (scroll-req >= 0) {
-                    let target-y = scroll-req * listview.row-h;
-                    flick.content-y = -min(
-                        max(target-y - (listview.view-h - listview.row-h) / 2,
-                            0px),
-                        listview.max-scroll);
+                    // WinForms `EnsureVisible` reveals the minimum amount:
+                    // only scroll when the row is outside the viewport.
+                    let row-top = scroll-req * listview.row-h;
+                    let row-bottom = row-top + listview.row-h;
+                    let view-top = -flick.content-y;
+                    let view-bottom = view-top + listview.view-h;
+                    if (row-top < view-top) {
+                        flick.content-y = -row-top;
+                    } else if (row-bottom > view-bottom) {
+                        flick.content-y = -(row-bottom - listview.view-h);
+                    }
                     root.scroll-request = -1;
                 }
             }

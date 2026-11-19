@@ -156,6 +156,27 @@ impl LauncherState {
 }
 
 fn main() -> ExitCode {
+    // Same `Program.Main` catch-all as the recorder, covering the whole
+    // body: prologue panics (runtime init, instance lock, window/tray
+    // construction) get ExceptionForm treatment too, not just
+    // `run_event_loop` panics.
+    openrecorder_ui::dialog_shell::install_panic_hook();
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(main_inner));
+    match result {
+        Ok(code) => code,
+        Err(payload) => {
+            let text = openrecorder_ui::dialog_shell::panic_text(&payload);
+            eprintln!("{text}");
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                openrecorder_ui::dialog_shell::show_exception_dialog(&text);
+            }));
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn main_inner() -> ExitCode {
     // Snapshot the OS dark-mode flag before any appearance override —
     // caption chrome follows the system appearance.
     openrecorder_ui::strips::init_chrome_dark();
@@ -653,17 +674,17 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             // exposes no minimise event, so poll `is_minimized` on the
             // tick; unminimize first so `hide()` leaves a clean state
             // (same end state as the C# `Hide()` — not iconic).
+            // Windows/macOS only: without a tray backend (Linux) hiding
+            // the window would leave no restore path.
+            #[cfg(any(windows, target_os = "macos"))]
             if !win.get_hidden()
                 && (win.window().is_minimized() || strips::native_window_minimized(win.window()))
             {
                 win.window().set_minimized(false);
                 win.set_hidden(true);
                 let _ = win.hide();
-                #[cfg(any(windows, target_os = "macos"))]
-                {
-                    if let Some(t) = tray.borrow().as_ref() {
-                        t.set_visible(true);
-                    }
+                if let Some(t) = tray.borrow().as_ref() {
+                    t.set_visible(true);
                 }
             }
 

@@ -267,7 +267,13 @@ impl Shared {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         for handler in handlers {
-            handler(event.clone());
+            // A panicking subscriber must not unwind through `emit`
+            // callers — `finish()` runs inside the worker's outer
+            // `catch_unwind` cleanup path where a second panic would
+            // abort the `Finished` emission and skip `time_end_period`.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handler(event.clone());
+            }));
         }
     }
 

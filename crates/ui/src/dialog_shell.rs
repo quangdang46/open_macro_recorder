@@ -2118,6 +2118,10 @@ fn show_prompt_form(
         Ok(f) => f,
         Err(e) => {
             eprintln!("openrecorder: cannot create prompt dialog: {e}");
+            // Playback callers block on `reply.recv()` — a form that
+            // never appears must still produce an answer or the worker
+            // hangs forever. Report the spec untouched as cancelled.
+            on_result(spec.clone(), false);
             return;
         }
     };
@@ -2158,6 +2162,10 @@ fn show_prompt_form(
     // only `MainForm.Find` overrides StartPosition to CenterParent.
     if let Err(e) = show_placed(&form, center_screen, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show prompt dialog: {e}");
+        // Same hang guard as the `PromptForm::new` failure above: no
+        // window means no OK/close event will ever fire `on_result`.
+        let spec = dialogs_misc::prompt_spec_from_form(&form);
+        on_result.as_ref()(spec, false);
     } else {
         // `ActiveControl` = numericUpDown1 (Integer) / textBox1 (String*).
         form.invoke_focus_primary();

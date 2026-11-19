@@ -633,8 +633,17 @@ pub fn keys_representation(vk: i32, mods: HotkeyModifiers) -> String {
 /// including the `"KeyCode<n>"` escape and the Return/Enter and
 /// Prior/PageUP / Next/PageDOWN aliases. Unknown names return 0.
 pub fn vk_by_key_name(key: &str) -> i32 {
-    if let Some(rest) = key.strip_prefix("KeyCode") {
-        if let Ok(parsed) = rest.parse::<i32>() {
+    // C# `GetCodeByKey`: `key.IndexOf("KeyCode") > -1` (ANY position, not
+    // a prefix) then `int.Parse(key.Substring(7))` — an absolute UTF-16
+    // offset, whitespace-tolerant, and a FormatException on garbage that
+    // aborts the .mcr read. This helper is the non-throwing variant used
+    // by UI/CLI callers; the strict parse path lives in
+    // `command_parsers::key_vk`. Out-of-range/invalid input yields 0.
+    if key.contains("KeyCode") {
+        let tail = String::from_utf16_lossy(
+            &key.encode_utf16().skip(7).collect::<Vec<u16>>(),
+        );
+        if let Ok(parsed) = tail.trim().parse::<i32>() {
             return parsed;
         }
     }

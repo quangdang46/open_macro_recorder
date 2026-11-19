@@ -625,11 +625,9 @@ pub fn hotkey_string(vk: i32, mods: HotkeyModifiers) -> String {
 
 /// Port of `Ext.Like` — unanchored, case-insensitive wildcard match where
 /// `*` matches any run and `?` any single char; everything else literal.
-/// The C# trims the input (`text.Trim()`) but NOT the pattern.
+/// The C# trims NEITHER side (`Regex.IsMatch(input, pattern, IgnoreCase)`).
 pub fn like(text: &str, pattern: &str) -> bool {
-    // C# `Like` runs `Regex.IsMatch(text.Trim(), ...)` — the TEXT is
-    // trimmed, the pattern is not.
-    let text: Vec<char> = text.trim().to_lowercase().chars().collect();
+    let text: Vec<char> = text.to_lowercase().chars().collect();
     let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
     // Unanchored IsMatch == the pattern matches some substring of text,
     // i.e. some prefix of text[i..] for some start i.
@@ -849,14 +847,19 @@ mod tests {
     }
 
     #[test]
-    fn like_trims_input_side_like_csharp() {
-        // C# `Ext.Like` runs `Regex.IsMatch(text.Trim(), ...)` — leading
-        // AND trailing whitespace on the subject is insignificant; the
-        // pattern is not trimmed.
+    fn like_does_not_trim_either_side() {
+        // C# `Ext.Like` is a bare `Regex.IsMatch(input, pattern,
+        // IgnoreCase)` — neither side is trimmed. Unanchored matching
+        // makes interior whitespace irrelevant, but edge whitespace is
+        // significant on BOTH sides.
         assert!(like(" foo ", "foo"));
         assert!(like("  abc  ", "abc"));
         assert!(!like("foo", " foo"));
         assert!(like("a foo b", "?foo"));
+        // The trim the old port applied would have made this false;
+        // C# matches the literal trailing space inside the subject.
+        assert!(like("foo ", "foo "));
+        assert!(!like("foo", "foo "));
     }
 
     #[test]

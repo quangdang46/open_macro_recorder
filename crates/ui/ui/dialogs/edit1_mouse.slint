@@ -14,7 +14,8 @@
 //   randomize-text          — numRandomize NumericUpDown.
 //   cursor-x/cursor-y       — lblX/lblY live cursor readouts (timer1_Tick).
 // F2 (VK113) captures cursor pos into X/Y, F3 (VK114) hides the recorder —
-// WinForms KeyPreview/KeyUp; left for the host to wire (no key plumbing yet).
+// handled inside DialogKeyScope via the capture-position/hide-recorder
+// callbacks wired by the host.
 import { EditDialogBase, GroupBoxPanel, DlgCheckBox, DlgRadioButton, EditableCombo, ComboPopup, QuestionLink, DialogKeyScope } from "../edit_dialog_base.slint";
 import { WinSpinInt } from "misc_widgets.slint";
 

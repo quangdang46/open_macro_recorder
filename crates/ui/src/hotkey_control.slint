@@ -302,7 +302,7 @@ export component HotkeyControl inherits TextInput {
         return (vk >= 96 && vk <= 105)   // VK_NUMPAD0..9
             || (vk >= 32 && vk <= 36)    // Space, PageUp, PageDown, End, Home
             || vk == 45                  // Insert
-            || vk == 47                  // Delete
+            || vk == 47                  // Help (VK_DELETE 46 resets instead)
             || vk == 106 || vk == 107    // NumPad *, +
             || vk == 109                 // NumPad -
             || vk == 111 || vk == 110    // NumPad /, .

@@ -143,14 +143,15 @@ pub fn parse_commands_tolerant(text: &str) -> Vec<eng::SharedCommand> {
 /// `CompileMacro.cs` resource layout), and append the payload to the
 /// `openrecorder-run` template binary.
 ///
-/// The standalone CLI path has no licence state, so the 30-command trial
-/// cap applies ([`TRIAL_COMMAND_LIMIT`]); the truncation is reported via
-/// [`CompileReport::truncated`] for the CLI to surface.
+/// `licensed` mirrors the C# `verifyResult != VerifyResult.OK` gate —
+/// callers pass the persisted licence state (`LicenseChecker` in the UI,
+/// `load_license` + `verify_credentials` for the CLI).
 pub fn compile_macro(
     input: &Path,
     output: &Path,
     runner_template: &Path,
     settings: &eng::CompiledExeSettings,
+    licensed: bool,
 ) -> Result<CompileReport> {
     // `File.OpenText` semantics: BOM sniff (UTF-32/16/8) + lossy UTF-8 —
     // `read_to_string` would reject UTF-16 .mcr files outright.
@@ -161,8 +162,7 @@ pub fn compile_macro(
     // runner payload.
     let commands = eng::mcr::parse_commands(&text)
         .with_context(|| format!("cannot parse {}", input.display()))?;
-    // Standalone CLI compile has no licence state — the trial cap applies.
-    compile_commands(&commands, output, runner_template, settings, false)
+    compile_commands(&commands, output, runner_template, settings, licensed)
 }
 
 /// [`compile_macro`] for an already-parsed command list — the UI
@@ -385,8 +385,14 @@ mod tests {
         std::fs::write(&mcr, &text).unwrap();
         std::fs::write(&runner, b"FAKE-RUNNER").unwrap();
 
-        let report =
-            compile_macro(&mcr, &exe, &runner, &eng::CompiledExeSettings::default()).unwrap();
+        let report = compile_macro(
+            &mcr,
+            &exe,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            false,
+        )
+        .unwrap();
         assert_eq!(report.total_commands, TRIAL_COMMAND_LIMIT + 5);
         assert_eq!(report.compiled_commands, TRIAL_COMMAND_LIMIT);
         assert!(report.truncated);

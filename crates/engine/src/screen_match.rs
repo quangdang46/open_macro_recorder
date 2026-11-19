@@ -221,7 +221,9 @@ pub fn search_bitmap(
     if small.len() < (sw * sh * 3) as usize || big.len() < (bw * bh * 3) as usize {
         return None;
     }
-    let tol = 1 + similarity;
+    // C# `1 + similarity` is unchecked int arithmetic — wraps on
+    // i32::MAX exactly like `wrapping_add` (debug builds must not panic).
+    let tol = similarity.wrapping_add(1);
     let (sw_u, bw_u) = (sw as usize, bw as usize);
 
     for y in 0..=(bh - sh) {

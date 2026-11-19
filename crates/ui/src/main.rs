@@ -188,6 +188,32 @@ fn push_context_nav_state(win: &ui::MainWindow, ns: &ui::context_nav::ContextNav
 }
 
 fn main() -> ExitCode {
+    // C# `Program.Main` wraps ALL of Main in try/catch ->
+    // `ExceptionForm.ShowDialog(ex.ToString())` then `return` — the
+    // process exits 0 (Program.cs:76-83). The panic hook and the
+    // `catch_unwind` net therefore cover the WHOLE body, prologue
+    // included: a panic in settings load, instance-lock acquisition or
+    // font registration gets the same ExceptionForm treatment as one
+    // inside the UI loop.
+    ui::dialog_shell::install_panic_hook();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(main_inner));
+    match result {
+        Ok(code) => code,
+        Err(payload) => {
+            let text = ui::dialog_shell::panic_text(&payload);
+            // Last-resort surface: if even ExceptionForm can't be built
+            // (or its own event loop panics), the text still reaches
+            // stderr instead of a silent exit.
+            eprintln!("{text}");
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ui::dialog_shell::show_exception_dialog(&text);
+            }));
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn main_inner() -> ExitCode {
     // Snapshot the OS dark-mode flag before `force_light_appearance`
     // pins the app to Aqua — the custom caption chrome follows the
     // system appearance (dark titlebar under macOS dark mode).
@@ -291,25 +317,7 @@ fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     set_dock_icon();
 
-    // Snapshot the panic location for `panic_text` via the shared hook
-    // in dialog_shell (the unwind payload carries no file/line).
-    ui::dialog_shell::install_panic_hook();
-
-    // C# `Program.Main` wraps the whole run in try/catch ->
-    // `ExceptionForm.ShowDialog(ex.ToString())` then `return` — the
-    // process exits 0 (Program.cs:76-83). `catch_unwind` is the Rust
-    // equivalent for panics escaping the UI loop; `show_exception_dialog`
-    // runs its own event loop until the dialog closes (the C#
-    // `ShowDialog` block), so only the exit code changes here.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_ui(launch, pending)));
-    match result {
-        Ok(code) => code,
-        Err(payload) => {
-            let text = ui::dialog_shell::panic_text(&payload);
-            ui::dialog_shell::show_exception_dialog(&text);
-            ExitCode::SUCCESS
-        }
-    }
+    run_ui(launch, pending)
 }
 
 /// `NSApplication.setApplicationIconImage` with the recorder icon —
