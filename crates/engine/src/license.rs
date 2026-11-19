@@ -151,11 +151,11 @@ fn classify(serial: &str) -> SerialKind {
     if bypass_regex().is_match(serial) {
         return SerialKind::Bypass;
     }
-    // `Convert.FromBase64String` ignores ASCII whitespace; the strict
-    // engine rejects it, so strip first.
+    // `Convert.FromBase64String` ignores every char <= 0x20 — that
+    // includes VT (0x0B), which Rust's `is_ascii_whitespace` misses.
     let compact: String = serial
         .chars()
-        .filter(|c| !c.is_ascii_whitespace())
+        .filter(|c| *c as u32 > 0x20)
         .collect();
     let Ok(bytes) = B64.decode(compact.as_bytes()) else {
         return SerialKind::Bad;
@@ -669,6 +669,10 @@ mod tests {
         let serial = B64.encode([0xAAu8, 0xBB, 0x00, 0x02]);
         let spaced = format!("{} {}", &serial[..4], &serial[4..]);
         assert_eq!(verify_key_info(&spaced).expiration, ymd(2000, 1, 31));
+        // VT (0x0B) is <= 0x20 too — `is_ascii_whitespace` would have
+        // kept it and broken the decode.
+        let vt = format!("{}\u{0B}{}", &serial[..4], &serial[4..]);
+        assert_eq!(verify_key_info(&vt).expiration, ymd(2000, 1, 31));
         // Bad signature bytes -> Wrong (never a panic).
         assert_eq!(
             verify_key_at(
