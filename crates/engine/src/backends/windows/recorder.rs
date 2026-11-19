@@ -134,8 +134,8 @@ impl InputRecorder for WinInputRecorder {
     /// DELAYs and hand back the recorded list.
     fn stop(&mut self) -> Vec<SharedCommand> {
         self.hook = None; // Drop unhooks + joins the pump/dispatcher threads.
-        // `stop()` has no `PlatformHost` parameter; the winmm call is
-        // process-global so the module-level FFI is equivalent.
+                          // `stop()` has no `PlatformHost` parameter; the winmm call is
+                          // process-global so the module-level FFI is equivalent.
         super::time_end_period(2);
         lock(&self.shared.recorder).stop()
     }

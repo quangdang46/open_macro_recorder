@@ -697,7 +697,7 @@ mod tests {
         v.extend_from_slice(&0i32.to_le_bytes()); // y ppm
         v.extend_from_slice(&2u32.to_le_bytes()); // colors used
         v.extend_from_slice(&0u32.to_le_bytes()); // important colors
-        // Palette entries are BGRA: entry 0 = black, entry 1 = red.
+                                                  // Palette entries are BGRA: entry 0 = black, entry 1 = red.
         v.extend_from_slice(&[0, 0, 0, 0, 0, 0, 255, 0]);
         v.extend_from_slice(&[1, 0, 0, 0]); // pixel index 1 + row padding
         v

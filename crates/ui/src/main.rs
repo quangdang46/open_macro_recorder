@@ -417,6 +417,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             }
             // C# chrome: FormBorderStyle.None + TopMost + no taskbar.
             ui::strips::install_strip_chrome(&strip);
+            // `RecordForm.this.Handle` — registers the strip HWND so the
+            // engine's foreground-window "special" check exempts exactly
+            // this window (Windows only; no-op elsewhere).
+            ui::strips::install_record_strip_hwnd(&strip);
             let _ = strip.hide();
             Some(strip)
         }
@@ -1257,6 +1261,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     // creation-time install_strip_chrome retries all
                     // fired while hidden. Re-arm now that it's real.
                     ui::strips::install_strip_chrome(&strip);
+                    // HWND only exists post-show — re-arm the record-
+                    // strip identity registration too.
+                    ui::strips::install_record_strip_hwnd(&strip);
                 }
             }
             if want_playback_strip && !playback_strip_shown {

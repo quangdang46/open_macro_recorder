@@ -153,10 +153,7 @@ fn classify(serial: &str) -> SerialKind {
     }
     // `Convert.FromBase64String` ignores every char <= 0x20 — that
     // includes VT (0x0B), which Rust's `is_ascii_whitespace` misses.
-    let compact: String = serial
-        .chars()
-        .filter(|c| *c as u32 > 0x20)
-        .collect();
+    let compact: String = serial.chars().filter(|c| *c as u32 > 0x20).collect();
     let Ok(bytes) = B64.decode(compact.as_bytes()) else {
         return SerialKind::Bad;
     };
@@ -541,9 +538,7 @@ fn mark_dir_hidden(dir: &Path) {
     unsafe {
         let _ = SetFileAttributesW(
             PCWSTR(wide.as_ptr()),
-            FILE_FLAGS_AND_ATTRIBUTES(
-                FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_DIRECTORY.0,
-            ),
+            FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_DIRECTORY.0),
         );
     }
 }

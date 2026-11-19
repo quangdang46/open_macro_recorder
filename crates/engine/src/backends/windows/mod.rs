@@ -15,7 +15,7 @@ mod process;
 mod recorder;
 mod screen;
 mod screen_iface;
-mod window;
+pub mod window;
 
 pub use input::{watch_any_input, HotkeyManager, InputHook, RecordedInput};
 pub use recorder::WinInputRecorder;

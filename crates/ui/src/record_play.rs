@@ -758,9 +758,8 @@ impl Inner {
                 // keyup skip.
                 let settings = self.settings();
                 let host = self.host.clone();
-                let _ = self.with_recorder(|rec| {
-                    rec.on_macos_modifier_event(vk, down, &*host, &settings)
-                });
+                let _ = self
+                    .with_recorder(|rec| rec.on_macos_modifier_event(vk, down, &*host, &settings));
             }
             RecordedInputEvent::MouseMove { x, y } => self.record_mouse_move(x, y),
             RecordedInputEvent::MouseButton { button, down, x, y } => {

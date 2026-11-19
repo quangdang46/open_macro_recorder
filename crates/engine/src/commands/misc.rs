@@ -219,8 +219,7 @@ pub struct CopyFileCommand {
 impl MacroCommand for CopyFileCommand {
     fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
         if self.from_filename != self.to_filename && Path::new(&self.from_filename).is_file() {
-            std::fs::copy(&self.from_filename, &self.to_filename)
-                .unwrap_or_else(|e| panic!("{e}"));
+            std::fs::copy(&self.from_filename, &self.to_filename).unwrap_or_else(|e| panic!("{e}"));
         }
         None
     }

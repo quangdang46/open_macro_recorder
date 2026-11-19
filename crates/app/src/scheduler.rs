@@ -1120,19 +1120,28 @@ mod tests {
         m.interval_hours = 3;
         m.interval_minutes = 0;
         let args = schtasks_create_args(&m, "exe", 14, 30);
-        assert!(args.contains("/sc hourly /mo 3 /st 14:30 /sd 2025/06/10 /f"), "{args}");
+        assert!(
+            args.contains("/sc hourly /mo 3 /st 14:30 /sd 2025/06/10 /f"),
+            "{args}"
+        );
 
         // Hourly with minutes (or mixed) -> /sc minute /mo <total> + /st//sd.
         let m = entry(Frequency::Hourly); // 2h30m -> 150
         let args = schtasks_create_args(&m, "exe", 14, 30);
-        assert!(args.contains("/sc minute /mo 150 /st 14:30 /sd 2025/06/10 /f"), "{args}");
+        assert!(
+            args.contains("/sc minute /mo 150 /st 14:30 /sd 2025/06/10 /f"),
+            "{args}"
+        );
 
         // 0h0m -> /mo 1 floor.
         let mut m = entry(Frequency::Hourly);
         m.interval_hours = 0;
         m.interval_minutes = 0;
         let args = schtasks_create_args(&m, "exe", 14, 30);
-        assert!(args.contains("/sc minute /mo 1 /st 14:30 /sd 2025/06/10 /f"), "{args}");
+        assert!(
+            args.contains("/sc minute /mo 1 /st 14:30 /sd 2025/06/10 /f"),
+            "{args}"
+        );
     }
 
     #[test]

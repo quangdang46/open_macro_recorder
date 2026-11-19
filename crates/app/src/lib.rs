@@ -127,10 +127,7 @@ pub fn payload_from_bytes(bytes: &[u8]) -> Result<(String, PayloadSource)> {
             PayloadSource::CompiledExe,
         ));
     }
-    Ok((
-        eng::mcr::decode_csharp_bytes(bytes),
-        PayloadSource::RawText,
-    ))
+    Ok((eng::mcr::decode_csharp_bytes(bytes), PayloadSource::RawText))
 }
 
 /// Tolerant per-line parse for the compiled-runner/self-payload path.
@@ -245,7 +242,11 @@ pub fn compile_commands(
 /// screen and read the clipboard exactly like the recorder does. Only
 /// the playback-prompt role stays headless (the runner has no UI).
 pub fn play_payload(payload: &str) -> i32 {
-    play_payload_with(payload, PayloadSource::CompiledExe, eng::backends::create_host())
+    play_payload_with(
+        payload,
+        PayloadSource::CompiledExe,
+        eng::backends::create_host(),
+    )
 }
 
 /// [`play_payload`] for `openrecorder-run <file>`: the source decides the

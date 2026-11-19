@@ -34,10 +34,14 @@ impl Rect {
         self.top
     }
     pub const fn width(self) -> i32 {
-        self.right - self.left
+        // wrapping: MOVE WINDOW stores `L:T:W:H` as wrapping edges
+        // (`right = l.wrapping_add(w)`); wrapping_sub hands back the
+        // parsed W even through i32 overflow, matching C#
+        // `Rectangle.Width`'s stored value under unchecked arithmetic.
+        self.right.wrapping_sub(self.left)
     }
     pub const fn height(self) -> i32 {
-        self.bottom - self.top
+        self.bottom.wrapping_sub(self.top)
     }
 
     /// Original `IsEmpty` quirk: true only when ALL edges are zero.
@@ -645,9 +649,7 @@ pub fn vk_by_key_name(key: &str) -> i32 {
     // by UI/CLI callers; the strict parse path lives in
     // `command_parsers::key_vk`. Out-of-range/invalid input yields 0.
     if key.contains("KeyCode") {
-        let tail = String::from_utf16_lossy(
-            &key.encode_utf16().skip(7).collect::<Vec<u16>>(),
-        );
+        let tail = String::from_utf16_lossy(&key.encode_utf16().skip(7).collect::<Vec<u16>>());
         if let Ok(parsed) = tail.trim().parse::<i32>() {
             return parsed;
         }

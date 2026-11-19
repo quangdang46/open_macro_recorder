@@ -73,9 +73,7 @@ impl FileWatch {
             // or attribute touch must not prompt.
             if !matches!(
                 event.kind,
-                EventKind::Modify(
-                    ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Other
-                )
+                EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Other)
             ) {
                 return;
             }

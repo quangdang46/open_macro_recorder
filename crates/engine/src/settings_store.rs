@@ -372,10 +372,16 @@ fn import_windows_registry_settings() -> Option<Settings> {
 #[cfg(windows)]
 fn import_windows_registry_license() -> Option<LicenseRecord> {
     let key = registry_key()?;
-    Some(LicenseRecord {
+    let rec = LicenseRecord {
         email: key.get_value::<String, _>("Email").unwrap_or_default(),
         code: key.get_value::<String, _>("Code").unwrap_or_default(),
-    })
+    };
+    // Both empty -> nothing to import. Returning `None` avoids writing an
+    // empty `license.json` that would shadow a later registry write.
+    if rec.email.is_empty() && rec.code.is_empty() {
+        return None;
+    }
+    Some(rec)
 }
 
 /// `RecentFiles.LoadFromRegistry` — `RecentFile1..5` in order, empties

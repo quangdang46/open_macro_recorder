@@ -702,13 +702,13 @@ impl WindowTitleDraft {
             EditDialogFields::WindowCaption(f) => f,
             _ => return None,
         };
-        Some(
-            IfWindowInFocusCommand {
-                window_name: f.window_caption,
-                treat_as_regex: f.treat_as_regex,
-            }
-            .eval_condition(host),
-        )
+        // `btnTest_Click` catches the `EvaluateCondition` throw (invalid
+        // regex) -> "Error. Could not test the IF command." — `None`.
+        IfWindowInFocusCommand {
+            window_name: f.window_caption,
+            treat_as_regex: f.treat_as_regex,
+        }
+        .eval_condition_checked(host)
     }
 
     // -- per-form Slint mapping -------------------------------------------

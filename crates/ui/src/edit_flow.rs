@@ -524,7 +524,10 @@ pub enum MenuOutcome {
     PickOpenFile,
     /// A file open (recent list / welcome screen) failed to read or
     /// parse — the shell shows the same error dialog as `PickOpenFile`.
-    FileOpenFailed { path: String, error: String },
+    FileOpenFailed {
+        path: String,
+        error: String,
+    },
     /// Show the save dialog, then call `save_file(path)`.
     PickSaveFile,
     /// `ImportMacro` — show the open dialog, then `import_file(path)`.
@@ -1743,14 +1746,15 @@ impl AppState {
         let pos = if needle.is_empty() {
             Some(0)
         } else {
-            all.char_indices().find(|(i, _)| {
-                all[*i..]
-                    .chars()
-                    .flat_map(|c| c.to_lowercase())
-                    .take(needle.len())
-                    .eq(needle.iter().copied())
-            })
-            .map(|(i, _)| i)
+            all.char_indices()
+                .find(|(i, _)| {
+                    all[*i..]
+                        .chars()
+                        .flat_map(|c| c.to_lowercase())
+                        .take(needle.len())
+                        .eq(needle.iter().copied())
+                })
+                .map(|(i, _)| i)
         }?;
         // C#: Substring(0, pos+1).Split('\n').Length - 1 == newlines before
         // the match.

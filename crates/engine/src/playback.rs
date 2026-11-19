@@ -413,7 +413,9 @@ impl Shared {
         // `PlaybackForm.StopPlayback` releases the input block first so
         // the KeyUp events are not swallowed by the block itself.
         if block_input {
-            self.quiet(|| { self.host.block_input(false); });
+            self.quiet(|| {
+                self.host.block_input(false);
+            });
         }
         // Release any stuck modifiers.
         self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
@@ -448,7 +450,9 @@ impl Shared {
         self.is_paused.store(true, Ordering::SeqCst);
         // Original PausePlayback releases the input block while paused.
         if self.block_input_enabled() {
-            self.quiet(|| { self.host.block_input(false); });
+            self.quiet(|| {
+                self.host.block_input(false);
+            });
         }
         let status = self.pause_status();
         self.emit(PlaybackEvent::StatusChanged(status));
@@ -466,7 +470,9 @@ impl Shared {
         }
         // Original ResumePlayback re-blocks input.
         if this.block_input_enabled() {
-            this.quiet(|| { this.host.block_input(true); });
+            this.quiet(|| {
+                this.host.block_input(true);
+            });
         }
         let status = this.play_status();
         this.emit(PlaybackEvent::StatusChanged(status));
@@ -606,19 +612,21 @@ impl Shared {
         // C# order: BlockInput(false) BEFORE the modifier KeyUps (same
         // as `stop()` — the KeyUps must not be swallowed by the block).
         if self.block_input_enabled() {
-            self.quiet(|| { self.host.block_input(false); });
+            self.quiet(|| {
+                self.host.block_input(false);
+            });
         }
         self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
         self.quiet(|| self.host.send_key(0xA0, KeyboardEventType::KeyUp)); // LSHIFT
         self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
-                                                            // C# `PlaybackForm` unregisters _hkAbort/_hkPause only in
-                                                            // FormClosing — after a finished run they stay live so the pause
-                                                            // hotkey can restart playback (`PauseResumePlayback` ->
-                                                            // `StartPlayback`). Engine finish is NOT form close: the strip
-                                                            // close path (`playback_strip_close` -> `finish_playback` ->
-                                                            // `clear_armed_hotkeys`) performs the unregister, matching
-                                                            // FormClosing. Headless consumers exit with the process, which
-                                                            // releases host hotkey registrations the same way.
+                                                                           // C# `PlaybackForm` unregisters _hkAbort/_hkPause only in
+                                                                           // FormClosing — after a finished run they stay live so the pause
+                                                                           // hotkey can restart playback (`PauseResumePlayback` ->
+                                                                           // `StartPlayback`). Engine finish is NOT form close: the strip
+                                                                           // close path (`playback_strip_close` -> `finish_playback` ->
+                                                                           // `clear_armed_hotkeys`) performs the unregister, matching
+                                                                           // FormClosing. Headless consumers exit with the process, which
+                                                                           // releases host hotkey registrations the same way.
         self.is_stopped.store(true, Ordering::SeqCst);
         self.emit(PlaybackEvent::Finished { last_cmd_played });
         // Original PlaybackForm finish path: WinApi.TimeEndPeriod(2).
@@ -1001,9 +1009,7 @@ impl PlaybackEngine {
     /// the recorder app in a few places (currently `TYPE ENVIRONMENT`
     /// treats the env var's value as a date-format string).
     pub fn set_compiled_runner(&self, on: bool) {
-        self.shared
-            .compiled_runner
-            .store(on, Ordering::Relaxed);
+        self.shared.compiled_runner.store(on, Ordering::Relaxed);
     }
 
     // ---------- transport ----------

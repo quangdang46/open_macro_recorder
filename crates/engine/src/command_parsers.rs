@@ -49,9 +49,7 @@ fn fields<'a>(matched: MatchedLine<'a>) -> Result<(&'a str, Vec<&'a str>), Strin
 fn key_code_strict(key: &str) -> Result<i32, String> {
     if key.contains("KeyCode") {
         // C# `key.Substring(7)` counts UTF-16 code units.
-        let tail = String::from_utf16_lossy(
-            &key.encode_utf16().skip(7).collect::<Vec<u16>>(),
-        );
+        let tail = String::from_utf16_lossy(&key.encode_utf16().skip(7).collect::<Vec<u16>>());
         return tail
             .trim()
             .parse::<i32>()

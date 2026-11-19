@@ -37,10 +37,10 @@
 //!   out of scope (the C# registry write is only half the mechanism —
 //!   Windows reads the Run key).
 //! - `AbortPlayKey`/`AbortPlayKeyMod`/`HidePlayWnd` persist through
-//!   `settings_store` (`settings.json`), but [`LauncherRuntime`] does not
-//!   expose its live engine `Settings`, so a running launcher picks the
-//!   new values up on next start. Same for `StartMinimized` (already
-//!   runtime-backed via [`LauncherRuntime::set_start_minimized`]).
+//!   `settings_store` (`settings.json`) and are pushed into the live
+//!   engine via [`LauncherRuntime::apply_engine_settings`] on commit.
+//!   `StartMinimized` is likewise runtime-backed via
+//!   [`LauncherRuntime::set_start_minimized`].
 
 use std::fs;
 use std::io;

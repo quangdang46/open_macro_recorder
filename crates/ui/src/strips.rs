@@ -730,6 +730,37 @@ fn apply_raised_dialog_chrome_window(window: &slint::Window) -> bool {
     apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::Raised)
 }
 
+/// Registers the RECORD strip's native HWND with the engine so the
+/// `Host.IsForegroundWindowSpecial` check can exempt exactly this window —
+/// the C# `foregroundWindow == this.Handle` comparison in `RecordForm`.
+/// Only the record strip qualifies; the playback strip and dialogs do
+/// not (`this.Handle` there is a different Form). Retries like
+/// [`install_strip_chrome`] because the OS window only exists after
+/// `show()`.
+pub fn install_record_strip_hwnd<T: slint::ComponentHandle + 'static>(form: &T) {
+    #[cfg(windows)]
+    schedule_chrome_attempt(
+        form.as_weak(),
+        register_record_strip_hwnd_window,
+        std::rc::Rc::new(std::cell::Cell::new(0)),
+    );
+    #[cfg(not(windows))]
+    let _ = form;
+}
+
+#[cfg(windows)]
+fn register_record_strip_hwnd_window(window: &slint::Window) -> bool {
+    use raw_window_handle::RawWindowHandle;
+    let Ok(rwh) = window.window_handle().window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(win) = rwh.as_raw() else {
+        return false;
+    };
+    openrecorder_engine::backends::windows::window::set_record_strip_hwnd(win.hwnd.get() as isize);
+    true
+}
+
 /// Core of [`apply_strip_chrome`], split out so [`install_strip_chrome`]
 /// can retry against a captured [`slint::WindowHandle`] (which is
 /// `Clone` and does not borrow the window).

@@ -65,8 +65,7 @@ pub struct CliArgs {
 /// the closest a Rust `String` can get) so a weird filename arg can't
 /// crash the process before any handling.
 pub fn env_args_lossy() -> impl Iterator<Item = String> {
-    std::env::args_os()
-        .map(|a| a.to_string_lossy().into_owned())
+    std::env::args_os().map(|a| a.to_string_lossy().into_owned())
 }
 
 /// Parse `args` (typically `std::env::args().skip(1)`).

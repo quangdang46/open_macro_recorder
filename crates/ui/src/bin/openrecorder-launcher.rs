@@ -161,8 +161,7 @@ fn main() -> ExitCode {
     // construction) get ExceptionForm treatment too, not just
     // `run_event_loop` panics.
     openrecorder_ui::dialog_shell::install_panic_hook();
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(main_inner));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(main_inner));
     match result {
         Ok(code) => code,
         Err(payload) => {
@@ -818,9 +817,8 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // Same `Program.Main` catch-all the recorder has: a panic
         // escaping the event loop -> `ExceptionForm` -> exit 0.
         openrecorder_ui::dialog_shell::install_panic_hook();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            slint::run_event_loop()
-        }));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slint::run_event_loop()));
         match result {
             Ok(Ok(())) => ExitCode::SUCCESS,
             Ok(Err(e)) => {

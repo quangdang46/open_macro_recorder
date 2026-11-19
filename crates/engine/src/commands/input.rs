@@ -1798,7 +1798,15 @@ mod tests {
         let mut e2 = TypeEnvironmentCommand {
             var_name: "OPENREC_DEFINITELY_MISSING".to_string(),
         };
-        run_mode(&mut e2, 0, &commands, &host2, &mut playback, &settings, true);
+        run_mode(
+            &mut e2,
+            0,
+            &commands,
+            &host2,
+            &mut playback,
+            &settings,
+            true,
+        );
         let clip2 = host2.clipboard.lock().unwrap().clone().unwrap();
         assert!(clip2.contains('/'), "G output {clip2:?}");
         assert!(clip2.ends_with("AM") || clip2.ends_with("PM"), "{clip2:?}");

@@ -22,7 +22,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK,
+    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
     KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_QUIT,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
@@ -607,9 +607,11 @@ fn hook_pump_loop(kbd: HHOOK, mouse: HHOOK) {
 }
 
 unsafe extern "system" fn kbd_hook_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
-    // SAFETY: for HC_ACTION, l_param points to a KBDLLHOOKSTRUCT for the
-    // duration of the callback (guaranteed by Win32 for LL hooks).
-    if n_code == HC_ACTION as i32 {
+    // SAFETY: l_param points to a KBDLLHOOKSTRUCT for the duration of the
+    // callback. C# `KeyboardCallback` never inspects `code` — it records
+    // EVERY callback (HC_ACTION, HC_NOREMOVE, HC_SYSMODALUP alike), so
+    // neither do we.
+    {
         let s = unsafe { *(l_param.0 as *const KBDLLHOOKSTRUCT) };
         // C# `KeyboardCallback` forwards EVERY key event — no injected
         // check — so playback input recorded mid-session lands in the
@@ -636,9 +638,9 @@ unsafe extern "system" fn mouse_hook_proc(
     w_param: WPARAM,
     l_param: LPARAM,
 ) -> LRESULT {
-    // SAFETY: for HC_ACTION, l_param points to a MSLLHOOKSTRUCT for the
-    // duration of the callback.
-    if n_code == HC_ACTION as i32 {
+    // SAFETY: l_param points to a MSLLHOOKSTRUCT for the duration of the
+    // callback. C# `MouseCallback` likewise ignores `code` entirely.
+    {
         let s = unsafe { *(l_param.0 as *const MSLLHOOKSTRUCT) };
         let ev = RecordedInput::Mouse {
             msg: w_param.0 as u32,

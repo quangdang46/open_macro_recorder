@@ -342,6 +342,30 @@ impl IfWindowInFocusCommand {
         }
         like(&title, &self.window_name)
     }
+
+    /// `btnTest_Click`-facing variant of [`evaluate`]: `None` when the C#
+    /// `new Regex(name, IgnoreCase)` ctor would throw — i.e. an invalid
+    /// pattern AND a non-empty foreground title (the same ordering
+    /// `EvaluateCondition` uses: the title check precedes the regex
+    /// construction). `BaseEditIfForm.btnTest_Click` catches that throw
+    /// and shows "Error. Could not test the IF command." — the dialog
+    /// maps `None` to exactly that message.
+    pub fn eval_condition_checked(&self, host: &dyn crate::host::PlatformHost) -> Option<bool> {
+        let Some(title) = host.foreground_window_title() else {
+            return Some(false);
+        };
+        if title.is_empty() {
+            return Some(false);
+        }
+        if self.treat_as_regex {
+            let re = Regex::new(&format!("(?i){}", self.window_name)).ok()?;
+            return Some(re.is_match(&title));
+        }
+        if title == self.window_name {
+            return Some(true);
+        }
+        Some(like(&title, &self.window_name))
+    }
 }
 
 impl MacroCommand for IfWindowInFocusCommand {

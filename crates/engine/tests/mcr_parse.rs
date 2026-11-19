@@ -394,7 +394,10 @@ fn utf8_bom_file_decodes_without_feff() {
 #[test]
 fn missing_trailing_newline_still_parses_last_line() {
     let cmds = mcr::parse_commands("DELAY : 1\nENDIF").unwrap();
-    assert_eq!(names(&cmds), vec!["DELAY".to_string(), "END IF".to_string()]);
+    assert_eq!(
+        names(&cmds),
+        vec!["DELAY".to_string(), "END IF".to_string()]
+    );
 }
 
 /// A ~200KB single-line payload parses and round-trips (no line-length
@@ -434,8 +437,12 @@ fn delay_prefix_i32_boundaries() {
     assert_eq!(names(&cmds), vec!["DELAY".to_string()]);
     assert_eq!(cmds[0].lock().unwrap().to_line(), "DELAY : 2147483647");
     // `int.TryParse` fails on overflow -> no prefix -> unknown line.
-    assert!(mcr::parse_commands("2147483648 : DELAY").unwrap().is_empty());
-    assert!(mcr::parse_commands("-2147483649 : DELAY").unwrap().is_empty());
+    assert!(mcr::parse_commands("2147483648 : DELAY")
+        .unwrap()
+        .is_empty());
+    assert!(mcr::parse_commands("-2147483649 : DELAY")
+        .unwrap()
+        .is_empty());
 }
 
 /// `WAIT FOR USER`: `PauseInMilliseconds = Math.Abs(int.Parse(array[4]))`
@@ -465,8 +472,7 @@ fn wait_for_tail_int_minvalue_keeps_defaults() {
         "WAIT FOR : t : appear : 0 : 0"
     );
 
-    let cmds =
-        mcr::parse_commands("WAIT FOR PROCESS : p : appear : -2147483648 : 1").unwrap();
+    let cmds = mcr::parse_commands("WAIT FOR PROCESS : p : appear : -2147483648 : 1").unwrap();
     assert_eq!(names(&cmds), vec!["WAIT FOR PROCESS".to_string()]);
     assert_eq!(
         cmds[0].lock().unwrap().to_line(),
@@ -494,8 +500,7 @@ fn uint_color_boundaries() {
 /// error (MouseCommand.cs:47-57, MacroCommand.cs:190-223).
 #[test]
 fn mouse_coord_and_event_boundaries() {
-    let cmds =
-        mcr::parse_commands("Mouse : 2147483647 : -2147483648 : Click : 0 : 0 : 0").unwrap();
+    let cmds = mcr::parse_commands("Mouse : 2147483647 : -2147483648 : Click : 0 : 0 : 0").unwrap();
     assert_eq!(names(&cmds), vec!["MOUSE".to_string()]);
     assert_eq!(
         cmds[0].lock().unwrap().to_line(),

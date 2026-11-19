@@ -1395,7 +1395,18 @@ fn launch_hotkey_launcher(ctx: &ShellCtx) {
     if let Some(path) = launcher {
         if path.is_file() {
             let _ = std::process::Command::new(&path).arg("nominimize").spawn();
-            let _ = slint::quit_event_loop();
+            // C# `Application.Exit()` runs `MainForm_FormClosing`:
+            // dirty prompt + geometry write-back, same as `file.exit`.
+            match ctx.window.upgrade() {
+                Some(w) => {
+                    let _ = close_app(ctx, w.window(), ctx.autoclose);
+                }
+                None => {
+                    if confirm_app_close(ctx) {
+                        let _ = slint::quit_event_loop();
+                    }
+                }
+            }
             return;
         }
     }
@@ -1532,9 +1543,19 @@ fn apply_register_result(
             message_dialog()
                 .set_description(licensing::REGISTER_THANKS_MESSAGE)
                 .show();
-            // `Application.Exit` — the whole app quits; the user must
-            // restart to pick up the new license (C# compatibility).
-            let _ = slint::quit_event_loop();
+            // C# `LicenseChecker.Register` calls `Application.Exit`,
+            // which runs `MainForm_FormClosing` — dirty prompt +
+            // geometry write-back — before the app quits.
+            match ctx.window.upgrade() {
+                Some(w) => {
+                    let _ = close_app(ctx, w.window(), ctx.autoclose);
+                }
+                None => {
+                    if confirm_app_close(ctx) {
+                        let _ = slint::quit_event_loop();
+                    }
+                }
+            }
         }
         dialogs_misc::LicenseVerify::Invalid => {
             message_dialog()
@@ -2738,11 +2759,7 @@ fn save_for_close(ctx: &ShellCtx) {
         // Untitled `Save()` routes through C# `SaveAS` — the picked
         // path rewrites `Text`, dropping the license suffix.
         if let Some(path) = pick_save_file() {
-            if let Err(e) = ctx
-                .state
-                .borrow_mut()
-                .save_as_file(&path.to_string_lossy())
-            {
+            if let Err(e) = ctx.state.borrow_mut().save_as_file(&path.to_string_lossy()) {
                 eprintln!("openrecorder: cannot save {}: {e}", path.display());
                 message_dialog()
                     .set_level(rfd::MessageLevel::Error)

@@ -3,6 +3,8 @@
 //! half of `WindowsBackend.cs` plus `GetForegroundWindow*` queries and the
 //! foreground-window "special" check (desktop / taskbar / own process).
 
+use std::sync::atomic::{AtomicIsize, Ordering};
+
 use regex::Regex;
 
 use windows::core::{BOOL, HSTRING, PCWSTR};
@@ -29,6 +31,20 @@ const TRAY_WND_CLASS: &str = "Shell_TrayWnd";
 /// `StringBuilder(255)` and passed `Capacity + 1` as nMaxCount, so the
 /// buffer is MAXTITLE+1 UTF-16 units and at most MAXTITLE chars survive.
 const MAXTITLE: usize = 255;
+
+/// The record strip's HWND — the C# `this.Handle` inside `RecordForm`.
+/// `is_foreground_window_special` exempts ONLY this window (plus
+/// desktop/taskbar/null), NOT every own-process window: with the main
+/// window or a dialog focused, the original records foreground-RELATIVE
+/// coords. Registered by the UI once the strip's OS window exists.
+static RECORD_STRIP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Called by the UI layer (Windows only) with the record strip's native
+/// handle. `0` means "not registered yet" — own-process windows then
+/// count as non-special, matching C# once `RecordForm.Handle` exists.
+pub fn set_record_strip_hwnd(hwnd: isize) {
+    RECORD_STRIP_HWND.store(hwnd, Ordering::Relaxed);
+}
 
 /// Callback context threaded through `EnumWindows` via LPARAM.
 struct EnumCtx {
@@ -219,9 +235,13 @@ pub fn foreground_window_title() -> Option<String> {
 }
 
 /// `Host.IsForegroundWindowSpecial` — true when the foreground window is
-/// the desktop, the taskbar (`Shell_TrayWnd`), or owned by this process.
+/// the desktop, the taskbar (`Shell_TrayWnd`), null, or the RECORD STRIP
+/// itself. C# `RecordForm` compares `foregroundWindow == this.Handle` —
+/// only the strip's own handle, NOT any own-process window: a focused
+/// main window or dialog yields foreground-RELATIVE coords like any
+/// other app window.
 /// (The bead mentions fullscreen detection via SHQueryUserNotificationState;
-/// the C# never did that — this port keeps the C# three-way check exactly.
+/// the C# never did that — this port keeps the C# checks exactly.
 /// Fullscreen detection, if ever wanted, belongs in `screen_match`.)
 pub fn is_foreground_window_special() -> bool {
     // SAFETY: plain Win32 calls.
@@ -241,9 +261,9 @@ pub fn is_foreground_window_special() -> bool {
                 return true;
             }
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        pid == std::process::id()
+        // C# `foregroundWindow == this.Handle` — the RecordForm strip
+        // only. `0` (unregistered) matches nothing.
+        hwnd.0 as isize == RECORD_STRIP_HWND.load(Ordering::Relaxed)
     }
 }
 

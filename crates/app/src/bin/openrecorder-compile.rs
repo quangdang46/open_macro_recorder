@@ -134,8 +134,7 @@ fn run() -> Result<()> {
     // persisted licence (`license.json` / HKCU import) the UI uses.
     let record = eng::load_license();
     let licensed = eng::verify_credentials(&record.email, &record.code) == eng::VerifyResult::Ok;
-    let report =
-        app::compile_macro(&input, &output, &runner, &args.settings, licensed)?;
+    let report = app::compile_macro(&input, &output, &runner, &args.settings, licensed)?;
     if report.truncated {
         eprintln!("{}", app::TRIAL_LIMIT_MESSAGE);
     }
