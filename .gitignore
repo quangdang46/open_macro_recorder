@@ -4,3 +4,8 @@ target/
 # bv (beads viewer) local config and caches
 .bv/
 .DS_Store
+
+# playback-fixture side effects: Windows-path COPY FILE destinations are
+# literal filenames on unix and land in the test cwd (crates/engine/)
+C:*
+D:*

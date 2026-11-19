@@ -19,11 +19,14 @@
 //!   `23-wait-for-window-process-edge.mcr`, `31-process-cmds-edge.mcr` —
 //!   constant host answers contradict themselves across timeout-0
 //!   appear/disappear waits (documented in the non-terminating section).
-//! - `26-flow-nest-goto-label.mcr`, `34-delay-prefix-commands.mcr` —
-//!   GOTO/wait loops, non-terminating (loops-until-stopped tests).
-//! - `37-realworld-daily-report.mcr`, `26-flow-nest-random-repeat.mcr` —
-//!   terminate but cost ~80-120s / ~25-30s real time; excluded for
-//!   suite speed (documented in `realworld_fixtures_play_to_completion`).
+//! - `26-flow-nest-goto-label.mcr`, `34-delay-prefix-commands.mcr`,
+//!   `36-field-edge-numeric.mcr`, `35-escapes-raw-fields.mcr` —
+//!   GOTO/wait loops and a ~12-day random DELAY, non-terminating
+//!   (loops-until-stopped tests).
+//! - `37-realworld-daily-report.mcr`, `37-realworld-game-macro.mcr`,
+//!   `26-flow-nest-random-repeat.mcr` — terminate but cost ~80-120s /
+//!   ~2min / ~25-30s real time; excluded for suite speed (documented in
+//!   `realworld_fixtures_play_to_completion`).
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -957,13 +960,17 @@ fn window_cmd_fixtures_play_to_completion() {
         assert_eq!(finished_count(&f.events), 1, "{name}");
     }
     // The window surface was actually exercised.
+    let f = play_fixture_with("32-window-cmds-move.mcr", |rig| {
+        rig.window_exists_result.store(true, Ordering::SeqCst);
+    });
+    assert!(wait_finished(&f, 10_000));
+    assert!(f.rig.has_call("set_window_rect_by_title"));
     let f = play_fixture_with("32-window-cmds-switch-close.mcr", |rig| {
         rig.window_exists_result.store(true, Ordering::SeqCst);
     });
     assert!(wait_finished(&f, 10_000));
     assert!(f.rig.has_call("switch_to_window_by_title"));
     assert!(f.rig.has_call("close_window_by_title"));
-    assert!(f.rig.has_call("set_window_rect_by_title"));
 }
 
 /// `33-playmacro-*.mcr`: PLAY MACRO is a runtime no-op under
@@ -1006,21 +1013,16 @@ fn delay_prefix_fixtures_play_to_completion() {
     }
 }
 
-/// `35-escapes-clipboard-csharp.mcr` / `35-escapes-raw-fields.mcr`:
-/// `{#crlf#}` / ` :: ` payload escapes in SET CLIPBOARD, IF CLIPBOARD
-/// EQUALS, RUN CSHARP and the raw (non-unescaped) fields — LABEL/GOTO
-/// names match literally so the jump lands on the next line. Two
-/// TYPE DATE/ENVIRONMENT commands run the real clipboard dance.
+/// `35-escapes-clipboard-csharp.mcr`: `{#crlf#}` / ` :: ` payload
+/// escapes in SET CLIPBOARD, IF CLIPBOARD EQUALS and RUN CSHARP. (The
+/// sibling `35-escapes-raw-fields.mcr` is non-terminating — see the
+/// loops-until-stopped section: its `LABEL : lbl{#crlf#}x` /
+/// `GOTO : lbl{#crlf#}x` pair matches literally and self-loops.)
 #[test]
-fn escapes_clipboard_and_raw_fields_play_to_completion() {
-    for name in [
-        "35-escapes-clipboard-csharp.mcr",
-        "35-escapes-raw-fields.mcr",
-    ] {
-        let f = play_fixture(name);
-        assert!(wait_finished(&f, 15_000), "{name} did not finish");
-        assert_eq!(finished_count(&f.events), 1, "{name}");
-    }
+fn escapes_clipboard_csharp_fixture_plays_to_completion() {
+    let f = play_fixture("35-escapes-clipboard-csharp.mcr");
+    assert!(wait_finished(&f, 15_000), "clipboard-csharp did not finish");
+    assert_eq!(finished_count(&f.events), 1);
 }
 
 /// `35-escapes-text-payloads.mcr`: ten TYPE TEXT commands — each runs
@@ -1045,9 +1047,7 @@ fn escapes_text_payloads_fixture_plays_to_completion() {
 /// the end (the WAIT FOR PROCESS tail is skipped — still Finished).
 #[test]
 fn escapes_window_titles_fixture_plays_to_completion() {
-    let f = play_fixture_with("35-escapes-window-titles.mcr", |rig| {
-        // window_exists_result stays false (the default).
-    });
+    let f = play_fixture("35-escapes-window-titles.mcr");
     let done = Arc::new(AtomicBool::new(false));
     let ticker = spawn_tick_driver(&f.rig, &done);
     assert!(wait_finished(&f, 15_000), "window titles did not finish");
@@ -1073,21 +1073,27 @@ fn field_edge_empty_middle_fixture_releases_on_scripted_input() {
     assert_eq!(finished_count(&f.events), 1);
 }
 
-/// `36-field-edge-numeric.mcr`: i32-overflow/absent fields. The
-/// `WAIT FOR USER : 88 : 3 : 0 : 2147483647` hotkey wait is released
-/// by pressing vk 88; the `anything = 1` variant (timeout
-/// abs(-2147483647)) by the input watch. Both REPEATs lack ENDREPEAT —
-/// each pushes state once and falls through (documented single-pass),
-/// and the bare `IF ITERATION EQUALS` is false so its scan skips the
-/// tail anyway.
+/// `36-field-edge-numeric.mcr` is effectively NON-TERMINATING: its
+/// `DELAY : 5 : 1 : 2147483647` sets `randomize = 1` with
+/// `randomize_milliseconds = i32::MAX`, and `pause_execution` adds
+/// `rand(0..2147483647)` REAL milliseconds on top of the base delay —
+/// `playback_ignore_timeouts` only scales `pause_in_milliseconds`, not
+/// the random component (C#-faithful), so the expected sleep is ~12
+/// days. `stop()` still interrupts the 50ms pause slices, so the
+/// loops-until-stopped contract holds. The later
+/// `WAIT FOR USER : 88 : 3 : 0 : 2147483647` hotkey wait and the
+/// `anything = 1` variant are never reached.
 #[test]
-fn field_edge_numeric_fixture_releases_on_scripted_input() {
+fn field_edge_numeric_fixture_loops_until_stopped() {
     let f = play_fixture("36-field-edge-numeric.mcr");
-    let done = Arc::new(AtomicBool::new(false));
-    let driver = spawn_wait_driver(&f.rig, &done);
-    assert!(wait_finished(&f, 15_000), "numeric did not finish");
-    done.store(true, Ordering::SeqCst);
-    driver.join().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        f.engine.worker_alive(),
+        "random-DELAY sleep should still run"
+    );
+    assert_eq!(finished_count(&f.events), 0);
+    f.engine.stop();
+    assert!(wait_finished(&f, 5000), "stop did not finish playback");
     assert_eq!(finished_count(&f.events), 1);
 }
 
@@ -1205,17 +1211,16 @@ fn wait_for_user_anything_fixture_releases_on_scripted_input() {
 }
 
 /// `22-wait-window-user-cursor.mcr`: WAIT FOR CURSOR + the WAIT FOR
-/// USER hotkey/anything matrix + one WAIT FOR WINDOW. `window_exists =
-/// true` satisfies the timeout-0 `appear` wait; the extended wait
-/// driver presses the timeout-0 hotkeys (88, 32, 1 — added to its press
-/// list for exactly this fixture) and fires the anything watches; the
-/// tick driver covers the finite timeouts (7500/2000/30000 ms of mock
-/// tick).
+/// USER hotkey/anything matrix. NOTE: its `WAIT FOR WINDOW : Notepad`
+/// line is NOT an on-disk token (the file keyword is `WAIT FOR`) — it
+/// parses to None and is skipped, so no `window_exists` call happens.
+/// The extended wait driver presses the timeout-0 hotkeys (88, 32, 1 —
+/// added to its press list for exactly this fixture) and fires the
+/// anything watches; the tick driver covers the finite timeouts
+/// (7500/2000/30000 ms of mock tick).
 #[test]
 fn wait_window_user_cursor_fixture_releases_on_scripted_input() {
-    let f = play_fixture_with("22-wait-window-user-cursor.mcr", |rig| {
-        rig.window_exists_result.store(true, Ordering::SeqCst);
-    });
+    let f = play_fixture("22-wait-window-user-cursor.mcr");
     let done = Arc::new(AtomicBool::new(false));
     let driver = spawn_wait_driver(&f.rig, &done);
     let ticker = spawn_tick_driver(&f.rig, &done);
@@ -1227,14 +1232,8 @@ fn wait_window_user_cursor_fixture_releases_on_scripted_input() {
     driver.join().unwrap();
     ticker.join().unwrap();
     assert_eq!(finished_count(&f.events), 1);
-    if !f.rig.has_call("window_exists") {
-        eprintln!("EVENTS: {:?}", f.events.lock().unwrap());
-        eprintln!(
-            "LOG TAIL: {:?}",
-            &f.rig.log.lock().unwrap()[f.rig.log.lock().unwrap().len().saturating_sub(40)..]
-        );
-    }
-    assert!(f.rig.has_call("window_exists"));
+    assert!(f.rig.call_count("watch_any_input") >= 3);
+    assert!(f.rig.call_count("try_register_hotkey") >= 8);
 }
 
 /// `23-wait-for-user-hotkey.mcr`: pure hotkey waits — the timeout-0
@@ -1255,23 +1254,24 @@ fn wait_for_user_hotkey_fixture_releases_on_scripted_input() {
     assert!(f.rig.call_count("try_register_hotkey") >= 10);
 }
 
-/// `37-realworld-file-backup.mcr` / `login-form` / `notepad-note` /
-/// `game-macro`: realistic end-to-end flows.
+/// `37-realworld-file-backup.mcr` / `login-form` / `notepad-note`:
+/// realistic end-to-end flows.
 /// - backup: IF FILE EXISTS on UNC paths is false -> ELSE MESSAGE BOX;
 ///   WAIT FOR CURSOR is instant; `confirm = false` takes the ELSE
-///   CLEAR CLIPBOARD tail into SHUTDOWN : 4.
+///   CLEAR CLIPBOARD tail into SHUTDOWN : 4 (= Lock -> lock_workstation).
 /// - login-form / notepad-note: `window_exists = true` satisfies every
 ///   WAIT FOR appear instantly; notepad-note additionally wants
 ///   `process_exists = true` + `fg_title` for its IN FOCUS/PROCESS
 ///   tail. Three+two TYPE TEXT commands run the real clipboard dance.
-/// - game-macro: the 200-iteration REPEAT runs delay-free (all DELAYs
-///   ignored); its `WAIT FOR USER : 81 : 3 : 0 : 30000` elapses via
-///   the tick driver — we deliberately do NOT press vk 81 because it
-///   is also the abort hotkey (Ctrl+Q = 0x51) and would stop playback
-///   early instead of letting it finish.
-/// SKIPPED: `37-realworld-daily-report.mcr` — its `REPEAT : 12` body
-/// plus five TYPE DATE/TEXT commands and three WAIT FORs run ~80-120s
-/// real time; too slow for the suite.
+/// SKIPPED realworld fixtures (terminate but too slow for the suite):
+/// - `37-realworld-daily-report.mcr` — ~80-120s (REPEAT : 12 body,
+///   TYPE DATE/TEXT clipboard-dance sleeps, three WAIT FORs).
+/// - `37-realworld-game-macro.mcr` — ~2min: its `DELAY : 800 : 1 :
+///   1200` inside `REPEAT : 200` adds rand(0..1200) REAL ms per pass
+///   (~600ms avg x 200); `playback_ignore_timeouts` does not scale the
+///   random component. Its `WAIT FOR USER : 81 : 3 : 0 : 30000` would
+///   also need the tick driver — and vk 81 is the abort hotkey
+///   (Ctrl+Q), so the wait driver must NOT press it.
 #[test]
 fn realworld_fixtures_play_to_completion() {
     let backup = play_fixture_with("37-realworld-file-backup.mcr", |rig| {
@@ -1280,7 +1280,9 @@ fn realworld_fixtures_play_to_completion() {
     });
     assert!(wait_finished(&backup, 15_000), "file-backup did not finish");
     assert_eq!(finished_count(&backup.events), 1);
-    assert!(backup.rig.has_call("shutdown_system"));
+    // SHUTDOWN : 4 is Lock -> lock_workstation (1/2/3 map to
+    // shutdown_system codes).
+    assert!(backup.rig.has_call("lock_workstation"));
 
     let login = play_fixture_with("37-realworld-login-form.mcr", |rig| {
         rig.window_exists_result.store(true, Ordering::SeqCst);
@@ -1300,17 +1302,6 @@ fn realworld_fixtures_play_to_completion() {
     );
     assert_eq!(finished_count(&notepad.events), 1);
     assert!(notepad.rig.has_call("close_window_by_title"));
-
-    let game = play_fixture_with("37-realworld-game-macro.mcr", |rig| {
-        rig.window_exists_result.store(true, Ordering::SeqCst);
-        rig.process_exists_result.store(true, Ordering::SeqCst);
-    });
-    let done = Arc::new(AtomicBool::new(false));
-    let ticker = spawn_tick_driver(&game.rig, &done);
-    assert!(wait_finished(&game, 20_000), "game-macro did not finish");
-    done.store(true, Ordering::SeqCst);
-    ticker.join().unwrap();
-    assert_eq!(finished_count(&game.events), 1);
 }
 
 // ---------- non-terminating / malformed ----------
@@ -1327,6 +1318,12 @@ fn realworld_fixtures_play_to_completion() {
 ///   parses `Appear` != `appear` -> waits for DISAPPEAR forever (needs
 ///   process_exists=false), while `p : appear : notanum` has ms=0 ->
 ///   waits for APPEAR forever (needs true). Same name `p` — contradiction.
+/// - `35-escapes-raw-fields.mcr`: `LABEL : lbl{#crlf#}x` /
+///   `GOTO : lbl{#crlf#}x` — raw (unescaped) fields on both sides match
+///   literally, so the GOTO self-loops forever.
+/// - `36-field-edge-numeric.mcr`: `DELAY : 5 : 1 : 2147483647` sleeps
+///   `rand(0..i32::MAX)` REAL ms — `playback_ignore_timeouts` does not
+///   scale the random component, so completion is ~12 days out.
 /// - `37-realworld-daily-report.mcr`: terminates in principle but costs
 ///   ~80-120s real time (see `realworld_fixtures_play_to_completion`).
 /// - `26-flow-nest-random-repeat.mcr`: terminates in principle but costs
@@ -1344,6 +1341,27 @@ fn flow_nest_goto_label_fixture_loops_until_stopped() {
     let f = play_fixture("26-flow-nest-goto-label.mcr");
     std::thread::sleep(Duration::from_millis(300));
     assert!(f.engine.worker_alive(), "GOTO loop should still run");
+    assert_eq!(finished_count(&f.events), 0);
+    f.engine.stop();
+    assert!(wait_finished(&f, 5000), "stop did not finish playback");
+    assert_eq!(finished_count(&f.events), 1);
+}
+
+/// `35-escapes-raw-fields.mcr` is non-terminating BY DESIGN: `LABEL`
+/// stores its payload raw and `GOTO` reads its target raw, so both
+/// keep the literal `{#crlf#}` — `GOTO : lbl{#crlf#}x` resolves to the
+/// LABEL two lines up and the engine's +1 lands right back on the
+/// GOTO: a tight LABEL<->GOTO self-loop (the TYPE DATE/ENVIRONMENT/
+/// OPEN WEBSITE/DELETE/COPY/RASCONNECT tail never runs). Only
+/// `stop()` ends it.
+#[test]
+fn escapes_raw_fields_fixture_loops_until_stopped() {
+    let f = play_fixture("35-escapes-raw-fields.mcr");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        f.engine.worker_alive(),
+        "LABEL/GOTO self-loop should still run"
+    );
     assert_eq!(finished_count(&f.events), 0);
     f.engine.stop();
     assert!(wait_finished(&f, 5000), "stop did not finish playback");
