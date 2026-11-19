@@ -30,6 +30,10 @@ export component DropDownMenu inherits Rectangle {
     // Auto-sized to content in WinForms — caller passes the designer
     // dropdown width (recordSpecial 627px, playPartial 614px).
     in property <length> popup-width: 400px;
+    // Keyboard highlight (WinForms ToolStripDropDown selection): row
+    // index, -1 = none. Mouse-opened dropdowns start unhighlighted;
+    // main_window.slint's `popup-nav-*` callbacks move it.
+    in property <int> highlight: -1;
     width: popup-width;
     background: white;
     border-width: 1px;
@@ -49,7 +53,10 @@ export component DropDownMenu inherits Rectangle {
         y: i * 30px;
         width: 100%;
         height: 30px;
-        background: row.enabled && touch.has-hover ? #316ac5 : transparent;
+        // Hover OR keyboard highlight renders the WinForms selected-item
+        // look (#316ac5 + white text); disabled rows never light up.
+        property <bool> lit: row.enabled && (touch.has-hover || i == root.highlight);
+        background: lit ? #316ac5 : transparent;
 
         Text {
             // ~43px image/check margin like the cloned menu dropdowns.
@@ -58,7 +65,7 @@ export component DropDownMenu inherits Rectangle {
             text: row.label;
             // WinForms ToolStripDropDown highlight: white text on #316ac5;
             // disabled items render grey text, not translucency.
-            color: touch.has-hover && row.enabled ? #ffffff
+            color: lit ? #ffffff
                 : (row.enabled ? #000000 : #6d6d6d);
             font-size: 11px;
             overflow: elide;
@@ -69,7 +76,7 @@ export component DropDownMenu inherits Rectangle {
             x: parent.width - 33px - self.width;
             y: (parent.height - 12px) / 2;
             text: row.shortcut;
-            color: touch.has-hover && row.enabled ? #ffffff
+            color: lit ? #ffffff
                 : (row.enabled ? #000000 : #6d6d6d);
             font-size: 11px;
         }

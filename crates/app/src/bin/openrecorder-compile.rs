@@ -118,7 +118,19 @@ fn parse_args() -> Result<Args> {
 fn run() -> Result<()> {
     let args = parse_args()?;
     let input = args.input;
-    let output = args.output.expect("checked in parse_args");
+    let requested = args.output.clone().expect("checked in parse_args");
+    // `saveFileDialog1.DefaultExt = "exe"` — the UI path appends `.exe`
+    // to an extension-less name; the CLI matches it.
+    let output = if requested.extension().is_none() {
+        let mut name = requested
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new(""))
+            .to_os_string();
+        name.push(".exe");
+        requested.with_file_name(name)
+    } else {
+        requested
+    };
     app::ensure_output_differs(&input, &output)?;
 
     let runner = match &args.runner {

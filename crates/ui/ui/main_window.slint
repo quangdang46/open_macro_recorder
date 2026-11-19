@@ -17,7 +17,7 @@
 // the palette rail's dispatch keys.
 
 import { PaletteRail, PaletteEntry, PalettePopup, PaletteOverflowPopup } from "palette_rail.slint";
-import { DropDownMenu } from "menus.slint";
+import { DropDownMenu, MenuRow } from "menus.slint";
 import { CommandList, CommandRow } from "command_list.slint";
 import { ContextMenu, ContextMenuItem } from "context_menu.slint";
 import { MenuStrip, MenuDropOverlay, MenuNode1 } from "menu_strip.slint";
@@ -389,6 +389,36 @@ export component MainWindow inherits Window {
     in-out property <int> palette-open-index: -1;
     in-out property <length> palette-open-y: 0px;
 
+    // ---- ToolStripDropDown keyboard navigation -------------------------
+    // WinForms dropdowns own the keyboard modally while open: ↑/↓ move
+    // the highlight (skipping disabled rows and separators), Enter
+    // activates, Esc closes, Right opens overflow submenus, Left returns
+    // from an overflow-opened PalettePopup to its parent, and printable
+    // characters do incremental type-ahead. The state machine lives in
+    // Rust (`popup_nav.rs`) because .slint cannot iterate the row
+    // models; the `*-hl` props are the highlighted ROW index (-1 = none,
+    // the mouse-open default — WinForms mouse-opened dropdowns have no
+    // selection). `palette-popup-from-overflow` records that the open
+    // PalettePopup was reached via the "»" overflow dropdown so Left can
+    // restore it; `palette-overflow-y` exposes the rail's overflow-button
+    // y so Rust can anchor the submenu popup exactly like the slint
+    // `open-submenu` callback does.
+    in-out property <int> caret-hl: -1;
+    in-out property <int> palette-hl: -1;
+    in-out property <int> overflow-hl: -1;
+    in-out property <bool> palette-popup-from-overflow: false;
+    out property <length> palette-overflow-y: palette.overflow-y;
+    // Navigation key press — same codes as `menu-nav-key`
+    // (0=Up 1=Down 2=Left 3=Right 4=Enter 5=Esc).
+    callback popup-nav-key(int);
+    // Popup incremental search — printable text while one of the three
+    // dropdowns is open. Returns true when consumed.
+    callback popup-nav-char(string) -> bool;
+    // True while any of the three ToolStripDropDown popups owns keys —
+    // used to keep Alt/F10/menu-mode from toggling underneath them.
+    private property <bool> toolstrip-popup-open:
+        open-menu >= 0 || palette-open-index >= 0 || palette-overflow-open;
+
     // ---- insert-rail overflow (VerticalStackWithOverflow) -----------------
     // `palette-overflow-cutoff` mirrors the rail's `item-avail` so Rust can
     // rebuild the hidden-entry model + popup size whenever the rail height
@@ -406,8 +436,25 @@ export component MainWindow inherits Window {
     callback menu-action(string);
     // Top toolbar RECORD/PLAY/Settings buttons.
     callback toolbar-action(string);
-    // Toolbar caret dropdown items (same ids as the Actions menu specials).
+    // Toolbar caret dropdown items (same ids as the Actions menu
+    // specials). Hoisted to properties — not just the `items:` binding —
+    // so Rust's `popup_nav` state machine can read labels/enabled flags
+    // for arrow-key navigation and type-ahead (.slint cannot iterate a
+    // model).
     callback toolbar-menu-action(string);
+    in property <[MenuRow]> caret-rec-items: [
+        { label: "Record at cursor (insert)", tip: "", shortcut: "Ctrl+F4", action: "record.at-cursor", enabled: true, },
+        { label: "Record at the end (append to existing)", tip: "", shortcut: "Ctrl+Shift+F4", action: "record.append", enabled: true, },
+        { label: "Play all then start recording (append to existing)", tip: "", shortcut: "Ctrl+Alt+Shift+F4", action: "record.play-then-record", enabled: root.has-commands, },
+    ];
+    in property <[MenuRow]> caret-play-items: [
+        { label: "Play X times...", tip: "", shortcut: "Ctrl+Shift+F5", action: "play.x-times", enabled: true, },
+        { label: "Play selection", tip: "", shortcut: "Ctrl+F5", action: "play.selection", enabled: true, },
+        { label: "Play FROM cursor to the end", tip: "", shortcut: "Shift+F5", action: "play.from-cursor", enabled: true, },
+        { label: "Play TO cursor from the start", tip: "", shortcut: "", action: "play.to-cursor", enabled: true, },
+        { label: "Play AT cursor and move to the next (step-by-step)", tip: "", shortcut: root.menu-hk-step-frozen, action: "play.step", enabled: true, },
+        { label: "Play all then start recording (append to existing)", tip: "", shortcut: "", action: "play.play-then-record", enabled: true, },
+    ];
     // Insert-command dispatch — identical keys to the palette rail
     // (insert_spec.rs action_id: "MouseCommand", "ENDIF", ...).
     callback insert-command(string);
@@ -575,13 +622,16 @@ export component MainWindow inherits Window {
                 return accept;
             }
             // Alt/F10 belong to the menu bar only — while the context
-            // menu is open it owns the keyboard (WinForms ContextMenuStrip
-            // is modal-ish), so menu mode must not toggle underneath it.
-            if (!root.context-menu-visible && event.text == Key.Alt) {
+            // menu or a ToolStripDropDown popup is open it owns the
+            // keyboard (WinForms dropdowns are modal-ish), so menu mode
+            // must not toggle underneath it.
+            if (!root.context-menu-visible && !root.toolstrip-popup-open
+                && event.text == Key.Alt) {
                 root.menu-nav-key(6);
                 return accept;
             }
-            if (!root.context-menu-visible && event.text == Key.F10) {
+            if (!root.context-menu-visible && !root.toolstrip-popup-open
+                && event.text == Key.F10) {
                 // Shift+F10 opens the focused control's ContextMenuStrip
                 // (lstContextMenu when the command list has focus);
                 // bare F10 activates the menu bar.
@@ -596,8 +646,8 @@ export component MainWindow inherits Window {
             }
             // The Menu/Apps key is the other ContextMenuStrip keyboard
             // trigger — same focused-control rule as Shift+F10.
-            if (!root.context-menu-visible && command-list.focused
-                && event.text == Key.Menu) {
+            if (!root.context-menu-visible && !root.toolstrip-popup-open
+                && command-list.focused && event.text == Key.Menu) {
                 command-list.context-menu-at-current();
                 return accept;
             }
@@ -638,6 +688,50 @@ export component MainWindow inherits Window {
                 // buffer (WinForms ContextMenuStrip letter-jump). Rust
                 // rejects non-printable key text so specials fall through.
                 if (root.context-nav-char(event.text)) {
+                    return accept;
+                }
+                return reject;
+            }
+            // ToolStripDropDown popups (toolbar caret dropdowns, palette
+            // rail submenu popup, rail "»" overflow popup): while ANY of
+            // them is open it owns Up/Down/Left/Right/Enter/Esc and
+            // type-ahead — WinForms dropdowns are modal-ish. Priority is
+            // caret > palette > overflow, matching `menu-owns-keys`; the
+            // states are mutually exclusive in practice (each open path
+            // closes the others). The state machine is Rust `popup_nav`.
+            if (root.toolstrip-popup-open) {
+                if (event.modifiers.control || event.modifiers.alt
+                    || event.modifiers.meta || event.modifiers.shift) {
+                    return reject;
+                }
+                if (event.text == Key.UpArrow) {
+                    root.popup-nav-key(0);
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    root.popup-nav-key(1);
+                    return accept;
+                }
+                if (event.text == Key.LeftArrow) {
+                    root.popup-nav-key(2);
+                    return accept;
+                }
+                if (event.text == Key.RightArrow) {
+                    root.popup-nav-key(3);
+                    return accept;
+                }
+                if (event.text == Key.Return) {
+                    root.popup-nav-key(4);
+                    return accept;
+                }
+                if (event.text == Key.Escape) {
+                    root.popup-nav-key(5);
+                    return accept;
+                }
+                // Type-ahead: printable text feeds the incremental-search
+                // buffer (WinForms ToolStripDropDown letter-jump). Rust
+                // rejects non-printable key text so specials fall through.
+                if (root.popup-nav-char(event.text)) {
                     return accept;
                 }
                 return reject;
@@ -691,7 +785,10 @@ export component MainWindow inherits Window {
         TouchArea {
             width: 100%;
             height: 100%;
-            clicked => { root.open-menu = -1; }
+            clicked => {
+                root.open-menu = -1;
+                root.caret-hl = -1;
+            }
         }
 
         col := VerticalLayout {
@@ -912,6 +1009,10 @@ export component MainWindow inherits Window {
                         enabled: root.has-commands;
                         clicked => {
                             root.open-menu = root.open-menu == 0 ? -1 : 0;
+                            // Mouse open/close: no keyboard selection
+                            // (WinForms mouse-opened dropdowns start
+                            // unhighlighted).
+                            root.caret-hl = -1;
                         }
                     }
                 }
@@ -993,6 +1094,8 @@ export component MainWindow inherits Window {
                         enabled: root.has-commands;
                         clicked => {
                             root.open-menu = root.open-menu == 1 ? -1 : 1;
+                            // Mouse open/close: no keyboard selection.
+                            root.caret-hl = -1;
                         }
                     }
                 }
@@ -1063,6 +1166,14 @@ export component MainWindow inherits Window {
                     open-y <=> root.palette-open-y;
                     overflow-open <=> root.palette-overflow-open;
                     insert-command(cmd) => { root.insert-command(cmd); }
+                    // Mouse open/close of either rail popup: reset the
+                    // keyboard highlight and the overflow-parent flag —
+                    // a rail-clicked PalettePopup has no parent dropdown.
+                    popup-state-changed() => {
+                        root.palette-hl = -1;
+                        root.overflow-hl = -1;
+                        root.palette-popup-from-overflow = false;
+                    }
                 }
 
                 // listCommands ListView — 4-column details list with icons,
@@ -1167,34 +1278,34 @@ export component MainWindow inherits Window {
         if root.open-menu >= 0 : TouchArea {
             width: 100%;
             height: 100%;
-            clicked => { root.open-menu = -1; }
+            clicked => {
+                root.open-menu = -1;
+                root.caret-hl = -1;
+            }
         }
         if root.open-menu == 0 : DropDownMenu {
             popup-width: 627px; // recordSpecial dropdown designer width
             x: rec-caret.x;
             y: 24px + (root.standard-toolbar-visible ? 34px : 0px);
-            items: [
-                { label: "Record at cursor (insert)", tip: "", shortcut: "Ctrl+F4", action: "record.at-cursor", enabled: true, },
-                { label: "Record at the end (append to existing)", tip: "", shortcut: "Ctrl+Shift+F4", action: "record.append", enabled: true, },
-                { label: "Play all then start recording (append to existing)", tip: "", shortcut: "Ctrl+Alt+Shift+F4", action: "record.play-then-record", enabled: root.has-commands, },
-            ];
+            items: root.caret-rec-items;
+            highlight: root.caret-hl;
             item-activated(a) => { root.toolbar-menu-action(a); }
-            dismissed => { root.open-menu = -1; }
+            dismissed => {
+                root.open-menu = -1;
+                root.caret-hl = -1;
+            }
         }
         if root.open-menu == 1 : DropDownMenu {
             popup-width: 614px; // playPartial dropdown designer width
             x: play-caret.x;
             y: 24px + (root.standard-toolbar-visible ? 34px : 0px);
-            items: [
-                { label: "Play X times...", tip: "", shortcut: "Ctrl+Shift+F5", action: "play.x-times", enabled: true, },
-                { label: "Play selection", tip: "", shortcut: "Ctrl+F5", action: "play.selection", enabled: true, },
-                { label: "Play FROM cursor to the end", tip: "", shortcut: "Shift+F5", action: "play.from-cursor", enabled: true, },
-                { label: "Play TO cursor from the start", tip: "", shortcut: "", action: "play.to-cursor", enabled: true, },
-                { label: "Play AT cursor and move to the next (step-by-step)", tip: "", shortcut: root.menu-hk-step-frozen, action: "play.step", enabled: true, },
-                { label: "Play all then start recording (append to existing)", tip: "", shortcut: "", action: "play.play-then-record", enabled: true, },
-            ];
+            items: root.caret-play-items;
+            highlight: root.caret-hl;
             item-activated(a) => { root.toolbar-menu-action(a); }
-            dismissed => { root.open-menu = -1; }
+            dismissed => {
+                root.open-menu = -1;
+                root.caret-hl = -1;
+            }
         }
 
         // Click-catcher while a rail dropdown is open: any press outside
@@ -1203,7 +1314,11 @@ export component MainWindow inherits Window {
         if root.palette-open-index >= 0 : TouchArea {
             width: 100%;
             height: 100%;
-            clicked => { root.palette-open-index = -1; }
+            clicked => {
+                root.palette-open-index = -1;
+                root.palette-hl = -1;
+                root.palette-popup-from-overflow = false;
+            }
         }
 
         // Palette rail dropdown popup: hoisted to body level (declared
@@ -1215,8 +1330,13 @@ export component MainWindow inherits Window {
             rail-y: 24px
                 + (root.standard-toolbar-visible ? 34px : 0px)
                 + palette.popup-y;
+            highlight: root.palette-hl;
             insert-command(cmd) => { root.insert-command(cmd); }
-            dismiss => { root.palette-open-index = -1; }
+            dismiss => {
+                root.palette-open-index = -1;
+                root.palette-hl = -1;
+                root.palette-popup-from-overflow = false;
+            }
         }
 
         // Outside press dismisses the overflow dropdown — declared BEFORE
@@ -1225,7 +1345,10 @@ export component MainWindow inherits Window {
         if root.palette-overflow-open : TouchArea {
             width: 100%;
             height: 100%;
-            clicked => { root.palette-overflow-open = false; }
+            clicked => {
+                root.palette-overflow-open = false;
+                root.overflow-hl = -1;
+            }
         }
 
         // Insert-rail "»" overflow dropdown — same body-level hoist as
@@ -1244,6 +1367,7 @@ export component MainWindow inherits Window {
                     + (root.standard-toolbar-visible ? 34px : 0px)
                     + palette.overflow-y,
                 body.height - root.palette-overflow-height - 4px);
+            highlight: root.overflow-hl;
             insert-command(cmd) => { root.insert-command(cmd); }
             // An overflowed submenu opens the SAME PalettePopup a visible
             // rail dropdown would, anchored at the "»" button's y.
@@ -1251,8 +1375,16 @@ export component MainWindow inherits Window {
                 root.palette-open-index = spec-idx;
                 root.palette-open-y = palette.overflow-y;
                 root.palette-overflow-open = false;
+                // Keyboard-opened submenu: no selection yet, and Left
+                // inside the popup returns here (WinForms parent rule).
+                root.palette-hl = -1;
+                root.overflow-hl = -1;
+                root.palette-popup-from-overflow = true;
             }
-            dismiss => { root.palette-overflow-open = false; }
+            dismiss => {
+                root.palette-overflow-open = false;
+                root.overflow-hl = -1;
+            }
         }
 
         // MenuStrip dropdown overlay (menuStrip1 popups): covers body

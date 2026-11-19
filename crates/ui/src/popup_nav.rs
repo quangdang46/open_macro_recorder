@@ -1,0 +1,462 @@
+//! WinForms `ToolStripDropDown` keyboard navigation for the three popup
+//! surfaces that are neither the menu strip (`menu_nav`) nor the
+//! right-click context menu (`context_nav`):
+//!
+//! - `Surface::Caret` — the RECORD/PLAY-special toolbar caret dropdowns
+//!   (`DropDownMenu`, flat `MenuRow` list, `enabled` flag, no separators).
+//! - `Surface::Palette` — the insert-rail submenu popup (`PalettePopup`,
+//!   `PaletteChild` rows: kind 0 = item, 1 = separator).
+//! - `Surface::Overflow` — the rail "»" overflow popup
+//!   (`PaletteOverflowPopup`, `PaletteEntry` rows: kind 0 = item,
+//!   1 = separator, 2 = submenu).
+//!
+//! .slint cannot iterate a model, so — like `menu_nav`/`context_nav` —
+//! the "next selectable row" scan lives here in Rust where the resolved
+//! row models are readable. The `.slint` side (`main_window.slint`
+//! `kb.key-pressed`) only routes keys and renders the `*-hl` highlight
+//! indices this module computes.
+//!
+//! WinForms semantics implemented:
+//! - Up/Down move the highlight skipping disabled rows and separators;
+//!   from "no highlight" Down selects the first selectable row and Up
+//!   the last; no wrap at the ends (clamp).
+//! - Enter activates the highlighted row exactly like its click
+//!   (caret -> `toolbar-menu-action` + close; palette child ->
+//!   `insert-command` + close; overflow item -> `insert-command` +
+//!   close, overflow submenu -> open `PalettePopup`). No highlight ->
+//!   nothing (the dropdown stays open).
+//! - Right opens an overflow submenu row's popup (same as click/Enter).
+//!   Left returns from an overflow-opened `PalettePopup` to the overflow
+//!   popup (`from_overflow`); on every other surface Left does nothing —
+//!   these are top-level `ToolStripDropDown`s with no parent menu.
+//! - Esc closes the active popup.
+//! - Type-ahead (`type_ahead`) moves the highlight to the next
+//!   selectable row whose label starts with the needle, wrapping —
+//!   same incremental-search rule as `menu_nav`/`context_nav`.
+
+use crate::menu_nav::NavKey;
+use crate::{MenuRow, PaletteChild, PaletteEntry};
+use slint::{Model, ModelRc};
+
+/// Which of the three popups currently owns the keyboard. The `.slint`
+/// states are mutually exclusive in practice; `gather` order is
+/// caret > palette > overflow (documented in main_window.slint).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Surface {
+    Caret,
+    Palette,
+    Overflow,
+}
+
+/// One row's keyboard-nav descriptor for the popup surfaces. Built from
+/// the generated Slint structs by the `*_rows` helpers below.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PopupRow {
+    /// May be highlighted/activated (enabled && not a separator).
+    pub selectable: bool,
+    /// Row opens a submenu popup instead of firing an action
+    /// (overflow kind == 2 only).
+    pub submenu: bool,
+    /// `PaletteEntry.spec_index` of the submenu target (-1 otherwise) —
+    /// fed back to `palette-open-index` like the slint `open-submenu`.
+    pub spec_index: i32,
+    /// Dispatch id fired on Enter (`""` = none); `Caret` rows route to
+    /// `toolbar-menu-action`, palette/overflow rows to `insert-command`.
+    pub action: String,
+    /// Row label for incremental search (type-ahead); `""` on
+    /// separators. Matched case-insensitively as a prefix.
+    pub text: String,
+}
+
+/// Inputs for one key press: which surface is active, its rows and the
+/// current highlight. `from_overflow` is only meaningful for
+/// `Surface::Palette`.
+pub struct PopupNav<'a> {
+    pub surface: Surface,
+    pub rows: &'a [PopupRow],
+    pub highlight: i32,
+    /// The open `PalettePopup` was reached via the "»" overflow popup —
+    /// Left restores the overflow popup (WinForms parent-dropdown rule).
+    pub from_overflow: bool,
+}
+
+/// What Enter/Right should dispatch, mirroring the row's click path.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Activate {
+    /// Caret dropdown item -> `toolbar-menu-action` callback.
+    Caret(String),
+    /// Palette/overflow item -> `insert-command` callback.
+    Insert(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PopupResult {
+    /// New highlight for the active surface (-1 = none).
+    pub highlight: i32,
+    /// Close the active popup entirely (Esc, or item activation —
+    /// activation also carries `activate`).
+    pub close: bool,
+    /// Fire this action, then close the popup.
+    pub activate: Option<Activate>,
+    /// Open `PalettePopup` for this `palette-entries` index — the same
+    /// state transition as the slint `open-submenu` callback
+    /// (overflow-open cleared, `from_overflow` set by the caller).
+    pub open_submenu: Option<i32>,
+    /// Left on an overflow-opened `PalettePopup`: reopen the overflow
+    /// popup and highlight the row that owns the submenu.
+    pub restore_overflow: bool,
+}
+
+/// First selectable row index, -1 when the surface has none.
+fn first_sel(rows: &[PopupRow]) -> i32 {
+    rows.iter()
+        .position(|r| r.selectable)
+        .map(|i| i as i32)
+        .unwrap_or(-1)
+}
+
+/// Last selectable row index, -1 when the surface has none.
+fn last_sel(rows: &[PopupRow]) -> i32 {
+    rows.iter()
+        .rposition(|r| r.selectable)
+        .map(|i| i as i32)
+        .unwrap_or(-1)
+}
+
+fn get(rows: &[PopupRow], i: i32) -> Option<&PopupRow> {
+    if i >= 0 {
+        rows.get(i as usize)
+    } else {
+        None
+    }
+}
+
+/// Up/Down: move the highlight skipping non-selectable rows. From -1,
+/// Down lands on the first selectable row and Up on the last (WinForms
+/// dropdown behaviour); at the ends the highlight clamps — no wrap.
+fn vertical(rows: &[PopupRow], from: i32, dir: i32) -> i32 {
+    if from < 0 {
+        return if dir > 0 {
+            first_sel(rows)
+        } else {
+            last_sel(rows)
+        };
+    }
+    let mut i = from + dir;
+    while i >= 0 && (i as usize) < rows.len() {
+        if rows[i as usize].selectable {
+            return i;
+        }
+        i += dir;
+    }
+    from
+}
+
+/// Index of the next selectable row whose `text` starts with `needle`
+/// (already lowercase), searching AFTER `from` and wrapping — WinForms
+/// dropdown incremental search cycles. `from` may be -1 (searches from
+/// the top). -1 when none.
+fn type_match(rows: &[PopupRow], needle: &str, from: i32) -> i32 {
+    let n = rows.len() as i32;
+    if n == 0 {
+        return -1;
+    }
+    for off in 1..=n {
+        let i = (from + off).rem_euclid(n);
+        let r = &rows[i as usize];
+        if r.selectable && r.text.to_lowercase().starts_with(needle) {
+            return i;
+        }
+    }
+    -1
+}
+
+/// Advance the popup navigation state by one key press. `key` is a
+/// `menu_nav::NavKey`; Alt/F10 are ignored (menu-strip only — the .slint
+/// router never forwards them here).
+pub fn nav_key(nav: &PopupNav, key: NavKey) -> PopupResult {
+    let mut res = PopupResult {
+        highlight: nav.highlight,
+        ..Default::default()
+    };
+    let rows = nav.rows;
+
+    match key {
+        NavKey::Up => res.highlight = vertical(rows, nav.highlight, -1),
+        NavKey::Down => res.highlight = vertical(rows, nav.highlight, 1),
+        NavKey::Enter => {
+            // Enter on a highlighted row does exactly what its click
+            // does; no highlight -> nothing (dropdown stays open).
+            if let Some(row) = get(rows, nav.highlight) {
+                if row.submenu {
+                    // Overflow kind-2 row: open its PalettePopup (same
+                    // as Right/click). Palette children never carry
+                    // `submenu` (child_row emits only 0/1).
+                    res.open_submenu = Some(row.spec_index);
+                } else if row.selectable && !row.action.is_empty() {
+                    res.activate = Some(match nav.surface {
+                        Surface::Caret => Activate::Caret(row.action.clone()),
+                        Surface::Palette | Surface::Overflow => {
+                            Activate::Insert(row.action.clone())
+                        }
+                    });
+                    res.close = true;
+                }
+            }
+        }
+        NavKey::Right => {
+            // Only the overflow popup has submenu rows; caret/palette
+            // popups are single-level ToolStripDropDowns — Right is a
+            // no-op there (WinForms: no parent/child to move to).
+            if nav.surface == Surface::Overflow {
+                if let Some(row) = get(rows, nav.highlight) {
+                    if row.submenu {
+                        res.open_submenu = Some(row.spec_index);
+                    }
+                }
+            }
+        }
+        NavKey::Left => {
+            // WinForms: Left closes a dropdown back to its PARENT
+            // dropdown. Only a PalettePopup opened from the "»" overflow
+            // popup has one; every other surface is top-level -> no-op.
+            if nav.surface == Surface::Palette && nav.from_overflow {
+                res.restore_overflow = true;
+            }
+        }
+        NavKey::Esc => res.close = true,
+        NavKey::Alt | NavKey::F10 => {}
+    }
+
+    res
+}
+
+/// Popup/dropdown incremental search (WinForms `ToolStripDropDown`
+/// type-ahead). `needle` is the caller's accumulated lowercase buffer.
+/// Returns the new highlight — unchanged when nothing matches. A match
+/// only moves the highlight; a submenu row does NOT auto-open (same as
+/// arrow-key navigation — Right/Enter descends).
+pub fn type_ahead(nav: &PopupNav, needle: &str) -> i32 {
+    if needle.is_empty() {
+        return nav.highlight;
+    }
+    let hit = type_match(nav.rows, needle, nav.highlight);
+    if hit >= 0 {
+        hit
+    } else {
+        nav.highlight
+    }
+}
+
+// ---- PopupRow builders (generated Slint structs -> pure data) ---------
+
+/// Caret dropdown rows (`DropDownMenu` `MenuRow`s). `enabled == false`
+/// rows are skipped like WinForms disabled `ToolStripMenuItem`s.
+pub fn caret_rows(items: &ModelRc<MenuRow>) -> Vec<PopupRow> {
+    (0..items.row_count())
+        .filter_map(|i| items.row_data(i))
+        .map(|r| PopupRow {
+            selectable: r.enabled,
+            submenu: false,
+            spec_index: -1,
+            action: r.action.to_string(),
+            text: r.label.to_string(),
+        })
+        .collect()
+}
+
+/// `PalettePopup` child rows. `PaletteChild.kind`: 0 = item, 1 =
+/// separator (palette.rs `child_row` never emits kind 2 — rail submenu
+/// children are flat).
+pub fn palette_rows(children: &ModelRc<PaletteChild>) -> Vec<PopupRow> {
+    (0..children.row_count())
+        .filter_map(|i| children.row_data(i))
+        .map(|c| PopupRow {
+            selectable: c.kind != 1,
+            submenu: false,
+            spec_index: -1,
+            action: c.action.to_string(),
+            text: c.label.to_string(),
+        })
+        .collect()
+}
+
+/// `PaletteOverflowPopup` rows (`PaletteEntry`s). kind 0 = item,
+/// 1 = separator, 2 = submenu (opens `PalettePopup` via `spec_index`,
+/// same as the slint `open-submenu` callback).
+pub fn overflow_rows(entries: &ModelRc<PaletteEntry>) -> Vec<PopupRow> {
+    (0..entries.row_count())
+        .filter_map(|i| entries.row_data(i))
+        .map(|e| PopupRow {
+            selectable: e.kind != 1,
+            submenu: e.kind == 2,
+            spec_index: e.spec_index,
+            action: e.action.to_string(),
+            text: e.label.to_string(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(selectable: bool, submenu: bool, spec: i32, action: &str, text: &str) -> PopupRow {
+        PopupRow {
+            selectable,
+            submenu,
+            spec_index: spec,
+            action: action.to_string(),
+            text: text.to_string(),
+        }
+    }
+
+    /// caret-like flat list: item, disabled, item.
+    fn caret() -> Vec<PopupRow> {
+        vec![
+            row(true, false, -1, "a", "Alpha"),
+            row(false, false, -1, "", "Beta"),
+            row(true, false, -1, "c", "Gamma"),
+        ]
+    }
+
+    /// palette-like children: item, separator, item.
+    fn palette() -> Vec<PopupRow> {
+        vec![
+            row(true, false, -1, "p0", "One"),
+            row(false, false, -1, "", ""),
+            row(true, false, -1, "p2", "Two"),
+        ]
+    }
+
+    /// overflow-like entries: item, separator, submenu, item.
+    fn overflow() -> Vec<PopupRow> {
+        vec![
+            row(true, false, -1, "o0", "First"),
+            row(false, false, -1, "", ""),
+            row(true, true, 7, "", "Group"),
+            row(true, false, -1, "o3", "Last"),
+        ]
+    }
+
+    fn nav<'a>(surface: Surface, rows: &'a [PopupRow], hl: i32, from_ov: bool) -> PopupNav<'a> {
+        PopupNav {
+            surface,
+            rows,
+            highlight: hl,
+            from_overflow: from_ov,
+        }
+    }
+
+    #[test]
+    fn down_from_nothing_selects_first_and_up_selects_last() {
+        let rows = caret();
+        let res = nav_key(&nav(Surface::Caret, &rows, -1, false), NavKey::Down);
+        assert_eq!(res.highlight, 0);
+        // Up from -1 selects the LAST selectable row (WinForms).
+        let res = nav_key(&nav(Surface::Caret, &rows, -1, false), NavKey::Up);
+        assert_eq!(res.highlight, 2);
+    }
+
+    #[test]
+    fn vertical_skips_disabled_and_clamps_without_wrap() {
+        let rows = caret();
+        // Down from 0 skips the disabled row at 1 -> 2; Down again clamps.
+        let res = nav_key(&nav(Surface::Caret, &rows, 0, false), NavKey::Down);
+        assert_eq!(res.highlight, 2);
+        let res = nav_key(
+            &nav(Surface::Caret, &rows, res.highlight, false),
+            NavKey::Down,
+        );
+        assert_eq!(res.highlight, 2);
+        // Up from 2 skips disabled -> 0; Up again clamps.
+        let res = nav_key(&nav(Surface::Caret, &rows, 2, false), NavKey::Up);
+        assert_eq!(res.highlight, 0);
+        let res = nav_key(
+            &nav(Surface::Caret, &rows, res.highlight, false),
+            NavKey::Up,
+        );
+        assert_eq!(res.highlight, 0);
+    }
+
+    #[test]
+    fn enter_activates_caret_and_closes() {
+        let rows = caret();
+        let res = nav_key(&nav(Surface::Caret, &rows, 0, false), NavKey::Enter);
+        assert_eq!(res.activate, Some(Activate::Caret("a".into())));
+        assert!(res.close);
+        // No highlight -> nothing, popup stays open.
+        let res = nav_key(&nav(Surface::Caret, &rows, -1, false), NavKey::Enter);
+        assert!(res.activate.is_none());
+        assert!(!res.close);
+    }
+
+    #[test]
+    fn palette_enter_inserts_and_esc_closes() {
+        let rows = palette();
+        let res = nav_key(&nav(Surface::Palette, &rows, 2, false), NavKey::Enter);
+        assert_eq!(res.activate, Some(Activate::Insert("p2".into())));
+        assert!(res.close);
+        let res = nav_key(&nav(Surface::Palette, &rows, 0, false), NavKey::Esc);
+        assert!(res.close);
+        assert!(res.activate.is_none());
+    }
+
+    #[test]
+    fn overflow_right_and_enter_open_submenu() {
+        let rows = overflow();
+        let res = nav_key(&nav(Surface::Overflow, &rows, 2, false), NavKey::Right);
+        assert_eq!(res.open_submenu, Some(7));
+        assert!(!res.close);
+        let res = nav_key(&nav(Surface::Overflow, &rows, 2, false), NavKey::Enter);
+        assert_eq!(res.open_submenu, Some(7));
+        assert!(!res.close);
+        // Item row Enter -> insert-command + close.
+        let res = nav_key(&nav(Surface::Overflow, &rows, 3, false), NavKey::Enter);
+        assert_eq!(res.activate, Some(Activate::Insert("o3".into())));
+        assert!(res.close);
+    }
+
+    #[test]
+    fn left_only_restores_overflow_parent() {
+        let rows = palette();
+        // PalettePopup opened from overflow -> Left restores it.
+        let res = nav_key(&nav(Surface::Palette, &rows, 0, true), NavKey::Left);
+        assert!(res.restore_overflow);
+        assert!(!res.close);
+        // Rail-opened PalettePopup has no parent -> Left is a no-op.
+        let res = nav_key(&nav(Surface::Palette, &rows, 0, false), NavKey::Left);
+        assert!(!res.restore_overflow);
+        assert!(!res.close);
+        // Caret/overflow are top-level -> Left never acts.
+        let c = caret();
+        assert!(!nav_key(&nav(Surface::Caret, &c, 0, false), NavKey::Left).close);
+        let o = overflow();
+        assert!(!nav_key(&nav(Surface::Overflow, &o, 0, false), NavKey::Left).close);
+    }
+
+    #[test]
+    fn type_ahead_moves_highlight_wrapping() {
+        let rows = palette();
+        let n = nav(Surface::Palette, &rows, 0, false);
+        // "t" matches "Two" at index 2.
+        assert_eq!(type_ahead(&n, "t"), 2);
+        // Searching after 2 wraps to "One" at 0.
+        assert_eq!(type_ahead(&nav(Surface::Palette, &rows, 2, false), "o"), 0);
+        // No match keeps the highlight.
+        assert_eq!(type_ahead(&n, "zzz"), 0);
+        // From -1 the search starts at the top.
+        assert_eq!(type_ahead(&nav(Surface::Palette, &rows, -1, false), "t"), 2);
+    }
+
+    #[test]
+    fn separators_and_disabled_are_never_landed_on() {
+        // palette(): index 1 is a separator; caret(): index 1 disabled.
+        let p = palette();
+        let res = nav_key(&nav(Surface::Palette, &p, 0, false), NavKey::Down);
+        assert_eq!(res.highlight, 2);
+        let c = caret();
+        let res = nav_key(&nav(Surface::Caret, &c, 0, false), NavKey::Down);
+        assert_eq!(res.highlight, 2);
+    }
+}

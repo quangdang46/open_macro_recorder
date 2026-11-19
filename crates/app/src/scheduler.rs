@@ -396,7 +396,7 @@ impl ScheduledMacros {
         }
         let json = serde_json::to_string(&self.all)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        fs::write(&self.store_path, json)
+        eng::write_json_atomic(&self.store_path, &json)
     }
 
     /// `SchedulerDialog` OK click: apply the OS task, then upsert the

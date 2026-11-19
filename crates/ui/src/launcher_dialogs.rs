@@ -562,7 +562,7 @@ pub fn save_launcher_settings_to(path: &Path, store: &LauncherSettingsStore) -> 
     }
     let json = serde_json::to_string_pretty(store)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    fs::write(path, json)
+    settings_store::write_json_atomic(path, &json)
 }
 
 #[cfg(test)]

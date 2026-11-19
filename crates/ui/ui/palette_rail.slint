@@ -90,6 +90,11 @@ export component PaletteRail inherits Rectangle {
     in-out property <bool> overflow-open: false;
 
     callback insert-command(string);
+    // Fired whenever `open-index`/`overflow-open` is (re)assigned inside
+    // the rail — the parent uses it to reset the keyboard highlight
+    // (`palette-hl`/`overflow-hl`) on every mouse open/close, matching
+    // WinForms' no-selection-on-mouse-open rule.
+    callback popup-state-changed();
 
     // Clipped entry column — the C# Flow-layout ToolStrip shows only
     // what fits and clips the rest (no scroll, no overflow chevron).
@@ -187,6 +192,7 @@ export component PaletteRail inherits Rectangle {
                             } else {
                                 root.insert-command(entry.action);
                             }
+                            root.popup-state-changed();
                         }
                     }
                 }
@@ -219,7 +225,10 @@ export component PaletteRail inherits Rectangle {
                 x: 8px;
                 width: parent.width - 8px;
                 height: 100%;
-                clicked => { root.overflow-open = !root.overflow-open; }
+                clicked => {
+                    root.overflow-open = !root.overflow-open;
+                    root.popup-state-changed();
+                }
             }
         }
     }
@@ -243,12 +252,18 @@ export component PaletteRail inherits Rectangle {
     if root.open-index >= 0 : TouchArea {
         width: 100%;
         height: 100%;
-        clicked => { root.open-index = -1; }
+        clicked => {
+            root.open-index = -1;
+            root.popup-state-changed();
+        }
     }
     if root.overflow-open : TouchArea {
         width: 100%;
         height: 100%;
-        clicked => { root.overflow-open = false; }
+        clicked => {
+            root.overflow-open = false;
+            root.popup-state-changed();
+        }
     }
 
     // Popup geometry for the hoisted `PalettePopup` in main_window.slint.
@@ -267,6 +282,9 @@ export component PalettePopup inherits Rectangle {
     in property <PaletteEntry> entry;
     // rail-local y of the popup's top edge (PaletteRail.popup-y).
     in property <length> rail-y;
+    // Keyboard highlight (WinForms ToolStripDropDown selection): child
+    // row index, -1 = none. Owned by main_window's `popup-nav-*`.
+    in property <int> highlight: -1;
 
     callback insert-command(string);
     callback dismiss();
@@ -290,7 +308,7 @@ export component PalettePopup inherits Rectangle {
     vbox-menu := VerticalLayout {
         spacing: 0px;
 
-        for child in entry.children : Rectangle {
+        for child[i] in entry.children : Rectangle {
             // ToolStripMenuItem rows are 30px tall (24px image margin
             // + padding); separators keep their 6px designer height.
             height: child.kind == 1 ? 6px : 30px;
@@ -310,7 +328,10 @@ export component PalettePopup inherits Rectangle {
             }
 
             if child.kind != 1 : menu-btn := Rectangle {
-                background: menu-touch.has-hover ? #316ac5 : transparent;
+                // Hover OR keyboard highlight renders the WinForms
+                // selected-item look (#316ac5 + white text).
+                property <bool> lit: menu-touch.has-hover || i == root.highlight;
+                background: lit ? #316ac5 : transparent;
 
                 // Dropdowns cloned from the menu items keep the
                 // ~34px image/check margin even though rail popups
@@ -320,7 +341,7 @@ export component PalettePopup inherits Rectangle {
                     y: (parent.height - 12px) / 2;
                     text: child.label;
                     // WinForms dropdown highlight: white on #316ac5.
-                    color: menu-touch.has-hover ? #ffffff : #000000;
+                    color: menu-btn.lit ? #ffffff : #000000;
                     font-size: 11px;
                     overflow: elide;
                     width: parent.width - 34px - 14px;
@@ -358,6 +379,9 @@ export component PaletteOverflowPopup inherits Rectangle {
     // body-coord y of the popup's top edge (24 + toolbar + rail.overflow-y).
     in property <length> rail-y;
     in property <length> popup-x: 41px;
+    // Keyboard highlight (WinForms ToolStripDropDown selection): entry
+    // row index, -1 = none. Owned by main_window's `popup-nav-*`.
+    in property <int> highlight: -1;
 
     callback insert-command(string);
     // spec-index of an overflowed submenu -> main_window opens PalettePopup.
@@ -379,7 +403,7 @@ export component PaletteOverflowPopup inherits Rectangle {
     vbox-menu := VerticalLayout {
         spacing: 0px;
 
-        for e in root.entries : Rectangle {
+        for e[i] in root.entries : Rectangle {
             // Menu metrics, same as PalettePopup children: 30px items,
             // 6px separators.
             height: e.kind == 1 ? 6px : 30px;
@@ -394,13 +418,16 @@ export component PaletteOverflowPopup inherits Rectangle {
             }
 
             if e.kind != 1 : menu-btn := Rectangle {
-                background: ov-touch.has-hover ? #316ac5 : transparent;
+                // Hover OR keyboard highlight renders the WinForms
+                // selected-item look (#316ac5 + white text).
+                property <bool> lit: ov-touch.has-hover || i == root.highlight;
+                background: lit ? #316ac5 : transparent;
 
                 Text {
                     x: 34px;
                     y: (parent.height - 12px) / 2;
                     text: e.label;
-                    color: ov-touch.has-hover ? #ffffff : #000000;
+                    color: menu-btn.lit ? #ffffff : #000000;
                     font-size: 11px;
                     overflow: elide;
                     width: parent.width - 34px - (e.kind == 2 ? 22px : 14px);
@@ -412,7 +439,7 @@ export component PaletteOverflowPopup inherits Rectangle {
                     x: parent.width - 16px;
                     y: (parent.height - 10px) / 2;
                     text: "›";
-                    color: ov-touch.has-hover ? #ffffff : #404040;
+                    color: menu-btn.lit ? #ffffff : #404040;
                     font-size: 10px;
                 }
 

@@ -142,8 +142,10 @@ pub fn payload_from_bytes(bytes: &[u8]) -> Result<(String, PayloadSource)> {
 /// well-formed lines.
 pub fn parse_commands_tolerant(text: &str) -> Vec<eng::SharedCommand> {
     let mut out = Vec::new();
-    // `StreamReader.ReadLine` splits on `\r\n`, lone `\r` and `\n`.
-    for line in eng::mcr::csharp_lines(text) {
+    // extp_etl `Program.cs` splits the payload on `"\n"` ONLY (not
+    // `StreamReader.ReadLine`) — a lone `\r` stays inside the line and
+    // is removed by the per-line `Trim()` below.
+    for line in text.split('\n') {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

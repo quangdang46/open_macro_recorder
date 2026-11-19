@@ -187,6 +187,77 @@ fn push_context_nav_state(win: &ui::MainWindow, ns: &ui::context_nav::ContextNav
     win.set_context_nav_sub2(ns.sub2);
 }
 
+/// Gather the `popup_nav` inputs from the live window: which of the
+/// three `ToolStripDropDown` popups owns the keyboard (caret > palette >
+/// overflow — the states are mutually exclusive in practice), its row
+/// set, the current highlight and the overflow-parent flag. Shared by
+/// `popup-nav-key` and `popup-nav-char`.
+fn gather_popup_nav(
+    win: &ui::MainWindow,
+) -> Option<(
+    ui::popup_nav::Surface,
+    Vec<ui::popup_nav::PopupRow>,
+    i32,
+    bool,
+)> {
+    let open_menu = win.get_open_menu();
+    if open_menu >= 0 {
+        let items = if open_menu == 0 {
+            win.get_caret_rec_items()
+        } else {
+            win.get_caret_play_items()
+        };
+        return Some((
+            ui::popup_nav::Surface::Caret,
+            ui::popup_nav::caret_rows(&items),
+            win.get_caret_hl(),
+            false,
+        ));
+    }
+    let pal = win.get_palette_open_index();
+    if pal >= 0 {
+        let rows = win
+            .get_palette_entries()
+            .row_data(pal as usize)
+            .map(|e| ui::popup_nav::palette_rows(&e.children))
+            .unwrap_or_default();
+        return Some((
+            ui::popup_nav::Surface::Palette,
+            rows,
+            win.get_palette_hl(),
+            win.get_palette_popup_from_overflow(),
+        ));
+    }
+    if win.get_palette_overflow_open() {
+        return Some((
+            ui::popup_nav::Surface::Overflow,
+            ui::popup_nav::overflow_rows(&win.get_palette_overflow_entries()),
+            win.get_overflow_hl(),
+            false,
+        ));
+    }
+    None
+}
+
+/// Write a `popup_nav` highlight back onto the active surface's `*-hl`
+/// property.
+fn push_popup_hl(win: &ui::MainWindow, surface: ui::popup_nav::Surface, hl: i32) {
+    match surface {
+        ui::popup_nav::Surface::Caret => win.set_caret_hl(hl),
+        ui::popup_nav::Surface::Palette => win.set_palette_hl(hl),
+        ui::popup_nav::Surface::Overflow => win.set_overflow_hl(hl),
+    }
+}
+
+/// Close the active popup's open-state (Esc / item activation).
+fn close_popup(win: &ui::MainWindow, surface: ui::popup_nav::Surface) {
+    match surface {
+        ui::popup_nav::Surface::Caret => win.set_open_menu(-1),
+        ui::popup_nav::Surface::Palette => win.set_palette_open_index(-1),
+        ui::popup_nav::Surface::Overflow => win.set_palette_overflow_open(false),
+    }
+}
+
 fn main() -> ExitCode {
     // C# `Program.Main` wraps ALL of Main in try/catch ->
     // `ExceptionForm.ShowDialog(ex.ToString())` then `return` — the
@@ -903,6 +974,138 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             };
             let ns = ui::context_nav::type_ahead(&st, &needle, &ctx);
             push_context_nav_state(&win, &ns);
+            true
+        });
+    }
+
+    // ToolStripDropDown keyboard navigation for the three popup
+    // surfaces (WinForms dropdowns own the keyboard modally while open):
+    // arrows move the highlight skipping disabled rows/separators,
+    // Enter fires the same callback a click would
+    // (`toolbar-menu-action` for caret items, `insert-command` for
+    // palette/overflow items), Right opens overflow submenus, Left
+    // returns an overflow-opened PalettePopup to its parent, Esc
+    // closes. The state machine is `ui::popup_nav`; this block only
+    // gathers the row models, applies the resulting `*-hl`/open-state
+    // properties and fires activation.
+    {
+        let weak = window.as_weak();
+        window.on_popup_nav_key(move |code| {
+            let Some(win) = weak.upgrade() else { return };
+            let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
+                return;
+            };
+            let Some((surface, rows, hl, from_overflow)) = gather_popup_nav(&win) else {
+                return;
+            };
+            // The palette-open index is needed again for Left's
+            // overflow-restore (find the row owning the submenu).
+            let pal_idx = win.get_palette_open_index();
+            let nav = ui::popup_nav::PopupNav {
+                surface,
+                rows: &rows,
+                highlight: hl,
+                from_overflow,
+            };
+            let res = ui::popup_nav::nav_key(&nav, key);
+            push_popup_hl(&win, surface, res.highlight);
+            if res.close {
+                close_popup(&win, surface);
+                // Closing resets the whole popup nav state.
+                win.set_caret_hl(-1);
+                win.set_palette_hl(-1);
+                win.set_overflow_hl(-1);
+                win.set_palette_popup_from_overflow(false);
+            }
+            if res.restore_overflow {
+                // Left inside an overflow-opened PalettePopup: reopen the
+                // "»" dropdown and highlight the row that owns the
+                // submenu (WinForms parent-dropdown rule).
+                let entries = win.get_palette_overflow_entries();
+                let mut idx = -1;
+                for i in 0..entries.row_count() {
+                    if let Some(e) = entries.row_data(i) {
+                        if e.spec_index == pal_idx {
+                            idx = i as i32;
+                            break;
+                        }
+                    }
+                }
+                win.set_palette_open_index(-1);
+                win.set_palette_hl(-1);
+                win.set_palette_popup_from_overflow(false);
+                win.set_palette_overflow_open(true);
+                win.set_overflow_hl(idx);
+            }
+            if let Some(spec) = res.open_submenu {
+                // Same transition as the slint `open-submenu` callback:
+                // PalettePopup anchored at the "»" button's y, overflow
+                // closed, Left able to return here.
+                win.set_palette_open_index(spec);
+                win.set_palette_open_y(win.get_palette_overflow_y());
+                win.set_palette_overflow_open(false);
+                win.set_palette_hl(-1);
+                win.set_overflow_hl(-1);
+                win.set_palette_popup_from_overflow(true);
+            }
+            // Enter on a leaf fires the same callback a click would —
+            // `invoke_*` runs the `on_toolbar_menu_action` /
+            // `on_insert_command` handlers registered above.
+            match res.activate {
+                Some(ui::popup_nav::Activate::Caret(action)) => {
+                    win.set_open_menu(-1);
+                    win.set_caret_hl(-1);
+                    win.invoke_toolbar_menu_action(action.into());
+                }
+                Some(ui::popup_nav::Activate::Insert(action)) => {
+                    win.invoke_insert_command(action.into());
+                }
+                None => {}
+            }
+        });
+    }
+    {
+        let weak = window.as_weak();
+        // Incremental-search buffer: (text, last-keystroke). Resets after
+        // a 1s pause; a repeated final char restarts the buffer so
+        // "sss" cycles S-items like WinForms.
+        let type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
+        window.on_popup_nav_char(move |text| {
+            let Some(win) = weak.upgrade() else {
+                return false;
+            };
+            // ASCII graphic only — named keys arrive as PUA/control
+            // text and must fall through to other handlers.
+            let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
+            if chars.is_empty() {
+                return false;
+            }
+            let needle = {
+                let mut b = type_buf.borrow_mut();
+                if b.1.elapsed() > Duration::from_millis(1000) {
+                    b.0.clear();
+                }
+                b.1 = std::time::Instant::now();
+                for c in chars {
+                    let lc = c.to_ascii_lowercase();
+                    if b.0.chars().all(|b| b == lc) {
+                        b.0.clear();
+                    }
+                    b.0.push(lc);
+                }
+                b.0.clone()
+            };
+            let Some((surface, rows, hl, from_overflow)) = gather_popup_nav(&win) else {
+                return false;
+            };
+            let nav = ui::popup_nav::PopupNav {
+                surface,
+                rows: &rows,
+                highlight: hl,
+                from_overflow,
+            };
+            let hl = ui::popup_nav::type_ahead(&nav, &needle);
+            push_popup_hl(&win, surface, hl);
             true
         });
     }

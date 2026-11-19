@@ -101,6 +101,18 @@ pub fn save_settings(settings: &Settings) -> io::Result<()> {
     }
 }
 
+/// Write `json` to `path` via a sibling `*.tmp` file + rename — a crash
+/// mid-write leaves the previous store intact instead of a torn JSON
+/// file (the original's per-value registry writes were crash-safe per
+/// value; the JSON stores need the same guarantee).
+pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, json)?;
+    fs::rename(&tmp, path)
+}
+
 /// Write `settings` to `path` as compact JSON (same shape as C#
 /// `JsonSerializer.Serialize(new SettingsData { .. })`).
 pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
@@ -109,7 +121,7 @@ pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
     }
     let json = serde_json::to_string(settings)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    fs::write(path, json)
+    write_json_atomic(path, &json)
 }
 
 /// Original migration (Settings.cs static ctor, registry path): a stored
@@ -168,7 +180,7 @@ pub fn save_recent_files_to(path: &Path, files: &[String]) -> io::Result<()> {
     }
     let json =
         serde_json::to_string(files).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    fs::write(path, json)
+    write_json_atomic(path, &json)
 }
 
 /// Port of `MainForm.AddRecent`'s `MoveToTop` quirk — NOT a true MRU:
@@ -258,7 +270,7 @@ pub fn save_license_to(path: &Path, record: &LicenseRecord) -> io::Result<()> {
     }
     let json =
         serde_json::to_string(record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    fs::write(path, json)
+    write_json_atomic(path, &json)
 }
 
 // ---------------- Windows registry import (E1) ----------------

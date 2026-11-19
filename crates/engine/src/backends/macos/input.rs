@@ -53,7 +53,7 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
     let source = event_source()?;
     let event = CGEvent::new(source).ok()?;
     let p = event.location();
-    Some((p.x.round() as i32, p.y.round() as i32))
+    Some((p.x.round_ties_even() as i32, p.y.round_ties_even() as i32))
 }
 
 /// `CGWarpMouseCursorPosition` — moves the cursor without posting events.
@@ -95,7 +95,7 @@ pub fn post_mouse_button(code: MouseEventCodes, delta: i32) -> bool {
     match code {
         MouseEventCodes::Wheel | MouseEventCodes::HorizontalWheel => {
             // ~3 lines per notch, same conversion as the C# backend.
-            let lines = ((delta as f64) / 120.0 * 3.0).round() as i32;
+            let lines = ((delta as f64) / 120.0 * 3.0).round_ties_even() as i32;
             if lines == 0 {
                 return true;
             }
@@ -489,7 +489,16 @@ where
     // serialised behind a mutex (the tap delivers events on one thread).
     let on_event = std::sync::Mutex::new(on_event);
     let callback = move |_: CGEventTapProxy, etype: CGEventType, event: &CGEvent| {
-        let keep_going = on_event.lock().map(|mut f| f(etype, event)).unwrap_or(true);
+        let keep_going = on_event
+            .lock()
+            .map(|mut f| {
+                // C# `MacEventTap` wraps the handler in try/catch and
+                // returns the event — a panic must not unwind across the
+                // `extern "C"` tap boundary (that aborts the process).
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(etype, event)))
+                    .unwrap_or(true)
+            })
+            .unwrap_or(true);
         if keep_going {
             CallbackResult::Keep
         } else {
@@ -521,18 +530,7 @@ where
 
     // Wait until the tap thread has installed the tap and published its
     // runloop (or died trying — tx drops -> RecvError/timeout).
-    match rx.recv_timeout(Duration::from_secs(3)) {
-        Ok(runloop) => Ok(InputTap {
-            runloop: Some(runloop),
-            handle: Some(handle),
-        }),
-        Err(e) => {
-            let _ = handle.join();
-            Err(format!(
-                "CGEventTap setup failed: {e} (Accessibility/Input Monitoring permission?)"
-            ))
-        }
-    }
+    finish_tap_setup(rx, handle)
 }
 
 /// Spawn an ACTIVE `CGEventTap` for global hotkeys — port of
@@ -552,7 +550,14 @@ where
         if etype as u32 != CGEventType::KeyDown as u32 {
             return CallbackResult::Keep;
         }
-        let swallow = on_event.lock().map(|mut f| f(event)).unwrap_or(false);
+        // Same FFI-boundary guard as `spawn_event_tap`: panic -> let the
+        // event pass through like the C# catch arm.
+        let swallow = on_event
+            .lock()
+            .map(|mut f| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(event))).unwrap_or(false)
+            })
+            .unwrap_or(false);
         if swallow {
             CallbackResult::Drop
         } else {
@@ -576,13 +581,36 @@ where
         );
     });
 
+    finish_tap_setup(rx, handle)
+}
+
+/// Shared tail of `spawn_event_tap`/`spawn_hotkey_tap`. On setup
+/// timeout a merely-SLOW tap thread may still publish its runloop
+/// late — grab it, stop+wake it, and join, rather than `join()`-ing
+/// blindly into `CFRunLoop::run_current` forever (a permanent UI
+/// freeze when called from `try_register_hotkey`/`start_input_tap`).
+/// If the runloop never arrives the thread is stuck before
+/// `run_current`; detach it rather than hang the caller.
+fn finish_tap_setup(
+    rx: mpsc::Receiver<CFRunLoop>,
+    handle: JoinHandle<()>,
+) -> Result<InputTap, String> {
     match rx.recv_timeout(Duration::from_secs(3)) {
         Ok(runloop) => Ok(InputTap {
             runloop: Some(runloop),
             handle: Some(handle),
         }),
         Err(e) => {
-            let _ = handle.join();
+            for _ in 0..10 {
+                if let Ok(rl) = rx.recv_timeout(Duration::from_millis(200)) {
+                    rl.stop();
+                    unsafe { CFRunLoopWakeUp(rl.as_concrete_TypeRef()) };
+                    let _ = handle.join();
+                    return Err(format!(
+                        "CGEventTap setup failed: {e} (Accessibility/Input Monitoring permission?)"
+                    ));
+                }
+            }
             Err(format!(
                 "CGEventTap setup failed: {e} (Accessibility/Input Monitoring permission?)"
             ))

@@ -17,7 +17,9 @@
 //! - `PromptForm` has a single OK button — there is no Cancel; callers
 //!   that need "value even on dismiss" (C# `PlaybackForm.PromptInt`)
 //!   read the properties before closing. See [`PromptSpec`].
-//! - `ScheduleForm` is Windows-only (`schtasks.exe`); the engine has no
+//! - `ScheduleForm` maps to the app scheduler (`crates/app/src/scheduler.rs`:
+//!   `schtasks.exe` on Windows, launchd on macOS, no-op on Linux —
+//!   internal notes E4); the engine has no
 //!   scheduler types, so [`ScheduleSpec`] is this module's data contract
 //!   for the app-scheduler bead. The C# form never validates — the
 //!   DateTimePicker is always valid — but our Slint port exposes the

@@ -147,23 +147,23 @@ fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEve
         | CGEventType::LeftMouseDragged
         | CGEventType::RightMouseDragged
         | CGEventType::OtherMouseDragged => Some(RecordedInputEvent::MouseMove {
-            x: pos.x.round() as i32,
-            y: pos.y.round() as i32,
+            x: pos.x.round_ties_even() as i32,
+            y: pos.y.round_ties_even() as i32,
         }),
         CGEventType::LeftMouseDown | CGEventType::LeftMouseUp => {
             Some(RecordedInputEvent::MouseButton {
                 button: RecordedMouseButton::Left,
                 down: matches!(etype, CGEventType::LeftMouseDown),
-                x: pos.x.round() as i32,
-                y: pos.y.round() as i32,
+                x: pos.x.round_ties_even() as i32,
+                y: pos.y.round_ties_even() as i32,
             })
         }
         CGEventType::RightMouseDown | CGEventType::RightMouseUp => {
             Some(RecordedInputEvent::MouseButton {
                 button: RecordedMouseButton::Right,
                 down: matches!(etype, CGEventType::RightMouseDown),
-                x: pos.x.round() as i32,
-                y: pos.y.round() as i32,
+                x: pos.x.round_ties_even() as i32,
+                y: pos.y.round_ties_even() as i32,
             })
         }
         CGEventType::OtherMouseDown | CGEventType::OtherMouseUp => {
@@ -174,8 +174,8 @@ fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEve
             Some(RecordedInputEvent::MouseButton {
                 button: RecordedMouseButton::Middle,
                 down: matches!(etype, CGEventType::OtherMouseDown),
-                x: pos.x.round() as i32,
-                y: pos.y.round() as i32,
+                x: pos.x.round_ties_even() as i32,
+                y: pos.y.round_ties_even() as i32,
             })
         }
         CGEventType::ScrollWheel => {

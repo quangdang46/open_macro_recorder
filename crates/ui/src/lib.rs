@@ -126,6 +126,7 @@ pub mod launcher_runtime;
 pub mod licensing;
 pub mod menu_nav;
 pub mod palette;
+pub mod popup_nav;
 pub mod record_play;
 pub(crate) mod record_tap;
 pub mod strips;
