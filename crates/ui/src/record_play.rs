@@ -158,6 +158,10 @@ pub struct RecordMergeInfo {
     pub undo_index: usize,
     pub undo_description: String,
     pub recorded_count: usize,
+    /// The merge mode the recording ran under — the document state
+    /// needs it to preserve/remap selection like C# `BulkAddCommands`
+    /// (only Replace wipes `ListViewItem`s).
+    pub mode: RecordMergeMode,
     /// Serialized recorded commands — the C# `LogAction` payload
     /// (`item.ToString() + "\n"` per command), adopted by the document
     /// state for undo/redo.
@@ -973,6 +977,28 @@ impl Inner {
             self.with_collection_mut(|c| c.clear());
         }
 
+        // Original `RecordForm_Load` order: `UnregisterHotKeys()` (ALL
+        // main hotkeys) -> `SystemHook.InstallHooks` ->
+        // `WinApi.TimeBeginPeriod(2)` -> `_timeHolder = TimeGetTime()`
+        // (RecordForm.cs:270-273). Unregistering first also closes the
+        // window where a RECORD/PLAY chord could fire against a
+        // half-installed session.
+        let s = self.settings();
+        for (vk, m) in [
+            (s.pause_play_key, s.pause_play_key_mod),
+            (s.step_by_step_play_key, s.step_by_step_play_key_mod),
+            (s.record_key, s.record_key_mod),
+        ] {
+            self.host.unregister_hotkey(vk, m);
+            self.disarm_chord(vk, m);
+        }
+
+        // RecordForm_Load: `WinApi.TimeBeginPeriod(2)` — raised timer
+        // resolution for the recording session (no-op off Windows).
+        // BEFORE the tap install so the delay clock re-stamp inside
+        // `note_input_source_ready` samples at 2 ms resolution.
+        self.host.time_begin_period(2);
+
         // Install the platform input tap (CGEventTap on macOS, LL hooks on
         // Windows) that feeds the recorder. A refusal rolls the session
         // back, like the C# `WinInputHook.Start` returning false.
@@ -987,34 +1013,24 @@ impl Inner {
                     lock(&self.recorder).take();
                     *lock(&self.record_mode) = RecordMergeMode::Replace;
                     *lock(&self.pending_record_at) = None;
+                    self.host.time_end_period(2);
+                    // Restore the idle hotkey set the unregister above
+                    // removed (the session never started).
+                    self.register_main_hotkeys();
                     self.set_status(format!("Could not start input recording.\n{e}"));
                     return RecordStartOutcome::Failed;
                 }
             }
         }
 
-        // RecordForm_Load: `WinApi.TimeBeginPeriod(2)` — raised timer
-        // resolution for the recording session (no-op off Windows).
-        self.host.time_begin_period(2);
-
-        // Original RecordForm_Load: `UnregisterHotKeys()` (ALL main
-        // hotkeys), then `_hkAbort` registers BEFORE `_hkPause` on
-        // RecordKey — a chord collision keeps the ABORT hotkey and
+        // Original RecordForm_Load: `_hkAbort` registers BEFORE `_hkPause`
+        // on RecordKey — a chord collision keeps the ABORT hotkey and
         // drops pause, the inverse of keeping the idle RECORD binding.
         // Re-arming RecordToggle after abort also restores the pause
         // hotkey when RecordKey lost idle registration to PLAY.
-        let s = self.settings();
-        for (vk, m) in [
-            (s.pause_play_key, s.pause_play_key_mod),
-            (s.step_by_step_play_key, s.step_by_step_play_key_mod),
-            (s.record_key, s.record_key_mod),
-        ] {
-            self.host.unregister_hotkey(vk, m);
-            self.disarm_chord(vk, m);
-        }
-        self.register_recording_hotkeys();
         // `_hkPause` registers silently after `_hkAbort` — a lost
         // chord race drops pause, never abort (and never warns).
+        self.register_recording_hotkeys();
         self.register_hotkey_inner(
             s.record_key,
             s.record_key_mod,
@@ -1083,6 +1099,7 @@ impl Inner {
             undo_index: outcome.undo_index,
             undo_description: outcome.undo_description,
             recorded_count: recorded_len,
+            mode,
             undo_payload,
         });
 

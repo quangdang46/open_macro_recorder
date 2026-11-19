@@ -249,7 +249,10 @@ pub fn compile_commands(
 /// `MacroRunner/Program.cs` port: split the settings trailer, parse the
 /// command lines, play via `PlaybackEngine`, and block until
 /// `PlaybackEvent::Finished`. Returns the process exit code
-/// (0 on completion, 1 on an empty/unusable macro — same as the C#).
+/// (0 on completion — including an EMPTY macro: the reference
+/// `extp_etl` has no empty check, `PlaybackForm` plays zero commands
+/// and auto-closes; the exit-1 "Empty macro." came from the xplat
+/// `MacroRunner` approximation).
 ///
 /// The platform host is the REAL OS backend (`create_host`) — a compiled
 /// exe must inject input, register the abort/pause hotkeys, capture the
@@ -329,9 +332,15 @@ fn play_payload_with(
             }
         }
     };
+    // extp_etl `Program.cs` has NO empty-macro check: an empty
+    // collection still runs `PlaybackForm`, whose `ProcessCommandChain`
+    // finishes immediately and `AutoCloseAfterPlayback` closes the form
+    // — process exit 0. `PlaybackEngine::start` no-ops on an empty
+    // collection (no `Finished` event), so return the equivalent code
+    // directly. Only a PARSE failure is fatal (the strict `.mcr` path
+    // already returned 1 above; the tolerant runner parse can't fail).
     if commands.is_empty() {
-        eprintln!("Empty macro.");
-        return 1;
+        return 0;
     }
 
     // C# `host.IsStoppedFunc = () => engine.IsStopped`: the playback proxy
@@ -520,7 +529,7 @@ mod tests {
                 PayloadSource::CompiledExe,
                 Box::new(eng::HeadlessHost::new())
             ),
-            1
+            0
         );
         assert_eq!(
             play_payload_with(
@@ -528,7 +537,7 @@ mod tests {
                 PayloadSource::CompiledExe,
                 Box::new(eng::HeadlessHost::new())
             ),
-            1
+            0
         );
     }
 

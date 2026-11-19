@@ -610,6 +610,33 @@ impl MacroCommand for IfPixelColorCommand {
     fn screen_search(&self) -> bool {
         true
     }
+
+    // ---- EditIfPixelForm dialog accessors (batch 3) ----
+    //
+    // Needed by `btnTest`'s `SaveCommand()`-then-`EvaluateCondition()`
+    // path, which mutates the live command before testing it.
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::IfPixelColor(
+            crate::command::IfPixelColorDialogFields {
+                relative_coordinates: self.relative_coordinates,
+                x: self.x,
+                y: self.y,
+                color: self.color,
+                not_equals: self.not_equals,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::IfPixelColor(f) = fields {
+            self.relative_coordinates = f.relative_coordinates;
+            self.x = f.x;
+            self.y = f.y;
+            self.color = f.color;
+            self.not_equals = f.not_equals;
+        }
+    }
 }
 
 // ---------- IF PIXEL FOUND ----------
@@ -662,6 +689,28 @@ impl MacroCommand for IfPixelFoundCommand {
     // PlaybackEngine first-screen 300ms check lists exactly four concrete
     // types (FindPixel/FindImage/IfPixelColor/IfImage); IfPixelFoundCommand
     // is not among them (likely an upstream oversight kept for compatibility).
+
+    // ---- EditIfPixelFoundForm dialog accessors (batch 3) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::IfPixelFound(
+            crate::command::IfPixelFoundDialogFields {
+                color: self.color,
+                foreground_window_only: self.foreground_window_only,
+                search_in_rect: self.search_in_rect,
+                rectangle_to_search_in: self.rectangle_to_search_in,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::IfPixelFound(f) = fields {
+            self.color = f.color;
+            self.foreground_window_only = f.foreground_window_only;
+            self.search_in_rect = f.search_in_rect;
+            self.rectangle_to_search_in = f.rectangle_to_search_in;
+        }
+    }
 }
 
 // ---------- IF IMAGE ----------
@@ -763,6 +812,30 @@ impl MacroCommand for IfImageCommand {
     }
     fn screen_search(&self) -> bool {
         true
+    }
+
+    // ---- EditIfImageForm dialog accessors (batch 3) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::IfImage(
+            crate::command::IfImageDialogFields {
+                image_bytes: self.image_bytes.clone(),
+                position_mouse_to_img: self.position_mouse_to_img,
+                similarity: self.similarity,
+                not_found: self.not_found,
+                search_region: self.search_region,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::IfImage(f) = fields {
+            self.image_bytes = f.image_bytes.clone();
+            self.position_mouse_to_img = f.position_mouse_to_img;
+            self.similarity = f.similarity;
+            self.not_found = f.not_found;
+            self.search_region = f.search_region;
+        }
     }
 }
 

@@ -1257,7 +1257,15 @@ impl AppState {
         self.selection_anchor = Some(index);
         self.current = Some(index);
         self.dirty = true;
-        let payload = Self::serialize_commands(std::slice::from_ref(command));
+        // C# logs `macroCommand.ToString()` AFTER the edit dialog ran —
+        // batch-3 dialogs `replace_command` the collection slot, so the
+        // `PendingDialog` Arc can be stale; serialize the LIVE row so
+        // redo restores the edited command, not the dialog default.
+        let payload = self
+            .collection
+            .get(index)
+            .map(|live| Self::serialize_commands(std::slice::from_ref(live)))
+            .unwrap_or_else(|| Self::serialize_commands(std::slice::from_ref(command)));
         self.undo.log(UndoActionKind::AddCommands, at, payload);
     }
 
@@ -2311,6 +2319,7 @@ impl AppState {
             .unwrap_or(RecordMergeMode::Replace);
         let existing: Vec<SharedCommand> = self.collection.commands().to_vec();
         let sel = self.selection.clone();
+        let recorded_len = recorded.len();
         let outcome = merge_recorded(&existing, recorded.clone(), mode, &sel);
         let payload = Self::serialize_commands(&recorded);
 
@@ -2342,8 +2351,35 @@ impl AppState {
         self.undo
             .log(UndoActionKind::AddCommands, outcome.undo_index, payload);
         self.dirty = true;
-        self.clear_list_view_state();
+        let sel_mode = if effective_replace {
+            RecordMergeMode::Replace
+        } else {
+            mode
+        };
+        self.apply_record_selection(sel_mode, outcome.undo_index, recorded_len);
         MenuOutcome::Handled
+    }
+
+    /// Selection bookkeeping after a recorded merge — C#
+    /// `BulkAddCommands` keeps the existing `ListViewItem` objects, so
+    /// only `Replace` wipes selection; `InsertAtCursor` shifts indices
+    /// at/past the insert point; `Append`/`PlayThenRecord` leave them
+    /// untouched.
+    fn apply_record_selection(
+        &mut self,
+        mode: RecordMergeMode,
+        insert_at: usize,
+        recorded_len: usize,
+    ) {
+        match mode {
+            RecordMergeMode::Replace => self.clear_list_view_state(),
+            RecordMergeMode::InsertAtCursor => {
+                // merge_recorded already collapsed empty-selection to
+                // Replace; the caller passes the effective mode.
+                self.remap_after_insert(insert_at, recorded_len);
+            }
+            RecordMergeMode::Append | RecordMergeMode::PlayThenRecord => {}
+        }
     }
 
     /// Recording-finished edge — the [`RecorderApp`] already merged the
@@ -2357,7 +2393,9 @@ impl AppState {
         merged: Vec<SharedCommand>,
         undo_index: usize,
         undo_payload: String,
+        mode: RecordMergeMode,
     ) {
+        let old_len = self.collection.len();
         self.collection.clear();
         for cmd in merged {
             self.collection.add(cmd);
@@ -2366,7 +2404,16 @@ impl AppState {
             .log(UndoActionKind::AddCommands, undo_index, undo_payload);
         self.dirty = true;
         self.pending_record_mode = None;
-        self.clear_list_view_state();
+        // `BulkAddCommands` keeps existing `ListViewItem`s — only
+        // Replace wipes selection; InsertAtCursor shifts indices at or
+        // past the insert point; Append leaves them untouched.
+        let recorded_len = self.collection.len().saturating_sub(old_len);
+        let sel_mode = if mode == RecordMergeMode::InsertAtCursor && self.selection.is_empty() {
+            RecordMergeMode::Replace
+        } else {
+            mode
+        };
+        self.apply_record_selection(sel_mode, undo_index, recorded_len);
         // C# `BulkAddCommands` -> `EnsureVisible(index)` when the insert
         // point isn't the last row (MainForm.cs:790); `undo_index` is the
         // resolved C# `index` for every record mode.
@@ -2909,10 +2956,11 @@ mod tests {
     fn edit_selected_uses_first_selected_and_non_editable_is_noop() {
         let mut state = state_with_commands(&["ENDIF", "DELAY : 5"]);
         state.set_selection(&[0, 1]);
-        // sel[0] = END IF — non-editable: no dialog, selection intact
-        // (C# `OpenSelectedItemForEditing` never touches SelectedItems).
+        // sel[0] = END IF — non-editable: no dialog, but `EditCommandAt`
+        // still treats `Show`'s unchanged return as OK and collapses
+        // the selection to the row.
         assert!(matches!(state.edit_selected(), MenuOutcome::Handled));
-        assert_eq!(state.selection(), &[0, 1]);
+        assert_eq!(state.selection(), &[0]);
         // DELAY opens its dialog.
         state.set_selection(&[1]);
         assert!(matches!(
@@ -2937,8 +2985,9 @@ mod tests {
         let mut state = state_with_commands(&["ENDIF", "DELAY : 5"]);
         state.set_selection(&[0, 1]);
         assert!(matches!(state.activate_command(1), MenuOutcome::Handled));
-        // Editing never collapses the multi-selection in C#.
-        assert_eq!(state.selection(), &[0, 1]);
+        // sel[0] = END IF is non-editable → no dialog, but the
+        // `EditCommandAt` OK path still collapses the selection to [0].
+        assert_eq!(state.selection(), &[0]);
         // C# `OpenSelectedItemForEditing` early-returns on empty
         // SelectedItems — a focused-but-unselected row is not edited.
         let mut state = state_with_commands(&["DELAY : 5"]);
@@ -3476,7 +3525,7 @@ mod tests {
         // Record-adopt: `undo_index` is the resolved C# `index`.
         let mut merged = p.collection().commands().to_vec();
         merged.extend(mcr::parse_multiline("COMMENT : r1\nCOMMENT : r2").unwrap());
-        p.adopt_recording(merged, 1, String::new());
+        p.adopt_recording(merged, 1, String::new(), RecordMergeMode::Append);
         assert_eq!(p.take_ensure_visible(), Some(1));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3610,7 +3659,12 @@ mod tests {
         // RecorderApp's Append merge result: existing + recorded tail.
         let mut merged = state.collection().commands().to_vec();
         merged.extend(mcr::parse_multiline("COMMENT : a\nCOMMENT : b").unwrap());
-        state.adopt_recording(merged, 2, "COMMENT : a\nCOMMENT : b\n".to_string());
+        state.adopt_recording(
+            merged,
+            2,
+            "COMMENT : a\nCOMMENT : b\n".to_string(),
+            RecordMergeMode::Append,
+        );
         assert_eq!(names(&state), vec!["DELAY", "DELAY", "COMMENT", "COMMENT"]);
         assert!(state.dirty());
         assert!(state.undo_engine().undo_enabled());
@@ -3700,7 +3754,7 @@ mod tests {
     #[test]
     fn adopt_recording_empty_still_marks_dirty() {
         let mut state = AppState::new();
-        state.adopt_recording(Vec::new(), 0, String::new());
+        state.adopt_recording(Vec::new(), 0, String::new(), RecordMergeMode::Replace);
         assert!(state.dirty());
         assert!(state.collection().is_empty());
     }

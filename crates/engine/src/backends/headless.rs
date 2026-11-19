@@ -146,7 +146,8 @@ impl PlaybackHost for HeadlessHost {
 
     /// `ShowMessage(text) => Console.WriteLine(text)`.
     fn show_message(&self, text: &str) {
-        eprintln!("{text}");
+        // C# `Console.WriteLine` -> stdout, not stderr.
+        println!("{text}");
     }
 
     /// `RunOnUiThread(action) => action()` — there is no UI thread.

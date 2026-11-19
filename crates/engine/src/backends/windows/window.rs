@@ -301,7 +301,7 @@ pub fn find_window_by_title(title: &str, treat_as_regex: bool) -> Option<HWND> {
     // non-empty titled window — surface it here (outside the FFI
     // callback) so it reaches the playback engine's `catch_unwind`.
     if ctx.invalid_regex_hit {
-        panic!("Invalid regular expression: {title}");
+        panic!("parsing \"{title}\": Invalid pattern");
     }
     if ctx.found.is_invalid() {
         None

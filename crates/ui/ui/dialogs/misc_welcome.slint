@@ -179,10 +179,9 @@ export component WelcomeForm inherits DialogWindow {
                     }
                     accept
                 } else if (event.text == Key.Return) {
-                    if (root.has-recent && root.sel-index >= 0
-                        && root.sel-index < root.shown-files.length) {
-                        root.recent-picked(root.shown-files[root.sel-index]);
-                    }
+                    // C# WelcomeForm has NO AcceptButton — Enter on the
+                    // focused ListBox does nothing (only arrows/click
+                    // fire SelectedIndexChanged). Swallow the key.
                     accept
                 } else {
                     reject

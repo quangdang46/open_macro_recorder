@@ -26,7 +26,7 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use openrecorder_engine::command::{EditDialogFields, SharedCommand};
 use openrecorder_engine::mcr;
-use openrecorder_engine::primitives::Rect;
+use openrecorder_engine::primitives::{HotkeyModifiers, Rect};
 use openrecorder_engine::{decode_base64_image, get_bitmap_as_base64, CommandKind};
 
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/mcr");
@@ -460,4 +460,252 @@ fn edge_fields_move_window_state_code_and_rect() {
         }
         other => panic!("expected MoveWindow dialog fields, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Field assertions — file/system commands (OPEN FILE, IF FILE EXISTS,
+// DELETE/COPY FILE, RASCONNECT, SHUTDOWN), window/process IFs, INCREMENT
+// CLIPBOARD, RUN CSHARP escapes, Keyboard `none`, WAIT FOR USER flags.
+// Lines are parsed inline through the real `mcr::parse_commands` registry.
+// ---------------------------------------------------------------------------
+
+fn parse_inline(text: &str) -> Vec<SharedCommand> {
+    openrecorder_engine::register_command_parsers();
+    mcr::parse_commands(text).unwrap_or_else(|e| panic!("{text:?}: {e}"))
+}
+
+#[test]
+fn open_file_args_and_admin_flag() {
+    let cmds = parse_inline("OPEN FILE : app.exe : -x : 1\nOPEN FILE : app.exe\n");
+    assert_eq!(cmds.len(), 2);
+    // Full form round-trips verbatim.
+    assert_eq!(line(&cmds[0]), "OPEN FILE : app.exe : -x : 1");
+    // Minimal form: missing args -> "", missing flag -> 0, and `to_line`
+    // ALWAYS emits all three fields (trailing " :  : 0").
+    assert_eq!(line(&cmds[1]), "OPEN FILE : app.exe :  : 0");
+    let dlg = cmds[0].lock().unwrap().edit_dialog_fields();
+    match dlg {
+        Some(EditDialogFields::FileOpen(f)) => {
+            assert_eq!(f.filename, "app.exe");
+            assert_eq!(f.arguments, "-x");
+            assert!(f.run_as_administrator);
+        }
+        other => panic!("expected FileOpen dialog fields, got {other:?}"),
+    }
+    let dlg = cmds[1].lock().unwrap().edit_dialog_fields();
+    match dlg {
+        Some(EditDialogFields::FileOpen(f)) => {
+            assert_eq!(f.arguments, "");
+            assert!(!f.run_as_administrator);
+        }
+        other => panic!("expected FileOpen dialog fields, got {other:?}"),
+    }
+}
+
+#[test]
+fn if_file_exists_wildcard_and_file_paths() {
+    let cmds = parse_inline(
+        "IF FILE EXISTS : C:\\x\\*.txt\n\
+         IF FILE EXISTS : plain.txt\n\
+         DELETE FILE : a :: b.txt\n\
+         COPY FILE : a :: b.txt : c :: d.txt\n",
+    );
+    assert_eq!(cmds.len(), 4);
+    // There is NO separate wildcard flag — `*`/`?` inside the filename
+    // field IS the wildcard (evaluate() branches on them); the pattern
+    // round-trips verbatim.
+    assert_eq!(line(&cmds[0]), "IF FILE EXISTS : C:\\x\\*.txt");
+    assert_eq!(line(&cmds[1]), "IF FILE EXISTS : plain.txt");
+    let dlg = cmds[0].lock().unwrap().edit_dialog_fields();
+    match dlg {
+        Some(EditDialogFields::FilePath(f)) => {
+            assert_eq!(f.filename, "C:\\x\\*.txt");
+        }
+        other => panic!("expected FilePath dialog fields, got {other:?}"),
+    }
+    // DELETE/COPY FILE store paths RAW — ` :: ` is NOT unescaped on
+    // these commands (see 35-escapes-raw-fields.mcr), so the literal
+    // `::` survives into the stored filename and back out unchanged.
+    assert_eq!(line(&cmds[2]), "DELETE FILE : a :: b.txt");
+    assert_eq!(line(&cmds[3]), "COPY FILE : a :: b.txt : c :: d.txt");
+    let dlg = cmds[3].lock().unwrap().edit_dialog_fields();
+    match dlg {
+        Some(EditDialogFields::CopyFile(f)) => {
+            assert_eq!(f.from_filename, "a :: b.txt");
+            assert_eq!(f.to_filename, "c :: d.txt");
+        }
+        other => panic!("expected CopyFile dialog fields, got {other:?}"),
+    }
+}
+
+#[test]
+fn rasconnect_name_and_shutdown_raw_codes() {
+    let cmds = parse_inline(
+        "RASCONNECT : VPN :: Connection\n\
+         SHUTDOWN : 1\n\
+         SHUTDOWN : 0\n\
+         SHUTDOWN : 99\n\
+         SHUTDOWN : -3\n",
+    );
+    assert_eq!(cmds.len(), 5);
+    // RASCONNECT is a RAW field — ` :: ` is stored literally (unlike the
+    // window-title commands), so the name keeps `::` and to_line is
+    // byte-identical (serialize-stable).
+    assert_eq!(line(&cmds[0]), "RASCONNECT : VPN :: Connection");
+    assert_eq!(cmds[0].lock().unwrap().command_name(), "DIAL-UP/VPN");
+    assert_eq!(cmds[0].lock().unwrap().describe()[1], "VPN :: Connection");
+    let dlg = cmds[0].lock().unwrap().edit_dialog_fields();
+    match dlg {
+        Some(EditDialogFields::Ras(f)) => {
+            assert_eq!(f.connection_name, "VPN :: Connection");
+        }
+        other => panic!("expected Ras dialog fields, got {other:?}"),
+    }
+    // SHUTDOWN stores the raw int discriminant — in-range AND
+    // out-of-range values round-trip verbatim (`to_line` writes the
+    // number, never the enum name).
+    for (i, expected) in [
+        (1usize, "SHUTDOWN : 1"),
+        (2, "SHUTDOWN : 0"),
+        (3, "SHUTDOWN : 99"),
+        (4, "SHUTDOWN : -3"),
+    ] {
+        assert_eq!(line(&cmds[i]), expected);
+    }
+    // describe() uses the C# enum-name-for-1..4 / number-otherwise rule.
+    assert_eq!(cmds[1].lock().unwrap().describe()[1], "ShutDown");
+    assert_eq!(cmds[2].lock().unwrap().describe()[1], "0");
+    assert_eq!(cmds[3].lock().unwrap().describe()[1], "99");
+    let dlg = cmds[3].lock().unwrap().edit_dialog_fields();
+    match dlg {
+        Some(EditDialogFields::Shutdown(f)) => assert_eq!(f.shut_type, 99),
+        other => panic!("expected Shutdown dialog fields, got {other:?}"),
+    }
+}
+
+#[test]
+fn window_and_process_commands_regex_flags() {
+    let cmds = parse_inline(
+        "CLOSE WINDOW : a :: b : 1\n\
+         SWITCH TO WINDOW : x : 0\n\
+         IF WINDOW IN FOCUS : a :: b : 1\n\
+         IF PROCESS EXISTS : p.* : 1\n",
+    );
+    assert_eq!(cmds.len(), 4);
+    // ` :: ` unescapes to ` : ` on parse and `escape_caption` re-escapes
+    // on serialize -> byte-identical round-trip; regex flag = field 2.
+    assert_eq!(line(&cmds[0]), "CLOSE WINDOW : a :: b : 1");
+    assert_eq!(line(&cmds[1]), "SWITCH TO WINDOW : x : 0");
+    assert_eq!(line(&cmds[2]), "IF WINDOW IN FOCUS : a :: b : 1");
+    for (i, want_regex) in [(0usize, true), (1, false), (2, true)] {
+        let dlg = cmds[i].lock().unwrap().edit_dialog_fields();
+        match dlg {
+            Some(EditDialogFields::WindowCaption(f)) => {
+                assert_eq!(f.treat_as_regex, want_regex, "cmd {i}");
+                if i == 0 || i == 2 {
+                    assert_eq!(f.window_caption, "a : b", "cmd {i}");
+                }
+            }
+            other => panic!("cmd {i}: expected WindowCaption fields, got {other:?}"),
+        }
+    }
+    // IF PROCESS EXISTS quirk: the regex flag is PARSED (dialog fields
+    // expose it) but `to_line` DROPS it — C# ToString omits TreatAsRegex.
+    assert_eq!(line(&cmds[3]), "IF PROCESS EXISTS : p.*");
+    let dlg = cmds[3].lock().unwrap().edit_dialog_fields();
+    match dlg {
+        Some(EditDialogFields::ProcessName(f)) => {
+            assert_eq!(f.process_name, "p.*");
+            assert!(f.treat_as_regex, "flag parsed even though not serialized");
+        }
+        other => panic!("expected ProcessName dialog fields, got {other:?}"),
+    }
+}
+
+#[test]
+fn increment_clipboard_value() {
+    let cmds = parse_inline("INCREMENT CLIPBOARD : -7\nINCREMENT CLIPBOARD : 0\n");
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(line(&cmds[0]), "INCREMENT CLIPBOARD : -7");
+    assert_eq!(line(&cmds[1]), "INCREMENT CLIPBOARD : 0");
+    let dlg = cmds[0].lock().unwrap().edit_dialog_fields();
+    match dlg {
+        Some(EditDialogFields::IncrementClipboard(f)) => assert_eq!(f.value, -7),
+        other => panic!("expected IncrementClipboard dialog fields, got {other:?}"),
+    }
+}
+
+#[test]
+fn run_csharp_preserves_colon_colon_literal() {
+    // ` :: ` must survive literally inside C# code — only `{#crlf#}` is
+    // unescaped on parse and only `\n`/`\r` are re-escaped on serialize.
+    let cmds = parse_inline("RUN CSHARP : var x = a :: b{#crlf#}var y = 1\n");
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(
+        line(&cmds[0]),
+        "RUN CSHARP : var x = a :: b{#crlf#}var y = 1"
+    );
+    let dlg = cmds[0].lock().unwrap().edit_dialog_fields();
+    match dlg {
+        Some(EditDialogFields::RunCSharp(f)) => {
+            assert_eq!(f.csharp_code, "var x = a :: b\r\nvar y = 1");
+        }
+        other => panic!("expected RunCSharp dialog fields, got {other:?}"),
+    }
+}
+
+#[test]
+fn keyboard_unknown_key_serializes_as_none() {
+    // Unknown key names resolve to vk 0 via `GetCodeByKey`; `key_name_by_vk(0)`
+    // emits the literal `none`, which re-parses back to 0.
+    let cmds = parse_inline("Keyboard : a : KeyPress\nKeyboard : Bogus : KeyDown\n");
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(line(&cmds[0]), "Keyboard : none : KeyPress");
+    assert_eq!(line(&cmds[1]), "Keyboard : none : KeyDown");
+    // Round-trip: `none` parses to key_code 0 again -> stable.
+    let again = parse_inline("Keyboard : none : KeyPress\n");
+    assert_eq!(line(&again[0]), "Keyboard : none : KeyPress");
+}
+
+#[test]
+fn wait_for_user_non_one_anything_parses_hotkey() {
+    // `43-wait-for-user-flags.mcr` semantics: `yes`/`true`/empty/`0` are
+    // all != "1", so `wait_for_anything` stays false and the key/modifier
+    // fields ARE parsed (unlike the `1` anything form which skips them).
+    let cmds = parse_fixture("43-wait-for-user-flags.mcr");
+    assert_eq!(cmds.len(), 5);
+    let fields = |i: usize| {
+        let dlg = cmds[i].lock().unwrap().edit_dialog_fields();
+        match dlg {
+            Some(EditDialogFields::WaitForUser(f)) => f,
+            other => panic!("cmd {i}: expected WaitForUser fields, got {other:?}"),
+        }
+    };
+
+    // `... : yes : 500` and `... : true : 0` -> hotkey waits, vk 88 mods 3.
+    for (i, ms) in [(0usize, 500i64), (1, 0)] {
+        let f = fields(i);
+        assert!(!f.wait_for_anything, "cmd {i}");
+        assert_eq!(f.key, 88, "cmd {i}");
+        assert_eq!(f.modifiers, HotkeyModifiers(3), "cmd {i}");
+        assert_eq!(f.pause_in_milliseconds, ms, "cmd {i}");
+        assert_eq!(
+            line(&cmds[i]),
+            format!("WAIT FOR USER : 88 : 3 : 0 : {ms}"),
+            "cmd {i} serializes the PARSED flag (0), not `yes`/`true`"
+        );
+    }
+    // Empty and `0` anything fields behave identically (ms -1 -> Abs -> 1).
+    for (i, ms) in [(2usize, 100i64), (3, 1)] {
+        let f = fields(i);
+        assert!(!f.wait_for_anything, "cmd {i}");
+        assert_eq!(f.key, 88, "cmd {i}");
+        assert_eq!(f.pause_in_milliseconds, ms, "cmd {i}");
+    }
+    // `... : 1 : -1` -> anything wait; key/mods keep defaults (88/Alt+Ctrl
+    // coincidentally identical), ms is Math.Abs'd at parse -> 1.
+    let f = fields(4);
+    assert!(f.wait_for_anything);
+    assert_eq!(f.pause_in_milliseconds, 1);
+    assert_eq!(line(&cmds[4]), "WAIT FOR USER : 88 : 3 : 1 : 1");
 }

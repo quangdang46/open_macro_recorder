@@ -88,6 +88,11 @@ struct LauncherState {
     playback_state: PlaybackStripState,
     /// Whether the strip window is currently shown.
     playback_strip_shown: bool,
+    /// `is_playing` edge detector — `PlaybackForm.NotifyStarted` runs
+    /// once per `Replay()` (form ctor), NOT on every
+    /// `playback_strip_visible` false→true transition (pause under
+    /// `HidePlayWnd` would otherwise re-fire it and reset the strip).
+    playback_was_playing: bool,
     /// C# `ShowDialog` modality: while an edit/settings dialog is up the
     /// owner window cannot be clicked — no New/Delete/Play/Edit/sort/
     /// checkbox/selection until it closes.
@@ -115,6 +120,7 @@ impl LauncherState {
                 ..PlaybackStripState::default()
             },
             playback_strip_shown: false,
+            playback_was_playing: false,
             type_buf: String::new(),
             type_at: std::time::Instant::now() - std::time::Duration::from_secs(60),
         }
@@ -249,9 +255,6 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     // anchor holds one keepalive for the app's lifetime; real exit
     // still goes through `quit_event_loop`/`on_close_requested`.
     let _anchor = strips::spawn_keepalive_anchor();
-
-    // Parse warnings (`duplicate LABEL` ShowMessage) stay non-fatal.
-    runtime.set_on_message(|text| eprintln!("openrecorder-launcher: {text}"));
 
     let window = match LauncherWindow::new() {
         Ok(w) => w,
@@ -731,16 +734,20 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // `playback_strip_visible` already returns false once
                 // `playing` flips, so the strip hides on Finished.
                 let want = st.runtime.playback_strip_visible();
+                // `NotifyStarted` fires once per playback run — on the
+                // `playing` false→true edge, matching the C# form being
+                // constructed fresh inside `Replay()`.
+                let playing_now = st.runtime.is_playing();
+                if playing_now && !st.playback_was_playing {
+                    // C# `PlaybackForm.NotifyStarted` on `Replay`.
+                    let env = st.runtime.playback_env();
+                    let play_status = st.runtime.play_status();
+                    st.playback_state
+                        .notify_started(&play_status, env.hide_play_wnd);
+                }
+                st.playback_was_playing = playing_now;
                 if want != st.playback_strip_shown {
-                    let starting = want && !st.playback_strip_shown;
                     st.playback_strip_shown = want;
-                    if starting {
-                        // C# `PlaybackForm.NotifyStarted` on `Replay`.
-                        let env = st.runtime.playback_env();
-                        let play_status = st.runtime.play_status();
-                        st.playback_state
-                            .notify_started(&play_status, env.hide_play_wnd);
-                    }
                     st.playback_state.visible = want;
                     if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
                         if want {

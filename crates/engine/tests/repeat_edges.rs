@@ -383,7 +383,7 @@ Keyboard : B : KeyDown
     let msgs = f.rig.messages();
     assert_eq!(msgs.len(), 1, "expected one error message, got {msgs:?}");
     assert!(
-        msgs[0].contains("random upper limit 2147483647"),
+        msgs[0].contains("random upper limit must be greater than or equal to -1"),
         "unexpected message: {}",
         msgs[0]
     );
@@ -419,7 +419,7 @@ Keyboard : B : KeyDown
     let msgs = f.rig.messages();
     assert_eq!(msgs.len(), 1, "expected one error message, got {msgs:?}");
     assert!(
-        msgs[0].contains("random upper limit -2"),
+        msgs[0].contains("random upper limit must be greater than or equal to -1"),
         "unexpected message: {}",
         msgs[0]
     );

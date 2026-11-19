@@ -1304,6 +1304,172 @@ fn realworld_fixtures_play_to_completion() {
     assert!(notepad.rig.has_call("close_window_by_title"));
 }
 
+// ---------- corpus 38-44: case/label/keyword edges + vpn/shutdown ----------
+
+/// `38-case-keywords.mcr`: case-sensitivity sweep. ONLY the two
+/// exact-case lines produce commands — `DELAY : 1` and
+/// `COMMENT : case sweep`; every other keyword is lowercase or
+/// mixed-case (`delay`, `type text`, `DeLaY`, `MoUsE`, `EndIf`,
+/// `RePeAt`, `breakpoint`, `paste`, `shutdown : 1`, ...) and is
+/// skipped, so there is no BREAKPOINT to stop playback — the file is
+/// just a delay + a comment and finishes immediately.
+#[test]
+fn case_keywords_fixture_plays_to_completion() {
+    let f = play_fixture("38-case-keywords.mcr");
+    assert!(wait_finished(&f, 10_000), "case keywords did not finish");
+    assert_eq!(finished_count(&f.events), 1);
+    // The lowercase `breakpoint`/`paste`/`shutdown` lines never parsed
+    // (send_key can't be asserted — the engine always releases the
+    // modifier keys on start/finish).
+    assert!(!f.rig.has_call("stop_playback"));
+    assert!(!f.rig.has_call("clipboard_clear"));
+    assert!(!f.rig.has_call("shutdown_system"));
+}
+
+/// `39-label-comment-collisions.mcr`: `LABELS`/`LABELED`/`COMMENTED`/
+/// `COMMENTS` hit the C# `StartsWith("LABEL")`/`StartsWith("COMMENT")`
+/// prefixes (payloads keep the suffix, e.g: label `S : spaced`),
+/// `LABEL:no_sep_more` parses via the same prefix, lowercase
+/// `label`/`comment`/`GOTO:ok` produce nothing. LABEL/COMMENT are
+/// no-ops, so the file is just DELAY + markers -> clean finish.
+#[test]
+fn label_comment_collisions_fixture_plays_to_completion() {
+    let f = play_fixture("39-label-comment-collisions.mcr");
+    assert!(
+        wait_finished(&f, 10_000),
+        "label/comment collisions did not finish"
+    );
+    assert_eq!(finished_count(&f.events), 1);
+    // No GOTO target exists — nothing jumped, nothing blocked.
+    assert!(!f.rig.has_call("stop_playback"));
+}
+
+/// `40-bare-keyword-suffixes.mcr`: bare keywords carrying ` : x` /
+/// ` :` / `:x` suffixes parse to NOTHING (the bare match precedes the
+/// trailing-`" :"` strip and none are field keywords), while the bare
+/// `BREAKPOINT`/`PASTE`/`EXIT LOOP`/`PAUSE PLAYBACK`/`ENDREPEAT`/
+/// `CLEAR CLIPBOARD`/`ENDIF`/`ELSE` lines and `TYPE TEXT : ok` /
+/// `WAIT FOR CURSOR` do parse. BREAKPOINT is first -> playback stops
+/// before PASTE/EXIT LOOP can run (EXIT LOOP outside a REPEAT would
+/// panic into the catch-all anyway).
+#[test]
+fn bare_keyword_suffixes_fixture_plays_to_completion() {
+    let f = play_fixture("40-bare-keyword-suffixes.mcr");
+    assert!(
+        wait_finished(&f, 10_000),
+        "bare keyword suffixes did not finish"
+    );
+    assert_eq!(finished_count(&f.events), 1);
+    assert!(f.rig.has_call("stop_playback"), "BREAKPOINT ran");
+    assert!(
+        !f.rig.has_call("clipboard_clear"),
+        "CLEAR CLIPBOARD follows BREAKPOINT — must not run"
+    );
+}
+
+/// `41-repeat-minimal.mcr`: short-field REPEAT forms — fixed count,
+/// prompt flag (Rig `prompt_int` returns the default 1), clipboard flag
+/// (clipboard is None -> count stays 0 -> zero iterations), prompt +
+/// clipboard together (prompt wins, `else if`), plus `IF ITERATION
+/// EQUALS` with and without the mod flag inside and outside a REPEAT.
+/// All loops are bounded -> clean finish.
+#[test]
+fn repeat_minimal_fixture_plays_to_completion() {
+    let f = play_fixture("41-repeat-minimal.mcr");
+    assert!(wait_finished(&f, 10_000), "repeat minimal did not finish");
+    assert_eq!(finished_count(&f.events), 1);
+    // The two prompt-flag REPEATs asked for an iteration count.
+    assert!(f.rig.call_count("prompt_int") >= 2);
+    // The clipboard-flag REPEAT read the clipboard once.
+    assert!(f.rig.has_call("clipboard_get_text"));
+}
+
+/// `42-empty-middle-payloads.mcr`: `X :  : y` empty-middle fields store
+/// `""` — TYPE TEXT/TYPE DATE/TYPE ENVIRONMENT early-return on empty,
+/// MESSAGE BOX/OPEN WEBSITE record empty args, RUN CSHARP reports
+/// unsupported, IF MESSAGE falls through with `confirm = true`, and
+/// `IF FILE EXISTS :  : x` (empty filename) is false -> its ELSE/ENDIF-
+/// less scan runs off the end of the file (C#-faithful), skipping the
+/// DELETE/GOTO/PLAY MACRO/OPEN FILE/COPY FILE/RASCONNECT/IF CLIPBOARD/
+/// CLOSE WINDOW/MOVE WINDOW tail. Still a clean Finished.
+#[test]
+fn empty_middle_payloads_fixture_plays_to_completion() {
+    let f = play_fixture_with("42-empty-middle-payloads.mcr", |rig| {
+        rig.confirm.store(true, Ordering::SeqCst);
+    });
+    assert!(
+        wait_finished(&f, 15_000),
+        "empty middle payloads did not finish"
+    );
+    assert_eq!(finished_count(&f.events), 1);
+    // The pre-IF commands ran with their empty payloads.
+    assert!(f.rig.has_call("show_message"), "MESSAGE BOX ran");
+    assert!(f.rig.has_call("open_url"), "OPEN WEBSITE ran");
+    assert!(f.rig.has_call("confirm_yes_no"), "IF MESSAGE ran");
+    // The IF FILE EXISTS tail-scan skipped everything after it.
+    assert!(!f.rig.has_call("connect_vpn"), "RASCONNECT was skipped");
+    assert!(!f.rig.has_call("close_window_by_title"));
+}
+
+/// `43-wait-for-user-flags.mcr`: `anything` values `yes`/`true`/empty/`0`
+/// are all != `"1"`, so those waits parse key/modifier fields (all vk 88,
+/// mods 3) and register hotkeys; the `1` variant waits for any input.
+/// Timeouts are 500/0/100/1/1 ms of mock tick — tick stays 0, so ONLY
+/// the wait driver's hotkey presses (vk 88) and input watch release them.
+#[test]
+fn wait_for_user_flags_fixture_releases_on_scripted_input() {
+    let f = play_fixture("43-wait-for-user-flags.mcr");
+    let done = Arc::new(AtomicBool::new(false));
+    let driver = spawn_wait_driver(&f.rig, &done);
+    assert!(
+        wait_finished(&f, 15_000),
+        "wait-for-user flags did not finish"
+    );
+    done.store(true, Ordering::SeqCst);
+    driver.join().unwrap();
+    assert_eq!(finished_count(&f.events), 1);
+    // Four hotkey waits (yes/true/empty/0) + one anything wait (1).
+    assert!(
+        f.rig.call_count("try_register_hotkey") >= 8,
+        "resume+abort chords"
+    );
+    assert!(f.rig.call_count("watch_any_input") >= 1);
+}
+
+/// `44-vpn-shutdown-cmds.mcr`: isolated RASCONNECT/SHUTDOWN lines.
+/// RASCONNECT stores its name RAW — `My :: VPN` keeps the literal `::`
+/// (no ` :: ` unescape on this command) and `connect_vpn` receives it
+/// verbatim; `to_line` re-emits the identical line. SHUTDOWN stores the
+/// raw discriminant: 1->shutdown_system(1), 2->(2), 3=LogOff->(0).
+#[test]
+fn vpn_shutdown_fixture_plays_to_completion() {
+    let f = play_fixture("44-vpn-shutdown-cmds.mcr");
+    assert!(wait_finished(&f, 10_000), "vpn/shutdown did not finish");
+    assert_eq!(finished_count(&f.events), 1);
+    let log = f.rig.log.lock().unwrap();
+    let vpn: Vec<&str> = log
+        .iter()
+        .filter(|c| c.name == "connect_vpn")
+        .map(|c| c.args.as_str())
+        .collect();
+    assert_eq!(
+        vpn,
+        ["(\"MyVPN\")", "(\"Work Dial-up\")", "(\"My :: VPN\")"],
+        "RASCONNECT names arrive raw, :: un-unescaped"
+    );
+    let shutdown: Vec<&str> = log
+        .iter()
+        .filter(|c| c.name == "shutdown_system")
+        .map(|c| c.args.as_str())
+        .collect();
+    // SHUTDOWN : 1 -> ShutDown -> code 1; : 2 -> Reboot -> code 2;
+    // : 3 -> LogOff -> shutdown code 0 (NOT 3 — the file discriminant
+    // and the host ShutdownSystem code are different enums).
+    assert_eq!(shutdown, ["(code=1)", "(code=2)", "(code=0)"]);
+    drop(log); // release before has_call re-locks the same mutex
+    assert!(!f.rig.has_call("lock_workstation"), "no SHUTDOWN : 4");
+}
+
 // ---------- non-terminating / malformed ----------
 
 /// Fixtures that parse cleanly but can NEVER finish against the mock

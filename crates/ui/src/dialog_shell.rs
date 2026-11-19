@@ -464,10 +464,6 @@ fn center_dialog_screen_retry<T: ComponentHandle + 'static>(weak: slint::Weak<T>
 // ===========================================================================
 
 /// `MessageBox.Show(text)` — modal info box (the C# default icon/button).
-fn notify_user(text: &str) {
-    notify_user_titled(text, "Macro Recorder");
-}
-
 /// `MessageBox.Show(text, title)` — callers that pass an explicit C#
 /// caption (`"Error"` for hotkey conflicts, `"Info"` for Smart-Rec)
 /// use this so the title is verbatim too.
@@ -483,7 +479,7 @@ fn notify_user_titled(text: &str, title: &str) {
 /// for IF-test/help).
 fn notify_request(request: &NotifyRequest) {
     message_dialog()
-        .set_title(request.title.unwrap_or("Macro Recorder"))
+        .set_title(request.title.unwrap_or(""))
         .set_description(&request.text)
         .set_level(if request.warning {
             rfd::MessageLevel::Warning
@@ -1461,7 +1457,13 @@ fn compile_to_exe(ctx: &ShellCtx) {
     }
 
     let Some(runner) = app::default_runner_template() else {
-        notify_user("cannot find `openrecorder-run` next to this executable");
+        // xplat `CompileMacro.cs`: "Template file extp.etl is missing."
+        // under caption "Error" with the Error icon.
+        message_dialog()
+            .set_title("Error")
+            .set_description("Template file extp.etl is missing.")
+            .set_level(rfd::MessageLevel::Error)
+            .show();
         return;
     };
     match app::compile_commands(&commands, &output, &runner, &compile_settings, licensed) {
@@ -1471,7 +1473,14 @@ fn compile_to_exe(ctx: &ShellCtx) {
                 .set_description("Build successful")
                 .show();
         }
-        Err(e) => notify_user(&format!("{e:#}")),
+        // xplat `CompileMacro.cs`: `ex.Message` under "Error"/Error.
+        Err(e) => {
+            message_dialog()
+                .set_title("Error")
+                .set_description(format!("{e:#}"))
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+        }
     }
 }
 

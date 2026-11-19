@@ -200,7 +200,7 @@ pub enum ClipboardCompareType {
     Empty = 3,
 }
 
-/// Port of Primitives.cs `ShutdownType` — discriminants are the .mrc values
+/// Port of Primitives.cs `ShutdownType` — discriminants are the .mcr values
 /// (ShutDown=1, Reboot=2, LogOff=3, Lock=4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]

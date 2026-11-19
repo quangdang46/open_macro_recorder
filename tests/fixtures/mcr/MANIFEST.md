@@ -308,3 +308,4 @@ count is now derived from the directory rather than hardcoded).
 | `41-repeat-minimal` | `REPEAT` short field forms — prompt/clipboard flags zero the count in the setters; `IF ITERATION EQUALS` mod-flag field. |
 | `42-empty-middle-payloads` | `X :  : y` empty-middle fields store `""` across file/window/clipboard/flow commands (`SHUTDOWN` excluded — empty int field is a parse error). |
 | `43-wait-for-user-flags` | `WAIT FOR USER` non-`"1"` `anything` values (`yes`/`true`/empty/`0`) fall through to key/modifier parsing; timeout `-1` is `Math.Abs`'d at parse. |
+| `44-vpn-shutdown-cmds` | Isolated `RASCONNECT`/`SHUTDOWN` lines: VPN names with spaces and a raw ` :: ` field (RASCONNECT does NOT unescape — name arrives verbatim at `connect_vpn`), and `SHUTDOWN : 1/2/3` mapping to host codes 1/2/0 (file discriminant != `ShutdownSystem` code). |

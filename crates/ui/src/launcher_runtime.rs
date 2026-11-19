@@ -63,8 +63,6 @@ use crate::launcher::{rows_from_entries, LauncherStore};
 use crate::record_play::UiRequest;
 use crate::LauncherRow;
 
-/// `on_message` sink — posts a status line to the UI thread.
-type MessageCallback = dyn Fn(&str) + Send + Sync;
 /// `on_fatal` sink — C# `Program.Main`'s `ExceptionForm` path.
 type FatalCallback = dyn Fn(String) + Send + Sync;
 
@@ -88,7 +86,6 @@ struct Inner {
     playing_index: AtomicI32,
     /// Weak self-ref for hotkey/Finished callbacks (installed post-`Arc`).
     me: Mutex<Weak<Inner>>,
-    on_message: Mutex<Option<Arc<MessageCallback>>>,
     /// Fatal-error sink — C# `Program.Main`'s catch shows `ExceptionForm`
     /// (`ex.ToString()`) then the process exits. Fired for `.mcr` parse
     /// failures inside `Replay`, which propagate out of the hotkey/UI
@@ -131,15 +128,18 @@ impl Inner {
         }
     }
 
-    fn emit_message(&self, text: &str) {
-        if let Some(f) = self
-            .on_message
+    /// Queue a `MessageBox.Show(text, "Warning")` for the launcher
+    /// binary's dialog drain — the duplicate-LABEL warning is modal in
+    /// both references (original `MacroCommandsCollection` + xplat
+    /// `PlaybackForm.ShowMessage`), not a stderr line.
+    fn queue_warning_message(&self, text: &str) {
+        self.ui_requests
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            f(text);
-        }
+            .push(UiRequest::ShowMessageTitled {
+                text: text.to_string(),
+                title: "Warning".to_string(),
+            });
     }
 }
 
@@ -338,7 +338,6 @@ impl LauncherRuntime {
             playing: AtomicBool::new(false),
             playing_index: AtomicI32::new(-1),
             me: Mutex::new(Weak::new()),
-            on_message: Mutex::new(None),
             on_fatal: Mutex::new(None),
             on_show: Mutex::new(None),
             on_exit: Mutex::new(None),
@@ -649,14 +648,6 @@ impl LauncherRuntime {
             .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
     }
 
-    pub fn set_on_message(&self, f: impl Fn(&str) + Send + Sync + 'static) {
-        *self
-            .inner
-            .on_message
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
-    }
-
     /// Tray "Show Hotkey Macro Launcher tool" / tray-icon double-click /
     /// second-instance `ShowMe` — restore the window. The callback fires
     /// on the CALLER's thread (instance-server or tray thread); marshal
@@ -941,7 +932,7 @@ impl Inner {
         let weak = self.weak();
         collection.set_message_handler(move |msg| {
             if let Some(inner) = weak.upgrade() {
-                inner.emit_message(msg);
+                inner.queue_warning_message(msg);
             }
         });
         for command in commands {

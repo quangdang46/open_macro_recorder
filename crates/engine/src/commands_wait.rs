@@ -114,7 +114,7 @@ impl MacroCommand for RepeatCommand {
             if upper < -1 || (upper as i32).wrapping_add(1) < 0 {
                 ctx.repeaters.push(state);
                 ctx.playback.show_message(&format!(
-                    "Error executing command '{}':\nrandom upper limit {upper} is less than -1",
+                    "Error executing command '{}':\nparsing \"REPEAT\": random upper limit must be greater than or equal to -1",
                     self.command_name()
                 ));
                 return None;

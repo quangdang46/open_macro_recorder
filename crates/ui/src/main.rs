@@ -1425,9 +1425,12 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             // each finished recording applies exactly once.
             if let Some(info) = recorder.take_last_record_merge() {
                 let merged = recorder.with_collection(|c| c.commands().to_vec());
-                state
-                    .borrow_mut()
-                    .adopt_recording(merged, info.undo_index, info.undo_payload);
+                state.borrow_mut().adopt_recording(
+                    merged,
+                    info.undo_index,
+                    info.undo_payload,
+                    info.mode,
+                );
                 refresh.set(true);
             }
 
@@ -1764,10 +1767,19 @@ fn refresh_window(window: &ui::MainWindow, state: &AppState, rows_sync: &RefCell
 /// it ignores the second instance's `/sched` flag entirely.
 fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWindow) {
     let w = window.window();
-    if w.is_minimized() {
+    // winit doesn't report miniaturize on macOS — combine with the
+    // NSWindow `isMiniaturized` probe the launcher already uses.
+    if w.is_minimized() || ui::strips::native_window_minimized(w) {
         w.set_minimized(false);
     }
-    ui::strips::foreground_window(w);
+    // C# `ShowMe` has no `Show()` — a window hidden by playback/
+    // recording stays hidden. On macOS `foreground_appkit`'s
+    // `makeKeyAndOrderFront` would order an ordered-out NSWindow back
+    // to front, so skip the whole pulse while hidden (the TopMost
+    // flicker is invisible on a hidden window anyway).
+    if ctx.recorder.main_window_visible() {
+        ui::strips::foreground_window(w);
+    }
     if let Some(path) = req.path {
         // `OpenFile(filepath)`: the same dirty "Changes are not saved!"
         // Yes/No gate as the File>Open menu path.

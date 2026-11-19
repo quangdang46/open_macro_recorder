@@ -177,7 +177,11 @@ impl CompiledExeSettings {
 /// [`CompiledExeSettings::default`]. Returns `None` unless the trimmed line
 /// starts with `"abortkey="` (the runner's `StartsWith` gate).
 pub fn parse_compiled_exe_trailer(line: &str) -> Option<CompiledExeSettings> {
-    let line = line.trim();
+    // NO trim — extp_etl `Program.cs` passes the raw `Split("\n")` line
+    // (a trailing `\r` survives) to `ReadSettings`, whose
+    // `Substring == "1"` bool compares see it: `blockinput=1\r` is
+    // FALSE in the original. Only the numeric keys tolerate whitespace
+    // (`int.Parse`/`TryParse` allow it).
     if !line.starts_with("abortkey=") {
         return None;
     }
@@ -233,7 +237,8 @@ pub fn compiled_exe_trailer_line(payload: &str) -> Option<String> {
 /// loaded settings (unlike [`CompiledExeSettings`] which defaults the
 /// missing ones).
 pub fn apply_compiled_exe_trailer(settings: &mut Settings, line: &str) {
-    let line = line.trim();
+    // Same no-trim rule as `parse_compiled_exe_trailer` — the original's
+    // `Substring == "1"` sees the raw line including any `\r`.
     if !line.starts_with("abortkey=") {
         return;
     }

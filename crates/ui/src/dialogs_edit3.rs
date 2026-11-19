@@ -53,6 +53,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use openrecorder_engine::command::{
+    EditDialogFields, IfImageDialogFields, IfPixelColorDialogFields, IfPixelFoundDialogFields,
+    MacroCommand,
+};
 use openrecorder_engine::commands::misc::{FindImageCommand, FindPixelCommand};
 use openrecorder_engine::commands_if::{IfImageCommand, IfPixelColorCommand, IfPixelFoundCommand};
 use openrecorder_engine::host::{PlatformHost, ScreenCaptureRgb24};
@@ -62,7 +66,11 @@ use openrecorder_engine::screen_match::{self, Rgb24Image};
 use openrecorder_engine::SharedCommand;
 use slint::ComponentHandle;
 
-use crate::dialogs_edit1::{DialogOutcome, EditDialogHooks, NotifyRequest};
+use crate::dialogs_edit1::impl_focus_field;
+use crate::dialogs_edit1::{
+    notify_reject_focus, DialogOutcome, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
+};
+use crate::dialogs_edit2::lock_command;
 use crate::{
     ColorPickerForm, EditFindImageForm, EditFindPixelForm, EditIfImageForm, EditIfPixelForm,
     EditIfPixelFoundForm, ImageOverlayForm,
@@ -397,6 +405,64 @@ impl PixelSearchDraft {
         Ok(())
     }
 
+    /// `SaveCommand` for `IfPixelFoundCommand` through the command
+    /// mutex — the `btnTest` path mutates the LIVE command like the C#
+    /// `BaseEditIfForm.btnTest_Click` -> `SaveCommand()` does (a
+    /// rejected save leaves the stored values untouched). `WrongCommand`
+    /// for anything but an IF PIXEL FOUND.
+    pub fn apply_if_pixel_found(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::IfPixelFound(_))
+        ) {
+            return Err(DialogReject::WrongCommand);
+        }
+        let color = self.color().map_err(|_| DialogReject::MessageFocused {
+            text: INVALID_COLOR_MESSAGE,
+            focus: "rgb",
+        })?;
+        cmd.apply_edit_dialog_fields(&EditDialogFields::IfPixelFound(IfPixelFoundDialogFields {
+            color,
+            foreground_window_only: self.search_in,
+            search_in_rect: self.search_rect,
+            rectangle_to_search_in: self.rect(),
+        }));
+        Ok(())
+    }
+
+    /// `btnTest_Click` for `EditIfPixelFoundForm` — `SaveCommand()`
+    /// writes the draft onto the stored command, then
+    /// `EvaluateCondition()` runs on the effective fields; a rejected
+    /// save still evaluates the OLD stored values (the C# keeps the
+    /// form open and `btnTest_Click` proceeds). `None` when the command
+    /// isn't an IF PIXEL FOUND (or the mutex is poisoned). `form`
+    /// receives the C# `Control.Focus()` of a rejected save. A panicking
+    /// evaluation propagates to the caller's `catch_unwind`.
+    pub fn test_if_pixel_found(
+        &self,
+        cmd: &SharedCommand,
+        host: &dyn PlatformHost,
+        hooks: &EditDialogHooks,
+        form: &dyn FocusField,
+    ) -> Option<bool> {
+        let mut guard = lock_command(cmd)?;
+        if let Err(reject) = self.apply_if_pixel_found(&mut *guard) {
+            notify_reject_focus(form, hooks, &reject);
+        }
+        let EditDialogFields::IfPixelFound(f) = guard.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(
+            IfPixelFoundCommand {
+                color: f.color,
+                foreground_window_only: f.foreground_window_only,
+                search_in_rect: f.search_in_rect,
+                rectangle_to_search_in: f.rectangle_to_search_in,
+            }
+            .eval_condition(host),
+        )
+    }
+
     /// Fresh command for `replace_command` (edit dialogs can't mutate the
     /// trait-object slot, so OK builds a replacement like the C#
     /// `edited != cmd` path).
@@ -579,14 +645,51 @@ impl IfPixelColorDraft {
         }
     }
 
+    /// The `EditDialogFields::IfPixelColor` payload — shared by
+    /// [`Self::apply_to`] (concrete OK-path build) and [`Self::apply`]
+    /// (trait-object `btnTest` path). Colour gate first like the C#
+    /// (`X`/`Y`/flags are only written when the colour parses).
+    fn dialog_fields(&self) -> Result<IfPixelColorDialogFields, &'static str> {
+        Ok(IfPixelColorDialogFields {
+            relative_coordinates: self.relative_coords,
+            x: updown_value(&self.x_text, -PIXEL_XY_MAX, PIXEL_XY_MAX),
+            y: updown_value(&self.y_text, -PIXEL_XY_MAX, PIXEL_XY_MAX),
+            color: parse_color_hex(&self.rgb_text).ok_or(INVALID_COLOR_MESSAGE)?,
+            not_equals: self.not_equals,
+        })
+    }
+
     /// `SaveCommand` — colour gate first like the C# (X/Y/flags are only
     /// written when the colour parses).
     pub fn apply_to(&self, cmd: &mut IfPixelColorCommand) -> Result<(), &'static str> {
-        cmd.color = parse_color_hex(&self.rgb_text).ok_or(INVALID_COLOR_MESSAGE)?;
-        cmd.x = updown_value(&self.x_text, -PIXEL_XY_MAX, PIXEL_XY_MAX);
-        cmd.y = updown_value(&self.y_text, -PIXEL_XY_MAX, PIXEL_XY_MAX);
-        cmd.relative_coordinates = self.relative_coords;
-        cmd.not_equals = self.not_equals;
+        let f = self.dialog_fields()?;
+        cmd.color = f.color;
+        cmd.x = f.x;
+        cmd.y = f.y;
+        cmd.relative_coordinates = f.relative_coordinates;
+        cmd.not_equals = f.not_equals;
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex — the `btnTest` path
+    /// mutates the LIVE command like the C#
+    /// `BaseEditIfForm.btnTest_Click` -> `SaveCommand()` does (a
+    /// rejected save leaves the stored values untouched).
+    /// `WrongCommand` for anything but an IF PIXEL COLOR EQUALS.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(
+            cmd.edit_dialog_fields(),
+            Some(EditDialogFields::IfPixelColor(_))
+        ) {
+            return Err(DialogReject::WrongCommand);
+        }
+        let f = self
+            .dialog_fields()
+            .map_err(|_| DialogReject::MessageFocused {
+                text: INVALID_COLOR_MESSAGE,
+                focus: "rgb",
+            })?;
+        cmd.apply_edit_dialog_fields(&EditDialogFields::IfPixelColor(f));
         Ok(())
     }
 
@@ -603,12 +706,38 @@ impl IfPixelColorDraft {
         Ok(cmd)
     }
 
-    /// `btnTest` end-to-end: `SaveCommand` semantics then
-    /// `EvaluateCondition`. `Err` = the SaveCommand rejection (the C#
-    /// still evaluates the unmodified command in that case — the shell
-    /// can fall back to testing the previous command state).
-    pub fn test(&self, host: &dyn PlatformHost) -> Result<bool, &'static str> {
-        Ok(self.build()?.eval_condition(host))
+    /// `btnTest_Click` — `SaveCommand()` writes the draft onto the
+    /// stored command, then `EvaluateCondition()` runs on the effective
+    /// fields; a rejected save still evaluates the OLD stored values
+    /// (the C# keeps the form open and `btnTest_Click` proceeds).
+    /// `None` when the command isn't an IF PIXEL COLOR EQUALS (or the
+    /// mutex is poisoned). `form` receives the C# `Control.Focus()` of a
+    /// rejected save. A panicking evaluation propagates to the caller's
+    /// `catch_unwind`.
+    pub fn test(
+        &self,
+        cmd: &SharedCommand,
+        host: &dyn PlatformHost,
+        hooks: &EditDialogHooks,
+        form: &dyn FocusField,
+    ) -> Option<bool> {
+        let mut guard = lock_command(cmd)?;
+        if let Err(reject) = self.apply(&mut *guard) {
+            notify_reject_focus(form, hooks, &reject);
+        }
+        let EditDialogFields::IfPixelColor(f) = guard.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(
+            IfPixelColorCommand {
+                relative_coordinates: f.relative_coordinates,
+                x: f.x,
+                y: f.y,
+                color: f.color,
+                not_equals: f.not_equals,
+            }
+            .eval_condition(host),
+        )
     }
 
     /// `btnCaptureColor_Click` for this form: the picker returns X, Y AND
@@ -942,20 +1071,54 @@ impl IfImageDraft {
         }
     }
 
-    /// `SaveCommand` — "No image specified" gate first like the C#.
-    pub fn apply_to(&self, cmd: &mut IfImageCommand) -> Result<(), &'static str> {
+    /// The `EditDialogFields::IfImage` payload — shared by
+    /// [`Self::apply_to`] (concrete OK-path build) and [`Self::apply`]
+    /// (trait-object `btnTest` path). "No image specified" gate first
+    /// like the C#.
+    fn dialog_fields(&self) -> Result<IfImageDialogFields, &'static str> {
         if !image_bytes_usable(&self.image_bytes) {
             return Err(NO_IMAGE_MESSAGE);
         }
-        cmd.image_bytes = self.image_bytes.clone();
-        cmd.position_mouse_to_img = self.position_mouse;
-        cmd.similarity = updown_value(&self.similarity_text, 0, SIMILARITY_MAX);
-        cmd.not_found = self.not_found;
-        cmd.search_region = if self.region_index == 1 {
-            Some(self.region.rect())
-        } else {
-            None
-        };
+        Ok(IfImageDialogFields {
+            image_bytes: self.image_bytes.clone(),
+            position_mouse_to_img: self.position_mouse,
+            similarity: updown_value(&self.similarity_text, 0, SIMILARITY_MAX),
+            not_found: self.not_found,
+            search_region: if self.region_index == 1 {
+                Some(self.region.rect())
+            } else {
+                None
+            },
+        })
+    }
+
+    /// `SaveCommand` — "No image specified" gate first like the C#.
+    pub fn apply_to(&self, cmd: &mut IfImageCommand) -> Result<(), &'static str> {
+        let f = self.dialog_fields()?;
+        cmd.image_bytes = f.image_bytes;
+        cmd.position_mouse_to_img = f.position_mouse_to_img;
+        cmd.similarity = f.similarity;
+        cmd.not_found = f.not_found;
+        cmd.search_region = f.search_region;
+        Ok(())
+    }
+
+    /// `SaveCommand` through the command mutex — the `btnTest` path
+    /// mutates the LIVE command like the C#
+    /// `BaseEditIfForm.btnTest_Click` -> `SaveCommand()` does (a
+    /// rejected save leaves the stored values untouched).
+    /// `WrongCommand` for anything but an IF IMAGE.
+    pub fn apply(&self, cmd: &mut dyn MacroCommand) -> Result<(), DialogReject> {
+        if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::IfImage(_))) {
+            return Err(DialogReject::WrongCommand);
+        }
+        let f = self
+            .dialog_fields()
+            .map_err(|_| DialogReject::MessageFocused {
+                text: NO_IMAGE_MESSAGE,
+                focus: "capture",
+            })?;
+        cmd.apply_edit_dialog_fields(&EditDialogFields::IfImage(f));
         Ok(())
     }
 
@@ -972,9 +1135,31 @@ impl IfImageDraft {
         Ok(cmd)
     }
 
-    /// `btnTest` end-to-end — see [`IfPixelColorDraft::test`].
-    pub fn test(&self, host: &dyn PlatformHost) -> Result<bool, &'static str> {
-        Ok(self.build()?.eval_condition(host))
+    /// `btnTest_Click` — see [`IfPixelColorDraft::test`].
+    pub fn test(
+        &self,
+        cmd: &SharedCommand,
+        host: &dyn PlatformHost,
+        hooks: &EditDialogHooks,
+        form: &dyn FocusField,
+    ) -> Option<bool> {
+        let mut guard = lock_command(cmd)?;
+        if let Err(reject) = self.apply(&mut *guard) {
+            notify_reject_focus(form, hooks, &reject);
+        }
+        let EditDialogFields::IfImage(f) = guard.edit_dialog_fields()? else {
+            return None;
+        };
+        Some(
+            IfImageCommand {
+                image_bytes: f.image_bytes,
+                position_mouse_to_img: f.position_mouse_to_img,
+                similarity: f.similarity,
+                not_found: f.not_found,
+                search_region: f.search_region,
+            }
+            .eval_condition(host),
+        )
     }
 
     /// `btnCapture_Click` / `btnCaptureRect_Click` write-back helpers.
@@ -1066,12 +1251,14 @@ pub fn if_image_draft_from_line(line: &str) -> Option<IfImageDraft> {
 //
 // Each returns `Ok(())` once the window is shown; completion is reported
 // through `on_closed(DialogOutcome, Option<SharedCommand>)` exactly once.
-// `Confirmed` carries the freshly built command — these five commands
-// have no `EditDialogFields` variant, so the trait-object slot can't be
-// mutated in place; the shell applies the replacement via
-// `AppState::replace_command` before `confirm_dialog`. A command whose
-// `to_line()` doesn't parse as the expected type reports `Cancelled`
-// without showing (same contract as the other `open_edit_*`).
+// `Confirmed` carries the freshly built command — the OK path still
+// replaces the slot via `AppState::replace_command` (the C#
+// `edited != cmd` path). The three IF commands DO have
+// `EditDialogFields` variants, but only so `btnTest`'s `SaveCommand()`
+// can mutate the live command before `EvaluateCondition()` — see the
+// draft `apply`/`test` methods. A command whose `to_line()` doesn't
+// parse as the expected type reports `Cancelled` without showing (same
+// contract as the other `open_edit_*`).
 //
 // Capture flows reuse the C# `SelectorUtils` shapes: `pick-color` opens
 // `ColorPickerForm` (F2 latches the pick), `capture-rect`/`capture-image`
@@ -1117,6 +1304,12 @@ fn new_session(
     }))
 }
 
+// `focus-field` forwarders — the batch-3 IF dialogs whose C#
+// `SaveCommand` calls `Control.Focus()` on the offending field (the
+// FIND dialogs have no test path and keep the inline
+// `invoke_focus_field` calls on their OK handlers).
+impl_focus_field!(EditIfPixelForm, EditIfPixelFoundForm, EditIfImageForm);
+
 /// `MessageBox.Show` for the `SaveCommand` rejection paths — the
 /// C# keeps the dialog open, so callers only notify.
 fn notify_request(hooks: &EditDialogHooks, request: NotifyRequest) {
@@ -1132,6 +1325,16 @@ fn notify_test_result(hooks: &EditDialogHooks, ok: bool) {
         hooks,
         NotifyRequest::titled(if_test_result_text(ok), IF_TEST_TITLE),
     );
+}
+
+/// `btnTest_Click` outcome for the `Option<bool>` draft-test shape —
+/// `None` is the catch-all arm (non-IF command / poisoned mutex):
+/// "Error. Could not test the IF command."
+fn notify_test_option(hooks: &EditDialogHooks, result: Option<bool>) {
+    match result {
+        Some(ok) => notify_test_result(hooks, ok),
+        None => notify_request(hooks, NotifyRequest::plain(IF_TEST_ERROR_MESSAGE)),
+    }
 }
 
 /// `btnTest_Click`'s catch-all: a panicking `EvaluateCondition` (bad
@@ -1641,24 +1844,23 @@ pub fn open_edit_if_pixel_found(
         let weak = form.as_weak();
         let host = host.clone();
         let hooks = hooks.clone();
+        let cmd = cmd.clone();
         form.on_test_pressed(move || {
             let Some(f) = weak.upgrade() else {
                 return;
             };
-            // `btnTest_Click`: SaveCommand then EvaluateCondition; a
-            // failed save notifies and skips the evaluation here (the
-            // C# still evaluates the OLD command — documented divergence).
-            match PixelSearchDraft::from_if_pixel_found_form(&f).build_if_pixel_found() {
-                Ok(cmd) => notify_test_eval(
-                    &hooks,
-                    || cmd.eval_condition(&*host),
-                    |h, ok| notify_test_result(h, ok),
-                ),
-                Err(message) => {
-                    f.invoke_focus_field("rgb".into());
-                    notify_request(&hooks, NotifyRequest::error(message));
-                }
-            }
+            // `btnTest_Click`: `SaveCommand()` writes the draft onto the
+            // LIVE command, then `EvaluateCondition()` runs on the
+            // effective fields — a rejected save still evaluates the
+            // stored (old) values, exactly like the C#.
+            notify_test_eval(
+                &hooks,
+                || {
+                    PixelSearchDraft::from_if_pixel_found_form(&f)
+                        .test_if_pixel_found(&cmd, &*host, &hooks, &f)
+                },
+                |h, result| notify_test_option(h, result),
+            );
         });
     }
     {
@@ -1821,20 +2023,20 @@ pub fn open_edit_if_pixel(
         let weak = form.as_weak();
         let host = host.clone();
         let hooks = hooks.clone();
+        let cmd = cmd.clone();
         form.on_test_pressed(move || {
             let Some(f) = weak.upgrade() else {
                 return;
             };
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                IfPixelColorDraft::from_form(&f).test(&*host)
-            })) {
-                Ok(Ok(ok)) => notify_test_result(&hooks, ok),
-                Ok(Err(message)) => {
-                    f.invoke_focus_field("rgb".into());
-                    notify_request(&hooks, NotifyRequest::error(message));
-                }
-                Err(_) => notify_request(&hooks, NotifyRequest::plain(IF_TEST_ERROR_MESSAGE)),
-            }
+            // `btnTest_Click`: `SaveCommand()` writes the draft onto the
+            // LIVE command, then `EvaluateCondition()` runs on the
+            // effective fields — a rejected save still evaluates the
+            // stored (old) values, exactly like the C#.
+            notify_test_eval(
+                &hooks,
+                || IfPixelColorDraft::from_form(&f).test(&cmd, &*host, &hooks, &f),
+                |h, result| notify_test_option(h, result),
+            );
         });
     }
     {
@@ -2110,20 +2312,24 @@ pub fn open_edit_if_image(
         let host = host.clone();
         let hooks = hooks.clone();
         let image_bytes = Rc::clone(&image_bytes);
+        let cmd = cmd.clone();
         form.on_test_pressed(move || {
             let Some(f) = weak.upgrade() else {
                 return;
             };
-            let mut d = IfImageDraft::from_form(&f);
-            d.image_bytes = image_bytes.borrow().clone();
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.test(&*host))) {
-                Ok(Ok(ok)) => notify_test_result(&hooks, ok),
-                Ok(Err(message)) => {
-                    f.invoke_focus_field("capture".into());
-                    notify_request(&hooks, NotifyRequest::error(message));
-                }
-                Err(_) => notify_request(&hooks, NotifyRequest::plain(IF_TEST_ERROR_MESSAGE)),
-            }
+            // `btnTest_Click`: `SaveCommand()` writes the draft onto the
+            // LIVE command, then `EvaluateCondition()` runs on the
+            // effective fields — a rejected save still evaluates the
+            // stored (old) values, exactly like the C#.
+            notify_test_eval(
+                &hooks,
+                || {
+                    let mut d = IfImageDraft::from_form(&f);
+                    d.image_bytes = image_bytes.borrow().clone();
+                    d.test(&cmd, &*host, &hooks, &f)
+                },
+                |h, result| notify_test_option(h, result),
+            );
         });
     }
     {

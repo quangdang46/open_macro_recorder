@@ -277,13 +277,7 @@ pub fn palette_overflow_slint_entries(cutoff_px: i32) -> Vec<crate::PaletteEntry
             // explicit ToolTipText overrode it (Pause/Break ->
             // `rail_text`).
             if r.kind != KIND_SEPARATOR {
-                e.label = if !r.rail_text.is_empty() {
-                    r.rail_text.clone().into()
-                } else if !r.tip.is_empty() {
-                    r.tip.clone().into()
-                } else {
-                    r.label.clone().into()
-                };
+                e.label = rail_display_label(r).into();
             }
             e
         })
@@ -310,14 +304,27 @@ pub fn palette_overflow_height(cutoff_px: i32) -> i32 {
         + 2
 }
 
+/// The rail `ToolStripItem.Text` shown in the overflow dropdown —
+/// `rail_text` override (Pause/Break), else `tip` (which IS the rail
+/// Text except where ToolTipText overrode it), else the menu label.
+fn rail_display_label(r: &PaletteEntryRow) -> String {
+    if !r.rail_text.is_empty() {
+        r.rail_text.clone()
+    } else if !r.tip.is_empty() {
+        r.tip.clone()
+    } else {
+        r.label.clone()
+    }
+}
+
 /// Width of the overflow dropdown in px — same char-count estimate as
-/// [`menu_width`] but over the hidden entries' own labels (rail entries
-/// carry no `popup_w`).
+/// [`menu_width`] but over the hidden entries' own RAIL labels (what
+/// `PaletteOverflowPopup` actually renders, not the menu labels).
 pub fn palette_overflow_width(cutoff_px: i32) -> i32 {
     palette_overflow_rows(cutoff_px)
         .iter()
         .filter(|r| r.kind != KIND_SEPARATOR)
-        .map(|r| r.label.chars().count() as i32 * 7 + 52)
+        .map(|r| rail_display_label(r).chars().count() as i32 * 7 + 52)
         .max()
         .unwrap_or(120)
         .clamp(120, 560)

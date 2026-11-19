@@ -64,9 +64,11 @@ fn string_value(dict: &CFDictionary, key: &str) -> String {
     }
     // SAFETY: name/owner values are CFString (or absent).
     let s = unsafe { CFString::wrap_under_get_rule(ptr as _) }.to_string();
-    // C# reads titles through a `StringBuilder(1024)` buffer —
-    // CFStringGetCString fails past 1023 UTF-16 units, yielding "".
-    if s.encode_utf16().count() > 1023 {
+    // C# reads titles through `CFStringGetCString(..., bufferSize=1024,
+    // kCFStringEncodingUTF8)` into a `StringBuilder(1024)` — the budget
+    // is UTF-8 BYTES (not UTF-16 units): ~350 CJK chars (~1050 UTF-8
+    // bytes) already fail and yield "".
+    if s.len() > 1023 {
         return String::new();
     }
     s

@@ -124,7 +124,7 @@ struct PlaybackProxy<'a> {
     /// The owning `Shared`, so `resume_play_wait_for_user` can re-arm the
     /// playback chords engine-side (C# `ResumePlayWaitForUser` calls
     /// `RegisterPlaybackHotkeys`) for hosts that don't do it themselves.
-    shared: &'a Shared,
+    shared: &'a Arc<Shared>,
 }
 
 impl PlaybackHost for PlaybackProxy<'_> {
@@ -173,6 +173,11 @@ impl PlaybackHost for PlaybackProxy<'_> {
                 self.platform.unregister_hotkey(vk, mods);
             }
         }
+        // C# `PausePlayWaitForUser` also uninstalls the PauseOnMouse hook
+        // unconditionally — doing it engine-side keeps headless/compiled
+        // hosts (which never install a UI-side poller) from pausing
+        // mid-wait on stray mouse moves.
+        self.shared.stop_mouse_pause_polling();
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -188,8 +193,10 @@ impl PlaybackHost for PlaybackProxy<'_> {
         // `engine.register_playback_hotkeys()`; doing it engine-side too
         // keeps headless/UI-less hosts (compiled runner, `--play`,
         // scheduler) armed — idempotent, so the UI host's own re-arm is
-        // a no-op.
+        // a no-op. Same for the PauseOnMouse poll C#
+        // `ResumePlayWaitForUser` restarts via `RestartMousePausePolling`.
         self.shared.register_playback_hotkeys();
+        Shared::restart_mouse_pause_polling(self.shared);
     }
     fn show_message(&self, text: &str) {
         self.inner
@@ -961,7 +968,7 @@ fn worker_main_inner(this: Arc<Shared>) {
                     platform: &*this.host,
                     abort_chord: &this.playback_abort_chord,
                     pause_chord: &this.playback_pause_chord,
-                    shared: &*this,
+                    shared: &this,
                 };
                 let mut repeaters = this.repeaters_lock();
                 let mut cmd = loaded

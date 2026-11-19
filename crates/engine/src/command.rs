@@ -284,7 +284,7 @@ pub trait MacroCommand: Send {
     }
 
     /// Edit-dialog field snapshot — `Some` only for the editable
-    /// commands covered by an `Edit*Form` dialog (batches 1, 2 and 4).
+    /// commands covered by an `Edit*Form` dialog (batches 1-4).
     /// `None` for everything else, including the non-editable
     /// WAIT FOR CURSOR.
     fn edit_dialog_fields(&self) -> Option<EditDialogFields> {
@@ -396,6 +396,10 @@ pub enum EditDialogFields {
     /// Shared by `TypeTextCommand`, `TypeDateCommand` and
     /// `TypeEnvironmentCommand` — each stores one verbatim string.
     PlainText(PlainTextDialogFields),
+    // ---- batch 3 (screen/IF dialogs) ----
+    IfPixelColor(IfPixelColorDialogFields),
+    IfPixelFound(IfPixelFoundDialogFields),
+    IfImage(IfImageDialogFields),
     // ---- batch 4 (IF/repeat/flow/misc dialogs) ----
     Comment(CommentDialogFields),
     RunCSharp(RunCSharpDialogFields),
@@ -492,6 +496,50 @@ pub struct IncrementClipboardDialogFields {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlainTextDialogFields {
     pub text: String,
+}
+
+// ---------- edit-dialog field payloads (batch 3) ----------
+//
+// Same purpose as the batch-1/2 payloads: plain-data snapshots so the
+// UI dialogs never downcast `SharedCommand`. These three exist for the
+// IF dialogs' `btnTest` path — the C# `BaseEditIfForm.btnTest_Click`
+// runs `SaveCommand()` which mutates the LIVE command before
+// `EvaluateCondition()`, so the test needs a write side on the stored
+// command (the OK path still builds a replacement command).
+
+/// `IfPixelColorCommand` editable fields (EditIfPixelForm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IfPixelColorDialogFields {
+    /// `R`-prefixed coords on disk; `EvaluateCondition` ignores it.
+    pub relative_coordinates: bool,
+    pub x: i32,
+    pub y: i32,
+    /// 0xRRGGBB.
+    pub color: u32,
+    pub not_equals: bool,
+}
+
+/// `IfPixelFoundCommand` editable fields (EditIfPixelFoundForm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IfPixelFoundDialogFields {
+    /// 0xRRGGBB.
+    pub color: u32,
+    pub foreground_window_only: bool,
+    pub search_in_rect: bool,
+    /// File order on disk is top : left : bottom : right.
+    pub rectangle_to_search_in: Rect,
+}
+
+/// `IfImageCommand` editable fields (EditIfImageForm). `image_bytes` is
+/// the decoded BMP payload (`None` mirrors the C# `ImageBytes == null`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IfImageDialogFields {
+    pub image_bytes: Option<Vec<u8>>,
+    pub position_mouse_to_img: bool,
+    pub similarity: i32,
+    pub not_found: bool,
+    /// Absolute screen rect; `None` = whole screen.
+    pub search_region: Option<Rect>,
 }
 
 // ---------- edit-dialog field payloads (batch 4) ----------
@@ -739,8 +787,10 @@ pub fn parse_numeric(s: &str) -> Option<f64> {
 }
 
 /// Escape a text payload for `to_line()` — the exact C# chain used by
-/// TYPE TEXT / SET CLIPBOARD / MESSAGE BOX etc:
+/// TYPE TEXT / MESSAGE BOX / IF MESSAGE / IF CLIPBOARD:
 /// `Replace("\n", "{#crlf#}").Replace("\r", "").Replace(" : ", " :: ")`.
+/// SET CLIPBOARD deliberately does NOT use this — its C# `ToString`
+/// omits the `" :: "` step (`commands/input.rs`).
 pub fn escape_text(s: &str) -> String {
     s.replace('\n', "{#crlf#}")
         .replace('\r', "")
