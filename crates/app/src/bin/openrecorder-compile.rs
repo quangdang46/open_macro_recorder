@@ -63,35 +63,42 @@ fn parse_args() -> Result<Args> {
         // explicit --* flags still override below.
         settings: eng::CompiledExeSettings::from(&eng::load_settings()),
     };
-    let mut iter = openrecorder_app::cli::env_args_lossy().skip(1);
+    let argv: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
     let mut positional: Vec<String> = Vec::new();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
+    let mut i = 0;
+    // Option values must not swallow a following flag (`-o --runner x`
+    // used to treat `--runner` as the output path).
+    macro_rules! next_value {
+        ($flag:literal) => {{
+            i += 1;
+            match argv.get(i) {
+                Some(v) if !v.starts_with('-') => v.clone(),
+                _ => bail!("{} requires a value\n{USAGE}", $flag),
+            }
+        }};
+    }
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        match arg {
             "-o" | "--output" => {
-                args.output = Some(PathBuf::from(iter.next().context("-o requires a path")?));
+                args.output = Some(PathBuf::from(next_value!("-o")));
             }
             "--runner" => {
-                args.runner = Some(PathBuf::from(
-                    iter.next().context("--runner requires a path")?,
-                ));
+                args.runner = Some(PathBuf::from(next_value!("--runner")));
             }
             "--abortkey" => {
-                args.settings.abort_play_key =
-                    parse_key(&iter.next().context("--abortkey requires a value")?)?;
+                args.settings.abort_play_key = parse_key(&next_value!("--abortkey"))?;
             }
             "--abortkeymod" => {
-                args.settings.abort_play_key_mod = eng::HotkeyModifiers(parse_mod(
-                    &iter.next().context("--abortkeymod requires a value")?,
-                )?);
+                args.settings.abort_play_key_mod =
+                    eng::HotkeyModifiers(parse_mod(&next_value!("--abortkeymod"))?);
             }
             "--pausekey" => {
-                args.settings.pause_play_key =
-                    parse_key(&iter.next().context("--pausekey requires a value")?)?;
+                args.settings.pause_play_key = parse_key(&next_value!("--pausekey"))?;
             }
             "--pausekeymod" => {
-                args.settings.pause_play_key_mod = eng::HotkeyModifiers(parse_mod(
-                    &iter.next().context("--pausekeymod requires a value")?,
-                )?);
+                args.settings.pause_play_key_mod =
+                    eng::HotkeyModifiers(parse_mod(&next_value!("--pausekeymod"))?);
             }
             "--hideplaybox" => args.settings.hide_play_wnd = true,
             "--blockinput" => args.settings.block_input_on_playback = true,
@@ -100,8 +107,9 @@ fn parse_args() -> Result<Args> {
                 std::process::exit(0);
             }
             _ if arg.starts_with('-') => bail!("unknown option `{arg}`\n{USAGE}"),
-            _ => positional.push(arg),
+            _ => positional.push(arg.to_string()),
         }
+        i += 1;
     }
     if positional.len() != 1 {
         bail!("{USAGE}");
