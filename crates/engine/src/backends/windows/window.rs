@@ -392,6 +392,14 @@ fn switch_to_window(hwnd: HWND) {
 /// anything else = normal. `rect` applies only to the normal state (the
 /// C# `rect.HasValue` check happens after ShowWindow regardless of state —
 /// preserved: rect is applied whenever provided).
+///
+/// `MoveWindowCommand` (State==Normal) runs TWO separate
+/// `GetHWndByCaption`/`EnumDesktopWindows` passes in C#:
+/// `SetWindowStateWindowByCaption` then `ResizeWindowByCaption`. The
+/// `ShowWindow` between them can change z-order/visibility, so the
+/// resize leg re-enumerates and may last-match a DIFFERENT same-titled
+/// window — reproduced here: `rect.is_some()` is exactly the State==0
+/// gate (the command layer only passes `Some` for state 0).
 pub fn set_window_rect_by_title(title: &str, treat_as_regex: bool, state: i32, rect: Option<Rect>) {
     let Some(hwnd) = find_window_by_title(title, treat_as_regex) else {
         return;
@@ -404,7 +412,14 @@ pub fn set_window_rect_by_title(title: &str, treat_as_regex: bool, state: i32, r
             _ => SW_SHOWNORMAL,
         };
         let _ = ShowWindow(hwnd, sw);
-        if let Some(r) = rect {
+    }
+    if let Some(r) = rect {
+        // Second `EnumDesktopWindows` pass — see the doc comment.
+        let Some(hwnd) = find_window_by_title(title, treat_as_regex) else {
+            return;
+        };
+        // SAFETY: valid window handle.
+        unsafe {
             let _ = SetWindowPos(
                 hwnd,
                 None,
