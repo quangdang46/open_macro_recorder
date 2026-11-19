@@ -565,8 +565,12 @@ impl PlaybackStripState {
     pub fn apply_event(&mut self, event: &PlaybackEvent, env: &StripEnv) {
         match event {
             PlaybackEvent::ProgressChanged { current, total } => {
-                if let Some(value) = playback_progress_value(*current, *total) {
-                    self.progress_value = value;
+                // C# `SetProgeressBar` early-returns on `IsStopped` — the
+                // command aborted mid-flight never ticks the bar.
+                if !env.is_stopped {
+                    if let Some(value) = playback_progress_value(*current, *total) {
+                        self.progress_value = value;
+                    }
                 }
             }
             PlaybackEvent::IterationChanged {

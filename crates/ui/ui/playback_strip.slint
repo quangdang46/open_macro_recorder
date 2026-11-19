@@ -72,9 +72,10 @@ export component PlaybackStrip inherits Window {
     in property <string> stop-tip: "";
     // tbtnExit AutoToolTip — the button Text is just "Close".
     in property <string> close-tip: "";
-    // C# `StatusText` setter resizes the form to `toolStrip1.Width` and
-    // the ToolStrip AutoSizes — the tail items (separator + play count)
-    // follow the autosized status label and are never clipped.
+    // C# `StatusText` setter resizes the form to `toolStrip1.Width`; the
+    // count label's own Invoke does NOT resize, so "N of M" can clip
+    // until the next status change. The binding keeps it fully visible —
+    // a deliberate improvement over the C# clip behavior.
 
     // tbtnPlayPause.Click -> PlaybackForm.PauseResume (engine.pause_resume,
     // which restarts when stopped — handled in Rust glue).
