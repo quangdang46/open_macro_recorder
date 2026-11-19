@@ -73,10 +73,7 @@ fn unstable_payload_indices(cmds: &[SharedCommand]) -> Vec<usize> {
         .enumerate()
         .filter_map(|(i, c)| {
             let c = c.lock().unwrap();
-            let raw_emit = matches!(
-                c.command_name(),
-                "SET CLIPBOARD" | "IF WINDOW EXISTS"
-            );
+            let raw_emit = matches!(c.command_name(), "SET CLIPBOARD" | "IF WINDOW EXISTS");
             let has_colon_sep = c.describe().get(1).is_some_and(|t| t.contains(" : "));
             (raw_emit && has_colon_sep).then_some(i)
         })

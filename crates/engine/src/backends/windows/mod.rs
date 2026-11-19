@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{
-    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+    AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::Shutdown::{
@@ -155,7 +155,7 @@ const CP_ACP: u32 = 0;
 fn ansi_c_string(text: &str) -> Option<Vec<u8>> {
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0); // NUL terminator; cchWideChar = -1 expects it
-    // SAFETY: kernel32 export; NULL output buffer = size query only.
+                  // SAFETY: kernel32 export; NULL output buffer = size query only.
     let needed = unsafe {
         WideCharToMultiByte(
             CP_ACP,
@@ -483,14 +483,8 @@ fn enable_shutdown_privilege() {
                     Attributes: SE_PRIVILEGE_ENABLED,
                 }],
             };
-            let _ = AdjustTokenPrivileges(
-                token,
-                false,
-                Some(std::ptr::from_ref(&tp)),
-                0,
-                None,
-                None,
-            );
+            let _ =
+                AdjustTokenPrivileges(token, false, Some(std::ptr::from_ref(&tp)), 0, None, None);
         }
         let _ = CloseHandle(token);
     }

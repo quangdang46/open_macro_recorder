@@ -35,6 +35,9 @@ export component EditIfPixelForm inherits EditDialogBase {
     callback pick-color();
     // Form KeyUp VK113 (F2): sample cursor pos + pixel into X/Y/RGB.
     callback f2-pick();
+    // C# KeyUp fires on RELEASE — latch the press so the pick fires once
+    // per F2 tap (no auto-repeat), same pattern as ColorPickerForm.
+    in-out property <bool> f2-down: false;
 
     // label1 "Coordinates:" @12,85
     dlg-keys := DialogKeyScope {
@@ -44,6 +47,14 @@ export component EditIfPixelForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
         key-pressed(event) => {
             if (event.text == Key.F2) {
+                root.f2-down = true;
+                return accept;
+            }
+            reject
+        }
+        key-released(event) => {
+            if (event.text == Key.F2 && root.f2-down) {
+                root.f2-down = false;
                 root.f2-pick();
                 return accept;
             }

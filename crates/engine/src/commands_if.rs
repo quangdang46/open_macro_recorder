@@ -750,10 +750,14 @@ impl IfImageCommand {
             ctx.host.screen_width(),
             ctx.host.screen_height(),
         ));
-        let Some(small) = decode_to_rgb24(bytes) else {
+        // C# captures via `CaptureWithCursorPark` BEFORE checking the
+        // decoded payload — an undecodable image still parks the cursor,
+        // waits 200 ms and captures, then takes `not_found` (same ordering
+        // as `FindImageCommand::process` in commands/misc.rs).
+        let Some(cap) = capture_with_cursor_park(region, ctx.host) else {
             return self.not_found;
         };
-        let Some(cap) = capture_with_cursor_park(region, ctx.host) else {
+        let Some(small) = decode_to_rgb24(bytes) else {
             return self.not_found;
         };
         let found = search_bitmap(&small, &cap, self.similarity, Some(&*ctx.playback));
@@ -877,10 +881,13 @@ impl IfImageCommand {
             host.screen_width(),
             host.screen_height(),
         ));
-        let Some(small) = decode_to_rgb24(bytes) else {
+        // Same capture-before-decode ordering as `evaluate` above (the
+        // C# `EvaluateCondition` still calls `CaptureWithCursorPark` even
+        // when the stored image cannot be decoded).
+        let Some(cap) = capture_with_cursor_park(region, host) else {
             return self.not_found;
         };
-        let Some(cap) = capture_with_cursor_park(region, host) else {
+        let Some(small) = decode_to_rgb24(bytes) else {
             return self.not_found;
         };
         // btnTest path: C# `playbackForm` is null here — no stop check.

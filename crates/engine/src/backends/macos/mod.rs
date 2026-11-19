@@ -40,7 +40,7 @@ use core_graphics::display::CGDisplay;
 use core_graphics::event::EventField;
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
 use core_graphics::window::{
-    kCGNullWindowID, kCGWindowImageDefault, kCGWindowListOptionOnScreenOnly,
+    kCGNullWindowID, kCGWindowImageNominalResolution, kCGWindowListOptionOnScreenOnly,
 };
 use xcap::Monitor;
 
@@ -295,8 +295,12 @@ impl PlatformHost for MacosHost {
     /// C6 improvement — `CGWindowListCreateImage` handles multi-monitor
     /// rects natively).
     ///
-    /// Pixel dims may exceed point dims on Retina displays (native
-    /// resolution), same as the C# backend returning raw `CGImage` pixels.
+    /// Pixel dims are POINT dims: `kCGWindowImageNominalResolution`
+    /// requests nominal (point) resolution instead of the Retina native
+    /// backing, and the draw below targets a point-sized context anyway,
+    /// so `width`/`height` always equal the clamped point rect. This
+    /// deliberately diverges from the xplat C# backend, which returns
+    /// raw native pixels and is mis-scaled on Retina displays.
     fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
         if rect.width() <= 0 || rect.height() <= 0 {
             return None;
@@ -328,12 +332,16 @@ impl PlatformHost for MacosHost {
             ),
             kCGWindowListOptionOnScreenOnly,
             kCGNullWindowID,
-            kCGWindowImageDefault,
+            kCGWindowImageNominalResolution,
         )?;
         // C# draws the CGImage into a `kCGBitmapByteOrder32Big |
         // kCGImageAlphaPremultipliedLast` context and reads RGBA quads.
-        let (w, h) = (img.width(), img.height());
-        if w == 0 || h == 0 {
+        // The context is sized in POINTS (the clamped rect), not
+        // `img.width()`/`img.height()`: `draw_image` scales the source
+        // into the destination rect, collapsing any remaining backing
+        // scale factor so consumers get 1 pixel per point.
+        let (w, h) = ((right - left) as usize, (bottom - top) as usize);
+        if img.width() == 0 || img.height() == 0 {
             return None;
         }
         let space = CGColorSpace::create_device_rgb();
@@ -978,7 +986,10 @@ mod tests {
         let Some(cap) = host.capture_screen_rgb24(Rect::new(0, 0, 64, 64)) else {
             return;
         };
-        assert!(cap.width > 0 && cap.height > 0);
+        // 1 pixel per point: the 64x64 point rect must come back 64x64
+        // pixels even on a Retina (2x) backing display.
+        assert_eq!(cap.width, 64);
+        assert_eq!(cap.height, 64);
         assert_eq!(
             cap.rgb24.len(),
             cap.width as usize * cap.height as usize * 3

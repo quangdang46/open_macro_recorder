@@ -7,10 +7,9 @@
 //! proc; here the gate lives in [`Recorder::on_*`] (`accepts_events`), so
 //! the hook can stay dumb and always forward — same observable behaviour.
 //!
-//! Divergence (documented): the C# mouse proc casts *every* unrecognized
-//! hook message to `MouseEventCodes` verbatim, producing dead-on-playback
-//! commands (XBUTTON etc.). `MouseEventCodes` can't represent arbitrary
-//! message ids, so unknown messages are dropped instead.
+//! Divergence note: the C# hook casts *every* unrecognized hook message
+//! to `MouseEventCodes` verbatim; `MouseEventCodes::Other(msg)` preserves
+//! those raw ids (XBUTTON etc.) the same way.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 

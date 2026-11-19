@@ -578,14 +578,14 @@ impl Shared {
         self.host.send_key(0xA2, KeyboardEventType::KeyUp); // LCONTROL
         self.host.send_key(0xA0, KeyboardEventType::KeyUp); // LSHIFT
         self.host.send_key(0xA4, KeyboardEventType::KeyUp); // LMENU
-        // C# `PlaybackForm` unregisters _hkAbort/_hkPause only in
-        // FormClosing — after a finished run they stay live so the pause
-        // hotkey can restart playback (`PauseResumePlayback` ->
-        // `StartPlayback`). Engine finish is NOT form close: the strip
-        // close path (`playback_strip_close` -> `finish_playback` ->
-        // `clear_armed_hotkeys`) performs the unregister, matching
-        // FormClosing. Headless consumers exit with the process, which
-        // releases host hotkey registrations the same way.
+                                                            // C# `PlaybackForm` unregisters _hkAbort/_hkPause only in
+                                                            // FormClosing — after a finished run they stay live so the pause
+                                                            // hotkey can restart playback (`PauseResumePlayback` ->
+                                                            // `StartPlayback`). Engine finish is NOT form close: the strip
+                                                            // close path (`playback_strip_close` -> `finish_playback` ->
+                                                            // `clear_armed_hotkeys`) performs the unregister, matching
+                                                            // FormClosing. Headless consumers exit with the process, which
+                                                            // releases host hotkey registrations the same way.
         self.is_stopped.store(true, Ordering::SeqCst);
         self.emit(PlaybackEvent::Finished { last_cmd_played });
         // Original PlaybackForm finish path: WinApi.TimeEndPeriod(2).
@@ -759,14 +759,16 @@ fn worker_main(this: Arc<Shared>) {
             }
             curr += 1;
             this.curr_cmd_number.store(curr, Ordering::SeqCst);
+            if this.is_stopped.load(Ordering::SeqCst) {
+                // C# SetProgeressBar early-returns on IsStopped, so the
+                // aborted command does not tick the bar.
+                this.finish();
+                return;
+            }
             this.emit(PlaybackEvent::ProgressChanged {
                 current: curr,
                 total: cmd_len,
             });
-            if this.is_stopped.load(Ordering::SeqCst) {
-                this.finish();
-                return;
-            }
         }
 
         count += 1;

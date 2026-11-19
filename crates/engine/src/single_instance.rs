@@ -345,6 +345,12 @@ fn accept_loop(
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _peer)) => {
+                // BSD/macOS accept() inherits O_NONBLOCK from the
+                // listener — a nonblocking read would WouldBlock before
+                // the client's bytes arrive, the handler would drop the
+                // socket (RST), and the sender's shutdown would fail
+                // with ENOTCONN. Clear it so read_to_end blocks.
+                let _ = stream.set_nonblocking(false);
                 if let Err(e) = handle_client(stream, &on_request) {
                     // A malformed or truncated request is dropped; the
                     // original broadcast has no error channel either.

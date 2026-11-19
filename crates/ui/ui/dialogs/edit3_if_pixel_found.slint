@@ -35,6 +35,9 @@ export component EditIfPixelFoundForm inherits EditDialogBase {
     callback capture-rect();
     // Form KeyUp VK113 (F2): sample cursor pixel into the RGB field.
     callback f2-pick();
+    // C# KeyUp fires on RELEASE — latch the press so the pick fires once
+    // per F2 tap (no auto-repeat), same pattern as ColorPickerForm.
+    in-out property <bool> f2-down: false;
 
     // C# TabIndex order (BaseEditIfForm OK=0, Cancel=1, lblHelp=3,
     // btnTest=4 first): tbRGBColor(34), btnCaptureColor(35), cbSearchIn(36),
@@ -50,6 +53,14 @@ export component EditIfPixelFoundForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
         key-pressed(event) => {
             if (event.text == Key.F2) {
+                root.f2-down = true;
+                return accept;
+            }
+            reject
+        }
+        key-released(event) => {
+            if (event.text == Key.F2 && root.f2-down) {
+                root.f2-down = false;
                 root.f2-pick();
                 return accept;
             }

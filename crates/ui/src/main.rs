@@ -278,29 +278,61 @@ fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     set_dock_icon();
 
+    // Snapshot the panic location for `panic_text` — `catch_unwind`'s
+    // payload carries no file/line, so a hook records
+    // `PanicHookInfo::location()` (still chaining to the default hook
+    // for the stderr message). No backtrace — too heavy for this path.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        PANIC_LOCATION.with(|c| {
+            *c.borrow_mut() = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()));
+        });
+        prev_hook(info);
+    }));
+
     // C# `Program.Main` wraps the whole run in try/catch ->
-    // `ExceptionForm.ShowDialog(ex.ToString())`. `catch_unwind` is the
-    // Rust equivalent for panics escaping the UI loop.
+    // `ExceptionForm.ShowDialog(ex.ToString())` then `return` — the
+    // process exits 0 (Program.cs:76-83). `catch_unwind` is the Rust
+    // equivalent for panics escaping the UI loop; `show_exception_dialog`
+    // runs its own event loop until the dialog closes (the C#
+    // `ShowDialog` block), so only the exit code changes here.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_ui(launch, pending)));
     match result {
         Ok(code) => code,
         Err(payload) => {
             let text = panic_text(&payload);
             ui::dialog_shell::show_exception_dialog(&text);
-            ExitCode::FAILURE
+            ExitCode::SUCCESS
         }
     }
 }
 
+thread_local! {
+    /// `file:line` of the most recent panic on this thread, captured by
+    /// the hook installed in `main` — `catch_unwind`'s payload carries
+    /// no location of its own.
+    static PANIC_LOCATION: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// `ex.ToString()` analogue: panic payload + location, matching the
-/// multi-line detail the C# ExceptionForm displays.
+/// multi-line detail the C# ExceptionForm displays. The location comes
+/// from the panic hook installed in `main` (the unwind payload itself
+/// has none).
 fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        format!("panic: {s}")
+    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
     } else if let Some(s) = payload.downcast_ref::<String>() {
-        format!("panic: {s}")
+        s.clone()
     } else {
-        "panic: <non-string payload>".to_string()
+        "<non-string payload>".to_string()
+    };
+    let location = PANIC_LOCATION.with(|c| c.borrow().clone());
+    match location {
+        Some(loc) => format!("panic: {msg}\nat {loc}"),
+        None => format!("panic: {msg}"),
     }
 }
 
@@ -365,7 +397,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // the autoplay decision needs the collection, so the
                 // exception dialog precedes TrialForm here.)
                 dialog_shell::show_exception_dialog(&format!("System.Exception: {e}"));
-                return ExitCode::FAILURE;
+                // C# `LoadFile` throws into `Program.Main`'s catch ->
+                // `ExceptionForm.ShowDialog` -> `return` -> exit 0.
+                return ExitCode::SUCCESS;
             }
         }
     }
@@ -1361,7 +1395,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             was_recording = recording;
 
             // Record strip (RecordForm): the pause caption follows
-            // `RecordStripState`.
+            // `RecordStripState`. Tooltips are rebuilt every tick while
+            // visible — C# constructs a fresh RecordForm per recording
+            // and reads the CURRENT hotkey chords, so a mid-session
+            // rebind (Tools -> Bind hotkeys) must refresh them.
             if want_record_strip {
                 let paused = recorder.record_state().paused;
                 if strip_paused != Some(paused) {
@@ -1370,6 +1407,12 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         strip.set_is_paused(paused);
                         strip.set_pause_text(recorder.record_state().pause_button_text().into());
                     }
+                }
+                let s = recorder.settings();
+                let (pause_tip, stop_tip) = ui::strips::record_button_tips(&s);
+                if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                    strip.set_pause_tip(pause_tip.into());
+                    strip.set_stop_tip(stop_tip.into());
                 }
             }
 
@@ -1400,13 +1443,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         // close has no hotkey suffix.
                         let s = recorder.settings();
                         strip.set_pause_tip(
-                            ui::strips::playback_pause_tip(
-                                state.paused,
-                                state.finished,
-                                state.text_is_play,
-                                &s,
-                            )
-                            .into(),
+                            ui::strips::playback_pause_tip(state.pause_text, &s).into(),
                         );
                         strip.set_stop_tip(ui::strips::playback_button_tips(&s).1.into());
                         strip.set_close_tip(ui::strips::PLAYBACK_CLOSE_TIP.into());

@@ -337,16 +337,55 @@ pub fn record_strip_origin(
 
 // ---------- Tooltips ("Stop (Ctrl+Q)" style, xplat RecordForm/PlaybackForm) --
 
+/// `tbtnPlayPause.Text` verb — C# mutates the button text with
+/// `Replace` calls (`PlaybackForm.cs:301,348,364`), so the reachable
+/// strings are `"Pause(<hk>)"`, `"Resume(<hk>)"` and `"Play(<hk>)"`.
+/// `"Play"` is absorbing (no `Replace` pattern matches it), but
+/// `"Resume"` is not: a stop-while-paused leaves `"Resume"`, and a
+/// later `ResumePlayback` flips it back to `"Pause"`. Only a fresh
+/// `PlaybackForm` (new `Replay()`) resets the text to `"Pause"`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PauseButtonText {
+    #[default]
+    Pause,
+    Resume,
+    Play,
+}
+
+impl PauseButtonText {
+    /// `Text.Replace("Pause", "Resume")` — `PausePlayback`.
+    fn pause_pressed(self) -> Self {
+        match self {
+            Self::Pause => Self::Resume,
+            other => other,
+        }
+    }
+
+    /// `Text.Replace("Resume", "Pause")` — `ResumePlayback`.
+    fn resume_pressed(self) -> Self {
+        match self {
+            Self::Resume => Self::Pause,
+            other => other,
+        }
+    }
+
+    /// `Text.Replace("Pause", "Play")` — `StopPlayback`. No-op on
+    /// `"Resume"` (stop-while-paused keeps `"Resume"`) and on `"Play"`.
+    fn stopped(self) -> Self {
+        match self {
+            Self::Pause => Self::Play,
+            other => other,
+        }
+    }
+}
+
 /// PlaybackForm tooltips: the C# `AutoToolTip` shows the button `Text`,
 /// which `PlaybackForm_Load` mutates to `"<verb>(<hotkey>)"` — NO space
-/// before the paren. The verb follows state: `"Pause"` while playing,
-/// `"Resume"` while paused, `"Play"` after StopPlayback's
-/// `Replace("Pause","Play")` — and STAYS `"Play"` forever after that,
-/// because no later code path writes `"Pause"` back into the text
-/// (`text_is_play` mirrors the sticky replace).
+/// before the paren. The verb IS the [`PauseButtonText`] state — C#
+/// never recomputes it from paused/finished flags.
 pub fn playback_button_tips(settings: &Settings) -> (String, String) {
     (
-        playback_pause_tip(false, false, false, settings),
+        playback_pause_tip(PauseButtonText::Pause, settings),
         format!(
             "Stop({})",
             hotkey_string(settings.abort_play_key, settings.abort_play_key_mod)
@@ -354,21 +393,13 @@ pub fn playback_button_tips(settings: &Settings) -> (String, String) {
     )
 }
 
-/// The play/pause button's tooltip for a given strip state — see
-/// [`playback_button_tips`]. `text_is_play` is
-/// [`PlaybackStripState::text_is_play`].
-pub fn playback_pause_tip(
-    paused: bool,
-    finished: bool,
-    text_is_play: bool,
-    settings: &Settings,
-) -> String {
-    let verb = if text_is_play || finished {
-        "Play"
-    } else if paused {
-        "Resume"
-    } else {
-        "Pause"
+/// The play/pause button's tooltip — `AutoToolTip` = button `Text`,
+/// verb tracked by [`PauseButtonText`].
+pub fn playback_pause_tip(pause_text: PauseButtonText, settings: &Settings) -> String {
+    let verb = match pause_text {
+        PauseButtonText::Pause => "Pause",
+        PauseButtonText::Resume => "Resume",
+        PauseButtonText::Play => "Play",
     };
     format!(
         "{verb}({})",
@@ -445,12 +476,8 @@ pub struct PlaybackStripState {
     /// click restarts playback (C# tbtnPlayPause_Click -> PauseResume ->
     /// Start). Cleared by `notify_started` / a fresh `StatusChanged`.
     pub finished: bool,
-    /// C# `StopPlayback` runs `Text.Replace("Pause","Play")` on the
-    /// button text ONCE; `StartPlayback`/`PausePlayback`/`ResumePlayback`
-    /// never write `"Pause"` back, so every later `Replace` is a no-op
-    /// and the AutoToolTip verb stays `"Play"` for the rest of the
-    /// form's life. Sticky once `Finished` fires.
-    pub text_is_play: bool,
+    /// `tbtnPlayPause.Text` verb state — see [`PauseButtonText`].
+    pub pause_text: PauseButtonText,
     /// tbtnPlayPause.Enabled.
     pub pause_enabled: bool,
     /// tbtnAbort.Enabled.
@@ -471,7 +498,7 @@ impl Default for PlaybackStripState {
             play_count: "-".to_string(),
             paused: false,
             finished: false,
-            text_is_play: false,
+            pause_text: PauseButtonText::Pause,
             pause_enabled: true,
             abort_enabled: true,
             exit_enabled: true,
@@ -493,9 +520,9 @@ impl PlaybackStripState {
         self.progress_value = 0;
         // C# creates a NEW PlaybackForm per Replay() — designer defaults
         // restore lblPlayCount="-" and tbtnPlayPause.Text="Pause", so the
-        // sticky Replace("Pause","Play") quirk does not survive sessions.
+        // sticky Replace quirk does not survive sessions.
         self.play_count = "-".to_string();
-        self.text_is_play = false;
+        self.pause_text = PauseButtonText::Pause;
         self.visible = !hide_play_wnd;
     }
 
@@ -530,6 +557,11 @@ impl PlaybackStripState {
             }
             PlaybackEvent::StatusChanged(status) => {
                 self.status_text = status.clone();
+                // A StatusChanged right after Finished is `StartPlayback`
+                // (strip-button restart on the SAME form) — C# does NOT
+                // run the Resume→Pause Replace there, so the text state
+                // must not move.
+                let was_finished = self.finished;
                 if self.finished {
                     // C# PauseResumePlayback -> StartPlayback resets the
                     // whole strip: progress bar, button enables and the
@@ -544,6 +576,15 @@ impl PlaybackStripState {
                 // finished "Play" state (C# NotifyStarted/PauseResume paths).
                 self.finished = false;
                 self.paused = env.is_paused;
+                // C# PausePlayback/ResumePlayback mutate tbtnPlayPause.Text
+                // via Replace — StatusChanged is the engine-side signal for
+                // both (pause() emits PauseStatus, resume() emits PlayStatus).
+                // `StartPlayback` (restart after finish) writes no text.
+                if env.is_paused {
+                    self.pause_text = self.pause_text.pause_pressed();
+                } else if !was_finished {
+                    self.pause_text = self.pause_text.resume_pressed();
+                }
                 // C# PausePlayback sets Visible = true, ResumePlayback sets
                 // Visible = !HidePlayWnd — StatusChanged is the engine-side
                 // signal for both (pause() emits PauseStatus, resume() emits
@@ -562,8 +603,10 @@ impl PlaybackStripState {
                 self.status_text = "Stopped.".to_string();
                 self.paused = false;
                 self.finished = true;
-                // C# Text.Replace("Pause","Play") — sticky, see field doc.
-                self.text_is_play = true;
+                // C# StopPlayback: Text.Replace("Pause","Play") — no-op
+                // when the text was "Resume" (stop while paused) or
+                // already "Play".
+                self.pause_text = self.pause_text.stopped();
                 self.exit_enabled = true;
                 self.visible = true;
             }
@@ -763,6 +806,101 @@ fn apply_strip_chrome_handle(_handle: &slint::WindowHandle) -> bool {
     // No portable chrome API on Linux (no taskbar concept; CSD
     // decorations are the window manager's). Documented in F4.
     false
+}
+
+// ---------- Window alpha (`Form.Opacity`) ----------
+
+/// `ImageOverlayForm.Opacity = 0.3` — uniform alpha over the whole
+/// native window so the desktop shows through the region picker.
+/// Retries like [`install_strip_chrome`] until the raw handle exists.
+/// Platforms without a uniform-alpha API keep the window opaque —
+/// the overlay slint paints the C# `BackColor` #ffffc0 fullscreen, so
+/// the fallback is an opaque pale-yellow sheet (documented
+/// divergence; only Linux hits it).
+pub fn install_window_alpha<T: slint::ComponentHandle + 'static>(form: &T, alpha: f32) {
+    let apply = std::rc::Rc::new(move |window: &slint::Window| {
+        apply_window_alpha_handle(&window.window_handle(), alpha)
+    });
+    schedule_alpha_attempt(
+        form.as_weak(),
+        apply,
+        std::rc::Rc::new(std::cell::Cell::new(0)),
+    );
+}
+
+fn schedule_alpha_attempt<T: slint::ComponentHandle + 'static>(
+    weak: slint::Weak<T>,
+    apply: std::rc::Rc<dyn Fn(&slint::Window) -> bool>,
+    attempts: std::rc::Rc<std::cell::Cell<u8>>,
+) {
+    slint::Timer::single_shot(CHROME_RETRY_DELAY, move || {
+        let applied = weak.upgrade().is_some_and(|form| apply(form.window()));
+        if applied {
+            return;
+        }
+        let n = attempts.get() + 1;
+        attempts.set(n);
+        if n < CHROME_MAX_ATTEMPTS {
+            schedule_alpha_attempt(weak, apply, attempts);
+        }
+    });
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn apply_window_alpha_handle(handle: &slint::WindowHandle, alpha: f32) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(rwh) = handle.window_handle() else {
+        return false;
+    };
+    match rwh.as_raw() {
+        #[cfg(windows)]
+        RawWindowHandle::Win32(win) => alpha_win32(win.hwnd.get() as *mut core::ffi::c_void, alpha),
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(appkit) => alpha_appkit(appkit.ns_view.as_ptr(), alpha),
+        _ => false,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn apply_window_alpha_handle(_handle: &slint::WindowHandle, _alpha: f32) -> bool {
+    // No portable uniform-alpha API on Linux.
+    false
+}
+
+/// Uniform alpha via `WS_EX_LAYERED` + `SetLayeredWindowAttributes
+/// (LWA_ALPHA)` — the `Form.Opacity` equivalent for the whole window.
+#[cfg(windows)]
+fn alpha_win32(hwnd: *mut core::ffi::c_void, alpha: f32) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA,
+        WS_EX_LAYERED,
+    };
+    let hwnd = hwnd as HWND;
+    unsafe {
+        let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (exstyle | WS_EX_LAYERED) as isize);
+        SetLayeredWindowAttributes(
+            hwnd,
+            0,
+            (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+            LWA_ALPHA,
+        ) != 0
+    }
+}
+
+/// `NSWindow.setAlphaValue` — `Form.Opacity` equivalent.
+#[cfg(target_os = "macos")]
+fn alpha_appkit(ns_view: *mut core::ffi::c_void, alpha: f32) -> bool {
+    use objc2_app_kit::NSView;
+    unsafe {
+        let view = &*(ns_view as *const NSView);
+        let Some(window) = view.window() else {
+            return false;
+        };
+        window.setAlphaValue(f64::from(alpha.clamp(0.0, 1.0)));
+    }
+    true
 }
 
 // ---------- Dialog modal chrome ----------
@@ -1652,9 +1790,9 @@ mod tests {
 
     #[test]
     fn playback_tip_verb_stays_play_after_first_finish() {
-        // C# StopPlayback's Text.Replace("Pause","Play") is sticky:
-        // StartPlayback/PausePlayback/ResumePlayback never write "Pause"
-        // back, so the tooltip verb remains "Play" for the form's life.
+        // C# StopPlayback's Text.Replace("Pause","Play") is absorbing:
+        // "Play(hk)" matches none of the later Replace patterns, so the
+        // tooltip verb remains "Play" for the form's life.
         let s = settings();
         let mut st = PlaybackStripState::default();
         let env = StripEnv {
@@ -1662,22 +1800,76 @@ mod tests {
             ..StripEnv::new(1)
         };
         st.apply_event(&PlaybackEvent::Finished { last_cmd_played: 0 }, &env);
-        assert!(st.text_is_play);
-        assert_eq!(
-            playback_pause_tip(st.paused, st.finished, st.text_is_play, &s),
-            "Play(Ctrl+P)"
+        assert_eq!(st.pause_text, PauseButtonText::Play);
+        assert_eq!(playback_pause_tip(st.pause_text, &s), "Play(Ctrl+P)");
+        // Pause/resume replaces are no-ops on "Play".
+        st.apply_event(
+            &PlaybackEvent::StatusChanged("Paused.".into()),
+            &StripEnv {
+                is_paused: true,
+                ..StripEnv::new(1)
+            },
         );
+        assert_eq!(st.pause_text, PauseButtonText::Play);
         // A genuinely NEW session (C# `new PlaybackForm()` per Replay)
-        // goes through notify_started and resets the sticky text — the
-        // paused tooltip now reads "Resume" like a fresh form would.
+        // goes through notify_started and resets the text — the paused
+        // tooltip now reads "Resume" like a fresh form would.
         st.notify_started("Playing...", false);
-        assert!(!st.text_is_play);
+        assert_eq!(st.pause_text, PauseButtonText::Pause);
         assert_eq!(st.play_count, "-");
-        st.paused = true;
-        assert_eq!(
-            playback_pause_tip(st.paused, st.finished, st.text_is_play, &s),
-            "Resume(Ctrl+P)"
+        st.apply_event(
+            &PlaybackEvent::StatusChanged("Paused.".into()),
+            &StripEnv {
+                is_paused: true,
+                ..StripEnv::new(1)
+            },
         );
+        assert_eq!(st.pause_text, PauseButtonText::Resume);
+        assert_eq!(playback_pause_tip(st.pause_text, &s), "Resume(Ctrl+P)");
+    }
+
+    #[test]
+    fn stop_while_paused_keeps_resume_text() {
+        // C# quirk: StopPlayback's Replace("Pause","Play") does NOT
+        // match "Resume(hk)", so stopping while paused leaves the
+        // tooltip at "Resume" — and a strip-button restart
+        // (StartPlayback writes no text) keeps it there.
+        let s = settings();
+        let mut st = PlaybackStripState::default();
+        st.apply_event(
+            &PlaybackEvent::StatusChanged("Paused.".into()),
+            &StripEnv {
+                is_paused: true,
+                ..StripEnv::new(1)
+            },
+        );
+        assert_eq!(st.pause_text, PauseButtonText::Resume);
+        st.apply_event(
+            &PlaybackEvent::Finished { last_cmd_played: 0 },
+            &StripEnv::new(1),
+        );
+        assert_eq!(st.pause_text, PauseButtonText::Resume);
+        assert_eq!(playback_pause_tip(st.pause_text, &s), "Resume(Ctrl+P)");
+        // Restart on the same form: StatusChanged after Finished is
+        // StartPlayback — no Replace runs, text stays "Resume".
+        st.apply_event(
+            &PlaybackEvent::StatusChanged("Playing...".into()),
+            &StripEnv::new(1),
+        );
+        assert_eq!(st.pause_text, PauseButtonText::Resume);
+        // A real ResumePlayback DOES flip it back to "Pause".
+        st.apply_event(
+            &PlaybackEvent::StatusChanged("Paused.".into()),
+            &StripEnv {
+                is_paused: true,
+                ..StripEnv::new(1)
+            },
+        );
+        st.apply_event(
+            &PlaybackEvent::StatusChanged("Playing...".into()),
+            &StripEnv::new(1),
+        );
+        assert_eq!(st.pause_text, PauseButtonText::Pause);
     }
 
     #[test]
@@ -1704,7 +1896,7 @@ mod tests {
             finished: true,
             visible: true,
             play_count: "3 of 5".to_string(),
-            text_is_play: true,
+            pause_text: PauseButtonText::Play,
             ..Default::default()
         };
         st.notify_started("Playing... Ctrl+Q to abort, Ctrl+P to pause", true);
@@ -1717,10 +1909,10 @@ mod tests {
         assert!(!st.paused && !st.finished);
         assert_eq!(st.progress_value, 0);
         assert!(!st.visible); // HidePlayWnd
-                              // New PlaybackForm per session: play count and sticky "Play" text
+                              // New PlaybackForm per session: play count and button text
                               // reset to designer defaults.
         assert_eq!(st.play_count, "-");
-        assert!(!st.text_is_play);
+        assert_eq!(st.pause_text, PauseButtonText::Pause);
     }
 
     #[test]
@@ -1753,6 +1945,7 @@ mod tests {
         assert_eq!(st.status_text, "Paused. Ctrl+P to resume, Ctrl+Q to abort");
         assert!(st.paused); // paused -> play icon via slint `paused` prop
         assert!(st.visible); // paused -> Visible = true
+        assert_eq!(st.pause_text, PauseButtonText::Resume);
 
         // Resume clears the icon state again (C# Image = _pauseImg).
         st.apply_event(
@@ -1760,6 +1953,7 @@ mod tests {
             &StripEnv::new(3),
         );
         assert!(!st.paused && !st.finished);
+        assert_eq!(st.pause_text, PauseButtonText::Pause);
     }
 
     #[test]
@@ -1778,6 +1972,7 @@ mod tests {
         assert!(st.exit_enabled);
         assert!(st.finished && !st.paused); // -> play icon
         assert!(st.visible);
+        assert_eq!(st.pause_text, PauseButtonText::Play);
         // C# StopPlayback never calls UpdatePlayCount — the label keeps
         // the last iteration's text ("-" here since none ran).
         assert_eq!(st.play_count, "-");

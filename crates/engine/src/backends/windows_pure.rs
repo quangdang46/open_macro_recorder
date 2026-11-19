@@ -96,14 +96,6 @@ pub fn hotkey_fs_modifiers(mods: HotkeyModifiers) -> u32 {
     mods.0 as u32
 }
 
-/// Wheel delta in WHEEL_DELTA (120) units from the signed high word of
-/// `MSLLHOOKSTRUCT.mouseData`. C# `(short)(mouseData >> 16) / 120` —
-/// truncation toward zero, so -1 for a -60 partial notch etc.
-pub fn wheel_delta_units(mouse_data: u32) -> i32 {
-    let high = (mouse_data >> 16) as u16 as i16 as i32;
-    high / 120
-}
-
 /// Strip a trailing ".exe" (case-insensitive), like the C# `EndsWith(".exe",
 /// OrdinalIgnoreCase)` + `Substring` in `ProcessExists`.
 pub fn strip_exe_suffix(name: &str) -> &str {
@@ -180,15 +172,6 @@ mod tests {
         assert_eq!(abs_coord_65535(-5000, 0, 100), 0);
         assert_eq!(abs_coord_65535(99999, 0, 100), 65535);
         assert_eq!(abs_coord_65535(10, 0, 1), 0);
-    }
-
-    #[test]
-    fn wheel_delta_units_signed() {
-        assert_eq!(wheel_delta_units(120 << 16), 1);
-        assert_eq!(wheel_delta_units((-120i32 as u32) << 16), -1);
-        assert_eq!(wheel_delta_units(0), 0);
-        // C# truncates toward zero: 60/120 == 0, -60/120 == 0.
-        assert_eq!(wheel_delta_units(60 << 16), 0);
     }
 
     #[test]

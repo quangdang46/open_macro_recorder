@@ -24,9 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
     PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK,
     KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_QUIT,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
 };
 
 use crate::backends::windows_pure as pure;
@@ -439,68 +438,6 @@ impl RecordedInput {
         match self {
             Self::Key { vk, .. } => Some(*vk),
             _ => None,
-        }
-    }
-
-    /// C# `MouseProc` message mapping: known button/move messages map to a
-    /// `MouseEventCodes`; wheel messages yield `Wheel`/`HorizontalWheel`;
-    /// every other message is `Some(MouseEventCodes)` only when it fits the
-    /// enum — the C# records the raw int verbatim, which we surface via
-    /// [`RecordedInput::Mouse::msg`] for the recorder to interpret.
-    pub fn mouse_event_code(&self) -> Option<MouseEventCodes> {
-        let Self::Mouse {
-            msg, mouse_data, ..
-        } = self
-        else {
-            return None;
-        };
-        Some(match *msg {
-            WM_LBUTTONDOWN => MouseEventCodes::LeftButtonDown,
-            WM_LBUTTONUP => MouseEventCodes::LeftButtonUp,
-            WM_RBUTTONDOWN => MouseEventCodes::RightButtonDown,
-            WM_RBUTTONUP => MouseEventCodes::RightButtonUp,
-            WM_MBUTTONDOWN => MouseEventCodes::MiddleButtonDown,
-            WM_MBUTTONUP => MouseEventCodes::MiddleButtonUp,
-            WM_MOUSEMOVE => MouseEventCodes::Move,
-            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                if pure::wheel_delta_units(*mouse_data) == 0 {
-                    // C# skips zero-delta wheel messages entirely.
-                    return None;
-                }
-                if *msg == WM_MOUSEWHEEL {
-                    MouseEventCodes::Wheel
-                } else {
-                    MouseEventCodes::HorizontalWheel
-                }
-            }
-            _ => return None,
-        })
-    }
-
-    /// Wheel delta in WHEEL_DELTA units for wheel messages (0 otherwise),
-    /// matching `(short)(mouseData >> 16) / 120`.
-    pub fn mouse_wheel_delta(&self) -> i32 {
-        match self {
-            Self::Mouse {
-                msg: WM_MOUSEWHEEL | WM_MOUSEHWHEEL,
-                mouse_data,
-                ..
-            } => pure::wheel_delta_units(*mouse_data),
-            _ => 0,
-        }
-    }
-
-    /// Raw signed wheel delta (the high word of `mouseData`, i.e. counts of
-    /// 1/120 notch — 120 per notch) for wheel messages; 0 otherwise. This is
-    /// the `raw_delta` `WheelScroll` expects before unit normalization.
-    pub fn mouse_wheel_raw_delta(&self) -> i32 {
-        match self {
-            Self::Mouse {
-                msg: WM_MOUSEWHEEL | WM_MOUSEHWHEEL,
-                mouse_data,
-                ..
-            } => (*mouse_data >> 16) as u16 as i16 as i32,
-            _ => 0,
         }
     }
 }

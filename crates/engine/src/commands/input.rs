@@ -65,10 +65,7 @@ fn format_local_now(format: &str) -> String {
 /// yyyy h:mm:ss tt" (`U` formats the UTC-converted value), `s`/`u`/`r`/`o`
 /// are the invariant aliases. Returns `None` for chars that are not
 /// standard specifiers so the caller falls back to custom parsing.
-fn dotnet_standard_format<Tz>(
-    c: char,
-    now: &chrono::DateTime<Tz>,
-) -> Option<String>
+fn dotnet_standard_format<Tz>(c: char, now: &chrono::DateTime<Tz>) -> Option<String>
 where
     Tz: chrono::TimeZone,
     Tz::Offset: std::fmt::Display,

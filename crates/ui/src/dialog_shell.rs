@@ -1824,6 +1824,7 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
 /// `WelcomeForm_FormClosed` tail shared by the Close button, Esc and the
 /// window chrome: persist `DisableStartupScreen`, hide, sync, refresh.
 fn finish_welcome(ctx: &ShellCtx, form: &WelcomeForm) {
+    release_welcome_modality(ctx, form);
     let draft = dialogs_misc::welcome_draft_from_form(form);
     {
         let mut state = ctx.state.borrow_mut();
@@ -1876,6 +1877,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
             if let Some(f) = weak.upgrade() {
                 commit_disable(&ctx2, &f);
                 set_welcome_open(false);
+                release_welcome_modality(&ctx2, &f);
                 let _ = f.hide();
             }
             handle_menu_outcome(
@@ -1892,6 +1894,7 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
             if let Some(f) = weak.upgrade() {
                 commit_disable(&ctx2, &f);
                 set_welcome_open(false);
+                release_welcome_modality(&ctx2, &f);
                 let _ = f.hide();
             }
             let path = path.to_string();
@@ -1936,6 +1939,152 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
     if let Err(e) = shown {
         set_welcome_open(false);
         eprintln!("openrecorder: cannot show welcome dialog: {e}");
+    } else {
+        // `ShowDialog(this)` owner-disable — see [`install_welcome_modality`].
+        install_welcome_modality(ctx, &form);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WelcomeForm modality (ShowDialog owner-disable)
+// ---------------------------------------------------------------------------
+
+/// `WelcomeForm.ShowDialog(this)` disables the OWNER window while the
+/// dialog is up — Slint has no modal windows, so the owner is disabled
+/// at the OS level instead: an `NSWindow` sheet on macOS (AppKit blocks
+/// all input to the parent and dims it — the same owner-modal
+/// semantics) and `EnableWindow(FALSE)` on Windows. Other platforms
+/// keep the documented modeless gap (strips.rs F4).
+fn install_welcome_modality(ctx: &ShellCtx, form: &WelcomeForm) {
+    schedule_welcome_modality(ctx.clone(), form.as_weak(), 0);
+}
+
+/// Undo [`install_welcome_modality`] — every Welcome close path calls
+/// this BEFORE hiding the dialog so the OS-level attach can be undone
+/// while both windows still exist.
+fn release_welcome_modality(ctx: &ShellCtx, form: &WelcomeForm) {
+    #[cfg(target_os = "macos")]
+    detach_welcome_sheet(ctx, form);
+    #[cfg(windows)]
+    {
+        let _ = form;
+        set_main_window_enabled(ctx, true);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (ctx, form);
+    }
+}
+
+/// Retry loop for [`install_welcome_modality`]: the native window
+/// handles only exist after the event loop has realised both windows
+/// (the gate runs before `window.run()`), so poll like
+/// [`center_dialog_retry`]. Stops when the apply succeeds, the form is
+/// gone, or attempts run out — the modal-level chrome raise remains as
+/// the fallback approximation.
+fn schedule_welcome_modality(ctx: ShellCtx, weak: slint::Weak<WelcomeForm>, attempt: u8) {
+    const MAX_ATTEMPTS: u8 = 60;
+    const RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+    let Some(form) = weak.upgrade() else {
+        return;
+    };
+    if try_apply_welcome_modality(&ctx, &form) || attempt + 1 >= MAX_ATTEMPTS {
+        return;
+    }
+    slint::Timer::single_shot(RETRY, move || {
+        schedule_welcome_modality(ctx, weak, attempt + 1);
+    });
+}
+
+/// One modality attempt; `true` = applied (or nothing to do), `false` =
+/// native handles not realised yet — keep retrying.
+#[cfg(target_os = "macos")]
+fn try_apply_welcome_modality(ctx: &ShellCtx, form: &WelcomeForm) -> bool {
+    let (Some(sheet), Some(parent)) = (
+        component_ns_window(form),
+        ctx.window.upgrade().and_then(|w| component_ns_window(&w)),
+    ) else {
+        return false;
+    };
+    // `beginSheet:` reparents the dialog under the owner — input to
+    // the parent is blocked until `endSheet:`/order-out.
+    parent.beginSheet_completionHandler(&sheet, None);
+    true
+}
+
+#[cfg(windows)]
+fn try_apply_welcome_modality(ctx: &ShellCtx, _form: &WelcomeForm) -> bool {
+    set_main_window_enabled(ctx, false);
+    // `EnableWindow` is only meaningful once the HWND exists; report
+    // whether it resolved so the retry loop stops appropriately.
+    main_window_hwnd(ctx).is_some()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn try_apply_welcome_modality(_ctx: &ShellCtx, _form: &WelcomeForm) -> bool {
+    // No portable owner-disable on Linux/X11 — documented gap.
+    true
+}
+
+/// Resolve a component's realised `NSWindow` (raw-window-handle gives
+/// the `NSView*`; `-[NSView window]` walks up to its window).
+#[cfg(target_os = "macos")]
+fn component_ns_window<T: ComponentHandle>(
+    form: &T,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    use objc2_app_kit::NSView;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = form.window().window_handle();
+    let rwh = handle.window_handle().ok()?;
+    let RawWindowHandle::AppKit(appkit) = rwh.as_raw() else {
+        return None;
+    };
+    // SAFETY: `ns_view` is the live NSView of a realised window; the
+    // returned `Retained` keeps the NSWindow alive for the caller.
+    unsafe {
+        let view = &*(appkit.ns_view.as_ptr() as *const NSView);
+        view.window()
+    }
+}
+
+/// `endSheet:` the Welcome dialog off the owner — guarded by `isSheet`
+/// so a never-attached (or already-detached) window is a no-op.
+#[cfg(target_os = "macos")]
+fn detach_welcome_sheet(ctx: &ShellCtx, form: &WelcomeForm) {
+    let (Some(sheet), Some(parent)) = (
+        component_ns_window(form),
+        ctx.window.upgrade().and_then(|w| component_ns_window(&w)),
+    ) else {
+        return;
+    };
+    if sheet.isSheet() {
+        parent.endSheet(&sheet);
+    }
+}
+
+#[cfg(windows)]
+fn main_window_hwnd(ctx: &ShellCtx) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let win = ctx.window.upgrade()?;
+    let handle = win.window().window_handle();
+    let rwh = handle.window_handle().ok()?;
+    let RawWindowHandle::Win32(w) = rwh.as_raw() else {
+        return None;
+    };
+    Some(w.hwnd.get())
+}
+
+/// `EnableWindow` on the owner HWND — the Win32 equivalent of the
+/// C# `ShowDialog` owner-disable. No-op until the HWND is realised.
+#[cfg(windows)]
+fn set_main_window_enabled(ctx: &ShellCtx, enabled: bool) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    let Some(hwnd) = main_window_hwnd(ctx) else {
+        return;
+    };
+    unsafe {
+        EnableWindow(hwnd as HWND, enabled as i32);
     }
 }
 
@@ -2704,13 +2853,19 @@ fn restart_elevated(arguments: Option<&str>) {
     #[cfg(windows)]
     {
         let args = arguments.unwrap_or("");
+        // C# `ProcessStartInfo.Arguments` hands the string to
+        // `CreateProcess` verbatim; the PowerShell relay wraps both
+        // paths in single quotes, where a literal `'` must be doubled
+        // (`''`) or the quote terminates the string early and the
+        // relaunch breaks on paths like `C:\it's\macro.mcr`.
+        let ps_quote = |s: &str| s.replace('\'', "''");
+        let exe = ps_quote(&exe.display().to_string());
         let command = if args.is_empty() {
-            format!("Start-Process -FilePath '{}' -Verb RunAs", exe.display())
+            format!("Start-Process -FilePath '{exe}' -Verb RunAs")
         } else {
             format!(
-                "Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs",
-                exe.display(),
-                args
+                "Start-Process -FilePath '{exe}' -ArgumentList '{}' -Verb RunAs",
+                ps_quote(args)
             )
         };
         let _ = std::process::Command::new("powershell")

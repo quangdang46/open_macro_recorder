@@ -51,6 +51,7 @@ use std::cell::RefCell;
 use std::io::Cursor;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use openrecorder_engine::commands::misc::{FindImageCommand, FindPixelCommand};
 use openrecorder_engine::commands_if::{IfImageCommand, IfPixelColorCommand, IfPixelFoundCommand};
@@ -1170,6 +1171,13 @@ fn open_color_picker(
     }
     let picker = ColorPickerForm::new()?;
     picker.set_chrome_dark(crate::strips::chrome_dark());
+    // `SelectorUtils.ShowColorPickerForm` / `EditIfPixelForm.
+    // btnCaptureColor_Click` return `RgbColor` (plus X/Y on the IF form)
+    // UNCONDITIONALLY — the auto-properties stay 0 when F2 never
+    // confirmed, so every close path writes the pick back. `on_pick`
+    // therefore also fires with the all-zero default on `closed`,
+    // replicating the C# cancel-clobbers-fields bug.
+    let on_pick = Rc::new(on_pick);
     {
         let weak = picker.as_weak();
         let host = host.clone();
@@ -1184,6 +1192,7 @@ fn open_color_picker(
         let host = host.clone();
         let set_main_hidden = set_main_hidden.clone();
         let set_dialog_hidden = set_dialog_hidden.clone();
+        let on_pick = on_pick.clone();
         picker.on_confirm(move || {
             let Some(f) = weak.upgrade() else {
                 return;
@@ -1205,6 +1214,7 @@ fn open_color_picker(
         let weak = picker.as_weak();
         let set_main_hidden = set_main_hidden.clone();
         let set_dialog_hidden = set_dialog_hidden.clone();
+        let on_pick = on_pick.clone();
         picker.on_closed(move || {
             if let Some(set) = &set_main_hidden {
                 set(false);
@@ -1215,6 +1225,25 @@ fn open_color_picker(
             if let Some(f) = weak.upgrade() {
                 let _ = f.hide();
             }
+            // No F2 confirm — X/Y/RgbColor are still their 0 defaults,
+            // so the caller writes "000000"/black (and "0"/"0" coords
+            // on EditIfPixelForm) exactly like the C#.
+            on_pick(CursorPixel {
+                x: 0,
+                y: 0,
+                color: 0,
+            });
+        });
+    }
+    {
+        // Native window close (traffic-light X / WM_CLOSE / Cmd+W) —
+        // route through the same cancel path as the caption X.
+        let weak = picker.as_weak();
+        picker.window().on_close_requested(move || {
+            if let Some(f) = weak.upgrade() {
+                f.invoke_closed();
+            }
+            slint::CloseRequestResponse::HideWindow
         });
     }
     {
@@ -1259,6 +1288,66 @@ fn open_color_picker(
     shown
 }
 
+/// How long [`finish_overlay_selection`] waits after hiding the overlay
+/// before running the capture — lets the window-server hide land so the
+/// screenshot can't see the overlay (the C# `Application.DoEvents` pump
+/// that follows `ShowDialog`'s return).
+const OVERLAY_SETTLE: Duration = Duration::from_millis(100);
+
+/// Deferred tail of an overlay selection. C# `ImageOverlayForm.MouseUp`
+/// calls `Close()` and `ShowDialog` only returns once the window is
+/// gone; `SelectorUtils.CaptureImage`/`CaptureRectangle` then
+/// screenshots with the parent still hidden and re-shows it
+/// (`parent.Show()`/`ShowMacroRecorder`) only afterwards. The
+/// `single_shot` gives the hide a window-server round-trip before
+/// `on_region` runs the capture path.
+fn finish_overlay_selection(
+    rect: Rect,
+    on_region: Rc<dyn Fn(Rect)>,
+    set_main_hidden: Option<Rc<dyn Fn(bool)>>,
+    set_dialog_hidden: Option<Rc<dyn Fn(bool)>>,
+) {
+    slint::Timer::single_shot(OVERLAY_SETTLE, move || {
+        on_region(rect);
+        if let Some(set) = &set_main_hidden {
+            set(false);
+        }
+        if let Some(set) = &set_dialog_hidden {
+            set(false);
+        }
+    });
+}
+
+/// Pin the overlay window to the screen origin — C#
+/// `WindowState=Maximized` covers the whole primary display, and the
+/// rubber-band coords are window-relative, so the window MUST start at
+/// (0,0) for them to equal screen coords. `Window::set_position` before
+/// the winit window exists is dropped (the OS centres the window
+/// instead — same constraint the strip origins in `main.rs` work
+/// around), so (0,0) is re-applied on a short retry chain. Idempotent:
+/// the overlay has no move affordance, so re-pinning can't fight the
+/// user.
+fn overlay_pin_to_origin(overlay: &ImageOverlayForm) {
+    overlay
+        .window()
+        .set_position(slint::PhysicalPosition::new(0, 0));
+    overlay_pin_to_origin_retry(overlay.as_weak(), 0);
+}
+
+fn overlay_pin_to_origin_retry(weak: slint::Weak<ImageOverlayForm>, attempt: u8) {
+    const MAX_ATTEMPTS: u8 = 20;
+    const RETRY: Duration = Duration::from_millis(50);
+    if attempt >= MAX_ATTEMPTS {
+        return;
+    }
+    slint::Timer::single_shot(RETRY, move || {
+        if let Some(f) = weak.upgrade() {
+            f.window().set_position(slint::PhysicalPosition::new(0, 0));
+            overlay_pin_to_origin_retry(weak, attempt + 1);
+        }
+    });
+}
+
 /// `SelectorUtils.CaptureRectangle`/`CaptureImage` — ImageOverlayForm
 /// fullscreen region select. `on_region` fires once with the drag rect;
 /// Escape reports `Rect::EMPTY` exactly like the C# `SelectedRectangle`
@@ -1280,40 +1369,45 @@ fn open_region_overlay(
     }
     let overlay = ImageOverlayForm::new()?;
     overlay_set_screen(&overlay, &**host);
-    let on_region = Rc::new(on_region);
+    let on_region: Rc<dyn Fn(Rect)> = Rc::new(on_region);
     {
         let weak = overlay.as_weak();
         let on_region = on_region.clone();
         let set_main_hidden = set_main_hidden.clone();
         let set_dialog_hidden = set_dialog_hidden.clone();
         overlay.on_region_selected(move |x, y, w, h| {
-            if let Some(set) = &set_main_hidden {
-                set(false);
-            }
-            if let Some(set) = &set_dialog_hidden {
-                set(false);
-            }
+            let rect = overlay_rect(x, y, w, h);
+            // C# `MouseUp` -> `Close()`: the overlay is gone BEFORE
+            // `ShowDialog` returns and the capture runs — hide first so
+            // the screenshot can't see it, then defer the capture tail.
             if let Some(f) = weak.upgrade() {
-                on_region(overlay_rect(x, y, w, h));
                 let _ = f.hide();
             }
+            finish_overlay_selection(
+                rect,
+                on_region.clone(),
+                set_main_hidden.clone(),
+                set_dialog_hidden.clone(),
+            );
         });
     }
     {
         let weak = overlay.as_weak();
+        let on_region = on_region.clone();
         let set_main_hidden = set_main_hidden.clone();
         let set_dialog_hidden = set_dialog_hidden.clone();
         overlay.on_cancelled(move || {
-            if let Some(set) = &set_main_hidden {
-                set(false);
-            }
-            if let Some(set) = &set_dialog_hidden {
-                set(false);
-            }
+            // Same close ordering as the selection path — C# Escape
+            // runs `Close()` and `ShowDialog` returns `(0,0,0,0)`.
             if let Some(f) = weak.upgrade() {
-                on_region(Rect::EMPTY);
                 let _ = f.hide();
             }
+            finish_overlay_selection(
+                Rect::EMPTY,
+                on_region.clone(),
+                set_main_hidden.clone(),
+                set_dialog_hidden.clone(),
+            );
         });
     }
     if let Err(e) = overlay.show() {
@@ -1325,9 +1419,15 @@ fn open_region_overlay(
         }
         return Err(e);
     }
+    // C# `WindowState=Maximized` — pin the window to the origin so
+    // window-relative mouse coords equal screen coords.
+    overlay_pin_to_origin(&overlay);
     // C# `ImageOverlayForm` is `ShowDialog` — modal raise while keeping
     // its borderless fullscreen look and taskbar entry.
     crate::strips::install_raised_dialog_chrome(&overlay);
+    // C# `Opacity = 0.3` — uniform window alpha so the desktop shows
+    // through (slint paints the opaque #ffffc0 BackColor).
+    crate::strips::install_window_alpha(&overlay, 0.3);
     Ok(())
 }
 

@@ -1084,21 +1084,11 @@ impl AppState {
                     self.collection.insert_at(at + offset, cmd);
                 }
                 self.dirty = true;
-                // `BulkAddCommands` re-adds the SAME ListViewItem objects —
-                // the deleted rows were the selection, so they return
-                // selected; a surviving focus shifts past the insert.
-                if n > 0 {
-                    if let Some(c) = self.current {
-                        if c >= at {
-                            self.current = Some(c + n);
-                        }
-                    }
-                    self.selection = (at..at + n).collect();
-                    self.selection_anchor = Some(at);
-                    if self.current.is_none() {
-                        self.current = Some(at);
-                    }
-                }
+                // `BulkAddCommands` builds fresh `ListViewItem`s for the
+                // restored rows — they are NOT selected — while surviving
+                // selection/focus at or past the insert point shift by
+                // the inserted count.
+                self.remap_after_insert(at, n);
                 // `BulkAddCommands` -> `EnsureVisible(index)` when the
                 // insert point isn't the last row (MainForm.cs:790).
                 if at < self.collection.len().saturating_sub(1) {
@@ -3087,18 +3077,23 @@ mod tests {
 
     #[test]
     fn undo_delete_restores_selection_on_readded_rows() {
-        // C# `BulkAddCommands` re-adds the SAME ListViewItem objects —
-        // the deleted (selected) rows return selected.
+        // C# `BulkAddCommands` builds FRESH ListViewItems for restored
+        // rows — they are not selected. Only surviving selection/focus
+        // indices shift past the insert point.
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
         state.set_selection(&[0, 2]);
         state.delete_selected(false);
         assert!(state.selection().is_empty());
+        // A selection made after the delete survives the undo: the
+        // survivor (old row 1, now index 0) shifts past the 2 restored
+        // rows back to index 2; restored rows 0,1 stay unselected.
+        state.set_selection(&[0]);
         assert!(state.undo());
-        // Restored items reinsert contiguously at sel[0]=0 -> rows 0,1.
-        assert_eq!(state.selection(), &[0, 1]);
-        // Redo re-deletes: the restored selection drops with the rows.
+        assert_eq!(state.selection(), &[2]);
+        // Redo re-deletes: the restored rows drop out and the surviving
+        // selection shifts back to index 0.
         assert!(state.redo());
-        assert!(state.selection().is_empty());
+        assert_eq!(state.selection(), &[0]);
     }
 
     #[test]

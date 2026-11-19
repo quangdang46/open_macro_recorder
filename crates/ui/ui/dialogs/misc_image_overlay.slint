@@ -1,8 +1,10 @@
-// ImageOverlayForm — port of EditForms/ImageOverlayForm.cs: a fullscreen,
-// near-transparent yellow overlay for rubber-band region selection.
-// WinForms uses Form.Opacity=0.3 + TransparencyKey; Slint cannot do real
-// window transparency, so we render a translucent pale-yellow rectangle
-// (divergence noted). Escape cancels; releasing the drag reports the rect.
+// ImageOverlayForm — port of EditForms/ImageOverlayForm.cs: a fullscreen
+// pale-yellow overlay for rubber-band region selection.
+// WinForms uses Form.Opacity=0.3 over BackColor #ffffc0; Rust applies
+// the same 0.3 as uniform WINDOW alpha (strips::install_window_alpha),
+// so the slint paints the opaque BackColor and lets the OS fade it.
+// On platforms without window alpha the sheet stays opaque (documented).
+// Escape cancels; releasing the drag reports the rect.
 
 export component ImageOverlayForm inherits Window {
     // C# FormBorderStyle=None — chromeless fullscreen overlay.
@@ -14,7 +16,10 @@ export component ImageOverlayForm inherits Window {
     height: root.screen-height;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
-    background: #f0f0f0;
+    // C# `BackColor = Color.FromArgb(255, 255, 192)` — the whole client
+    // is pale yellow; Form.Opacity=0.3 (window alpha) fades it over
+    // the desktop.
+    background: #ffffc0;
     // C# `Text = "EditFindImageOverlayForm"` (verbatim, sic).
     title: "EditFindImageOverlayForm";
 
@@ -32,19 +37,11 @@ export component ImageOverlayForm inherits Window {
     // so SelectedRectangle stays (0,0,0,0) — not a rect at the click.
     in-out property <bool> moved: false;
 
-    // #ffffc0 @ 0.3 opacity over the window background.
-    Rectangle {
-        width: 100%;
-        height: 100%;
-        background: #ffffc0;
-        opacity: 0.3;
-    }
-
     // lblTitle — 36pt bold MS Sans Serif (36pt = 48px @96dpi),
     // centered horizontally, mid-height (ImageOverlayForm_Resize
     // recenters it). C# hides it on MouseDown (Visible=false +
     // Invalidate). Form.Opacity=0.3 fades the whole window, label
-    // included — the text gets the same 0.3.
+    // included — the window alpha applies the same 0.3.
     Text {
         visible: !root.dragging;
         x: 0px;
@@ -52,7 +49,6 @@ export component ImageOverlayForm inherits Window {
         width: 100%;
         text: "Select a region with your mouse";
         color: #000000;
-        opacity: 0.3;
         font-size: 48px;
         font-weight: 700;
         horizontal-alignment: center;

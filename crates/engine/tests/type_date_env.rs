@@ -178,7 +178,9 @@ fn type_date_single_char_standard_formats() {
         // "r" -> RFC1123 "ddd, dd MMM yyyy HH:mm:ss GMT".
         ("r", |s| s.ends_with(" GMT") && s.contains(',')),
         // "u" -> universal sortable "yyyy-MM-dd HH:mm:ssZ".
-        ("u", |s| s.len() == 20 && s.ends_with('Z') && s.as_bytes()[10] == b' '),
+        ("u", |s| {
+            s.len() == 20 && s.ends_with('Z') && s.as_bytes()[10] == b' '
+        }),
     ];
     for (format, check) in cases {
         let mut cmd = TypeDateCommand {
