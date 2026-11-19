@@ -1854,10 +1854,14 @@ fn apply_startup_geometry(
 /// centre), `working` is `Screen.WorkingArea` (clamp) — the C# uses
 /// different rectangles for each (`Settings.cs:121,138,673-674`).
 fn csharp_window_origin(stored: i32, bounds: i32, working: i32, default_size: i32) -> i32 {
-    let raw = if stored >= 0 {
-        stored
-    } else {
+    // JSON `-1` is the unset sentinel standing in for the registry
+    // `GetValue` default `(bounds - default_size) / 2`. Every other
+    // stored value — including negatives other than -1 — goes through
+    // the C# getter verbatim: in-range wins, else 0 (`Settings.cs:117-149`).
+    let raw = if stored == -1 {
         (bounds - default_size) / 2
+    } else {
+        stored
     };
     if raw >= 0 && raw <= working - 50 {
         raw
