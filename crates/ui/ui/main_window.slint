@@ -1097,8 +1097,7 @@ export component MainWindow inherits Window {
                         // context menu) the list's Enter/Backspace/
                         // Escape/arrows bindings stand down — WinForms
                         // menus are modal-ish while open.
-                        menu-modal: root.menu-open-index >= 0 || root.menu-kb
-                            || root.context-menu-visible;
+                        menu-modal: root.menu-owns-keys;
                         selection-changed(i, c, s) => {
                             root.command-selection-changed(i, c, s);
                         }
@@ -1106,25 +1105,25 @@ export component MainWindow inherits Window {
                             root.command-focus-changed(i);
                         }
                         activate(i) => {
-                            // An open context menu is modal-ish in WinForms —
+                            // An open menu/popup is modal-ish in WinForms —
                             // don't let Enter/double-click fire through it.
-                            if (!root.context-menu-visible) { root.command-activate(i); }
+                            if (!root.menu-owns-keys) { root.command-activate(i); }
                         }
                         delete-request() => {
-                            if (!root.context-menu-visible) { root.command-delete-request(); }
+                            if (!root.menu-owns-keys) { root.command-delete-request(); }
                         }
                         drag-drop(row, after) => {
-                            if (!root.context-menu-visible) {
+                            if (!root.menu-owns-keys) {
                                 root.command-drag-drop(row, after);
                             }
                         }
                         navigate-request(k, m, p) => {
-                            if (!root.context-menu-visible) {
+                            if (!root.menu-owns-keys) {
                                 root.command-navigate-request(k, m, p);
                             }
                         }
                         type-ahead(t) => {
-                            if (!root.context-menu-visible) {
+                            if (!root.menu-owns-keys) {
                                 return root.command-type-ahead(t);
                             }
                             false

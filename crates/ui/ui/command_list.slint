@@ -717,7 +717,7 @@ export component CommandList inherits Rectangle {
         // accepts only ASCII-graphic text, so named keys fall through
         // to the KeyBindings above/below.
         key-pressed(event) => {
-            if (!event.modifiers.control && !event.modifiers.alt
+            if (!root.menu-modal && !event.modifiers.control && !event.modifiers.alt
                 && !event.modifiers.meta && root.type-ahead(event.text)) {
                 return accept;
             }
