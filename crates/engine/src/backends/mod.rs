@@ -45,10 +45,13 @@ pub fn create_host() -> Box<dyn PlatformHost> {
     Box::new(MacosHost::new())
 }
 
-/// Factory for the platform backend on OSes without a backend yet.
+/// Factory for OSes without a real backend (Linux et al.) — the
+/// original never shipped there, so any behavior is a port extension;
+/// `HeadlessHost` keeps the UI alive with no-op OS services instead of
+/// aborting at startup.
 #[cfg(all(not(target_os = "macos"), not(windows)))]
 pub fn create_host() -> Box<dyn PlatformHost> {
-    unimplemented!("{} backend not yet implemented", std::env::consts::OS)
+    Box::new(HeadlessHost::new())
 }
 
 /// Factory for the platform backend used by the recorder UI and `--play`.
