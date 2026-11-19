@@ -49,7 +49,7 @@ use crate::{
 };
 
 // ===========================================================================
-// SettingsForm (499x377) — four tabs, ~30 controls -> `Settings` (36 fields)
+// SettingsForm (499x377) — four tabs, ~30 controls -> `Settings` (37 fields)
 // ===========================================================================
 
 /// One `(vk, modifiers)` hotkey chord — the `HotkeyControl` state pair.
@@ -92,7 +92,7 @@ pub const MAX_NUMBER_OF_PLAYBACKS: i32 = 99999;
 /// Verbatim `lnkSmartRec_LinkClicked` MessageBox text.
 pub const SMART_REC_INFO_TEXT: &str = "By default Macro Recorder records mouse actions in absolute\r\ncoordinates (i.e. coordinates relative to the top left corner of the screen).\r\n\r\nCheck this option and Macro Recorder will\r\nattempt to record window-relative coordinates when necessary.\r\n\r\nE.g. - when you perform actions with your desktop or taskbar,\r\nMacro Recorder will record absolute screen coordinates. But as soon\r\nas you switch to a specific window, Macro Recorder will start\r\nrecording your actions in window-relative coordinates.\r\nSee the manual for more info.";
 
-/// The 24 in-out properties of `misc_settings.slint` as plain Rust state —
+/// The in-out properties of `misc_settings.slint` as plain Rust state —
 /// the editable half of `SettingsForm`. Window-geometry fields are NOT
 /// part of the dialog (C# doesn't edit them either).
 #[derive(Debug, Clone, PartialEq)]

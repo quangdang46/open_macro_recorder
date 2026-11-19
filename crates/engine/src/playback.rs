@@ -376,8 +376,11 @@ impl Shared {
             }
         };
         debug_assert!(cmd_len > 0);
-        // Guard against a second worker while one is alive (see module docs).
-        if this.worker_alive() {
+        // Guard against a second worker while one is alive (see module
+        // docs). `worker_done` covers the pause-teardown window where
+        // `is_finished()` hasn't flipped yet — a restart landing there
+        // must not be vetoed by the dying worker.
+        if !this.worker_done.load(Ordering::SeqCst) && this.worker_alive() {
             return;
         }
 
@@ -473,9 +476,11 @@ impl Shared {
         self.quiet(|| self.host.send_key(0xA0, KeyboardEventType::KeyUp)); // LSHIFT
         self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
 
-        // If the worker already exited (e.g. paused when Stop was called),
-        // nobody will run Finish() — do it here so Finished still fires.
-        if !self.worker_alive() {
+        // If the worker already exited (e.g. paused when Stop was
+        // called — including the pause-teardown window where
+        // `is_finished()` hasn't flipped), nobody will run Finish() —
+        // do it here so Finished still fires.
+        if self.worker_done.load(Ordering::SeqCst) || !self.worker_alive() {
             self.finish();
         }
     }
@@ -706,6 +711,11 @@ impl Shared {
 }
 
 fn spawn_worker(this: &Arc<Shared>) {
+    // Clear `worker_done` BEFORE spawning: a pause hotkey landing in
+    // the gap could otherwise let the new worker's pause-exit path
+    // store `true` and have this `store(false)` clobber it, leaving
+    // `worker_done == false` on a dead worker.
+    this.worker_done.store(false, Ordering::SeqCst);
     let spawned = std::thread::Builder::new()
         .name("openrecorder-playback".into())
         .spawn({
@@ -714,7 +724,6 @@ fn spawn_worker(this: &Arc<Shared>) {
         });
     match spawned {
         Ok(handle) => {
-            this.worker_done.store(false, Ordering::SeqCst);
             *this.worker_lock() = Some(handle);
         }
         Err(_) => {

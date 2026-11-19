@@ -3,9 +3,11 @@ use serde::{Deserialize, Serialize};
 use crate::primitives::HotkeyModifiers;
 
 /// Port of the `Settings` static class field set (Settings.cs) — all 37
-/// values with the original defaults, including the preserved typos in the
-/// JSON names (`StandartToolbar`, `HideRecordingConfimation`). Persistence is
-/// a separate bead; this is the in-memory model only.
+/// values with the original defaults, including the preserved typo in the
+/// registry name (`StandartToolbar`; the JSON key is the correctly-spelled
+/// `HideRecordingConfirmation` — the `HideRecordingConfimation` typo only
+/// appears on the HKCU registry import path). Persistence is a separate
+/// bead; this is the in-memory model only.
 ///
 /// JSON field names use PascalCase via `rename_all` to match the C#
 /// `SettingsData` JSON store. The `PausePlayKey == 19 -> P+Ctrl` migration

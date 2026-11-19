@@ -79,10 +79,14 @@ fn edge_dir(dt: f64, db: f64, dl: f64, dr: f64) -> i32 {
 pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
     // Identity of the main NSWindow, resolved LAZILY on the first
     // LeftMouseDown: the winit window does not exist until the event
-    // loop creates it, so an eager resolve here returns 0 and edge
-    // resize would be dead for the session. The owned WindowHandle is
-    // captured so the closure stays 'static.
-    let main_handle = main_window.map(|w| w.window_handle());
+    // loop creates it. A `WindowHandle` sampled early freezes into
+    // slint's `HandleByAdapter` variant which NEVER resolves
+    // (`window_handle_06` is unsupported on the winit adapter), so we
+    // keep the `slint::Window` itself and re-sample `window_handle()`
+    // on every press until it yields `Ok`. The window outlives this
+    // monitor (both are app-lifetime), so the raw pointer is safe —
+    // same pattern as `strips.rs`' chrome re-arm.
+    let main_window_ptr = main_window.map(|w| w as *const slint::Window as usize);
     let our_addr_ev = Rc::new(RefCell::new(0usize));
     // Caption-drag arming for registered no-frame dialog windows.
     let cap = Rc::new(RefCell::new(None::<usize>));
@@ -189,13 +193,19 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
 
             // LeftMouseDown
             if *our_addr_ev.borrow() == 0 {
-                if let Some(h) = &main_handle {
+                if let Some(main_window_ptr) = main_window_ptr {
+                    // SAFETY: `main_window_ptr` references the recorder's
+                    // main `slint::Window`, owned by the app-lifetime
+                    // component; this monitor is installed once and never
+                    // outlives it. The block only runs on the main thread.
+                    let w = unsafe { &*(main_window_ptr as *const slint::Window) };
+                    let h = w.window_handle();
                     if let Ok(rwh) = h.window_handle() {
                         if let RawWindowHandle::AppKit(appkit) = rwh.as_raw() {
                             unsafe {
                                 let view = &*(appkit.ns_view.as_ptr() as *const NSView);
-                                if let Some(w) = view.window() {
-                                    *our_addr_ev.borrow_mut() = Retained::as_ptr(&w) as usize;
+                                if let Some(win) = view.window() {
+                                    *our_addr_ev.borrow_mut() = Retained::as_ptr(&win) as usize;
                                 }
                             }
                         }

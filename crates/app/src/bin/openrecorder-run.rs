@@ -76,10 +76,16 @@ fn main() -> ExitCode {
     let args: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
     let help = args.iter().any(|a| a == "-h" || a == "--help");
     let has_positional = args.iter().any(|a| !a.starts_with('-'));
-    if help && !has_positional && payload_self().is_err() {
-        // Nothing to play — honour the flag. When an embedded payload
-        // exists we fall through to run(), which plays it (with the
-        // usual permission prompts) like the argv-ignoring original.
+    // Honour `-h` only when there is genuinely nothing to play: no
+    // positional payload AND no embedded one. Any other self-read
+    // failure falls through to run(), which reports the real error.
+    if help
+        && !has_positional
+        && matches!(
+            payload_self(),
+            Err(ref e) if e.to_string() == "No embedded macro found."
+        )
+    {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }

@@ -106,7 +106,13 @@ impl InputRecorder for WinInputRecorder {
                 host.time_begin_period(2);
                 true
             }
-            Err(_) => false,
+            Err(_) => {
+                // C# only flips `_recording` after hooks install —
+                // roll the core recorder back so `is_recording()`
+                // doesn't report true with no hooks attached.
+                lock(&self.shared.recorder).stop();
+                false
+            }
         }
     }
 

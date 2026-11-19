@@ -231,16 +231,27 @@ pub fn apply_compiled_exe_trailer(settings: &mut Settings, line: &str) {
         let Some((key, value)) = part.split_once('=') else {
             continue;
         };
+        // extp_etl `Substring == "1"` exact string compare — these two
+        // keys bypass the int.TryParse gate entirely, so a non-numeric
+        // value still ASSIGNS false (unlike the numeric keys, which
+        // skip). Checked before the parse below.
+        match key {
+            "hideplaybox" => {
+                settings.hide_play_wnd = value == "1";
+                continue;
+            }
+            "blockinput" => {
+                settings.block_input_on_playback = value == "1";
+                continue;
+            }
+            _ => {}
+        }
         let Ok(v) = value.trim().parse::<i32>() else {
             continue;
         };
         match key {
             "abortkey" => settings.abort_play_key = v,
             "pausekey" => settings.pause_play_key = v,
-            // extp_etl `Substring == "1"` exact string compare (see
-            // `parse_compiled_exe_trailer`).
-            "hideplaybox" => settings.hide_play_wnd = value == "1",
-            "blockinput" => settings.block_input_on_playback = value == "1",
             "abortkeymod" => settings.abort_play_key_mod = HotkeyModifiers(v),
             "pausekeymod" => settings.pause_play_key_mod = HotkeyModifiers(v),
             _ => {}
@@ -505,6 +516,24 @@ mod tests {
                                              // Value containing '=' fails int.TryParse like the C#.
         let s = parse_compiled_exe_trailer("abortkey=1=2").unwrap();
         assert_eq!(s.abort_play_key, Settings::default().abort_play_key);
+    }
+
+    #[test]
+    fn apply_trailer_bool_keys_assign_false_on_garbage() {
+        // extp_etl `Substring == "1"` has no int.TryParse gate on the
+        // bool keys — a non-numeric value still assigns false over a
+        // previously-true setting (unlike numeric keys, which skip).
+        let mut s = Settings::default();
+        s.hide_play_wnd = true;
+        s.block_input_on_playback = true;
+        apply_compiled_exe_trailer(&mut s, "abortkey=1;hideplaybox=abc;blockinput=xyz");
+        assert!(!s.hide_play_wnd);
+        assert!(!s.block_input_on_playback);
+        // Numeric keys still skip on unparseable values.
+        s.abort_play_key = 77;
+        apply_compiled_exe_trailer(&mut s, "abortkey=abc;pausekey=80");
+        assert_eq!(s.abort_play_key, 77);
+        assert_eq!(s.pause_play_key, 80);
     }
 
     #[test]
