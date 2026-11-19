@@ -23,6 +23,27 @@ use crate::primitives::{key_name_by_vk, CoordinatesMode, KeyboardEventType, Mous
 /// literal and `'x'` escapes one char; everything else is literal.
 fn format_local_now(format: &str) -> String {
     let now = chrono::Local::now();
+    // .NET checks for a standard (single-character) format specifier —
+    // and the empty string, which is the "G" general date/time pattern —
+    // BEFORE custom specifier parsing. Single 'd' is therefore the short
+    // date "M/d/yyyy", not the day-of-month custom specifier.
+    let standard_char = if format.is_empty() {
+        Some('G')
+    } else {
+        let mut chars = format.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => Some(c),
+            _ => None,
+        }
+    };
+    if let Some(c) = standard_char {
+        if let Some(out) = dotnet_standard_format(c, &now) {
+            return out;
+        }
+        // Not a standard specifier — fall through to custom parsing
+        // (e.g. single 'H'/'h'/'k'/'K'/'z' are still valid custom
+        // specifiers; anything else is a FormatException there).
+    }
     let mut out = now.format(&dotnet_to_chrono_format(format)).to_string();
     // Specifiers chrono cannot express ('t' single-char, 'z'/'zz' offsets,
     // 'MMMMM'/'ddddd' first-letters) are emitted as private-use sentinels
@@ -31,6 +52,115 @@ fn format_local_now(format: &str) -> String {
         out = expand_format_sentinels(&out, &now);
     }
     out
+}
+
+/// .NET standard date/time format specifiers — a single-character format
+/// string (or the empty string, aliased to "G") is resolved through the
+/// culture's `DateTimeFormatInfo` patterns BEFORE custom-specifier
+/// parsing. Implemented against the en-US patterns (the app's effective
+/// culture): `d`="M/d/yyyy", `D`="dddd, MMMM d, yyyy",
+/// `t`="h:mm tt", `T`="h:mm:ss tt", `m`/`M`="MMMM d",
+/// `y`/`Y`="MMMM yyyy", `f` = D + " " + t, `g` = d + " " + t,
+/// `G` = d + " " + T, `F`/`U` = FullDateTimePattern "dddd, MMMM dd,
+/// yyyy h:mm:ss tt" (`U` formats the UTC-converted value), `s`/`u`/`r`/`o`
+/// are the invariant aliases. Returns `None` for chars that are not
+/// standard specifiers so the caller falls back to custom parsing.
+fn dotnet_standard_format<Tz>(
+    c: char,
+    now: &chrono::DateTime<Tz>,
+) -> Option<String>
+where
+    Tz: chrono::TimeZone,
+    Tz::Offset: std::fmt::Display,
+{
+    use chrono::{Datelike, Timelike};
+
+    fn am_pm(hour: u32) -> &'static str {
+        if hour < 12 {
+            "AM"
+        } else {
+            "PM"
+        }
+    }
+    fn hour12(hour: u32) -> u32 {
+        match hour % 12 {
+            0 => 12,
+            h => h,
+        }
+    }
+
+    let weekday = || now.format("%A").to_string();
+    let weekday_abbr = || now.format("%a").to_string();
+    let month = || now.format("%B").to_string();
+    let month_abbr = || now.format("%b").to_string();
+    let year4 = format!("{:04}", now.year());
+    let (y, mo, d) = (now.year(), now.month(), now.day());
+    let (hh, mi, ss) = (now.hour(), now.minute(), now.second());
+    let h12 = hour12(hh);
+    let ap = am_pm(hh);
+
+    // en-US ShortDatePattern "M/d/yyyy" (unpadded month/day).
+    let short_date = || format!("{}/{}", mo, d) + "/" + &format!("{year4}");
+    // en-US LongDatePattern "dddd, MMMM d, yyyy" (unpadded day).
+    let long_date = || format!("{}, {} {}, {}", weekday(), month(), d, year4);
+    // en-US ShortTimePattern "h:mm tt" / LongTimePattern "h:mm:ss tt".
+    let short_time = || format!("{h12}:{mi:02} {ap}");
+    let long_time = || format!("{h12}:{mi:02}:{ss:02} {ap}");
+    // en-US FullDateTimePattern "dddd, MMMM dd, yyyy h:mm:ss tt"
+    // (padded day — differs from D + " " + T on days 1-9).
+    let full_date_time = || {
+        format!(
+            "{}, {} {:02}, {} {}:{:02}:{:02} {}",
+            weekday(),
+            month(),
+            d,
+            year4,
+            h12,
+            mi,
+            ss,
+            ap
+        )
+    };
+
+    let out = match c {
+        'd' => short_date(),
+        'D' => long_date(),
+        't' => short_time(),
+        'T' => long_time(),
+        'f' => format!("{} {}", long_date(), short_time()),
+        'F' => full_date_time(),
+        'g' => format!("{} {}", short_date(), short_time()),
+        'G' => format!("{} {}", short_date(), long_time()),
+        'm' | 'M' => format!("{} {}", month(), d),
+        'y' | 'Y' => format!("{} {}", month(), year4),
+        // Round-trip "yyyy-MM-ddTHH:mm:ss.fffffffK" — 'K' is the local
+        // offset "+hh:mm" (chrono %:z always emits the minutes).
+        'o' | 'O' => format!(
+            "{y:04}-{mo:02}-{d:02}T{hh:02}:{mi:02}:{ss:02}.{:07}{}",
+            now.nanosecond() / 100,
+            now.format("%:z")
+        ),
+        // RFC1123 "ddd, dd MMM yyyy HH:mm:ss 'GMT'" — DateTime keeps the
+        // local clock time with a literal GMT (no UTC conversion).
+        'r' | 'R' => format!(
+            "{}, {:02} {} {} {:02}:{:02}:{:02} GMT",
+            weekday_abbr(),
+            d,
+            month_abbr(),
+            year4,
+            hh,
+            mi,
+            ss
+        ),
+        // Sortable "yyyy-MM-ddTHH:mm:ss" (invariant alias).
+        's' => format!("{y:04}-{mo:02}-{d:02}T{hh:02}:{mi:02}:{ss:02}"),
+        // Universal sortable "yyyy-MM-dd HH:mm:ssZ" — local time, literal Z.
+        'u' => format!("{y:04}-{mo:02}-{d:02} {hh:02}:{mi:02}:{ss:02}Z"),
+        // Universal full = FullDateTimePattern on the UTC-converted value.
+        'U' => return dotnet_standard_format('F', &now.with_timezone(&chrono::Utc)),
+        _ => return None,
+    };
+    Some(out)
 }
 
 /// Sentinel token wrapping: `\u{E000}<kind>\u{E000}`.
@@ -814,9 +944,14 @@ impl MacroCommand for TypeEnvironmentCommand {
         if self.var_name.is_empty() {
             return None;
         }
-        // Missing env var yields "" — still pasted, like the C#.
-        let value = std::env::var(&self.var_name).unwrap_or_default();
-        type_text_via_clipboard(&value, ctx.host, ctx.playback);
+        // C# `TypeEnvirVar.ProcessCommand`: the env var's VALUE is the
+        // format string — `DateTime.Now.ToString(GetEnvironmentVariable
+        // (VarName) ?? "")`. Unset/empty -> ToString("") -> the "G"
+        // general date/time pattern; invalid specifiers throw
+        // FormatException through the same path as TYPE DATE.
+        let format = std::env::var(&self.var_name).unwrap_or_default();
+        let text = format_local_now(&format);
+        type_text_via_clipboard(&text, ctx.host, ctx.playback);
         None
     }
 
@@ -1615,35 +1750,36 @@ mod tests {
     }
 
     #[test]
-    fn type_environment_uses_env_var() {
-        std::env::set_var("OPENREC_TEST_VAR", "env-value");
+    fn type_environment_env_value_is_date_format() {
+        // C# `TypeEnvirVar`: the env var's VALUE is a .NET date-format
+        // string — `DateTime.Now.ToString(value ?? "")`.
+        std::env::set_var("OPENREC_TEST_FORMAT", "HH:mm");
         let commands = Vec::new();
         let host = mock_host();
         let mut playback = mock_playback();
         let settings = Settings::default();
         let mut e = TypeEnvironmentCommand {
-            var_name: "OPENREC_TEST_VAR".to_string(),
+            var_name: "OPENREC_TEST_FORMAT".to_string(),
         };
         run(&mut e, 0, &commands, &host, &mut playback, &settings);
-        assert!(host
-            .events
-            .lock()
-            .unwrap()
-            .contains(&"clip:set:env-value".to_string()));
+        // Typed text is the current time formatted "HH:mm" (00-23:00-59).
+        let clip = host.clipboard.lock().unwrap().clone().unwrap();
+        let bytes = clip.as_bytes();
+        assert_eq!(clip.len(), 5, "clip {clip:?}");
+        assert!(bytes[0].is_ascii_digit() && bytes[1].is_ascii_digit());
+        assert_eq!(bytes[2], b':');
+        assert!(bytes[3].is_ascii_digit() && bytes[4].is_ascii_digit());
 
-        // Missing var -> empty string is still pasted (C# has no empty
-        // check on the env value).
+        // Missing var -> ToString("") -> "G" general date/time
+        // ("M/d/yyyy h:mm:ss tt"), still pasted.
         let host2 = mock_host();
         let mut e2 = TypeEnvironmentCommand {
             var_name: "OPENREC_DEFINITELY_MISSING".to_string(),
         };
         run(&mut e2, 0, &commands, &host2, &mut playback, &settings);
-        assert!(host2
-            .events
-            .lock()
-            .unwrap()
-            .contains(&"clip:set:".to_string()));
-        assert_eq!(host2.clipboard.lock().unwrap().as_deref(), Some(""));
+        let clip2 = host2.clipboard.lock().unwrap().clone().unwrap();
+        assert!(clip2.contains('/'), "G output {clip2:?}");
+        assert!(clip2.ends_with("AM") || clip2.ends_with("PM"), "{clip2:?}");
     }
 
     #[test]
@@ -1732,11 +1868,23 @@ mod tests {
 
     #[test]
     fn dotnet_date_format_edge_specifiers() {
-        // 't' -> single AM/PM letter; 'tt' -> full designator.
-        let t1 = format_local_now("t");
-        assert!(t1 == "A" || t1 == "P");
+        // A lone 't' is the .NET STANDARD short-time specifier (see
+        // dotnet_standard_format tests); inside a multi-char custom
+        // format a 't' run of length 1 is still "A"/"P" and 'tt'+ is the
+        // full designator.
+        let t1 = format_local_now(" t");
+        assert!(t1 == " A" || t1 == " P", "{t1:?}");
         let tt = format_local_now("tt");
         assert!(tt == "AM" || tt == "PM");
+        // Single-char standard specifiers produce the standard patterns.
+        let short_time = format_local_now("t");
+        assert!(short_time.contains(':'), "{short_time:?}");
+        assert!(short_time.ends_with("AM") || short_time.ends_with("PM"));
+        let short_date = format_local_now("d");
+        assert_eq!(short_date.matches('/').count(), 2, "{short_date:?}");
+        // "" is the "G" general date/time pattern.
+        let general = format_local_now("");
+        assert!(general.contains('/'), "{general:?}");
         // 'f' run length = digit count (1..=7); 8+ is a .NET
         // FormatException, surfaced through playback's catch_unwind.
         let frac = format_local_now("fff");

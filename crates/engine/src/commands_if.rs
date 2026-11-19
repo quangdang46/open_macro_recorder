@@ -329,7 +329,10 @@ impl IfWindowInFocusCommand {
         }
         if self.treat_as_regex {
             // C# `new Regex(name, IgnoreCase).IsMatch(title)` — unanchored,
-            // case-insensitive search; invalid patterns evaluate false.
+            // case-insensitive search. Only reached from the edit dialog's
+            // btnTest (`eval_condition` returns bool and can't express the
+            // C# throw), so an invalid pattern approximates as `false`;
+            // playback's `process` panics into catch_unwind instead.
             return Regex::new(&format!("(?i){}", self.window_name))
                 .map(|re| re.is_match(&title))
                 .unwrap_or(false);
@@ -344,28 +347,18 @@ impl IfWindowInFocusCommand {
 impl MacroCommand for IfWindowInFocusCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         if self.treat_as_regex {
-            // C# `new Regex(name, IgnoreCase)` throws on an invalid
-            // pattern -> PlaybackEngine catch -> ShowMessage -> jump=null
-            // -> the THEN-branch executes. Mirror that without panicking.
+            // C# `new Regex(name, IgnoreCase)` throws ArgumentException on
+            // an invalid pattern — fatal on the playback thread like any
+            // other command exception. panic! routes through the engine's
+            // catch_unwind -> "Error executing command ..." -> continue,
+            // the established convention (see `dotnet_format_exception`).
+            // The regex is only built when a non-empty title exists, like
+            // `EvaluateCondition`'s early `IsNullOrEmpty` return.
             if let Some(title) = ctx.host.foreground_window_title() {
                 if !title.is_empty() {
-                    match Regex::new(&format!("(?i){}", self.window_name)) {
-                        Ok(re) => {
-                            return if re.is_match(&title) {
-                                None
-                            } else {
-                                Some(skip_to_else_or_endif(ctx))
-                            };
-                        }
-                        Err(e) => {
-                            ctx.playback.show_message(&format!(
-                                "Error executing command '{}':\n{}",
-                                self.command_name(),
-                                e
-                            ));
-                            return None;
-                        }
-                    }
+                    let re = Regex::new(&format!("(?i){}", self.window_name))
+                        .unwrap_or_else(|e| panic!("parsing \"{}\": {e}", self.window_name));
+                    return if_process(re.is_match(&title), ctx);
                 }
             }
             return Some(skip_to_else_or_endif(ctx));

@@ -473,23 +473,14 @@ impl WaitForProcessCommand {
     }
 }
 
-/// Strip a trailing `.exe` (case-insensitive) for non-regex lookups, like
-/// the `FindProcessByName` fallback does before scanning.
-fn strip_exe_suffix(name: &str) -> String {
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
-        name[..name.len() - 4].to_string()
-    } else {
-        name.to_string()
-    }
-}
-
 impl MacroCommand for WaitForProcessCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        let name = if self.treat_as_regex {
-            self.process_name.clone()
-        } else {
-            strip_exe_suffix(&self.process_name)
-        };
+        // C# calls `IfProcessExistsCommand.FindProcessByName(ProcessName,
+        // TreatAsRegex)` directly — the shared matcher strips ONE
+        // trailing ".exe" itself for every pass, so the RAW name goes
+        // through unchanged in both modes (pre-stripping here would
+        // double-strip "foo.exe.exe" and diverge in regex mode).
+        let name = self.process_name.clone();
         let regex = self.treat_as_regex;
         wait_loop(
             ctx.host,
@@ -969,24 +960,32 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_process_strips_exe_and_passes_regex_flag() {
+    fn wait_for_process_passes_raw_name_and_regex_flag() {
         let mut f = Fixture::new();
         f.host.process_exists_result = true;
         let mut cmd = WaitForProcessCommand::new();
         cmd.process_name = "Notepad.EXE".to_string();
         cmd.exists = true;
         cmd.process(&mut f.ctx());
-        assert_eq!(f.host.last_process_name.lock().unwrap().clone(), "Notepad");
+        // The command forwards the RAW name — `FindProcessByName` strips
+        // the ".exe" inside the shared matcher for every pass.
+        assert_eq!(
+            f.host.last_process_name.lock().unwrap().clone(),
+            "Notepad.EXE"
+        );
         assert!(!f.host.last_process_regex.load(Ordering::SeqCst));
 
-        // Regex lookups keep the raw name.
+        // Regex lookups pass the raw name through unchanged too.
         let mut f2 = Fixture::new();
         f2.host.process_exists_result = true;
         let mut cmd2 = WaitForProcessCommand::new();
-        cmd2.process_name = "note.*".to_string();
+        cmd2.process_name = "note.*.exe".to_string();
         cmd2.treat_as_regex = true;
         cmd2.process(&mut f2.ctx());
-        assert_eq!(f2.host.last_process_name.lock().unwrap().clone(), "note.*");
+        assert_eq!(
+            f2.host.last_process_name.lock().unwrap().clone(),
+            "note.*.exe"
+        );
         assert!(f2.host.last_process_regex.load(Ordering::SeqCst));
     }
 

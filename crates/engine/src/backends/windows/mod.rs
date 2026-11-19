@@ -20,12 +20,21 @@ mod window;
 pub use input::{watch_any_input, HotkeyManager, InputHook, RecordedInput};
 pub use recorder::WinInputRecorder;
 
-use std::process::Command;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows::Win32::System::Shutdown::{
+    ExitWindowsEx, LockWorkStation, EWX_FORCE, EWX_LOGOFF, EWX_REBOOT, EWX_SHUTDOWN,
+    SHUTDOWN_REASON,
+};
 use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -105,6 +114,82 @@ fn time_end_period(ms: u32) {
     unsafe {
         windows::Win32::Media::timeEndPeriod(ms);
     }
+}
+
+// ---- raw kernel32 FFI -------------------------------------------------
+//
+// `Win32::Globalization`/`Win32::System::LibraryLoader` features are not
+// enabled in Cargo.toml, so the ANSI conversion and the lazy rasdlg.dll
+// resolution below go through plain extern declarations (kernel32 is
+// always linked; rasdlg.dll is resolved at runtime like the C#
+// P/Invoke, which also loads it lazily).
+
+#[link(name = "kernel32")]
+extern "system" {
+    /// `WideCharToMultiByte` — CP_ACP conversion for CF_TEXT and the
+    /// ANSI `lpszEntry` buffer of `RasDialDlgA`.
+    fn WideCharToMultiByte(
+        codepage: u32,
+        flags: u32,
+        lpwidecharstr: *const u16,
+        cchwidechar: i32,
+        lpmultibytestr: *mut u8,
+        cbmultibyte: i32,
+        lpdefaultchar: *const u8,
+        lpuseddefaultchar: *mut i32,
+    ) -> i32;
+    fn LoadLibraryW(lpfilename: PCWSTR) -> isize;
+    /// `GetProcAddress` takes an ANSI (LPSTR) procedure name.
+    fn GetProcAddress(hmodule: isize, lpprocname: *const u8) -> *mut c_void;
+    fn FreeLibrary(hmodule: isize) -> i32;
+}
+
+/// `CP_ACP` — the system ANSI codepage .NET used for `CharSet.Ansi`/
+/// `CharSet.Auto` string marshaling and for CF_TEXT clipboard data.
+const CP_ACP: u32 = 0;
+
+/// NUL-terminated CP_ACP bytes of `text`, via two-call
+/// `WideCharToMultiByte` (size query, then convert). `None` on API
+/// failure — callers treat that as "no ANSI rendering", matching the
+/// C# paths that simply had no fallback.
+fn ansi_c_string(text: &str) -> Option<Vec<u8>> {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0); // NUL terminator; cchWideChar = -1 expects it
+    // SAFETY: kernel32 export; NULL output buffer = size query only.
+    let needed = unsafe {
+        WideCharToMultiByte(
+            CP_ACP,
+            0,
+            wide.as_ptr(),
+            -1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: buf is `needed` bytes, exactly what the query returned.
+    let written = unsafe {
+        WideCharToMultiByte(
+            CP_ACP,
+            0,
+            wide.as_ptr(),
+            -1,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    buf.truncate(written as usize);
+    Some(buf)
 }
 
 /// `Host.IsWaitCursor` — `GetCursorInfo().hCursor == LoadCursor(IDC_WAIT)`.
@@ -313,18 +398,20 @@ impl PlatformHost for WindowsHost {
             cwd.as_deref(),
         );
     }
-    /// C# `ShutdownCommand.DoExitWin` calls `ExitWindowsEx` directly
-    /// (LogOff=0, ShutDown=5=EWX_SHUTDOWN|EWX_FORCE, Reboot=6=EWX_REBOOT|
-    /// EWX_FORCE) after enabling `SeShutdownPrivilege`. `shutdown.exe`
-    /// is the documented equivalent: `/l` logoff, `/s /f /t 0` shutdown,
-    /// `/r /f /t 0` reboot (host codes 0/other/2).
+    /// `ShutdownCommand.DoExitWin` — enable `SeShutdownPrivilege`
+    /// (AdjustTokenPrivileges) then `ExitWindowsEx(flg, 0xFFFFFFFF)`.
+    /// Host codes from `commands/misc.rs`: 0=LogOff → EWX_LOGOFF(0),
+    /// 2=Reboot → EWX_REBOOT|EWX_FORCE(6), else ShutDown →
+    /// EWX_SHUTDOWN|EWX_FORCE(5) — the exact flag combos the C# used.
     fn shutdown_system(&self, code: i32) {
-        let args: &[&str] = match code {
-            2 => &["/r", "/f", "/t", "0"],
-            0 => &["/l"],
-            _ => &["/s", "/f", "/t", "0"],
+        let flags = match code {
+            0 => EWX_LOGOFF,
+            2 => EWX_REBOOT | EWX_FORCE,
+            _ => EWX_SHUTDOWN | EWX_FORCE,
         };
-        let _ = Command::new("shutdown").args(args).spawn();
+        enable_shutdown_privilege();
+        // SAFETY: plain Win32 call; dwReason uint.MaxValue like the C#.
+        let _ = unsafe { ExitWindowsEx(flags, SHUTDOWN_REASON(u32::MAX)) };
     }
     /// `LockWorkStation()`.
     fn lock_workstation(&self) {
@@ -357,9 +444,136 @@ impl PlatformHost for WindowsHost {
     fn set_last_injected_input_ms(&self, ms: i64) {
         self.last_injected_ms.store(ms, Ordering::Relaxed);
     }
-    /// `rasdial <name>` — C# spawned it with the name wrapped in literal
-    /// quotes; `Command` quotes arguments itself when needed.
+    /// `RASHelper.RASDialConnection` — the interactive `RasDialDlg`
+    /// dial dialog from rasdlg.dll (the C# P/Invoked `RasDialDlg`
+    /// directly; it did not spawn `rasdial.exe`).
     fn connect_vpn(&self, name: &str) {
-        let _ = Command::new("rasdial").arg(name).spawn();
+        ras_dial_connection(name);
+    }
+}
+
+/// `ShutdownCommand.DoExitWin`'s privilege step:
+/// `OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY|
+/// TOKEN_ADJUST_PRIVILEGES)` → `LookupPrivilegeValue("SeShutdownPrivilege")`
+/// → `AdjustTokenPrivileges(SE_PRIVILEGE_ENABLED)`. Best-effort like the
+/// C# (every failure path just returns; `ExitWindowsEx` then fails on
+/// its own).
+fn enable_shutdown_privilege() {
+    // SAFETY: GetCurrentProcess is a pseudo-handle; the token handle is
+    // closed on every path below.
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
+            &mut token,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let name = HSTRING::from("SeShutdownPrivilege");
+        let mut luid = windows::Win32::Foundation::LUID::default();
+        let ok = LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(name.as_ptr()), &mut luid).is_ok();
+        if ok {
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            let _ = AdjustTokenPrivileges(
+                token,
+                false,
+                Some(std::ptr::from_ref(&tp)),
+                0,
+                None,
+                None,
+            );
+        }
+        let _ = CloseHandle(token);
+    }
+}
+
+// ---- rasdlg.dll FFI (RASHelper.cs) ------------------------------------
+
+/// `RASDIALDLG` — rasdlg.h layout. The C# declared it `Pack = 4`, which
+/// matches the real header's packing (also what the `windows` crate's
+/// `Win32::NetworkManagement::Rras::RASDIALDLG` uses); `RAS_DlgNT_Dial`
+/// zero-initializes everything and only sets `dwSize`.
+#[repr(C, packed(4))]
+struct RasDialDlgInfo {
+    dw_size: u32,
+    hwnd_owner: *mut c_void,
+    dw_flags: u32,
+    x_dlg: i32,
+    y_dlg: i32,
+    dw_sub_entry: u32,
+    dw_error: u32,
+    reserved: usize,
+    reserved2: usize,
+}
+
+/// `RasDialDlgA(lpszPhonebook, lpszEntry, lpszPhoneNumber, lpInfo)` —
+/// BOOL return.
+type RasDialDlgAFn =
+    unsafe extern "system" fn(*mut u8, *mut u8, *mut u8, *mut RasDialDlgInfo) -> i32;
+
+/// `RASHelper.RASDialConnection(strEntryName)` →
+/// `RAS_DlgNT_Dial(NULL phone number, entry, NULL phonebook)`:
+/// `RasDialDlgA(NULL, entryAnsi, NULL, &info)` with `info.dwSize =
+/// sizeof(RASDIALDLG)` and all other fields zero. rasdlg.dll is loaded
+/// at runtime (LoadLibrary/GetProcAddress) exactly like the C#
+/// P/Invoke's lazy binding; a missing DLL or export makes the command a
+/// no-op instead of breaking process startup.
+fn ras_dial_connection(entry_name: &str) {
+    let dll = HSTRING::from("rasdlg.dll");
+    // SAFETY: plain kernel32 loader calls.
+    let module = unsafe { LoadLibraryW(PCWSTR(dll.as_ptr())) };
+    if module == 0 {
+        return;
+    }
+    let proc_name = b"RasDialDlgA\0";
+    // SAFETY: `module` is a valid HMODULE; GetProcAddress takes an ANSI
+    // NUL-terminated name.
+    let proc = unsafe { GetProcAddress(module, proc_name.as_ptr()) };
+    if proc.is_null() {
+        // SAFETY: balances LoadLibraryW.
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
+        return;
+    }
+    // SAFETY: rasdlg.dll's RasDialDlgA has the documented signature.
+    let ras_dial_dlg: RasDialDlgAFn = unsafe { std::mem::transmute(proc) };
+
+    // lpszPhonebook = NULL → default phone book; lpszPhoneNumber = NULL;
+    // lpszEntry = ANSI entry name (CharSet.Auto → ANSI on .NET, matching
+    // RasDialDlgA). Pad the buffer: the API contract marks it IN-only,
+    // but the original's marshaled buffer was exactly name+NUL — 4 KiB
+    // headroom keeps any write-back in bounds at zero cost.
+    let Some(mut entry) = ansi_c_string(entry_name) else {
+        // SAFETY: balances LoadLibraryW.
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
+        return;
+    };
+    entry.resize(4096, 0);
+
+    let mut info: RasDialDlgInfo = unsafe { std::mem::zeroed() };
+    info.dw_size = std::mem::size_of::<RasDialDlgInfo>() as u32;
+    // SAFETY: `entry` and `info` outlive the call; `info` layout matches
+    // rasdlg.h (packed(4), ULONG_PTR reserved fields).
+    unsafe {
+        let _ = ras_dial_dlg(
+            std::ptr::null_mut(),
+            entry.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::addr_of_mut!(info),
+        );
+        // SAFETY: balances LoadLibraryW.
+        let _ = FreeLibrary(module);
     }
 }

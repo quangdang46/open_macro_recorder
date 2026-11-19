@@ -14,9 +14,10 @@
 //!   to [`parse_line`].
 //! * [`parse_multiline`] / [`parse_multiline_with`] — multiline-string port
 //!   (`ReadCommandsFromMultilineString`): `Split('\n')`, skip
-//!   `IsNullOrWhiteSpace`, raw segment into [`parse_command_string`]
-//!   directly — **no delay-prefix handling, no `TrimEnd('\r')`**
-//!   (verbatim C# behaviour).
+//!   `IsNullOrWhiteSpace`, segment into [`parse_command_string`] — **no
+//!   delay-prefix handling**. `TrimEnd('\r')` IS applied, matching the
+//!   verified C# port (`reference-design`); the reference original passes the
+//!   raw segment, a documented CRLF divergence.
 //! * [`parse_line`] — one raw line including the optional `<int> : ` delay
 //!   prefix; may produce 0, 1 or 2 commands (a synthesized `DELAY` plus the
 //!   real command).
@@ -642,9 +643,9 @@ pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
 
 /// `ReadCommandsFromMultilineString` port: `Split('\n')`, skip
 /// `IsNullOrWhiteSpace` segments, then
-/// [`parse_command_string`] — **no `<int> : ` delay prefix** and **no
-/// `TrimEnd('\r')`** (verbatim C#: the raw segment goes straight to
-/// `CreateFromCommandString`).
+/// [`parse_command_string`] — **no `<int> : ` delay prefix**.
+/// `TrimEnd('\r')` IS applied (verified-C#-port behaviour; the reference
+/// original does not trim — see module docs).
 /// Uses the global [`register_command_parser`] registry.
 pub fn parse_multiline(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
     crate::command_parsers::register_all();
@@ -657,6 +658,9 @@ pub fn parse_multiline(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
 
 /// [`parse_multiline`] with an explicit factory table, returning
 /// [`ParsedCommand`]s (keeps `play_macro_file`).
+///
+/// `TrimEnd('\r')` is applied to each segment (verified-C#-port behaviour;
+/// the reference original does not trim — see module docs).
 pub fn parse_multiline_with(
     text: &str,
     factories: &[Box<dyn CommandParser>],

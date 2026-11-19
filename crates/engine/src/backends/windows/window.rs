@@ -7,11 +7,15 @@ use regex::Regex;
 
 use windows::core::{BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::Threading::AttachThreadInput;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetDesktopWindow, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
-    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, GWLP_HWNDPARENT, SWP_SHOWWINDOW,
-    SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL,
+    BringWindowToTop, EnumWindows, FindWindowW, GetDesktopWindow, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    ShowWindowAsync, SystemParametersInfoW, GWLP_HWNDPARENT, SPIF_SENDCHANGE,
+    SPI_GETFOREGROUNDLOCKTIMEOUT, SPI_SETFOREGROUNDLOCKTIMEOUT, SWP_SHOWWINDOW, SW_RESTORE,
+    SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 use crate::command::like;
@@ -21,14 +25,19 @@ use crate::primitives::Rect;
 const WM_CLOSE: u32 = 0x0010;
 /// `Shell_TrayWnd` — the taskbar window class.
 const TRAY_WND_CLASS: &str = "Shell_TrayWnd";
+/// `WinApi.MAXTITLE` — GetWindowText buffer capacity. The C# built a
+/// `StringBuilder(255)` and passed `Capacity + 1` as nMaxCount, so the
+/// buffer is MAXTITLE+1 UTF-16 units and at most MAXTITLE chars survive.
+const MAXTITLE: usize = 255;
 
 /// Callback context threaded through `EnumWindows` via LPARAM.
 struct EnumCtx {
-    /// When set, enumeration stops at the first window whose title
-    /// satisfies `matches`.
     matcher: Option<TitleMatcher>,
     /// Collect mode: every visible non-empty title.
     titles: Vec<String>,
+    /// `WinApi._foundHwd` — the LAST matching window wins:
+    /// `EnumRegexWindowsProc` always returns true and keeps overwriting
+    /// the field, so enumeration never stops early.
     found: HWND,
     /// C# `EnumWindowsProc`/`EnumRegexWindowsProc` exclusions, resolved
     /// once per enumeration: the `Progman` "Program Manager" window, the
@@ -95,7 +104,7 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         if GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) == ctx.tray.0 as isize {
             return BOOL(1);
         }
-        let mut buf = [0u16; 512];
+        let mut buf = [0u16; MAXTITLE + 1];
         let len = GetWindowTextW(hwnd, &mut buf);
         if len <= 0 {
             return BOOL(1);
@@ -106,8 +115,10 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         }
         if let Some(m) = &ctx.matcher {
             if m.is_match(&title) {
+                // EnumRegexWindowsProc returns true unconditionally and
+                // overwrites _foundHwd on every match — the last match
+                // in EnumDesktopWindows order is the result.
                 ctx.found = hwnd;
-                return BOOL(0); // stop enumeration
             }
         } else {
             ctx.titles.push(title);
@@ -170,7 +181,7 @@ pub fn foreground_window_title() -> Option<String> {
         if hwnd.is_invalid() {
             return None;
         }
-        let mut buf = [0u16; 512];
+        let mut buf = [0u16; MAXTITLE + 1];
         let len = GetWindowTextW(hwnd, &mut buf);
         if len <= 0 {
             return None;
@@ -269,13 +280,59 @@ pub fn close_window_by_title(title: &str, treat_as_regex: bool) {
     }
 }
 
-/// `SwitchToWindowByTitle` — SW_RESTORE + SetForegroundWindow.
+/// `SwitchToWndByCaption` — `WinApi.SwitchToWindow`.
 pub fn switch_to_window_by_title(title: &str, treat_as_regex: bool) {
     if let Some(hwnd) = find_window_by_title(title, treat_as_regex) {
-        // SAFETY: valid window handle.
-        unsafe {
+        switch_to_window(hwnd);
+    }
+}
+
+/// `WinApi.SwitchToWindow` verbatim:
+/// 1. `ShowWindow(SW_RESTORE)` ONLY when `IsIconic` (maximized windows
+///    are left alone).
+/// 2. `SetForegroundWindow` → `ShowWindowAsync(SW_SHOW)` →
+///    `SetForegroundWindow`.
+/// 3. `AttachThreadInput` our thread to the foreground window's thread,
+///    `BringWindowToTop` + `SetForegroundWindow`, detach.
+/// 4. If the foreground window still isn't the target, retry the
+///    BringWindowToTop/SetForegroundWindow pair inside the
+///    foreground-lock-timeout SPI_GET/SPI_SET calls the C# issued
+///    (with NULL pvParam, ported verbatim — the GET is a no-op and the
+///    SETs write timeout 0 / "restore" 0, exactly as the original).
+fn switch_to_window(hwnd: HWND) {
+    // SAFETY: `hwnd` is a live top-level window from EnumWindows; all
+    // calls below are plain Win32 window-manager operations on it.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        let _ = ShowWindowAsync(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+
+        let prev_fg = GetForegroundWindow();
+        // C# passed IntPtr.Zero for lpdwProcessId — we only need the
+        // thread ids for AttachThreadInput.
+        let fg_thread = GetWindowThreadProcessId(prev_fg, None);
+        let target_thread = GetWindowThreadProcessId(hwnd, None);
+        if AttachThreadInput(target_thread, fg_thread, true).as_bool() {
+            let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
+            let _ = AttachThreadInput(target_thread, fg_thread, false);
+        }
+        // C#: `if (GetForegroundWindow() != hwnd)` — compares against the
+        // TARGET window, not the previously captured foreground window.
+        if GetForegroundWindow() != hwnd {
+            let _ = SystemParametersInfoW(
+                SPI_GETFOREGROUNDLOCKTIMEOUT,
+                0,
+                None,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+            let _ = SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, None, SPIF_SENDCHANGE);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, None, SPIF_SENDCHANGE);
         }
     }
 }

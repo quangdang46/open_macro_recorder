@@ -16,6 +16,9 @@ use windows::Win32::System::Memory::{
 
 /// `CF_UNICODETEXT`.
 const CF_UNICODETEXT: u32 = 13;
+/// `CF_TEXT` — the ANSI (system codepage) rendering .NET's
+/// `Clipboard.SetDataObject(string)` exposes alongside CF_UNICODETEXT.
+const CF_TEXT: u32 = 1;
 /// `GMEM_MOVEABLE | GMEM_ZEROINIT` — the flags the C# `GlobalAlloc(0x2002)`
 /// used for clipboard payloads.
 const GMEM_FLAGS: u32 = 0x2002;
@@ -102,8 +105,10 @@ fn wait_for_clipboard_free() {
     }
 }
 
-/// `ClipboardSet` — EmptyClipboard + SetClipboardData(CF_UNICODETEXT) with a
-/// NUL-terminated UTF-16 HGLOBAL payload.
+/// `ClipboardSet` — EmptyClipboard once, then SetClipboardData for both
+/// CF_UNICODETEXT (NUL-terminated UTF-16 HGLOBAL) and CF_TEXT (NUL-
+/// terminated ANSI/CP_ACP bytes) — the two formats .NET's
+/// `Clipboard.SetDataObject(string)` publishes.
 pub fn clipboard_set_text(text: &str) {
     wait_for_clipboard_free();
     if !open_clipboard() {
@@ -131,6 +136,22 @@ pub fn clipboard_set_text(text: &str) {
             let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)));
         } else {
             let _ = GlobalUnlock(hmem);
+        }
+        // CF_TEXT: .NET marshals a string to CF_TEXT in the system ANSI
+        // codepage (CP_ACP) — `super::ansi_c_string` is the same
+        // WideCharToMultiByte conversion, NUL-terminated.
+        if let Some(ansi) = super::ansi_c_string(text) {
+            let bytes = ansi.len();
+            if let Ok(hmem_ansi) = GlobalAlloc(GLOBAL_ALLOC_FLAGS(GMEM_FLAGS), bytes) {
+                let ptr = GlobalLock(hmem_ansi);
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(ansi.as_ptr(), ptr as *mut u8, bytes);
+                    let _ = GlobalUnlock(hmem_ansi);
+                    let _ = SetClipboardData(CF_TEXT, Some(HANDLE(hmem_ansi.0)));
+                } else {
+                    let _ = GlobalUnlock(hmem_ansi);
+                }
+            }
         }
     }
     close_clipboard();

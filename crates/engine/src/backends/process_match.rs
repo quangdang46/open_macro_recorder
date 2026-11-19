@@ -1,41 +1,60 @@
 //! Shared `Host.ProcessExists` name matching — port of
-//! `IfProcessExistsCommand.FindProcessByName`: strip ONE trailing ".exe",
-//! exact process-name match first (case-insensitive), then a scan of all
-//! process names with a case-sensitive regex or the `Ext.Like` wildcard.
-//! Used by both the Windows and macOS backends so the three-stage
-//! algorithm can't drift between platforms.
+//! `IfProcessExistsCommand.FindProcessByName`: strip ONE trailing ".exe"
+//! (case-insensitive), exact process-name match first
+//! (case-insensitive), then a scan of all process names with a
+//! case-sensitive regex or the `Ext.Like` wildcard. Used by both the
+//! Windows and macOS backends so the three-stage algorithm can't drift
+//! between platforms.
 
 use regex::Regex;
 
-use crate::backends::windows_pure::strip_exe_suffix;
 use crate::command::like;
 
+/// `FindProcessByName`'s `EndsWith(".exe")` + `Substring` — ONE trailing
+/// suffix, applied up front so the exact, regex AND wildcard passes all
+/// see the stripped name. `get(..)` keeps a name whose last four bytes
+/// aren't a char boundary from panicking on the slice.
+fn strip_exe_suffix(name: &str) -> &str {
+    match name.get(name.len().saturating_sub(4)..) {
+        Some(tail) if tail.eq_ignore_ascii_case(".exe") => &name[..name.len() - 4],
+        _ => name,
+    }
+}
+
 /// `Host.ProcessExists` core: exact match on the stripped name first, then
-/// `Regex(processName)` (case-sensitive, like the C# `new Regex(name)`)
-/// or `Like(processName)` over every process name. C#
-/// `IfProcessExistsCommand.FindProcessByName` / `WindowsBackend.
-/// ProcessExists` strip a trailing `.exe` ONLY for the exact-name pass
-/// (`GetProcessesByName`/`comm.Equals`) — the regex and wildcard passes
-/// use the RAW `processName`, so `foo.exe` stays a literal `.exe`
-/// pattern there.
+/// `Regex(stripped)` (case-sensitive, like the C# `new Regex(name)` — no
+/// `RegexOptions`) or `Like(stripped)` over every process name.
+/// C# `IfProcessExistsCommand.FindProcessByName` /
+/// `WindowsBackend.ProcessExists` strip a trailing `.exe` ONCE up front
+/// (`ToLower().EndsWith(".exe")`, OrdinalIgnoreCase-equivalent) and use
+/// the STRIPPED name for ALL THREE passes — `foo.exe` is the literal
+/// pattern `foo` in regex and wildcard mode too.
 pub(crate) fn process_name_matches(
     names: &[String],
     process_name: &str,
     treat_as_regex: bool,
 ) -> bool {
     let stripped = strip_exe_suffix(process_name);
+    // `Process.GetProcessesByName("")` throws ArgumentException before any
+    // matching runs — reachable via `""` or a bare `".exe"` query. Same
+    // fatal path as the bad-regex panic below.
+    if stripped.is_empty() {
+        panic!("Process name cannot be empty.");
+    }
     if names.iter().any(|n| n.eq_ignore_ascii_case(stripped)) {
         return true;
     }
     if treat_as_regex {
-        // C# `new Regex(processName)` — case-sensitive, unstripped;
-        // invalid pattern -> the whole check fails (outer catch).
-        let Ok(re) = Regex::new(process_name) else {
-            return false;
-        };
+        // C# `new Regex(stripped)` — case-sensitive, unanchored `IsMatch`.
+        // An invalid pattern throws ArgumentException on the playback
+        // thread; Rust's convention for "the original crashes" is panic!
+        // -> the engine's catch_unwind shows "Error executing command
+        // ..." and continues (see `dotnet_format_exception`, the
+        // IF ITERATION `% 0` panic).
+        let re = Regex::new(stripped).unwrap_or_else(|e| panic!("parsing \"{stripped}\": {e}"));
         names.iter().any(|n| re.is_match(n))
     } else {
-        names.iter().any(|n| like(n, process_name))
+        names.iter().any(|n| like(n, stripped))
     }
 }
 
@@ -62,11 +81,50 @@ mod tests {
     }
 
     #[test]
+    fn exe_suffix_stripped_for_regex_and_wildcard() {
+        // C# strips ".exe" ONCE up front — the regex and Like passes see
+        // the stripped name too. These patterns only match BECAUSE the
+        // suffix was stripped (the exact pass can't short-circuit):
+        // "chrom." as a regex hits "chrome"; raw "chrom..exe" would not.
+        assert!(process_name_matches(&names(), "chrom..exe", true));
+        // Wildcard: "co*" hits "chrome"/"Code"; raw "co*.exe" would not.
+        assert!(process_name_matches(&names(), "co*.EXE", false));
+        // "*.exe" strips to "*" — the wildcard then matches everything.
+        assert!(process_name_matches(&names(), "*.exe", false));
+        // Only ONE suffix is stripped: "chrom..exe.exe" -> "chrom..exe",
+        // a 10-char regex no listed name can satisfy.
+        assert!(!process_name_matches(&names(), "chrom..exe.exe", true));
+    }
+
+    #[test]
     fn regex_is_case_sensitive_like_csharp() {
         // C# `new Regex(name)` has no IgnoreCase: "Notep." must NOT match
         // "notepad" but "notep." must.
         assert!(!process_name_matches(&names(), "Notep.", true));
         assert!(process_name_matches(&names(), "notep.", true));
-        assert!(!process_name_matches(&names(), "([", true));
+    }
+
+    #[test]
+    fn invalid_regex_panics_like_csharp_argument_exception() {
+        // C# `new Regex(name)` throws ArgumentException — fatal on the
+        // playback thread. Rust panics into the engine's catch_unwind.
+        assert!(std::panic::catch_unwind(|| {
+            process_name_matches(&names(), "([", true);
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn empty_name_panics_like_getprocessesbyname() {
+        // `Process.GetProcessesByName("")` throws ArgumentException —
+        // reachable via an empty query or a bare ".exe".
+        assert!(std::panic::catch_unwind(|| {
+            process_name_matches(&names(), "", false);
+        })
+        .is_err());
+        assert!(std::panic::catch_unwind(|| {
+            process_name_matches(&names(), ".EXE", true);
+        })
+        .is_err());
     }
 }
