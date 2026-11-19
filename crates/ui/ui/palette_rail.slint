@@ -347,8 +347,10 @@ export component PalettePopup inherits Rectangle {
                     width: parent.width - 34px - 14px;
                 }
 
-                if child.tip != "" : Tooltip {
-                    text: @markdown("\{child.tip}");
+                // AutoToolTip: explicit ToolTipText wins, else the item
+                // label itself is the tooltip (ClonableToolStripMenuItem).
+                Tooltip {
+                    text: @markdown("\{child.tip != "" ? child.tip : child.label}");
                 }
 
                 menu-touch := TouchArea {
@@ -443,8 +445,10 @@ export component PaletteOverflowPopup inherits Rectangle {
                     font-size: 10px;
                 }
 
-                if e.tip != "" : Tooltip {
-                    text: @markdown("\{e.tip}");
+                // Rail items: AutoToolTip -> ToolTipText override, else
+                // the rail Text (carried in `label` by Rust).
+                Tooltip {
+                    text: @markdown("\{e.tip != "" ? e.tip : e.label}");
                 }
 
                 ov-touch := TouchArea {

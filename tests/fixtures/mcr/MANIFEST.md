@@ -94,7 +94,7 @@ verified C# port parser at
 - `KeyCode200` numeric fallback; `none` (code 0 round-trip); unknown key
   name -> code 0.
 
-### `04-text-clipboard.mrc` — text/clipboard family
+### `04-text-clipboard.mcr` — text/clipboard family
 - `TYPE TEXT`, `TYPE DATE`, `TYPE ENVIRONMENT`.
 - `SET CLIPBOARD` with prompt flag + prompt text, empty prompt text.
 - `IF CLIPBOARD EQUALS` compare types: `0` Equals, `1` Contains,

@@ -49,6 +49,11 @@ pub struct PaletteEntry {
     /// auto-sizes `ToolStripDropDownMenu` to the widest item, and the
     /// designer width is the measured content width. 0 => estimate.
     pub popup_w: i32,
+    /// Rail `Text` when it differs from `tip` — `tip` carries the
+    /// explicit `ToolTipText` override (Pause/Break: Text "PAUSE/BREAK"
+    /// vs ToolTipText "PAUSE/BREAK commands"). The overflow popup lists
+    /// the rail items themselves, so it must render THIS text.
+    pub rail_text: Option<&'static str>,
 }
 
 const EMPTY: &[PaletteEntry] = &[];
@@ -62,6 +67,7 @@ const fn sep() -> PaletteEntry {
         action_id: None,
         children: EMPTY,
         popup_w: 0,
+        rail_text: None,
     }
 }
 
@@ -74,6 +80,7 @@ const fn cmd(label: &'static str, action_id: &'static str, icon: &'static str) -
         action_id: Some(action_id),
         children: EMPTY,
         popup_w: 0,
+        rail_text: None,
     }
 }
 
@@ -91,6 +98,7 @@ const fn cmd_tip(
         action_id: Some(action_id),
         children: EMPTY,
         popup_w: 0,
+        rail_text: None,
     }
 }
 
@@ -109,6 +117,30 @@ const fn menu_tip(
         action_id: None,
         children,
         popup_w,
+        rail_text: None,
+    }
+}
+
+/// `menu_tip` variant carrying an explicit rail `Text` — only
+/// Pause/Break needs it (`Text = "PAUSE/BREAK"` vs `ToolTipText =
+/// "PAUSE/BREAK commands"`, MainForm.cs:3990-3991).
+const fn menu_tip_rail(
+    label: &'static str,
+    icon: &'static str,
+    tip: &'static str,
+    rail_text: &'static str,
+    children: &'static [PaletteEntry],
+    popup_w: i32,
+) -> PaletteEntry {
+    PaletteEntry {
+        kind: EntryKind::Submenu,
+        label: Some(label),
+        icon: Some(icon),
+        tip: Some(tip),
+        action_id: None,
+        children,
+        popup_w,
+        rail_text: Some(rail_text),
     }
 }
 
@@ -515,10 +547,11 @@ pub fn view_insert_spec() -> &'static [PaletteEntry] {
             "main_gotoToolStripButton3",
             "\"Goto\" command...",
         ),
-        menu_tip(
+        menu_tip_rail(
             "Pause/Break",
             "main_pauseBreakToolStripDropDownButton2",
             "PAUSE/BREAK commands",
+            "PAUSE/BREAK",
             PAUSE_BREAK,
             200,
         ),

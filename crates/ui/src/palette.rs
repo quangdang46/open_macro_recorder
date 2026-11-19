@@ -55,6 +55,9 @@ pub struct PaletteEntryRow {
     /// Index into `view_insert_spec()` — lets an overflowed submenu map back
     /// to `palette-open-index` for the shared `PalettePopup`.
     pub spec_index: i32,
+    /// Rail `Text` override when it differs from `tip` (Pause/Break);
+    /// empty => the overflow popup falls back to `tip`, then `label`.
+    pub rail_text: String,
     pub children: Vec<PaletteChildRow>,
 }
 
@@ -134,6 +137,7 @@ fn entry_row(e: &PaletteEntry) -> PaletteEntryRow {
         menu_width: menu_width(e),
         top_offset: 0,
         spec_index: 0,
+        rail_text: e.rail_text.unwrap_or_default().to_string(),
         children: e.children.iter().map(child_row).collect(),
     }
 }
@@ -264,7 +268,25 @@ pub fn palette_overflow_rows(cutoff_px: i32) -> Vec<PaletteEntryRow> {
 pub fn palette_overflow_slint_entries(cutoff_px: i32) -> Vec<crate::PaletteEntry> {
     palette_overflow_rows(cutoff_px)
         .iter()
-        .map(row_to_slint)
+        .map(|r| {
+            let mut e = row_to_slint(r);
+            // The overflow dropdown lists the rail `ToolStripItem`s
+            // themselves — WinForms renders their `Text` (rail string),
+            // not the cloned menu label: "Insert mouse command", not
+            // "Mouse command...". `tip` IS the rail Text except where an
+            // explicit ToolTipText overrode it (Pause/Break ->
+            // `rail_text`).
+            if r.kind != KIND_SEPARATOR {
+                e.label = if !r.rail_text.is_empty() {
+                    r.rail_text.clone().into()
+                } else if !r.tip.is_empty() {
+                    r.tip.clone().into()
+                } else {
+                    r.label.clone().into()
+                };
+            }
+            e
+        })
         .collect()
 }
 

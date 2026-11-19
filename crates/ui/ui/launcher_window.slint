@@ -517,8 +517,11 @@ export component LauncherWindow inherits DialogWindow {
                     }
 
                     row-ta := TouchArea {
-                        x: 20px;
-                        width: parent.width - 20px;
+                        // WinForms ListViewItem spans the full row —
+                        // clicks at x>=16 select without toggling; the
+                        // 16..20px gap must not be dead.
+                        x: 16px;
+                        width: parent.width - 16px;
                         height: parent.height;
                         pointer-event(ev) => {
                             if (ev.kind == PointerEventKind.up

@@ -390,6 +390,10 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // Show() + WindowState.Normal + NotifyIcon.Visible=false.
         let _ = tray; // unused where no tray backend exists
         window.set_hidden(false);
+        // C# `ShowMe` sets `WindowState = FormWindowState.Normal`
+        // unconditionally — clear any minimized state a ShowMe/tray
+        // event could land in during the OS-minimize tick gap.
+        window.window().set_minimized(false);
         let _ = window.show();
         // C# lstHotKeys (TabIndex 1) is the default-focused control —
         // arrows/Space/type-ahead work before the first click.

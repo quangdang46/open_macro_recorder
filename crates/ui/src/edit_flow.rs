@@ -1278,9 +1278,13 @@ impl AppState {
             .and_then(|c| dialog_kind_for_name(c.command_name()));
         match kind {
             None => {
-                // CommandEdit.Show returns the command unchanged.
-                // C# `OpenSelectedItemForEditing` never touches
-                // `SelectedItems` — a multi-selection stays intact.
+                // `CommandEdit.Show` returns the command unchanged for
+                // NonEditable types — `EditCommandAt` treats that as an
+                // OK result: RefreshGrid + select/focus the row, which
+                // collapses any multi-selection to the edited row.
+                self.selection = vec![index];
+                self.selection_anchor = Some(index);
+                self.current = Some(index);
                 MenuOutcome::Handled
             }
             Some(kind) => {
@@ -1330,10 +1334,15 @@ impl AppState {
                 self.finish_insert(index, &command);
             }
             PendingDialog::Edit { index } => {
-                // C# `EditCommandAt` marks dirty only — the ListView
-                // selection is untouched (a multi-selection survives).
+                // C# `EditCommandAt` marks dirty on OK, then
+                // RefreshGrid + `Items[idx].Selected = true;
+                // Focused = true` — collapsing any multi-selection to
+                // the single edited row.
                 if index < self.collection.len() {
                     self.dirty = true;
+                    self.selection = vec![index];
+                    self.selection_anchor = Some(index);
+                    self.current = Some(index);
                 }
             }
         }
