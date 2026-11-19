@@ -314,10 +314,11 @@ impl MacroCommandsCollection {
     }
 
     /// C# `lastCmdPlayed = _currCmdNumber - ImportedCommandsCounter`
-    /// (PlaybackEngine.Finish / PlaybackForm). `curr_index` is the engine's
-    /// current command number; saturating because Rust has no negative usize.
-    pub fn last_cmd_played(&self, curr_index: usize) -> usize {
-        curr_index.saturating_sub(self.imported_commands_counter)
+    /// (PlaybackEngine.Finish / PlaybackForm) — SIGNED int math that can
+    /// go negative inside an inlined PLAY MACRO region; consumers clamp
+    /// (`startIdx + lastCmdPlayed - 1`). Matches the engine's isize path.
+    pub fn last_cmd_played(&self, curr_index: usize) -> isize {
+        curr_index as isize - self.imported_commands_counter as isize
     }
 
     // ---------- play-special slices (MainForm ReplaySelection/FromCursor/ToCursor) ----------
@@ -608,9 +609,10 @@ mod tests {
         c.add(play("child.mcr")); // inlines 3 -> list: STUB, PLAY, x3
         assert_eq!(c.imported_commands_counter(), 3);
         assert_eq!(c.len(), 5);
-        // curr index 6 -> 6 - 3 = 3 (C# int math; saturates at 0).
+        // curr index 6 -> 6 - 3 = 3; 2 - 3 = -1 (C# signed int math —
+        // can go negative inside an inlined PLAY MACRO).
         assert_eq!(c.last_cmd_played(6), 3);
-        assert_eq!(c.last_cmd_played(2), 0);
+        assert_eq!(c.last_cmd_played(2), -1);
     }
 
     #[test]
