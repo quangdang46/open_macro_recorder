@@ -522,6 +522,35 @@ pub fn trial_days_left(trial_days: i32) -> i32 {
     }
 }
 
+/// `DirectoryInfo.Attributes = Hidden | Directory` — Windows-only;
+/// the `.trial` name is already hidden-by-dot elsewhere.
+#[cfg(windows)]
+fn mark_dir_hidden(dir: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        SetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+        FILE_FLAGS_AND_ATTRIBUTES,
+    };
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call.
+    unsafe {
+        let _ = SetFileAttributesW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(
+                FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_DIRECTORY.0,
+            ),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn mark_dir_hidden(_dir: &Path) {}
+
 /// Core of `GetTrialDaysLeft`, filesystem-injectable for tests.
 ///
 /// C# quirks preserved:
@@ -537,6 +566,9 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
     let file = dir.join(TRIAL_MARKER_NAME);
     if !file.exists() {
         let _ = fs::create_dir_all(dir);
+        // C# `Directory.CreateDirectory(text).Attributes = Hidden |
+        // Directory` — the trial dir is hidden on Windows.
+        mark_dir_hidden(dir);
         let _ = fs::write(&file, TRIAL_MARKER_CONTENT);
     }
     let file_ct = creation_local(&file);
