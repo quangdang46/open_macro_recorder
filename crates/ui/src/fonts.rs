@@ -37,6 +37,12 @@ fn candidate_dirs() -> Vec<PathBuf> {
             dirs.push(path.join("Contents/Resources/wine/share/wine/fonts"));
         }
     }
+    // The verification reference's Wine Staging build keeps its fonts here.
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join(
+            "Projects/OpenMacroRecorder-verify/Wine Staging.app/Contents/Resources/wine/share/wine/fonts",
+        ));
+    }
     dirs
 }
 
@@ -64,6 +70,45 @@ pub fn register_segoe_ui() -> usize {
             let blob = fontique::Blob::new(Arc::new(data));
             let mut collection = slint::fontique_011::shared_collection();
             collection.register_fonts(blob, None);
+            registered += 1;
+        }
+    }
+    registered
+}
+
+/// Register `tahoma*.ttf` faces under the family name "Microsoft Sans
+/// Serif". WinForms dialogs and the command list request MS Sans Serif;
+/// macOS has no such face so Slint was falling back to an unrelated
+/// system font. Wine substitutes MS Sans Serif with Tahoma (matching
+/// metrics), so presenting Tahoma under the requested family name makes
+/// our rasterization track the reference's. `tahomabd` carries the bold
+/// weight so fontique matches it for bold runs automatically.
+/// Returns the number of font files registered.
+pub fn register_ms_sans_serif() -> usize {
+    use slint::fontique_011::fontique::{self, FontInfoOverride};
+    let mut registered = 0;
+    for dir in candidate_dirs() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().starts_with("tahoma") || !name.ends_with(".ttf") {
+                continue;
+            }
+            let Ok(data) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            let blob = fontique::Blob::new(Arc::new(data));
+            let override_info = FontInfoOverride {
+                family_name: Some("Microsoft Sans Serif"),
+                ..Default::default()
+            };
+            let mut collection = slint::fontique_011::shared_collection();
+            collection.register_fonts(blob, Some(override_info));
             registered += 1;
         }
     }

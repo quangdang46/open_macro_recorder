@@ -197,6 +197,9 @@ fn main() -> ExitCode {
     // (Wine prefixes etc.) so the toolbar RECORD/PLAY labels match the
     // Windows build instead of falling back to an arbitrary font.
     openrecorder_ui::fonts::register_segoe_ui();
+    // Dialogs + command list request "Microsoft Sans Serif"; present the
+    // Wine/Tahoma substitute under that family so text tracks the reference.
+    openrecorder_ui::fonts::register_ms_sans_serif();
 
     // `Environment.GetCommandLineArgs` minus argv[0] — C# `CmdArgsList[1]`
     // is `raw[0]` here (see `app::cli` docs for the exact semantics).
