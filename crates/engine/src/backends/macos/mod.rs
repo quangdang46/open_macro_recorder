@@ -727,28 +727,34 @@ fn output_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::proce
 
 /// .NET on Unix splits `ProcessStartInfo.Arguments` itself
 /// (`ParseArgumentsIntoList`): whitespace separates, `"` groups, `\"` is a
-/// literal quote, other backslashes are literal.
+/// literal quote, other backslashes are literal. An argument is emitted
+/// even when it ends up empty (`a "" b` -> `["a", "", "b"]`), and an
+/// unbalanced quote carries `inQuotes` into the next argument.
 fn split_arguments(args: &str) -> Vec<String> {
+    let chars: Vec<char> = args.chars().collect();
     let mut out = Vec::new();
-    let mut cur = String::new();
     let mut in_quotes = false;
-    let mut chars = args.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if chars.peek() == Some(&'"') => {
-                cur.push('"');
-                chars.next();
-            }
-            '"' => in_quotes = !in_quotes,
-            c if c.is_whitespace() && !in_quotes => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            c => cur.push(c),
+    let mut i = 0;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
         }
-    }
-    if !cur.is_empty() {
+        if i == chars.len() {
+            break;
+        }
+        let mut cur = String::new();
+        while i < chars.len() && (in_quotes || !chars[i].is_whitespace()) {
+            let c = chars[i];
+            if c == '"' {
+                in_quotes = !in_quotes;
+            } else if c == '\\' && i + 1 < chars.len() && chars[i + 1] == '"' {
+                cur.push('"');
+                i += 1;
+            } else {
+                cur.push(c);
+            }
+            i += 1;
+        }
         out.push(cur);
     }
     out
@@ -1005,6 +1011,11 @@ mod tests {
         assert_eq!(split_arguments("  a   b  "), vec!["a", "b"]);
         // A lone trailing backslash stays literal.
         assert_eq!(split_arguments(r"a\"), vec!["a\\"]);
+        // .NET emits empty arguments for bare quote pairs.
+        assert_eq!(split_arguments(r#"a "" b"#), vec!["a", "", "b"]);
+        assert_eq!(split_arguments(r#"""""#), vec![""]);
+        // An unbalanced quote opens a group that runs to end-of-string.
+        assert_eq!(split_arguments(r#"a "b c"#), vec!["a", "b c"]);
     }
 
     #[test]
