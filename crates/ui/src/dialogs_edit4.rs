@@ -228,6 +228,15 @@ fn notify_if_result(hooks: &EditDialogHooks, result: Option<bool>) {
     }
 }
 
+/// `btnTest_Click`'s catch arm — a panicking `EvaluateCondition` shows
+/// "Error. Could not test the IF command." instead of unwinding through
+/// the Slint callback.
+fn notify_request_plain_error(hooks: &EditDialogHooks) {
+    if let Some(notify) = &hooks.notify {
+        notify(NotifyRequest::plain(IF_TEST_ERROR_MESSAGE));
+    }
+}
+
 // ===========================================================================
 // COMMENT — EditCommentForm / CommentCommand
 // ===========================================================================
@@ -1503,8 +1512,13 @@ pub fn open_edit_if_clip(
                 return;
             };
             let draft = IfClipDraft::from_form(&f);
-            let result = draft.test(&cmd, &*host, &hooks, &f);
-            notify_if_result(&hooks, result);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                draft.test(&cmd, &*host, &hooks, &f)
+            }));
+            match result {
+                Ok(r) => notify_if_result(&hooks, r),
+                Err(_) => notify_request_plain_error(&hooks),
+            }
         });
     }
     {
@@ -1588,8 +1602,13 @@ pub fn open_edit_if_cur_iter(
                 return;
             };
             let draft = IfCurIterDraft::from_form(&f);
-            let result = draft.test(&cmd, &hooks);
-            notify_if_result(&hooks, result);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                draft.test(&cmd, &hooks)
+            }));
+            match result {
+                Ok(r) => notify_if_result(&hooks, r),
+                Err(_) => notify_request_plain_error(&hooks),
+            }
         });
     }
     {
@@ -1676,8 +1695,13 @@ pub fn open_edit_if_message(
                 return;
             };
             let draft = IfMessageDraft::from_form(&f);
-            let result = draft.test(&cmd, &*playback, &hooks, &f);
-            notify_if_result(&hooks, result);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                draft.test(&cmd, &*playback, &hooks, &f)
+            }));
+            match result {
+                Ok(r) => notify_if_result(&hooks, r),
+                Err(_) => notify_request_plain_error(&hooks),
+            }
         });
     }
     {

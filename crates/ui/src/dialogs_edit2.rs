@@ -582,12 +582,13 @@ impl IfFileExistsDraft {
         let EditDialogFields::FilePath(f) = guard.edit_dialog_fields()? else {
             return None;
         };
-        Some(
-            IfFileExistsCommand {
-                filename: f.filename,
-            }
-            .eval_condition(host),
-        )
+        // `eval_condition_checked`: the bare-wildcard `GetFiles("")`
+        // throw maps to `None` -> "Error. Could not test the IF
+        // command." instead of unwinding through the Slint callback.
+        IfFileExistsCommand {
+            filename: f.filename,
+        }
+        .eval_condition_checked(host)
     }
 
     pub fn from_form(form: &EditIfFileExistsForm) -> Self {

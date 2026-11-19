@@ -1134,6 +1134,21 @@ fn notify_test_result(hooks: &EditDialogHooks, ok: bool) {
     );
 }
 
+/// `btnTest_Click`'s catch-all: a panicking `EvaluateCondition` (bad
+/// image bytes, host failure, the `GetFiles("")` throw) must surface as
+/// "Error. Could not test the IF command." — not unwind through the
+/// Slint callback and kill the app.
+fn notify_test_eval<T>(
+    hooks: &EditDialogHooks,
+    eval: impl FnOnce() -> T,
+    notify_ok: impl FnOnce(&EditDialogHooks, T),
+) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(eval)) {
+        Ok(v) => notify_ok(hooks, v),
+        Err(_) => notify_request(hooks, NotifyRequest::plain(IF_TEST_ERROR_MESSAGE)),
+    }
+}
+
 /// `command.lock().to_line()` — the batch-3 loaders read the serialized
 /// line because the trait object can't be downcast (see module docs).
 fn command_line(cmd: &SharedCommand) -> Option<String> {
@@ -1634,7 +1649,11 @@ pub fn open_edit_if_pixel_found(
             // failed save notifies and skips the evaluation here (the
             // C# still evaluates the OLD command — documented divergence).
             match PixelSearchDraft::from_if_pixel_found_form(&f).build_if_pixel_found() {
-                Ok(cmd) => notify_test_result(&hooks, cmd.eval_condition(&*host)),
+                Ok(cmd) => notify_test_eval(
+                    &hooks,
+                    || cmd.eval_condition(&*host),
+                    |h, ok| notify_test_result(h, ok),
+                ),
                 Err(message) => {
                     f.invoke_focus_field("rgb".into());
                     notify_request(&hooks, NotifyRequest::error(message));
@@ -1806,11 +1825,16 @@ pub fn open_edit_if_pixel(
             let Some(f) = weak.upgrade() else {
                 return;
             };
-            match IfPixelColorDraft::from_form(&f).test(&*host) {
-                Ok(ok) => notify_test_result(&hooks, ok),
-                Err(message) => {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                IfPixelColorDraft::from_form(&f).test(&*host)
+            })) {
+                Ok(Ok(ok)) => notify_test_result(&hooks, ok),
+                Ok(Err(message)) => {
                     f.invoke_focus_field("rgb".into());
                     notify_request(&hooks, NotifyRequest::error(message));
+                }
+                Err(_) => {
+                    notify_request(&hooks, NotifyRequest::plain(IF_TEST_ERROR_MESSAGE))
                 }
             }
         });
@@ -2094,11 +2118,14 @@ pub fn open_edit_if_image(
             };
             let mut d = IfImageDraft::from_form(&f);
             d.image_bytes = image_bytes.borrow().clone();
-            match d.test(&*host) {
-                Ok(ok) => notify_test_result(&hooks, ok),
-                Err(message) => {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.test(&*host))) {
+                Ok(Ok(ok)) => notify_test_result(&hooks, ok),
+                Ok(Err(message)) => {
                     f.invoke_focus_field("capture".into());
                     notify_request(&hooks, NotifyRequest::error(message));
+                }
+                Err(_) => {
+                    notify_request(&hooks, NotifyRequest::plain(IF_TEST_ERROR_MESSAGE))
                 }
             }
         });

@@ -809,7 +809,14 @@ fn attach_if_chrome<C>(
         let Some(f) = weak.upgrade() else {
             return;
         };
-        dialogs_edit2::notify_if_test(&hooks2, test(&f));
+        // `btnTest_Click` wraps `EvaluateCondition()` in try/catch — any
+        // throw (invalid regex, `GetFiles("")`, bad image) shows "Error.
+        // Could not test the IF command." A panic here would otherwise
+        // unwind through the Slint callback and kill the app.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            test(&f)
+        }));
+        dialogs_edit2::notify_if_test(&hooks2, result.unwrap_or(None));
     });
     let weak = form.as_weak();
     let notify = hooks.notify.clone();

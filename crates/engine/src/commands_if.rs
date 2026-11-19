@@ -950,6 +950,18 @@ impl IfFileExistsCommand {
     pub fn eval_condition(&self, _host: &dyn crate::host::PlatformHost) -> bool {
         self.evaluate()
     }
+
+    /// `btnTest_Click`-facing variant: `None` where `evaluate` panics —
+    /// the bare-wildcard `Directory.GetFiles("")` ArgumentException the
+    /// original's try/catch turns into "Error. Could not test the IF
+    /// command." (playback keeps the panic -> "Error executing command"
+    /// path via `process`).
+    pub fn eval_condition_checked(&self, host: &dyn crate::host::PlatformHost) -> Option<bool> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.eval_condition(host)
+        }))
+        .ok()
+    }
 }
 
 impl IfWindowExistsCommand {
