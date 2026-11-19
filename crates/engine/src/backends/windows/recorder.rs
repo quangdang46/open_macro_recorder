@@ -4,13 +4,17 @@
 //! in `crate::recording`.
 //!
 //! The C# hook gated events on `_recording && !_paused` inside the hook
-//! proc; here the gate lives in [`Recorder::on_*`] (`accepts_events`), so
-//! the hook can stay dumb and always forward — same observable behaviour.
+//! proc; the xplat does the same with an atomic check. Here the
+//! [`Recorder`]'s `accepting` flag (an `Arc<AtomicBool>` mirror of
+//! `accepts_events`) is handed to [`InputHook`], whose procs drop gated
+//! events before enqueueing — plus the dispatch-time `accepts_events`
+//! gate in `Recorder::on_*` stays as the authoritative second layer.
 //!
 //! Divergence note: the C# hook casts *every* unrecognized hook message
 //! to `MouseEventCodes` verbatim; `MouseEventCodes::Other(msg)` preserves
 //! those raw ids (XBUTTON etc.) the same way.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -37,6 +41,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// the live [`Settings`] snapshot.
 struct Shared {
     recorder: Mutex<Recorder>,
+    /// Clone of the `Recorder`'s hook-time gate flag, handed to
+    /// [`InputHook::start`] so the LL hook procs can drop paused/stopped
+    /// events before they reach the channel.
+    accepting: Arc<AtomicBool>,
     host: WindowsHost,
     settings: Mutex<Settings>,
 }
@@ -53,9 +61,12 @@ pub struct WinInputRecorder {
 
 impl WinInputRecorder {
     pub fn new() -> Self {
+        let recorder = Recorder::new();
+        let accepting = recorder.accepting_flag();
         Self {
             shared: Arc::new(Shared {
-                recorder: Mutex::new(Recorder::new()),
+                recorder: Mutex::new(recorder),
+                accepting,
                 host: WindowsHost::new(),
                 settings: Mutex::new(Settings::default()),
             }),
@@ -98,7 +109,8 @@ impl InputRecorder for WinInputRecorder {
             return false;
         }
         let shared = Arc::clone(&self.shared);
-        match InputHook::start(move |ev| dispatch_event(&shared, ev)) {
+        let accepting = Arc::clone(&shared.accepting);
+        match InputHook::start(move |ev| dispatch_event(&shared, ev), accepting) {
             Ok(hook) => {
                 self.hook = Some(hook);
                 // `WinInputHook.Start` / RecordForm_Load:
@@ -140,8 +152,11 @@ impl InputRecorder for WinInputRecorder {
     }
 
     /// C# `Stop`: unhook first, `TimeEndPeriod(2)`, then trim trailing
-    /// DELAYs and hand back the recorded list.
+    /// DELAYs and hand back the recorded list. xplat ordering: clear
+    /// `_recording` BEFORE `UnhookWindowsHookEx` so no event enqueued
+    /// between the flag flip and the unhook can pass `accepts_events`.
     fn stop(&mut self) -> Vec<SharedCommand> {
+        lock(&self.shared.recorder).mark_stopped();
         self.hook = None; // Drop unhooks + joins the pump/dispatcher threads.
                           // `stop()` has no `PlatformHost` parameter; the winmm call is
                           // process-global so the module-level FFI is equivalent.

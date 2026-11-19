@@ -942,6 +942,14 @@ impl Inner {
             return RecordStartOutcome::Failed;
         }
 
+        // Windows: clone the session Recorder's hook-time gate flag BEFORE
+        // moving it into the slot — `InputHook`'s procs poll it to drop
+        // paused/stopped input (xplat `_recording && !_paused` compatibility).
+        // The Recorder keeps it in sync on every pause/resume/stop, so no
+        // further plumbing is needed.
+        #[cfg(windows)]
+        let accepting = recorder.accepting_flag();
+
         *lock(&self.recorder) = Some(recorder);
         *lock(&self.record_mode) = mode;
         *lock(&self.pending_record_at) = at_index;
@@ -951,7 +959,11 @@ impl Inner {
         // Windows) that feeds the recorder. A refusal rolls the session
         // back, like the C# `WinInputHook.Start` returning false.
         if self.use_platform_tap {
-            match record_tap::start_input_tap(self.weak()) {
+            #[cfg(windows)]
+            let tap_result = record_tap::start_input_tap(self.weak(), accepting);
+            #[cfg(not(windows))]
+            let tap_result = record_tap::start_input_tap(self.weak());
+            match tap_result {
                 Ok(tap) => *lock(&self.input_tap) = Some(tap),
                 Err(e) => {
                     lock(&self.recorder).take();

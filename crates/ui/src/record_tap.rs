@@ -18,6 +18,8 @@
 //! events through `Inner::feed_*` directly.
 
 use std::sync::Weak;
+#[cfg(windows)]
+use std::sync::{atomic::AtomicBool, Arc};
 
 use crate::record_play::Inner;
 
@@ -124,16 +126,26 @@ pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, Stri
 
 /// Windows: `InputHook` runs its own pump + dispatcher threads and calls
 /// `on_event` per low-level input event — feed them straight into `Inner`.
+/// `accepting` is the session `Recorder`'s hook-time gate flag
+/// (`Recorder::accepting_flag`): the LL hook procs drop events while it
+/// reads false, so input during pause/after stop is never enqueued —
+/// the xplat's `_recording && !_paused`-inside-the-proc behaviour.
 #[cfg(windows)]
-pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, String> {
+pub(crate) fn start_input_tap(
+    inner: Weak<Inner>,
+    accepting: Arc<AtomicBool>,
+) -> Result<InputTapHandle, String> {
     use openrecorder_engine::backends::InputHook;
 
     let ready_inner = inner.clone();
-    let hook = InputHook::start(move |ev| {
-        if let Some(inner) = inner.upgrade() {
-            inner.feed_windows_input(ev);
-        }
-    })
+    let hook = InputHook::start(
+        move |ev| {
+            if let Some(inner) = inner.upgrade() {
+                inner.feed_windows_input(ev);
+            }
+        },
+        accepting,
+    )
     .map_err(|e| e.to_string())?;
     // C# `RecordForm_Load` stamps `_timeHolder` only after the hooks
     // install — re-arm the delay clock now that events can flow.

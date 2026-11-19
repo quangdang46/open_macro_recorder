@@ -21,6 +21,7 @@
 //!   modifier events to plain VK `KeyDown`/`KeyUp` before calling
 //!   [`Recorder::on_key_event`]. `KeyPress` is never recorded.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::command::{MacroCommand, SharedCommand};
@@ -298,6 +299,16 @@ pub struct Recorder {
     just_resumed: bool,
     last_event_ms: i64,
     commands_changed: Option<Box<dyn FnMut() + Send>>,
+    /// Hook-time mirror of [`Recorder::accepts_events`] — `true` iff
+    /// `recording && !paused`, re-synced by every flag mutation below.
+    /// Platform backends share the `Arc` with their OS hook procs
+    /// (WH_KEYBOARD_LL/WH_MOUSE_LL) so input occurring during pause or
+    /// after stop is never enqueued — the xplat checks
+    /// `_recording && !_paused` inside the proc; the original
+    /// uninstalls the hooks. A plain atomic load is safe to poll from a
+    /// hook callback (no Mutex). The dispatch-time `accepts_events`
+    /// gate stays authoritative for anything already enqueued.
+    accepting: Arc<AtomicBool>,
 }
 
 impl Default for Recorder {
@@ -316,7 +327,24 @@ impl Recorder {
             just_resumed: false,
             last_event_ms: 0,
             commands_changed: None,
+            accepting: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Clone of the hook-time gate flag — `true` iff `recording &&
+    /// !paused`. Hand to the platform input hook so its procs can drop
+    /// gated events before they reach the channel (see the field docs).
+    pub fn accepting_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.accepting)
+    }
+
+    /// Re-publish `recording && !paused` to the hook-time gate. Called
+    /// at the end of every `recording`/`paused` mutation while the
+    /// caller holds the recorder lock, so the flag can never observe a
+    /// torn state relative to `accepts_events`.
+    fn sync_accepting(&self) {
+        self.accepting
+            .store(self.recording && !self.paused, Ordering::Release);
     }
 
     /// Recorded commands so far (live view for the UI's record preview).
@@ -573,11 +601,13 @@ impl InputRecorder for Recorder {
         self.just_resumed = false;
         self.commands.clear();
         self.recording = true;
+        self.sync_accepting();
         true
     }
 
     fn pause(&mut self) {
         self.paused = true;
+        self.sync_accepting();
     }
 
     /// C# `Resume`: unpauses, arms the keyup suppression and resets the clock
@@ -586,6 +616,7 @@ impl InputRecorder for Recorder {
         self.paused = false;
         self.just_resumed = true;
         self.last_event_ms = host.tick_count();
+        self.sync_accepting();
     }
 
     fn clear(&mut self) {
@@ -610,6 +641,7 @@ impl InputRecorder for Recorder {
     /// removed — a recording can legitimately end as a lone `DELAY`.
     fn stop(&mut self) -> Vec<SharedCommand> {
         self.recording = false;
+        self.sync_accepting();
         while self.commands.len() > 1
             && self
                 .commands
@@ -620,6 +652,19 @@ impl InputRecorder for Recorder {
             self.commands.pop();
         }
         self.commands.clone()
+    }
+}
+
+impl Recorder {
+    /// Flip `recording` off (and the hook-time gate with it) WITHOUT the
+    /// trailing-DELAY trim — the xplat clears `_recording` BEFORE
+    /// `UnhookWindowsHookEx`, so platform backends call this first, then
+    /// unhook, then [`Recorder::stop`] for the trim + command list.
+    /// Idempotent; events already enqueued still hit the dispatch-time
+    /// `accepts_events` gate and drop.
+    pub fn mark_stopped(&mut self) {
+        self.recording = false;
+        self.sync_accepting();
     }
 }
 
@@ -1234,5 +1279,47 @@ mod tests {
         let out = merge_recorded(&existing, recorded, RecordMergeMode::InsertAtCursor, &[]);
         assert_eq!(out.commands.len(), 2);
         assert_eq!(out.undo_index, 0);
+    }
+
+    // ---- hook-time accepting gate (R9) ----
+
+    #[test]
+    fn accepting_flag_tracks_recording_and_pause() {
+        use std::sync::atomic::Ordering;
+        let (mut rec, mut host, _settings) = started_recorder(0);
+        let gate = rec.accepting_flag();
+        assert!(gate.load(Ordering::Acquire));
+        rec.pause();
+        assert!(!gate.load(Ordering::Acquire));
+        host.tick_ms = 10;
+        rec.resume(&host);
+        assert!(gate.load(Ordering::Acquire));
+        rec.stop();
+        assert!(!gate.load(Ordering::Acquire));
+        // A fresh Recorder starts gated off.
+        let rec2 = Recorder::new();
+        assert!(!rec2.accepting_flag().load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn mark_stopped_disarms_without_trimming_then_stop_trims() {
+        use std::sync::atomic::Ordering;
+        let (mut rec, mut host, settings) = started_recorder(0);
+        let gate = rec.accepting_flag();
+        host.tick_ms = 5;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        // Trailing DELAYs survive mark_stopped — the trim belongs to stop().
+        rec.commands.push(shared_cmd(DelayCommand {
+            pause_in_milliseconds: 9,
+            randomize: false,
+            randomize_milliseconds: 0,
+        }));
+        rec.mark_stopped();
+        assert!(!rec.is_recording());
+        assert!(!gate.load(Ordering::Acquire));
+        assert_eq!(rec.command_count(), 3); // delay + key + trailing delay
+        let out = rec.stop();
+        assert_eq!(out.len(), 2); // trailing DELAY trimmed by stop()
+        assert!(!gate.load(Ordering::Acquire));
     }
 }

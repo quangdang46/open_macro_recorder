@@ -454,8 +454,11 @@ impl RecordedInput {
 ///   C# `KeyboardCallback` reads only `VirtualKeyCode` and never checks
 ///   `flags`, so playback-injected keys record mid-session just like the
 ///   original. Up/down comes from `LLKHF_UP`. The C# recording/pause
-///   gating and delay-command insertion are recorder concerns, not hook
-///   concerns.
+///   gating and delay-command insertion are recorder concerns; here BOTH
+///   layers gate — the proc drops events while the recorder's
+///   `accepting` flag is false (hook-time, like the xplat's
+///   `_recording && !_paused` check) and `Recorder::on_*` re-checks at
+///   dispatch time for anything already enqueued.
 /// - Mouse: EVERY hook message is delivered verbatim (the C# default branch
 ///   records unknown messages as raw codes); zero-delta wheel messages are
 ///   still delivered and the consumer decides (see `mouse_event_code`).
@@ -472,13 +475,24 @@ pub struct InputHook {
 /// `extern "system"` fns and LL hook callbacks always run on the installing
 /// (pump) thread, so one recorder at a time is the supported configuration
 /// (same effective limitation as the C# single `WinInputHook` instance).
-static RECORDER_TX: Mutex<Option<Sender<RecordedInput>>> = Mutex::new(None);
+/// The paired [`AtomicBool`] is the recorder's hook-time gate
+/// (`Recorder::accepting_flag`): procs drop events while it is false —
+/// the xplat checks `_recording && !_paused` inside the proc, the
+/// original uninstalls the hooks on pause. It stays a cheap atomic load
+/// because the proc runs on the WH_KEYBOARD_LL/WH_MOUSE_LL callback.
+static RECORDER_TX: Mutex<Option<(Sender<RecordedInput>, Arc<AtomicBool>)>> = Mutex::new(None);
 
 impl InputHook {
     /// Install both LL hooks. `on_event` is invoked on the dispatcher thread
     /// once per observed input event until the recorder is dropped.
-    /// Returns `Err` if either hook fails to install.
-    pub fn start(on_event: impl FnMut(RecordedInput) + Send + 'static) -> std::io::Result<Self> {
+    /// `accepting` is the recorder's hook-time gate flag (see
+    /// [`Recorder::accepting_flag`](crate::recording::Recorder::accepting_flag)):
+    /// while it reads false the procs still call `CallNextHookEx` but do
+    /// not enqueue. Returns `Err` if either hook fails to install.
+    pub fn start(
+        on_event: impl FnMut(RecordedInput) + Send + 'static,
+        accepting: Arc<AtomicBool>,
+    ) -> std::io::Result<Self> {
         let (events_tx, events_rx) = std::sync::mpsc::channel::<RecordedInput>();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
         let (dispatcher_quit_tx, dispatcher_quit_rx) = channel::<()>();
@@ -489,7 +503,7 @@ impl InputHook {
                 let tid = unsafe { GetCurrentThreadId() };
                 // Publish the event channel BEFORE installing the hooks so no
                 // early event can be lost.
-                *RECORDER_TX.lock().unwrap() = Some(events_tx);
+                *RECORDER_TX.lock().unwrap() = Some((events_tx, accepting));
                 // SAFETY: LL hooks with hMod NULL install for the calling
                 // thread; the procs are 'static fns.
                 let kbd =
@@ -624,8 +638,12 @@ unsafe extern "system" fn kbd_hook_proc(n_code: i32, w_param: WPARAM, l_param: L
             up: flags & pure::LLKHF_UP != 0,
             sys: matches!(w_param.0 as u32, WM_SYSKEYDOWN | WM_SYSKEYUP),
         };
-        if let Some(tx) = RECORDER_TX.lock().unwrap().as_ref() {
-            let _ = tx.send(ev);
+        if let Some((tx, gate)) = RECORDER_TX.lock().unwrap().as_ref() {
+            // Hook-time gate (xplat `_recording && !_paused` inside the
+            // proc): paused/stopped input is dropped here, never enqueued.
+            if gate.load(Ordering::Acquire) {
+                let _ = tx.send(ev);
+            }
         }
     }
     // Always pass through: recording observes, never suppresses
@@ -648,8 +666,10 @@ unsafe extern "system" fn mouse_hook_proc(
             y: s.pt.y,
             mouse_data: s.mouseData,
         };
-        if let Some(tx) = RECORDER_TX.lock().unwrap().as_ref() {
-            let _ = tx.send(ev);
+        if let Some((tx, gate)) = RECORDER_TX.lock().unwrap().as_ref() {
+            if gate.load(Ordering::Acquire) {
+                let _ = tx.send(ev);
+            }
         }
     }
     unsafe { CallNextHookEx(None, n_code, w_param, l_param) }
