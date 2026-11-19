@@ -62,12 +62,6 @@ struct EnumCtx {
     /// abort the process across the FFI boundary instead of reaching the
     /// playback engine's `catch_unwind`).
     invalid_regex_hit: bool,
-    /// C# `EnumWindowsProc`/`EnumRegexWindowsProc` exclusions, resolved
-    /// once per enumeration: the `Progman` "Program Manager" window, the
-    /// desktop window, and any window parented to `Shell_TrayWnd`.
-    progman: HWND,
-    desktop: HWND,
-    tray: HWND,
 }
 
 struct TitleMatcher {
@@ -126,12 +120,22 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
+        // C# resolves the exclusion handles INSIDE every callback
+        // (WinApi.cs titles + regex procs): `FindWindow("Shell_TrayWnd")`,
+        // `GetDesktopWindow()`, `FindWindow("Progman","Program Manager")`.
+        // A missing taskbar yields a null handle — and C#'s
+        // `owner == tray` then excludes every unowned top-level window;
+        // `find_window_handle` returns the same null HWND, preserving
+        // that quirk.
+        let progman = find_window_handle("Progman", Some("Program Manager"));
+        let desktop = GetDesktopWindow();
+        let tray = find_window_handle(TRAY_WND_CLASS, None);
         // C# excludes the Progman window, the desktop window, and windows
         // whose owner is the taskbar (`GetWindowLong(hWnd, -8) == tray`).
-        if hwnd == ctx.progman || hwnd == ctx.desktop {
+        if hwnd == progman || hwnd == desktop {
             return BOOL(1);
         }
-        if GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) == ctx.tray.0 as isize {
+        if GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) == tray.0 as isize {
             return BOOL(1);
         }
         let mut buf = [0u16; MAXTITLE + 1];
@@ -182,12 +186,6 @@ fn find_window_handle(class: &str, name: Option<&str>) -> HWND {
 /// Run `EnumWindows` with `ctx`; enumeration errors are ignored like the
 /// C# (the callback return value is the only control flow).
 fn enum_windows(ctx: &mut EnumCtx) {
-    // The C# resolves the exclusion handles inside the callback on every
-    // window; resolving once up front is observationally identical.
-    ctx.progman = find_window_handle("Progman", Some("Program Manager"));
-    // SAFETY: plain Win32 call.
-    ctx.desktop = unsafe { GetDesktopWindow() };
-    ctx.tray = find_window_handle(TRAY_WND_CLASS, None);
     let ptr = ctx as *mut EnumCtx;
     // SAFETY: ctx outlives the call; the callback only touches it.
     unsafe {
@@ -203,9 +201,6 @@ pub fn window_titles() -> Vec<String> {
         titles: Vec::new(),
         found: HWND::default(),
         invalid_regex_hit: false,
-        progman: HWND::default(),
-        desktop: HWND::default(),
-        tray: HWND::default(),
     };
     enum_windows(&mut ctx);
     ctx.titles
@@ -286,9 +281,6 @@ pub fn window_exists(title: &str, treat_as_regex: bool) -> bool {
         titles: Vec::new(),
         found: HWND::default(),
         invalid_regex_hit: false,
-        progman: HWND::default(),
-        desktop: HWND::default(),
-        tray: HWND::default(),
     };
     enum_windows(&mut ctx);
     ctx.titles
@@ -303,9 +295,6 @@ pub fn find_window_by_title(title: &str, treat_as_regex: bool) -> Option<HWND> {
         titles: Vec::new(),
         found: HWND::default(),
         invalid_regex_hit: false,
-        progman: HWND::default(),
-        desktop: HWND::default(),
-        tray: HWND::default(),
     };
     enum_windows(&mut ctx);
     // C# `Regex.IsMatch` throws `ArgumentException` on the first
