@@ -2714,12 +2714,34 @@ fn save_for_close(ctx: &ShellCtx) {
         )
     };
     if let Some(path) = named {
-        let _ = ctx.state.borrow_mut().save_file(&path);
+        // C# `SaveFile` has no try/catch — an IO error is an unhandled
+        // FormClosing exception (process death, H1 class). Surface the
+        // same "Error" dialog the manual save path uses instead of
+        // silently losing the write.
+        if let Err(e) = ctx.state.borrow_mut().save_file(&path) {
+            eprintln!("openrecorder: cannot save {path}: {e}");
+            message_dialog()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Error")
+                .set_description(e.to_string())
+                .show();
+        }
     } else if !empty {
         // Untitled `Save()` routes through C# `SaveAS` — the picked
         // path rewrites `Text`, dropping the license suffix.
         if let Some(path) = pick_save_file() {
-            let _ = ctx.state.borrow_mut().save_as_file(&path.to_string_lossy());
+            if let Err(e) = ctx
+                .state
+                .borrow_mut()
+                .save_as_file(&path.to_string_lossy())
+            {
+                eprintln!("openrecorder: cannot save {}: {e}", path.display());
+                message_dialog()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("Error")
+                    .set_description(e.to_string())
+                    .show();
+            }
         }
     }
 }

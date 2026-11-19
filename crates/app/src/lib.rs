@@ -113,12 +113,16 @@ pub fn payload_from_bytes(bytes: &[u8]) -> Result<String> {
     Ok(eng::mcr::decode_csharp_bytes(bytes))
 }
 
-/// Tolerant per-line parse — the `MacroRunner/Program.cs` contract
-/// (`CreateFromCommandString(line.Trim())` per line, `null` results
-/// skipped). Unlike [`eng::mcr::parse_commands`] this does NOT apply the
+/// Tolerant per-line parse for the compiled-runner/self-payload path.
+/// Unlike [`eng::mcr::parse_commands`] this does NOT apply the
 /// `<int> : ` delay prefix and DOES trim each line — matching the
-/// runner, not `ReadCommandsFromFile`. Malformed lines are dropped
-/// instead of aborting the whole macro.
+/// runner's per-line `CreateFromCommandString(line.Trim())` loop.
+/// Malformed and unknown lines are dropped instead of aborting the
+/// whole macro: the reference `extp_etl` would crash here
+/// (`Add(null)` → NRE / `int.Parse` throw); skipping is the
+/// never-crash-policy substitution (internal notes.md E5/L-residuals).
+/// Reachable only via hand-edited payloads — compiled exes emit
+/// well-formed lines.
 pub fn parse_commands_tolerant(text: &str) -> Vec<eng::SharedCommand> {
     let mut out = Vec::new();
     // `StreamReader.ReadLine` splits on `\r\n`, lone `\r` and `\n`.
