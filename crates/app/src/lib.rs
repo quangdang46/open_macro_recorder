@@ -107,16 +107,25 @@ pub enum PayloadSource {
     /// exe): tolerant per-line parse, `extp_etl`
     /// `ReadCommandsFromMultilineString` compatibility.
     CompiledExe,
-    /// Raw `.mcr`/`.mcrpack` text passed as a file argument: strict
-    /// `ReadCommandsFromFile` parse — `<int> : ` delay prefixes honoured,
-    /// first malformed line aborts.
-    RawText,
+    /// `.mcrpack` text passed as a file argument (`serialize_with_trailer`
+    /// output): `abortkey=` trailer lines are consumed as playback
+    /// settings, the remaining text gets the strict `ReadCommandsFromFile`
+    /// parse — `<int> : ` delay prefixes honoured, first malformed line
+    /// aborts.
+    RawMcrPack,
+    /// Plain `.mcr` text passed as a file argument: NO trailer extraction —
+    /// every line goes through the strict parse, so a stray `abortkey=`
+    /// line is an unknown-command error exactly like the original's
+    /// file-open path (`ReadCommandsFromFile` has no trailer concept).
+    RawMcr,
 }
 
 /// Interpret raw file bytes as a runnable payload: compiled exe -> extract
-/// the appended section; anything else -> the bytes ARE the payload text
-/// (a `.mcrpack` / plain `.mcr`). The returned [`PayloadSource`] tells the
-/// caller which parse mode applies.
+/// the appended section; anything else -> the bytes ARE the payload text.
+/// Non-exe bytes default to [`PayloadSource::RawMcrPack`]; callers that
+/// know the file name should refine to [`PayloadSource::RawMcr`] for a
+/// `.mcr` extension (see [`read_payload_file`]). The returned
+/// [`PayloadSource`] tells the caller which parse mode applies.
 pub fn payload_from_bytes(bytes: &[u8]) -> Result<(String, PayloadSource)> {
     // The original `new StreamReader(stream)` decodes UTF-8 with U+FFFD
     // replacement and never fails on byte content — same for the
@@ -127,7 +136,10 @@ pub fn payload_from_bytes(bytes: &[u8]) -> Result<(String, PayloadSource)> {
             PayloadSource::CompiledExe,
         ));
     }
-    Ok((eng::mcr::decode_csharp_bytes(bytes), PayloadSource::RawText))
+    Ok((
+        eng::mcr::decode_csharp_bytes(bytes),
+        PayloadSource::RawMcrPack,
+    ))
 }
 
 /// Tolerant per-line parse for the compiled-runner/self-payload path.
@@ -253,7 +265,7 @@ pub fn play_payload(payload: &str) -> i32 {
 
 /// [`play_payload`] for `openrecorder-run <file>`: the source decides the
 /// parse mode — compiled-exe payloads keep the tolerant per-line parse,
-/// raw `.mcr`/`.mcrpack` text gets the strict `ReadCommandsFromFile`
+/// raw `.mcrpack`/`.mcr` text gets the strict `ReadCommandsFromFile`
 /// parse so `<int> : ` delay prefixes survive.
 pub fn play_payload_source(payload: &str, source: PayloadSource) -> i32 {
     play_payload_with(payload, source, eng::backends::create_host())
@@ -264,9 +276,14 @@ fn play_payload_with(
     source: PayloadSource,
     platform_host: Box<dyn eng::PlatformHost>,
 ) -> i32 {
-    let (macro_text, trailer_line) = {
-        let (text, _) = eng::extract_compiled_exe_trailer(payload);
-        (text, eng::compiled_exe_trailer_line(payload))
+    // Only compiled-exe and `.mcrpack` payloads carry the `abortkey=`
+    // trailer section; a plain `.mcr` file argument is parsed whole.
+    let (macro_text, trailer_line) = match source {
+        PayloadSource::RawMcr => (payload.to_string(), None),
+        _ => {
+            let (text, _) = eng::extract_compiled_exe_trailer(payload);
+            (text, eng::compiled_exe_trailer_line(payload))
+        }
     };
 
     // Original `extp_etl` `Settings`: every playback field is a fixed
@@ -298,13 +315,15 @@ fn play_payload_with(
         PayloadSource::CompiledExe => parse_commands_tolerant(&macro_text),
         // `ReadCommandsFromFile`: delay-prefix aware, first malformed
         // line aborts — same contract as `--play` (`cli.rs`).
-        PayloadSource::RawText => match eng::mcr::parse_commands(&macro_text) {
-            Ok(cmds) => cmds,
-            Err(e) => {
-                eprintln!("openrecorder-run: {e}");
-                return 1;
+        PayloadSource::RawMcrPack | PayloadSource::RawMcr => {
+            match eng::mcr::parse_commands(&macro_text) {
+                Ok(cmds) => cmds,
+                Err(e) => {
+                    eprintln!("openrecorder-run: {e}");
+                    return 1;
+                }
             }
-        },
+        }
     };
     if commands.is_empty() {
         eprintln!("Empty macro.");
@@ -339,10 +358,23 @@ fn play_payload_with(
 
 /// Read `path` and return the runnable payload text plus its
 /// [`PayloadSource`] — used by `openrecorder-run <file>` for `.mcrpack`
-/// payloads and for inspecting a compiled exe's embedded section.
+/// payloads and for inspecting a compiled exe's embedded section. A `.mcr`
+/// extension selects [`PayloadSource::RawMcr`] (no trailer extraction);
+/// other textual payloads keep [`PayloadSource::RawMcrPack`].
 pub fn read_payload_file(path: &Path) -> Result<(String, PayloadSource)> {
     let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
-    payload_from_bytes(&bytes)
+    let (text, source) = payload_from_bytes(&bytes)?;
+    let source = match source {
+        PayloadSource::RawMcrPack
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("mcr")) =>
+        {
+            PayloadSource::RawMcr
+        }
+        s => s,
+    };
+    Ok((text, source))
 }
 
 /// Locate the `openrecorder-run` template next to the running executable —
@@ -411,7 +443,7 @@ mod tests {
         let text = "DELAY : 5\nabortkey=1;abortkeymod=0;pausekey=2;pausekeymod=0;hideplaybox=0;blockinput=0";
         let (payload, source) = payload_from_bytes(text.as_bytes()).unwrap();
         assert_eq!(payload, text);
-        assert_eq!(source, PayloadSource::RawText);
+        assert_eq!(source, PayloadSource::RawMcrPack);
     }
 
     #[test]
@@ -490,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn play_payload_raw_text_honours_delay_prefixes() {
+    fn play_payload_raw_mcr_honours_delay_prefixes() {
         // `openrecorder-run file.mcr` parses like `ReadCommandsFromFile`:
         // `<int> : ` prefixes become DelayCommands — the tolerant
         // payload parse would drop those lines entirely.
@@ -498,7 +530,7 @@ mod tests {
         assert_eq!(
             play_payload_with(
                 payload,
-                PayloadSource::RawText,
+                PayloadSource::RawMcr,
                 Box::new(eng::HeadlessHost::new())
             ),
             0
@@ -509,11 +541,24 @@ mod tests {
         assert_eq!(
             play_payload_with(
                 "250 : DELAY\nDELAY : notanint\nDELAY : 5",
-                PayloadSource::RawText,
+                PayloadSource::RawMcr,
                 Box::new(eng::HeadlessHost::new())
             ),
             1
         );
+        // A stray `abortkey=` line reaches the strict parser under RawMcr
+        // (no trailer extraction) where it is an unknown command — skipped
+        // per the never-crash policy, so playback still succeeds but the
+        // trailer does NOT configure hotkeys. Under RawMcrPack the same
+        // text is consumed as the settings trailer. (The hotkey difference
+        // is unobservable through the headless host; both exit 0.)
+        let with_trailer = "DELAY : 5\nabortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
+        for source in [PayloadSource::RawMcr, PayloadSource::RawMcrPack] {
+            assert_eq!(
+                play_payload_with(with_trailer, source, Box::new(eng::HeadlessHost::new())),
+                0
+            );
+        }
         // Same malformed text under CompiledExe source still plays the
         // surviving lines (tolerant drop).
         assert_eq!(
@@ -524,5 +569,25 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn read_payload_file_distinguishes_mcr_from_mcrpack() {
+        let dir = std::env::temp_dir().join(format!("or_payload_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "DELAY : 5\nabortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
+        let mcr = dir.join("t.mcr");
+        let pack = dir.join("t.mcrpack");
+        let upper = dir.join("T.MCR");
+        std::fs::write(&mcr, text).unwrap();
+        std::fs::write(&pack, text).unwrap();
+        std::fs::write(&upper, text).unwrap();
+        assert_eq!(read_payload_file(&mcr).unwrap().1, PayloadSource::RawMcr);
+        assert_eq!(
+            read_payload_file(&pack).unwrap().1,
+            PayloadSource::RawMcrPack
+        );
+        assert_eq!(read_payload_file(&upper).unwrap().1, PayloadSource::RawMcr);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
