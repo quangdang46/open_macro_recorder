@@ -101,8 +101,9 @@ fn send_control_v(host: &dyn PlatformHost, _playback: &mut dyn PlaybackHost) {
 /// snapshot -> pause 300ms -> clear -> set text (with poll) -> pause 100ms ->
 /// Ctrl+V -> pause 1000ms -> restore snapshot.
 ///
-/// Callers keep their own guards: TYPE TEXT returns early on empty text while
-/// TYPE ENVIRONMENT types an empty string when the variable is unset — the
+/// Callers keep their own guards: TYPE TEXT returns early on empty text
+/// while TYPE ENVIRONMENT pastes even an empty value (raw env value in
+/// app mode, `ToString("")` -> "G" date in compiled-runner mode) — the
 /// helper performs the full sequence unconditionally.
 pub fn type_text_via_clipboard(
     text: &str,

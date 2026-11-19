@@ -735,26 +735,22 @@ impl MacroCommand for IfImageCommand {
 
 impl IfImageCommand {
     fn evaluate(&self, ctx: &mut CommandContext) -> bool {
-        // C# `IfImageCommand.EvaluateCondition` returns `NOTFound` when
-        // `ImageBytes == null` — an empty image field takes the
-        // else-branch, NOT a crash.
-        let Some(bytes) = &self.image_bytes else {
-            return self.not_found;
-        };
-        // C# IfImageCommand uses SearchRegion ?? full screen with NO
-        // clamping, captured via `FindImageCommand.GetScreenshotFromRect`
-        // (the cursor-park helper).
+        // C# `IfImageCommand.EvaluateCondition` captures FIRST
+        // (`GetScreenshotFromRect` = cursor-park + 200 ms + capture),
+        // then dereferences the image — a null/undecodable `ImageToFind`
+        // NRE-crashes the process AFTER the park/capture side-effects.
+        // The port keeps the side-effects and takes `not_found` instead
+        // of crashing (documented H1 robustness policy).
         let region = self.search_region.unwrap_or(Rect::new(
             0,
             0,
             ctx.host.screen_width(),
             ctx.host.screen_height(),
         ));
-        // C# captures via `CaptureWithCursorPark` BEFORE checking the
-        // decoded payload — an undecodable image still parks the cursor,
-        // waits 200 ms and captures, then takes `not_found` (same ordering
-        // as `FindImageCommand::process` in commands/misc.rs).
         let Some(cap) = capture_with_cursor_park(region, ctx.host) else {
+            return self.not_found;
+        };
+        let Some(bytes) = &self.image_bytes else {
             return self.not_found;
         };
         let Some(small) = decode_to_rgb24(bytes) else {
@@ -1072,6 +1068,7 @@ mod tests {
             settings,
             own_kind,
             own_mouse_event_code,
+            compiled_runner: false,
         };
         f(&mut cx)
     }

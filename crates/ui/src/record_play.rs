@@ -83,6 +83,13 @@ pub enum UiRequest {
     ShowMessage(String),
     /// `MessageBox.Show(text, caption)` variant — explicit C# caption.
     ShowMessageTitled { text: String, title: String },
+    /// `IPlaybackHost.ShowMessageBlocking` — the C# `MESSAGE BOX`
+    /// command's modal `TopMostMessageBox`; the worker blocks on `reply`
+    /// until the dialog is dismissed.
+    ShowMessageModal {
+        text: String,
+        reply: mpsc::Sender<()>,
+    },
     /// `IPlaybackHost.ConfirmYesNo` — reply `true` = Yes.
     ConfirmYesNo {
         text: String,
@@ -299,6 +306,17 @@ impl PlaybackHost for AppPlaybackHost {
             text: text.to_string(),
             title: caption.to_string(),
         });
+    }
+
+    /// `TopMostMessageBox` — modal OK; the worker blocks on `recv` like
+    /// the C# playback thread blocks inside `MessageBox.Show`.
+    fn show_message_blocking(&self, text: &str) {
+        let (tx, rx) = mpsc::channel();
+        self.push(UiRequest::ShowMessageModal {
+            text: text.to_string(),
+            reply: tx,
+        });
+        let _ = rx.recv();
     }
 
     /// `ConfirmRequested` — modal Yes/No; `false` when the UI never answers
@@ -721,10 +739,8 @@ impl Inner {
     #[cfg(target_os = "macos")]
     pub(crate) fn feed_recorded_event(&self, ev: RecordedInputEvent) {
         match ev {
-            RecordedInputEvent::Key { vk, down } | RecordedInputEvent::Modifier { vk, down } => {
-                // C# `RecordModifier` emits a plain KeyboardCommand —
-                // flagsChanged inference already happened in the tap.
-                // macOS `MacInputRecorder` clears `_justResumed` even on
+            RecordedInputEvent::Key { vk, down } => {
+                // C# `MacInputRecorder` clears `_justResumed` even on
                 // a skipped keyup — only the Windows SysHook path keeps
                 // it set, so route through the macOS variant.
                 self.record_key_event_macos(
@@ -735,6 +751,16 @@ impl Inner {
                         KeyboardEventType::KeyUp
                     },
                 );
+            }
+            RecordedInputEvent::Modifier { vk, down } => {
+                // C# `OnEvent` case 12 (`flagsChanged`) records
+                // modifiers UNCONDITIONALLY — no empty-list/just-resumed
+                // keyup skip.
+                let settings = self.settings();
+                let host = self.host.clone();
+                let _ = self.with_recorder(|rec| {
+                    rec.on_macos_modifier_event(vk, down, &*host, &settings)
+                });
             }
             RecordedInputEvent::MouseMove { x, y } => self.record_mouse_move(x, y),
             RecordedInputEvent::MouseButton { button, down, x, y } => {

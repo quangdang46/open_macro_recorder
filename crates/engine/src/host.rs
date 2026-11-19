@@ -216,6 +216,13 @@ pub trait PlaybackHost: Send {
     fn show_message_captioned(&self, text: &str, _caption: &str) {
         self.show_message(text);
     }
+    /// `TopMostMessageBox` — the C# `MESSAGE BOX` command's modal OK
+    /// dialog BLOCKS the playback thread until dismissed. Hosts with a
+    /// real UI should block on a reply channel like `confirm_yes_no`;
+    /// the default falls back to the non-blocking `show_message`.
+    fn show_message_blocking(&self, text: &str) {
+        self.show_message(text);
+    }
     /// Yes/No dialog; returns true on Yes.
     fn confirm_yes_no(&self, _text: &str) -> bool {
         false

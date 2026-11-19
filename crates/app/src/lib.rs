@@ -259,6 +259,10 @@ fn play_payload_with(payload: &str, platform_host: Box<dyn eng::PlatformHost>) -
     // Same PLAY MACRO inlining as the UI playback path — see cli.rs.
     let collection = eng::collection::playback_collection(commands);
     let engine = eng::PlaybackEngine::new(platform_host, Box::new(playback_host), settings);
+    // The compiled runner is the `extp.etl` template build — its
+    // command semantics (e.g. TYPE ENVIRONMENT) differ from the
+    // recorder app's.
+    engine.set_compiled_runner(true);
     engine.load_collection(&collection);
 
     let (tx, rx) = std::sync::mpsc::channel::<()>();

@@ -398,6 +398,33 @@ impl Recorder {
         self.on_key_event_inner(vk, event, false, true, host, settings);
     }
 
+    /// macOS `flagsChanged` path — C# `OnEvent` case 12 clears
+    /// `_justResumed` and calls `RecordModifier` UNCONDITIONALLY: a
+    /// modifier press/release is always recorded, even as the first
+    /// event after start/resume or while the list is still empty (no
+    /// keyup suppression — that check only wraps the key-event arms).
+    pub fn on_macos_modifier_event(
+        &mut self,
+        vk: i32,
+        down: bool,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        if !self.accepts_events() || !settings.enable_keyboard_recording {
+            return;
+        }
+        self.just_resumed = false;
+        self.add_delay(host);
+        self.add(shared(KeyboardCommand {
+            key_code: vk,
+            key_event_type: if down {
+                KeyboardEventType::KeyDown
+            } else {
+                KeyboardEventType::KeyUp
+            },
+        }));
+    }
+
     fn on_key_event_inner(
         &mut self,
         vk: i32,

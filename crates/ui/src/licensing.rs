@@ -161,7 +161,9 @@ impl LicenseState {
     pub fn register(&self, username: &str, serial: &str) -> LicenseVerify {
         let username = username.trim();
         let serial = serial.trim();
-        match eng::verify_key(username, serial) {
+        // C# `VerifySerialNumber(user, serial)` rejects empty credentials
+        // before the bypass regex can match the serial alone.
+        match eng::verify_credentials(username, serial) {
             eng::VerifyResult::Ok => {
                 let record = LicenseRecord {
                     email: username.to_string(),
@@ -420,11 +422,12 @@ mod tests {
             lic.register("jane", "AAAA-BBBB-CCCC-DDDD"),
             LicenseVerify::Expired
         );
-        // Bypass serial -> Expired regardless of the username (the C#
-        // bypass regex short-circuits before any signature check).
+        // Empty (post-trim) username -> Invalid: C# VerifySerialNumber
+        // rejects empty credentials before the bypass regex can match
+        // the serial alone.
         assert_eq!(
             lic.register("  ", "AAAA-BBBB-CCCC-DDDD"),
-            LicenseVerify::Expired
+            LicenseVerify::Invalid
         );
         // Nothing was written — the in-memory state stays empty.
         assert_eq!(lic.verify_serial(), LicenseVerify::NotRegistered);

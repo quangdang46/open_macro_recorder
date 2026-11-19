@@ -254,6 +254,16 @@ impl PlaybackHost for LauncherPlaybackHost {
         });
     }
 
+    /// `TopMostMessageBox` — modal OK; the worker blocks on `recv`.
+    fn show_message_blocking(&self, text: &str) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.push(UiRequest::ShowMessageModal {
+            text: text.to_string(),
+            reply: tx,
+        });
+        let _ = rx.recv();
+    }
+
     /// `ConfirmRequested` — modal Yes/No; `false` when the UI never answers.
     fn confirm_yes_no(&self, text: &str) -> bool {
         let (tx, rx) = std::sync::mpsc::channel();

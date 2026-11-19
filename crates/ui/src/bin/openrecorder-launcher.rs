@@ -248,7 +248,10 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 return;
             }
             let _ = slint::invoke_from_event_loop(move || {
-                openrecorder_ui::dialog_shell::show_exception_dialog(&text);
+                // In-loop variant — the nested `run_event_loop` inside
+                // `show_exception_dialog` would panic on the already
+                // running loop.
+                openrecorder_ui::dialog_shell::show_exception_dialog_in_loop(&text);
             });
         });
     }
@@ -782,11 +785,22 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // macOS dark mode would otherwise give every window a dark
         // titlebar/traffic lights — the original is a light-theme app.
         slint::Timer::single_shot(std::time::Duration::ZERO, strips::force_light_appearance);
-        match slint::run_event_loop() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
+        // Same `Program.Main` catch-all the recorder has: a panic
+        // escaping the event loop -> `ExceptionForm` -> exit 0.
+        openrecorder_ui::dialog_shell::install_panic_hook();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            slint::run_event_loop()
+        }));
+        match result {
+            Ok(Ok(())) => ExitCode::SUCCESS,
+            Ok(Err(e)) => {
                 eprintln!("openrecorder-launcher: {e}");
                 ExitCode::FAILURE
+            }
+            Err(payload) => {
+                let text = openrecorder_ui::dialog_shell::panic_text(&payload);
+                openrecorder_ui::dialog_shell::show_exception_dialog(&text);
+                ExitCode::SUCCESS
             }
         }
     }

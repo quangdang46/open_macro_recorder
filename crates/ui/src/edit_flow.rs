@@ -522,6 +522,9 @@ pub enum MenuOutcome {
     ConfirmDiscard(String),
     /// Show the `.mcr` open dialog, then call `open_file(path)`.
     PickOpenFile,
+    /// A file open (recent list / welcome screen) failed to read or
+    /// parse — the shell shows the same error dialog as `PickOpenFile`.
+    FileOpenFailed { path: String, error: String },
     /// Show the save dialog, then call `save_file(path)`.
     PickSaveFile,
     /// `ImportMacro` — show the open dialog, then `import_file(path)`.
@@ -2389,9 +2392,16 @@ impl AppState {
         if let Some(path) = action.strip_prefix("file.open-recent:") {
             return match self.open_file(path) {
                 FileOutcome::Loaded { .. } => MenuOutcome::Handled,
-                FileOutcome::NotFound | FileOutcome::ReadError(_) | FileOutcome::ParseError(_) => {
-                    MenuOutcome::Handled
+                // C# `LoadFile` lets read/parse exceptions escape as an
+                // unhandled crash; the port surfaces the same error
+                // dialog the file-open path uses.
+                FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
+                    MenuOutcome::FileOpenFailed {
+                        path: path.to_string(),
+                        error: e,
+                    }
                 }
+                FileOutcome::NotFound => MenuOutcome::Handled,
             };
         }
         match action {

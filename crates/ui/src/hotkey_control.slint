@@ -111,8 +111,11 @@ export component HotkeyControl inherits TextInput {
 
     key-pressed(event) => {
         let vk = root.vk-for-text(event.text);
-        if (vk == 9) {
-            // Tab / Shift+Tab: let focus traversal happen (WinForms moves focus too).
+        if (vk == 9 && !event.modifiers.control && !event.modifiers.alt) {
+            // Bare Tab / Shift+Tab: let focus traversal happen (WinForms
+            // moves focus too). Ctrl/Alt+Tab fail the original's
+            // `ProcessDialogKey` modifier check and reach KeyDown, so
+            // they are captured as chords like "Control + Tab".
             return reject;
         }
         if (vk == 45

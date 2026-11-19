@@ -941,13 +941,20 @@ impl MacroCommand for TypeEnvironmentCommand {
         if self.var_name.is_empty() {
             return None;
         }
-        // C# `TypeEnvirVar.ProcessCommand`: the env var's VALUE is the
-        // format string — `DateTime.Now.ToString(GetEnvironmentVariable
-        // (VarName) ?? "")`. Unset/empty -> ToString("") -> the "G"
-        // general date/time pattern; invalid specifiers throw
-        // FormatException through the same path as TYPE DATE.
-        let format = std::env::var(&self.var_name).unwrap_or_default();
-        let text = format_local_now(&format);
+        // The two reference builds disagree: `extp_etl`'s
+        // `TypeEnvirVar` treats the env var's VALUE as a .NET
+        // date-format string (`DateTime.Now.ToString(value ?? "")`),
+        // while the recorder/launcher trees paste the raw value.
+        // `compiled_runner` selects the template behavior; the app
+        // path pastes verbatim. Unset/empty in runner mode -> ToString
+        // ("") -> the "G" general date/time pattern; invalid specifiers
+        // throw FormatException through the same path as TYPE DATE.
+        let value = std::env::var(&self.var_name).unwrap_or_default();
+        let text = if ctx.compiled_runner {
+            format_local_now(&value)
+        } else {
+            value
+        };
         type_text_via_clipboard(&text, ctx.host, ctx.playback);
         None
     }
@@ -1259,6 +1266,18 @@ mod tests {
         playback: &mut MockPlayback,
         settings: &Settings,
     ) -> Option<usize> {
+        run_mode(cmd, index, commands, host, playback, settings, false)
+    }
+
+    fn run_mode(
+        cmd: &mut dyn MacroCommand,
+        index: usize,
+        commands: &[crate::command::SharedCommand],
+        host: &MockHost,
+        playback: &mut MockPlayback,
+        settings: &Settings,
+        compiled_runner: bool,
+    ) -> Option<usize> {
         let labels = HashMap::new();
         let mut repeaters = Vec::new();
         let (own_kind, own_mouse_event_code) = crate::command::probe(commands, index);
@@ -1272,6 +1291,7 @@ mod tests {
             settings,
             own_kind,
             own_mouse_event_code,
+            compiled_runner,
         };
         cmd.process(&mut cx)
     }
@@ -1747,9 +1767,10 @@ mod tests {
     }
 
     #[test]
-    fn type_environment_env_value_is_date_format() {
-        // C# `TypeEnvirVar`: the env var's VALUE is a .NET date-format
-        // string — `DateTime.Now.ToString(value ?? "")`.
+    fn type_environment_runner_env_value_is_date_format() {
+        // `extp_etl` `TypeEnvirVar` (compiled-runner mode): the env
+        // var's VALUE is a .NET date-format string —
+        // `DateTime.Now.ToString(value ?? "")`.
         std::env::set_var("OPENREC_TEST_FORMAT", "HH:mm");
         let commands = Vec::new();
         let host = mock_host();
@@ -1758,7 +1779,7 @@ mod tests {
         let mut e = TypeEnvironmentCommand {
             var_name: "OPENREC_TEST_FORMAT".to_string(),
         };
-        run(&mut e, 0, &commands, &host, &mut playback, &settings);
+        run_mode(&mut e, 0, &commands, &host, &mut playback, &settings, true);
         // Typed text is the current time formatted "HH:mm" (00-23:00-59).
         let clip = host.clipboard.lock().unwrap().clone().unwrap();
         let bytes = clip.as_bytes();
@@ -1773,10 +1794,39 @@ mod tests {
         let mut e2 = TypeEnvironmentCommand {
             var_name: "OPENREC_DEFINITELY_MISSING".to_string(),
         };
-        run(&mut e2, 0, &commands, &host2, &mut playback, &settings);
+        run_mode(&mut e2, 0, &commands, &host2, &mut playback, &settings, true);
         let clip2 = host2.clipboard.lock().unwrap().clone().unwrap();
         assert!(clip2.contains('/'), "G output {clip2:?}");
         assert!(clip2.ends_with("AM") || clip2.ends_with("PM"), "{clip2:?}");
+    }
+
+    #[test]
+    fn type_environment_app_pastes_raw_env_value() {
+        // `reference/MacroRecorder` + `MacroLauncher` `TypeEnvirVar`:
+        // the env var's raw VALUE is pasted verbatim — no date
+        // formatting (the xplat reference matches this tree).
+        std::env::set_var("OPENREC_TEST_RAW", "not a date: 42");
+        let commands = Vec::new();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut e = TypeEnvironmentCommand {
+            var_name: "OPENREC_TEST_RAW".to_string(),
+        };
+        run(&mut e, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(
+            host.clipboard.lock().unwrap().as_deref(),
+            Some("not a date: 42")
+        );
+
+        // Missing var -> empty string is still pasted (clipboard dance
+        // runs with an empty payload, like the C#).
+        let host2 = mock_host();
+        let mut e2 = TypeEnvironmentCommand {
+            var_name: "OPENREC_DEFINITELY_MISSING".to_string(),
+        };
+        run(&mut e2, 0, &commands, &host2, &mut playback, &settings);
+        assert_eq!(host2.clipboard.lock().unwrap().as_deref(), Some(""));
     }
 
     #[test]

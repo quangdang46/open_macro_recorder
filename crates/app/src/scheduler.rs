@@ -664,13 +664,24 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
             "/sd".into(),
             sd,
         ]),
-        // Avalonia `WriteSchtasks`: Hourly emits ONLY `/sc` + `/mo` —
-        // no `/st`/`/sd` (they'd be rejected for minute/hourly scopes).
+        // xplat emits ONLY `/sc` + `/mo` for Hourly, but schtasks accepts
+        // `/st` and `/sd` on MINUTE/HOURLY schedules (MS docs: "/st ...
+        // valid with MINUTE, HOURLY, DAILY, WEEKLY, MONTHLY, and ONCE",
+        // "/sd ... valid and optional for all schedule types"). The
+        // reference original sets `trigger.StartBoundary =
+        // dateTimePicker1.Value` unconditionally — including the Hourly
+        // TimeTrigger — so `/st`/`/sd` here restore that first-run
+        // boundary (xplat approximation corrected toward the original;
+        // see docs/internal notes.md E4/I22(e)).
         Frequency::Hourly if m.interval_hours > 0 && m.interval_minutes == 0 => args.extend([
             "/sc".into(),
             "hourly".into(),
             "/mo".into(),
             m.interval_hours.to_string(),
+            "/st".into(),
+            st,
+            "/sd".into(),
+            sd,
         ]),
         Frequency::Hourly => args.extend([
             "/sc".into(),
@@ -679,6 +690,10 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
             (m.interval_hours * 60 + m.interval_minutes)
                 .max(1)
                 .to_string(),
+            "/st".into(),
+            st,
+            "/sd".into(),
+            sd,
         ]),
         Frequency::Daily => args.extend([
             "/sc".into(),
@@ -1041,21 +1056,25 @@ mod tests {
         assert!(schtasks_create_args(&m, "exe", 14, 30)
             .contains("/sc once /st 14:30 /sd 2025/06/10 /f"));
 
-        // Hourly with only hours -> /sc hourly /mo <h>, no /st//sd.
+        // Hourly with only hours -> /sc hourly /mo <h> + /st//sd
+        // (the original's StartBoundary applies to Hourly too).
         let mut m = entry(Frequency::Hourly);
         m.interval_hours = 3;
         m.interval_minutes = 0;
-        assert!(schtasks_create_args(&m, "exe", 14, 30).contains("/sc hourly /mo 3 /f"));
+        let args = schtasks_create_args(&m, "exe", 14, 30);
+        assert!(args.contains("/sc hourly /mo 3 /st 14:30 /sd 2025/06/10 /f"), "{args}");
 
-        // Hourly with minutes (or mixed) -> /sc minute /mo <total>.
+        // Hourly with minutes (or mixed) -> /sc minute /mo <total> + /st//sd.
         let m = entry(Frequency::Hourly); // 2h30m -> 150
-        assert!(schtasks_create_args(&m, "exe", 14, 30).contains("/sc minute /mo 150 /f"));
+        let args = schtasks_create_args(&m, "exe", 14, 30);
+        assert!(args.contains("/sc minute /mo 150 /st 14:30 /sd 2025/06/10 /f"), "{args}");
 
         // 0h0m -> /mo 1 floor.
         let mut m = entry(Frequency::Hourly);
         m.interval_hours = 0;
         m.interval_minutes = 0;
-        assert!(schtasks_create_args(&m, "exe", 14, 30).contains("/sc minute /mo 1 /f"));
+        let args = schtasks_create_args(&m, "exe", 14, 30);
+        assert!(args.contains("/sc minute /mo 1 /st 14:30 /sd 2025/06/10 /f"), "{args}");
     }
 
     #[test]

@@ -916,7 +916,15 @@ export component DialogKeyScope inherits FocusScope {
     callback cancel();
 
     capture-key-pressed(event) => {
-        if (event.text == Key.Escape) {
+        // WinForms `Form.ProcessDialogKey` only matches the EXACT
+        // `Keys.Escape` — modified Escapes (Ctrl/Alt/Shift) fall through
+        // to KeyDown (e.g. HotkeyControl captures "Control + Escape" or
+        // shows "Shift + Invalid key") instead of cancelling. `meta` is
+        // NOT excluded: Win is not a `Keys` modifier, so Win+Esc still
+        // hits keyData == Escape -> CancelButton.
+        if (event.text == Key.Escape
+            && !event.modifiers.control && !event.modifiers.alt
+            && !event.modifiers.shift) {
             root.cancel();
             return accept;
         }

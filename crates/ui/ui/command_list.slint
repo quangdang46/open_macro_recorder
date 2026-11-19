@@ -48,7 +48,7 @@ export struct CommandRow {
     col4: string,        // describe()[3] or ""
     icon: image,         // 16x16 command icon (empty image => none)
     color: color,        // column-0 text color (ItemColor)
-    detail-color: color, // columns 1-3 (== color unless the row is red)
+    detail-color: color, // columns 1-3 — always == color (UseItemStyleForSubItems)
     indent: int,         // IF/REPEAT nesting level; 16px each (image width)
     selected: bool,
 }

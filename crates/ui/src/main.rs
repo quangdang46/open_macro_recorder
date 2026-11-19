@@ -278,19 +278,9 @@ fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     set_dock_icon();
 
-    // Snapshot the panic location for `panic_text` — `catch_unwind`'s
-    // payload carries no file/line, so a hook records
-    // `PanicHookInfo::location()` (still chaining to the default hook
-    // for the stderr message). No backtrace — too heavy for this path.
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        PANIC_LOCATION.with(|c| {
-            *c.borrow_mut() = info
-                .location()
-                .map(|l| format!("{}:{}", l.file(), l.line()));
-        });
-        prev_hook(info);
-    }));
+    // Snapshot the panic location for `panic_text` via the shared hook
+    // in dialog_shell (the unwind payload carries no file/line).
+    ui::dialog_shell::install_panic_hook();
 
     // C# `Program.Main` wraps the whole run in try/catch ->
     // `ExceptionForm.ShowDialog(ex.ToString())` then `return` — the
@@ -302,37 +292,10 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(payload) => {
-            let text = panic_text(&payload);
+            let text = ui::dialog_shell::panic_text(&payload);
             ui::dialog_shell::show_exception_dialog(&text);
             ExitCode::SUCCESS
         }
-    }
-}
-
-thread_local! {
-    /// `file:line` of the most recent panic on this thread, captured by
-    /// the hook installed in `main` — `catch_unwind`'s payload carries
-    /// no location of its own.
-    static PANIC_LOCATION: std::cell::RefCell<Option<String>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// `ex.ToString()` analogue: panic payload + location, matching the
-/// multi-line detail the C# ExceptionForm displays. The location comes
-/// from the panic hook installed in `main` (the unwind payload itself
-/// has none).
-fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
-    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "<non-string payload>".to_string()
-    };
-    let location = PANIC_LOCATION.with(|c| c.borrow().clone());
-    match location {
-        Some(loc) => format!("panic: {msg}\nat {loc}"),
-        None => format!("panic: {msg}"),
     }
 }
 

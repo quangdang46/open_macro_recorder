@@ -159,6 +159,12 @@ impl PlaybackHost for PlaybackProxy<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .show_message(text);
     }
+    fn show_message_blocking(&self, text: &str) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .show_message_blocking(text);
+    }
     fn confirm_yes_no(&self, text: &str) -> bool {
         self.inner
             .lock()
@@ -205,6 +211,9 @@ struct Shared {
     dont_restore_mouse_position: AtomicBool,
 
     orig_mouse_pos: Mutex<Option<(i32, i32)>>,
+    /// `true` for the compiled-exe (`extp.etl` template) playback path —
+    /// see [`crate::command::CommandContext::compiled_runner`].
+    compiled_runner: AtomicBool,
     /// C# `PlayList.RepeatersStack` — lives here (not worker-local) so a
     /// pause/resume keeps the active REPEAT loops, like the C#.
     repeaters: Mutex<Vec<RepeatState>>,
@@ -355,7 +364,6 @@ impl Shared {
         }
         self.is_paused.store(false, Ordering::SeqCst);
 
-        let pause_on_mouse = self.settings_lock().pause_on_mouse;
         let dont_restore = self
             .settings_lock()
             .dont_restore_mouse_position_after_playback
@@ -366,11 +374,12 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        // C# quirk kept verbatim: hotkeys are only unregistered here when
-        // PauseOnMouse is set (Finish() unregisters them regardless).
-        if pause_on_mouse {
-            self.host.unregister_hotkeys();
-        }
+        // C# `StopPlayback`'s PauseOnMouse branch uninstalls the MOUSE
+        // HOOK (`SystemHook.UninstallHooks`), never the hotkeys — hotkeys
+        // live until `FormClosing`. xplat approximated this as
+        // `UnregisterHotkeys()` in `Stop()`; the port's mouse poll
+        // already stops on `is_stopped`, so nothing is needed here and
+        // the hotkeys stay armed for hotkey-restart (H2).
         if let Some((x, y)) = orig {
             if !dont_restore {
                 self.host.set_cursor_pos(x, y);
@@ -686,6 +695,13 @@ fn worker_main(this: Arc<Shared>) {
                 if is_screen {
                     first_screen_cmd = false;
                     pause_execution(300, 0, None);
+                    // C# `ProcessCommand(evt)` re-checks `!IsStopped`
+                    // after `Application.DoEvents()` immediately before
+                    // `evt.ProcessCommand()` — an abort landing inside
+                    // the 300 ms delay skips the screen command entirely.
+                    if this.is_stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
                 }
             }
 
@@ -731,6 +747,7 @@ fn worker_main(this: Arc<Shared>) {
                             settings: &settings,
                             own_kind,
                             own_mouse_event_code,
+                            compiled_runner: this.compiled_runner.load(Ordering::Relaxed),
                         };
                         match catch_unwind(AssertUnwindSafe(|| cmd.process(&mut ctx))) {
                             Ok(jump) => Ok(jump),
@@ -882,6 +899,7 @@ impl PlaybackEngine {
             last_cmd_played: AtomicIsize::new(0),
             dont_restore_mouse_position: AtomicBool::new(false),
             orig_mouse_pos: Mutex::new(None),
+            compiled_runner: AtomicBool::new(false),
             repeaters: Mutex::new(Vec::new()),
             worker: Mutex::new(None),
             mouse_poll_stop: AtomicBool::new(true),
@@ -931,6 +949,16 @@ impl PlaybackEngine {
             imported_commands_counter: 0,
         });
         self.shared.repeaters_lock().clear();
+    }
+
+    /// Mark this engine as playing a compiled exe's payload — the
+    /// `extp.etl` template build, whose command semantics differ from
+    /// the recorder app in a few places (currently `TYPE ENVIRONMENT`
+    /// treats the env var's value as a date-format string).
+    pub fn set_compiled_runner(&self, on: bool) {
+        self.shared
+            .compiled_runner
+            .store(on, Ordering::Relaxed);
     }
 
     // ---------- transport ----------
@@ -1558,7 +1586,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_releases_modifiers_cursor_block_and_hotkeys() {
+    fn stop_releases_modifiers_cursor_block_keeps_hotkeys() {
         let mut s = settings();
         s.block_input_on_playback = true;
         s.pause_on_mouse = true;
@@ -1583,8 +1611,10 @@ mod tests {
         // Input block released; kb(65) never ran.
         assert!(f.host.has_call("block_input:false"));
         assert!(!f.host.has_call("send_key:65:KeyDown"));
-        // pause_on_mouse -> Stop unregisters hotkeys early; Finish does too.
-        assert!(f.host.has_call("unregister_hotkeys"));
+        // C# `StopPlayback`'s PauseOnMouse branch uninstalls the MOUSE
+        // HOOK, never the hotkeys — they stay armed until the strip's
+        // FormClosing so the pause hotkey can restart playback (H2).
+        assert!(!f.host.has_call("unregister_hotkeys"));
         assert!(f.host.has_call("time_end_period:2"));
     }
 

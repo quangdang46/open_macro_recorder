@@ -521,9 +521,12 @@ const RECORD_OVERWRITE_MESSAGE: &str =
 
 fn pick_open_file() -> Option<PathBuf> {
     // C# `openFileDialog1.Filter` = "Macro files (*.mcr)|*.mcr|All files
-    // (*.*)|*.*" — the second entry is implicit in the native picker.
+    // (*.*)|*.*". The `*` extension maps to the `*.*` pattern on the
+    // Windows backend; on macOS `setAllowedFileTypes` has no wildcard
+    // entry so non-.mcr files stay greyed (documented platform gap).
     rfd::FileDialog::new()
         .add_filter("Macro files (*.mcr)", &["mcr"])
+        .add_filter("All files (*.*)", &["*"])
         .pick_file()
 }
 
@@ -1898,11 +1901,17 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
                 let _ = f.hide();
             }
             let path = path.to_string();
-            if matches!(
-                ctx2.state.borrow_mut().open_file(&path),
-                FileOutcome::Loaded { .. }
-            ) {
-                post_dialog(&ctx2);
+            match ctx2.state.borrow_mut().open_file(&path) {
+                FileOutcome::Loaded { .. } => post_dialog(&ctx2),
+                FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
+                    // Same error surface as the recent-menu open.
+                    eprintln!("openrecorder: cannot load {path}: {e}");
+                    message_dialog()
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_description(format!("Cannot load {path}:\n{e}"))
+                        .show();
+                }
+                FileOutcome::NotFound => {}
             }
         });
     }
@@ -2260,14 +2269,12 @@ fn open_integer_prompt(ctx: &ShellCtx, prompt: IntegerPrompt) {
 /// ex.ToString() }.ShowDialog()` — CenterScreen + taskbar entry. Called
 /// from `main` after a panic escapes `run_ui`; runs its own event loop
 /// until the dialog closes (the C# path then exits the process).
-pub fn show_exception_dialog(text: &str) {
-    let form = match ExceptionForm::new() {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("openrecorder: cannot create exception dialog: {e}");
-            return;
-        }
-    };
+/// Shared builder for the C# `ExceptionForm` path: creates the form,
+/// wires copy-details/close handlers and shows it centered on screen.
+/// The returned handle may be dropped — a shown Slint window stays
+/// alive on its own (same as every other dialog here).
+fn build_exception_dialog(text: &str) -> Option<ExceptionForm> {
+    let form = ExceptionForm::new().ok()?;
     form.set_chrome_dark(crate::strips::chrome_dark());
     dialogs_misc::apply_exception_to_form(&form, text);
     {
@@ -2301,11 +2308,31 @@ pub fn show_exception_dialog(text: &str) {
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show exception dialog: {e}");
-        return;
+        return None;
     }
     // `ActiveControl` = txException.
     form.invoke_focus_primary();
+    Some(form)
+}
+
+/// Post-mortem variant for callers OUTSIDE the event loop (the
+/// `catch_unwind` net in `main`): shows `ExceptionForm` and runs a
+/// dedicated event loop until it closes — the C#
+/// `ExceptionForm.ShowDialog(ex.ToString())` block.
+pub fn show_exception_dialog(text: &str) {
+    if build_exception_dialog(text).is_none() {
+        eprintln!("openrecorder: cannot create exception dialog");
+        return;
+    }
     let _ = slint::run_event_loop();
+}
+
+/// In-loop variant for callers already inside `run_event_loop` (the
+/// launcher's `on_fatal` marshalled via `invoke_from_event_loop`):
+/// shows the same dialog WITHOUT a nested loop — closing it quits the
+/// main loop so the process exits like C#'s `ExceptionForm` + return.
+pub fn show_exception_dialog_in_loop(text: &str) {
+    let _ = build_exception_dialog(text);
 }
 
 // ===========================================================================
@@ -2334,6 +2361,16 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
                 .set_description(&text)
                 .set_level(rfd::MessageLevel::Info)
                 .show();
+        }
+        UiRequest::ShowMessageModal { text, reply } => {
+            // rfd `show()` blocks the UI thread until dismissed; the
+            // reply releases the playback worker — the modal contract.
+            message_dialog()
+                .set_title("Message")
+                .set_description(&text)
+                .set_level(rfd::MessageLevel::Info)
+                .show();
+            let _ = reply.send(());
         }
         UiRequest::RunOnUiThread(action) => action(),
         // C# `BeginRecording(Replace)` overwrite prompt reached via the
@@ -2417,6 +2454,14 @@ pub fn service_playback_ui_request(req: UiRequest) {
                 .set_description(&text)
                 .set_level(rfd::MessageLevel::Info)
                 .show();
+        }
+        UiRequest::ShowMessageModal { text, reply } => {
+            message_dialog()
+                .set_title("Message")
+                .set_description(&text)
+                .set_level(rfd::MessageLevel::Info)
+                .show();
+            let _ = reply.send(());
         }
         UiRequest::RunOnUiThread(action) => action(),
         // Recorder-only request — the launcher has no command list.
@@ -2513,6 +2558,16 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
                     }
                 }
             }
+        }
+        MenuOutcome::FileOpenFailed { path, error } => {
+            // Same surface as the PickOpenFile read/parse failure —
+            // C# `LoadFile` would crash with an unhandled exception.
+            eprintln!("openrecorder: cannot load {path}: {error}");
+            message_dialog()
+                .set_level(rfd::MessageLevel::Error)
+                .set_description(format!("Cannot load {path}:\n{error}"))
+                .show();
+            ctx.refresh.set(true);
         }
         MenuOutcome::PickSaveFile => {
             if let Some(path) = pick_save_file() {
@@ -3031,5 +3086,51 @@ pub fn on_playback_finished(
     let _ = window.show();
     if !ctx.state.borrow().settings().hide_play_wnd {
         crate::strips::foreground_window(window.window());
+    }
+}
+
+// ===========================================================================
+// Panic -> ExceptionForm plumbing (shared by both binaries)
+// ===========================================================================
+
+thread_local! {
+    /// `file:line` of the most recent panic on this thread, captured by
+    /// [`install_panic_hook`] — `catch_unwind`'s payload carries no
+    /// location of its own.
+    static PANIC_LOCATION: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Install a panic hook recording `file:line` for [`panic_text`],
+/// chaining to the previously-installed hook for the stderr message.
+/// Call once in `main` before the UI loop starts.
+pub fn install_panic_hook() {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        PANIC_LOCATION.with(|c| {
+            *c.borrow_mut() = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()));
+        });
+        prev_hook(info);
+    }));
+}
+
+/// `ex.ToString()` analogue: panic payload + location, matching the
+/// multi-line detail the C# ExceptionForm displays. The location comes
+/// from the hook installed by [`install_panic_hook`] (the unwind
+/// payload itself has none).
+pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string payload>".to_string()
+    };
+    let location = PANIC_LOCATION.with(|c| c.borrow().clone());
+    match location {
+        Some(loc) => format!("panic: {msg}\nat {loc}"),
+        None => format!("panic: {msg}"),
     }
 }

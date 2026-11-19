@@ -42,7 +42,9 @@ pub struct MessageBoxCommand {
 
 impl MacroCommand for MessageBoxCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        ctx.playback.show_message(&self.message_text);
+        // C# `TopMostMessageBox` is modal on the playback thread —
+        // playback halts until the user clicks OK.
+        ctx.playback.show_message_blocking(&self.message_text);
         None
     }
     fn command_name(&self) -> &'static str {
@@ -163,7 +165,10 @@ impl MacroCommand for FileOpenCommand {
     }
 }
 
-/// `DeleteFileCommand` — swallows all errors, deletes only existing files.
+/// `DeleteFileCommand` — deletes only existing files. C# `File.Delete`
+/// throws on failure (read-only/IO) which kills playback; the port
+/// panics into the H1 catch-all so the error surfaces as the
+/// "Error executing command" message instead of dying silently.
 pub struct DeleteFileCommand {
     pub filename: String,
 }
@@ -172,7 +177,7 @@ impl MacroCommand for DeleteFileCommand {
     fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
         let path = Path::new(&self.filename);
         if path.is_file() {
-            let _ = std::fs::remove_file(path);
+            std::fs::remove_file(path).unwrap_or_else(|e| panic!("{e}"));
         }
         None
     }
@@ -204,7 +209,8 @@ impl MacroCommand for DeleteFileCommand {
 }
 
 /// `CopyFileCommand` — overwrites the destination when source != dest and
-/// the source exists; all errors swallowed.
+/// the source exists. Like DELETE FILE, copy failures surface through
+/// the H1 catch-all instead of being swallowed silently.
 pub struct CopyFileCommand {
     pub from_filename: String,
     pub to_filename: String,
@@ -213,7 +219,8 @@ pub struct CopyFileCommand {
 impl MacroCommand for CopyFileCommand {
     fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
         if self.from_filename != self.to_filename && Path::new(&self.from_filename).is_file() {
-            let _ = std::fs::copy(&self.from_filename, &self.to_filename);
+            std::fs::copy(&self.from_filename, &self.to_filename)
+                .unwrap_or_else(|e| panic!("{e}"));
         }
         None
     }
@@ -1128,6 +1135,7 @@ mod tests {
             settings: &settings,
             own_kind,
             own_mouse_event_code,
+            compiled_runner: false,
         };
         let _ = cmd.process(&mut cx);
     }

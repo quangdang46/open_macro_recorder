@@ -2,10 +2,13 @@
 //! date-format semantics — the divergences fixed in
 //! `commands/input.rs`:
 //!
-//! - `TypeEnvirVar` (C#) uses the env var's VALUE as a .NET date-format
-//!   string: `DateTime.Now.ToString(GetEnvironmentVariable(VarName)
-//!   ?? "")` — NOT the raw value. Unset -> "" -> the "G" general
-//!   date/time pattern.
+//! - `TypeEnvirVar` DISAGREES across the reference trees: the
+//!   recorder/launcher paste the env var's raw value, while the
+//!   compiled-runner template `extp_etl` uses the VALUE as a .NET
+//!   date-format string: `DateTime.Now.ToString(GetEnvironmentVariable
+//!   (VarName) ?? "")`. `compiled_runner` selects which runs — the
+//!   tests below exercise the runner path; unset var -> "" -> the "G"
+//!   general date/time pattern.
 //! - `DateTime.ToString` resolves a single-character format string (and
 //!   the empty string) as a .NET STANDARD format specifier before custom
 //!   parsing — e.g. "d" is the short date "M/d/yyyy", "t" is "h:mm tt",
@@ -65,6 +68,16 @@ impl PlaybackHost for NullPlayback {
 /// `type_text_via_clipboard` restores the snapshot at the end, so start
 /// from an empty clipboard — the staged text is then what remains.
 fn typed_text(cmd: &mut dyn MacroCommand) -> Option<String> {
+    typed_text_in_mode(cmd, false)
+}
+
+/// Same as `typed_text` but with the compiled-runner context flag —
+/// `extp_etl` `TYPE ENVIRONMENT` semantics.
+fn typed_text_runner(cmd: &mut dyn MacroCommand) -> Option<String> {
+    typed_text_in_mode(cmd, true)
+}
+
+fn typed_text_in_mode(cmd: &mut dyn MacroCommand, compiled_runner: bool) -> Option<String> {
     let host = ClipHost {
         clipboard: Mutex::new(None),
     };
@@ -85,6 +98,7 @@ fn typed_text(cmd: &mut dyn MacroCommand) -> Option<String> {
         settings: &settings,
         own_kind: CommandKind::Other,
         own_mouse_event_code: None,
+        compiled_runner,
     };
     cmd.process(&mut cx);
     let text = host.clipboard.lock().unwrap().clone();
@@ -103,44 +117,70 @@ fn is_hhmm(s: &str) -> bool {
 
 #[test]
 fn type_environment_env_value_is_a_date_format() {
-    // Env var holds a .NET date-format string, not literal text.
+    // COMPILED-RUNNER mode: env var holds a .NET date-format string,
+    // not literal text (extp_etl `TypeEnvirVar`).
     std::env::set_var("OPENREC_ITEST_FORMAT", "HH:mm");
     let mut cmd = TypeEnvironmentCommand {
         var_name: "OPENREC_ITEST_FORMAT".to_string(),
     };
-    let text = typed_text(&mut cmd).expect("clipboard text");
+    let text = typed_text_runner(&mut cmd).expect("clipboard text");
     assert!(is_hhmm(&text), "typed {text:?} is not HH:mm");
     std::env::remove_var("OPENREC_ITEST_FORMAT");
 }
 
 #[test]
+fn type_environment_app_mode_pastes_raw_value() {
+    // Recorder/launcher `TypeEnvirVar` types the variable's raw
+    // contents — even when the value looks like a date format.
+    std::env::set_var("OPENREC_ITEST_RAW", "HH:mm");
+    let mut cmd = TypeEnvironmentCommand {
+        var_name: "OPENREC_ITEST_RAW".to_string(),
+    };
+    let text = typed_text(&mut cmd).expect("clipboard text");
+    assert_eq!(text, "HH:mm");
+    std::env::remove_var("OPENREC_ITEST_RAW");
+}
+
+#[test]
 fn type_environment_unset_var_types_general_date() {
-    // `?? ""` -> ToString("") -> "G" = short date + long time
-    // ("M/d/yyyy h:mm:ss tt"), e.g. "11/11/2026 3:04:05 PM".
+    // Runner mode `?? ""` -> ToString("") -> "G" = short date + long
+    // time ("M/d/yyyy h:mm:ss tt"), e.g. "11/11/2026 3:04:05 PM".
+    // In app mode an unset var types the empty string instead.
     let mut cmd = TypeEnvironmentCommand {
         var_name: "OPENREC_ITEST_DEFINITELY_MISSING".to_string(),
     };
-    let text = typed_text(&mut cmd).expect("clipboard text");
+    let text = typed_text_runner(&mut cmd).expect("clipboard text");
     assert!(text.contains('/'), "G output {text:?}");
     assert!(text.ends_with("AM") || text.ends_with("PM"), "{text:?}");
     assert!(text.contains(':'), "{text:?}");
+
+    let mut cmd = TypeEnvironmentCommand {
+        var_name: "OPENREC_ITEST_DEFINITELY_MISSING".to_string(),
+    };
+    let text = typed_text(&mut cmd);
+    assert!(text.is_none() || text.as_deref() == Some(""), "{text:?}");
 }
 
 #[test]
 fn type_environment_invalid_format_panics_like_format_exception() {
-    // A format with an unknown specifier letter throws .NET
-    // FormatException — surfaced as a Rust panic that playback's
+    // Runner mode: a format with an unknown specifier letter throws
+    // .NET FormatException — surfaced as a Rust panic that playback's
     // catch_unwind turns into the same "execution error" path as TYPE
     // DATE's invalid formats. 'q' is neither a standard specifier nor a
-    // valid custom one.
+    // valid custom one. App mode types the raw value without parsing.
     std::env::set_var("OPENREC_ITEST_BAD", "HH q");
     let mut cmd = TypeEnvironmentCommand {
         var_name: "OPENREC_ITEST_BAD".to_string(),
     };
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        typed_text(&mut cmd);
+        typed_text_runner(&mut cmd);
     }))
     .is_err());
+    let mut cmd = TypeEnvironmentCommand {
+        var_name: "OPENREC_ITEST_BAD".to_string(),
+    };
+    let text = typed_text(&mut cmd).expect("clipboard text");
+    assert_eq!(text, "HH q");
     std::env::remove_var("OPENREC_ITEST_BAD");
 }
 

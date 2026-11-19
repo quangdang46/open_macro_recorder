@@ -460,6 +460,7 @@ mod tests {
             settings,
             own_kind,
             own_mouse_event_code,
+            compiled_runner: false,
         }
     }
 

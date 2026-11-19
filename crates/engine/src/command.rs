@@ -12,8 +12,8 @@ use crate::primitives::{
 use crate::settings::Settings;
 
 /// Row text color in the command list — mirrors `ListItemColorKind`.
-/// Delay + WAIT FOR CURSOR are Gray, Mouse is Green, Keyboard is Blue,
-/// everything else Red.
+/// Delay is Gray, Mouse is Green, Keyboard is Blue, everything else
+/// (incl. WAIT FOR CURSOR) is Red.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemColor {
     Red,
@@ -133,6 +133,12 @@ pub struct CommandContext<'a> {
     /// self-deadlock, e.g. GOTO inside REPEAT).
     pub own_kind: CommandKind,
     pub own_mouse_event_code: Option<MouseEventCodes>,
+    /// `true` when playing inside a compiled exe — the `extp.etl`
+    /// template build, whose `TypeEnvirVar` treats the env var's VALUE
+    /// as a .NET date-format string. The recorder/launcher builds
+    /// (`reference/MacroRecorder`, `reference/MacroLauncher`) paste
+    /// the raw value instead.
+    pub compiled_runner: bool,
 }
 
 impl CommandContext<'_> {

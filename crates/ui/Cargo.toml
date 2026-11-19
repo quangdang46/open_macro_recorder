@@ -43,3 +43,7 @@ path = "src/main.rs"
 
 [build-dependencies]
 slint-build = "1"
+# Windows exe icon resource (internal notes.md E2 residual / I22(d)) — the
+# original embeds MainForm.ico as resource 0 so .mcr files show the macro
+# icon. Compiles on every host; build.rs only invokes it for Windows.
+winresource = "0.1.34"

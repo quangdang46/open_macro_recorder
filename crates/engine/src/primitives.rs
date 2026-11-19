@@ -130,28 +130,12 @@ impl MouseEventCodes {
     /// names match case-sensitively, and only `ArgumentException` falls back
     /// to `LeftButtonDown`. An out-of-i32-range number throws
     /// `OverflowException` in C# — NOT caught — so it is a parse `Err` here.
+    /// .NET's numeric path is `Convert.ChangeType` → decimal `int.Parse`:
+    /// `0x` hex literals are NOT accepted (they fall to the name lookup and
+    /// become `LeftButtonDown`).
     pub fn from_event_name(name: &str) -> Result<Self, String> {
         let trimmed = name.trim();
-        // Enum.Parse treats an all-numeric string as the discriminant
-        // first — decimal (sign allowed) or a `0x`/`0X` hex literal.
-        let magnitude = trimmed
-            .strip_prefix('-')
-            .or_else(|| trimmed.strip_prefix('+'))
-            .unwrap_or(trimmed);
-        let parsed = if magnitude
-            .strip_prefix("0x")
-            .or_else(|| magnitude.strip_prefix("0X"))
-            .is_some_and(|hex| !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()))
-        {
-            let hex = &magnitude[2..];
-            let neg = trimmed.starts_with('-');
-            i64::from_str_radix(hex, 16)
-                .ok()
-                .and_then(|v| if neg { v.checked_neg() } else { Some(v) })
-        } else {
-            trimmed.parse::<i64>().ok()
-        };
-        if let Some(v) = parsed {
+        if let Ok(v) = trimmed.parse::<i64>() {
             let v = i32::try_from(v).map_err(|_| format!("Enum.Parse overflow `{name}`"))?;
             return Ok(match v {
                 513 => Self::LeftButtonDown,
@@ -804,29 +788,35 @@ mod tests {
     }
 
     #[test]
-    fn mouse_event_name_accepts_hex_discriminants() {
-        // C# `Enum.Parse` accepts `0x` hex literals — `Mouse : … : 0x204`
-        // is RightButtonDown (516), not the LeftButtonDown fallback.
+    fn mouse_event_name_rejects_hex_discriminants() {
+        // .NET `Enum.Parse` numeric path is decimal-only (`Convert.
+        // ChangeType` -> `int.Parse`): `0x` literals fail the numeric
+        // parse, miss the name lookup, and hit the ArgumentException ->
+        // LeftButtonDown fallback.
         assert_eq!(
             MouseEventCodes::from_event_name("0x204").unwrap(),
-            MouseEventCodes::RightButtonDown
+            MouseEventCodes::LeftButtonDown
         );
         assert_eq!(
             MouseEventCodes::from_event_name("0X202").unwrap(),
-            MouseEventCodes::LeftButtonUp
+            MouseEventCodes::LeftButtonDown
         );
         assert_eq!(
             MouseEventCodes::from_event_name("-0x1").unwrap(),
-            MouseEventCodes::Click
-        );
-        // Non-hex junk still falls back like C#'s ArgumentException arm.
-        assert_eq!(
-            MouseEventCodes::from_event_name("0xZZ").unwrap(),
             MouseEventCodes::LeftButtonDown
         );
         assert_eq!(
             MouseEventCodes::from_event_name("0x").unwrap(),
             MouseEventCodes::LeftButtonDown
+        );
+        // Decimal discriminants still work, sign included.
+        assert_eq!(
+            MouseEventCodes::from_event_name("516").unwrap(),
+            MouseEventCodes::RightButtonDown
+        );
+        assert_eq!(
+            MouseEventCodes::from_event_name("-1").unwrap(),
+            MouseEventCodes::Click
         );
     }
 }
