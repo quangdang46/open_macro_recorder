@@ -63,7 +63,13 @@ fn string_value(dict: &CFDictionary, key: &str) -> String {
         return String::new();
     }
     // SAFETY: name/owner values are CFString (or absent).
-    unsafe { CFString::wrap_under_get_rule(ptr as _) }.to_string()
+    let s = unsafe { CFString::wrap_under_get_rule(ptr as _) }.to_string();
+    // C# reads titles through a `StringBuilder(1024)` buffer —
+    // CFStringGetCString fails past 1023 UTF-16 units, yielding "".
+    if s.encode_utf16().count() > 1023 {
+        return String::new();
+    }
+    s
 }
 
 fn parse_entry(dict: &CFDictionary) -> WindowEntry {
@@ -73,11 +79,14 @@ fn parse_entry(dict: &CFDictionary) -> WindowEntry {
         }
         // SAFETY: kCGWindowBounds is a CFDictionary of X/Y/Width/Height.
         let b = unsafe { CFDictionary::wrap_under_get_rule(ptr as _) };
+        // C# `CFDictGetDouble` defaults each missing key to 0 — a
+        // partial bounds dict keeps the present components, it does
+        // NOT collapse the whole rect to all-zero.
         Some((
-            number_f64(&b, "X")?,
-            number_f64(&b, "Y")?,
-            number_f64(&b, "Width")?,
-            number_f64(&b, "Height")?,
+            number_f64(&b, "X").unwrap_or(0.0),
+            number_f64(&b, "Y").unwrap_or(0.0),
+            number_f64(&b, "Width").unwrap_or(0.0),
+            number_f64(&b, "Height").unwrap_or(0.0),
         ))
     });
     WindowEntry {

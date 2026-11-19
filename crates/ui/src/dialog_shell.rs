@@ -2404,6 +2404,16 @@ pub fn show_exception_dialog_in_loop(text: &str) {
 // Playback UiRequests
 // ===========================================================================
 
+/// Run a caller-supplied UI action under `catch_unwind` — a panic
+/// inside a Slint callback/tick would unwind through the i-slint
+/// trampoline and abort the process; surface it via the ExceptionForm
+/// instead, matching the top-level net's contract.
+fn run_ui_action(action: Box<dyn FnOnce() + Send>) {
+    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(action)) {
+        show_exception_dialog_in_loop(&panic_text(&*e));
+    }
+}
+
 /// Drain `PlaybackHost` requests with real dialogs where a Slint form
 /// exists: `ConfirmYesNo` -> rfd Yes/No, `PromptString`/`PromptInt` ->
 /// `PromptForm` in string/integer mode (the C# `PlaybackForm.Prompt*`
@@ -2437,7 +2447,7 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
                 .show();
             let _ = reply.send(());
         }
-        UiRequest::RunOnUiThread(action) => action(),
+        UiRequest::RunOnUiThread(action) => run_ui_action(action),
         // C# `BeginRecording(Replace)` overwrite prompt reached via the
         // RECORD hotkey — same Yes/No as the menu path. Re-check the
         // pending slot: `start_record` may already have resolved it
@@ -2528,7 +2538,7 @@ pub fn service_playback_ui_request(req: UiRequest) {
                 .show();
             let _ = reply.send(());
         }
-        UiRequest::RunOnUiThread(action) => action(),
+        UiRequest::RunOnUiThread(action) => run_ui_action(action),
         // Recorder-only request — the launcher has no command list.
         UiRequest::ConfirmRecordOverwrite | UiRequest::StepPlayback => {}
         UiRequest::ConfirmYesNo { text, reply } => {

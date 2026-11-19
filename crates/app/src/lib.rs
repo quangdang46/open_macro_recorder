@@ -309,6 +309,10 @@ fn play_payload_with(
         // defaults `Settings::default()` carries.
         settings.abort_play_key = 0;
         settings.pause_play_key = 0;
+        // `extp_etl` `HotkeyModifiers.None` (0) — the key-0 chords can't
+        // register anyway, but zero the flags for exactness.
+        settings.abort_play_key_mod = eng::HotkeyModifiers(0);
+        settings.pause_play_key_mod = eng::HotkeyModifiers(0);
     }
 
     let commands = match source {

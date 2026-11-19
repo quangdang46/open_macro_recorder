@@ -36,7 +36,7 @@ use windows::Win32::System::Shutdown::{
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::BlockInput;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -56,16 +56,17 @@ pub struct WindowsHost {
 
 impl WindowsHost {
     pub fn new() -> Self {
-        // Declare per-monitor-v2 DPI awareness once so capture, cursor and
-        // input injection all share physical-pixel coordinates (the C# app
-        // got this from its manifest). Best-effort: an already-set
-        // awareness context makes this fail harmlessly.
+        // Declare per-monitor DPI awareness once so capture, cursor and
+        // input injection share physical-pixel coordinates. The C# app
+        // got awareness from its manifest — `dpiAware`/`PerMonitor` v1,
+        // NOT v2: v2 changes `GetWindowRect`-family metrics on mixed-DPI
+        // systems, so stay on the manifest's actual level.
         static DPI_ONCE: std::sync::Once = std::sync::Once::new();
         DPI_ONCE.call_once(|| {
             // SAFETY: plain Win32 call; failure is ignored like the C#
             // manifest path which simply wouldn't apply.
             unsafe {
-                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
             }
         });
         Self {

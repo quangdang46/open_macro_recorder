@@ -1381,7 +1381,14 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             // (incl. the duplicate-LABEL `ShowMessage` from the playback
             // collection, C# `MessageBox.Show(text, "Warning", OK, 64)`).
             for req in recorder.take_ui_requests() {
-                dialog_shell::service_ui_request(&ctx, req);
+                // A panic inside the request drain would unwind through
+                // the Slint tick trampoline and abort — surface it via
+                // the ExceptionForm like the top-level net does.
+                if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    dialog_shell::service_ui_request(&ctx, req)
+                })) {
+                    dialog_shell::show_exception_dialog_in_loop(&dialog_shell::panic_text(&*e));
+                }
             }
 
             // Playback-finished edge: `last_playback_result` latches until

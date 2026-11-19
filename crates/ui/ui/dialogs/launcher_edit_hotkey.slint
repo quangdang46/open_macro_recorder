@@ -59,8 +59,12 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
     callback cancel();   // btnCancel
     callback browse();   // btnBrowse -> host file picker (.mcr filter)
 
-    /// `_tbPath.Focus()` after a failed OK — moves focus to the path field.
+    /// `_tbPath.Focus()` after a failed OK — moves focus to the path
+    /// field. Claims the DialogKeyScope timer too: it fires on the next
+    /// event-loop turn (after this synchronous call) and would
+    /// otherwise steal focus back to the scope.
     public function focus-path() {
+        dlg-keys.field-focus-claimed = true;
         path-edit.focus-input();
     }
 

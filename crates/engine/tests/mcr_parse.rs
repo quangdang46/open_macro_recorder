@@ -199,6 +199,118 @@ fn malformed_lines_behave_per_manifest() {
         .is_empty());
 }
 
+/// Missing/short field tails: every line aborts the parse with
+/// `array[N] out of range` (or a nested parse error) instead of
+/// defaulting, matching the C# ctor indexing straight into `array[]`.
+#[test]
+fn short_field_lines_error() {
+    for line in [
+        // Unguarded array[2] (color + no rect).
+        "IF PIXEL FOUND : 255",
+        "FIND PIXEL : 255",
+        // FIND PIXEL with a partial rect — 8 fields, missing array[7].
+        "FIND PIXEL : 1 : 0 : 0 : 0 : 10 : 20",
+        // MOVE WINDOW tails missing array[2]/[3]/[7].
+        "MOVE WINDOW : Cap",
+        "MOVE WINDOW : Cap : 0",
+        "MOVE WINDOW : Cap : 0 : 0 : 1 : 2 : 3",
+        // WAIT FOR / WAIT FOR PROCESS need at least title + appear flag.
+        "WAIT FOR : cap",
+        "WAIT FOR PROCESS : p",
+        // COPY FILE needs source + destination.
+        "COPY FILE : a",
+        // IF PIXEL COLOR EQUALS missing array[3] color.
+        "IF PIXEL COLOR EQUALS : 10 : 20",
+        // FIND IMAGE malformed L;T;W;H region (3 or empty fields).
+        "FIND IMAGE : Qk1GAAAAAAAAADYAAAAoAAAAAgAAAAIAAAABABgAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/AAD/AAD/AAD/AAAAAA== : 0 : 0 : 1;2;3",
+        "FIND IMAGE : Qk1GAAAAAAAAADYAAAAoAAAAAgAAAAIAAAABABgAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/AAD/AAD/AAD/AAAAAA== : 0 : 0 : 1;;3;4",
+        // WAIT FOR USER needs the flag array before the pause ms.
+        "WAIT FOR USER : 88",
+        "WAIT FOR USER : x : y : yes : 0",
+        // Mouse coordinate/event fields.
+        "Mouse : R : 1 : Click",
+        "Mouse : 1 : : Click",
+        // LABEL/COMMENT separators with empty payload -> Substring OOB.
+        "LABEL :",
+        "COMMENT :",
+        // `GOTO :` strips to bare `GOTO` -> array[1] missing.
+        "GOTO :",
+        // KeyCode name with no digits -> invalid key code.
+        "Keyboard : KeyCode",
+        "Keyboard : KeyCode ",
+        // INCREMENT CLIPBOARD empty / non-numeric increment.
+        "INCREMENT CLIPBOARD :",
+        "INCREMENT CLIPBOARD : abc",
+    ] {
+        let err = match mcr::parse_commands(line) {
+            Err(e) => e,
+            Ok(_) => panic!("{line} should error"),
+        };
+        assert_eq!(err.line, 1, "{line}");
+        assert_eq!(err.line_text, line, "{line}");
+    }
+
+    // Bare field-keywords (no ` : ` separator): each routes to a factory
+    // that immediately indexes array[1]/array[2] -> ParseError.
+    for line in [
+        "TYPE TEXT",
+        "MESSAGE BOX",
+        "SET CLIPBOARD",
+        "OPEN WEBSITE",
+        "OPEN FILE",
+        "DELETE FILE",
+        "COPY FILE",
+        "SHUTDOWN",
+        "RASCONNECT",
+        "IF FILE EXISTS",
+        "IF MESSAGE",
+        "IF CLIPBOARD EQUALS",
+        "IF WINDOW EXISTS",
+        "IF WINDOW IN FOCUS",
+        "IF PROCESS EXISTS",
+        "IF ITERATION EQUALS",
+        "IF PIXEL FOUND",
+        "IF PIXEL COLOR EQUALS",
+        "IF IMAGE",
+        "FIND PIXEL",
+        "FIND IMAGE",
+        "INCREMENT CLIPBOARD",
+        "TYPE DATE",
+        "TYPE ENVIRONMENT",
+        "CLOSE WINDOW",
+        "SWITCH TO WINDOW",
+        "MOVE WINDOW",
+        "WAIT FOR",
+        "WAIT FOR PROCESS",
+        "WAIT FOR USER",
+        "REPEAT",
+        "RUN CSHARP",
+        "PLAY MACRO",
+    ] {
+        let err = match mcr::parse_commands(line) {
+            Err(e) => e,
+            Ok(_) => panic!("{line} should error"),
+        };
+        assert_eq!(err.line, 1, "{line}");
+        assert_eq!(err.line_text, line, "{line}");
+    }
+
+    // Verified quirks that do NOT error (documented, not asserted as
+    // failures): empty Y parses as 0, and increment 0 is valid.
+    assert!(
+        mcr::parse_commands("IF PIXEL COLOR EQUALS : R10 : : 255 : 0")
+            .unwrap()
+            .len()
+            == 1
+    );
+    assert!(
+        mcr::parse_commands("INCREMENT CLIPBOARD : 0")
+            .unwrap()
+            .len()
+            == 1
+    );
+}
+
 /// Field-level spot checks via `to_line()` round-trip.
 #[test]
 fn parsed_commands_serialize_back() {

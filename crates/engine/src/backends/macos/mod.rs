@@ -52,13 +52,15 @@ use crate::command::like;
 use crate::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
-/// Millisecond tick count — same unix-epoch-millis default as the
-/// `PlatformHost::tick_count` trait method; only deltas are meaningful.
+/// Millisecond tick count — monotonic like `GetTickCount64`, NOT the
+/// unix-epoch default. The audit flagged epoch-based ticks going
+/// backwards on clock adjustments; only deltas are meaningful.
 fn tick_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as i64
 }
 
 /// One registered global hotkey — port of `MacHotkeyManager.Hotkey`

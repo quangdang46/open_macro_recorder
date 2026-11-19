@@ -302,3 +302,9 @@ count is now derived from the directory rather than hardcoded).
 | `35-escapes-*` | `{#crlf#}` / ` :: ` escapes in text payloads, clipboard/C# payloads, window titles, and raw (non-unescaped) fields (`COMMENT`, `LABEL`, `GOTO`, `TYPE DATE`, `TYPE ENVIRONMENT`, `OPEN WEBSITE`, `DELETE FILE`, `COPY FILE`, `RASCONNECT`). |
 | `36-field-edge-*` | Empty-middle, numeric, trailing, and value edge fields across commands. |
 | `37-realworld-*` | Realistic end-to-end macro flows (daily report, file backup, game macro, login form, notepad note). |
+| `38-case-keywords` | Case-sensitivity sweep — lowercase/mixed-case keyword variants are skipped by the tolerant parser (0 commands); `DELAY`/`COMMENT` anchors keep the file non-empty. |
+| `39-label-comment-collisions` | `LABEL`/`COMMENT` `StartsWith` prefix collisions (`LABELS`/`LABELED`/`COMMENTED`/`COMMENTS`, missing-separator `LABEL:`) and lowercase `label`/`comment` producing nothing. |
+| `40-bare-keyword-suffixes` | Bare keywords with ` :` suffixes/colons parse to nothing (bare match precedes the `" :"` strip); valid bare and field forms alongside. |
+| `41-repeat-minimal` | `REPEAT` short field forms — prompt/clipboard flags zero the count in the setters; `IF ITERATION EQUALS` mod-flag field. |
+| `42-empty-middle-payloads` | `X :  : y` empty-middle fields store `""` across file/window/clipboard/flow commands (`SHUTDOWN` excluded — empty int field is a parse error). |
+| `43-wait-for-user-flags` | `WAIT FOR USER` non-`"1"` `anything` values (`yes`/`true`/empty/`0`) fall through to key/modifier parsing; timeout `-1` is `Math.Abs`'d at parse. |

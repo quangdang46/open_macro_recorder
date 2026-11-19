@@ -709,7 +709,15 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // prompts) — service with real dialogs, same as the
                 // recorder's `service_ui_request` but without ShellCtx.
                 for req in st.runtime.drain_ui_requests() {
-                    openrecorder_ui::dialog_shell::service_playback_ui_request(req);
+                    // Panic inside a Slint callback would abort across
+                    // the i-slint trampoline — route to the ExceptionForm.
+                    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        openrecorder_ui::dialog_shell::service_playback_ui_request(req)
+                    })) {
+                        openrecorder_ui::dialog_shell::show_exception_dialog_in_loop(
+                            &openrecorder_ui::dialog_shell::panic_text(&*e),
+                        );
+                    }
                 }
                 for event in st.runtime.drain_playback_events() {
                     let env = st.runtime.playback_env();

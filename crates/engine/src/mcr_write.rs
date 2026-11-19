@@ -166,10 +166,11 @@ impl CompiledExeSettings {
     }
 }
 
-/// Parse one trailer line — the `extp_etl` `Program.cs` `ReadSettings`
-/// port shape: `;`-separated `k=v` pairs, `int.TryParse`-equivalent per
-/// value (unparseable or unknown keys are skipped — the original throws
-/// on malformed input), `hideplaybox`/`blockinput` are the original's
+/// Parse one trailer line. NOTE: the real `extp_etl` `Program.cs`
+/// `ReadSettings` is POSITIONAL — `array[0].Substring(9)` …
+/// `array[5].Substring(11)` with throwing `int.Parse` and no key
+/// names. This keyed/lenient parse is the documented I16 divergence.
+/// `hideplaybox`/`blockinput` are the original's
 /// `Substring == "1"` string compare (only the exact byte `1` is true —
 /// `hideplaybox=01`, `hideplaybox= 1`, `hideplaybox=2` are all false),
 /// and the `*mod` values cast to [`HotkeyModifiers`]. Missing keys keep

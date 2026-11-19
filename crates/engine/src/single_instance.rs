@@ -202,7 +202,9 @@ impl ShowMeRequest {
 
     fn decode(text: &str) -> Self {
         let mut lines = text.lines();
-        let path = lines.next().unwrap_or("").trim();
+        // C# splits the request on '\n' and takes the path verbatim —
+        // no whitespace trimming; only an empty first line means "no path".
+        let path = lines.next().unwrap_or("");
         let flags = lines.next().unwrap_or("");
         ShowMeRequest {
             path: if path.is_empty() {

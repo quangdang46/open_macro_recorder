@@ -4157,6 +4157,7 @@ dependencies = [
  "serde",
  "serde_json",
  "winreg",
+ "winresource",
 ]
 
 [[package]]

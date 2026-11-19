@@ -28,3 +28,6 @@ directories.workspace = true
 # HKCU .mcr file association (internal notes.md E2) — same keys as the C#
 # `FileAssociate.CreateAssociation`.
 winreg = "0.52"
+
+[build-dependencies]
+winresource = "0.1.34"

@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use windows::Win32::Foundation::GlobalFree;
 use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetOpenClipboardWindow,
@@ -136,6 +137,7 @@ pub fn clipboard_set_text(text: &str) {
             let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)));
         } else {
             let _ = GlobalUnlock(hmem);
+            let _ = GlobalFree(Some(hmem));
         }
         // CF_TEXT: .NET marshals a string to CF_TEXT in the system ANSI
         // codepage (CP_ACP) — `super::ansi_c_string` is the same
@@ -150,6 +152,7 @@ pub fn clipboard_set_text(text: &str) {
                     let _ = SetClipboardData(CF_TEXT, Some(HANDLE(hmem_ansi.0)));
                 } else {
                     let _ = GlobalUnlock(hmem_ansi);
+                    let _ = GlobalFree(Some(hmem_ansi));
                 }
             }
         }

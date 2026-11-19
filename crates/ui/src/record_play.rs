@@ -556,6 +556,13 @@ impl Inner {
     fn clear_armed_hotkeys(&self) {
         self.host.unregister_hotkeys();
         lock(&self.armed_hotkeys).clear();
+        // `unregister_hotkeys` dropped EVERY OS chord — including the
+        // engine's tracked playback chords. Clear its slots too, or a
+        // later `rearm_playback_chord` sees `current == desired` and
+        // skips re-registering a chord that no longer exists.
+        if let Some(engine) = lock(&self.engine).as_ref() {
+            engine.unregister_playback_hotkeys();
+        }
     }
 
     /// Drop the armed entry for a single chord — mirrors unregistering
