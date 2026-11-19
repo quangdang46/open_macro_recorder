@@ -96,13 +96,15 @@ pub fn hotkey_fs_modifiers(mods: HotkeyModifiers) -> u32 {
     mods.0 as u32
 }
 
-/// Strip a trailing ".exe" (case-insensitive), like the C# `EndsWith(".exe",
-/// OrdinalIgnoreCase)` + `Substring` in `ProcessExists`.
-pub fn strip_exe_suffix(name: &str) -> &str {
-    if name.len() >= 4 && name.get(name.len() - 4..).is_some_and(|s| s.eq_ignore_ascii_case(".exe")) {
-        &name[..name.len() - 4]
-    } else {
-        name
+/// `Process.ProcessName` semantics for ENUMERATED names: .NET strips the
+/// LAST extension whatever it is (`foo.com` -> `foo`), unlike the
+/// query-side `.exe`-only strip in `process_match`. Only used by
+/// `process_names()`; returns `name` when there's no usable extension.
+pub fn strip_process_name_extension(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        // ".foo" has an empty stem — .NET keeps it as the name.
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => name,
     }
 }
 
@@ -175,10 +177,12 @@ mod tests {
     }
 
     #[test]
-    fn strip_exe() {
-        assert_eq!(strip_exe_suffix("notepad.exe"), "notepad");
-        assert_eq!(strip_exe_suffix("NOTEPAD.EXE"), "NOTEPAD");
-        assert_eq!(strip_exe_suffix("chrome"), "chrome");
-        assert_eq!(strip_exe_suffix("exe"), "exe");
+    fn strip_process_name_extension_matches_process_name() {
+        assert_eq!(strip_process_name_extension("notepad.exe"), "notepad");
+        assert_eq!(strip_process_name_extension("foo.com"), "foo");
+        assert_eq!(strip_process_name_extension("foo.bar.exe"), "foo.bar");
+        assert_eq!(strip_process_name_extension("chrome"), "chrome");
+        assert_eq!(strip_process_name_extension(".hidden"), ".hidden");
+        assert_eq!(strip_process_name_extension("foo."), "foo");
     }
 }

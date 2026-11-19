@@ -13,7 +13,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 
 use crate::backends::process_match::process_name_matches;
-use crate::backends::windows_pure::strip_exe_suffix;
+use crate::backends::windows_pure::strip_process_name_extension;
 
 /// All process names (without the ".exe" extension), like
 /// `Process.GetProcesses().Select(p => p.ProcessName)`.
@@ -41,7 +41,9 @@ pub(crate) fn process_names() -> Vec<String> {
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                let base = strip_exe_suffix(&exe);
+                // `Process.ProcessName` strips the last extension of any
+                // kind, not just ".exe".
+                let base = strip_process_name_extension(&exe);
                 if !base.is_empty() {
                     names.push(base.to_string());
                 }
