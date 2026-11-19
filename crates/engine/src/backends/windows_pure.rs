@@ -188,5 +188,9 @@ mod tests {
         assert_eq!(strip_process_name_extension(".hidden"), "");
         assert_eq!(strip_process_name_extension("foo."), "foo.");
         assert_eq!(strip_process_name_extension(".."), "..");
+        assert_eq!(
+            strip_process_name_extension("archive.tar.gz"),
+            "archive.tar"
+        );
     }
 }

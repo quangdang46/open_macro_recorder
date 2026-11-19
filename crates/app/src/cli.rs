@@ -21,8 +21,9 @@
 //! - `_bAutoClose` is only *assigned* inside the file-arg branch of the
 //!   `MainForm` ctor: `AutoCloseShellOpen || /c`. Without a `.mcr` arg it
 //!   stays `false` — hence [`is_autoclose_after_playback`] requires a file.
-//! - `/sched` with no `.mcr` still opens the scheduler on `Shown`
-//!   (`MainForm_Shown` checks `CmdArgsList.Contains("/sched")` directly).
+//! - `/sched` fires the scheduler menu action on `Shown`
+//!   (`MainForm_Shown` checks `CmdArgsList.Contains("/sched")` directly);
+//!   with no file loaded the action itself bails on Untitled.
 //! - `--play file.mcr` is NOT in the original; it is the accepted
 //!   divergence the C# port added so scheduled tasks can run headless.
 //!   `args[0] == "--play"` (ordinal) and `args[1]` is the file; anything

@@ -38,7 +38,9 @@ pub struct PaletteEntry {
     pub label: Option<&'static str>,
     /// `main_*` icon asset base name; `None` => C# default `icon00`.
     pub icon: Option<&'static str>,
-    /// Verbatim `ToolTipText` (`None` => no tooltip).
+    /// Tooltip text — rail `Text` surfaced via WinForms `AutoToolTip`
+    /// (plus explicit `ToolTipText` where the designer set one);
+    /// `None` => no tooltip.
     pub tip: Option<&'static str>,
     /// Dispatch key for the insert action (`None` for separators/submenus).
     pub action_id: Option<&'static str>,

@@ -6,7 +6,7 @@
 //! `icon` via [`icon_path`] + `slint::Image::load_from_path`).
 //!
 //! Row heights must stay in sync with `palette_rail.slint`:
-//! rail rows are 28px (buttons/submenus) / 6px (separators), popup items
+//! rail rows are 31px (buttons/submenus) / 6px (separators), popup items
 //! are 30px / 6px (WinForms `ToolStripMenuItem.Size.Height = 30`,
 //! `ToolStripSeparator.Size.Height = 6` — `MainForm.cs` designer).
 
