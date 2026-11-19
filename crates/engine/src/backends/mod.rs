@@ -73,3 +73,39 @@ pub fn create_playback_host() -> Box<dyn PlaybackHost> {
 pub fn create_playback_host() -> Box<dyn PlaybackHost> {
     Box::new(HeadlessHost::new())
 }
+
+/// .NET on Unix splits `ProcessStartInfo.Arguments` itself
+/// (`ParseArgumentsIntoList`): whitespace separates, `"` groups, `\"` is a
+/// literal quote, other backslashes are literal. An argument is emitted
+/// even when it ends up empty (`a "" b` -> `["a", "", "b"]`), and an
+/// unbalanced quote carries `inQuotes` into the next argument.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+pub(crate) fn split_arguments(args: &str) -> Vec<String> {
+    let chars: Vec<char> = args.chars().collect();
+    let mut out = Vec::new();
+    let mut in_quotes = false;
+    let mut i = 0;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i == chars.len() {
+            break;
+        }
+        let mut cur = String::new();
+        while i < chars.len() && (in_quotes || !chars[i].is_whitespace()) {
+            let c = chars[i];
+            if c == '"' {
+                in_quotes = !in_quotes;
+            } else if c == '\\' && i + 1 < chars.len() && chars[i + 1] == '"' {
+                cur.push('"');
+                i += 1;
+            } else {
+                cur.push(c);
+            }
+            i += 1;
+        }
+        out.push(cur);
+    }
+    out
+}

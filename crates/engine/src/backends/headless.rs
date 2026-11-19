@@ -77,6 +77,27 @@ impl PlatformHost for HeadlessHost {
             treat_as_regex,
         )
     }
+    // Linux `OPEN WEBSITE`/`OPEN FILE`: .NET `Process.Start` on Unix —
+    // `xdg-open` for URLs, direct exec for files (args split
+    // quote-aware like .NET's `ParseArgumentsIntoList`).
+    #[cfg(target_os = "linux")]
+    fn open_url(&self, url: &str) {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    fn open_url_checked(&self, url: &str) -> Result<(), String> {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "linux")]
+    fn open_file(&self, path: &str, arguments: &str, _run_as_admin: bool) {
+        let mut cmd = std::process::Command::new(path);
+        cmd.args(crate::backends::split_arguments(arguments));
+        let _ = cmd.spawn();
+    }
     #[cfg(target_os = "linux")]
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
         crate::backends::process_match::process_name_matches_checked(

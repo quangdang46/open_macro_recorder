@@ -545,7 +545,7 @@ impl PlatformHost for MacosHost {
         // -> `ProcessStartInfo.Arguments`: .NET on Unix splits the string
         // itself, honouring double quotes — `split_whitespace` would break
         // arguments containing spaces.
-        cmd.args(split_arguments(arguments));
+        cmd.args(crate::backends::split_arguments(arguments));
         // C# `Process.Start` is fire-and-forget — spawn and detach rather
         // than `output()`, which would block the caller until `open` exits.
         let _ = cmd.spawn();
@@ -725,41 +725,6 @@ fn output_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::proce
             Err(_) => return None,
         }
     }
-}
-
-/// .NET on Unix splits `ProcessStartInfo.Arguments` itself
-/// (`ParseArgumentsIntoList`): whitespace separates, `"` groups, `\"` is a
-/// literal quote, other backslashes are literal. An argument is emitted
-/// even when it ends up empty (`a "" b` -> `["a", "", "b"]`), and an
-/// unbalanced quote carries `inQuotes` into the next argument.
-fn split_arguments(args: &str) -> Vec<String> {
-    let chars: Vec<char> = args.chars().collect();
-    let mut out = Vec::new();
-    let mut in_quotes = false;
-    let mut i = 0;
-    while i < chars.len() {
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
-        if i == chars.len() {
-            break;
-        }
-        let mut cur = String::new();
-        while i < chars.len() && (in_quotes || !chars[i].is_whitespace()) {
-            let c = chars[i];
-            if c == '"' {
-                in_quotes = !in_quotes;
-            } else if c == '\\' && i + 1 < chars.len() && chars[i + 1] == '"' {
-                cur.push('"');
-                i += 1;
-            } else {
-                cur.push(c);
-            }
-            i += 1;
-        }
-        out.push(cur);
-    }
-    out
 }
 
 // -------------------------------------------------------- permissions ----
@@ -997,7 +962,8 @@ impl PlaybackHost for MacOsPlaybackHost {
 
 #[cfg(test)]
 mod tests {
-    use super::{split_arguments, window_title_matches, MacosHost};
+    use super::{window_title_matches, MacosHost};
+    use crate::backends::split_arguments;
     use crate::host::PlatformHost;
     use crate::primitives::Rect;
 
