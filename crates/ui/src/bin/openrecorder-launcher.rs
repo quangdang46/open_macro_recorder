@@ -1193,6 +1193,9 @@ fn open_edit_dialog(
             // centre on the launcher window and raise to modal level.
             openrecorder_ui::dialog_shell::center_dialog(&form);
             strips::install_fixed_dialog_chrome(&form);
+            // WinForms focuses the first tabbable control on open —
+            // `tbPath` (TabIndex 1; label1 is non-focusable).
+            form.invoke_focus_path();
         }
         Err(e) => {
             eprintln!("openrecorder-launcher: cannot show edit dialog: {e}");
@@ -1275,6 +1278,8 @@ fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
             // C# SettingsForm does NOT set ShowInTaskbar=false (unlike
             // EditHotkeyForm) — keep it on the taskbar.
             strips::install_fixed_taskbar_dialog_chrome(&form);
+            // WinForms focuses the first tabbable control — `cbAutoStart`.
+            form.invoke_focus_primary();
         }
         Err(e) => {
             eprintln!("openrecorder-launcher: cannot show settings dialog: {e}");

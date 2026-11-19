@@ -86,8 +86,14 @@ impl RepeatCommand {
 
 impl MacroCommand for RepeatCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        // Resolved once per REPEAT execution, before pushing the state —
-        // mirrors the C# assigning RepeatCount inside ProcessCommand.
+        // C# `RepeatersStack.Push(this)` is the FIRST statement of
+        // ProcessCommand — before the count is resolved — so a throw in
+        // resolution leaves the command on the stack with RepeatCount
+        // still at its setter-written value (0 for the dynamic modes).
+        // Push first, then write the resolved count into the state.
+        let mut state = RepeatState::new(ctx.index, self.repeat_count);
+        // Resolved once per REPEAT execution — mirrors the C# assigning
+        // RepeatCount inside ProcessCommand.
         if self.prompt_number_repeats {
             // C# `PromptForm` NumericUpDown always opens at Value=1 and
             // `PromptForValue` ignores the dialog result — OK-without-edit
@@ -101,10 +107,12 @@ impl MacroCommand for RepeatCommand {
             }
         } else if self.random_number_repeats {
             // C# `new Random().Next(0, upper + 1)` throws
-            // ArgumentOutOfRangeException for upper < -1 -> engine error
-            // message and NO repeater push; upper == -1 yields 0.
+            // ArgumentOutOfRangeException when `upper + 1` (unchecked
+            // int — i32::MAX wraps to i32::MIN) is not > 0, i.e. for
+            // upper < -1 AND for upper == i32::MAX.
             let upper = self.random_repeats_upper_limit;
-            if upper < -1 {
+            if upper < -1 || (upper as i32).wrapping_add(1) < 0 {
+                ctx.repeaters.push(state);
                 ctx.playback.show_message(&format!(
                     "Error executing command '{}':\nrandom upper limit {upper} is less than -1",
                     self.command_name()
@@ -113,8 +121,8 @@ impl MacroCommand for RepeatCommand {
             }
             self.repeat_count = rand::rng().random_range(0..=upper.max(0));
         }
-        ctx.repeaters
-            .push(RepeatState::new(ctx.index, self.repeat_count));
+        state.repeat_count = self.repeat_count;
+        ctx.repeaters.push(state);
         None
     }
 

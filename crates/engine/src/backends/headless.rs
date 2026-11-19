@@ -133,7 +133,10 @@ mod tests {
         assert_eq!(host.get_cursor_pos(), None);
         assert_eq!(host.screen_width(), 0);
         assert!(!host.window_exists("x", false));
-        assert!(!host.process_exists("x", false));
+        // `process_exists` delegates to the real platform scan (S12) —
+        // use a name no real process can match (empty would panic like
+        // the original's `GetProcessesByName("")`).
+        assert!(!host.process_exists("zzz_no_such_process_zzz", false));
         assert!(!host.block_input(true));
         assert!(!host.mouse_buttons_swapped());
     }

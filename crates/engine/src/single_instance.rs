@@ -380,7 +380,11 @@ fn handle_client(stream: TcpStream, on_request: &impl Fn(ShowMeRequest)) -> io::
         ));
     }
     let text = String::from_utf8_lossy(&buf);
-    on_request(ShowMeRequest::decode(&text));
+    // A panicking callback must not kill the accept thread — second-
+    // instance forwarding would silently die for the process lifetime.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        on_request(ShowMeRequest::decode(&text))
+    }));
     Ok(())
 }
 

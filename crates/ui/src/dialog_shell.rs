@@ -813,9 +813,7 @@ fn attach_if_chrome<C>(
         // throw (invalid regex, `GetFiles("")`, bad image) shows "Error.
         // Could not test the IF command." A panic here would otherwise
         // unwind through the Slint callback and kill the app.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            test(&f)
-        }));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&f)));
         dialogs_edit2::notify_if_test(&hooks2, result.unwrap_or(None));
     });
     let weak = form.as_weak();
@@ -2814,7 +2812,8 @@ fn save_for_close(ctx: &ShellCtx) {
 /// `Height` are written back. C# stores them in the registry — the port
 /// persists through the JSON settings store like every other setting.
 pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window) {
-    let mut settings = ctx.state.borrow().settings().clone();
+    let mut state = ctx.state.borrow_mut();
+    let mut settings = state.settings().clone();
     let sf = window.scale_factor();
     let pos = window.position();
     let size = window.size();
@@ -2835,6 +2834,11 @@ pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window) {
         settings.window_height = (((size.height as f32 + ey) / sf) + emu_h).max(1.0) as i32;
     }
     settings.start_maximized = maximized;
+    // Write back into the live state too — a later `save_settings()`
+    // from another path must not clobber the geometry with the stale
+    // in-memory copy.
+    *state.settings_mut() = settings.clone();
+    drop(state);
     if let Err(e) = eng::save_settings(&settings) {
         eprintln!("openrecorder: cannot persist window geometry: {e}");
     }
@@ -3128,7 +3132,8 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
         // Audit M1: the C# crashes btnOK_Click here (no try/catch around
         // File.WriteAllText); we surface the failure instead of silently
         // reporting success. `register` already stored the scheduled.json
-        // entry — same as the reference, which upserts before Apply.
+        // entry — the reference applies the task then upserts+saves, same
+        // net store state.
         ApplyOutcome::Failed(e) => {
             eprintln!("openrecorder: cannot schedule {}: {e}", entry.file);
             message_dialog()

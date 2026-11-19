@@ -1392,7 +1392,7 @@ mod tests {
         let mut back = Settings::default();
         draft.apply_to_settings(&mut back);
         // serde equality on the persisted shape (window geometry is
-        // serde-skipped and untouched by the dialog).
+        // serialized but untouched by the dialog).
         assert_eq!(
             serde_json::to_string(&s).unwrap(),
             serde_json::to_string(&back).unwrap()

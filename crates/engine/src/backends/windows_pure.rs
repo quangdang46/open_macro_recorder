@@ -99,11 +99,14 @@ pub fn hotkey_fs_modifiers(mods: HotkeyModifiers) -> u32 {
 /// `Process.ProcessName` semantics for ENUMERATED names: .NET strips the
 /// LAST extension whatever it is (`foo.com` -> `foo`), unlike the
 /// query-side `.exe`-only strip in `process_match`. Only used by
-/// `process_names()`; returns `name` when there's no usable extension.
+/// `process_names()`.
+///
+/// Mirrors `Path.GetExtension`'s edge rules: a TRAILING dot is not an
+/// extension (`"foo."` keeps its dot), and a leading-only dot makes the
+/// whole name the extension (`".hidden"` -> `""`).
 pub fn strip_process_name_extension(name: &str) -> &str {
-    match name.rsplit_once('.') {
-        // ".foo" has an empty stem — .NET keeps it as the name.
-        Some((stem, _)) if !stem.is_empty() => stem,
+    match name.rfind('.') {
+        Some(i) if i + 1 < name.len() => &name[..i],
         _ => name,
     }
 }
@@ -182,7 +185,8 @@ mod tests {
         assert_eq!(strip_process_name_extension("foo.com"), "foo");
         assert_eq!(strip_process_name_extension("foo.bar.exe"), "foo.bar");
         assert_eq!(strip_process_name_extension("chrome"), "chrome");
-        assert_eq!(strip_process_name_extension(".hidden"), ".hidden");
-        assert_eq!(strip_process_name_extension("foo."), "foo");
+        assert_eq!(strip_process_name_extension(".hidden"), "");
+        assert_eq!(strip_process_name_extension("foo."), "foo.");
+        assert_eq!(strip_process_name_extension(".."), "..");
     }
 }

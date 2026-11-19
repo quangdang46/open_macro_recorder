@@ -957,10 +957,7 @@ impl IfFileExistsCommand {
     /// command." (playback keeps the panic -> "Error executing command"
     /// path via `process`).
     pub fn eval_condition_checked(&self, host: &dyn crate::host::PlatformHost) -> Option<bool> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.eval_condition(host)
-        }))
-        .ok()
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.eval_condition(host))).ok()
     }
 }
 

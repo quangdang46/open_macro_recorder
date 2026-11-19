@@ -297,7 +297,7 @@ count is now derived from the directory rather than hardcoded).
 | `30-file-cmds-*` | `OPEN FILE`, `IF FILE EXISTS`, `DELETE FILE`, `COPY FILE`, `RUN CSHARP`. |
 | `31-process-cmds-*` | `WAIT FOR PROCESS`, `IF PROCESS EXISTS` name/regex/wildcard edges. |
 | `32-window-cmds-*` | `CLOSE WINDOW`, `SWITCH TO WINDOW`, `MOVE WINDOW`, `IF WINDOW *` families. |
-| `33-playmacro-*` | `PLAY MACRO` basic/child/edge/parent nesting (`.mcrpack` pair fixture). |
+| `33-playmacro-*` | `PLAY MACRO` basic/child/edge/parent nesting (plain `.mcr` pair). |
 | `34-delay-prefix-*` | `<int> : ` prefix values, whitespace, quirks across command types. |
 | `35-escapes-*` | `{#crlf#}` / ` :: ` escapes in text payloads, clipboard/C# payloads, window titles, and raw (non-unescaped) fields (`COMMENT`, `LABEL`, `GOTO`, `TYPE DATE`, `TYPE ENVIRONMENT`, `OPEN WEBSITE`, `DELETE FILE`, `COPY FILE`, `RASCONNECT`). |
 | `36-field-edge-*` | Empty-middle, numeric, trailing, and value edge fields across commands. |

@@ -1833,9 +1833,7 @@ pub fn open_edit_if_pixel(
                     f.invoke_focus_field("rgb".into());
                     notify_request(&hooks, NotifyRequest::error(message));
                 }
-                Err(_) => {
-                    notify_request(&hooks, NotifyRequest::plain(IF_TEST_ERROR_MESSAGE))
-                }
+                Err(_) => notify_request(&hooks, NotifyRequest::plain(IF_TEST_ERROR_MESSAGE)),
             }
         });
     }
@@ -2124,9 +2122,7 @@ pub fn open_edit_if_image(
                     f.invoke_focus_field("capture".into());
                     notify_request(&hooks, NotifyRequest::error(message));
                 }
-                Err(_) => {
-                    notify_request(&hooks, NotifyRequest::plain(IF_TEST_ERROR_MESSAGE))
-                }
+                Err(_) => notify_request(&hooks, NotifyRequest::plain(IF_TEST_ERROR_MESSAGE)),
             }
         });
     }

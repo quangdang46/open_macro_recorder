@@ -226,7 +226,7 @@ fn parsers() -> &'static Mutex<Vec<Box<dyn CommandParser>>> {
 pub fn register_command_parser(parser: Box<dyn CommandParser>) {
     parsers()
         .lock()
-        .expect("mcr parser registry poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .push(parser);
 }
 
@@ -425,7 +425,7 @@ pub fn parse_line(
 /// one command per already-split line.
 pub fn parse_command_string_default(text: &str) -> Result<Option<ParsedCommand>, ParseError> {
     crate::command_parsers::register_all();
-    let factories = parsers().lock().expect("mcr parser registry poisoned");
+    let factories = parsers().lock().unwrap_or_else(|e| e.into_inner());
     parse_command_string(text, &factories)
 }
 
@@ -453,7 +453,7 @@ pub fn parse_command_string(
 /// does (unknown -> skip, parse failure -> abort the whole paste).
 pub fn parse_command_string_auto(text: &str) -> Result<Option<SharedCommand>, ParseError> {
     crate::command_parsers::register_all();
-    let factories = parsers().lock().expect("mcr parser registry poisoned");
+    let factories = parsers().lock().unwrap_or_else(|e| e.into_inner());
     Ok(command_from_string(
         text,
         &factories,
@@ -578,7 +578,7 @@ pub fn csharp_lines(text: &str) -> Vec<&str> {
 /// see [`parse_commands_with`] to pass factories explicitly.
 pub fn parse_commands(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
     crate::command_parsers::register_all();
-    let factories = parsers().lock().expect("mcr parser registry poisoned");
+    let factories = parsers().lock().unwrap_or_else(|e| e.into_inner());
     parse_commands_with(text, &factories)
 }
 
@@ -586,7 +586,7 @@ pub fn parse_commands(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
 /// `PLAY MACRO` inlining marker.
 pub fn parse_commands_detailed(text: &str) -> Result<Vec<ParsedCommand>, ParseError> {
     crate::command_parsers::register_all();
-    let factories = parsers().lock().expect("mcr parser registry poisoned");
+    let factories = parsers().lock().unwrap_or_else(|e| e.into_inner());
     parse_commands_detailed_with(text, &factories)
 }
 
@@ -635,7 +635,7 @@ pub fn parse_commands_detailed_with(
 /// [`parse_commands`] where the `Result` can be surfaced.
 pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
     crate::command_parsers::register_all();
-    let factories = parsers().lock().expect("mcr parser registry poisoned");
+    let factories = parsers().lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     for (i, line) in csharp_lines(text).into_iter().enumerate() {
         if line.trim().is_empty() {
@@ -661,7 +661,7 @@ pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
 /// Uses the global [`register_command_parser`] registry.
 pub fn parse_multiline(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
     crate::command_parsers::register_all();
-    let factories = parsers().lock().expect("mcr parser registry poisoned");
+    let factories = parsers().lock().unwrap_or_else(|e| e.into_inner());
     Ok(parse_multiline_with(text, &factories)?
         .into_iter()
         .map(|p| p.command)

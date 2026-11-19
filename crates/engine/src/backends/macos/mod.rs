@@ -646,6 +646,9 @@ fn window_ax_state(w: &window_list::WindowEntry) -> i32 {
     );
     let mut cmd = Command::new("/usr/bin/osascript");
     cmd.arg("-e").arg(script);
+    // `wait_with_output` only captures piped stdout — without this the
+    // AX query result is always empty and state reports Normal (0).
+    cmd.stdout(std::process::Stdio::piped());
     let out = output_with_timeout(cmd, Duration::from_secs(5));
     let Some(out) = out else {
         return 0;

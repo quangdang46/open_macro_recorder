@@ -118,6 +118,11 @@ pub(crate) fn process_names() -> Vec<String> {
     // than failing when the buffer is short — a partial tail record is
     // dropped by chunks_exact below).
     let mut buf = vec![0u8; size + KINFO_PROC_SIZE];
+    // sysctl treats `oldlenp`'s incoming value as buffer CAPACITY, not
+    // the required size — passing the stale first-call `size` would cap
+    // the write at `size` bytes and truncate the tail record the
+    // `+ KINFO_PROC_SIZE` slack exists for.
+    size = buf.len() as libc::size_t;
     // SAFETY: `buf` is writable for `buf.len()` bytes; sysctl writes at
     // most `size` bytes and updates `size` to what it wrote.
     let rc = unsafe {

@@ -503,7 +503,8 @@ impl InputHook {
                 let tid = unsafe { GetCurrentThreadId() };
                 // Publish the event channel BEFORE installing the hooks so no
                 // early event can be lost.
-                *RECORDER_TX.lock().unwrap() = Some((events_tx, accepting));
+                *RECORDER_TX.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((events_tx, accepting));
                 // SAFETY: LL hooks with hMod NULL install for the calling
                 // thread; the procs are 'static fns.
                 let kbd =
@@ -524,7 +525,7 @@ impl InputHook {
                             // SAFETY: see above.
                             let _ = unsafe { UnhookWindowsHookEx(h) };
                         }
-                        *RECORDER_TX.lock().unwrap() = None;
+                        *RECORDER_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         let _ = ready_tx.send(Err("SetWindowsHookEx failed".into()));
                     }
                 }
@@ -536,7 +537,7 @@ impl InputHook {
                 // Pump thread is wedged before signalling; nothing to join
                 // safely, but try anyway.
                 let _ = pump.join();
-                *RECORDER_TX.lock().unwrap() = None;
+                *RECORDER_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Other,
                     "input hook thread failed to start",
@@ -596,7 +597,7 @@ impl Drop for InputHook {
             let _ = j.join();
         }
         // Safety net if the pump died abnormally.
-        *RECORDER_TX.lock().unwrap() = None;
+        *RECORDER_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -617,7 +618,7 @@ fn hook_pump_loop(kbd: HHOOK, mouse: HHOOK) {
         let _ = UnhookWindowsHookEx(kbd);
         let _ = UnhookWindowsHookEx(mouse);
     }
-    *RECORDER_TX.lock().unwrap() = None;
+    *RECORDER_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 unsafe extern "system" fn kbd_hook_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
@@ -638,7 +639,11 @@ unsafe extern "system" fn kbd_hook_proc(n_code: i32, w_param: WPARAM, l_param: L
             up: flags & pure::LLKHF_UP != 0,
             sys: matches!(w_param.0 as u32, WM_SYSKEYDOWN | WM_SYSKEYUP),
         };
-        if let Some((tx, gate)) = RECORDER_TX.lock().unwrap().as_ref() {
+        if let Some((tx, gate)) = RECORDER_TX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             // Hook-time gate (xplat `_recording && !_paused` inside the
             // proc): paused/stopped input is dropped here, never enqueued.
             if gate.load(Ordering::Acquire) {
@@ -666,7 +671,11 @@ unsafe extern "system" fn mouse_hook_proc(
             y: s.pt.y,
             mouse_data: s.mouseData,
         };
-        if let Some((tx, gate)) = RECORDER_TX.lock().unwrap().as_ref() {
+        if let Some((tx, gate)) = RECORDER_TX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             if gate.load(Ordering::Acquire) {
                 let _ = tx.send(ev);
             }

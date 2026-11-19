@@ -1602,9 +1602,8 @@ pub fn open_edit_if_cur_iter(
                 return;
             };
             let draft = IfCurIterDraft::from_form(&f);
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                draft.test(&cmd, &hooks)
-            }));
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draft.test(&cmd, &hooks)));
             match result {
                 Ok(r) => notify_if_result(&hooks, r),
                 Err(_) => notify_request_plain_error(&hooks),

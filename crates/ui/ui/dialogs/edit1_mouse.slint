@@ -72,7 +72,10 @@ export component EditMouseForm inherits EditDialogBase {
         height: 100%;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
-        key-pressed(event) => {
+        // C# `EditMouseForm_KeyUp` (KeyPreview) fires on key RELEASE —
+        // F2 captures the cursor position and F3 hides the recorder on
+        // release, not press.
+        key-released(event) => {
             if (event.text == Key.F2) {
                 root.capture-position();
                 return accept;

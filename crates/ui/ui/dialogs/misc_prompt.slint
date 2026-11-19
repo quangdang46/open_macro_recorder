@@ -71,11 +71,14 @@ export component PromptForm inherits DialogWindow {
     }
 
     // textBox1 at (13,31,267x48) — visible for String/StringMultiLine.
+    // The designer height is 48, but a single-line WinForms TextBox
+    // ignores it and renders at font height; only StringMultiLine is
+    // actually 48px tall (PromptForm_Shown sets Multiline per mode).
     text-edit := DlgEdit {
         x: 13px;
         y: 31px;
         width: 267px;
-        height: 48px;
+        height: root.mode == 2 ? 48px : 20px;
         single-line: root.mode != 2;
         text <=> root.string-value;
         visible: root.mode != 0;

@@ -8,7 +8,6 @@ license.workspace = true
 openrecorder-app = { path = "../app" }
 openrecorder-engine = { path = "../engine" }
 slint.workspace = true
-anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 image.workspace = true
@@ -35,7 +34,6 @@ block2 = "0.6"
 objc2-app-kit.workspace = true
 objc2.workspace = true
 objc2-foundation = "0.3"
-objc2-core-foundation = "0.3"
 
 [[bin]]
 name = "openrecorder"

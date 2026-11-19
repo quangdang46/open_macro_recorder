@@ -392,8 +392,15 @@ pub fn default_runner_template() -> Option<std::path::PathBuf> {
 }
 
 /// Guard for CLI use: reject obviously wrong invocations early.
+/// Canonicalizes when both paths exist so `./x.mcr` vs `x.mcr` (and
+/// symlinked spellings) can't slip past the lexical compare and get
+/// overwritten with exe bytes.
 pub fn ensure_output_differs(input: &Path, output: &Path) -> Result<()> {
-    if input == output {
+    let same = match (input.canonicalize(), output.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => input == output,
+    };
+    if same {
         bail!("input and output paths are identical: {}", input.display());
     }
     Ok(())

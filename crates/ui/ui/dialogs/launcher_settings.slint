@@ -66,7 +66,7 @@ export component LauncherSettingsForm inherits DialogWindow {
         height: parent.height;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
-    DlgCheckBox {
+    auto-start-check := DlgCheckBox {
         x: 12px;
         y: 35px;
         text: "Auto start Macro Launcher with Windows";
@@ -126,4 +126,11 @@ export component LauncherSettingsForm inherits DialogWindow {
         clicked => { root.cancel(); }
     }
     } // dlg-keys
+
+    /// WinForms focuses the first tabbable control on open —
+    /// `cbAutoStart` (TabIndex 0).
+    public function focus-primary() {
+        dlg-keys.field-focus-claimed = true;
+        auto-start-check.focus-control();
+    }
 }

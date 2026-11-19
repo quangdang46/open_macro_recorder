@@ -21,9 +21,10 @@ export component HotkeyBindDialog inherits DialogWindow {
     min-width: 200px;
     min-height: 150px;
     default-font-size: 11px;
-    // Port-invented dialog; all C# forms use the stock MS Sans Serif
-    // face, so keep the same family for consistency.
-    default-font-family: "Microsoft Sans Serif";
+    // HotkeyBindDialog sets `Font = new Font("Arial", 8.25f)` in the
+    // reference (MiscDialogs.cs) — a port-invented dialog, but match its
+    // declared face rather than the stock default.
+    default-font-family: "Arial";
     background: #f0f0f0;
     title: "Bind macros to hotkeys";
     caption-show-min: true;

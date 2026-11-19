@@ -518,17 +518,25 @@ impl Shared {
     fn resume(this: &Arc<Self>) {
         // Only resume an actual pause — prevents a duplicate worker when
         // called while already running (C# would spawn a second thread).
-        if !this.is_paused.swap(false, Ordering::SeqCst) {
+        if !this.is_paused.load(Ordering::SeqCst) {
             return;
         }
         if this.is_stopped.load(Ordering::SeqCst) {
             return;
         }
-        // Original ResumePlayback re-blocks input.
+        // Original `ResumePlayback` order: `BlockInput` FIRST, then
+        // `_bPause = false`, then the thread spawn — a still-dying
+        // worker must not observe unpaused state while input is still
+        // unblocked.
         if this.block_input_enabled() {
             this.quiet(|| {
                 this.host.block_input(true);
             });
+        }
+        // Claim the resume atomically after the re-block: a concurrent
+        // resume that already cleared the flag must not double-spawn.
+        if !this.is_paused.swap(false, Ordering::SeqCst) {
+            return;
         }
         let status = this.play_status();
         this.emit(PlaybackEvent::StatusChanged(status));
@@ -558,43 +566,58 @@ impl Shared {
         };
         // `me` is the weak self-ref installed by `PlaybackEngine::new`.
         let weak: Weak<Shared> = self.me.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        // Re-arming replaces the armed-chord record wholesale — the
-        // previous registration attempt's successes are superseded.
-        *self.playback_lock_chord(&self.playback_abort_chord) = None;
-        *self.playback_lock_chord(&self.playback_pause_chord) = None;
-        // C# `PlaybackForm_Shown` only registers non-empty hotkeys
-        // (`KeyCode != Hotkey.Empty`); an unbound chord is skipped.
-        if abort_vk > 0 {
+        // Idempotent re-arm: `finish()` deliberately leaves the chords
+        // registered (original keeps them for restart), and both real
+        // backends FAIL `try_register_hotkey` on an already-held chord.
+        // Clearing the tracked slots first would orphan live
+        // registrations — later guarded unregisters would skip them and
+        // WAIT FOR USER's own abort chord could never take the key.
+        // Skip chords still tracked as armed; unregister only a stale
+        // tracked chord that differs from the desired one.
+        self.rearm_playback_chord(&self.playback_abort_chord, abort_vk, abort_mods, {
             let weak = weak.clone();
-            let ok = self.host.try_register_hotkey(
-                abort_vk,
-                abort_mods,
-                Box::new(move || {
-                    if let Some(shared) = weak.upgrade() {
-                        shared.stop();
-                    }
-                }),
-            );
-            if ok {
-                *self.playback_lock_chord(&self.playback_abort_chord) =
-                    Some((abort_vk, abort_mods));
-            }
+            Box::new(move || {
+                if let Some(shared) = weak.upgrade() {
+                    shared.stop();
+                }
+            })
+        });
+        self.rearm_playback_chord(
+            &self.playback_pause_chord,
+            pause_vk,
+            pause_mods,
+            Box::new(move || {
+                if let Some(shared) = weak.upgrade() {
+                    Shared::pause_resume(&shared);
+                }
+            }),
+        );
+    }
+
+    /// One chord of [`register_playback_hotkeys`](Self::register_playback_hotkeys):
+    /// keep an already-armed identical chord, drop a stale tracked one,
+    /// then register. `vk <= 0` leaves tracking untouched (the original
+    /// only ever registers non-empty hotkeys, and a live registration
+    /// outlives a settings edit mid-playback).
+    fn rearm_playback_chord(
+        &self,
+        slot: &Mutex<Option<(i32, HotkeyModifiers)>>,
+        vk: i32,
+        mods: HotkeyModifiers,
+        callback: Box<dyn Fn() + Send>,
+    ) {
+        if vk <= 0 {
+            return;
         }
-        if pause_vk > 0 {
-            let ok = self.host.try_register_hotkey(
-                pause_vk,
-                pause_mods,
-                Box::new(move || {
-                    if let Some(shared) = weak.upgrade() {
-                        Shared::pause_resume(&shared);
-                    }
-                }),
-            );
-            if ok {
-                *self.playback_lock_chord(&self.playback_pause_chord) =
-                    Some((pause_vk, pause_mods));
-            }
+        let current = *self.playback_lock_chord(slot);
+        if current == Some((vk, mods)) {
+            return;
         }
+        if let Some((ovk, omods)) = current {
+            self.host.unregister_hotkey(ovk, omods);
+        }
+        let ok = self.host.try_register_hotkey(vk, mods, callback);
+        *self.playback_lock_chord(slot) = if ok { Some((vk, mods)) } else { None };
     }
 
     fn playback_lock_chord<'a>(
@@ -772,6 +795,11 @@ fn worker_main(this: Arc<Shared>) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         worker_main_inner(this.clone())
     }));
+    // Every exit kind — normal finish, abort, pause-teardown, panic —
+    // means the worker loop is done. `JoinHandle::is_finished()` only
+    // flips at thread teardown; without this a `resume()`/`start()` in
+    // the gap could misread a dead worker as alive (or vice versa).
+    this.worker_done.store(true, Ordering::SeqCst);
     if result.is_err() {
         this.finish();
     }
@@ -960,6 +988,12 @@ fn worker_main_inner(this: Arc<Shared>) {
 /// mouse hook during pause) and within [`INJECTED_MOVE_GRACE_MS`] of input
 /// the playback injected itself.
 fn mouse_poll_main(this: Arc<Shared>, gen: u64) {
+    // A panicking host call would silently kill pause-on-mouse while
+    // playback continues — contain it like the worker's outer catch.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mouse_poll_loop(&this, gen)));
+}
+
+fn mouse_poll_loop(this: &Shared, gen: u64) {
     let host = &*this.host;
     let mut last = host.get_cursor_pos();
     while !this.mouse_poll_stop.load(Ordering::SeqCst)
