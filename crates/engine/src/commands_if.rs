@@ -138,7 +138,16 @@ impl IfFileExistsCommand {
                 Some(i) => (&self.filename[..i], &self.filename[i + 1..]),
                 None => ("", self.filename.as_str()),
             };
-            let dir = if dir.is_empty() { "." } else { dir };
+            // `Path.GetDirectoryName("*.txt")` returns `""` (NOT null),
+            // so the xplat `dir ?? "."` does NOT substitute and
+            // `Directory.GetFiles("", …)` throws ArgumentException —
+            // crash in the original, `catch { false }` in xplat. Rust's
+            // convention for "the original throws" is panic -> the
+            // engine's catch_unwind shows "Error executing command".
+            // A bare wildcard must NOT silently scan ".".
+            if dir.is_empty() {
+                panic!("The path is empty.");
+            }
             let Ok(entries) = std::fs::read_dir(dir) else {
                 return false;
             };
@@ -1682,6 +1691,43 @@ mod tests {
             .to_line(),
             "IF PIXEL FOUND : 65535 : 1 : 1 : 20 : 10 : 40 : 30"
         );
+    }
+
+    #[test]
+    fn file_exists_bare_wildcard_panics_like_empty_getfiles_path() {
+        // `Path.GetDirectoryName("*.txt")` returns `""` (not null), so
+        // `Directory.GetFiles("", …)` throws ArgumentException — the
+        // original crashes; Rust panics into the engine's catch_unwind.
+        // A bare wildcard must NOT scan ".".
+        for name in ["*.txt", "*.*", "?.tmp"] {
+            let mut c = IfFileExistsCommand {
+                filename: name.to_string(),
+            };
+            let commands = if_layout();
+            let labels = HashMap::new();
+            let mut repeaters = Vec::new();
+            let host = MockHost::default();
+            let mut playback = MockPlayback {
+                stopped: AtomicBool::new(false),
+                confirm: false,
+            };
+            let settings = Settings::default();
+            let parts = base_parts(
+                &commands,
+                &labels,
+                &mut repeaters,
+                &host,
+                &mut playback,
+                &settings,
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = run(0, parts, |cx| c.process(cx));
+                }))
+                .is_err(),
+                "{name} should panic"
+            );
+        }
     }
 
     #[test]

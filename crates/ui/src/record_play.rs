@@ -955,6 +955,17 @@ impl Inner {
         *lock(&self.pending_record_at) = at_index;
         lock(&self.record_state).paused = false;
 
+        // C# `MainForm.Record` runs `listCommands.Items.Clear()` BEFORE
+        // the RecordForm is shown on the Replace path — the grid is
+        // empty for the whole session. The menu/confirm paths already
+        // re-sync the document up front; this covers the hotkey and
+        // no-confirm paths so `Inner.collection` isn't stale mid-record.
+        // End state is identical either way (Replace discards `existing`
+        // in `merge_recorded`).
+        if mode == RecordMergeMode::Replace {
+            self.with_collection_mut(|c| c.clear());
+        }
+
         // Install the platform input tap (CGEventTap on macOS, LL hooks on
         // Windows) that feeds the recorder. A refusal rolls the session
         // back, like the C# `WinInputHook.Start` returning false.
@@ -1113,8 +1124,15 @@ impl Inner {
         // Original RecordForm_FormClosing order: `BulkAddCommands`
         // (the merge above) runs first, THEN `RegisterHotKeys()` +
         // `_mainForm.Show()` — no window exists where main hotkeys are
-        // live but the collection is still unmerged.
+        // live but the collection is still unmerged. FormClosing also
+        // unregisters `_hkPause` — the RecordKey chord armed as the
+        // recording pause hotkey — before RegisterHotKeys; leaving it
+        // armed would win chord collisions over PLAY where C# gives
+        // PLAY the chord (RECORD then fails + warns).
         self.unregister_recording_hotkeys();
+        let s = self.settings();
+        self.host.unregister_hotkey(s.record_key, s.record_key_mod);
+        self.disarm_chord(s.record_key, s.record_key_mod);
         self.register_main_hotkeys();
         self.main_window_visible.store(true, Ordering::SeqCst);
         self.set_status(format!("Recorded {recorded_len} commands"));

@@ -15,6 +15,15 @@
 //! - `10-labels-goto.mcr` — parses fine but `GOTO : start` at the top
 //!   makes playback non-terminating by design (see
 //!   `labels_goto_fixture_loops_until_stopped`).
+//! - `22-wait-window-timeouts/titles/process.mcr`,
+//!   `23-wait-for-window-process-edge.mcr`, `31-process-cmds-edge.mcr` —
+//!   constant host answers contradict themselves across timeout-0
+//!   appear/disappear waits (documented in the non-terminating section).
+//! - `26-flow-nest-goto-label.mcr`, `34-delay-prefix-commands.mcr` —
+//!   GOTO/wait loops, non-terminating (loops-until-stopped tests).
+//! - `37-realworld-daily-report.mcr`, `26-flow-nest-random-repeat.mcr` —
+//!   terminate but cost ~80-120s / ~25-30s real time; excluded for
+//!   suite speed (documented in `realworld_fixtures_play_to_completion`).
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -483,15 +492,17 @@ fn wait_finished(f: &Fixture, timeout_ms: u64) -> bool {
 
 /// Spawn a driver that keeps releasing WAIT FOR USER waits: fires the
 /// pending input watch and presses the fixture hotkeys (88=X, 65=A,
-/// 19=Pause). Pressing an unregistered hotkey is a no-op, so one driver
-/// covers every wait shape. `tick` stays 0, so ONLY input — never a
-/// tick timeout — can release the waits.
+/// 19=Pause, plus the edge-corpus vk codes 32=Space, 1=LButton,
+/// -5 and 2147483647=i32::MAX). Pressing an unregistered hotkey is a
+/// no-op, so one driver covers every wait shape. `tick` stays 0, so
+/// ONLY input — never a tick timeout — can release the waits (finite
+/// timeouts still elapse on their own only if a tick driver also runs).
 fn spawn_wait_driver(rig: &Rig, done: &Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
     let rig = rig.clone();
     let done = done.clone();
     std::thread::spawn(move || {
         while !done.load(Ordering::SeqCst) {
-            for vk in [88, 65, 19] {
+            for vk in [88, 65, 19, 32, 1, -5, 2147483647] {
                 rig.press_hotkey(vk);
             }
             rig.fire_watch();
@@ -844,7 +855,520 @@ fn compiled_exe_trailer_line_is_not_a_command() {
     );
 }
 
+// ---------- corpus 22-37: files/urls, input, file/process/window cmds ----------
+
+/// `06-files-urls.mcr`: OPEN WEBSITE/OPEN FILE, two bare `IF FILE EXISTS`
+/// lines with no ENDIF (a false check scans to EOF — C#-faithful, so the
+/// DELETE/COPY/PLAY MACRO/RASCONNECT/SHUTDOWN tail may be skipped),
+/// DELETE/COPY on nonexistent paths, PLAY MACRO as a runtime no-op
+/// (`load_commands` does not inline collections), RASCONNECT ->
+/// `connect_vpn`, SHUTDOWN -> `shutdown_system`.
+#[test]
+fn files_urls_fixture_plays_to_completion() {
+    let f = play_fixture("06-files-urls.mcr");
+    assert!(wait_finished(&f, 10_000), "files/urls did not finish");
+    assert_eq!(finished_count(&f.events), 1);
+    // These run before the first IF FILE EXISTS regardless of its answer.
+    assert!(f.rig.has_call("open_url"));
+    assert!(f.rig.has_call("open_file"));
+}
+
+/// `28-keyboard-*.mcr` / `29-mouse-*.mcr`: pure input-command streams —
+/// modifier chords, event-name/keycode edge fields (`KeyCode+68`,
+/// `keycode65`, `none`, `bogusEvent`), `R`/`C` coord prefixes and i32
+/// extremes (wheel delta uses `wrapping_mul`), truncated field tails.
+/// Every host call is recorded; nothing blocks.
+#[test]
+fn keyboard_and_mouse_fixtures_play_to_completion() {
+    for name in [
+        "28-keyboard-chords.mcr",
+        "28-keyboard-events.mcr",
+        "28-keyboard-keycode.mcr",
+        "28-keyboard-keys.mcr",
+        "29-mouse-coords.mcr",
+        "29-mouse-events.mcr",
+        "29-mouse-recorded.mcr",
+        "29-mouse-wheel.mcr",
+    ] {
+        let f = play_fixture(name);
+        assert!(wait_finished(&f, 15_000), "{name} did not finish");
+        assert_eq!(finished_count(&f.events), 1, "{name}");
+    }
+}
+
+/// `30-file-cmds-*.mcr`: OPEN FILE (`open_file` recorded), IF FILE
+/// EXISTS chains with no ENDIF (first false check scans to EOF),
+/// DELETE/COPY FILE doing REAL fs ops on nonexistent fixture paths
+/// only, and RUN CSHARP -> unsupported-execution messages.
+#[test]
+fn file_cmd_fixtures_play_to_completion() {
+    for name in [
+        "30-file-cmds-delete-copy.mcr",
+        "30-file-cmds-if-exists.mcr",
+        "30-file-cmds-open-file.mcr",
+        "30-file-cmds-run-csharp.mcr",
+    ] {
+        let f = play_fixture(name);
+        assert!(wait_finished(&f, 15_000), "{name} did not finish");
+        assert_eq!(finished_count(&f.events), 1, "{name}");
+    }
+}
+
+/// `31-process-cmds-wait-exists.mcr`: every WAIT FOR PROCESS is an
+/// `appear` (or a `disappear` whose timeout elapses), so
+/// `process_exists = true` satisfies the instant checks and the tick
+/// driver covers the two `disappear` timeouts (10s/1.5s of mock tick).
+/// `31-process-cmds-edge.mcr` is NOT here — see the non-terminating
+/// note below (its `p : Appear`/`p : appear : notanum` pair contradicts
+/// any constant host answer).
+#[test]
+fn process_wait_exists_fixture_plays_to_completion() {
+    let f = play_fixture_with("31-process-cmds-wait-exists.mcr", |rig| {
+        rig.process_exists_result.store(true, Ordering::SeqCst);
+    });
+    let done = Arc::new(AtomicBool::new(false));
+    let ticker = spawn_tick_driver(&f.rig, &done);
+    assert!(wait_finished(&f, 15_000), "wait-exists did not finish");
+    done.store(true, Ordering::SeqCst);
+    ticker.join().unwrap();
+    assert_eq!(finished_count(&f.events), 1);
+    assert!(f.rig.has_call("process_exists"));
+}
+
+/// `32-window-cmds-*.mcr`: SWITCH TO/CLOSE/MOVE WINDOW and the
+/// IF WINDOW IN FOCUS / IF WINDOW EXISTS families — no waits, so a
+/// scripted `window_exists = true` + foreground title is enough.
+/// `fg_title = "Untitled - Notepad"` satisfies the exact-match IN FOCUS
+/// checks and the `.*Notepad.*` regex; the stray `ELSE`/`ENDIF` pair in
+/// `32-window-cmds-if.mcr` has no owning IF and is inert.
+#[test]
+fn window_cmd_fixtures_play_to_completion() {
+    for name in [
+        "32-window-cmds-if.mcr",
+        "32-window-cmds-move.mcr",
+        "32-window-cmds-switch-close.mcr",
+        "32-window-cmds-workflow.mcr",
+    ] {
+        let f = play_fixture_with(name, |rig| {
+            rig.window_exists_result.store(true, Ordering::SeqCst);
+            *rig.fg_title.lock().unwrap() = Some("Untitled - Notepad".to_string());
+        });
+        assert!(wait_finished(&f, 10_000), "{name} did not finish");
+        assert_eq!(finished_count(&f.events), 1, "{name}");
+    }
+    // The window surface was actually exercised.
+    let f = play_fixture_with("32-window-cmds-switch-close.mcr", |rig| {
+        rig.window_exists_result.store(true, Ordering::SeqCst);
+    });
+    assert!(wait_finished(&f, 10_000));
+    assert!(f.rig.has_call("switch_to_window_by_title"));
+    assert!(f.rig.has_call("close_window_by_title"));
+    assert!(f.rig.has_call("set_window_rect_by_title"));
+}
+
+/// `33-playmacro-*.mcr`: PLAY MACRO is a runtime no-op under
+/// `load_commands` (no collection inlining — referenced files need not
+/// exist), so basic/edge are comment+no-op streams; child/parent still
+/// exercise their own LABEL/GOTO flow (`GOTO : parent_end` /
+/// `GOTO : child_exit` resolve within each flat file). The lowercase
+/// `play macro` line is an unknown command and is skipped.
+#[test]
+fn playmacro_fixtures_play_to_completion() {
+    for name in [
+        "33-playmacro-basic.mcr",
+        "33-playmacro-child.mcr",
+        "33-playmacro-edge.mcr",
+        "33-playmacro-parent.mcr",
+    ] {
+        let f = play_fixture(name);
+        assert!(wait_finished(&f, 10_000), "{name} did not finish");
+        assert_eq!(finished_count(&f.events), 1, "{name}");
+    }
+}
+
+/// `34-delay-prefix-values/quirks/whitespace.mcr`: `<int> : ` delay
+/// prefixes fold into DelayCommands (ignored under
+/// `playback_ignore_timeouts`) across DELAY/Mouse/Keyboard and the
+/// quirk lines (`100 : NOT A REAL COMMAND` emits the delay then drops
+/// the unknown command; `200 : 100 : DELAY : 5` double-prefix;
+/// `+0`/`-0`/whitespace prefixes). NOT `34-delay-prefix-commands.mcr`
+/// — that one is non-terminating (see below).
+#[test]
+fn delay_prefix_fixtures_play_to_completion() {
+    for name in [
+        "34-delay-prefix-values.mcr",
+        "34-delay-prefix-quirks.mcr",
+        "34-delay-prefix-whitespace.mcr",
+    ] {
+        let f = play_fixture(name);
+        assert!(wait_finished(&f, 10_000), "{name} did not finish");
+        assert_eq!(finished_count(&f.events), 1, "{name}");
+    }
+}
+
+/// `35-escapes-clipboard-csharp.mcr` / `35-escapes-raw-fields.mcr`:
+/// `{#crlf#}` / ` :: ` payload escapes in SET CLIPBOARD, IF CLIPBOARD
+/// EQUALS, RUN CSHARP and the raw (non-unescaped) fields — LABEL/GOTO
+/// names match literally so the jump lands on the next line. Two
+/// TYPE DATE/ENVIRONMENT commands run the real clipboard dance.
+#[test]
+fn escapes_clipboard_and_raw_fields_play_to_completion() {
+    for name in [
+        "35-escapes-clipboard-csharp.mcr",
+        "35-escapes-raw-fields.mcr",
+    ] {
+        let f = play_fixture(name);
+        assert!(wait_finished(&f, 15_000), "{name} did not finish");
+        assert_eq!(finished_count(&f.events), 1, "{name}");
+    }
+}
+
+/// `35-escapes-text-payloads.mcr`: ten TYPE TEXT commands — each runs
+/// the C# clipboard dance with a REAL ~1.7s sleep (unaffected by
+/// `playback_ignore_timeouts`), so this fixture alone costs ~17s.
+/// `confirm = true` keeps IF MESSAGE on its fall-through path.
+#[test]
+fn escapes_text_payloads_fixture_plays_to_completion() {
+    let f = play_fixture_with("35-escapes-text-payloads.mcr", |rig| {
+        rig.confirm.store(true, Ordering::SeqCst);
+    });
+    assert!(wait_finished(&f, 40_000), "text payloads did not finish");
+    assert_eq!(finished_count(&f.events), 1);
+    assert!(f.rig.call_count("send_key") >= 10, "TYPE TEXT ran");
+}
+
+/// `35-escapes-window-titles.mcr`: escaped window/process captions.
+/// `window_exists = false` is REQUIRED — the `disappear : 0` wait is
+/// timeout-0 and only a constant `false` satisfies it; the `appear :
+/// 5000` wait then elapses via the tick driver. The later
+/// `IF WINDOW EXISTS` is false, so its ELSE/ENDIF-less scan runs off
+/// the end (the WAIT FOR PROCESS tail is skipped — still Finished).
+#[test]
+fn escapes_window_titles_fixture_plays_to_completion() {
+    let f = play_fixture_with("35-escapes-window-titles.mcr", |rig| {
+        // window_exists_result stays false (the default).
+    });
+    let done = Arc::new(AtomicBool::new(false));
+    let ticker = spawn_tick_driver(&f.rig, &done);
+    assert!(wait_finished(&f, 15_000), "window titles did not finish");
+    done.store(true, Ordering::SeqCst);
+    ticker.join().unwrap();
+    assert_eq!(finished_count(&f.events), 1);
+    assert!(f.rig.has_call("window_exists"));
+}
+
+/// `36-field-edge-empty-middle.mcr`: empty fields mid-list across
+/// TYPE TEXT/OPEN FILE/SET CLIPBOARD/Mouse/Keyboard/REPEAT. The
+/// `WAIT FOR USER : 88 : 3 :  : 1000` has an EMPTY anything flag ->
+/// hotkey wait on vk 88 inside a fixed `REPEAT : 4`; the wait driver
+/// presses it each pass.
+#[test]
+fn field_edge_empty_middle_fixture_releases_on_scripted_input() {
+    let f = play_fixture("36-field-edge-empty-middle.mcr");
+    let done = Arc::new(AtomicBool::new(false));
+    let driver = spawn_wait_driver(&f.rig, &done);
+    assert!(wait_finished(&f, 15_000), "empty-middle did not finish");
+    done.store(true, Ordering::SeqCst);
+    driver.join().unwrap();
+    assert_eq!(finished_count(&f.events), 1);
+}
+
+/// `36-field-edge-numeric.mcr`: i32-overflow/absent fields. The
+/// `WAIT FOR USER : 88 : 3 : 0 : 2147483647` hotkey wait is released
+/// by pressing vk 88; the `anything = 1` variant (timeout
+/// abs(-2147483647)) by the input watch. Both REPEATs lack ENDREPEAT —
+/// each pushes state once and falls through (documented single-pass),
+/// and the bare `IF ITERATION EQUALS` is false so its scan skips the
+/// tail anyway.
+#[test]
+fn field_edge_numeric_fixture_releases_on_scripted_input() {
+    let f = play_fixture("36-field-edge-numeric.mcr");
+    let done = Arc::new(AtomicBool::new(false));
+    let driver = spawn_wait_driver(&f.rig, &done);
+    assert!(wait_finished(&f, 15_000), "numeric did not finish");
+    done.store(true, Ordering::SeqCst);
+    driver.join().unwrap();
+    assert_eq!(finished_count(&f.events), 1);
+}
+
+/// `36-field-edge-values.mcr`: `=`/`;`/tab/space payloads and extra
+/// trailing fields. Both `GOTO`s target labels that don't exist ->
+/// documented no-op. `confirm = true` keeps IF MESSAGE on the
+/// fall-through path so the `WAIT FOR USER : 88 : 3 : 0 : 5000` tail
+/// actually runs — the wait driver presses vk 88. Five TYPE
+/// TEXT/DATE/ENVIRONMENT commands run the real clipboard dance (~9s).
+#[test]
+fn field_edge_values_fixture_releases_on_scripted_input() {
+    let f = play_fixture_with("36-field-edge-values.mcr", |rig| {
+        rig.confirm.store(true, Ordering::SeqCst);
+    });
+    let done = Arc::new(AtomicBool::new(false));
+    let driver = spawn_wait_driver(&f.rig, &done);
+    assert!(wait_finished(&f, 30_000), "values did not finish");
+    done.store(true, Ordering::SeqCst);
+    driver.join().unwrap();
+    assert_eq!(finished_count(&f.events), 1);
+}
+
+/// `36-field-edge-trailing.mcr`: trailing `" :"` / empty tail fields.
+/// `window_exists = true` is REQUIRED — `WAIT FOR : win title :
+/// appear :` has an empty ms -> 0 = forever, satisfied only by
+/// appear+true. `WAIT FOR PROCESS : proc : disappear :` is satisfied
+/// by the default `process_exists = false`. The first `GOTO : done :`
+/// has no such LABEL -> no-op; the false `IF WINDOW IN FOCUS` scan
+/// skips the IF CLIPBOARD tail.
+#[test]
+fn field_edge_trailing_fixture_plays_to_completion() {
+    let f = play_fixture_with("36-field-edge-trailing.mcr", |rig| {
+        rig.window_exists_result.store(true, Ordering::SeqCst);
+    });
+    assert!(wait_finished(&f, 15_000), "trailing did not finish");
+    assert_eq!(finished_count(&f.events), 1);
+    assert!(f.rig.has_call("window_exists"));
+}
+
+/// `24-if-pixel-*.mcr` / `25-if-image-*.mcr`: FIND/IF PIXEL and
+/// FIND/IF IMAGE field edges (rect order, R/C prefixes, flag and
+/// payload quirks) on an empty screen — captures return None, every
+/// condition takes the documented not-found path and the first false
+/// IF's ELSE/ENDIF-less scan runs off the end. Still Finished.
+#[test]
+fn pixel_and_image_edge_fixtures_play_to_completion() {
+    for name in [
+        "24-if-pixel-color-equals.mcr",
+        "24-if-pixel-find-pixel.mcr",
+        "24-if-pixel-found.mcr",
+        "25-if-image-basics.mcr",
+        "25-if-image-field-edges.mcr",
+        "25-if-image-payload-quirks.mcr",
+    ] {
+        let f = play_fixture(name);
+        assert!(wait_finished(&f, 15_000), "{name} did not finish");
+        assert_eq!(finished_count(&f.events), 1, "{name}");
+    }
+}
+
+/// `26-flow-nest-if-else.mcr`: five-deep IF MESSAGE -> nested
+/// window/process/clipboard IFs -> ELSE cascade. `confirm = false`
+/// takes the "user declined" ELSE; every inner condition is false on
+/// the default host so the nested blocks scan-skip cleanly to the
+/// trailing IF PIXEL FOUND.
+#[test]
+fn flow_nest_if_else_fixture_plays_to_completion() {
+    let f = play_fixture_with("26-flow-nest-if-else.mcr", |rig| {
+        rig.confirm.store(false, Ordering::SeqCst);
+    });
+    assert!(wait_finished(&f, 10_000), "if-else did not finish");
+    assert_eq!(finished_count(&f.events), 1);
+    assert!(f.rig.has_call("confirm_yes_no"));
+}
+
+/// `26-flow-nest-repeat-depth.mcr`: REPEAT 3 { REPEAT 2 { REPEAT 4 {
+/// EXIT LOOP on iteration 3 } PAUSE PLAYBACK } ... } — PAUSE PLAYBACK
+/// is only a host notification (the Rig records it, doesn't block) and
+/// the outer BREAKPOINT stops playback on the first pass -> Finished.
+#[test]
+fn flow_nest_repeat_depth_fixture_plays_to_completion() {
+    let f = play_fixture("26-flow-nest-repeat-depth.mcr");
+    assert!(wait_finished(&f, 10_000), "repeat-depth did not finish");
+    assert_eq!(finished_count(&f.events), 1);
+    assert!(f.rig.has_call("pause_playback"));
+    assert!(f.rig.has_call("stop_playback"));
+}
+
+/// `23-wait-for-cursor-edge.mcr`: WAIT FOR CURSOR keyword/field quirks
+/// — `is_wait_cursor` stays false so every variant (bare, delay-
+/// prefixed, trailing-field, lowercase-unknown) returns or skips
+/// immediately.
+#[test]
+fn wait_for_cursor_edge_fixture_plays_to_completion() {
+    let f = play_fixture("23-wait-for-cursor-edge.mcr");
+    assert!(wait_finished(&f, 10_000), "cursor edge did not finish");
+    assert_eq!(finished_count(&f.events), 1);
+    assert!(f.rig.has_call("is_wait_cursor"));
+}
+
+/// `23-wait-for-user-anything.mcr`: every WAIT FOR USER uses
+/// `anything = 1` (including the garbage/empty key fields) -> input
+/// watches; the wait driver fires each watch. The timeout-0 variants
+/// can ONLY be released this way since tick stays 0.
+#[test]
+fn wait_for_user_anything_fixture_releases_on_scripted_input() {
+    let f = play_fixture("23-wait-for-user-anything.mcr");
+    let done = Arc::new(AtomicBool::new(false));
+    let driver = spawn_wait_driver(&f.rig, &done);
+    assert!(wait_finished(&f, 15_000), "anything waits did not finish");
+    done.store(true, Ordering::SeqCst);
+    driver.join().unwrap();
+    assert_eq!(finished_count(&f.events), 1);
+    assert!(f.rig.call_count("watch_any_input") >= 9);
+}
+
+/// `22-wait-window-user-cursor.mcr`: WAIT FOR CURSOR + the WAIT FOR
+/// USER hotkey/anything matrix + one WAIT FOR WINDOW. `window_exists =
+/// true` satisfies the timeout-0 `appear` wait; the extended wait
+/// driver presses the timeout-0 hotkeys (88, 32, 1 — added to its press
+/// list for exactly this fixture) and fires the anything watches; the
+/// tick driver covers the finite timeouts (7500/2000/30000 ms of mock
+/// tick).
+#[test]
+fn wait_window_user_cursor_fixture_releases_on_scripted_input() {
+    let f = play_fixture_with("22-wait-window-user-cursor.mcr", |rig| {
+        rig.window_exists_result.store(true, Ordering::SeqCst);
+    });
+    let done = Arc::new(AtomicBool::new(false));
+    let driver = spawn_wait_driver(&f.rig, &done);
+    let ticker = spawn_tick_driver(&f.rig, &done);
+    assert!(
+        wait_finished(&f, 15_000),
+        "user-cursor waits did not finish"
+    );
+    done.store(true, Ordering::SeqCst);
+    driver.join().unwrap();
+    ticker.join().unwrap();
+    assert_eq!(finished_count(&f.events), 1);
+    if !f.rig.has_call("window_exists") {
+        eprintln!("EVENTS: {:?}", f.events.lock().unwrap());
+        eprintln!(
+            "LOG TAIL: {:?}",
+            &f.rig.log.lock().unwrap()[f.rig.log.lock().unwrap().len().saturating_sub(40)..]
+        );
+    }
+    assert!(f.rig.has_call("window_exists"));
+}
+
+/// `23-wait-for-user-hotkey.mcr`: pure hotkey waits — the timeout-0
+/// waits on vk 88 / -5 and the i32::MAX-timeout wait on vk 2147483647
+/// are released by the extended press list; every finite timeout
+/// (250ms..10000ms) elapses via the tick driver at ~10x real time.
+#[test]
+fn wait_for_user_hotkey_fixture_releases_on_scripted_input() {
+    let f = play_fixture("23-wait-for-user-hotkey.mcr");
+    let done = Arc::new(AtomicBool::new(false));
+    let driver = spawn_wait_driver(&f.rig, &done);
+    let ticker = spawn_tick_driver(&f.rig, &done);
+    assert!(wait_finished(&f, 20_000), "hotkey waits did not finish");
+    done.store(true, Ordering::SeqCst);
+    driver.join().unwrap();
+    ticker.join().unwrap();
+    assert_eq!(finished_count(&f.events), 1);
+    assert!(f.rig.call_count("try_register_hotkey") >= 10);
+}
+
+/// `37-realworld-file-backup.mcr` / `login-form` / `notepad-note` /
+/// `game-macro`: realistic end-to-end flows.
+/// - backup: IF FILE EXISTS on UNC paths is false -> ELSE MESSAGE BOX;
+///   WAIT FOR CURSOR is instant; `confirm = false` takes the ELSE
+///   CLEAR CLIPBOARD tail into SHUTDOWN : 4.
+/// - login-form / notepad-note: `window_exists = true` satisfies every
+///   WAIT FOR appear instantly; notepad-note additionally wants
+///   `process_exists = true` + `fg_title` for its IN FOCUS/PROCESS
+///   tail. Three+two TYPE TEXT commands run the real clipboard dance.
+/// - game-macro: the 200-iteration REPEAT runs delay-free (all DELAYs
+///   ignored); its `WAIT FOR USER : 81 : 3 : 0 : 30000` elapses via
+///   the tick driver — we deliberately do NOT press vk 81 because it
+///   is also the abort hotkey (Ctrl+Q = 0x51) and would stop playback
+///   early instead of letting it finish.
+/// SKIPPED: `37-realworld-daily-report.mcr` — its `REPEAT : 12` body
+/// plus five TYPE DATE/TEXT commands and three WAIT FORs run ~80-120s
+/// real time; too slow for the suite.
+#[test]
+fn realworld_fixtures_play_to_completion() {
+    let backup = play_fixture_with("37-realworld-file-backup.mcr", |rig| {
+        rig.window_exists_result.store(true, Ordering::SeqCst);
+        rig.process_exists_result.store(true, Ordering::SeqCst);
+    });
+    assert!(wait_finished(&backup, 15_000), "file-backup did not finish");
+    assert_eq!(finished_count(&backup.events), 1);
+    assert!(backup.rig.has_call("shutdown_system"));
+
+    let login = play_fixture_with("37-realworld-login-form.mcr", |rig| {
+        rig.window_exists_result.store(true, Ordering::SeqCst);
+    });
+    assert!(wait_finished(&login, 20_000), "login-form did not finish");
+    assert_eq!(finished_count(&login.events), 1);
+    assert!(login.rig.has_call("open_url"));
+
+    let notepad = play_fixture_with("37-realworld-notepad-note.mcr", |rig| {
+        rig.window_exists_result.store(true, Ordering::SeqCst);
+        rig.process_exists_result.store(true, Ordering::SeqCst);
+        *rig.fg_title.lock().unwrap() = Some("Untitled - Notepad".to_string());
+    });
+    assert!(
+        wait_finished(&notepad, 20_000),
+        "notepad-note did not finish"
+    );
+    assert_eq!(finished_count(&notepad.events), 1);
+    assert!(notepad.rig.has_call("close_window_by_title"));
+
+    let game = play_fixture_with("37-realworld-game-macro.mcr", |rig| {
+        rig.window_exists_result.store(true, Ordering::SeqCst);
+        rig.process_exists_result.store(true, Ordering::SeqCst);
+    });
+    let done = Arc::new(AtomicBool::new(false));
+    let ticker = spawn_tick_driver(&game.rig, &done);
+    assert!(wait_finished(&game, 20_000), "game-macro did not finish");
+    done.store(true, Ordering::SeqCst);
+    ticker.join().unwrap();
+    assert_eq!(finished_count(&game.events), 1);
+}
+
 // ---------- non-terminating / malformed ----------
+
+/// Fixtures that parse cleanly but can NEVER finish against the mock
+/// host's constant answers — documented here rather than played:
+/// - `22-wait-window-timeouts.mcr` / `22-wait-window-titles.mcr` /
+///   `22-wait-window-process.mcr` / `23-wait-for-window-process-edge.mcr`:
+///   each mixes timeout-0 `appear` and `disappear` waits on the same
+///   window/process, so no single `window_exists`/`process_exists`
+///   answer satisfies both (and the huge/abs'd timeouts like
+///   2147483647/999999999 ms outlive any reasonable tick driver).
+/// - `31-process-cmds-edge.mcr`: `WAIT FOR PROCESS : p : Appear : 0`
+///   parses `Appear` != `appear` -> waits for DISAPPEAR forever (needs
+///   process_exists=false), while `p : appear : notanum` has ms=0 ->
+///   waits for APPEAR forever (needs true). Same name `p` — contradiction.
+/// - `37-realworld-daily-report.mcr`: terminates in principle but costs
+///   ~80-120s real time (see `realworld_fixtures_play_to_completion`).
+/// - `26-flow-nest-random-repeat.mcr`: terminates in principle but costs
+///   ~25-30s real time (random REPEAT counts up to 10x7 nested plus TYPE
+///   TEXT clipboard-dance sleeps).
+
+/// `26-flow-nest-goto-label.mcr` parses cleanly but is non-terminating
+/// BY DESIGN: the `IF CLIPBOARD EQUALS : done` guard never matches after
+/// `INCREMENT CLIPBOARD`, so `GOTO : retry_outer` loops forever; the
+/// tail `GOTO : spaced label target` is a second self-loop behind
+/// `LABEL : finish`/`BREAKPOINT` that is never reached. Like
+/// `10-labels-goto.mcr`, only `stop()` ends it.
+#[test]
+fn flow_nest_goto_label_fixture_loops_until_stopped() {
+    let f = play_fixture("26-flow-nest-goto-label.mcr");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(f.engine.worker_alive(), "GOTO loop should still run");
+    assert_eq!(finished_count(&f.events), 0);
+    f.engine.stop();
+    assert!(wait_finished(&f, 5000), "stop did not finish playback");
+    assert_eq!(finished_count(&f.events), 1);
+}
+
+/// `34-delay-prefix-commands.mcr` is non-terminating: it actually wedges
+/// before its `GOTO : start` tail — the first `WAIT FOR : Notepad :
+/// appear : 5000` (window_exists=false, tick=0, no drivers) blocks
+/// forever, and the later `WAIT FOR USER : 88 : 3 : 0 : 5000` /
+/// `WAIT FOR : ... : appear : 5000/10000` / `WAIT FOR PROCESS` waits
+/// would too; the GOTO loop makes completion impossible regardless.
+#[test]
+fn delay_prefix_commands_fixture_loops_until_stopped() {
+    let f = play_fixture("34-delay-prefix-commands.mcr");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        f.engine.worker_alive(),
+        "wait-blocked playback should still run"
+    );
+    assert_eq!(finished_count(&f.events), 0);
+    f.engine.stop();
+    assert!(wait_finished(&f, 5000), "stop did not finish playback");
+    assert_eq!(finished_count(&f.events), 1);
+}
 
 /// `10-labels-goto.mcr` parses cleanly but is non-terminating BY DESIGN:
 /// `LABEL : start` / `COMMENT` / `GOTO : start` is an infinite loop.

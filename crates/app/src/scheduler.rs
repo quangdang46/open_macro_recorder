@@ -559,8 +559,15 @@ pub fn parse_time(t: &str) -> (i32, i32) {
 /// C# `FirstRunDate(m)` — parse `FirstRun` (ISO), falling back to
 /// `DateTime.Now.AddMinutes(5)`.
 fn first_run_date(m: &ScheduledMacro) -> NaiveDateTime {
-    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"] {
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"] {
         if let Ok(dt) = NaiveDateTime::parse_from_str(&m.first_run, fmt) {
+            return dt;
+        }
+    }
+    // Date-only `FirstRun` — C# `DateTime.TryParse` accepts it as
+    // midnight; `NaiveDateTime` needs the time fields spelled out.
+    if let Ok(d) = NaiveDate::parse_from_str(&m.first_run, "%Y-%m-%d") {
+        if let Some(dt) = d.and_hms_opt(0, 0, 0) {
             return dt;
         }
     }

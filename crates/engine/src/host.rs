@@ -180,6 +180,14 @@ pub trait PlatformHost: Send + Sync {
         false
     }
     fn open_url(&self, _url: &str) {}
+    /// `OPEN WEBSITE` error surface: the C# `Process.Start(url)` throws
+    /// `Win32Exception` on launch failure (unhandled -> engine error).
+    /// Defaults to assuming success — UI link paths use `open_url` and
+    /// don't need the check; only the command calls this.
+    fn open_url_checked(&self, url: &str) -> Result<(), String> {
+        self.open_url(url);
+        Ok(())
+    }
     /// `run_as_admin` is ignored on platforms without an equivalent.
     fn open_file(&self, _path: &str, _arguments: &str, _run_as_admin: bool) {}
     /// 1=shutdown 2=reboot 0=logout (original ShutdownSystem codes).

@@ -112,14 +112,14 @@ pub fn decode_base64_image(base64_image: &str) -> Option<Rgb24Image> {
 }
 
 /// `Convert.FromBase64String` semantics for the FIND IMAGE / IF IMAGE
-/// payload: it ignores ASCII whitespace <= 0x20 (space and the C0
-/// controls), NOT arbitrary Unicode whitespace — strip exactly those
-/// before the strict decode. `None` on bad base64 (the C# ctor's catch
-/// stores null).
+/// payload: it ignores exactly `' '`, `'\t'`, `'\r'`, `'\n'` — NOT the
+/// other C0 controls (`\x0b`, `\x0c`, NUL … make the original throw
+/// `FormatException`). Strip only those four before the strict decode.
+/// `None` on bad base64 (the C# ctor's catch stores null).
 pub(crate) fn decode_base64_payload(base64_image: &str) -> Option<Vec<u8>> {
     let cleaned: String = base64_image
         .chars()
-        .filter(|c| !matches!(c, '\0'..=' '))
+        .filter(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
         .collect();
     BASE64.decode(cleaned).ok()
 }
@@ -752,15 +752,23 @@ mod tests {
         // whitespace is stripped.
         let payload = BASE64.encode(b"abc");
         assert!(!payload.contains('='));
-        // ASCII whitespace <= 0x20 (incl. VT) is stripped like .NET.
-        for ws in [' ', '\t', '\n', '\r', '\x0b', '\x0c', '\x01'] {
+        // `Convert.FromBase64String` ignores exactly these four.
+        for ws in [' ', '\t', '\n', '\r'] {
             let spaced = format!("{payload}{ws}{payload}");
             assert!(
                 decode_base64_payload(&spaced).is_some(),
                 "ASCII {ws:?} should be ignored"
             );
         }
-        // U+00A0 is NOT <= 0x20 — .NET FromBase64String rejects it.
+        // Other C0 controls are NOT skipped — .NET throws FormatException.
+        for bad in ['\x0b', '\x0c', '\x01', '\0'] {
+            let spaced = format!("{payload}{bad}{payload}");
+            assert!(
+                decode_base64_payload(&spaced).is_none(),
+                "control {bad:?} must not be ignored"
+            );
+        }
+        // U+00A0 is not in the four-char set either — rejected.
         let nbsp = format!("{payload}\u{a0}{payload}");
         assert!(decode_base64_payload(&nbsp).is_none());
     }

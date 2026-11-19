@@ -213,7 +213,8 @@ fn is_wait_cursor() -> bool {
 }
 
 /// `ShellExecuteW` wrapper — `open` verb for URLs, file verbs for `open_file`.
-fn shell_execute(verb: &str, file: &str, params: Option<&str>, dir: Option<&str>) {
+/// Returns the `HINSTANCE`/error code (`<= 32` is `SE_ERR_*`).
+fn shell_execute(verb: &str, file: &str, params: Option<&str>, dir: Option<&str>) -> isize {
     let verb = HSTRING::from(verb);
     let file = HSTRING::from(file);
     let params = params.map(HSTRING::from);
@@ -228,14 +229,15 @@ fn shell_execute(verb: &str, file: &str, params: Option<&str>, dir: Option<&str>
         .unwrap_or_else(PCWSTR::null);
     // SAFETY: all strings outlive the call; hwnd NULL.
     unsafe {
-        let _ = ShellExecuteW(
+        ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
             PCWSTR(file.as_ptr()),
             params_pc,
             dir_pc,
             SW_SHOWNORMAL,
-        );
+        )
+        .0 as isize
     }
 }
 
@@ -388,6 +390,17 @@ impl PlatformHost for WindowsHost {
     /// `Process.Start(UseShellExecute)` -> `ShellExecuteW("open")`.
     fn open_url(&self, url: &str) {
         shell_execute("open", url, None, None);
+    }
+    /// OPEN WEBSITE error surface — `Process.Start(url)` throws
+    /// `Win32Exception` when the shell can't launch; `ShellExecuteW`
+    /// reports the same failure as a return code `<= 32` (`SE_ERR_*`).
+    fn open_url_checked(&self, url: &str) -> Result<(), String> {
+        let rc = shell_execute("open", url, None, None);
+        if rc <= 32 {
+            Err(format!("ShellExecute failed ({rc})"))
+        } else {
+            Ok(())
+        }
     }
     /// `Process.Start(file, args, UseShellExecute, WorkingDirectory=cwd,
     /// Verb="runas" when admin)` -> `ShellExecuteW`.

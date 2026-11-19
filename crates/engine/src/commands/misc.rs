@@ -81,7 +81,11 @@ pub struct UrlCommand {
 
 impl MacroCommand for UrlCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        ctx.host.open_url(&self.url);
+        // C# `Process.Start(URL)` throws on launch failure -> engine
+        // error; `open_url_checked` surfaces the shell's failure code.
+        if let Err(e) = ctx.host.open_url_checked(&self.url) {
+            panic!("{e}");
+        }
         None
     }
     fn command_name(&self) -> &'static str {

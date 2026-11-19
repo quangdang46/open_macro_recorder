@@ -279,7 +279,7 @@ All 48 parser command types appear in valid serialized form:
 
 ## Fixtures 22-37 — per-command-family edge corpus (wave expansion)
 
-Sixty fixtures added covering every command family's field edges, escapes,
+61 fixtures added covering every command family's field edges, escapes,
 flow nesting, and realistic macro flows. All parse cleanly and round-trip
 through both serializers (verified by `corpus_roundtrip.rs`, whose valid
 count is now derived from the directory rather than hardcoded).
