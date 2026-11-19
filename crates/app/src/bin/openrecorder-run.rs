@@ -18,7 +18,7 @@ use openrecorder_app as app;
 
 const USAGE: &str = "usage: openrecorder-run [file.mcrpack|file.exe|file.mcr]";
 
-fn payload_arg() -> Result<Option<String>> {
+fn payload_arg() -> Result<Option<(String, app::PayloadSource)>> {
     let mut positional = openrecorder_app::cli::env_args_lossy()
         .skip(1)
         .filter(|a| !a.starts_with('-'));
@@ -52,7 +52,7 @@ fn run() -> Result<i32> {
         permissions::request_screen_recording();
     }
     match payload_arg()? {
-        Some(payload) => Ok(app::play_payload(&payload)),
+        Some((payload, source)) => Ok(app::play_payload_source(&payload, source)),
         None => match payload_self() {
             Ok(payload) => Ok(app::play_payload(&payload)),
             Err(e) => {

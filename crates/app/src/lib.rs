@@ -100,17 +100,37 @@ fn find_magic(haystack: &[u8]) -> Option<usize> {
         .rposition(|w| w == PAYLOAD_MAGIC)
 }
 
+/// Where a runnable payload's text came from — decides the parse mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadSource {
+    /// Lifted from a compiled exe's appended section (or the runner's own
+    /// exe): tolerant per-line parse, `extp_etl`
+    /// `ReadCommandsFromMultilineString` compatibility.
+    CompiledExe,
+    /// Raw `.mcr`/`.mcrpack` text passed as a file argument: strict
+    /// `ReadCommandsFromFile` parse — `<int> : ` delay prefixes honoured,
+    /// first malformed line aborts.
+    RawText,
+}
+
 /// Interpret raw file bytes as a runnable payload: compiled exe -> extract
 /// the appended section; anything else -> the bytes ARE the payload text
-/// (a `.mcrpack` / plain `.mcr`).
-pub fn payload_from_bytes(bytes: &[u8]) -> Result<String> {
+/// (a `.mcrpack` / plain `.mcr`). The returned [`PayloadSource`] tells the
+/// caller which parse mode applies.
+pub fn payload_from_bytes(bytes: &[u8]) -> Result<(String, PayloadSource)> {
     // The original `new StreamReader(stream)` decodes UTF-8 with U+FFFD
     // replacement and never fails on byte content — same for the
     // non-compiled file branch.
     if let Some(payload) = extract_embedded_payload(bytes) {
-        return Ok(eng::mcr::decode_csharp_bytes(payload));
+        return Ok((
+            eng::mcr::decode_csharp_bytes(payload),
+            PayloadSource::CompiledExe,
+        ));
     }
-    Ok(eng::mcr::decode_csharp_bytes(bytes))
+    Ok((
+        eng::mcr::decode_csharp_bytes(bytes),
+        PayloadSource::RawText,
+    ))
 }
 
 /// Tolerant per-line parse for the compiled-runner/self-payload path.
@@ -171,7 +191,8 @@ pub fn compile_macro(
 ///
 /// `licensed` mirrors the C# `verifyResult != VerifyResult.OK` gate:
 /// the 30-command cap and reminder only apply to unlicensed builds.
-/// (Standalone CLI compiles pass `false` — no licence state.)
+/// Callers pass persisted licence state — the UI's `is_licensed`, the
+/// CLI's `load_license` + `verify_credentials`.
 pub fn compile_commands(
     commands: &[eng::SharedCommand],
     output: &Path,
@@ -224,10 +245,22 @@ pub fn compile_commands(
 /// screen and read the clipboard exactly like the recorder does. Only
 /// the playback-prompt role stays headless (the runner has no UI).
 pub fn play_payload(payload: &str) -> i32 {
-    play_payload_with(payload, eng::backends::create_host())
+    play_payload_with(payload, PayloadSource::CompiledExe, eng::backends::create_host())
 }
 
-fn play_payload_with(payload: &str, platform_host: Box<dyn eng::PlatformHost>) -> i32 {
+/// [`play_payload`] for `openrecorder-run <file>`: the source decides the
+/// parse mode — compiled-exe payloads keep the tolerant per-line parse,
+/// raw `.mcr`/`.mcrpack` text gets the strict `ReadCommandsFromFile`
+/// parse so `<int> : ` delay prefixes survive.
+pub fn play_payload_source(payload: &str, source: PayloadSource) -> i32 {
+    play_payload_with(payload, source, eng::backends::create_host())
+}
+
+fn play_payload_with(
+    payload: &str,
+    source: PayloadSource,
+    platform_host: Box<dyn eng::PlatformHost>,
+) -> i32 {
     let (macro_text, trailer_line) = {
         let (text, _) = eng::extract_compiled_exe_trailer(payload);
         (text, eng::compiled_exe_trailer_line(payload))
@@ -258,7 +291,18 @@ fn play_payload_with(payload: &str, platform_host: Box<dyn eng::PlatformHost>) -
         settings.pause_play_key = 0;
     }
 
-    let commands = parse_commands_tolerant(&macro_text);
+    let commands = match source {
+        PayloadSource::CompiledExe => parse_commands_tolerant(&macro_text),
+        // `ReadCommandsFromFile`: delay-prefix aware, first malformed
+        // line aborts — same contract as `--play` (`cli.rs`).
+        PayloadSource::RawText => match eng::mcr::parse_commands(&macro_text) {
+            Ok(cmds) => cmds,
+            Err(e) => {
+                eprintln!("openrecorder-run: {e}");
+                return 1;
+            }
+        },
+    };
     if commands.is_empty() {
         eprintln!("Empty macro.");
         return 1;
@@ -290,10 +334,10 @@ fn play_payload_with(payload: &str, platform_host: Box<dyn eng::PlatformHost>) -
     0
 }
 
-/// Read `path` and return the runnable payload text — used by
-/// `openrecorder-run <file>` for `.mcrpack` payloads and for inspecting a
-/// compiled exe's embedded section.
-pub fn read_payload_file(path: &Path) -> Result<String> {
+/// Read `path` and return the runnable payload text plus its
+/// [`PayloadSource`] — used by `openrecorder-run <file>` for `.mcrpack`
+/// payloads and for inspecting a compiled exe's embedded section.
+pub fn read_payload_file(path: &Path) -> Result<(String, PayloadSource)> {
     let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     payload_from_bytes(&bytes)
 }
@@ -362,7 +406,9 @@ mod tests {
     #[test]
     fn payload_from_bytes_falls_back_to_raw_text() {
         let text = "DELAY : 5\nabortkey=1;abortkeymod=0;pausekey=2;pausekeymod=0;hideplaybox=0;blockinput=0";
-        assert_eq!(payload_from_bytes(text.as_bytes()).unwrap(), text);
+        let (payload, source) = payload_from_bytes(text.as_bytes()).unwrap();
+        assert_eq!(payload, text);
+        assert_eq!(source, PayloadSource::RawText);
     }
 
     #[test]
@@ -415,13 +461,65 @@ mod tests {
         // backend; tests inject `HeadlessHost` so no permissions/input
         // side effects leak into `cargo test`.
         assert_eq!(
-            play_payload_with(payload, Box::new(eng::HeadlessHost::new())),
+            play_payload_with(
+                payload,
+                PayloadSource::CompiledExe,
+                Box::new(eng::HeadlessHost::new())
+            ),
             0
         );
-        assert_eq!(play_payload_with("", Box::new(eng::HeadlessHost::new())), 1);
         assert_eq!(
-            play_payload_with("   \n  ", Box::new(eng::HeadlessHost::new())),
+            play_payload_with(
+                "",
+                PayloadSource::CompiledExe,
+                Box::new(eng::HeadlessHost::new())
+            ),
             1
+        );
+        assert_eq!(
+            play_payload_with(
+                "   \n  ",
+                PayloadSource::CompiledExe,
+                Box::new(eng::HeadlessHost::new())
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn play_payload_raw_text_honours_delay_prefixes() {
+        // `openrecorder-run file.mcr` parses like `ReadCommandsFromFile`:
+        // `<int> : ` prefixes become DelayCommands — the tolerant
+        // payload parse would drop those lines entirely.
+        let payload = "250 : DELAY\nCOMMENT : hi\nDELAY : 5";
+        assert_eq!(
+            play_payload_with(
+                payload,
+                PayloadSource::RawText,
+                Box::new(eng::HeadlessHost::new())
+            ),
+            0
+        );
+        // A factory-level parse failure aborts the strict parse -> exit 1,
+        // where the tolerant path drops the bad line and plays on.
+        // (`NOT A COMMAND` is only *unknown* — skipped by both parsers.)
+        assert_eq!(
+            play_payload_with(
+                "250 : DELAY\nDELAY : notanint\nDELAY : 5",
+                PayloadSource::RawText,
+                Box::new(eng::HeadlessHost::new())
+            ),
+            1
+        );
+        // Same malformed text under CompiledExe source still plays the
+        // surviving lines (tolerant drop).
+        assert_eq!(
+            play_payload_with(
+                "250 : DELAY\nDELAY : 5\nDELAY : notanint",
+                PayloadSource::CompiledExe,
+                Box::new(eng::HeadlessHost::new())
+            ),
+            0
         );
     }
 }

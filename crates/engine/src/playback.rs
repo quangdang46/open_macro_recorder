@@ -277,6 +277,15 @@ impl Shared {
         }
     }
 
+    /// Cleanup-path host calls (`stop`/`finish`) must each be contained:
+    /// `finished`/`is_stopped` are already swapped when they run, so a
+    /// panic in `set_cursor_pos` would skip `block_input(false)` —
+    /// leaving the user's input blocked forever — and could never be
+    /// retried. C# WinAPI calls fail silently instead of throwing.
+    fn quiet<F: FnOnce()>(&self, f: F) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    }
+
     fn number_of_playbacks(&self) -> i32 {
         self.settings_lock().number_of_playbacks
     }
@@ -397,19 +406,19 @@ impl Shared {
         // the hotkeys stay armed for hotkey-restart (H2).
         if let Some((x, y)) = orig {
             if !dont_restore {
-                self.host.set_cursor_pos(x, y);
+                self.quiet(|| self.host.set_cursor_pos(x, y));
             }
         }
         // C# order: BlockInput(false) BEFORE the modifier KeyUps —
         // `PlaybackForm.StopPlayback` releases the input block first so
         // the KeyUp events are not swallowed by the block itself.
         if block_input {
-            self.host.block_input(false);
+            self.quiet(|| { self.host.block_input(false); });
         }
         // Release any stuck modifiers.
-        self.host.send_key(0xA2, KeyboardEventType::KeyUp); // LCONTROL
-        self.host.send_key(0xA0, KeyboardEventType::KeyUp); // LSHIFT
-        self.host.send_key(0xA4, KeyboardEventType::KeyUp); // LMENU
+        self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
+        self.quiet(|| self.host.send_key(0xA0, KeyboardEventType::KeyUp)); // LSHIFT
+        self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
 
         // If the worker already exited (e.g. paused when Stop was called),
         // nobody will run Finish() — do it here so Finished still fires.
@@ -439,7 +448,7 @@ impl Shared {
         self.is_paused.store(true, Ordering::SeqCst);
         // Original PausePlayback releases the input block while paused.
         if self.block_input_enabled() {
-            self.host.block_input(false);
+            self.quiet(|| { self.host.block_input(false); });
         }
         let status = self.pause_status();
         self.emit(PlaybackEvent::StatusChanged(status));
@@ -457,7 +466,7 @@ impl Shared {
         }
         // Original ResumePlayback re-blocks input.
         if this.block_input_enabled() {
-            this.host.block_input(true);
+            this.quiet(|| { this.host.block_input(true); });
         }
         let status = this.play_status();
         this.emit(PlaybackEvent::StatusChanged(status));
@@ -591,17 +600,17 @@ impl Shared {
             .unwrap_or_else(|e| e.into_inner());
         if let Some((x, y)) = orig {
             if !dont_restore {
-                self.host.set_cursor_pos(x, y);
+                self.quiet(|| self.host.set_cursor_pos(x, y));
             }
         }
         // C# order: BlockInput(false) BEFORE the modifier KeyUps (same
         // as `stop()` — the KeyUps must not be swallowed by the block).
         if self.block_input_enabled() {
-            self.host.block_input(false);
+            self.quiet(|| { self.host.block_input(false); });
         }
-        self.host.send_key(0xA2, KeyboardEventType::KeyUp); // LCONTROL
-        self.host.send_key(0xA0, KeyboardEventType::KeyUp); // LSHIFT
-        self.host.send_key(0xA4, KeyboardEventType::KeyUp); // LMENU
+        self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
+        self.quiet(|| self.host.send_key(0xA0, KeyboardEventType::KeyUp)); // LSHIFT
+        self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
                                                             // C# `PlaybackForm` unregisters _hkAbort/_hkPause only in
                                                             // FormClosing — after a finished run they stay live so the pause
                                                             // hotkey can restart playback (`PauseResumePlayback` ->
@@ -613,7 +622,7 @@ impl Shared {
         self.is_stopped.store(true, Ordering::SeqCst);
         self.emit(PlaybackEvent::Finished { last_cmd_played });
         // Original PlaybackForm finish path: WinApi.TimeEndPeriod(2).
-        self.host.time_end_period(2);
+        self.quiet(|| self.host.time_end_period(2));
     }
 }
 
