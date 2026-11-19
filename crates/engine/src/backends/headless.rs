@@ -45,7 +45,24 @@ impl fmt::Debug for HeadlessHost {
     }
 }
 
-impl PlatformHost for HeadlessHost {}
+impl PlatformHost for HeadlessHost {
+    /// xplat's `Host.ProcessExists` null-delegate fallback runs a real
+    /// process scan even headless — `--play` macros with `IF PROCESS
+    /// EXISTS`/`WAIT FOR PROCESS` must see live processes, not always
+    /// false. Delegate to the platform enumeration where one exists.
+    #[cfg(windows)]
+    fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
+        crate::backends::windows::process::process_exists(name, treat_as_regex)
+    }
+    #[cfg(target_os = "macos")]
+    fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
+        crate::backends::macos::process::process_exists(name, treat_as_regex)
+    }
+    #[cfg(target_os = "macos")]
+    fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
+        crate::backends::macos::process::process_exists_checked(name, treat_as_regex)
+    }
+}
 
 impl PlaybackHost for HeadlessHost {
     /// `IsStopped => IsStoppedFunc?.Invoke() ?? true` — TRUE when unset.

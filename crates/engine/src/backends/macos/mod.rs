@@ -23,7 +23,7 @@
 //! Check helpers: [`permissions::preflight_*`] / [`permissions::request_*`].
 
 mod input;
-mod process;
+pub(crate) mod process;
 mod recorder;
 mod window_list;
 
