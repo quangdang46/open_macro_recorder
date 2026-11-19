@@ -241,23 +241,25 @@ pub fn apply_compiled_exe_trailer(settings: &mut Settings, line: &str) {
 }
 
 /// Split a compiled-EXE payload into `(macro_text, settings)` — the
-/// `MacroRunner/Program.cs` trailer split: the LAST `'\n'`-separated line
-/// starting with `"abortkey="` supplies the settings; EVERY other line —
-/// before AND after it — is macro text (the C# iterates all lines and
-/// only `abortkey=` lines are consumed as settings). Lines are re-joined
-/// with `'\n'`. No trailer -> `(payload, None)`.
+/// `extp_etl` `Program.cs` line loop: EVERY `'\n'`-separated line
+/// starting with `"abortkey="` is consumed by `ReadSettings` (each call
+/// overwrites all six fields, so the LAST one wins wholesale) and every
+/// other line — before, between, and after trailers — is macro text.
+/// Lines are re-joined with `'\n'`. No trailer -> `(payload, None)`.
 pub fn extract_compiled_exe_trailer(payload: &str) -> (String, Option<CompiledExeSettings>) {
     let lines: Vec<&str> = payload.split('\n').collect();
-    if let Some(idx) = lines.iter().rposition(|l| l.starts_with("abortkey=")) {
-        let macro_text = lines[..idx]
-            .iter()
-            .chain(lines[idx + 1..].iter())
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\n");
-        (macro_text, parse_compiled_exe_trailer(lines[idx]))
-    } else {
-        (payload.to_string(), None)
+    let mut last_trailer = None;
+    let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        if line.starts_with("abortkey=") {
+            last_trailer = Some(i);
+        } else {
+            kept.push(line);
+        }
+    }
+    match last_trailer {
+        Some(idx) => (kept.join("\n"), parse_compiled_exe_trailer(lines[idx])),
+        None => (payload.to_string(), None),
     }
 }
 
@@ -505,9 +507,10 @@ mod tests {
         let (text, settings) = extract_compiled_exe_trailer("ENDIF\n");
         assert_eq!(text, "ENDIF\n");
         assert_eq!(settings, None);
-        // LAST abortkey= line wins; earlier ones stay in the macro text.
+        // EVERY abortkey= line is consumed as settings (extp_etl's line
+        // loop); the LAST one wins wholesale and none reach macro text.
         let (text, settings) = extract_compiled_exe_trailer("abortkey=1\nabortkey=2");
-        assert_eq!(text, "abortkey=1");
+        assert_eq!(text, "");
         assert_eq!(settings.unwrap().abort_play_key, 2);
         // Lines AFTER the trailer are still macro text — the C#
         // iterates every line and only `abortkey=` lines become settings.
