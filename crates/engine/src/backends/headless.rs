@@ -62,6 +62,51 @@ impl PlatformHost for HeadlessHost {
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
         crate::backends::macos::process::process_exists_checked(name, treat_as_regex)
     }
+    // Linux has no real backend either, but `/proc` still exposes live
+    // process names — `IF PROCESS EXISTS`/`WAIT FOR PROCESS` get the
+    // same real scan the xplat null-delegate fallback provided.
+    #[cfg(target_os = "linux")]
+    fn process_names(&self) -> Vec<String> {
+        linux_process_names()
+    }
+    #[cfg(target_os = "linux")]
+    fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
+        crate::backends::process_match::process_name_matches(
+            &linux_process_names(),
+            name,
+            treat_as_regex,
+        )
+    }
+    #[cfg(target_os = "linux")]
+    fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
+        crate::backends::process_match::process_name_matches_checked(
+            &linux_process_names(),
+            name,
+            treat_as_regex,
+        )
+    }
+}
+
+/// `/proc/<pid>/comm` names — the closest Linux analogue of
+/// `Process.ProcessName` (exe basename, no extension). Entries that
+/// vanish mid-scan or aren't UTF-8 are skipped.
+#[cfg(target_os = "linux")]
+fn linux_process_names() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| {
+            let pid = e.ok()?.file_name();
+            if !pid.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            std::fs::read_to_string(format!("/proc/{}/comm", pid.to_string_lossy()))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .collect()
 }
 
 impl PlaybackHost for HeadlessHost {
