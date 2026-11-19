@@ -677,15 +677,23 @@ fn delay_ignored_when_playback_ignore_timeouts() {
     let start = Instant::now();
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
-    assert!(start.elapsed() < Duration::from_millis(100));
+    // ignore_timeouts -> coefficient 0.0 -> scaled ms = 0 -> pause_execution
+    // returns immediately (ms <= 2). The delay is a strict no-op; this bound
+    // covers only engine-thread spawn + two commands + stop cleanup.
+    assert!(start.elapsed() < Duration::from_millis(80));
     assert_eq!(
         f.rig.send_keys(),
         with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
     );
 }
 
-/// At `playback_speed = 9` the coefficient is 1.3^4 ~= 2.86, so
-/// `DELAY : 30` sleeps ~86ms — observable end-to-end through the engine.
+/// At `playback_speed = 9` the coefficient is 1.3^4 ~= 2.8561, so
+/// `DELAY : 30` computes round(30 * 2.8561) = 86ms and `pause_execution`
+/// guarantees >= 86ms of real sleep (it only returns once its own elapsed
+/// reaches the target). The unscaled ~30ms (or the speed-5 coefficient of
+/// exactly 30ms) both fail the lower bound. Upper bound leaves slack for
+/// <=50ms sleep-slice overshoot and scheduler jitter — wall clock, so not
+/// tighter than that.
 #[test]
 fn delay_scales_with_speed_coefficient() {
     let s = Settings {
@@ -697,8 +705,8 @@ fn delay_scales_with_speed_coefficient() {
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
     let elapsed = start.elapsed();
-    assert!(elapsed >= Duration::from_millis(60), "elapsed {elapsed:?}");
-    assert!(elapsed < Duration::from_millis(2000), "elapsed {elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(85), "elapsed {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(500), "elapsed {elapsed:?}");
 }
 
 /// The <30ms speedup quirk: at `playback_speed = 0` (coefficient ~0.27) a
@@ -711,7 +719,9 @@ fn short_delay_between_keys_keeps_full_duration() {
         ..Default::default()
     };
 
-    // Bracketed by keyboard commands -> speedup -> full ~29ms.
+    // Bracketed by keyboard commands -> speedup -> coefficient 1.0 ->
+    // round(29 * 1.0) = 29ms, and pause_execution guarantees >= 29ms of
+    // real sleep. The scaled ~8ms (see below) fails this bound.
     let f = fixture(
         s.clone(),
         "Keyboard : A : KeyDown\nDELAY : 29\nKeyboard : B : KeyDown\n",
@@ -721,13 +731,19 @@ fn short_delay_between_keys_keeps_full_duration() {
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
     let bracketed = start.elapsed();
     assert!(
-        bracketed >= Duration::from_millis(20),
+        bracketed >= Duration::from_millis(28),
+        "elapsed {bracketed:?}"
+    );
+    assert!(
+        bracketed < Duration::from_millis(400),
         "elapsed {bracketed:?}"
     );
 
-    // Same delay at index 0 (no prev keyboard) -> scaled to ~8ms —
-    // measurably faster than the bracketed run even with thread-spawn
-    // overhead included in both.
+    // Same delay at index 0 (no prev keyboard) -> coefficient
+    // 1.3^(0-5) ~= 0.2693 -> round(29 * 0.2693) = 8ms — measurably faster
+    // than the bracketed run even with thread-spawn overhead included in
+    // both. Wall-clock bounds, so the comparison (not absolutes) is the
+    // load-bearing assertion.
     let f2 = fixture(s, "DELAY : 29\nKeyboard : A : KeyDown\n");
     let start = Instant::now();
     f2.engine.start();
@@ -752,7 +768,11 @@ fn first_screen_command_pauses_300ms() {
     let start = Instant::now();
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
-    assert!(start.elapsed() >= Duration::from_millis(280));
+    // pause_execution(300, 0, None) guarantees >= 300ms of real sleep —
+    // the engine's elapsed can only be larger, never smaller.
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(295), "elapsed {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(1000), "elapsed {elapsed:?}");
 }
 
 // ---------- transport: pause / resume / abort / stop ----------
@@ -881,9 +901,21 @@ fn wait_for_user_hotkey_times_out() {
             std::thread::sleep(Duration::from_millis(30));
         }
     });
+    let start = Instant::now();
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 8000));
     ticker.join().unwrap();
+    // Timing contract: the wait loop runs `ctx.pause(100, 0)` — a real
+    // >=100ms sleep with NO speed-coefficient scaling — at least once
+    // (tick delta starts at 0 < 300), then the unconditional trailing
+    // `pause_execution(100, 0, None)` adds another guaranteed >=100ms.
+    // So elapsed is provably >= ~200ms; the ticker normally satisfies the
+    // 300ms tick timeout during the first in-loop pause (~100ms real).
+    // Upper bound guards against a timeout regression that would spin
+    // many 100ms slices (or hang until the 8s wait_for fails anyway).
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(190), "elapsed {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(3000), "elapsed {elapsed:?}");
     assert!(f.rig.has_call("try_register_hotkey"));
     assert!(f.rig.log_contains("unregister_hotkey", "vk=88"));
     assert_eq!(
@@ -909,9 +941,19 @@ fn wait_for_window_times_out_and_continues() {
             std::thread::sleep(Duration::from_millis(30));
         }
     });
+    let start = Instant::now();
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 8000));
     ticker.join().unwrap();
+    // Timing contract: `wait_loop` enters because tick delta starts at 0 <
+    // 300 and `window_exists` is false, then `pause_execution(500, ..)`
+    // guarantees >= 500ms of real sleep; the ticker advances ~1600ms of
+    // mock tick during that single slice, satisfying the 300ms timeout.
+    // Exactly one 500ms slice is expected (~500-600ms total); the upper
+    // bound only fails if the ticker thread is starved into extra slices.
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(480), "elapsed {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(4000), "elapsed {elapsed:?}");
     assert!(f.rig.has_call("window_exists"));
     assert_eq!(
         f.rig.send_keys(),
@@ -931,7 +973,10 @@ fn wait_for_window_condition_already_true() {
     let start = Instant::now();
     f.engine.start();
     assert!(wait_for(|| f.engine.is_stopped(), 3000));
-    assert!(start.elapsed() < Duration::from_millis(250));
+    // Condition already true -> `wait_loop`'s first check passes and NO
+    // 500ms slice is slept; only engine spawn + two commands run. The
+    // bound is intentionally loose for CI scheduler jitter.
+    assert!(start.elapsed() < Duration::from_millis(200));
     assert_eq!(
         f.rig.send_keys(),
         with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
