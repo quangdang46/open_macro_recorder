@@ -69,7 +69,17 @@ fn run() -> Result<i32> {
 }
 
 fn main() -> ExitCode {
-    if openrecorder_app::cli::env_args_lossy().any(|a| a == "-h" || a == "--help") {
+    // `-h`/`--help` only applies when there is nothing to play: the
+    // original `extp_etl` runner ignores argv entirely, so a compiled
+    // exe invoked as `macro.exe --help` must still play its embedded
+    // payload, and `runner file.mcr -h` plays the file.
+    let args: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
+    let help = args.iter().any(|a| a == "-h" || a == "--help");
+    let has_positional = args.iter().any(|a| !a.starts_with('-'));
+    if help && !has_positional && payload_self().is_err() {
+        // Nothing to play — honour the flag. When an embedded payload
+        // exists we fall through to run(), which plays it (with the
+        // usual permission prompts) like the argv-ignoring original.
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }

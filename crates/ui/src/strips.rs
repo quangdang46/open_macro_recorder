@@ -750,8 +750,9 @@ pub fn install_record_strip_hwnd<T: slint::ComponentHandle + 'static>(form: &T) 
 
 #[cfg(windows)]
 fn register_record_strip_hwnd_window(window: &slint::Window) -> bool {
-    use raw_window_handle::RawWindowHandle;
-    let Ok(rwh) = window.window_handle().window_handle() else {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = window.window_handle();
+    let Ok(rwh) = handle.window_handle() else {
         return false;
     };
     let RawWindowHandle::Win32(win) = rwh.as_raw() else {

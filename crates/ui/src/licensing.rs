@@ -14,11 +14,10 @@
 //! Title nuance (C# `MainForm`): `_titleSuffix` is appended to `Text`
 //! **once** during `Load` (`Text += _titleSuffix`); every later
 //! `UpdateTitle()` writes `_titleBase` *without* the suffix, so the
-//! suffix only survives on the initial title. The Slint
-//! `main_window.slint` `title` property instead renders
-//! `base + title-suffix` permanently — an accepted cosmetic divergence
-//! already baked into the committed `.slint`; [`LicenseState::window_title`]
-//! documents both forms.
+//! suffix only survives on the initial title. The port reproduces this
+//! via `title_license_suffix` (`edit_flow.rs`), which is set at load
+//! and cleared on New/Open/SaveAs — matching the C# once-only
+//! behaviour rather than rendering it permanently.
 //!
 //! TrialForm register feedback: `btnRegister_Click` reacts to the
 //! `Register()` result — `OK` shows "Thank you for purchasing! Please

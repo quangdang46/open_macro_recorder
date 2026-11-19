@@ -56,7 +56,7 @@
 
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -214,6 +214,10 @@ struct Shared {
     is_stopped: AtomicBool,
     is_paused: AtomicBool,
     finished: AtomicBool,
+    /// `true` once `start()` has spawned a worker — gates `stop()` so a
+    /// stop on a never-played engine can't emit a spurious `Finished`
+    /// (xplat guards on `Commands != null`; C# has no worker at all).
+    has_started: AtomicBool,
     curr_cmd_number: AtomicUsize,
     count_playbacks: AtomicI64,
     last_cmd_played: AtomicIsize,
@@ -228,7 +232,19 @@ struct Shared {
     repeaters: Mutex<Vec<RepeatState>>,
 
     worker: Mutex<Option<JoinHandle<()>>>,
+    /// Set when the worker loop exits via the PAUSE path (the only exit
+    /// that doesn't go through `finish()`/`is_stopped`). `resume()` uses
+    /// it because `JoinHandle::is_finished()` stays false while the
+    /// thread is still tearing down — without it, resume could skip the
+    /// spawn and strand the engine in "Playing" with no worker.
+    worker_done: AtomicBool,
     mouse_poll_stop: AtomicBool,
+    /// Bumped on every `spawn_mouse_poll`; a poll thread exits when its
+    /// captured generation goes stale, so a stop→restart inside one
+    /// 15 ms tick can't leave two poll threads feeding
+    /// `notify_mouse_move` (which would double-count moves and trip
+    /// pause-on-mouse ~2× too easily — the C# reinstalls ONE hook).
+    mouse_poll_gen: AtomicU64,
 
     // Pause-on-mouse counters (C# `_tmpMouseMoveCounter`/`_timeOfLastMove`).
     mouse_move_counter: AtomicI64,
@@ -374,6 +390,7 @@ impl Shared {
             this.host.block_input(true);
         }
         spawn_worker(this);
+        this.has_started.store(true, Ordering::SeqCst);
         if this.settings_lock().pause_on_mouse {
             this.mouse_poll_stop.store(false, Ordering::SeqCst);
             spawn_mouse_poll(this);
@@ -383,6 +400,14 @@ impl Shared {
 
     /// Port of `PlaybackEngine.Stop`.
     fn stop(&self) {
+        if !self.has_started.load(Ordering::SeqCst) {
+            // Never played — the C# engine has no worker/commands and
+            // xplat guards on `Commands != null`. Without this, stop()
+            // would inject modifier KeyUps and emit a spurious
+            // `Finished { last_cmd_played: 0 }`.
+            self.is_stopped.store(true, Ordering::SeqCst);
+            return;
+        }
         if self.is_stopped.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -479,9 +504,10 @@ impl Shared {
         // Normally the paused worker has already exited. If it is still
         // finishing (e.g. inside a long DELAY that doesn't check the pause
         // flag), it will observe is_paused == false at its next boundary and
-        // continue — spawning a second worker would double-play. Mirrors the
-        // C#'s PausePlayback/ResumePlayback contract.
-        if !this.worker_alive() {
+        // continue — spawning a second worker would double-play.
+        // `worker_done` covers the pause-exit teardown window where
+        // `is_finished()` hasn't flipped yet but the loop already left.
+        if this.worker_done.load(Ordering::SeqCst) || !this.worker_alive() {
             spawn_worker(this);
         }
     }
@@ -643,6 +669,7 @@ fn spawn_worker(this: &Arc<Shared>) {
         });
     match spawned {
         Ok(handle) => {
+            this.worker_done.store(false, Ordering::SeqCst);
             *this.worker_lock() = Some(handle);
         }
         Err(_) => {
@@ -653,11 +680,12 @@ fn spawn_worker(this: &Arc<Shared>) {
 }
 
 fn spawn_mouse_poll(this: &Arc<Shared>) {
+    let gen = this.mouse_poll_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let _ = std::thread::Builder::new()
         .name("openrecorder-mouse-poll".into())
         .spawn({
             let this = this.clone();
-            move || mouse_poll_main(this)
+            move || mouse_poll_main(this, gen)
         });
     // Poll-thread spawn failure is non-fatal: playback continues, the
     // pause-on-mouse feature is just absent (C# would throw on Thread.Start;
@@ -725,6 +753,10 @@ fn worker_main_inner(this: Arc<Shared>) {
             }
             // _bPause -> the thread EXITS; Resume() spawns a new one.
             if this.is_paused.load(Ordering::SeqCst) {
+                // Mark the loop done BEFORE returning: `is_finished()`
+                // only flips at thread teardown, and `resume()` must not
+                // mistake that window for a live worker.
+                this.worker_done.store(true, Ordering::SeqCst);
                 return;
             }
 
@@ -856,10 +888,13 @@ fn worker_main_inner(this: Arc<Shared>) {
 /// `notify_mouse_move`. Moves are ignored while paused (the C# unhooks the
 /// mouse hook during pause) and within [`INJECTED_MOVE_GRACE_MS`] of input
 /// the playback injected itself.
-fn mouse_poll_main(this: Arc<Shared>) {
+fn mouse_poll_main(this: Arc<Shared>, gen: u64) {
     let host = &*this.host;
     let mut last = host.get_cursor_pos();
-    while !this.mouse_poll_stop.load(Ordering::SeqCst) && !this.is_stopped.load(Ordering::SeqCst) {
+    while !this.mouse_poll_stop.load(Ordering::SeqCst)
+        && !this.is_stopped.load(Ordering::SeqCst)
+        && this.mouse_poll_gen.load(Ordering::SeqCst) == gen
+    {
         std::thread::sleep(Duration::from_millis(15));
         let cur = host.get_cursor_pos();
         let (Some(cur), Some(last_pos)) = (cur, last) else {
@@ -947,6 +982,7 @@ impl PlaybackEngine {
             is_stopped: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            has_started: AtomicBool::new(false),
             curr_cmd_number: AtomicUsize::new(0),
             count_playbacks: AtomicI64::new(0),
             last_cmd_played: AtomicIsize::new(0),
@@ -955,7 +991,9 @@ impl PlaybackEngine {
             compiled_runner: AtomicBool::new(false),
             repeaters: Mutex::new(Vec::new()),
             worker: Mutex::new(None),
+            worker_done: AtomicBool::new(true),
             mouse_poll_stop: AtomicBool::new(true),
+            mouse_poll_gen: AtomicU64::new(0),
             mouse_move_counter: AtomicI64::new(0),
             time_of_last_move: AtomicI64::new(0),
             event_handlers: Mutex::new(Vec::new()),

@@ -135,6 +135,10 @@ fn get(rows: &[PopupRow], i: i32) -> Option<&PopupRow> {
 /// Down lands on the first selectable row and Up on the last (WinForms
 /// dropdown behaviour); at the ends the highlight clamps — no wrap.
 fn vertical(rows: &[PopupRow], from: i32, dir: i32) -> i32 {
+    // `from` can go stale when the row set shrinks under an open popup
+    // (palette overflow rebuilds on resize) — an out-of-range index would
+    // otherwise pin the highlight forever since both scans return `from`.
+    let from = if from >= rows.len() as i32 { -1 } else { from };
     if from < 0 {
         return if dir > 0 {
             first_sel(rows)

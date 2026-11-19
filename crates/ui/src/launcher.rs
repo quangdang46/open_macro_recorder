@@ -183,7 +183,7 @@ impl LauncherStore {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        fs::write(path, json)
+        openrecorder_engine::write_json_atomic(path, &json)
     }
 }
 

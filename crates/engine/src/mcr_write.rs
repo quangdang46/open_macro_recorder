@@ -166,12 +166,15 @@ impl CompiledExeSettings {
     }
 }
 
-/// Parse one trailer line — the `MacroRunner/Program.cs` `ApplySettings`
-/// port: `;`-separated `k=v` pairs, `int.TryParse` per value (unparseable or
-/// unknown keys are skipped), `hideplaybox`/`blockinput` are `v != 0`, and
-/// the `*mod` values cast to [`HotkeyModifiers`]. Missing keys keep
+/// Parse one trailer line — the `extp_etl` `Program.cs` `ReadSettings`
+/// port shape: `;`-separated `k=v` pairs, `int.TryParse`-equivalent per
+/// value (unparseable or unknown keys are skipped — the original throws
+/// on malformed input), `hideplaybox`/`blockinput` are the original's
+/// `Substring == "1"` string compare (only the exact byte `1` is true —
+/// `hideplaybox=01`, `hideplaybox= 1`, `hideplaybox=2` are all false),
+/// and the `*mod` values cast to [`HotkeyModifiers`]. Missing keys keep
 /// [`CompiledExeSettings::default`]. Returns `None` unless the trimmed line
-/// starts with `"abortkey="` (the runner's `FindLastIndex` gate).
+/// starts with `"abortkey="` (the runner's `StartsWith` gate).
 pub fn parse_compiled_exe_trailer(line: &str) -> Option<CompiledExeSettings> {
     let line = line.trim();
     if !line.starts_with("abortkey=") {
@@ -191,8 +194,11 @@ pub fn parse_compiled_exe_trailer(line: &str) -> Option<CompiledExeSettings> {
         match key {
             "abortkey" => s.abort_play_key = v,
             "pausekey" => s.pause_play_key = v,
-            "hideplaybox" => s.hide_play_wnd = v != 0,
-            "blockinput" => s.block_input_on_playback = v != 0,
+            // extp_etl `array[4].Substring(12) == "1"` — exact string
+            // compare, NOT `v != 0`; checked before the int parse above
+            // would matter, so re-dispatch on the raw value here.
+            "hideplaybox" => s.hide_play_wnd = value == "1",
+            "blockinput" => s.block_input_on_playback = value == "1",
             "abortkeymod" => s.abort_play_key_mod = HotkeyModifiers(v),
             "pausekeymod" => s.pause_play_key_mod = HotkeyModifiers(v),
             _ => {}
@@ -231,8 +237,10 @@ pub fn apply_compiled_exe_trailer(settings: &mut Settings, line: &str) {
         match key {
             "abortkey" => settings.abort_play_key = v,
             "pausekey" => settings.pause_play_key = v,
-            "hideplaybox" => settings.hide_play_wnd = v != 0,
-            "blockinput" => settings.block_input_on_playback = v != 0,
+            // extp_etl `Substring == "1"` exact string compare (see
+            // `parse_compiled_exe_trailer`).
+            "hideplaybox" => settings.hide_play_wnd = value == "1",
+            "blockinput" => settings.block_input_on_playback = value == "1",
             "abortkeymod" => settings.abort_play_key_mod = HotkeyModifiers(v),
             "pausekeymod" => settings.pause_play_key_mod = HotkeyModifiers(v),
             _ => {}
@@ -489,8 +497,12 @@ mod tests {
             parse_compiled_exe_trailer("abortkey=65;bogus=1;pausekey=xx;hideplaybox=7").unwrap();
         assert_eq!(s.abort_play_key, 65);
         assert_eq!(s.pause_play_key, Settings::default().pause_play_key);
-        assert!(s.hide_play_wnd); // v != 0
-                                  // Value containing '=' fails int.TryParse like the C#.
+        // extp_etl `Substring == "1"`: only the exact byte `1` is true.
+        assert!(!s.hide_play_wnd); // "7" != "1"
+        let s = parse_compiled_exe_trailer("abortkey=1;hideplaybox=1;blockinput=01").unwrap();
+        assert!(s.hide_play_wnd);
+        assert!(!s.block_input_on_playback); // "01" != "1"
+                                             // Value containing '=' fails int.TryParse like the C#.
         let s = parse_compiled_exe_trailer("abortkey=1=2").unwrap();
         assert_eq!(s.abort_play_key, Settings::default().abort_play_key);
     }

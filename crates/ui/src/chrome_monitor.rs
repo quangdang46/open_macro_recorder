@@ -77,23 +77,13 @@ fn edge_dir(dt: f64, db: f64, dl: f64, dr: f64) -> i32 {
 /// window is itself registered in `DIALOG_CHROME_WINDOWS` (the
 /// launcher), so every event takes the dialog path.
 pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
-    // Identity of the main NSWindow, resolved once through the winit
-    // handle (same path as the caption-drag handler).
-    let our_addr = main_window
-        .and_then(|w| {
-            let handle = w.window_handle();
-            let Ok(rwh) = handle.window_handle() else {
-                return None;
-            };
-            match rwh.as_raw() {
-                RawWindowHandle::AppKit(appkit) => unsafe {
-                    let view = &*(appkit.ns_view.as_ptr() as *const NSView);
-                    view.window().map(|win| Retained::as_ptr(&win) as usize)
-                },
-                _ => None,
-            }
-        })
-        .unwrap_or(0);
+    // Identity of the main NSWindow, resolved LAZILY on the first
+    // LeftMouseDown: the winit window does not exist until the event
+    // loop creates it, so an eager resolve here returns 0 and edge
+    // resize would be dead for the session. The owned WindowHandle is
+    // captured so the closure stays 'static.
+    let main_handle = main_window.map(|w| w.window_handle());
+    let our_addr_ev = Rc::new(RefCell::new(0usize));
     // Caption-drag arming for registered no-frame dialog windows.
     let cap = Rc::new(RefCell::new(None::<usize>));
     // Sizable resize state: (win_ptr, dir, start frame top-left points,
@@ -198,7 +188,25 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
             }
 
             // LeftMouseDown
-            if win_ptr == our_addr {
+            if *our_addr_ev.borrow() == 0 {
+                if let Some(h) = &main_handle {
+                    if let Ok(rwh) = h.window_handle() {
+                        if let RawWindowHandle::AppKit(appkit) = rwh.as_raw() {
+                            unsafe {
+                                let view = &*(appkit.ns_view.as_ptr() as *const NSView);
+                                if let Some(w) = view.window() {
+                                    *our_addr_ev.borrow_mut() = Retained::as_ptr(&w) as usize;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // A fresh press re-arms drag/resize — drop any stale state a
+            // missed LeftMouseUp (release outside the app) could leave.
+            dst.borrow_mut().take();
+            cap.borrow_mut().take();
+            if win_ptr == *our_addr_ev.borrow() {
                 // Main window: edge/corner resize only. The caption
                 // bar (drag + buttons) is Slint-side; presses there
                 // must pass through.
@@ -212,11 +220,9 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
                 if dir == 0 {
                     return pass();
                 }
-                let scale = win_obj
-                    .screen()
-                    .map(|s| s.backingScaleFactor())
-                    .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.backingScaleFactor()))
-                    .unwrap_or(1.0);
+                // MAIN_MIN_* are already logical points (Slint px ==
+                // macOS points) — dividing by backingScaleFactor would
+                // halve the floor on Retina.
                 *dst.borrow_mut() = Some((
                     win_ptr,
                     dir,
@@ -226,8 +232,8 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
                     fh,
                     mx,
                     my,
-                    MAIN_MIN_W_PX / scale,
-                    MAIN_MIN_H_PX / scale,
+                    MAIN_MIN_W_PX,
+                    MAIN_MIN_H_PX,
                 ));
                 return std::ptr::null_mut();
             }
