@@ -140,6 +140,15 @@ impl PlaybackHost for PlaybackProxy<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .stop_playback();
+        // C# `PlaybackForm.StopPlayback()` sets `IsStopped` — the flag the
+        // worker loop and in-flight `pause_execution` sleeps observe.
+        // `HeadlessHost::stop_playback` only invokes-and-discards
+        // `is_stopped_func`, so without this BREAKPOINT/WAIT-FOR-USER-abort
+        // are silent no-ops in every headless context (compiled runner,
+        // `--play`, scheduler) where the original extp_etl genuinely halts.
+        // The worker exits at the next boundary and `finish()` runs the
+        // same cleanup `stop()` does (idempotent).
+        self.engine_stopped.store(true, Ordering::SeqCst);
     }
     fn pause_play_wait_for_user(&mut self) {
         self.inner
@@ -1084,7 +1093,7 @@ mod tests {
     use super::*;
     use crate::command::MacroCommand;
     use crate::commands::flow::{
-        ElseCommand, EndIfCommand, EndRepeatCommand, GotoCommand, LabelCommand,
+        BreakpointCommand, ElseCommand, EndIfCommand, EndRepeatCommand, GotoCommand, LabelCommand,
     };
     use crate::commands::input::{DelayCommand, KeyboardCommand};
     use crate::commands::misc::FindImageCommand;
@@ -1951,6 +1960,30 @@ mod tests {
         f.engine.stop();
         assert!(wait_for(|| !f.engine.worker_alive(), 3000));
         assert_eq!(finished_events(&f.events).len(), 1);
+    }
+
+    /// BREAKPOINT must actually halt playback in headless contexts
+    /// (compiled runner, `--play`, scheduler): `HeadlessHost::stop_playback`
+    /// only invokes-and-discards `is_stopped_func`, so the proxy must set
+    /// the engine stop flag itself — the extp_etl `PlaybackForm.StopPlayback`
+    /// -> `IsStopped` equivalent.
+    #[test]
+    fn breakpoint_stops_headless_playback() {
+        use crate::HeadlessHost;
+        let mut pb = HeadlessHost::new();
+        pb.set_is_stopped_func(|| false);
+        let engine = PlaybackEngine::new(Box::new(HeadlessHost::new()), Box::new(pb), settings());
+        engine.load_commands(vec![delay(10), sc(BreakpointCommand), kb(65)]);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev2 = events.clone();
+        engine.add_event_handler(move |e| ev2.lock().unwrap().push(e));
+        engine.start();
+        assert!(wait_for(|| engine.is_stopped(), 3000));
+        assert!(wait_for(|| !engine.worker_alive(), 3000));
+        assert_eq!(finished_events(&events).len(), 1);
+        // Playback stopped at the BREAKPOINT — last_cmd_played counts the
+        // commands actually processed (DELAY + BREAKPOINT = index 1).
+        assert_eq!(engine.last_cmd_played(), 2);
     }
 
     // Silence unused-import warnings for Rect if a future test needs it.

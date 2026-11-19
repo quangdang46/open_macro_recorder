@@ -90,8 +90,14 @@ pub fn get_bitmap_as_base64(bmp: &[u8]) -> String {
     let encoded = image::load_from_memory(bmp)
         .ok()
         .and_then(|img: DynamicImage| {
+            // The reference's ImageSharp `SaveAsBmp` writes a 24bpp BMP:
+            // alpha is dropped and indexed palettes expand to true
+            // colors. Re-encode via RGB8 so `image`'s 32bpp BITMAPV4
+            // output for Rgba8 payloads can't leak through and any
+            // indexed BMP's palette-applied colors survive verbatim.
+            let rgb = DynamicImage::ImageRgb8(img.to_rgb8());
             let mut buf = std::io::Cursor::new(Vec::new());
-            img.write_to(&mut buf, ImageFormat::Bmp).ok()?;
+            rgb.write_to(&mut buf, ImageFormat::Bmp).ok()?;
             Some(buf.into_inner())
         })
         .unwrap_or_else(|| bmp.to_vec());
@@ -106,12 +112,14 @@ pub fn decode_base64_image(base64_image: &str) -> Option<Rgb24Image> {
 }
 
 /// `Convert.FromBase64String` semantics for the FIND IMAGE / IF IMAGE
-/// payload: it ignores whitespace, so strip it before the strict decode.
-/// `None` on bad base64 (the C# ctor's catch stores null).
+/// payload: it ignores ASCII whitespace <= 0x20 (space and the C0
+/// controls), NOT arbitrary Unicode whitespace — strip exactly those
+/// before the strict decode. `None` on bad base64 (the C# ctor's catch
+/// stores null).
 pub(crate) fn decode_base64_payload(base64_image: &str) -> Option<Vec<u8>> {
     let cleaned: String = base64_image
         .chars()
-        .filter(|c| !c.is_whitespace())
+        .filter(|c| !matches!(c, '\0'..=' '))
         .collect();
     BASE64.decode(cleaned).ok()
 }
@@ -662,5 +670,96 @@ mod tests {
         let decoded = decode_base64_image(&b64).unwrap();
         assert_eq!(decoded.rgb24, vec![1, 2, 3]);
         assert_eq!(get_bitmap_as_base64(&[]), "");
+    }
+
+    /// Minimal 1x1 8bpp paletted BMP (BITMAPINFOHEADER, BI_RGB, 2-entry
+    /// palette: black + red, pixel index 1). Hand-built because the
+    /// `image` BMP encoder only writes 24/32bpp — never indexed.
+    fn paletted_bmp_1x1() -> Vec<u8> {
+        let mut v = Vec::new();
+        let data_offset = 14u32 + 40 + 8; // file hdr + info hdr + 2 palette entries
+        let image_size = 4u32; // one row padded to a 4-byte boundary
+        let file_size = data_offset + image_size;
+        v.extend_from_slice(b"BM");
+        v.extend_from_slice(&file_size.to_le_bytes());
+        v.extend_from_slice(&[0; 4]); // reserved
+        v.extend_from_slice(&data_offset.to_le_bytes());
+        v.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER size
+        v.extend_from_slice(&1i32.to_le_bytes()); // width
+        v.extend_from_slice(&1i32.to_le_bytes()); // height (bottom-up)
+        v.extend_from_slice(&1u16.to_le_bytes()); // planes
+        v.extend_from_slice(&8u16.to_le_bytes()); // bpp
+        v.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        v.extend_from_slice(&image_size.to_le_bytes());
+        v.extend_from_slice(&0i32.to_le_bytes()); // x ppm
+        v.extend_from_slice(&0i32.to_le_bytes()); // y ppm
+        v.extend_from_slice(&2u32.to_le_bytes()); // colors used
+        v.extend_from_slice(&0u32.to_le_bytes()); // important colors
+        // Palette entries are BGRA: entry 0 = black, entry 1 = red.
+        v.extend_from_slice(&[0, 0, 0, 0, 0, 0, 255, 0]);
+        v.extend_from_slice(&[1, 0, 0, 0]); // pixel index 1 + row padding
+        v
+    }
+
+    #[test]
+    fn paletted_bmp_keeps_palette_colors_through_base64() {
+        let bmp = paletted_bmp_1x1();
+        // Sanity: the indexed source decodes to the palette color, not a
+        // grayscale ramp of the raw index byte.
+        let decoded = decode_to_rgb24(&bmp).unwrap();
+        assert_eq!(decoded.rgb24, vec![255, 0, 0]);
+
+        // to_line's re-encode must preserve the palette color — a
+        // grayscale re-encode would yield [1,1,1].
+        let b64 = get_bitmap_as_base64(&bmp);
+        let round = decode_base64_image(&b64).unwrap();
+        assert_eq!(round.rgb24, vec![255, 0, 0]);
+    }
+
+    #[test]
+    fn rgba_payload_reencodes_as_24bpp_bmp() {
+        // PNG with alpha decodes to Rgba8; the reference's ImageSharp
+        // SaveAsBmp (SupportTransparency=false) emits 24bpp, so the
+        // re-encoded BMP must be BITMAPINFOHEADER/24bpp — not the 32bpp
+        // BITMAPV4HEADER the `image` encoder writes for Rgba8.
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            1,
+            image::Rgba([10, 20, 30, 128]),
+        ));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, ImageFormat::Png).unwrap();
+
+        let b64 = get_bitmap_as_base64(&buf.into_inner());
+        let bytes = BASE64.decode(b64).unwrap();
+        // DIB header size at offset 14, biBitCount at offset 28.
+        assert_eq!(
+            u32::from_le_bytes(bytes[14..18].try_into().unwrap()),
+            40,
+            "expected BITMAPINFOHEADER (24bpp), got V4/V5 header"
+        );
+        assert_eq!(u16::from_le_bytes(bytes[28..30].try_into().unwrap()), 24);
+        // Alpha dropped, RGB kept.
+        let rgb = decode_to_rgb24(&bytes).unwrap();
+        assert_eq!(rgb.rgb24, vec![10, 20, 30, 10, 20, 30]);
+    }
+
+    #[test]
+    fn base64_payload_ignores_only_ascii_whitespace() {
+        // Unpadded so payload+payload stays valid base64 after the
+        // whitespace is stripped.
+        let payload = BASE64.encode(b"abc");
+        assert!(!payload.contains('='));
+        // ASCII whitespace <= 0x20 (incl. VT) is stripped like .NET.
+        for ws in [' ', '\t', '\n', '\r', '\x0b', '\x0c', '\x01'] {
+            let spaced = format!("{payload}{ws}{payload}");
+            assert!(
+                decode_base64_payload(&spaced).is_some(),
+                "ASCII {ws:?} should be ignored"
+            );
+        }
+        // U+00A0 is NOT <= 0x20 — .NET FromBase64String rejects it.
+        let nbsp = format!("{payload}\u{a0}{payload}");
+        assert!(decode_base64_payload(&nbsp).is_none());
     }
 }

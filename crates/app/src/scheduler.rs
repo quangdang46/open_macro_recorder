@@ -22,6 +22,9 @@
 //! - **other platforms**: [`ApplyOutcome::UnsupportedPlatform`]; the C#
 //!   `OperatingSystem.IsMacOS()/IsWindows()` chain silently no-ops there,
 //!   we surface the outcome so callers can report it.
+//! - **write failures**: [`ApplyOutcome::Failed`] when the launchd plist
+//!   cannot be created/written (audit M1 — the C# lets the exception
+//!   crash `btnOK_Click`; we propagate it to the caller instead).
 //!
 //! Scheduled invocations run the app as `<exe> "<file>" /a /c` — the
 //! shell-open autoplay+autoclose path (`Program.cs` compatibility; `/a`/`/c` are
@@ -183,7 +186,7 @@ impl Frequency {
 }
 
 /// What [`ScheduledMacros::apply`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyOutcome {
     /// OS task registered (plist written + launchctl, or schtasks /create).
     Applied,
@@ -191,6 +194,11 @@ pub enum ApplyOutcome {
     SkippedMissingFile,
     /// Neither macOS nor Windows — C# silently does nothing; we report it.
     UnsupportedPlatform,
+    /// The OS backend write failed (launchd plist create/write). The C#
+    /// reference has no try/catch around `File.WriteAllText`, so a failure
+    /// crashes `btnOK_Click`; we propagate it so the caller can tell the
+    /// user instead of silently never firing the task (audit M1).
+    Failed(String),
 }
 
 /// Spawns OS commands. The C# `Run(file, args)` is
@@ -399,9 +407,14 @@ impl ScheduledMacros {
         }
         let (hh, mm) = parse_time(&m.time);
         if cfg!(target_os = "macos") {
-            self.write_launchd(m, hh, mm, env);
-            ApplyOutcome::Applied
+            match self.write_launchd(m, hh, mm, env) {
+                Ok(()) => ApplyOutcome::Applied,
+                Err(e) => ApplyOutcome::Failed(format!("cannot write launchd plist: {e}")),
+            }
         } else if cfg!(windows) {
+            // schtasks reports failure only via its exit code, which
+            // `CommandRunner` swallows like the C# `Run` — there is no
+            // file write here to fail, so `Applied` stays best-effort.
             self.write_schtasks(m, hh, mm, env);
             ApplyOutcome::Applied
         } else {
@@ -435,23 +448,29 @@ impl ScheduledMacros {
 
     /// C# `WriteLaunchd` — write the plist then
     /// `launchctl unload "<p>" 2>/dev/null; load "<p>"`.
-    fn write_launchd(&self, m: &ScheduledMacro, hh: i32, mm: i32, env: &SchedulerEnv) {
+    ///
+    /// Unlike the C# (which lets `Directory.CreateDirectory`/
+    /// `File.WriteAllText` throw), I/O errors are returned so
+    /// [`ScheduledMacros::apply`] can surface [`ApplyOutcome::Failed`];
+    /// the `launchctl` call itself stays fire-and-forget like C# `Run`.
+    fn write_launchd(
+        &self,
+        m: &ScheduledMacro,
+        hh: i32,
+        mm: i32,
+        env: &SchedulerEnv,
+    ) -> io::Result<()> {
         let dir = &env.launchd_dir;
-        if let Err(e) = fs::create_dir_all(dir) {
-            eprintln!("openrecorder: cannot create {}: {e}", dir.display());
-            return;
-        }
+        fs::create_dir_all(dir)?;
         let plist = launchd_plist(m, &env.exe, hh, mm);
         let path = Self::plist_path(m, dir);
-        if let Err(e) = fs::write(&path, plist) {
-            eprintln!("openrecorder: cannot write {}: {e}", path.display());
-            return;
-        }
+        fs::write(&path, plist)?;
         let p = path.to_string_lossy().into_owned();
         env.runner.run(
             "launchctl",
             &format!("unload \"{p}\" 2>/dev/null; load \"{p}\""),
         );
+        Ok(())
     }
 
     /// C# `RemoveLaunchd`.
@@ -1127,6 +1146,35 @@ mod tests {
         let plist = fs::read_to_string(&plist_path).unwrap();
         assert!(plist.contains("<string>/usr/local/bin/openrecorder</string>"));
         assert!(plist.contains(&mcr.to_string_lossy().into_owned()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_macos_write_failure_returns_failed() {
+        // Audit M1: an unwritable launchd dir must surface Failed, not
+        // Applied. A regular file where a directory is expected makes
+        // `create_dir_all` fail with NotADirectory on every platform.
+        let dir = tmpdir("apply_mac_fail");
+        fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, "x").unwrap();
+        let launchd = blocker.join("LaunchAgents"); // file-as-dir -> create_dir_all fails
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd);
+        let mut m = entry(Frequency::Daily);
+        m.file = mcr.to_string_lossy().into_owned();
+
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        match store.apply(&m, &env) {
+            ApplyOutcome::Failed(e) => assert!(e.contains("cannot write launchd plist"), "{e}"),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        // launchctl must NOT run when the plist write failed.
+        assert!(rec.calls().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

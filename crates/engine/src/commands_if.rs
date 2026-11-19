@@ -648,8 +648,8 @@ pub struct IfImageCommand {
 impl IfImageCommand {
     /// Port of `IfImageCommand(string base64Image)` — invalid base64 yields
     /// `image_bytes: None` (C# catches and stores null);
-    /// `Convert.FromBase64String` ignores whitespace, so it is stripped
-    /// before decoding.
+    /// `Convert.FromBase64String` ignores ASCII whitespace <= 0x20, so
+    /// it is stripped before decoding.
     pub fn from_base64(base64_image: &str) -> Self {
         let image_bytes = if base64_image.is_empty() {
             None

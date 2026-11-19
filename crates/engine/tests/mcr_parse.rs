@@ -318,3 +318,173 @@ fn image_commands_reject_bad_payloads() {
     assert!(mcr::parse_commands("FIND IMAGE : aGVsbG8gd29ybGQ= : 0").is_err());
     assert!(mcr::parse_commands("IF IMAGE : aGVsbG8gd29ybGQ= : 0 : 0 : 0 : 0").is_err());
 }
+
+// -- numeric boundaries & int.Parse/uint.Parse overflow (MacroCommand.cs) --
+
+/// `File.OpenText` strips the UTF-8 BOM; the decoded text carries no
+/// U+FEFF into the parser or any serialized line.
+#[test]
+fn utf8_bom_file_decodes_without_feff() {
+    let dir = std::env::temp_dir().join(format!("mcr-u8bom-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bom.mcr");
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice("DELAY : 7\nTYPE TEXT : hi\n".as_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    let text = mcr::read_text_csharp(path.to_str().unwrap()).unwrap();
+    assert!(!text.contains('\u{FEFF}'));
+    let cmds = mcr::parse_commands(&text).unwrap();
+    assert_eq!(
+        names(&cmds),
+        vec!["DELAY".to_string(), "TYPE TEXT".to_string()]
+    );
+    for c in &cmds {
+        assert!(!c.lock().unwrap().to_line().contains('\u{FEFF}'));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `StreamReader.ReadLine` yields the final unterminated line — a missing
+/// trailing newline does not drop the last command.
+#[test]
+fn missing_trailing_newline_still_parses_last_line() {
+    let cmds = mcr::parse_commands("DELAY : 1\nENDIF").unwrap();
+    assert_eq!(names(&cmds), vec!["DELAY".to_string(), "END IF".to_string()]);
+}
+
+/// A ~200KB single-line payload parses and round-trips (no line-length
+/// limit in `ReadLine`/`Split`).
+#[test]
+fn long_type_text_line_parses_and_round_trips() {
+    let payload = "a".repeat(200_000);
+    let line = format!("TYPE TEXT : {payload}");
+    let cmds = mcr::parse_commands(&line).unwrap();
+    assert_eq!(names(&cmds), vec!["TYPE TEXT".to_string()]);
+    assert_eq!(cmds[0].lock().unwrap().to_line(), line);
+}
+
+/// `int.Parse` accepts the full i32 range for `DELAY` (MacroCommand.cs:175);
+/// i32 overflow is a `FormatException`/`OverflowException` -> ParseError.
+#[test]
+fn delay_i32_boundaries() {
+    for (line, expected) in [
+        ("DELAY : 2147483647", "DELAY : 2147483647"),
+        ("DELAY : -2147483648", "DELAY : -2147483648"),
+    ] {
+        let cmds = mcr::parse_commands(line).unwrap();
+        assert_eq!(names(&cmds), vec!["DELAY".to_string()], "{line}");
+        assert_eq!(cmds[0].lock().unwrap().to_line(), expected, "{line}");
+    }
+    for line in ["DELAY : 2147483648", "DELAY : -2147483649"] {
+        assert!(mcr::parse_commands(line).is_err(), "{line} should error");
+    }
+}
+
+/// The `<int> : ` delay prefix uses `int.TryParse`: i32 extremes parse
+/// (emitting `DELAY` before the consumed remainder), one past fails and the
+/// whole line stays unknown (MacroCommand.cs:96-110 area).
+#[test]
+fn delay_prefix_i32_boundaries() {
+    let cmds = mcr::parse_commands("2147483647 : DELAY").unwrap();
+    assert_eq!(names(&cmds), vec!["DELAY".to_string()]);
+    assert_eq!(cmds[0].lock().unwrap().to_line(), "DELAY : 2147483647");
+    // `int.TryParse` fails on overflow -> no prefix -> unknown line.
+    assert!(mcr::parse_commands("2147483648 : DELAY").unwrap().is_empty());
+    assert!(mcr::parse_commands("-2147483649 : DELAY").unwrap().is_empty());
+}
+
+/// `WAIT FOR USER`: `PauseInMilliseconds = Math.Abs(int.Parse(array[4]))`
+/// sits OUTSIDE any try (MacroCommand.cs:319) — `Math.Abs(int.MinValue)`
+/// throws and aborts the whole file parse.
+#[test]
+fn wait_for_user_int_minvalue_aborts_parse() {
+    let err = match mcr::parse_commands("WAIT FOR USER : 88 : 3 : 0 : -2147483648") {
+        Err(e) => e,
+        Ok(_) => panic!("expected parse error"),
+    };
+    assert_eq!(err.line, 1);
+    // A later line is never reached — the throw kills the whole read.
+    assert!(mcr::parse_commands("WAIT FOR USER : 88 : 3 : 0 : -2147483648\nDELAY : 1").is_err());
+}
+
+/// `WAIT FOR`/`WAIT FOR PROCESS`: the ms/regex tail sits inside ONE try
+/// (MacroCommand.cs:267-275, 491-499) — `Math.Abs(int.MinValue)` is caught,
+/// leaving the defaults (ms=0, regex=false) while the command still
+/// returns and serializes with the defaults.
+#[test]
+fn wait_for_tail_int_minvalue_keeps_defaults() {
+    let cmds = mcr::parse_commands("WAIT FOR : t : appear : -2147483648 : 1").unwrap();
+    assert_eq!(names(&cmds), vec!["WAIT FOR WINDOW".to_string()]);
+    assert_eq!(
+        cmds[0].lock().unwrap().to_line(),
+        "WAIT FOR : t : appear : 0 : 0"
+    );
+
+    let cmds =
+        mcr::parse_commands("WAIT FOR PROCESS : p : appear : -2147483648 : 1").unwrap();
+    assert_eq!(names(&cmds), vec!["WAIT FOR PROCESS".to_string()]);
+    assert_eq!(
+        cmds[0].lock().unwrap().to_line(),
+        "WAIT FOR PROCESS : p : appear : 0 : 0"
+    );
+}
+
+/// `uint.Parse` boundaries: `FIND PIXEL`'s `Color` and
+/// `IF PIXEL COLOR EQUALS`'s `Color` accept u32::MAX and reject u32::MAX+1
+/// (MacroCommand.cs:462, 510).
+#[test]
+fn uint_color_boundaries() {
+    let ok = mcr::parse_commands("FIND PIXEL : 4294967295 : 0").unwrap();
+    assert_eq!(names(&ok), vec!["FIND PIXEL".to_string()]);
+    assert!(mcr::parse_commands("FIND PIXEL : 4294967296 : 0").is_err());
+
+    let ok = mcr::parse_commands("IF PIXEL COLOR EQUALS : 10 : 20 : 4294967295 : 0").unwrap();
+    assert_eq!(names(&ok), vec!["IF PIXEL COLOR EQUALS".to_string()]);
+    assert!(mcr::parse_commands("IF PIXEL COLOR EQUALS : 10 : 20 : 4294967296 : 0").is_err());
+}
+
+/// `Mouse` coords are `int.Parse` (i32 extremes OK); the event field goes
+/// through `Enum.Parse`, so an in-i32-range number is `Other(v)` and an
+/// out-of-range number throws `OverflowException` — uncaught, a parse
+/// error (MouseCommand.cs:47-57, MacroCommand.cs:190-223).
+#[test]
+fn mouse_coord_and_event_boundaries() {
+    let cmds =
+        mcr::parse_commands("Mouse : 2147483647 : -2147483648 : Click : 0 : 0 : 0").unwrap();
+    assert_eq!(names(&cmds), vec!["MOUSE".to_string()]);
+    assert_eq!(
+        cmds[0].lock().unwrap().to_line(),
+        "Mouse : 2147483647 : -2147483648 : Click : 0 : 0 : 0"
+    );
+
+    // Numeric event name -> `Other(2147483647)`, serialized back as the
+    // decimal discriminant like `Enum.ToString`.
+    let cmds = mcr::parse_commands("Mouse : 1 : 2 : 2147483647").unwrap();
+    assert_eq!(names(&cmds), vec!["MOUSE".to_string()]);
+    assert_eq!(
+        cmds[0].lock().unwrap().to_line(),
+        "Mouse : 1 : 2 : 2147483647 : 0 : 0 : 0"
+    );
+
+    // One past i32::MAX -> OverflowException -> whole parse aborts.
+    assert!(mcr::parse_commands("Mouse : 1 : 2 : 2147483648").is_err());
+    // i32 coords themselves still bound-check.
+    assert!(mcr::parse_commands("Mouse : 2147483648 : 0 : Click").is_err());
+}
+
+/// `int.Parse` accepts surrounding whitespace and a leading sign; `to_line`
+/// re-serializes the canonical parsed value.
+#[test]
+fn int_parse_whitespace_and_sign_normalize() {
+    let cmds = mcr::parse_commands("DELAY :  5").unwrap();
+    assert_eq!(cmds[0].lock().unwrap().to_line(), "DELAY : 5");
+
+    let cmds = mcr::parse_commands("DELAY : +7").unwrap();
+    assert_eq!(cmds[0].lock().unwrap().to_line(), "DELAY : 7");
+
+    let cmds = mcr::parse_commands("Mouse : +1 : +2 : Click").unwrap();
+    assert_eq!(
+        cmds[0].lock().unwrap().to_line(),
+        "Mouse : 1 : 2 : Click : 0 : 0 : 0"
+    );
+}

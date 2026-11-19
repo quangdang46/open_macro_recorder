@@ -3030,6 +3030,21 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
         ApplyOutcome::UnsupportedPlatform => {
             eprintln!("openrecorder: scheduled tasks unsupported on this platform")
         }
+        // Audit M1: the C# crashes btnOK_Click here (no try/catch around
+        // File.WriteAllText); we surface the failure instead of silently
+        // reporting success. `register` already stored the scheduled.json
+        // entry — same as the reference, which upserts before Apply.
+        ApplyOutcome::Failed(e) => {
+            eprintln!("openrecorder: cannot schedule {}: {e}", entry.file);
+            message_dialog()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Cannot schedule macro")
+                .set_description(format!(
+                    "The scheduled task could not be registered:\n{e}\n\n\
+                     The entry was still saved to scheduled.json."
+                ))
+                .show();
+        }
     }
 }
 
