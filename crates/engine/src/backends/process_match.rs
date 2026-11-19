@@ -154,4 +154,50 @@ mod tests {
         })
         .is_err());
     }
+
+    #[test]
+    fn checked_empty_name_returns_none_not_panic() {
+        // `btnTest_Click`'s catch-all: `GetProcessesByName("")` and a bare
+        // ".exe" both surface as None -> "Error. Could not test...".
+        assert_eq!(process_name_matches_checked(&names(), "", false), None);
+        assert_eq!(process_name_matches_checked(&names(), ".EXE", true), None);
+    }
+
+    #[test]
+    fn checked_invalid_regex_returns_none() {
+        assert_eq!(process_name_matches_checked(&names(), "([", true), None);
+        // An exact-match hit still wins BEFORE the regex is compiled —
+        // C# `FindProcessByName` ordering: a live process literally named
+        // "weird(" reports Some(true) even though it is an invalid regex.
+        let weird = vec!["weird(".to_string()];
+        assert_eq!(
+            process_name_matches_checked(&weird, "weird(", true),
+            Some(true)
+        );
+        // Wildcard mode never compiles a regex — always Some.
+        assert_eq!(
+            process_name_matches_checked(&names(), "notepad([", false),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn checked_matches_mirror_unchecked() {
+        assert_eq!(
+            process_name_matches_checked(&names(), "Notepad", false),
+            Some(true)
+        );
+        assert_eq!(
+            process_name_matches_checked(&names(), "*chrom*", false),
+            Some(true)
+        );
+        assert_eq!(
+            process_name_matches_checked(&names(), "firefox", false),
+            Some(false)
+        );
+        assert_eq!(
+            process_name_matches_checked(&names(), "notep.", true),
+            Some(true)
+        );
+    }
 }
