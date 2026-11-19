@@ -99,7 +99,7 @@ pub fn hotkey_fs_modifiers(mods: HotkeyModifiers) -> u32 {
 /// Strip a trailing ".exe" (case-insensitive), like the C# `EndsWith(".exe",
 /// OrdinalIgnoreCase)` + `Substring` in `ProcessExists`.
 pub fn strip_exe_suffix(name: &str) -> &str {
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+    if name.len() >= 4 && name.get(name.len() - 4..).is_some_and(|s| s.eq_ignore_ascii_case(".exe")) {
         &name[..name.len() - 4]
     } else {
         name

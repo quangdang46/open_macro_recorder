@@ -45,14 +45,17 @@ export component HotkeyControl inherits TextInput {
     // public properties automatically fall back to the normal chord display.
     // (The C# control leaves its literal Text untouched until the next key;
     // this binding reproduces that persistence for the captured state.)
-    // `_modifiers` — the raw Keys-space value, faithfully reproducing the
-    // C# type confusion in `HotkeyModifiersNative`:
-    //   * programmatic load (the property SETTER) stores LOW VK bits
-    //     (ShiftKey=16, ControlKey=17, Menu=18 OR-ed together);
-    //   * user capture stores `e.Modifiers` HIGH flag bits
-    //     (Shift=65536, Control=131072, Alt=262144).
-    // `mods-keys-valid` distinguishes the two; -1 means "derive from the
-    // bound modifier-flags" (the load path).
+    // `_modifiers` — the Keys-space value. Verified against the shipped
+    // binary (PORT_NOTES.md): the real product uses the HIGH flag
+    // constants Keys.Shift=65536 / Keys.Control=131072 / Keys.Alt=262144
+    // in BOTH directions — the low-VK "type confusion" in the reference
+    // `HotkeyModifiersNative` is an ILSpy artifact, not real behaviour.
+    //   * programmatic load (the property SETTER) maps engine flags to
+    //     the same high Keys bits (Win has no Keys.Modifiers bit and is
+    //     dropped);
+    //   * user capture stores `e.Modifiers` = the same high flag bits.
+    // `mods-keys-valid` distinguishes captured state from "derive from
+    // the bound modifier-flags" (the load path); -1 unused.
     private property <int> mods-keys: 0;
     private property <bool> mods-keys-valid: false;
 
@@ -64,13 +67,10 @@ export component HotkeyControl inherits TextInput {
         && root.vk-code == root.override-vk
         && root.effective-mods-keys() == root.override-emods;
 
-    // `HotkeyModifiersNative` GETTER semantics on the bound property:
-    // `modifier-flags` always carries the DECODED committed value. An
-    // external write (programmatic load) is re-encoded through the low
-    // Keys bits and written back decoded — C#'s getter corrupts loaded
-    // chords exactly this way (Ctrl -> Ctrl+Shift etc.). Internal
-    // capture writes already store the decoded value so this settles
-    // immediately (decode(low-encode(x)) is a fixed point for every x).
+    // `HotkeyModifiersNative` round-trip: `modifier-flags` always carries
+    // the DECODED committed value. An external write (programmatic load)
+    // is re-encoded to high Keys bits and decoded straight back — a
+    // clean fixed point for every flag combo.
     changed modifier-flags => {
         let want = root.decode-mods(root.effective-mods-keys());
         if (root.modifier-flags != want) {
@@ -152,10 +152,6 @@ export component HotkeyControl inherits TextInput {
             + (event.modifiers.control ? 131072 : 0)
             + (event.modifiers.alt ? 262144 : 0);
         root.mods-keys-valid = true;
-        // `HotkeyModifiersNative` getter bug: it masks `_modifiers` with
-        // the LOW VKs (16/17/18), which never match high flag bits —
-        // every user-captured chord commits Modifiers=None.
-        root.modifier-flags = 0;
         root.vk-code = vk;
 
         // Port of HotkeyControl.Redraw() capture-time validation — the
@@ -201,6 +197,11 @@ export component HotkeyControl inherits TextInput {
             }
         }
 
+        // `HotkeyModifiersNative` getter: mask the high Keys flag bits
+        // (Win is never part of `KeyData & Keys.Modifiers`). Committed
+        // after the Redraw validation above may have replaced
+        // `mods-keys` with default modifier combos.
+        root.modifier-flags = root.decode-mods(root.mods-keys);
         root.chord-changed(root.vk-code, root.modifier-flags);
         return accept;
     }
@@ -232,48 +233,40 @@ export component HotkeyControl inherits TextInput {
 
     /// The `_modifiers` value the display/commit paths should use:
     /// the captured Keys-space value when the user pressed a key, else
-    /// the low-bit encoding of the bound `modifier-flags` (the C#
+    /// the high-flag encoding of the bound `modifier-flags` (the C#
     /// `HotkeyModifiersNative` setter path).
     function effective-mods-keys() -> int {
         return root.mods-keys-valid
             ? root.mods-keys
-            : root.low-encode(root.modifier-flags);
+            : root.flags-to-keys(root.modifier-flags);
     }
 
-    /// Engine flags (Alt=1 Ctrl=2 Shift=4, Win masked out) -> the LOW
-    /// Keys values the C# `HotkeyModifiersNative` setter OR-s together:
-    /// ShiftKey=16, ControlKey=17, Menu=18. Because the values
-    /// overlap as bits the OR collapses: any Ctrl+Alt combo -> 19.
-    function low-encode(f: int) -> int {
+    /// Engine flags (Alt=1 Ctrl=2 Shift=4, Win has no Keys.Modifiers
+    /// bit and is dropped) -> the HIGH Keys flag values the real
+    /// `HotkeyModifiersNative` setter OR-s together:
+    /// Shift=65536, Control=131072, Alt=262144.
+    function flags-to-keys(f: int) -> int {
         let f7 = Math.mod(f, 8);
-        let has2 = f7 == 2 || f7 == 3 || f7 == 6 || f7 == 7;
-        let has1 = f7 == 1 || f7 == 3 || f7 == 5 || f7 == 7;
-        let has4 = f7 == 4 || f7 == 5 || f7 == 6 || f7 == 7;
-        if (has2 && has1) { return 19; }   // 17|18
-        if (has2) { return 17; }           // ControlKey
-        if (has1) { return 18; }           // Menu
-        if (has4) { return 16; }           // ShiftKey
-        return 0;
+        return ((f7 == 4 || f7 == 5 || f7 == 6 || f7 == 7) ? 65536 : 0)
+            + ((f7 == 2 || f7 == 3 || f7 == 6 || f7 == 7) ? 131072 : 0)
+            + ((f7 == 1 || f7 == 3 || f7 == 5 || f7 == 7) ? 262144 : 0);
     }
 
-    /// `HotkeyModifiersNative` GETTER — masks `_modifiers` with the LOW
-    /// VKs and maps hits to engine flags. The overlapping masks make
-    /// loaded chords commit corrupted modifiers: Ctrl -> Ctrl+Shift,
-    /// Alt -> Alt+Shift, any Ctrl+Alt combo -> all three; captured
-    /// (high-flag) chords always commit None.
+    /// `HotkeyModifiersNative` GETTER — masks `_modifiers` with the
+    /// HIGH Keys flag bits and maps hits to engine flags. (Slint has no
+    /// bitwise `&`, so membership is tested by exact combo value — the
+    /// same 7 sums `flags-to-keys` can produce.)
     function decode-mods(v: int) -> int {
-        // C# `(_modifiers & Keys.X) == Keys.X` with overlapping low VKs:
-        // ControlKey=17(0b10001) contains ShiftKey's 0b10000 bit, so
-        // ControlKey also satisfies the Shift test, Menu(18) does too.
-        let ctrl = v == 17 || v == 19;
-        let alt = v == 18 || v == 19;
-        let shift = v == 16 || v == 17 || v == 18 || v == 19;
+        let alt = v == 262144 || v == 327680 || v == 393216 || v == 458752;
+        let ctrl = v == 131072 || v == 196608 || v == 393216 || v == 458752;
+        let shift = v == 65536 || v == 196608 || v == 327680 || v == 458752;
         return (alt ? 1 : 0) + (ctrl ? 2 : 0) + (shift ? 4 : 0);
     }
 
     /// `_modifiers.ToString()` for the Keys-space value — flag-enum
-    /// names joined ", " for the high capture bits, exact member names
-    /// for the low setter bits (19 is Keys.Pause, not a combo).
+    /// names joined ", " for the high flag bits. The low-VK branches
+    /// are unreachable now that the setter encodes high flags too, but
+    /// kept for completeness (19 renders as Keys.Pause).
     function mods-keys-name(v: int) -> string {
         if (v == 0) { return ""; }
         if (v >= 65536) {

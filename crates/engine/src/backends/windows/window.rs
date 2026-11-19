@@ -50,14 +50,23 @@ struct EnumCtx {
 struct TitleMatcher {
     pattern: String,
     regex: Option<Regex>,
+    /// `Regex.IsMatch` threw `ArgumentException` on the first
+    /// non-empty titled window — the C# enum callback has no catch, so
+    /// an invalid pattern surfaces as a command error, not a
+    /// wildcard fallback.
+    invalid_regex: bool,
 }
 
 impl TitleMatcher {
     /// C# `FindWindowByTitle`: regex uses `RegexOptions.IgnoreCase`;
-    /// invalid patterns never match. Non-regex is
+    /// an invalid pattern throws inside `Regex.IsMatch` (no catch in
+    /// `EnumRegexWindowsProc`). Non-regex is
     /// `Equals(OrdinalIgnoreCase) || Like` (Like is itself
     /// case-insensitive).
     fn is_match(&self, title: &str) -> bool {
+        if self.invalid_regex {
+            panic!("Invalid regular expression: {}", self.pattern);
+        }
         if let Some(re) = &self.regex {
             return re.is_match(title);
         }
@@ -73,6 +82,7 @@ fn build_matcher(title: &str, treat_as_regex: bool) -> TitleMatcher {
         None
     };
     TitleMatcher {
+        invalid_regex: treat_as_regex && regex.is_none(),
         pattern: title.to_string(),
         regex,
     }

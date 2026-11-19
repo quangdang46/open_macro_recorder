@@ -101,6 +101,9 @@ impl InputRecorder for WinInputRecorder {
         match InputHook::start(move |ev| dispatch_event(&shared, ev)) {
             Ok(hook) => {
                 self.hook = Some(hook);
+                // `WinInputHook.Start` / RecordForm_Load:
+                // `WinApi.TimeBeginPeriod(2)` once hooks are installed.
+                host.time_begin_period(2);
                 true
             }
             Err(_) => false,
@@ -127,10 +130,13 @@ impl InputRecorder for WinInputRecorder {
         lock(&self.shared.recorder).trim_last_mouse_clicks(host, settings);
     }
 
-    /// C# `Stop`: unhook first, then trim trailing DELAYs and hand back the
-    /// recorded list.
+    /// C# `Stop`: unhook first, `TimeEndPeriod(2)`, then trim trailing
+    /// DELAYs and hand back the recorded list.
     fn stop(&mut self) -> Vec<SharedCommand> {
         self.hook = None; // Drop unhooks + joins the pump/dispatcher threads.
+        // `stop()` has no `PlatformHost` parameter; the winmm call is
+        // process-global so the module-level FFI is equivalent.
+        super::time_end_period(2);
         lock(&self.shared.recorder).stop()
     }
 }

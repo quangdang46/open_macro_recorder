@@ -927,6 +927,19 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         });
     }
     {
+        // Click on an already-selected row: FocusedItem moves without a
+        // selection change — keeps insert-at-cursor / arrow nav / the
+        // shift-anchor tracking the clicked row like C#.
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh);
+        let weak = window.as_weak();
+        window.on_command_focus_changed(move |i| {
+            let Some(_win) = weak.upgrade() else { return };
+            state.borrow_mut().on_focus_changed(i as usize);
+            refresh.set(true);
+        });
+    }
+    {
         let state = Rc::clone(&state);
         let recorder = recorder.clone();
         let weak = window.as_weak();

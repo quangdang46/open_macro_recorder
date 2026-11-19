@@ -28,8 +28,9 @@
 //!   The launcher shares the recorder's registry key in C#, so the JSON
 //!   store deliberately sits next to `settings.json` in the same dir.
 //! - `StartLauncherMinimized` default stays `true` (C# registry default);
-//!   `AutoStart` (the `...\CurrentVersion\Run` key) is NOT ported — no
-//!   portable autostart equivalent; it belongs to the settings bead.
+//!   `AutoStart` (the `...\CurrentVersion\Run` key) is implemented in
+//!   `launcher_dialogs.rs` (Windows Run key, macOS LaunchAgents plist,
+//!   Linux no-op).
 
 use std::fs;
 use std::io;

@@ -426,6 +426,9 @@ export component MainWindow inherits Window {
     in-out property <int> command-scroll-request: -1;
     // Row click — parent recomputes selection via command_list::click_selection.
     callback command-selection-changed(int, bool, bool);
+    // FocusedItem moved without a selection change (click on an
+    // already-selected row) — Rust tracks current + shift-anchor.
+    callback command-focus-changed(int);
     callback command-navigate-request(int, int, float);
     // ListView incremental search — returns true when the text was
     // printable/consumed (named keys must fall through).
@@ -1098,6 +1101,9 @@ export component MainWindow inherits Window {
                             || root.context-menu-visible;
                         selection-changed(i, c, s) => {
                             root.command-selection-changed(i, c, s);
+                        }
+                        focus-changed(i) => {
+                            root.command-focus-changed(i);
                         }
                         activate(i) => {
                             // An open context menu is modal-ish in WinForms —

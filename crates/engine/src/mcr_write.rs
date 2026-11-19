@@ -242,13 +242,19 @@ pub fn apply_compiled_exe_trailer(settings: &mut Settings, line: &str) {
 
 /// Split a compiled-EXE payload into `(macro_text, settings)` — the
 /// `MacroRunner/Program.cs` trailer split: the LAST `'\n'`-separated line
-/// starting with `"abortkey="` is the trailer; everything before it is macro
-/// text (re-joined with `'\n'`, trailing empty segments preserved like the
-/// C# `Take(trailerIdx)` + `Join`). No trailer -> `(payload, None)`.
+/// starting with `"abortkey="` supplies the settings; EVERY other line —
+/// before AND after it — is macro text (the C# iterates all lines and
+/// only `abortkey=` lines are consumed as settings). Lines are re-joined
+/// with `'\n'`. No trailer -> `(payload, None)`.
 pub fn extract_compiled_exe_trailer(payload: &str) -> (String, Option<CompiledExeSettings>) {
     let lines: Vec<&str> = payload.split('\n').collect();
     if let Some(idx) = lines.iter().rposition(|l| l.starts_with("abortkey=")) {
-        let macro_text = lines[..idx].join("\n");
+        let macro_text = lines[..idx]
+            .iter()
+            .chain(lines[idx + 1..].iter())
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n");
         (macro_text, parse_compiled_exe_trailer(lines[idx]))
     } else {
         (payload.to_string(), None)
@@ -491,8 +497,9 @@ mod tests {
     fn extract_trailer_splits_last_abortkey_line() {
         let payload = "LABEL : a\nENDIF\nabortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=1\n";
         let (text, settings) = extract_compiled_exe_trailer(payload);
-        // C# `Take(trailerIdx)` + `Join('\n')` — no trailing newline.
-        assert_eq!(text, "LABEL : a\nENDIF");
+        // Lines after the trailer stay in the macro text — the trailing
+        // '\n' leaves an empty final segment, joined like any other line.
+        assert_eq!(text, "LABEL : a\nENDIF\n");
         assert!(settings.unwrap().block_input_on_playback);
         // No trailer -> whole payload is macro text.
         let (text, settings) = extract_compiled_exe_trailer("ENDIF\n");
@@ -501,6 +508,11 @@ mod tests {
         // LAST abortkey= line wins; earlier ones stay in the macro text.
         let (text, settings) = extract_compiled_exe_trailer("abortkey=1\nabortkey=2");
         assert_eq!(text, "abortkey=1");
+        assert_eq!(settings.unwrap().abort_play_key, 2);
+        // Lines AFTER the trailer are still macro text — the C#
+        // iterates every line and only `abortkey=` lines become settings.
+        let (text, settings) = extract_compiled_exe_trailer("abortkey=2\nDELAY : 5");
+        assert_eq!(text, "DELAY : 5");
         assert_eq!(settings.unwrap().abort_play_key, 2);
     }
 
@@ -654,8 +666,9 @@ mod tests {
         let (macro_text, settings) = extract_compiled_exe_trailer(payload);
         assert_eq!(
             macro_text,
-            // No trailing newline — same `Take`/`Join` semantics as above.
-            "DELAY : 500\nMouse : 100 : 200 : Click : 0 : 0 : 0\nKeyboard : A : KeyPress\nTYPE TEXT : hello{#crlf#}world :: !"
+            // Trailing '\n' — the fixture's final newline leaves an
+            // empty post-trailer segment, kept like the C# line loop.
+            "DELAY : 500\nMouse : 100 : 200 : Click : 0 : 0 : 0\nKeyboard : A : KeyPress\nTYPE TEXT : hello{#crlf#}world :: !\n"
         );
         let settings = settings.unwrap();
         assert_eq!(

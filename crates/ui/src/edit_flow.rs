@@ -1405,6 +1405,19 @@ impl AppState {
         };
     }
 
+    /// `command-focus-changed` — click on an already-selected row moves
+    /// `FocusedItem` (and the shift-anchor) without touching the
+    /// selection. C# `FocusedItem` follows EVERY click.
+    pub fn on_focus_changed(&mut self, index: usize) {
+        if self.collection.is_empty() {
+            self.current = None;
+            return;
+        }
+        let i = index.min(self.collection.len() - 1);
+        self.current = Some(i);
+        self.selection_anchor = Some(i);
+    }
+
     /// Select-all (`SelectAll`).
     pub fn select_all(&mut self) {
         self.selection = (0..self.collection.len()).collect();
@@ -1609,7 +1622,10 @@ impl AppState {
         self.selection_anchor = self.selection.first().copied();
         // C# `listCommands_DragDrop` sets `Focused = true` on the first
         // moved item's clone (`j == 0`) — Enter/Backspace target it.
-        self.current = moved.first().and_then(|c| self.collection.position_of(c));
+        // A self-drop moves nothing: FocusedItem stays untouched.
+        if let Some(c) = moved.first() {
+            self.current = self.collection.position_of(c);
+        }
     }
 
     // ---------- clipboard (cut/copy/paste) -------------------------------------
@@ -1719,11 +1735,25 @@ impl AppState {
     /// (app should EnsureVisible).
     pub fn find(&mut self, text: &str) -> Option<usize> {
         let all = self.collection.to_lines();
-        let haystack = all.to_lowercase();
-        let needle = text.to_lowercase();
-        let pos = haystack.find(&needle)?;
+        // Case-insensitive search that returns a byte offset into `all`
+        // itself — `to_lowercase()` can change byte length (e.g. 'İ'),
+        // so an offset into the lowercased haystack is NOT safe to slice
+        // `all` with (C# `IndexOf` is UTF-16-based and can't panic).
+        let needle: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
+        let pos = if needle.is_empty() {
+            Some(0)
+        } else {
+            all.char_indices().find(|(i, _)| {
+                all[*i..]
+                    .chars()
+                    .flat_map(|c| c.to_lowercase())
+                    .take(needle.len())
+                    .eq(needle.iter().copied())
+            })
+            .map(|(i, _)| i)
+        }?;
         // C#: Substring(0, pos+1).Split('\n').Length - 1 == newlines before
-        // the match (pos is a byte offset of a char boundary here).
+        // the match.
         let idx = all[..pos].bytes().filter(|&b| b == b'\n').count();
         if idx >= self.collection.len() {
             return None;

@@ -14,7 +14,8 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use core_foundation::runloop::CFRunLoop;
+use core_foundation::base::TCFType;
+use core_foundation::runloop::{CFRunLoop, CFRunLoopWakeUp};
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
@@ -428,7 +429,12 @@ impl InputTap {
 
     fn shutdown(&mut self) {
         if let Some(rl) = self.runloop.take() {
+            // C# `MacEventTap.Dispose` calls `CFRunLoopWakeUp` after
+            // `CFRunLoopStop`: stop only sets a flag that a run loop
+            // sleeping in mach_msg does not observe until the next
+            // source/timer — without the wakeup `join()` can hang.
             rl.stop();
+            unsafe { CFRunLoopWakeUp(rl.as_concrete_TypeRef()) };
         }
         if let Some(h) = self.handle.take() {
             let _ = h.join();

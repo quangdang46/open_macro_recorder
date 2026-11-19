@@ -242,6 +242,13 @@ fn play_payload_with(payload: &str, platform_host: Box<dyn eng::PlatformHost>) -
     };
     if let Some(line) = &trailer_line {
         eng::apply_compiled_exe_trailer(&mut settings, line);
+    } else {
+        // `extp_etl` `Settings` static ctor sets AbortPlayKey/PausePlayKey
+        // to `(Keys)0` — a trailer-less payload (openrecorder-run on a
+        // bare .mcr) registers NO playback hotkeys, unlike the recorder
+        // defaults `Settings::default()` carries.
+        settings.abort_play_key = 0;
+        settings.pause_play_key = 0;
     }
 
     let commands = parse_commands_tolerant(&macro_text);

@@ -83,6 +83,12 @@ export component CommandList inherits Rectangle {
     // Row click: parent recomputes the selection (ctrl toggles, shift
     // selects the range from the anchor) and rewrites `rows` selected flags.
     callback selection-changed(int, bool, bool);
+    // FocusedItem moved WITHOUT a selection change — a plain/right
+    // click on an already-selected row. `selection-changed` never
+    // fires there, but C# `FocusedItem` still follows the click, so
+    // Rust must track it for insert-at-cursor / arrow nav / shift
+    // anchors.
+    callback focus-changed(int);
     // Enter or double-click on `current-index` — open the edit dialog.
     callback activate(int);
     // Backspace — delete the current selection.
@@ -139,6 +145,10 @@ export component CommandList inherits Rectangle {
     private property <bool> drag-started: false;
     private property <int> drop-row: -1;
     private property <bool> drop-after: false;
+    /// Whether the current press gesture already reported
+    /// `selection-changed` on mouse-down (so mouse-up doesn't also
+    /// report `focus-changed` for the same click).
+    private property <bool> press-changed-selection: false;
     // Escape (or pointer cancel) aborted an in-progress drag — the next
     // release is swallowed and further moves must NOT re-arm the drag
     // (WinForms DoDragDrop: Esc cancels, there is no re-drag mid-gesture).
@@ -315,8 +325,10 @@ export component CommandList inherits Rectangle {
                         // plain press on an unselected row collapses to it,
                         // and a plain press on an already-selected row keeps
                         // the multi-selection (so drags carry it).
-                        if (ev.modifiers.control || ev.modifiers.shift
-                            || !row.selected) {
+                        root.press-changed-selection =
+                            ev.modifiers.control || ev.modifiers.shift
+                            || !row.selected;
+                        if (root.press-changed-selection) {
                             root.current-index = i;
                             fs.focus();
                             root.selection-changed(i, ev.modifiers.control,
@@ -392,6 +404,12 @@ export component CommandList inherits Rectangle {
                         } else {
                             root.current-index = i;
                             fs.focus();
+                            // Click on an already-selected row: no
+                            // selection-changed fired, but FocusedItem
+                            // still moved (insert-at-cursor target).
+                            if (!root.press-changed-selection) {
+                                root.focus-changed(i);
+                            }
                         }
                     } else if (ev.kind == PointerEventKind.cancel) {
                         root.drag-started = false;
@@ -407,6 +425,10 @@ export component CommandList inherits Rectangle {
                         if (!row.selected) {
                             root.selection-changed(i, ev.modifiers.control,
                                                    ev.modifiers.shift);
+                        } else {
+                            // Already-selected row: selection unchanged
+                            // but FocusedItem follows the right-click.
+                            root.focus-changed(i);
                         }
                         // FocusedItem follows the right-clicked row even
                         // when it was already selected (selection-changed

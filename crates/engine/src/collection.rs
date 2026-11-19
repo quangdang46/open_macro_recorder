@@ -33,9 +33,10 @@ pub const DUP_LABEL_WARNING: &str = "Warning!\nMultiple LABELS with the same nam
 /// C# returns an empty list for `!File.Exists` and `CreateFromCommandString`
 /// returning null skips the line.
 ///
-/// TODO(eng-mcr-parser): the .mcr parser bead owns the real implementation.
-/// Wire it up with `FileMacroParser::new(mcr::parse_commands)` (the expected
-/// signature is `fn(&str) -> Vec<SharedCommand>`) once `mcr` lands.
+/// Production wiring passes `|text| mcr::parse_commands(text)
+/// .unwrap_or_default()` — strict parse, one bad line empties the whole
+/// file (documented divergence; `parse_commands_lossy` exists for
+/// callers that want the valid prefix).
 pub trait MacroFileParser: Send + Sync {
     fn parse_file(&self, path: &str) -> Vec<SharedCommand>;
 }
@@ -43,8 +44,7 @@ pub trait MacroFileParser: Send + Sync {
 /// `MacroFileParser` that reads the file itself (path used verbatim, so
 /// relative paths resolve against the process CWD exactly like C#
 /// `File.Exists`/`File.ReadLines`) and delegates line parsing to an injected
-/// function — keeps `collection` independent of the not-yet-landed `mcr`
-/// module.
+/// function — keeps `collection` independent of the `mcr` module.
 pub struct FileMacroParser<F> {
     parse_commands: F,
 }

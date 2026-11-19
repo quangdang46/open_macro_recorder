@@ -809,13 +809,15 @@ pub(crate) fn flag_field(fields: &[&str], i: usize) -> bool {
 }
 
 /// `new Rect(left, top, right, bottom)` from the `L ; T ; W ; H` parts —
-/// C# computes `right = left + width`, `bottom = top + height`.
+/// C# computes `right = left + width`, `bottom = top + height` in
+/// unchecked int arithmetic, so `wrapping_add` matches (no panic on
+/// `l + w` overflow).
 pub(crate) fn rect_wh(parts: &[&str]) -> Result<Rect, String> {
     let l = parse_int(field(parts, 0)?)?;
     let t = parse_int(field(parts, 1)?)?;
     let w = parse_int(field(parts, 2)?)?;
     let h = parse_int(field(parts, 3)?)?;
-    Ok(Rect::new(l, t, l + w, t + h))
+    Ok(Rect::new(l, t, l.wrapping_add(w), t.wrapping_add(h)))
 }
 
 impl CommandParser for MiscCommandParser {
@@ -887,7 +889,7 @@ impl CommandParser for MiscCommandParser {
                 let t = parse_int(field(&fields, 5)?)?;
                 let w = parse_int(field(&fields, 6)?)?;
                 let h = parse_int(field(&fields, 7)?)?;
-                c.rect = Rect::new(l, t, l + w, t + h);
+                c.rect = Rect::new(l, t, l.wrapping_add(w), t.wrapping_add(h));
                 mcr::shared_command(c)
             }
             "FIND PIXEL" => {

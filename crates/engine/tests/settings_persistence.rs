@@ -31,7 +31,7 @@ fn as_json(s: &Settings) -> serde_json::Value {
 }
 
 /// A fully-populated Settings survives save->load with every persisted
-/// field identical (window geometry is `#[serde(skip)]` — see below).
+/// field identical.
 #[test]
 fn full_settings_round_trip() {
     let path = temp_file("roundtrip");
