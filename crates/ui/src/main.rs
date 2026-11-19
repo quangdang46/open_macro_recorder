@@ -1538,29 +1538,28 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 playback_hide_ticks = 0;
             }
             // Re-apply strip origins while shown: `set_position` is a
-            // no-op until the winit window is realised, and the origin
-            // is in logical points while `PhysicalPosition` wants
-            // physical pixels (same `* scale_factor` as the main
-            // window's geometry path).
+            // no-op until the winit window is realised. The origin's
+            // units are platform-dependent — `strip_position_pixels`
+            // handles the Windows-physical vs macOS-points distinction.
             if let (Some((x, y)), Some(strip)) = (
                 record_strip_pos,
                 record_strip_weak.as_ref().and_then(|w| w.upgrade()),
             ) {
-                let sf = strip.window().scale_factor();
-                strip.window().set_position(slint::PhysicalPosition::new(
-                    (x as f32 * sf) as i32,
-                    (y as f32 * sf) as i32,
-                ));
+                let (px, py) =
+                    ui::strips::strip_position_pixels(x, y, strip.window().scale_factor());
+                strip
+                    .window()
+                    .set_position(slint::PhysicalPosition::new(px, py));
             }
             if let (Some((x, y)), Some(strip)) = (
                 playback_strip_pos,
                 playback_strip_weak.as_ref().and_then(|w| w.upgrade()),
             ) {
-                let sf = strip.window().scale_factor();
-                strip.window().set_position(slint::PhysicalPosition::new(
-                    (x as f32 * sf) as i32,
-                    (y as f32 * sf) as i32,
-                ));
+                let (px, py) =
+                    ui::strips::strip_position_pixels(x, y, strip.window().scale_factor());
+                strip
+                    .window()
+                    .set_position(slint::PhysicalPosition::new(px, py));
             }
             // Hide runs on the visible->hidden transition plus a slow
             // retry: the startup gate's `hide()` can land before the

@@ -268,7 +268,12 @@ impl PlatformHost for MacosHost {
     // ---- clipboard (text) ----
 
     fn clipboard_get_text(&self) -> Option<String> {
-        Clipboard::new().ok()?.get_text().ok()
+        // C# `ClipboardGet` shells out to `pbpaste` and returns "" on
+        // ANY failure — an unreadable pasteboard snapshots as empty
+        // text (so `Restore` then CLEARS the clipboard), never null.
+        // `None` is reserved for hosts that genuinely can't read back.
+        let text = Clipboard::new().ok().and_then(|mut cb| cb.get_text().ok());
+        Some(text.unwrap_or_default())
     }
 
     fn clipboard_set_text(&self, text: &str) {
@@ -662,16 +667,17 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Fire-and-forget like the C# `Process.Start` calls these port — the
-/// child is spawned detached (dropping `Child` does not kill it) so a
-/// wedged `osascript`/`open`/`scutil`/`CGSession` can never stall the
-/// calling thread. The xplat reference bounded its waits at 3-5 s; spawn
-/// is strictly better (no wait at all) and matches `Process.Start`.
+/// Bounded spawn+wait — the C# `AppleScript` helper does
+/// `p?.WaitForExit(3000)`, so the caller blocks until the script exits
+/// or the 3 s deadline kills it. The wait is load-bearing, not just
+/// hygiene: `activate_app` must COMPLETE before a dependent
+/// keystroke/position script spawns or the action can fire before the
+/// app is frontmost (wrong-window close, flaky MOVE WINDOW). A wedged
+/// `osascript` stalls the caller at most 3 s — same as the original.
 fn apple_script(script: &str) {
-    let _ = Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(script)
-        .spawn();
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.arg("-e").arg(script);
+    let _ = output_with_timeout(cmd, Duration::from_secs(3));
 }
 
 fn activate_app(owner: &str) {
@@ -681,8 +687,11 @@ fn activate_app(owner: &str) {
     ));
 }
 
+/// C# `Run` waits `WaitForExit(5000)` — same bounded-wait contract.
 fn run_tool(exe: &str, args: &[&str]) {
-    let _ = Command::new(exe).args(args).spawn();
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    let _ = output_with_timeout(cmd, Duration::from_secs(5));
 }
 
 /// `output()` with a hard timeout — used where stdout is actually

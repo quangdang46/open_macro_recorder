@@ -316,6 +316,26 @@ pub fn working_area_origin_extent(screen_w: i32) -> (i32, i32, i32) {
         .unwrap_or((0, 0, screen_w.max(0)))
 }
 
+/// Convert a strip origin to `PhysicalPosition` pixels. On Windows the
+/// process runs `PER_MONITOR_AWARE_V2`, so `SPI_GETWORKAREA` /
+/// `GetSystemMetrics` already return physical pixels — multiplying by
+/// `scale_factor` again would double-scale the strip at >100% DPI.
+/// On macOS the working-area/screen values are points and must be
+/// scaled (Retina `scale_factor` = 2).
+#[cfg(windows)]
+pub fn strip_position_pixels(x: i32, y: i32, _scale_factor: f32) -> (i32, i32) {
+    (x, y)
+}
+
+/// See the Windows variant — non-Windows origins are logical units.
+#[cfg(not(windows))]
+pub fn strip_position_pixels(x: i32, y: i32, scale_factor: f32) -> (i32, i32) {
+    (
+        (x as f32 * scale_factor) as i32,
+        (y as f32 * scale_factor) as i32,
+    )
+}
+
 /// RecordForm ctor — same shape but the right-edge basis is the quirk:
 /// `Screen.PrimaryScreen.Bounds.Width` (FULL screen width, not the
 /// working area). Preserved verbatim from the original.

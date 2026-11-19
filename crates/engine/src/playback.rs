@@ -64,7 +64,7 @@ use std::time::Duration;
 use crate::collection::MacroCommandsCollection;
 use crate::command::{hotkey_string, pause_execution, CommandContext, RepeatState, SharedCommand};
 use crate::host::{PlatformHost, PlaybackHost};
-use crate::primitives::KeyboardEventType;
+use crate::primitives::{HotkeyModifiers, KeyboardEventType};
 use crate::settings::Settings;
 
 /// Cursor moves closer together than this are ignored by the pause-on-mouse
@@ -113,6 +113,14 @@ struct LoadedCommands {
 struct PlaybackProxy<'a> {
     inner: &'a Mutex<Box<dyn PlaybackHost>>,
     engine_stopped: &'a AtomicBool,
+    /// Armed playback-chord records + the platform host, so
+    /// `pause_play_wait_for_user` can perform C#'s guarded
+    /// `Hotkey.Unregister` itself — host-agnostic, so headless
+    /// PlaybackHosts (compiled runner, `--play`) get the same
+    /// unregister-on-wait behaviour as the UI host.
+    platform: &'a dyn PlatformHost,
+    abort_chord: &'a Mutex<Option<(i32, HotkeyModifiers)>>,
+    pause_chord: &'a Mutex<Option<(i32, HotkeyModifiers)>>,
 }
 
 impl PlaybackHost for PlaybackProxy<'_> {
@@ -151,6 +159,16 @@ impl PlaybackHost for PlaybackProxy<'_> {
         self.engine_stopped.store(true, Ordering::SeqCst);
     }
     fn pause_play_wait_for_user(&mut self) {
+        // C# `PlaybackForm.PausePlayWaitForUser` unregisters `_hkAbort`
+        // then `_hkPause`, each guarded by its `Registered` flag, BEFORE
+        // `WaitForUser(true)` — an unregistered (lost-race/empty) chord
+        // must not touch the OS binding.
+        for slot in [self.abort_chord, self.pause_chord] {
+            let chord = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some((vk, mods)) = chord {
+                self.platform.unregister_hotkey(vk, mods);
+            }
+        }
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -230,6 +248,14 @@ struct Shared {
     /// C# `PlayList.RepeatersStack` — lives here (not worker-local) so a
     /// pause/resume keeps the active REPEAT loops, like the C#.
     repeaters: Mutex<Vec<RepeatState>>,
+
+    /// Chords the playback hotkeys actually registered with — the
+    /// `Hotkey.Registered` flags. `WAIT FOR USER` unregisters only
+    /// armed chords (C# `PausePlayWaitForUser` guards each
+    /// `Unregister()` on `.Registered`); a chord that lost the
+    /// registration race must not unregister another owner's binding.
+    playback_abort_chord: Mutex<Option<(i32, HotkeyModifiers)>>,
+    playback_pause_chord: Mutex<Option<(i32, HotkeyModifiers)>>,
 
     worker: Mutex<Option<JoinHandle<()>>>,
     /// Set when the worker loop exits via the PAUSE path (the only exit
@@ -527,11 +553,15 @@ impl Shared {
         };
         // `me` is the weak self-ref installed by `PlaybackEngine::new`.
         let weak: Weak<Shared> = self.me.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // Re-arming replaces the armed-chord record wholesale — the
+        // previous registration attempt's successes are superseded.
+        *self.playback_lock_chord(&self.playback_abort_chord) = None;
+        *self.playback_lock_chord(&self.playback_pause_chord) = None;
         // C# `PlaybackForm_Shown` only registers non-empty hotkeys
         // (`KeyCode != Hotkey.Empty`); an unbound chord is skipped.
         if abort_vk > 0 {
             let weak = weak.clone();
-            self.host.try_register_hotkey(
+            let ok = self.host.try_register_hotkey(
                 abort_vk,
                 abort_mods,
                 Box::new(move || {
@@ -540,9 +570,13 @@ impl Shared {
                     }
                 }),
             );
+            if ok {
+                *self.playback_lock_chord(&self.playback_abort_chord) =
+                    Some((abort_vk, abort_mods));
+            }
         }
         if pause_vk > 0 {
-            self.host.try_register_hotkey(
+            let ok = self.host.try_register_hotkey(
                 pause_vk,
                 pause_mods,
                 Box::new(move || {
@@ -551,7 +585,18 @@ impl Shared {
                     }
                 }),
             );
+            if ok {
+                *self.playback_lock_chord(&self.playback_pause_chord) =
+                    Some((pause_vk, pause_mods));
+            }
         }
+    }
+
+    fn playback_lock_chord<'a>(
+        &self,
+        slot: &'a Mutex<Option<(i32, HotkeyModifiers)>>,
+    ) -> MutexGuard<'a, Option<(i32, HotkeyModifiers)>> {
+        slot.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Port of `PlaybackEngine.PausePlayWaitForUser`'s engine side —
@@ -811,6 +856,9 @@ fn worker_main_inner(this: Arc<Shared>) {
                 let mut playback = PlaybackProxy {
                     inner: &this.playback,
                     engine_stopped: &this.is_stopped,
+                    platform: &*this.host,
+                    abort_chord: &this.playback_abort_chord,
+                    pause_chord: &this.playback_pause_chord,
                 };
                 let mut repeaters = this.repeaters_lock();
                 let mut cmd = loaded
@@ -990,6 +1038,8 @@ impl PlaybackEngine {
             orig_mouse_pos: Mutex::new(None),
             compiled_runner: AtomicBool::new(false),
             repeaters: Mutex::new(Vec::new()),
+            playback_abort_chord: Mutex::new(None),
+            playback_pause_chord: Mutex::new(None),
             worker: Mutex::new(None),
             worker_done: AtomicBool::new(true),
             mouse_poll_stop: AtomicBool::new(true),

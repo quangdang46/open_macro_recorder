@@ -263,15 +263,10 @@ impl PlaybackHost for AppPlaybackHost {
     /// `_hkAbort`/`_hkPause`; the main-window hotkeys stay armed.
     fn pause_play_wait_for_user(&mut self) {
         if let Some(inner) = self.upgrade() {
-            let s = inner.settings();
-            for (vk, mods) in [
-                (s.abort_play_key, s.abort_play_key_mod),
-                (s.pause_play_key, s.pause_play_key_mod),
-            ] {
-                if vk != 0 {
-                    inner.host.unregister_hotkey(vk, mods);
-                }
-            }
+            // The playback chords' guarded unregister happens engine-side
+            // in `PlaybackProxy::pause_play_wait_for_user` (C#
+            // `PlaybackForm.PausePlayWaitForUser`'s `.Registered` guards)
+            // so headless hosts get it too.
             // C# also uninstalls the PauseOnMouse hook while waiting.
             if let Some(engine) = inner.engine() {
                 engine.stop_mouse_pause_polling();

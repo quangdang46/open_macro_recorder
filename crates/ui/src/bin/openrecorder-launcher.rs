@@ -758,11 +758,11 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                         playback_strip_pos,
                         playback_strip_weak.as_ref().and_then(|w| w.upgrade()),
                     ) {
-                        let sf = strip.window().scale_factor();
-                        strip.window().set_position(slint::PhysicalPosition::new(
-                            (x as f32 * sf) as i32,
-                            (y as f32 * sf) as i32,
-                        ));
+                        let (px, py) =
+                            strips::strip_position_pixels(x, y, strip.window().scale_factor());
+                        strip
+                            .window()
+                            .set_position(slint::PhysicalPosition::new(px, py));
                     }
                 } else {
                     // `hide()` before the winit window exists is a
