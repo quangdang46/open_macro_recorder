@@ -411,10 +411,6 @@ pub fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
     // SAFETY: `hwnd` is a live top-level window from EnumWindows; all
     // three queries are plain Win32 reads.
     unsafe {
-        let mut rc = RECT::default();
-        if GetWindowRect(hwnd, &mut rc).is_err() {
-            return None;
-        }
         let state = if IsIconic(hwnd).as_bool() {
             1
         } else if IsZoomed(hwnd).as_bool() {
@@ -422,6 +418,14 @@ pub fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
         } else {
             0
         };
-        Some((state, Rect::new(rc.left, rc.top, rc.right, rc.bottom)))
+        let mut rc = RECT::default();
+        // C# `GetWndPosition` returns `Rectangle.Empty` on failure —
+        // the form then zeroes the numeric fields (not "leave them").
+        let rect = if GetWindowRect(hwnd, &mut rc).is_ok() {
+            Rect::new(rc.left, rc.top, rc.right, rc.bottom)
+        } else {
+            Rect::EMPTY
+        };
+        Some((state, rect))
     }
 }
