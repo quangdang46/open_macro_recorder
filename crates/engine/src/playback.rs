@@ -643,6 +643,22 @@ fn spawn_mouse_poll(this: &Arc<Shared>) {
 
 /// Port of `PlaybackEngine.ProcessCommandChain` — runs on the worker thread.
 fn worker_main(this: Arc<Shared>) {
+    // A panic OUTSIDE the per-command `catch_unwind` (event handlers,
+    // `emit`, `finish` internals, `pause_execution`) would kill the
+    // worker with no `Finished` event and no message, wedging the
+    // engine until `stop()`. Run `finish()` on any escape so cleanup
+    // (hotkey release isn't needed — they persist; block-input/cursor
+    // restore is) still happens. C# would crash the whole process here;
+    // finishing is the never-crash-policy equivalent.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        worker_main_inner(this.clone())
+    }));
+    if result.is_err() {
+        this.finish();
+    }
+}
+
+fn worker_main_inner(this: Arc<Shared>) {
     // Snapshot the loaded commands once per worker spawn. Resume spawns a
     // new worker which re-snapshots — identical data, `curr` persists via
     // the shared atomic.
@@ -707,9 +723,14 @@ fn worker_main(this: Arc<Shared>) {
                     // C# `ProcessCommand(evt)` re-checks `!IsStopped`
                     // after `Application.DoEvents()` immediately before
                     // `evt.ProcessCommand()` — an abort landing inside
-                    // the 300 ms delay skips the screen command entirely.
+                    // the 300 ms delay skips the screen command, but
+                    // `_currCmdNumber++` and the IsStopped→StopPlayback
+                    // return still run (count_playbacks NOT incremented).
                     if this.is_stopped.load(Ordering::SeqCst) {
-                        break;
+                        curr += 1;
+                        this.curr_cmd_number.store(curr, Ordering::SeqCst);
+                        this.finish();
+                        return;
                     }
                 }
             }
