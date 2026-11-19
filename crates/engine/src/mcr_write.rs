@@ -187,6 +187,20 @@ pub fn parse_compiled_exe_trailer(line: &str) -> Option<CompiledExeSettings> {
         let Some((key, value)) = part.split_once('=') else {
             continue;
         };
+        // extp_etl `Substring == "1"` exact string compare — like
+        // `apply_compiled_exe_trailer`, these bypass the int.TryParse
+        // gate so a non-numeric value still ASSIGNS false.
+        match key {
+            "hideplaybox" => {
+                s.hide_play_wnd = value == "1";
+                continue;
+            }
+            "blockinput" => {
+                s.block_input_on_playback = value == "1";
+                continue;
+            }
+            _ => {}
+        }
         // int.TryParse semantics: surrounding whitespace allowed.
         let Ok(v) = value.trim().parse::<i32>() else {
             continue;
@@ -194,11 +208,6 @@ pub fn parse_compiled_exe_trailer(line: &str) -> Option<CompiledExeSettings> {
         match key {
             "abortkey" => s.abort_play_key = v,
             "pausekey" => s.pause_play_key = v,
-            // extp_etl `array[4].Substring(12) == "1"` — exact string
-            // compare, NOT `v != 0`; checked before the int parse above
-            // would matter, so re-dispatch on the raw value here.
-            "hideplaybox" => s.hide_play_wnd = value == "1",
-            "blockinput" => s.block_input_on_playback = value == "1",
             "abortkeymod" => s.abort_play_key_mod = HotkeyModifiers(v),
             "pausekeymod" => s.pause_play_key_mod = HotkeyModifiers(v),
             _ => {}
