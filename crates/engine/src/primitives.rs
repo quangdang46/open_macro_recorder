@@ -144,6 +144,18 @@ impl MouseEventCodes {
     /// become `LeftButtonDown`).
     pub fn from_event_name(name: &str) -> Result<Self, String> {
         let trimmed = name.trim();
+        // .NET `int.Parse` inside `Enum.Parse` throws OverflowException
+        // (uncaught) for out-of-int-range numerics — including values
+        // beyond i64, which `parse::<i64>` rejects here. Treat an
+        // all-digit (optional sign) string that failed i64 as the same
+        // parse error rather than falling through to LeftButtonDown.
+        let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+        if !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && trimmed.parse::<i64>().is_err()
+        {
+            return Err(format!("Enum.Parse overflow `{name}`"));
+        }
         if let Ok(v) = trimmed.parse::<i64>() {
             let v = i32::try_from(v).map_err(|_| format!("Enum.Parse overflow `{name}`"))?;
             return Ok(match v {
@@ -846,6 +858,30 @@ mod tests {
         assert_eq!(
             MouseEventCodes::from_event_name("-1").unwrap(),
             MouseEventCodes::Click
+        );
+    }
+
+    #[test]
+    fn mouse_event_name_rejects_i64_overflow_numerics() {
+        // .NET `int.Parse` inside `Enum.Parse` throws OverflowException
+        // for out-of-range numerics — including values past i64, which
+        // Rust's `parse::<i64>` rejects. Those must be a parse `Err`,
+        // not the `LeftButtonDown` name-lookup fallback.
+        for name in [
+            "99999999999999999999999",
+            "-99999999999999999999999",
+            "+9223372036854775808",
+        ] {
+            assert!(
+                MouseEventCodes::from_event_name(name).is_err(),
+                "{name} should be an overflow error"
+            );
+        }
+        // i64-parseable but out-of-i32-range already errored; the name
+        // lookup still applies to non-numeric text.
+        assert_eq!(
+            MouseEventCodes::from_event_name("not_a_number").unwrap(),
+            MouseEventCodes::LeftButtonDown
         );
     }
 }

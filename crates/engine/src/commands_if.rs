@@ -100,6 +100,14 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
     }
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let n: Vec<char> = name.to_lowercase().chars().collect();
+    // Win32 `FindFirstFile` quirk (`Directory.GetFiles` on .NET
+    // Framework): a trailing `.*` also matches the bare stem —
+    // `foo.*` hits `foo`, `foo.` and `foo.bar`, but NOT `foobar`.
+    if p.len() >= 2 && p[p.len() - 2] == '.' && p[p.len() - 1] == '*' {
+        if glob_match(&p[..p.len() - 2], &n) {
+            return true;
+        }
+    }
     glob_match(&p, &n)
 }
 
@@ -1877,6 +1885,40 @@ mod tests {
             &mut playback,
             &settings,
         );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_exists_trailing_dot_star_matches_bare_stem() {
+        // Win32 FindFirstFile quirk: `foo.*` matches `foo` (extensionless
+        // stem), `foo.` and `foo.bar` — but NOT `foobar`.
+        let dir = std::env::temp_dir().join(format!("or-if-stem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("foo"), b"x").unwrap();
+
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let mut repeaters = Vec::new();
+        let host = MockHost::default();
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
+        let settings = Settings::default();
+
+        let pattern = format!("{}\\foo.*", dir.display());
+        let mut c = IfFileExistsCommand { filename: pattern };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        // Condition true -> falls through (None), same as the *.txt case.
         assert_eq!(run(0, parts, |cx| c.process(cx)), None);
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -1503,6 +1503,18 @@ impl Inner {
         }
         engine.set_settings(self.settings());
 
+        let mode = *lock(&self.play_mode);
+        *lock(&self.play_mode) = PlayMode::All;
+
+        if mode == PlayMode::PlayAllThenRecord {
+            // Original early-returns BEFORE `RegisterHotKeys` — the main
+            // chords are never re-armed in this window; `begin_recording`
+            // installs the record set itself.
+            self.close_playback_strip.store(true, Ordering::SeqCst);
+            self.begin_recording(RecordMergeMode::Append, None);
+            return;
+        }
+
         // C# order: FormClosing unregisters the playback hotkeys, then
         // PlaybackFinished re-registers the MAIN hotkeys. The deferred
         // path re-registered playback hotkeys for the stopped strip, so
@@ -1526,19 +1538,6 @@ impl Inner {
             || (settings.auto_close_shell_open && self.launched_with_args.load(Ordering::SeqCst))
         {
             self.close_playback_strip.store(true, Ordering::SeqCst);
-        }
-
-        let mode = *lock(&self.play_mode);
-        *lock(&self.play_mode) = PlayMode::All;
-
-        if mode == PlayMode::PlayAllThenRecord {
-            // Original: AutoCloseAfterPlayback for PlayAllThenRecord, then
-            // returns early — the main window stays hidden while the
-            // RecordForm records (BeginRecording re-suspends the playback
-            // hotkeys and registers AbortRecKey itself).
-            self.close_playback_strip.store(true, Ordering::SeqCst);
-            self.begin_recording(RecordMergeMode::Append, None);
-            return;
         }
 
         // `if (!IsVisible) Show();` — unconditional; `Activate()` only when

@@ -237,7 +237,7 @@ fn chrome_monitor_event(
     let chrome = crate::strips::DIALOG_CHROME_WINDOWS
         .lock()
         .ok()
-        .and_then(|m| m.get(&win_ptr).copied());
+        .and_then(|m| m.get(&win_ptr).map(|e| e.1));
     let Some(chrome) = chrome else {
         return pass();
     };

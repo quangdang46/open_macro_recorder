@@ -78,7 +78,10 @@ impl HotkeyChord {
     fn from_i32(vk: i32, mods: i32) -> Self {
         Self {
             vk,
-            mods: HotkeyModifiers(mods),
+            // C# compares `HotkeyModifiersNative` — masked to the three
+            // representable bits; out-of-range stored bits can't form a
+            // distinct chord.
+            mods: HotkeyModifiers(mods & 0x07),
         }
     }
 }

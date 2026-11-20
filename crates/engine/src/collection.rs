@@ -173,6 +173,16 @@ impl MacroCommandsCollection {
     /// Port of `Add(MacroCommand)`: appends the command, registers LABELs and
     /// recursively inlines PLAY MACRO files with `#ext<N>` suffixes.
     pub fn add(&mut self, command: SharedCommand) {
+        self.add_inner(command, 0, &mut Vec::new());
+    }
+
+    /// Recursion depth cap for PLAY MACRO inlining — the C# recurses
+    /// unboundedly (and would overflow its own stack on a cyclic
+    /// include); the port stops inlining past this depth instead of
+    /// aborting the process (never-crash policy, see internal notes).
+    const PLAY_MACRO_MAX_DEPTH: usize = 100;
+
+    fn add_inner(&mut self, command: SharedCommand, depth: usize, import_stack: &mut Vec<String>) {
         let label_name = command
             .lock()
             .ok()
@@ -194,8 +204,18 @@ impl MacroCommandsCollection {
 
         self.commands.push(command);
 
-        if self.inline_play_macro {
+        if self.inline_play_macro && depth < Self::PLAY_MACRO_MAX_DEPTH {
             if let Some(path) = play_macro_path {
+                // Cycle guard: the C# recurses unboundedly and overflows
+                // its own stack on a cyclic include; the port keeps the
+                // PLAY MACRO command but skips inlining when the target
+                // is already on the import stack (never-crash policy).
+                let key = std::fs::canonicalize(&path)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.clone());
+                if import_stack.iter().any(|p| p == &key) {
+                    return;
+                }
                 // C#: GetCommandsCollection() (empty list when the file is
                 // missing), then _nestedPlayMacroCounter++ unconditionally,
                 // then suffix + Add each item + ImportedCommandsCounter++.
@@ -206,13 +226,15 @@ impl MacroCommandsCollection {
                     .unwrap_or_default();
                 self.nested_play_macro_counter += 1;
                 let suffix = format!("#ext{}", self.nested_play_macro_counter);
+                import_stack.push(key);
                 for item in imported {
                     if let Ok(mut c) = item.lock() {
                         c.apply_import_suffix(&suffix);
                     }
-                    self.add(item);
+                    self.add_inner(item, depth + 1, import_stack);
                     self.imported_commands_counter += 1;
                 }
+                import_stack.pop();
             }
         }
     }
@@ -587,6 +609,28 @@ mod tests {
         assert_eq!(c.label_index("x#ext2"), Some(2));
         // Imported: 2 child commands + the child PLAY MACRO line itself = 3.
         assert_eq!(c.imported_commands_counter(), 3);
+    }
+
+    #[test]
+    fn cyclic_play_macro_inlining_terminates() {
+        // a.mcr -> b.mcr -> a.mcr: the C# recurses until stack overflow;
+        // the port keeps each PLAY MACRO command but skips re-inlining a
+        // path already on the import stack.
+        let mut c = MacroCommandsCollection::new();
+        c.set_parser(parser(&[
+            ("a.mcr", vec![play("b.mcr"), label("in-a")]),
+            ("b.mcr", vec![play("a.mcr"), label("in-b")]),
+        ]));
+        c.add(play("a.mcr"));
+
+        // 0 PLAY a (kept); inlined a -> 1 PLAY b which inlines b ->
+        // 2 PLAY a (kept, cycle -> no inline), 3 LABEL in-b#ext2;
+        // then a's own 4 LABEL in-a#ext1.
+        assert_eq!(c.len(), 5);
+        assert_eq!(to_line_of(&c, 3), "LABEL : in-b#ext2");
+        assert_eq!(to_line_of(&c, 4), "LABEL : in-a#ext1");
+        assert_eq!(c.label_index("in-b#ext2"), Some(3));
+        assert_eq!(c.label_index("in-a#ext1"), Some(4));
     }
 
     #[test]

@@ -81,7 +81,6 @@ export component EditWaitForUserForm inherits EditDialogBase {
             height: 20px;
             // C# HotkeyModifiersNative drops Win — the chord can never
             // carry the Win bit.
-            allow-win-modifier: false;
             vk-code <=> root.hotkey-vk;
             modifier-flags <=> root.hotkey-mods;
             enabled: root.wait-index == 1;

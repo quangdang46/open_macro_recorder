@@ -22,7 +22,6 @@
 //   * DialogKeyScope maps Enter -> `ok()` / Esc -> `cancel()`; no other
 //     AcceptButton/CancelButton divergence.
 //   * The launcher HotkeyControl maps only Ctrl/Alt/Shift ->
-//     `allow-win-modifier: false` (HotkeyModifiersNative drops Win).
 
 import { DialogKeyScope, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
 import { HotkeyControl } from "../../src/hotkey_control.slint";
@@ -103,7 +102,6 @@ export component LauncherSettingsForm inherits DialogWindow {
         y: 165px;
         width: 282px;
         height: 20px;
-        allow-win-modifier: false;
         vk-code <=> root.abort-vk;
         modifier-flags <=> root.abort-mods;
     }

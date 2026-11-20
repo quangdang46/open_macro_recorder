@@ -1265,8 +1265,22 @@ pub struct DialogWindowChrome {
 /// for windows whose styleMask lacks `Titled` (i.e. the custom-chrome
 /// dialogs). Read by the bin's NSEvent local monitor.
 #[cfg(target_os = "macos")]
+/// `Retained<NSWindow>` is `!Send`/`!Sync`, but every access to
+/// `DIALOG_CHROME_WINDOWS` happens on the main thread (Slint timers +
+/// the NSEvent local monitor), so the wrapper is sound.
+#[cfg(target_os = "macos")]
+pub struct ChromeWindowEntry(
+    pub objc2::rc::Retained<objc2_app_kit::NSWindow>,
+    pub DialogWindowChrome,
+);
+#[cfg(target_os = "macos")]
+unsafe impl Send for ChromeWindowEntry {}
+#[cfg(target_os = "macos")]
+unsafe impl Sync for ChromeWindowEntry {}
+
+#[cfg(target_os = "macos")]
 pub static DIALOG_CHROME_WINDOWS: std::sync::Mutex<
-    std::collections::BTreeMap<usize, DialogWindowChrome>,
+    std::collections::BTreeMap<usize, ChromeWindowEntry>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 #[cfg(target_os = "macos")]
@@ -1352,7 +1366,13 @@ fn register_chrome_window(
     chrome: DialogWindowChrome,
 ) {
     if let Ok(mut set) = DIALOG_CHROME_WINDOWS.lock() {
-        set.insert(objc2::rc::Retained::as_ptr(window) as usize, chrome);
+        // Retain the window: a live entry can never have its address
+        // recycled by AppKit for an unrelated window, so the monitor's
+        // raw-pointer key stays unambiguous for the process lifetime.
+        set.insert(
+            objc2::rc::Retained::as_ptr(window) as usize,
+            ChromeWindowEntry(window.clone(), chrome),
+        );
     }
 }
 

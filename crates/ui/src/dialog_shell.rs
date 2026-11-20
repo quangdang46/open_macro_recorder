@@ -3280,6 +3280,11 @@ pub fn on_playback_finished(
         .state
         .borrow_mut()
         .playback_finished(last_cmd_played, start_index, is_current);
+    // `frmPlay_PlaybackFinished` restores `Settings.NumberOfPlaybacks`
+    // in the single global store; the recorder keeps its own copy, so
+    // push the restored value back or the next PLAY hotkey inherits
+    // the stale X-times count.
+    sync_settings(ctx);
     ctx.refresh.set(true);
     // C# `frmPlay_PlaybackFinished` selects the last-played row and calls
     // `listCommands.EnsureVisible` (:627). PlayThenRecord never reaches

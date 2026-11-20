@@ -953,7 +953,11 @@ impl MacroCommand for TypeEnvironmentCommand {
         // path pastes verbatim. Unset/empty in runner mode -> ToString
         // ("") -> the "G" general date/time pattern; invalid specifiers
         // throw FormatException through the same path as TYPE DATE.
-        let value = std::env::var(&self.var_name).unwrap_or_default();
+        // .NET returns the raw environment string; `var_os` + lossy
+        // keeps non-UTF8 values instead of collapsing them to "".
+        let value = std::env::var_os(&self.var_name)
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let text = if ctx.compiled_runner {
             format_local_now(&value)
         } else {

@@ -18,7 +18,6 @@
 // draft is written back to the MacroHotkey (Macropath/KeyCode/Modifiers).
 //
 // The launcher HotkeyControl maps only Ctrl/Alt/Shift (HotkeyModifiersNative
-// has no Win bit) -> `allow-win-modifier: false`.
 //
 // internal notes:
 //   * DialogKeyScope already maps Enter -> `ok()` / Esc -> `cancel()`
@@ -114,7 +113,6 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
         y: 41px;
         width: 255px;
         height: 20px;
-        allow-win-modifier: false;
         vk-code <=> root.hotkey-vk;
         modifier-flags <=> root.hotkey-mods;
     }

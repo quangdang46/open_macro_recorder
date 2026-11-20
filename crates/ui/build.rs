@@ -111,9 +111,7 @@ fn main() {
     // MacroRecorder.exe embeds MainForm.ico as application icon resource
     // id 1 so .mcr files show the macro icon in Explorer. The `openrecorder`
     // bin is the one registered by `file_assoc` (HKCU `<exe>,0`); the
-    // `openrecorder-launcher` bin keeps the launcher icon in the original,
-    // so `compile_for` scopes the resource to `openrecorder` only.
-    // `compile_for` emits `cargo:rustc-link-arg-bin=openrecorder=...`.
+    // `compile_for` scopes the resource to `openrecorder` only.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=../../assets/recorder/app.ico");
         let mut res = winresource::WindowsResource::new();
@@ -132,6 +130,25 @@ fn main() {
             }
             println!(
                 "cargo:warning=winresource could not embed the .mcr icon \
+                 (need llvm-rc or RC_PATH): {e}"
+            );
+        }
+
+        // MacroLauncher.exe embeds its own app.ico (the launcher icon,
+        // not the recorder's) — embed it for `openrecorder-launcher` too.
+        println!("cargo:rerun-if-changed=../../assets/launcher/app.ico");
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/launcher/app.ico"
+        ));
+        let result = res.compile_for("openrecorder-launcher");
+        if let Err(e) = result {
+            if cfg!(windows) {
+                panic!("winresource failed to embed the launcher icon: {e}");
+            }
+            println!(
+                "cargo:warning=winresource could not embed the launcher icon \
                  (need llvm-rc or RC_PATH): {e}"
             );
         }

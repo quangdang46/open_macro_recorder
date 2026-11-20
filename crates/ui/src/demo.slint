@@ -14,14 +14,12 @@ export component MainWindow inherits Window {
             text: "Recorder variant (Win allowed):";
         }
         recorder := HotkeyControl {
-            allow-win-modifier: true;
         }
 
         Text {
             text: "Launcher variant (Ctrl/Alt/Shift only):";
         }
         launcher := HotkeyControl {
-            allow-win-modifier: false;
         }
 
         Text {

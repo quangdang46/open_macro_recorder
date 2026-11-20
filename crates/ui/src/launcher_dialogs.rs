@@ -423,17 +423,22 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
     }
     std::fs::create_dir_all(&dir)?;
     let exe = std::env::current_exe()?;
+    let escaped = exe
+        .display()
+        .to_string()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
     let body = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
          <plist version=\"1.0\"><dict>\n\
          \x20 <key>Label</key><string>OpenMacroRecorder Hotkey Macro Launcher</string>\n\
          \x20 <key>ProgramArguments</key><array>\n\
-         \x20   <string>{}</string>\n\
+         \x20   <string>{escaped}</string>\n\
          \x20 </array>\n\
          \x20 <key>RunAtLoad</key><true/>\n\
-         </dict></plist>\n",
-        exe.display()
+         </dict></plist>\n"
     );
     std::fs::write(&plist, body)
 }

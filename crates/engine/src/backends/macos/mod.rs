@@ -107,14 +107,19 @@ impl MacosHost {
     /// `MacHotkeyManager.EnsureTap` — create the active keyDown tap once.
     /// On failure the C# clears `_hotkeys` and reports false.
     fn ensure_hotkey_tap(&self) -> bool {
-        if self.hotkey_tap.lock().unwrap().is_some() {
+        if self
+            .hotkey_tap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
             return true;
         }
         let entries = Arc::clone(&self.hotkeys);
         let tap = input::spawn_hotkey_tap(move |event| Self::hotkey_tap_event(&entries, event));
         match tap {
             Ok(t) => {
-                *self.hotkey_tap.lock().unwrap() = Some(t);
+                *self.hotkey_tap.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
                 true
             }
             Err(_) => {
@@ -151,12 +156,11 @@ impl MacosHost {
         let Some(callback) = callback else {
             return false;
         };
-        // C# `try { matched.Callback?.Invoke(); } catch { }`.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Ok(mut cb) = callback.lock() {
-                cb();
-            }
-        }));
+        // C# `try { matched.Callback?.Invoke(); } catch { }`. Recover a
+        // poisoned guard so a panicking callback can't permanently
+        // swallow this hotkey (the event tap keeps returning `true`).
+        let mut cb = callback.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
         true
     }
 }
@@ -247,7 +251,7 @@ impl PlatformHost for MacosHost {
         if let Ok(mut list) = self.hotkeys.lock() {
             list.clear();
         }
-        *self.hotkey_tap.lock().unwrap() = None;
+        *self.hotkey_tap.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Watch for any user input; fires once on the first event. Backed by

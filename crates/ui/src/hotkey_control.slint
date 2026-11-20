@@ -15,13 +15,7 @@
 //   display-text   - what the box shows ("None", "Control, Alt + X", ...)
 //   hotkey-string  - same chord text without the transient override label
 //
-// `allow-win-modifier`: the C# `HotkeyControl.HotkeyModifiersNative` maps
-// only Control/Menu/ShiftKey — `Control.ModifierKeys` has no Win bit and
-// vk 91/92 (LWin/RWin) display "None", so EVERY recorder/launcher capture
-// field uses false. Kept as a property only for the demo.
-
 export component HotkeyControl inherits TextInput {
-    in property <bool> allow-win-modifier: false;
 
     in-out property <int> vk-code: 0;
     in-out property <int> modifier-flags: 0;
@@ -146,7 +140,7 @@ export component HotkeyControl inherits TextInput {
 
         // `_modifiers = e.Modifiers` — the Keys HIGH flag bits. Win is
         // never part of `KeyData & Keys.Modifiers`, so meta is dropped
-        // even when `allow-win-modifier` is set (the C# control has no
+        // even on platforms exposing Meta (the C# control has no
         // Win path at all).
         root.mods-keys = (event.modifiers.shift ? 65536 : 0)
             + (event.modifiers.control ? 131072 : 0)

@@ -130,10 +130,17 @@ impl LauncherState {
     /// the `rows` model (`AddHotkeyToListView` + `ListView.Sort`).
     fn refresh_rows(&mut self, window: &LauncherWindow) {
         let entries = self.runtime.entries();
-        if self.sort_col >= 0 {
-            self.view_order = entry_order_for_sort(&entries, self.sort_col, self.sort_asc);
-        } else {
-            self.view_order = (0..entries.len()).collect();
+        // C# `ListView.Sort()` runs ONLY inside `ColumnClick` — the view
+        // order is sticky afterwards: `Items.Add` appends at the end
+        // even under an active sort and edits update rows in place.
+        // `view_order` therefore persists; shrink remaps happen at the
+        // delete site and unseen store indices append here.
+        let n = entries.len();
+        self.view_order.retain(|&i| i < n);
+        for i in 0..n {
+            if !self.view_order.contains(&i) {
+                self.view_order.push(i);
+            }
         }
         let playing = self.runtime.playing_index();
         let rows: Vec<LauncherRow> = self
@@ -589,8 +596,16 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 return;
             }
             let mut st = state.borrow_mut();
-            // lstHotKeys_ColumnClick -> ListViewSorter + Sort().
+            // lstHotKeys_ColumnClick -> ListViewSorter + Sort() — the
+            // sort is applied to the CURRENT items right here; later
+            // refreshes keep this order until the next click.
             (st.sort_col, st.sort_asc) = next_sort(st.sort_col, st.sort_asc, col);
+            let entries = st.runtime.entries();
+            if st.sort_col >= 0 {
+                st.view_order = entry_order_for_sort(&entries, st.sort_col, st.sort_asc);
+            } else {
+                st.view_order = (0..entries.len()).collect();
+            }
             st.refresh_rows(&win);
         });
     }
@@ -1071,8 +1086,21 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
         return;
     }
     let mut st = state.borrow_mut();
-    for pos in positions {
+    for &pos in &positions {
         st.runtime.remove_entry(pos);
+        // The store shifted: drop the removed index from the view order
+        // and decrement everything above it (positions are descending,
+        // matching the order the store saw the removals).
+        st.view_order.retain_mut(|i| {
+            if *i == pos {
+                false
+            } else {
+                if *i > pos {
+                    *i -= 1;
+                }
+                true
+            }
+        });
     }
     st.selection.clear();
     st.anchor = None;
