@@ -114,6 +114,11 @@ pub fn playback_progress_value(current: usize, total: usize) -> Option<i32> {
 /// Port of `PlaybackForm.UpdatePlayCount` / `lblPlayCount`:
 /// `(PlaybackCount + 1)` plus `" of N"` when `NumberOfPlaybacks > 1`.
 /// `playback_count` is the engine's 0-based `PlaybackCount`.
+/// Test-only: mirrors xplat's `UpdatePlayCount`, which does NOT exist
+/// in the reference original — the faithful path is
+/// [`iteration_count_text`] (the label update is inline in C#
+/// `ProcessCommandChain`).
+#[cfg(test)]
 pub fn play_count_text(playback_count: i64, number_of_playbacks: i32) -> String {
     let mut text = (playback_count + 1).to_string();
     if number_of_playbacks > 1 {
@@ -460,10 +465,6 @@ pub fn record_button_tips(settings: &Settings) -> (String, String) {
 /// without a `PlaybackEngine`.
 #[derive(Debug, Clone)]
 pub struct StripEnv {
-    /// `Settings.NumberOfPlaybacks` (0 = infinite, >1 appends " of N").
-    pub number_of_playbacks: i32,
-    /// `PlaybackEngine.playback_count()` — 0-based iteration counter.
-    pub playback_count: i64,
     /// `PlaybackEngine.is_paused()`.
     pub is_paused: bool,
     /// `PlaybackEngine.is_stopped()`.
@@ -474,10 +475,8 @@ pub struct StripEnv {
 
 impl StripEnv {
     /// Snapshot for tests / one-shot updates.
-    pub fn new(number_of_playbacks: i32) -> Self {
+    pub fn new() -> Self {
         Self {
-            number_of_playbacks,
-            playback_count: 0,
             is_paused: false,
             is_stopped: false,
             hide_play_wnd: false,
@@ -1435,17 +1434,18 @@ fn record_chrome_owner<T: slint::ComponentHandle + 'static>(weak: &slint::Weak<T
     let registered = DIALOG_CHROME_WINDOWS
         .lock()
         .map(|set| set.contains_key(&key))
-        .unwrap_or(false);
+        .unwrap_or_else(|e| e.into_inner().contains_key(&key));
     if !registered {
         return;
     }
     let probe_weak = weak.clone();
-    if let Ok(mut owners) = DIALOG_CHROME_OWNERS.lock() {
-        owners.insert(
+    DIALOG_CHROME_OWNERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
             key,
             Box::new(move || probe_weak.upgrade().is_some()) as Box<dyn Fn() -> bool + Send + Sync>,
         );
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1458,31 +1458,27 @@ fn register_chrome_window(
     // the invariant at the registration site.
     debug_assert!(objc2::MainThreadMarker::new().is_some());
     let key = objc2::rc::Retained::as_ptr(window) as usize;
-    if let Ok(mut set) = DIALOG_CHROME_WINDOWS.lock() {
-        // Retain the window: while the entry lives its address can't be
-        // recycled by AppKit for an unrelated window. The entry is
-        // removed on NSWindowWillClose below so the retained window
-        // (and its view tree) doesn't leak for the process lifetime.
-        //
-        // `hide()` maps to `orderOut`, which does NOT post
-        // NSWindowWillClose — a closed-but-never-`close`d dialog would
-        // keep its entry (and retained window) forever. Sweep entries
-        // that are BOTH invisible and owner-dead: a live dialog
-        // temporarily hidden by a capture picker (`parent.Hide()`)
-        // must keep its entry or it loses caption drag on restore.
-        // Entries with no probe are kept (can't prove they're dead).
-        let owners = DIALOG_CHROME_OWNERS.lock().ok();
-        set.retain(|k, e| {
-            e.0.isVisible()
-                || owners
-                    .as_ref()
-                    .and_then(|o| o.get(k))
-                    .map(|alive| alive())
-                    .unwrap_or(true)
-        });
-        drop(owners);
-        set.insert(key, ChromeWindowEntry(window.clone(), chrome));
-    }
+    let mut set = DIALOG_CHROME_WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Retain the window: while the entry lives its address can't be
+    // recycled by AppKit for an unrelated window. The entry is
+    // removed on NSWindowWillClose below so the retained window
+    // (and its view tree) doesn't leak for the process lifetime.
+    //
+    // `hide()` maps to `orderOut`, which does NOT post
+    // NSWindowWillClose — a closed-but-never-`close`d dialog would
+    // keep its entry (and retained window) forever. Sweep entries
+    // that are BOTH invisible and owner-dead: a live dialog
+    // temporarily hidden by a capture picker (`parent.Hide()`)
+    // must keep its entry or it loses caption drag on restore.
+    // Entries with no probe are kept (can't prove they're dead).
+    let owners = DIALOG_CHROME_OWNERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    set.retain(|k, e| e.0.isVisible() || owners.get(k).map(|alive| alive()).unwrap_or(true));
+    drop(owners);
+    set.insert(key, ChromeWindowEntry(window.clone(), chrome));
     // Drop the map entry when THIS window closes; afterwards the
     // entry's own retain was the last one, so AppKit deallocs normally.
     // The observer is registered unfiltered (the block form takes no
@@ -1505,12 +1501,14 @@ fn register_chrome_window(
             }
             // ObjC callback — a panic would unwind across the boundary.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if let Ok(mut set) = DIALOG_CHROME_WINDOWS.lock() {
-                    set.remove(&key);
-                }
-                if let Ok(mut owners) = DIALOG_CHROME_OWNERS.lock() {
-                    owners.remove(&key);
-                }
+                DIALOG_CHROME_WINDOWS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+                DIALOG_CHROME_OWNERS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
             }));
         },
     );
@@ -2161,7 +2159,7 @@ mod tests {
         let mut st = PlaybackStripState::default();
         let env = StripEnv {
             is_stopped: true,
-            ..StripEnv::new(1)
+            ..StripEnv::new()
         };
         st.apply_event(&PlaybackEvent::Finished { last_cmd_played: 0 }, &env);
         assert_eq!(st.pause_text, PauseButtonText::Play);
@@ -2171,7 +2169,7 @@ mod tests {
             &PlaybackEvent::StatusChanged("Paused.".into()),
             &StripEnv {
                 is_paused: true,
-                ..StripEnv::new(1)
+                ..StripEnv::new()
             },
         );
         assert_eq!(st.pause_text, PauseButtonText::Play);
@@ -2185,7 +2183,7 @@ mod tests {
             &PlaybackEvent::StatusChanged("Paused.".into()),
             &StripEnv {
                 is_paused: true,
-                ..StripEnv::new(1)
+                ..StripEnv::new()
             },
         );
         assert_eq!(st.pause_text, PauseButtonText::Resume);
@@ -2204,13 +2202,13 @@ mod tests {
             &PlaybackEvent::StatusChanged("Paused.".into()),
             &StripEnv {
                 is_paused: true,
-                ..StripEnv::new(1)
+                ..StripEnv::new()
             },
         );
         assert_eq!(st.pause_text, PauseButtonText::Resume);
         st.apply_event(
             &PlaybackEvent::Finished { last_cmd_played: 0 },
-            &StripEnv::new(1),
+            &StripEnv::new(),
         );
         assert_eq!(st.pause_text, PauseButtonText::Resume);
         assert_eq!(playback_pause_tip(st.pause_text, &s), "Resume(Ctrl+P)");
@@ -2218,7 +2216,7 @@ mod tests {
         // StartPlayback — no Replace runs, text stays "Resume".
         st.apply_event(
             &PlaybackEvent::StatusChanged("Playing...".into()),
-            &StripEnv::new(1),
+            &StripEnv::new(),
         );
         assert_eq!(st.pause_text, PauseButtonText::Resume);
         // A real ResumePlayback DOES flip it back to "Pause".
@@ -2226,12 +2224,12 @@ mod tests {
             &PlaybackEvent::StatusChanged("Paused.".into()),
             &StripEnv {
                 is_paused: true,
-                ..StripEnv::new(1)
+                ..StripEnv::new()
             },
         );
         st.apply_event(
             &PlaybackEvent::StatusChanged("Playing...".into()),
-            &StripEnv::new(1),
+            &StripEnv::new(),
         );
         assert_eq!(st.pause_text, PauseButtonText::Pause);
     }
@@ -2282,7 +2280,7 @@ mod tests {
     #[test]
     fn apply_progress_and_iteration_events() {
         let mut st = PlaybackStripState::default();
-        let env = StripEnv::new(3);
+        let env = StripEnv::new();
         st.apply_event(
             &PlaybackEvent::ProgressChanged {
                 current: 1,
@@ -2303,7 +2301,7 @@ mod tests {
             &PlaybackEvent::StatusChanged("Paused. Ctrl+P to resume, Ctrl+Q to abort".into()),
             &StripEnv {
                 is_paused: true,
-                ..StripEnv::new(3)
+                ..StripEnv::new()
             },
         );
         assert_eq!(st.status_text, "Paused. Ctrl+P to resume, Ctrl+Q to abort");
@@ -2314,7 +2312,7 @@ mod tests {
         // Resume clears the icon state again (C# Image = _pauseImg).
         st.apply_event(
             &PlaybackEvent::StatusChanged("Playing... Ctrl+Q to abort, Ctrl+P to pause".into()),
-            &StripEnv::new(3),
+            &StripEnv::new(),
         );
         assert!(!st.paused && !st.finished);
         assert_eq!(st.pause_text, PauseButtonText::Pause);
@@ -2325,10 +2323,8 @@ mod tests {
         let mut st = PlaybackStripState::default();
         st.notify_started("Playing...", false);
         let env = StripEnv {
-            playback_count: 2,
-            number_of_playbacks: 5,
             is_stopped: true,
-            ..StripEnv::new(5)
+            ..StripEnv::new()
         };
         st.apply_event(&PlaybackEvent::Finished { last_cmd_played: 7 }, &env);
         assert_eq!(st.status_text, "Stopped.");

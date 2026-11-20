@@ -1330,10 +1330,10 @@ impl AppState {
         self.collection.insert_at(at, command.clone());
         self.dirty = true;
 
-        let kind = command
-            .lock()
-            .ok()
-            .and_then(|c| dialog_kind_for_name(c.command_name()));
+        let kind = {
+            let c = command.lock().unwrap_or_else(|e| e.into_inner());
+            dialog_kind_for_name(c.command_name())
+        };
         match kind {
             // Non-editable (or PropertyGrid-fallback): C# treats the
             // immediate `cmd` return as OK — select + undo-log now.
@@ -1394,10 +1394,10 @@ impl AppState {
         let Some(command) = self.collection.get(index).cloned() else {
             return MenuOutcome::Unhandled;
         };
-        let kind = command
-            .lock()
-            .ok()
-            .and_then(|c| dialog_kind_for_name(c.command_name()));
+        let kind = {
+            let c = command.lock().unwrap_or_else(|e| e.into_inner());
+            dialog_kind_for_name(c.command_name())
+        };
         match kind {
             None => {
                 // `CommandEdit.Show` returns the command unchanged for
@@ -2210,7 +2210,9 @@ impl AppState {
         if let Some(path) = self.file_path.clone() {
             return match self.save_file(&path) {
                 Ok(()) => MenuOutcome::Handled,
-                Err(e) => MenuOutcome::Notify(NotifyMsg::plain(e.to_string())),
+                // Match the save-as path's titled "Error" dialog rather
+                // than an untitled info popup.
+                Err(e) => MenuOutcome::Notify(NotifyMsg::boxed(e.to_string(), "Error", false)),
             };
         }
         if self.collection.is_empty() {
@@ -2251,10 +2253,12 @@ impl AppState {
         let newline = if cfg!(windows) { "\r\n" } else { "\n" };
         let mut text = String::new();
         for cmd in self.collection.commands() {
-            if let Ok(c) = cmd.lock() {
-                text.push_str(&c.to_line());
-                text.push_str(newline);
-            }
+            // Recover a poisoned command lock like the engine does —
+            // skipping it would silently drop the command from the
+            // saved `.mcr` (data loss).
+            let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
+            text.push_str(&c.to_line());
+            text.push_str(newline);
         }
         // C# `SaveAS` calls `InitFileSystemWatcher` BEFORE `SaveFile`
         // (MainForm.cs:1257-1258), and `SaveFile` wraps the write in

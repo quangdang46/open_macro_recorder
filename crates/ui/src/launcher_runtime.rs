@@ -706,8 +706,6 @@ impl LauncherRuntime {
     pub fn playback_env(&self) -> crate::strips::StripEnv {
         let s = self.inner.engine.settings();
         crate::strips::StripEnv {
-            number_of_playbacks: s.number_of_playbacks,
-            playback_count: self.inner.engine.playback_count(),
             is_paused: self.inner.engine.is_paused(),
             is_stopped: self.inner.engine.is_stopped(),
             hide_play_wnd: s.hide_play_wnd,

@@ -241,8 +241,9 @@ fn chrome_monitor_event(
     // 32pt; its rightmost 46pt is the close button.
     let chrome = crate::strips::DIALOG_CHROME_WINDOWS
         .lock()
-        .ok()
-        .and_then(|m| m.get(&win_ptr).map(|e| e.1));
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&win_ptr)
+        .map(|e| e.1);
     let Some(chrome) = chrome else {
         return pass();
     };

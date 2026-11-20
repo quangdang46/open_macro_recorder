@@ -157,7 +157,9 @@ const MODIFIER_VK_MIN: i32 = 160;
 const MODIFIER_VK_MAX: i32 = 165;
 
 fn keyboard_info(cmd: &SharedCommand) -> Option<(i32, KeyboardEventType)> {
-    cmd.lock().ok()?.keyboard_key_info()
+    cmd.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keyboard_key_info()
 }
 
 fn is_mouse_click_code(code: MouseEventCodes, swapped: bool) -> bool {
@@ -791,7 +793,11 @@ impl InputRecorder for Recorder {
             && self
                 .commands
                 .last()
-                .map(|c| c.lock().map(|k| k.is_delay_command()).unwrap_or(false))
+                .map(|c| {
+                    c.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_delay_command()
+                })
                 .unwrap_or(false)
         {
             self.commands.pop();

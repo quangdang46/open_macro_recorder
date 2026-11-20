@@ -468,9 +468,11 @@ export component CommandList inherits Rectangle {
                             // over other chrome — check list-local coords.
                             let cy = i * root.row-h + row-ta.mouse-y;
                             let ly = root.header-h + cy + flick.content-y;
+                            // The header is a separate HWND in C# —
+                            // DragDrop can't fire above `header-h`.
                             if (row-ta.mouse-x >= 0px
                                 && row-ta.mouse-x <= root.width
-                                && ly >= 0px && ly <= root.height) {
+                                && ly >= root.header-h && ly <= root.height) {
                                 root.drag-drop(root.drop-row, root.drop-after);
                                 // A completed drag-drop is still a click
                                 // on the list — WinForms focuses it.

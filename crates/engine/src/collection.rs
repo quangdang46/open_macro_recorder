@@ -193,9 +193,13 @@ impl MacroCommandsCollection {
     fn add_inner(&mut self, command: SharedCommand, depth: usize, import_stack: &mut Vec<String>) {
         let label_name = command
             .lock()
-            .ok()
-            .and_then(|c| c.label_name().map(str::to_string));
-        let play_macro_path = command.lock().ok().and_then(|c| c.play_macro_path());
+            .unwrap_or_else(|e| e.into_inner())
+            .label_name()
+            .map(str::to_string);
+        let play_macro_path = command
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .play_macro_path();
 
         if let Some(name) = label_name {
             // C# `LabelCommands.Add` throws ArgumentException on a duplicate
@@ -253,9 +257,9 @@ impl MacroCommandsCollection {
                     // suffix (and a LABEL/GOTO pair can end up with
                     // DIFFERENT suffixes — an original quirk we keep).
                     let suffix = format!("#ext{}", self.nested_play_macro_counter);
-                    if let Ok(mut c) = item.lock() {
-                        c.apply_import_suffix(&suffix);
-                    }
+                    item.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .apply_import_suffix(&suffix);
                     self.add_inner(item, depth + 1, import_stack);
                     self.imported_commands_counter += 1;
                 }
@@ -411,10 +415,11 @@ impl MacroCommandsCollection {
     pub fn to_lines(&self) -> String {
         let mut out = String::new();
         for cmd in &self.commands {
-            if let Ok(c) = cmd.lock() {
-                out.push_str(&c.to_line());
-                out.push('\n');
-            }
+            // Recover a poisoned lock like the playback engine —
+            // skipping would silently drop the command from output.
+            let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
+            out.push_str(&c.to_line());
+            out.push('\n');
         }
         out
     }

@@ -1040,7 +1040,10 @@ impl Inner {
         // `start_playback`'s `is_recording` check (C# never arms the
         // record hotkey during playback: `Replay` unregisters ALL
         // hotkeys, so this is unreachable there).
-        if self.engine().is_some_and(|e| !e.is_stopped()) {
+        if self
+            .engine()
+            .is_some_and(|e| !e.is_stopped() || e.worker_alive())
+        {
             return RecordStartOutcome::Failed;
         }
         // `InsertAtCursor` without a cursor index collapses to Replace in
@@ -1642,8 +1645,6 @@ impl Inner {
     fn on_playback_event(&self, engine: &PlaybackEngine, event: PlaybackEvent, generation: u64) {
         let settings = engine.settings();
         let env = StripEnv {
-            number_of_playbacks: settings.number_of_playbacks,
-            playback_count: engine.playback_count(),
             is_paused: engine.is_paused(),
             is_stopped: engine.is_stopped(),
             hide_play_wnd: settings.hide_play_wnd,
