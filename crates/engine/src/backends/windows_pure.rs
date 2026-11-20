@@ -27,6 +27,7 @@ pub const KEYBD_EVENT_FLAG_UNICODE: u32 = 0x0004;
 
 /// KBDLLHOOKSTRUCT.flags bits.
 pub const LLKHF_UP: u32 = 0x80;
+#[allow(dead_code)]
 pub const LLKHF_INJECTED: u32 = 0x10;
 
 /// RegisterHotKey ids must fit in 0x0000..=0xBFFF.

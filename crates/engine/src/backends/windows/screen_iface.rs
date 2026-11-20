@@ -90,6 +90,7 @@ pub fn normalize_rect(rect: Rect) -> Rect {
 /// cursor-derived rects without worrying about off-screen edges. Unlike the
 /// C# (which relies on `BitBlt` clipping), an empty intersection returns
 /// `None` here so the caller skips the capture entirely.
+#[allow(dead_code)]
 pub fn clamp_rect_to_screen(rect: Rect, screen: Rect) -> Option<Rect> {
     let r = Rect::new(
         rect.left.max(screen.left),

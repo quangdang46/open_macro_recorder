@@ -570,11 +570,20 @@ impl MacroCommand for MouseCommand {
         if !self.use_current_position_ignore_xy {
             let (mut x, mut y) = (self.mouse_x, self.mouse_y);
             if self.randomize_coordinates_by != 0 {
-                // C# `r.Next(n*2) - n` -> uniform in [-n, n-1].
+                // C# `r.Next(n*2) - n` -> uniform in [-n, n-1]; the adds
+                // are unchecked, so extremes wrap. `n == i32::MIN` makes
+                // `n*2` wrap to 0 -> `Next(0)` returns 0 and `0 - n`
+                // wraps to `i32::MIN` — replicate that instead of
+                // panicking on the negation/range.
                 let n = self.randomize_coordinates_by;
-                let mut rng = rand::rng();
-                x += rng.random_range(-n..n);
-                y += rng.random_range(-n..n);
+                if n == i32::MIN {
+                    x = x.wrapping_add(i32::MIN);
+                    y = y.wrapping_add(i32::MIN);
+                } else {
+                    let mut rng = rand::rng();
+                    x = x.wrapping_add(rng.random_range(-n..n));
+                    y = y.wrapping_add(rng.random_range(-n..n));
+                }
             }
             match self.coordinates_mode {
                 CoordinatesMode::RelativeToForegroundWnd => {
