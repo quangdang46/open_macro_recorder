@@ -381,19 +381,21 @@ fn main_inner() -> ExitCode {
 
     // `Program.Main`: named mutex -> SingleInstanceGuard. A second
     // instance forwards the file/flags (C# `LastOpenFile` + `WM_SHOWME`
-    // broadcast equivalent) and exits 0.
+    // broadcast equivalent) and exits 0. The request is built once here
+    // so BOTH failure paths forward the same payload — the Io fallback
+    // below must not drop the path/flags the user passed.
+    // C# `LastOpenFile` = raw `CmdArgsList[1]` — NOT the quote-stripped
+    // `file` (that strip is first-instance `LoadFile`-only); `ShowMe`
+    // opens it verbatim.
+    let request = eng::ShowMeRequest {
+        path: cli.forwarded_file_arg().map(str::to_string),
+        autoplay: cli.autoplay_flag,
+        autoclose: cli.autoclose_flag,
+        scheduler: cli.scheduler_flag,
+    };
     let guard = match eng::SingleInstanceGuard::try_acquire(eng::InstanceKind::Recorder) {
         Ok(g) => Some(g),
         Err(eng::AcquireError::AlreadyRunning) => {
-            let request = eng::ShowMeRequest {
-                // C# `LastOpenFile` = raw `CmdArgsList[1]` — NOT the
-                // quote-stripped `file` (that strip is first-instance
-                // `LoadFile`-only); `ShowMe` opens it verbatim.
-                path: cli.forwarded_file_arg().map(str::to_string),
-                autoplay: cli.autoplay_flag,
-                autoclose: cli.autoclose_flag,
-                scheduler: cli.scheduler_flag,
-            };
             if let Err(e) = eng::forward_to_instance(eng::InstanceKind::Recorder, &request) {
                 eprintln!("openrecorder: cannot reach the running instance: {e}");
             }
@@ -405,9 +407,7 @@ fn main_inner() -> ExitCode {
             // Try forwarding like a second instance; only when no
             // server answers do we run unguarded (degraded mode).
             eprintln!("openrecorder: instance lock unavailable ({e}); trying forward");
-            if eng::forward_to_instance(eng::InstanceKind::Recorder, &eng::ShowMeRequest::default())
-                .is_ok()
-            {
+            if eng::forward_to_instance(eng::InstanceKind::Recorder, &request).is_ok() {
                 return ExitCode::SUCCESS;
             }
             None
@@ -2012,6 +2012,12 @@ fn refresh_window(window: &ui::MainWindow, state: &AppState, rows_sync: &RefCell
 /// TopMost/foreground, then `OpenFile(LastOpenFile)`. It does NOT call
 /// `Show()` — a window hidden by playback/recording stays hidden — and
 /// it ignores the second instance's `/sched` flag entirely.
+///
+/// The "pulse" is the non-activating `pulse_topmost` TopMost flicker,
+/// not `foreground_window`: the reference C# `ShowMe` only sets
+/// `WindowState = Normal` and toggles `TopMost` — no
+/// `SetForegroundWindow`/`Activate` — the same weaker pulse the
+/// launcher's `ShowMe` already uses.
 fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWindow) {
     let w = window.window();
     // winit doesn't report miniaturize on macOS — combine with the
@@ -2020,12 +2026,12 @@ fn handle_show_me(req: eng::ShowMeRequest, ctx: &ShellCtx, window: &ui::MainWind
         w.set_minimized(false);
     }
     // C# `ShowMe` has no `Show()` — a window hidden by playback/
-    // recording stays hidden. On macOS `foreground_appkit`'s
-    // `makeKeyAndOrderFront` would order an ordered-out NSWindow back
-    // to front, so skip the whole pulse while hidden (the TopMost
+    // recording stays hidden. On macOS `pulse_topmost_appkit`'s
+    // `deminiaturize:`/`setLevel:` would order an ordered-out NSWindow
+    // back to front, so skip the whole pulse while hidden (the TopMost
     // flicker is invisible on a hidden window anyway).
     if ctx.recorder.main_window_visible() {
-        ui::strips::foreground_window(w);
+        ui::strips::pulse_topmost(w);
     }
     if let Some(path) = req.path {
         // `OpenFile(filepath)`: the same dirty "Changes are not saved!"

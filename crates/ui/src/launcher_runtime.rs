@@ -84,6 +84,12 @@ struct Inner {
     playing: AtomicBool,
     /// Entry index currently playing (-1 = none) — UI status tint.
     playing_index: AtomicI32,
+    /// Index of the last `replay()` — `playback_finished` clears
+    /// `playing_index`, but the strip's Play-again (`pause_resume` on a
+    /// stopped engine -> `StartPlayback`) restarts the SAME loaded macro
+    /// and needs the row tint back (C# keeps one PlaybackForm whose
+    /// Play-again never loses the entry association).
+    last_replay_index: AtomicI32,
     /// Weak self-ref for hotkey/Finished callbacks (installed post-`Arc`).
     me: Mutex<Weak<Inner>>,
     /// Fatal-error sink — C# `Program.Main`'s catch shows `ExceptionForm`
@@ -341,6 +347,7 @@ impl LauncherRuntime {
             engine,
             playing: AtomicBool::new(false),
             playing_index: AtomicI32::new(-1),
+            last_replay_index: AtomicI32::new(-1),
             me: Mutex::new(Weak::new()),
             on_fatal: Mutex::new(None),
             on_show: Mutex::new(None),
@@ -564,7 +571,21 @@ impl LauncherRuntime {
 
     /// `tbtnPlayPause_Click` -> `PauseResumePlayback`.
     pub fn play_pause_toggle(&self) {
+        // C# `PauseResumePlayback` on a stopped engine calls
+        // `StartPlayback` — the strip's Play-again restarts the SAME
+        // loaded macro. `playback_finished` already cleared `playing`/
+        // `playing_index` at the end of the last run, so re-arm them or
+        // the strip hides mid-run and the row tint/play-count go stale
+        // while commands still execute.
+        let was_stopped = self.inner.engine.is_stopped();
         self.inner.engine.pause_resume();
+        if was_stopped && !self.inner.engine.is_stopped() {
+            self.inner.playing.store(true, Ordering::SeqCst);
+            self.inner.playing_index.store(
+                self.inner.last_replay_index.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+        }
     }
 
     /// `tbtnAbort_Click` / abort hotkey -> `StopPlayback`.
@@ -907,6 +928,7 @@ impl Inner {
             Ok(collection) => {
                 self.engine.load_collection(&collection);
                 self.playing_index.store(index as i32, Ordering::SeqCst);
+                self.last_replay_index.store(index as i32, Ordering::SeqCst);
                 self.engine.start();
                 true
             }
@@ -1089,7 +1111,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("launcher-rt-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mcr = dir.join("ok.mcr");
-        std::fs::write(&mcr, "Keyboard : A : KeyDown\n").unwrap();
+        // Leading DELAY keeps playback alive long enough for the
+        // `is_playing()` assert — a lone instant command can finish
+        // before it runs under parallel test load.
+        std::fs::write(&mcr, "DELAY : 500\nKeyboard : A : KeyDown\n").unwrap();
 
         let (rt, host) = runtime_with(vec![entry(0x58, 0, &mcr.to_string_lossy(), true)]);
         rt.register_all();
@@ -1167,7 +1192,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("launcher-ghost-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mcr = dir.join("ok.mcr");
-        std::fs::write(&mcr, "Keyboard : A : KeyDown\n").unwrap();
+        std::fs::write(&mcr, "DELAY : 500\nKeyboard : A : KeyDown\n").unwrap();
 
         let (rt, host) = runtime_with(vec![entry(0x58, 0, &mcr.to_string_lossy(), true)]);
         rt.register_all();
@@ -1177,7 +1202,7 @@ mod tests {
         assert!(host.calls_named("unregister_hotkey").is_empty());
         // The chord still fires and replays the removed macro.
         assert!(host.press_registered_hotkey(0x58));
-        assert!(rt.is_playing());
+        assert!(rt.is_playing()); // leading DELAY keeps it alive
         wait_until_stopped(&rt);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1300,5 +1325,88 @@ mod tests {
             recorder.shutdown();
         }
         launcher.shutdown();
+    }
+
+    /// `WAIT FOR USER` end-to-end through the launcher playback host:
+    /// the engine's `pause_play_wait_for_user` /
+    /// `resume_play_wait_for_user` must surface as
+    /// `UiRequest::PlaybackWaitUser { waiting }` pairs on
+    /// `drain_ui_requests` so the strip can show/hide its waiting state.
+    /// `wait_for_anything = 1` + timeout 0 waits forever until input —
+    /// `fire_input_watch` on the shared platform host releases it.
+    #[test]
+    fn wait_for_user_queues_playback_wait_user_requests() {
+        let dir = std::env::temp_dir().join(format!("launcher-wfu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("wfu.mcr");
+        std::fs::write(&mcr, "WAIT FOR USER : 88 : 3 : 1 : 0\n").unwrap();
+
+        // Same wiring as `LauncherRuntime::new`: the playback host's
+        // `Weak<Inner>` back-reference is filled after `with_hosts`
+        // returns (the engine is built before `Inner` exists).
+        let mut platform = MockHost::new();
+        platform.hotkey_registration_ok = true;
+        platform.watch_supported = true; // WAIT FOR USER's any-input watch
+        let host = Arc::new(platform);
+        let link = Arc::new(PlaybackLink::default());
+        let playback = Box::new(LauncherPlaybackHost {
+            link: Arc::clone(&link),
+        });
+        let runtime = LauncherRuntime::with_hosts(
+            LauncherStore {
+                entries: vec![entry(0x58, 0, &mcr.to_string_lossy(), true)],
+                start_minimized: true,
+            },
+            host.clone(),
+            playback,
+            Settings::default(),
+        );
+        *link.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(runtime.inner.weak());
+
+        assert!(runtime.replay_index(0));
+        assert!(runtime.is_playing());
+
+        // Drain until the wait begins; keep firing the input watch so an
+        // early fire can't be lost before `watch_any_input` registers.
+        let mut waits = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            for r in runtime.drain_ui_requests() {
+                if let UiRequest::PlaybackWaitUser { waiting } = r {
+                    waits.push(waiting);
+                }
+            }
+            if waits.contains(&true) {
+                break;
+            }
+            host.fire_input_watch();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            waits,
+            vec![true],
+            "PlaybackWaitUser{{waiting:true}} never queued"
+        );
+
+        // Release the wait; `resume_play_wait_for_user` must queue
+        // `{ waiting: false }` and playback must run to Finished.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !waits.contains(&false) {
+            host.fire_input_watch();
+            for r in runtime.drain_ui_requests() {
+                if let UiRequest::PlaybackWaitUser { waiting } = r {
+                    waits.push(waiting);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            waits,
+            vec![true, false],
+            "PlaybackWaitUser{{waiting:false}} never queued"
+        );
+        wait_until_stopped(&runtime);
+        assert!(!runtime.is_playing());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4189,7 +4189,6 @@ dependencies = [
 name = "openrecorder-spike"
 version = "0.1.0"
 dependencies = [
- "enigo",
  "global-hotkey",
  "rdev",
  "slint",

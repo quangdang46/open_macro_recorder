@@ -165,6 +165,12 @@ impl LauncherStore {
                     Err(_) => true,
                 };
                 if shadowed {
+                    // `StartLauncherMinimized` lives in the same HKCU
+                    // key — seed it too so a first run picks up the
+                    // original's minimized setting even when no
+                    // `Hotkey{n}*` values exist to import.
+                    let minimized =
+                        openrecorder_engine::settings_store::import_windows_launcher_minimized();
                     if let Some(rows) =
                         openrecorder_engine::settings_store::import_windows_launcher_hotkeys()
                     {
@@ -179,8 +185,15 @@ impl LauncherStore {
                                     ..HotkeyEntry::default()
                                 })
                                 .collect(),
+                            start_minimized: minimized.unwrap_or_else(default_start_minimized),
                             ..LauncherStore::default()
                         };
+                        let _ = store.save_to(&path);
+                        return store;
+                    }
+                    if let Some(minimized) = minimized {
+                        let mut store = Self::load_from(&path);
+                        store.start_minimized = minimized;
                         let _ = store.save_to(&path);
                         return store;
                     }
@@ -214,6 +227,12 @@ impl LauncherStore {
                         .iter()
                         .map(|e| (e.vk, e.modifier, e.path.clone(), e.enabled))
                         .collect::<Vec<_>>(),
+                );
+                // Same HKCU key also carries `StartLauncherMinimized` —
+                // the original writes it on settings confirm; we persist
+                // on every save like the hotkeys (no-op off Windows).
+                openrecorder_engine::settings_store::export_windows_launcher_minimized(
+                    self.start_minimized,
                 );
                 Ok(())
             }

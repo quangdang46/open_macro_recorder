@@ -523,6 +523,43 @@ pub fn export_windows_launcher_hotkeys(rows: &[LauncherHotkeyRow]) {
 #[cfg(not(windows))]
 pub fn export_windows_launcher_hotkeys(_rows: &[LauncherHotkeyRow]) {}
 
+/// Launcher `Settings` static ctor (reference
+/// `MacroLauncher/MacroRecorder/Settings.cs`): `_startMinimized =
+/// Convert.ToBoolean(GetValue("StartLauncherMinimized", true))` —
+/// REG_DWORD 0/1 like every other C# bool value, default **true**.
+/// `None` off Windows or when the subkey is absent; a present key with
+/// no value yields `Some(true)` (the `GetValue` default).
+#[cfg(windows)]
+pub fn import_windows_launcher_minimized() -> Option<bool> {
+    let key = registry_key()?;
+    Some(reg_bool(&key, "StartLauncherMinimized", true))
+}
+
+#[cfg(not(windows))]
+pub fn import_windows_launcher_minimized() -> Option<bool> {
+    None
+}
+
+/// `Settings.StartMinimized` setter — `SetValue("StartLauncherMinimized",
+/// value)` writes a C# bool as REG_DWORD 0/1, same as the other bool
+/// values in this store. No-op off Windows or when the key can't be
+/// created (the C# `CreateSubKey`+`SetValue` errors propagate; our
+/// callers already log-and-continue like `export_windows_launcher_hotkeys`).
+#[cfg(windows)]
+pub fn export_windows_launcher_minimized(minimized: bool) {
+    let Ok((key, _)) =
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(REGISTRY_SUBKEY)
+    else {
+        return;
+    };
+    // C# `SetValue(name, bool)` infers REG_DWORD; `as u32` keeps the
+    // 0/1 bits identical to the `Hotkey{n}enabled` export above.
+    let _ = key.set_value("StartLauncherMinimized", &(minimized as u32));
+}
+
+#[cfg(not(windows))]
+pub fn export_windows_launcher_minimized(_minimized: bool) {}
+
 /// `LicenseChecker` ctor: `GetValue("Email", "")` / `GetValue("Code", "")`
 /// under the same `HKCU\Software\OpenMacroRecorder\Macro Recorder` key.
 #[cfg(windows)]
@@ -762,6 +799,24 @@ mod tests {
             let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{} mode {:o}", p.display(), mode);
         }
+    }
+
+    /// The `StartLauncherMinimized` registry round-trip can't touch HKCU
+    /// in tests, so this asserts the cross-platform stub contract only:
+    /// off Windows import is `None` (callers keep the JSON/default
+    /// `start_minimized`) and export is a no-op that never fails.
+    /// Windows-runtime verification needs a real HKCU key.
+    #[test]
+    fn launcher_minimized_import_export_stub_contract() {
+        #[cfg(not(windows))]
+        {
+            assert_eq!(import_windows_launcher_minimized(), None);
+            export_windows_launcher_minimized(false);
+            export_windows_launcher_minimized(true);
+        }
+        // On Windows the functions exist with the same signatures; the
+        // registry path itself is verified manually (HKCU writes are
+        // process-global and unsafe to scribble on in unit tests).
     }
 
     /// `write_json_atomic` uses `create_new` on a unique tmp sibling —

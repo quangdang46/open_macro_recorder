@@ -1,10 +1,9 @@
 fn main() {
     println!("cargo:rerun-if-changed=src/hotkey_control.slint");
-    println!("cargo:rerun-if-changed=src/demo.slint");
     println!("cargo:rerun-if-changed=ui/main_window.slint");
     println!("cargo:rerun-if-changed=ui/menu_strip.slint");
-    println!("cargo:rerun-if-changed=ui/misc_widgets.slint");
-    println!("cargo:rerun-if-changed=ui/win_datetime_picker.slint");
+    println!("cargo:rerun-if-changed=ui/dialogs/misc_widgets.slint");
+    println!("cargo:rerun-if-changed=ui/dialogs/win_datetime_picker.slint");
     println!("cargo:rerun-if-changed=ui/caption_button.slint");
     println!("cargo:rerun-if-changed=ui/menus.slint");
     println!("cargo:rerun-if-changed=ui/palette_rail.slint");
@@ -13,7 +12,6 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/playback_strip.slint");
     println!("cargo:rerun-if-changed=ui/record_strip.slint");
     slint_build::compile("src/hotkey_control.slint").unwrap();
-    slint_build::compile("src/demo.slint").unwrap();
     slint_build::compile("ui/menus.slint").unwrap();
     slint_build::compile("ui/palette_rail.slint").unwrap();
     // CommandList is also imported by main_window.slint (its CommandRow

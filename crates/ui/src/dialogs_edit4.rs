@@ -1471,7 +1471,7 @@ pub fn open_edit_goto(
     let mut draft = draft;
     draft.label_index = label_values
         .iter()
-        .position(|v| *v == draft.label_name)
+        .position(|v| v.eq_ignore_ascii_case(&draft.label_name))
         .map(|i| i as i32)
         .unwrap_or(-1);
     draft.apply_to_form(&form);
@@ -2137,7 +2137,7 @@ pub fn open_edit_ras(
     let mut draft = draft;
     draft.connection_index = values
         .iter()
-        .position(|v| *v == draft.connection_name)
+        .position(|v| v.eq_ignore_ascii_case(&draft.connection_name))
         .map(|i| i as i32)
         .unwrap_or(-1);
     draft.apply_to_form(&form);

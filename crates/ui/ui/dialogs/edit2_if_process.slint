@@ -26,6 +26,10 @@ export component EditIfProcessForm inherits EditDialogBase {
     // editable combo's Text persists (CB_RESETCONTENT keeps edit text).
     changed process-names => { processes-combo.current-index = -1; }
     in-out property <string> process-name-text;
+    /// Mirrors `cmbProcesses.SelectedIndex` — set by Rust to the item
+    /// index on a case-insensitive name match (C# `ComboBox.Text` selects
+    /// the matching item), else -1.
+    in-out property <int> process-name-index: -1;
     in-out property <bool> treat-as-regex: false;
 
     callback refresh-list();
@@ -66,6 +70,7 @@ export component EditIfProcessForm inherits EditDialogBase {
         external-popup: true;
         values: root.process-names;
         text <=> root.process-name-text;
+        current-index <=> root.process-name-index;
     }
 
     // btnRefresh "refresh" @417,141 75x23

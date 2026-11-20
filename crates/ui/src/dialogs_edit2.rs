@@ -865,10 +865,23 @@ impl MoveWndDraft {
         if probe.window_state != SLINT_STATE_NORMAL {
             return;
         }
-        self.x_text = probe.rect.left.to_string();
-        self.y_text = probe.rect.top.to_string();
-        self.width_text = probe.rect.width().to_string();
-        self.height_text = probe.rect.height().to_string();
+        // C# `LoadTextboxesFromRect` assigns numX, numY, numWidth,
+        // numHeight in order inside ONE try/catch: NumericUpDown.Value
+        // throws when the value is outside [Minimum=0, Maximum=10000]
+        // and the exception aborts the remaining writes. Mirror that
+        // partial-write-then-abort (a clamp would invent data the
+        // original drops).
+        for (slot, value) in [
+            (&mut self.x_text, probe.rect.left),
+            (&mut self.y_text, probe.rect.top),
+            (&mut self.width_text, probe.rect.width()),
+            (&mut self.height_text, probe.rect.height()),
+        ] {
+            if !(0..=MOVE_WND_COORD_MAX).contains(&value) {
+                break;
+            }
+            *slot = value.to_string();
+        }
     }
 
     pub fn from_form(form: &EditMoveWndForm) -> Self {
@@ -1552,7 +1565,16 @@ pub fn open_edit_close_window(
     let form = EditCloseWindowForm::new()?;
     form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_close_window_form(&form);
-    form.set_window_titles(string_model(window_titles_for_dialog(&**host)));
+    let titles = window_titles_for_dialog(&**host);
+    // C# `cmbWindows.Text = caption` selects the matching item — mirror
+    // `SelectedIndex` (WinForms text matching ignores case).
+    let idx = titles
+        .iter()
+        .position(|t| t.to_lowercase() == draft.window_title_text.to_lowercase())
+        .map(|i| i as i32)
+        .unwrap_or(-1);
+    form.set_window_titles(string_model(titles));
+    form.set_window_title_index(idx);
     {
         let weak = form.as_weak();
         let host = host.clone();
@@ -1566,6 +1588,9 @@ pub fn open_edit_close_window(
     }
     let _ = hooks;
     crate::dialog_shell::show_centered(&form)?;
+    // `EditCloseWindowForm_Load` sets no `ActiveControl` — WinForms
+    // focuses the first tab stop, `btnOk` (TabIndex 0).
+    form.invoke_focus_primary();
     Ok(Some(form))
 }
 
@@ -1582,7 +1607,15 @@ pub fn open_edit_switch_to_window(
     let form = EditSwitchToWindowForm::new()?;
     form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_switch_to_window_form(&form);
-    form.set_window_titles(string_model(window_titles_for_dialog(&**host)));
+    let titles = window_titles_for_dialog(&**host);
+    // Same `ComboBox.Text` -> `SelectedIndex` mirror as wait-for-window.
+    let idx = titles
+        .iter()
+        .position(|t| t.to_lowercase() == draft.window_title_text.to_lowercase())
+        .map(|i| i as i32)
+        .unwrap_or(-1);
+    form.set_window_titles(string_model(titles));
+    form.set_window_title_index(idx);
     {
         let weak = form.as_weak();
         let host = host.clone();
@@ -1614,7 +1647,15 @@ pub fn open_edit_if_window_exists(
     let form = EditIfWindowExistsForm::new()?;
     form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_if_window_exists_form(&form);
-    form.set_window_titles(string_model(window_titles_for_dialog(&**host)));
+    let titles = window_titles_for_dialog(&**host);
+    // Same `ComboBox.Text` -> `SelectedIndex` mirror as wait-for-window.
+    let idx = titles
+        .iter()
+        .position(|t| t.to_lowercase() == draft.window_title_text.to_lowercase())
+        .map(|i| i as i32)
+        .unwrap_or(-1);
+    form.set_window_titles(string_model(titles));
+    form.set_window_title_index(idx);
     {
         let weak = form.as_weak();
         let host = host.clone();
@@ -1646,7 +1687,15 @@ pub fn open_edit_if_wnd_in_focus(
     let form = EditIfWndInFocusForm::new()?;
     form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_if_wnd_in_focus_form(&form);
-    form.set_window_titles(string_model(window_titles_for_dialog(&**host)));
+    let titles = window_titles_for_dialog(&**host);
+    // Same `ComboBox.Text` -> `SelectedIndex` mirror as wait-for-window.
+    let idx = titles
+        .iter()
+        .position(|t| t.to_lowercase() == draft.window_title_text.to_lowercase())
+        .map(|i| i as i32)
+        .unwrap_or(-1);
+    form.set_window_titles(string_model(titles));
+    form.set_window_title_index(idx);
     {
         let weak = form.as_weak();
         let host = host.clone();
@@ -1697,7 +1746,15 @@ pub fn open_edit_move_wnd(
         .as_str()
         .into(),
     );
+    // `cmbWindows.Text` also selects the matching item — mirror
+    // `SelectedIndex` alongside the `matched` caption check above.
+    let idx = titles
+        .iter()
+        .position(|t| t.to_lowercase() == draft.window_title_text.to_lowercase())
+        .map(|i| i as i32)
+        .unwrap_or(-1);
     form.set_window_titles(string_model(titles));
+    form.set_window_title_index(idx);
     {
         let weak = form.as_weak();
         let host = host.clone();
@@ -1758,7 +1815,15 @@ pub fn open_edit_if_process(
     let form = EditIfProcessForm::new()?;
     form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
-    form.set_process_names(string_model(process_names_for_dialog(&**host)));
+    let names = process_names_for_dialog(&**host);
+    // Same `ComboBox.Text` -> `SelectedIndex` mirror as wait-process.
+    let idx = names
+        .iter()
+        .position(|t| t.to_lowercase() == draft.process_name_text.to_lowercase())
+        .map(|i| i as i32)
+        .unwrap_or(-1);
+    form.set_process_names(string_model(names));
+    form.set_process_name_index(idx);
     {
         let weak = form.as_weak();
         let host = host.clone();

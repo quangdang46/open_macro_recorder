@@ -585,7 +585,10 @@ fn repeat_random_small_upper_completes() {
     );
     engine.load_commands(vec![sc(repeat), key(65), sc(EndRepeatCommand), key(66)]);
     engine.start();
-    assert!(wait_for(|| engine.is_stopped() && !engine.worker_alive(), 5000));
+    assert!(wait_for(
+        || engine.is_stopped() && !engine.worker_alive(),
+        5000
+    ));
     // Count resolves to 0 or 1; both run the body exactly once (count 0
     // and count 1 both satisfy `iteration 1 > count - 1`... count=1 gives
     // threshold 0 -> 1 > 0 done; count=0 gives threshold -1 -> done).

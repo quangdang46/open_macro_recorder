@@ -1689,7 +1689,10 @@ mod tests {
         s.number_of_playbacks = 1;
         let f = fixture(s, vec![kb(65), kb(66), kb(67)]);
         f.engine.start();
-        assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
 
         assert_eq!(
             send_keys(&f.host),
@@ -1732,7 +1735,10 @@ mod tests {
             ],
         );
         f.engine.start();
-        assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
         assert_eq!(
             send_keys(&f.host),
             vec![
@@ -1751,7 +1757,10 @@ mod tests {
         repeat.repeat_count = 3;
         let f = fixture(settings(), vec![sc(repeat), kb(65), sc(EndRepeatCommand)]);
         f.engine.start();
-        assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
         assert_eq!(
             send_keys(&f.host),
             vec![
@@ -1784,7 +1793,10 @@ mod tests {
             ],
         );
         f.engine.start();
-        assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
         // Clipboard empty != "x" -> ELSE branch (66) then after ENDIF (67).
         assert_eq!(
             send_keys(&f.host),
@@ -1818,7 +1830,10 @@ mod tests {
         );
         f.host.set_clipboard("x");
         f.engine.start();
-        assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
         assert_eq!(
             send_keys(&f.host),
             vec![
@@ -1851,7 +1866,10 @@ mod tests {
         assert!(blocks.contains(&"block_input:false".to_string()));
 
         f.engine.resume();
-        assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
         assert_eq!(
             send_keys(&f.host),
             vec![
@@ -1945,7 +1963,10 @@ mod tests {
         let f = fixture(settings(), vec![sc(FindImageCommand::default()), kb(65)]);
         let start = std::time::Instant::now();
         f.engine.start();
-        assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
         assert!(start.elapsed() >= Duration::from_millis(280));
         assert_eq!(
             send_keys(&f.host),
@@ -1968,7 +1989,10 @@ mod tests {
         );
         let start = std::time::Instant::now();
         f.engine.start();
-        assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
         // Still 300ms — the delay applies to the first screen command
         // wherever it appears, not just at index 0.
         assert!(start.elapsed() >= Duration::from_millis(280));
@@ -2030,7 +2054,10 @@ mod tests {
         }
         let f = fixture(settings(), vec![sc(PanicCommand), kb(65)]);
         f.engine.start();
-        assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
         let messages = f.host.messages.lock().unwrap();
         assert!(messages
             .iter()
@@ -2074,7 +2101,10 @@ mod tests {
         // Worker exits at the next command boundary (after the delay).
         assert!(wait_for(|| !f.engine.worker_alive(), 5000));
         f.engine.resume();
-        assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 8000));
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            8000
+        ));
         assert_eq!(
             send_keys(&f.host),
             vec![
@@ -2176,7 +2206,10 @@ mod tests {
         s.number_of_playbacks = 2;
         let f = fixture(s, vec![kb(65)]);
         f.engine.start();
-        assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
         assert_eq!(f.engine.playback_count(), 2);
         assert_eq!(
             send_keys(&f.host),
@@ -2216,7 +2249,10 @@ mod tests {
         assert!(wait_for(|| !f.engine.worker_alive(), 5000));
         // Second press resumes (PauseResume -> Resume).
         assert!(f.host.press_hotkey(0x50));
-        assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 5000));
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            5000
+        ));
         assert_eq!(
             send_keys(&f.host),
             vec![
@@ -2258,7 +2294,10 @@ mod tests {
     fn pause_resume_hotkey_restarts_after_finish() {
         let f = fixture(settings(), vec![kb(65)]);
         f.engine.start();
-        assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
         assert_eq!(send_keys(&f.host).len(), 4); // keydown + 3 finish KeyUps
                                                  // PauseResume when IsStopped -> Start() again (C# behaviour).
                                                  // (The OS hotkey is unregistered at Finish, so invoke the same
@@ -2319,7 +2358,10 @@ mod tests {
         let ev2 = events.clone();
         engine.add_event_handler(move |e| ev2.lock().unwrap().push(e));
         engine.start();
-        assert!(wait_for(|| engine.is_stopped() && !engine.worker_alive(), 3000));
+        assert!(wait_for(
+            || engine.is_stopped() && !engine.worker_alive(),
+            3000
+        ));
         assert!(wait_for(|| !engine.worker_alive(), 3000));
         assert_eq!(finished_events(&events).len(), 1);
         // Playback stopped at the BREAKPOINT — last_cmd_played counts the

@@ -512,6 +512,32 @@ fn wait_until(mut cond: impl FnMut() -> bool, timeout_ms: u64) -> bool {
     cond()
 }
 
+/// JoinHandle wrapper for the driver threads: `Drop` always sets `done`
+/// and joins, so a panicking assert can't leak the spinner (the driver
+/// loops only exit once `done` flips — previously a panic between
+/// `spawn_*_driver` and `done.store(true)` left the thread running
+/// forever). `join()` consumes like `JoinHandle::join`; afterwards
+/// `Drop` is a no-op.
+struct Driver {
+    handle: Option<std::thread::JoinHandle<()>>,
+    done: Arc<AtomicBool>,
+}
+
+impl Driver {
+    fn join(mut self) -> std::thread::Result<()> {
+        self.handle.take().unwrap().join()
+    }
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Spawn a driver that keeps releasing WAIT FOR USER waits: fires the
 /// pending input watch and presses the fixture hotkeys (88=X, 65=A,
 /// 19=Pause, plus the edge-corpus vk codes 32=Space, 1=LButton,
@@ -519,10 +545,11 @@ fn wait_until(mut cond: impl FnMut() -> bool, timeout_ms: u64) -> bool {
 /// no-op, so one driver covers every wait shape. `tick` stays 0, so
 /// ONLY input — never a tick timeout — can release the waits (finite
 /// timeouts still elapse on their own only if a tick driver also runs).
-fn spawn_wait_driver(rig: &Rig, done: &Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+fn spawn_wait_driver(rig: &Rig, done: &Arc<AtomicBool>) -> Driver {
     let rig = rig.clone();
     let done = done.clone();
-    std::thread::spawn(move || {
+    let guard_done = done.clone();
+    let handle = std::thread::spawn(move || {
         while !done.load(Ordering::SeqCst) {
             for vk in [88, 65, 19, 32, 1, -5, 2147483647] {
                 rig.press_hotkey(vk);
@@ -530,20 +557,29 @@ fn spawn_wait_driver(rig: &Rig, done: &Arc<AtomicBool>) -> std::thread::JoinHand
             rig.fire_watch();
             std::thread::sleep(Duration::from_millis(20));
         }
-    })
+    });
+    Driver {
+        handle: Some(handle),
+        done: guard_done,
+    }
 }
 
 /// Spawn a driver advancing the mock `tick_count` at ~10x real time so
 /// tick-based WAIT FOR timeouts elapse quickly.
-fn spawn_tick_driver(rig: &Rig, done: &Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+fn spawn_tick_driver(rig: &Rig, done: &Arc<AtomicBool>) -> Driver {
     let rig = rig.clone();
     let done = done.clone();
-    std::thread::spawn(move || {
+    let guard_done = done.clone();
+    let handle = std::thread::spawn(move || {
         while !done.load(Ordering::SeqCst) {
             rig.advance_tick(100);
             std::thread::sleep(Duration::from_millis(10));
         }
-    })
+    });
+    Driver {
+        handle: Some(handle),
+        done: guard_done,
+    }
 }
 
 // ---------- recorded / verified samples ----------
@@ -1751,7 +1787,8 @@ fn vpn_shutdown_fixture_plays_to_completion() {
 // ---------- non-terminating / malformed ----------
 
 /// Fixtures that parse cleanly but can NEVER finish against the mock
-/// host's constant answers — documented here rather than played:
+/// host's constant answers — each has a `*_loops_until_stopped`
+/// contract test below pinning "worker stays alive, `stop()` ends it":
 /// - `22-wait-window-timeouts.mcr` / `22-wait-window-titles.mcr` /
 ///   `22-wait-window-process.mcr` / `23-wait-for-window-process-edge.mcr`:
 ///   each mixes timeout-0 `appear` and `disappear` waits on the same
@@ -1833,6 +1870,123 @@ fn delay_prefix_commands_fixture_loops_until_stopped() {
     assert!(
         wait_until(|| f.engine.worker_alive(), 3000),
         "wait-blocked playback should still run"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(finished_count(&f.events), 0);
+    f.engine.stop();
+    assert!(wait_finished(&f, 5000), "stop did not finish playback");
+    assert_eq!(finished_count(&f.events), 1);
+}
+
+/// `22-wait-window-timeouts.mcr` mixes timeout-0 `appear`/`disappear`
+/// waits on the same caption — `window_exists` = false satisfies every
+/// `disappear` instantly but no `appear` ever completes, so the first
+/// `WAIT FOR : Notepad : appear : 0 : 0` blocks forever (tick frozen at
+/// 0, timeout 0 = infinite). Only `stop()` ends it.
+#[test]
+fn wait_window_timeouts_fixture_loops_until_stopped() {
+    let f = play_fixture("22-wait-window-timeouts.mcr");
+    assert!(
+        wait_until(|| f.engine.worker_alive(), 3000),
+        "blocked WAIT FOR should still run"
+    );
+    // The leading COMMENT completes -> progress 1; the first WAIT FOR
+    // blocks before its own ProgressChanged.
+    assert!(
+        wait_until(|| progress_count(&f.events) >= 1, 3000),
+        "COMMENT should have progressed"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(finished_count(&f.events), 0);
+    f.engine.stop();
+    assert!(wait_finished(&f, 5000), "stop did not finish playback");
+    assert_eq!(finished_count(&f.events), 1);
+}
+
+/// `22-wait-window-titles.mcr`: caption/regex/`::`-escape variants —
+/// the `appear : 5000` waits can't elapse (tick frozen at 0) and the
+/// `appear : 0` waits are infinite, so playback parks inside a WAIT FOR
+/// forever. Only `stop()` ends it.
+#[test]
+fn wait_window_titles_fixture_loops_until_stopped() {
+    let f = play_fixture("22-wait-window-titles.mcr");
+    assert!(
+        wait_until(|| f.engine.worker_alive(), 3000),
+        "blocked WAIT FOR should still run"
+    );
+    assert!(
+        wait_until(|| progress_count(&f.events) >= 1, 3000),
+        "COMMENT should have progressed"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(finished_count(&f.events), 0);
+    f.engine.stop();
+    assert!(wait_finished(&f, 5000), "stop did not finish playback");
+    assert_eq!(finished_count(&f.events), 1);
+}
+
+/// `22-wait-window-process.mcr`: process-name matching variants — same
+/// contradiction as the window fixture (`process_exists` = false
+/// satisfies `disappear` waits but no `appear` ever completes).
+#[test]
+fn wait_window_process_fixture_loops_until_stopped() {
+    let f = play_fixture("22-wait-window-process.mcr");
+    assert!(
+        wait_until(|| f.engine.worker_alive(), 3000),
+        "blocked WAIT FOR PROCESS should still run"
+    );
+    assert!(
+        wait_until(|| progress_count(&f.events) >= 1, 3000),
+        "COMMENT should have progressed"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(finished_count(&f.events), 0);
+    f.engine.stop();
+    assert!(wait_finished(&f, 5000), "stop did not finish playback");
+    assert_eq!(finished_count(&f.events), 1);
+}
+
+/// `23-wait-for-window-process-edge.mcr`: mixed window/process edge
+/// fields — the leading `appear : 5000` waits only elapse via the tick
+/// driver; the timeout-0/abs'd-huge `appear` waits then block forever
+/// (`window_exists`/`process_exists` = false).
+#[test]
+fn wait_for_window_process_edge_fixture_loops_until_stopped() {
+    let f = play_fixture("23-wait-for-window-process-edge.mcr");
+    let done = Arc::new(AtomicBool::new(false));
+    let ticker = spawn_tick_driver(&f.rig, &done);
+    assert!(
+        wait_until(|| f.engine.worker_alive(), 3000),
+        "blocked WAIT FOR should still run"
+    );
+    assert!(
+        wait_until(|| progress_count(&f.events) >= 1, 10_000),
+        "finite-timeout waits should progress via the tick driver"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(finished_count(&f.events), 0);
+    f.engine.stop();
+    assert!(wait_finished(&f, 5000), "stop did not finish playback");
+    assert_eq!(finished_count(&f.events), 1);
+    done.store(true, Ordering::SeqCst);
+    ticker.join().unwrap();
+}
+
+/// `31-process-cmds-edge.mcr`: `WAIT FOR PROCESS : p : Appear` parses
+/// `Appear` != `appear` -> waits for DISAPPEAR, which `process_exists`
+/// = false satisfies instantly (progress 1); `p : appear : notanum`
+/// then waits for APPEAR forever. The `IF PROCESS EXISTS` tail is
+/// never reached.
+#[test]
+fn process_cmds_edge_fixture_loops_until_stopped() {
+    let f = play_fixture("31-process-cmds-edge.mcr");
+    assert!(
+        wait_until(|| f.engine.worker_alive(), 3000),
+        "blocked WAIT FOR PROCESS should still run"
+    );
+    assert!(
+        wait_until(|| progress_count(&f.events) >= 1, 3000),
+        "the instantly-satisfied disappear wait should progress"
     );
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(finished_count(&f.events), 0);

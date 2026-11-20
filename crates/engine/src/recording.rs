@@ -1517,4 +1517,128 @@ mod tests {
         rec.on_mouse_button_at(1, 2, MouseEventCodes::LeftButtonDown, 100, &host, &settings);
         assert_eq!(rec.command_count(), 0);
     }
+
+    // ---- macOS bookkeeping paths ----
+
+    /// C# `MacInputRecorder.OnEvent` keyUp arm: the empty-list/
+    /// `justResumed` skip CLEARS `_justResumed` (the Windows SysHook
+    /// path leaves it set until a real event lands — see
+    /// `repeated_keyups_stay_suppressed_until_next_keydown`). So only
+    /// the FIRST keyup after resume drops; the next one records.
+    #[test]
+    fn macos_key_event_clears_just_resumed_on_skipped_keyup() {
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        assert_eq!(rec.command_count(), 2); // delay + keydown
+        rec.pause();
+        host.tick_ms = 20;
+        rec.resume(&host);
+        assert!(rec.just_resumed);
+        // Skipped keyup: nothing recorded AND just_resumed cleared —
+        // the skipped event returns before `add_delay`, so the delay
+        // clock still measures from the resume tick (20).
+        host.tick_ms = 30;
+        rec.on_key_event_macos(0x42, KeyboardEventType::KeyUp, &host, &settings);
+        assert_eq!(rec.command_count(), 2);
+        assert!(!rec.just_resumed);
+        // Next keyup is no longer suppressed (list non-empty, flag
+        // clear): DELAY measured 40-20=20, then the keyup.
+        host.tick_ms = 40;
+        rec.on_key_event_macos(0x42, KeyboardEventType::KeyUp, &host, &settings);
+        assert_eq!(rec.command_count(), 4);
+        assert_eq!(rec.commands()[2].lock().unwrap().command_name(), "DELAY");
+        assert_eq!(rec.commands()[3].lock().unwrap().command_name(), "KEYBOARD");
+    }
+
+    /// `vk == 0` path (`on_macos_unmapped_key`): C# clears
+    /// `_justResumed` for keyDown/flagsChanged BEFORE the `vk == 0`
+    /// early return, and inside the keyUp skip arm — with NO command
+    /// and NO delay (the `AddDelay` sits after the return, so the delay
+    /// clock is untouched too).
+    #[test]
+    fn macos_unmapped_key_only_does_just_resumed_bookkeeping() {
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        host.tick_ms = 10;
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        rec.pause();
+        host.tick_ms = 20;
+        rec.resume(&host);
+        assert!(rec.just_resumed);
+        let before = rec.command_count();
+
+        // key_up = false (keyDown / flagsChanged): unconditional clear.
+        host.tick_ms = 30;
+        rec.on_macos_unmapped_key(false, &host, &settings);
+        assert!(!rec.just_resumed);
+        assert_eq!(rec.command_count(), before);
+
+        // No delay was recorded: the next real event measures its delta
+        // from the last RECORDED event (the resume tick, 20) — not from
+        // the unmapped key's tick (30). tick 50 -> DELAY 30.
+        host.tick_ms = 50;
+        rec.on_key_event_macos(0x42, KeyboardEventType::KeyDown, &host, &settings);
+        assert_eq!(rec.command_count(), before + 2);
+        assert_eq!(rec.commands()[before].lock().unwrap().describe()[1], "30");
+
+        // key_up = true: clears just_resumed when it is set (the
+        // `just_resumed || commands.is_empty()` arm) — still no command.
+        rec.pause();
+        host.tick_ms = 60;
+        rec.resume(&host);
+        assert!(rec.just_resumed);
+        host.tick_ms = 70;
+        rec.on_macos_unmapped_key(true, &host, &settings);
+        assert!(!rec.just_resumed);
+        assert_eq!(rec.command_count(), before + 2);
+
+        // The settings gate applies like every other feed.
+        settings.enable_keyboard_recording = false;
+        rec.pause();
+        host.tick_ms = 80;
+        rec.resume(&host);
+        assert!(rec.just_resumed);
+        host.tick_ms = 90;
+        rec.on_macos_unmapped_key(false, &host, &settings);
+        assert!(rec.just_resumed); // gated off -> bookkeeping untouched
+        assert_eq!(rec.command_count(), before + 2);
+    }
+
+    /// `flagsChanged` (case 12): `RecordModifier` runs UNCONDITIONALLY —
+    /// a modifier press/release is always recorded, even as the first
+    /// event after resume or while the list is still empty (the keyup
+    /// suppression only wraps the key-event arms).
+    #[test]
+    fn macos_modifier_event_records_even_when_just_resumed() {
+        let (mut rec, mut host, mut settings) = started_recorder(0);
+        rec.pause();
+        host.tick_ms = 10;
+        rec.resume(&host);
+        assert!(rec.just_resumed);
+        assert_eq!(rec.command_count(), 0);
+
+        // Modifier DOWN as the very first event after resume: recorded
+        // (delay + key), just_resumed cleared.
+        host.tick_ms = 20;
+        rec.on_macos_modifier_event(0xA0, true, &host, &settings); // LSHIFT
+        assert!(!rec.just_resumed);
+        assert_eq!(rec.command_count(), 2);
+        assert_eq!(key(&rec.commands()[1]), (0xA0, KeyboardEventType::KeyDown));
+
+        // Modifier UP right after another resume is NOT suppressed
+        // either — only key-event KeyUps get the skip.
+        rec.pause();
+        host.tick_ms = 30;
+        rec.resume(&host);
+        host.tick_ms = 40;
+        rec.on_macos_modifier_event(0xA0, false, &host, &settings);
+        assert_eq!(rec.command_count(), 4);
+        assert_eq!(key(&rec.commands()[3]), (0xA0, KeyboardEventType::KeyUp));
+
+        // `enable_keyboard_recording = false` gates it like the key paths.
+        settings.enable_keyboard_recording = false;
+        host.tick_ms = 50;
+        rec.on_macos_modifier_event(0xA1, true, &host, &settings);
+        assert_eq!(rec.command_count(), 4);
+    }
 }

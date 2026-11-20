@@ -188,8 +188,15 @@ export component CommandList inherits Rectangle {
                 root.pointer-down();
                 if (ev.button == PointerEventButton.left) {
                     // Clicking empty client area focuses the ListView
-                    // (WinForms gives it focus on any left-button down).
+                    // (WinForms gives it focus on any left-button down)
+                    // and — like WM_LBUTTONDOWN outside any item —
+                    // collapses the selection UNLESS Ctrl/Shift is held.
+                    // `selection-changed(-1)` is the empty-area sentinel:
+                    // Rust clears the selection and the focused item.
                     fs.focus();
+                    if (!ev.modifiers.control && !ev.modifiers.shift) {
+                        root.selection-changed(-1, false, false);
+                    }
                 } else if (ev.button == PointerEventButton.right) {
                     fs.focus();
                     root.context-menu-request(empty-ta.mouse-x,
@@ -362,9 +369,11 @@ export component CommandList inherits Rectangle {
                         root.press-changed-selection =
                             ev.modifiers.control || ev.modifiers.shift
                             || !row.selected;
+                        // WinForms ListView takes focus on ANY
+                        // button-down, not just selection-changing ones.
+                        fs.focus();
                         if (root.press-changed-selection) {
                             root.current-index = i;
-                            fs.focus();
                             root.selection-changed(i, ev.modifiers.control,
                                                    ev.modifiers.shift);
                         }
@@ -404,19 +413,36 @@ export component CommandList inherits Rectangle {
                             let vy = cy + flick.content-y;
                             // DragLeave equivalent: the pointer left the
                             // ListView (header included) — hide the mark.
+                            // x bound matches the drop check below:
+                            // the scrollbar zone is INSIDE the control
+                            // (root.width = list-w + scroll-w).
                             if (vy < -root.header-h || vy > root.view-h
                                 || row-ta.mouse-x < 0px
-                                || row-ta.mouse-x > root.list-w) {
+                                || row-ta.mouse-x > root.width) {
                                 root.drop-row = -1;
                             } else {
                                 let h = max(
                                     min(floor(cy / root.row-h),
                                         root.rows.length - 1), 0);
-                                root.drop-row = h;
-                                // DragOver midpoint rule: AppearsAfterItem
-                                // when point.Y > itemRect.Top + Height/2.
-                                root.drop-after =
-                                    cy - h * root.row-h > root.row-h / 2;
+                                // C# InsertionMark.NearestIndex returns
+                                // -1 when the nearest item is part of the
+                                // drag — the dragged rows are exactly the
+                                // selection (DoDragDrop(SelectedItems)).
+                                // The mark hides and the drop no-ops via
+                                // reorder_drag's Index == -1 path; like
+                                // C#, AppearsAfterItem keeps its stale
+                                // value so drop-after is NOT updated here.
+                                root.drop-row =
+                                    root.rows.length > 0
+                                    && root.rows[h].selected ? -1 : h;
+                                if (root.drop-row >= 0) {
+                                    // DragOver midpoint rule:
+                                    // AppearsAfterItem when
+                                    // point.Y > itemRect.Top + Height/2.
+                                    root.drop-after =
+                                        cy - h * root.row-h
+                                            > root.row-h / 2;
+                                }
                                 // Edge auto-scroll while dragging.
                                 if (vy < 24px) {
                                     flick.content-y =
@@ -454,11 +480,18 @@ export component CommandList inherits Rectangle {
                         } else {
                             root.current-index = i;
                             fs.focus();
-                            // Click on an already-selected row: no
-                            // selection-changed fired, but FocusedItem
-                            // still moved (insert-at-cursor target).
+                            // `press-changed-selection == false` means a
+                            // PLAIN press (no Ctrl/Shift) on an
+                            // already-selected row. On release without a
+                            // drag the ListView collapses the
+                            // multi-selection to the clicked row
+                            // (comctl32 button-up) — `selection-changed`
+                            // with no modifiers does exactly that and
+                            // also moves FocusedItem/anchor, so
+                            // `focus-changed` alone would leave the stale
+                            // multi-selection behind.
                             if (!root.press-changed-selection) {
-                                root.focus-changed(i);
+                                root.selection-changed(i, false, false);
                             }
                         }
                     } else if (ev.kind == PointerEventKind.cancel) {

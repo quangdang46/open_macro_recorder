@@ -825,16 +825,17 @@ export component MenuStrip inherits Rectangle {
 
 // ---- dropdown overlay ----------------------------------------------------
 
-/// Full-body overlay (below the 24px strip) shown while a dropdown is
+/// Full-body overlay (below the strip) shown while a dropdown is
 /// open. The first TouchArea is the click-catcher that dismisses the
 /// whole menu on any outside press; each `if` instantiates the open
 /// menu's `MenuDropPanel` anchored under its title.
 export component MenuDropOverlay inherits Rectangle {
-    // Covers body below the 24px menu strip — the strip itself stays
-    // interactive. `height: 100%` overflows the parent's bottom by the
-    // same amount; that region is outside the window and never
+    // Covers body below the strip — the strip itself stays interactive.
+    // Body y=0 is the custom caption top, so strip bottom = 32px caption
+    // + 24px strip = 56px. `height: 100%` overflows the parent's bottom
+    // by the same amount; that region is outside the window and never
     // receives events.
-    y: 24px;
+    y: 56px;
     height: 100%;
     width: 100%;
 

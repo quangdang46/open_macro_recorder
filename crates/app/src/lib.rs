@@ -87,9 +87,15 @@ pub fn extract_embedded_payload(bytes: &[u8]) -> Option<&[u8]> {
     while let Some(pos) = find_magic(&bytes[..search_from]) {
         let len_off = pos + PAYLOAD_MAGIC.len();
         if len_off + PAYLOAD_LEN_SIZE <= bytes.len() {
-            let payload_len =
-                u64::from_le_bytes(bytes[len_off..len_off + PAYLOAD_LEN_SIZE].try_into().ok()?)
-                    as usize;
+            // `usize::try_from` instead of `as usize`: on 32-bit targets
+            // an oversized u64 length must reject this occurrence
+            // rather than truncate and land on a bogus end.
+            let Ok(payload_len) = usize::try_from(u64::from_le_bytes(
+                bytes[len_off..len_off + PAYLOAD_LEN_SIZE].try_into().ok()?,
+            )) else {
+                search_from = pos;
+                continue;
+            };
             let start = len_off + PAYLOAD_LEN_SIZE;
             let lands_at = |end: usize| start.checked_add(payload_len) == Some(end);
             let exact = lands_at(bytes.len());
@@ -297,11 +303,10 @@ pub fn compile_commands(
     // bare `openrecorder-run` self-play that macro). The CLI checks
     // this too, but the UI `file.compile-exe` path reaches here
     // directly.
-    let same_runner = match (output.canonicalize(), runner_template.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => output == runner_template,
-    };
-    if same_runner {
+    // `paths_same` also normalizes `.`/`..` spellings, so a not-yet-
+    // existing `-o subdir/../openrecorder-run` can't slip past the
+    // canonicalize-only compare and overwrite the template.
+    if paths_same(output, runner_template) {
         bail!("output path is the runner template: {}", output.display());
     }
 
@@ -535,16 +540,54 @@ pub fn default_runner_template() -> Option<std::path::PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
+/// Absolute, lexically-normalized form of `path` for equality checks:
+/// `std::path::absolute` joins relative paths onto the cwd WITHOUT
+/// resolving `..`, so fold the components ourselves — `.` is dropped
+/// and `..` pops the preceding normal component. The result is stable
+/// even when the file does not exist yet (where `canonicalize` fails),
+/// so spellings like `./x`, `sub/../x` and `a/.././x` all collapse to
+/// the same `PathBuf`. Falls back to the raw path only if `absolute`
+/// itself errors (e.g. no cwd).
+fn normalized_absolute(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = std::path::PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                // `..` cancels the preceding normal component.
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                // `..` at a filesystem root is a no-op.
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                // Leading `..` on a still-relative fallback path: keep it.
+                _ => out.push(comp.as_os_str()),
+            },
+            _ => out.push(comp.as_os_str()),
+        }
+    }
+    out
+}
+
+/// "Same target" check for paths where either side may not exist yet:
+/// canonicalize when BOTH resolve (symlink-aware), otherwise compare
+/// cwd-absolute normalized spellings so `./`, `..` and subdirectory
+/// detours can't slip past a lexical `==` compare.
+pub fn paths_same(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => normalized_absolute(a) == normalized_absolute(b),
+    }
+}
+
 /// Guard for CLI use: reject obviously wrong invocations early.
 /// Canonicalizes when both paths exist so `./x.mcr` vs `x.mcr` (and
 /// symlinked spellings) can't slip past the lexical compare and get
 /// overwritten with exe bytes.
 pub fn ensure_output_differs(input: &Path, output: &Path) -> Result<()> {
-    let same = match (input.canonicalize(), output.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => input == output,
-    };
-    if same {
+    if paths_same(input, output) {
         bail!("input and output paths are identical: {}", input.display());
     }
     Ok(())
@@ -864,5 +907,73 @@ mod tests {
         // The payload does NOT reach EOF (the cert table follows), so
         // only the signed-PE path can accept it.
         assert_eq!(extract_embedded_payload(&exe), Some(&payload[..]));
+    }
+
+    #[test]
+    fn extract_rejects_oversized_payload_length() {
+        // u64::MAX length: on 64-bit it fits usize but `checked_add`
+        // must reject; on 32-bit `usize::try_from` rejects it outright.
+        // Either way the magic occurrence must not validate and no
+        // payload may be returned.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(b"runner");
+        bad.extend_from_slice(PAYLOAD_MAGIC);
+        bad.extend_from_slice(&u64::MAX.to_le_bytes());
+        bad.extend_from_slice(b"payload");
+        assert_eq!(extract_embedded_payload(&bad), None);
+    }
+
+    #[test]
+    fn paths_same_normalizes_dot_and_dotdot() {
+        let dir = std::env::temp_dir().join(format!("or_paths_test_{}", std::process::id()));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = dir.join("x.mcr");
+        std::fs::write(&file, b"x").unwrap();
+
+        // `./` spelling of an existing file.
+        let dot = dir.join(".").join("x.mcr");
+        assert!(paths_same(&file, &dot));
+        // `..` detour through the subdirectory.
+        let detour = sub.join("..").join("x.mcr");
+        assert!(paths_same(&file, &detour));
+        // Both sides nonexistent -> canonicalize fails, the normalized
+        // absolute fallback must still catch `./`/`..` spellings.
+        let ghost = dir.join("ghost.mcr");
+        assert!(paths_same(&ghost, &dir.join(".").join("ghost.mcr")));
+        assert!(paths_same(&ghost, &sub.join("..").join("ghost.mcr")));
+        // Relative spellings of the same target (cwd-joined + normalized).
+        assert!(paths_same(
+            Path::new("or_rel_test_tmp.mcr"),
+            Path::new("./or_rel_test_tmp.mcr")
+        ));
+        assert!(paths_same(
+            Path::new("./or_rel_test_tmp.mcr"),
+            Path::new("sub/../or_rel_test_tmp.mcr")
+        ));
+        // Distinct targets stay distinct.
+        assert!(!paths_same(&file, &dir.join("y.mcr")));
+        assert!(!paths_same(Path::new("a.mcr"), Path::new("b.mcr")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ensure_output_differs_catches_spelling_bypasses() {
+        let dir = std::env::temp_dir().join(format!("or_diff_test_{}", std::process::id()));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let input = dir.join("in.mcr");
+        std::fs::write(&input, b"x").unwrap();
+
+        // Existing input, nonexistent output spelled via `..` detour.
+        let out_detour = sub.join("..").join("in.mcr");
+        assert!(ensure_output_differs(&input, &out_detour).is_err());
+        // `./` spelling.
+        let out_dot = dir.join(".").join("in.mcr");
+        assert!(ensure_output_differs(&input, &out_dot).is_err());
+        // Genuinely different output is fine.
+        let out_ok = dir.join("out.exe");
+        assert!(ensure_output_differs(&input, &out_ok).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

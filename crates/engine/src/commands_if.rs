@@ -744,8 +744,13 @@ pub struct IfImageCommand {
 }
 
 impl IfImageCommand {
-    /// Port of `IfImageCommand(string base64Image)` — invalid base64 yields
-    /// `image_bytes: None` (C# catches and stores null);
+    /// UI/dialog-path variant: the reference
+    /// `IfImageCommand(string)` ctor has NO try/catch —
+    /// `Convert.FromBase64String`/`Image.FromStream` throw and abort the
+    /// whole `.mcr` load (the parse path uses [`Self::try_from_base64`]
+    /// for that). This lenient variant exists only for dialog drafts
+    /// where a bad payload must not crash; invalid base64 yields
+    /// `image_bytes: None`.
     /// `Convert.FromBase64String` ignores ASCII whitespace <= 0x20, so
     /// it is stripped before decoding.
     pub fn from_base64(base64_image: &str) -> Self {

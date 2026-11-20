@@ -81,6 +81,16 @@ struct LauncherState {
     selection: BTreeSet<usize>,
     /// Shift-range anchor (entry index), C# `ListView` anchor item.
     anchor: Option<usize>,
+    /// Store indices whose `MacroHotkey` survived `btnDelete_Click` but
+    /// whose `ListViewItem` was removed — the sorted-delete orphan.
+    /// C# `HotkeyCollection.RemoveAt(val.Index)` removes the store entry
+    /// at the VIEW position while `Items.Remove(val)` removes the row;
+    /// under an active sort those differ, so the entry at the row's
+    /// index stays in the collection (still holding OS registration)
+    /// with NO ListViewItem — invisible until process restart. These
+    /// indices are skipped by `refresh_rows` appends and re-sorts so
+    /// the orphan stays hidden for the session, like C#.
+    hidden: BTreeSet<usize>,
     /// Last seen `(entries.len(), playing_index)` for tick diffing.
     last_signature: (usize, Option<usize>),
     /// `PlaybackStripState` last pushed to the strip (C# `PlaybackForm`
@@ -114,6 +124,7 @@ impl LauncherState {
             dialog_open: false,
             selection: BTreeSet::new(),
             anchor: None,
+            hidden: BTreeSet::new(),
             last_signature: (len, playing),
             playback_state: PlaybackStripState {
                 visible: false,
@@ -134,11 +145,14 @@ impl LauncherState {
         // order is sticky afterwards: `Items.Add` appends at the end
         // even under an active sort and edits update rows in place.
         // `view_order` therefore persists; shrink remaps happen at the
-        // delete site and unseen store indices append here.
+        // delete site and unseen store indices append here — EXCEPT
+        // `hidden` orphans, which have a store entry but no ListViewItem
+        // (C# leaves them invisible until restart).
         let n = entries.len();
         self.view_order.retain(|&i| i < n);
+        self.hidden.retain(|&i| i < n);
         for i in 0..n {
-            if !self.view_order.contains(&i) {
+            if !self.view_order.contains(&i) && !self.hidden.contains(&i) {
                 self.view_order.push(i);
             }
         }
@@ -688,6 +702,11 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 } else {
                     st.view_order = (0..entries.len()).collect();
                 }
+                // `ListView.Sort` reorders existing Items only — hidden
+                // orphans have no ListViewItem, so a re-sort must not
+                // resurrect them (C# keeps them invisible until restart).
+                let hidden = st.hidden.clone();
+                st.view_order.retain(|i| !hidden.contains(i));
                 st.refresh_rows(&win);
             });
         });
@@ -1230,64 +1249,117 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
         return;
     }
     let mut st = state.borrow_mut();
+    // `LauncherRuntime` is cheaply cloneable (shared inner) — clone it
+    // so the field destructure below can mutably borrow the view state
+    // for the whole loop.
+    let runtime = st.runtime.clone();
+    let mut store_len = st.runtime.entries().len();
+    let LauncherState {
+        view_order,
+        hidden,
+        selection,
+        anchor,
+        ..
+    } = &mut *st;
     for &pos in &positions {
         // `HotkeyCollection.RemoveAt(val.Index)`: `val.Index` is the
         // ListView ROW index, used directly as a HotkeyCollection index
         // — under a non-default sort this removes whichever entry sits
         // at that insertion position (the documented C# bug, kept
         // bug-for-bug; positions are descending view rows).
-        st.runtime.remove_entry(pos);
-        // `_lstHotKeys.Items.Remove(val)` removes the ListViewItem AT
-        // view position `pos` — drop that `view_order` slot, then shift
-        // every surviving entry index above the removed store index
-        // `pos` down by one (the collection shifted even though the
-        // rows didn't).
-        // Residual: when the view row's entry index differs from `pos`
-        // (active sort), the entry that loses its row survives in the
-        // store — C# leaves that MacroHotkey in HotkeyCollection with
-        // no ListViewItem until restart. `refresh_rows` re-appends
-        // unseen store indices, so the orphan resurfaces as a trailing
-        // row here; suppressing it would need a hidden-entry set that
-        // every index-remap site must maintain.
-        st.view_order.remove(pos);
-        for i in st.view_order.iter_mut() {
-            if *i > pos {
-                *i -= 1;
-            }
-        }
-        // `selection`/`anchor` hold ENTRY indices, so they need the
-        // same store-index shift `view_order` just got. C#
-        // `btnDelete_Click` only removes the deleted ListViewItems —
-        // surviving selected items stay selected — so remap instead of
-        // clearing: entries above the removed store index shift down,
-        // the removed index itself drops out. An anchor on a removed
-        // row becomes `None` (no nearest-survivor remap exists in this
-        // code; focus then falls back to the selection via
-        // `key_navigate`/`type_ahead`).
-        st.selection = st
-            .selection
-            .iter()
-            .filter_map(|&i| {
-                if i == pos {
-                    None
-                } else if i > pos {
-                    Some(i - 1)
-                } else {
-                    Some(i)
-                }
-            })
-            .collect();
-        st.anchor = st.anchor.and_then(|a| {
-            if a == pos {
-                None
-            } else if a > pos {
-                Some(a - 1)
-            } else {
-                Some(a)
-            }
-        });
+        runtime.remove_entry(pos);
+        store_len = store_len.saturating_sub(1);
+        // `_lstHotKeys.Items.Remove(val)` removes the ListViewItem at
+        // view position `pos` — `apply_delete_remap` drops that
+        // `view_order` slot, shifts every surviving entry index above
+        // the removed store index `pos` down by one (the collection
+        // shifted even though the rows didn't), and records the orphan
+        // in `hidden` when the row's entry survives in the store.
+        apply_delete_remap(view_order, hidden, selection, anchor, pos, store_len);
     }
     st.refresh_rows(window);
+}
+
+/// One `btnDelete_Click` iteration's index bookkeeping
+/// (`HotkeyCollection.RemoveAt(val.Index)` + `Items.Remove(val)`),
+/// factored out for unit tests.
+///
+/// `pos` is BOTH the store index removed from the collection (the C#
+/// `val.Index` bug — a view position used as a collection index) AND
+/// the view position whose `ListViewItem` is removed. `view_order[pos]`
+/// is the entry index of that removed row: when it differs from `pos`,
+/// the entry survives in the store with no `ListViewItem` — C# leaves
+/// that `MacroHotkey` invisible (still holding its OS registration)
+/// until process restart, so its post-shift index goes into `hidden`
+/// and `refresh_rows`/re-sorts keep it hidden for the session.
+///
+/// `selection`/`anchor` hold ENTRY indices and get the same store-index
+/// shift. C# `Items.Remove(val)` deselects the removed item, so both
+/// the deleted store index `pos` and the removed row's entry `victim`
+/// leave the selection/anchor; an anchor on a removed row becomes
+/// `None` (focus then falls back to the selection via
+/// `key_navigate`/`type_ahead`). `store_len` is the entry count AFTER
+/// `remove_entry` — a stale `victim >= store_len` (a row still pointing
+/// at an entry an earlier iteration already deleted) is not an orphan.
+fn apply_delete_remap(
+    view_order: &mut Vec<usize>,
+    hidden: &mut BTreeSet<usize>,
+    selection: &mut BTreeSet<usize>,
+    anchor: &mut Option<usize>,
+    pos: usize,
+    store_len: usize,
+) {
+    debug_assert!(pos < view_order.len());
+    // `val` — the ListViewItem at view position `pos` — wraps entry
+    // index `view_order[pos]`, captured BEFORE the store-index shift.
+    let victim = view_order[pos];
+    view_order.remove(pos);
+    for i in view_order.iter_mut() {
+        if *i > pos {
+            *i -= 1;
+        }
+    }
+    // Same store-index shift for the hidden set: the deleted slot drops
+    // out (a later delete CAN remove an orphan for real — `RemoveAt`
+    // doesn't care whether the entry had a row), survivors above it
+    // move down.
+    *hidden = hidden
+        .iter()
+        .filter_map(|&h| {
+            if h == pos {
+                None
+            } else if h > pos {
+                Some(h - 1)
+            } else {
+                Some(h)
+            }
+        })
+        .collect();
+    selection.retain(|&i| i != pos && i != victim);
+    *selection = selection
+        .iter()
+        .map(|&i| if i > pos { i - 1 } else { i })
+        .collect();
+    *anchor = anchor.and_then(|a| {
+        if a == pos || a == victim {
+            None
+        } else if a > pos {
+            Some(a - 1)
+        } else {
+            Some(a)
+        }
+    });
+    // The row at view position `pos` lost its ListViewItem. If its entry
+    // isn't the store entry just deleted (`victim != pos`) and still
+    // exists in the store (`victim' < store_len`), the entry is now an
+    // orphan — record its POST-shift index so refresh/sort keep it
+    // hidden until restart, like C#.
+    if victim != pos {
+        let orphan = if victim > pos { victim - 1 } else { victim };
+        if orphan < store_len {
+            hidden.insert(orphan);
+        }
+    }
 }
 
 /// `btnNew_Click`'s / `lstHotKeys_DoubleClick`'s `OpenForEditing` ->
@@ -1557,5 +1629,113 @@ fn set_dock_icon() {
     // SAFETY: main thread, NSApp exists by the time `main` runs.
     unsafe {
         NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&img));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_delete_remap;
+    use std::collections::BTreeSet;
+
+    /// Sorted-view delete: view row 4 wraps entry index 2 while store
+    /// index 4 is removed (`RemoveAt(val.Index)` bug). Entry 2 survives
+    /// orphaned -> `hidden`; the deleted store index and the removed
+    /// row's entry both leave `selection`/`anchor`.
+    #[test]
+    fn sorted_delete_hides_orphan_and_deselects_removed_row() {
+        let mut view_order = vec![3, 1, 4, 0, 2];
+        let mut hidden = BTreeSet::new();
+        let mut selection = BTreeSet::from([2, 4]);
+        let mut anchor = Some(4);
+        // pos=4: victim = view_order[4] = 2; store_len after removal = 4.
+        apply_delete_remap(
+            &mut view_order,
+            &mut hidden,
+            &mut selection,
+            &mut anchor,
+            4,
+            4,
+        );
+        assert_eq!(view_order, vec![3, 1, 4, 0]);
+        assert_eq!(hidden, BTreeSet::from([2]));
+        // i==pos (4) and i==victim (2) both leave; nothing left to shift.
+        assert!(selection.is_empty());
+        assert_eq!(anchor, None);
+    }
+
+    /// Identity order: the row's entry IS the deleted store entry —
+    /// no orphan, `hidden` stays empty.
+    #[test]
+    fn identity_delete_leaves_no_orphan() {
+        let mut view_order: Vec<usize> = (0..5).collect();
+        let mut hidden = BTreeSet::new();
+        let mut selection = BTreeSet::from([2, 4]);
+        let mut anchor = Some(4);
+        apply_delete_remap(
+            &mut view_order,
+            &mut hidden,
+            &mut selection,
+            &mut anchor,
+            2,
+            4,
+        );
+        // Slot 2 drops; surviving entry indices above store idx 2
+        // shift down: rows now show entries {0,1,2,3} = old {0,1,3,4}.
+        assert_eq!(view_order, vec![0, 1, 2, 3]);
+        assert!(hidden.is_empty());
+        // Entry 2 deleted (was selected + anchor candidate); entry 4
+        // survives and shifts down to 3.
+        assert_eq!(selection, BTreeSet::from([3]));
+        assert_eq!(anchor, Some(3));
+    }
+
+    /// Hidden indices ride the same store-index shift: a hidden slot at
+    /// the deleted index dies with it, survivors above shift down, and
+    /// the new orphan joins at its post-shift index.
+    #[test]
+    fn hidden_indices_shift_with_store_index() {
+        // Store len 5, rows for entries {0,2,4}; entries 1 and 3 are
+        // already hidden orphans.
+        let mut view_order = vec![0, 2, 4];
+        let mut hidden = BTreeSet::from([1, 3]);
+        let mut selection = BTreeSet::new();
+        let mut anchor = None;
+        // pos=1 removes store idx 1 — which happens to BE a hidden
+        // orphan, so it leaves `hidden`; the row at view pos 1 wraps
+        // entry 2 -> new orphan at post-shift index 1; old hidden 3 -> 2.
+        apply_delete_remap(
+            &mut view_order,
+            &mut hidden,
+            &mut selection,
+            &mut anchor,
+            1,
+            4,
+        );
+        assert_eq!(view_order, vec![0, 3]);
+        assert_eq!(hidden, BTreeSet::from([1, 2]));
+    }
+
+    /// A `victim` already deleted by an earlier iteration (stale
+    /// view_order value >= store_len) must NOT create a phantom hidden
+    /// index that would swallow a live entry.
+    #[test]
+    fn stale_victim_does_not_hide_live_entry() {
+        // After a prior delete, view_order can still hold an index that
+        // fell off the store (refresh_rows' retain cleans it later).
+        // pos=2 removes store idx 2; the row's stale victim=4 is gone.
+        let mut view_order = vec![3, 1, 4, 0];
+        let mut hidden = BTreeSet::new();
+        let mut selection = BTreeSet::new();
+        let mut anchor = None;
+        apply_delete_remap(
+            &mut view_order,
+            &mut hidden,
+            &mut selection,
+            &mut anchor,
+            2,
+            3,
+        );
+        assert_eq!(view_order, vec![2, 1, 0]);
+        assert!(hidden.is_empty());
     }
 }

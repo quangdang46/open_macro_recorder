@@ -156,12 +156,10 @@ fn run() -> Result<()> {
     };
     // `-o` naming the runner template would overwrite it with
     // template+payload, corrupting every future compile (and making a
-    // bare `openrecorder-run` self-play that macro).
-    let same_runner = match (output.canonicalize(), runner.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => output == runner,
-    };
-    if same_runner {
+    // bare `openrecorder-run` self-play that macro). `paths_same`
+    // normalizes `.`/`..` spellings so `subdir/../openrecorder-run`
+    // can't bypass the check for a not-yet-existing output.
+    if app::paths_same(&output, &runner) {
         bail!("output path is the runner template: {}", output.display());
     }
 

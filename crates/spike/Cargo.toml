@@ -8,4 +8,3 @@ license.workspace = true
 slint = { version = "1.18", default-features = false, features = ["std", "backend-winit", "renderer-skia", "compat-1-2", "system-tray", "raw-window-handle-06"] }
 global-hotkey = "0.8"
 rdev = "0.5"
-enigo = "0.6"

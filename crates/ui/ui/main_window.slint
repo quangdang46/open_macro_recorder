@@ -4,12 +4,14 @@
 // (~11px), app icon, title "OpenMacroRecorder - <file|Untitled>" +
 // licence suffix (" (UNLICENSED)" / " (licensed to X)").
 //
-// Layout (WinForms docking order): MenuStrip top (24px runtime AutoSize height, custom-drawn —
-// see menu_strip.slint), ToolStrip "standard" toolbar (39px) below it,
+// Layout (WinForms docking order): custom caption (32px) top, then
+// MenuStrip (24px runtime AutoSize height, custom-drawn — see
+// menu_strip.slint), ToolStrip "standard" toolbar (34px) below it,
 // ToolStrip palette rail (60px) docked left, ListView fills the rest.
 // `body` now spans the FULL client area (the old `MenuBar` used to lower
-// it), so the `MenuStrip` is the first child of `col` and the
-// dropdown overlay covers body y=35..bottom.
+// it), so the `MenuStrip` is the first child of `col` after the caption
+// and the dropdown overlay covers body y=56..bottom (32 caption + 24
+// strip).
 //
 // All menu/toolbar/palette activations are routed to Rust callbacks with
 // stable string ids — wiring lands in a later bead. Insert-menu entries emit
@@ -493,9 +495,10 @@ export component MainWindow inherits Window {
     // `context-menu-items`/`context-menu-height` come from
     // context_menu.rs (`to_slint_items` + `menu_height_px`); height is
     // precomputed because Slint can't sum a model (slint#407).
-    // `context-menu-x/y` are BODY coords (body now includes the 24px
-    // MenuStrip): the command list reports list-local coords and the
-    // handler below adds the strip/rail/toolbar offsets.
+    // `context-menu-x/y` are BODY coords (body includes the 32px custom
+    // caption + 24px MenuStrip): the command list reports list-local
+    // coords and the handler below adds the caption/strip/rail/toolbar
+    // offsets.
     in property <[ContextMenuItem]> context-menu-items;
     in-out property <bool> context-menu-visible: false;
     in-out property <length> context-menu-x: 0px;
@@ -1346,19 +1349,19 @@ export component MainWindow inherits Window {
                             false
                         }
                         context-menu-request(x, y) => {
-                            // List-local -> body coords: 24px MenuStrip +
-                            // palette rail (41px design ~0.68 AutoScale,
-                            // 0px when "Show insert toolbar" is off) +
-                            // toolbar 34px. The list renders flush at the
-                            // rail edge (the C# Margin's left inset is
-                            // invisible), so list-local x maps directly —
-                            // no +4. The C# ContextMenuStrip opens at the
-                            // cursor, so the rail width must track its
-                            // visibility.
+                            // List-local -> body coords: 32px caption +
+                            // 24px MenuStrip + palette rail (41px design
+                            // ~0.68 AutoScale, 0px when "Show insert
+                            // toolbar" is off) + toolbar 34px. The list
+                            // renders flush at the rail edge (the C#
+                            // Margin's left inset is invisible), so
+                            // list-local x maps directly — no +4. The C#
+                            // ContextMenuStrip opens at the cursor, so
+                            // the rail width must track its visibility.
                             root.context-menu-x =
                                 (root.insert-toolbar-visible ? 41px : 0px) + x;
                             root.context-menu-y =
-                                24px
+                                56px
                                 + (root.standard-toolbar-visible ? 34px : 0px)
                                 + 5px + y;
                             // Fresh open: no keyboard highlight or open
@@ -1386,7 +1389,8 @@ export component MainWindow inherits Window {
         // Toolbar caret dropdowns (RECORD/PLAY specials): hoisted to body
         // level like PalettePopup — as toolbar children they extended into
         // the mid row but were painted over by the CommandList sibling.
-        // x tracks the caret buttons; y = menu strip + toolbar height.
+        // x tracks the caret buttons; y = caption + menu strip + toolbar
+        // height (56px = 32 caption + 24 strip, body coords).
         if root.open-menu >= 0 : TouchArea {
             width: 100%;
             height: 100%;
@@ -1398,7 +1402,7 @@ export component MainWindow inherits Window {
         if root.open-menu == 0 : DropDownMenu {
             popup-width: 627px; // recordSpecial dropdown designer width
             x: rec-caret.x;
-            y: 24px + (root.standard-toolbar-visible ? 34px : 0px);
+            y: 56px + (root.standard-toolbar-visible ? 34px : 0px);
             items: root.caret-rec-items;
             highlight: root.caret-hl;
             item-activated(a) => { root.toolbar-menu-action(a); }
@@ -1410,7 +1414,7 @@ export component MainWindow inherits Window {
         if root.open-menu == 1 : DropDownMenu {
             popup-width: 614px; // playPartial dropdown designer width
             x: play-caret.x;
-            y: 24px + (root.standard-toolbar-visible ? 34px : 0px);
+            y: 56px + (root.standard-toolbar-visible ? 34px : 0px);
             items: root.caret-play-items;
             highlight: root.caret-hl;
             item-activated(a) => { root.toolbar-menu-action(a); }
@@ -1436,10 +1440,11 @@ export component MainWindow inherits Window {
         // Palette rail dropdown popup: hoisted to body level (declared
         // after `col`) so it paints above the CommandList — a rail-local
         // child would be covered by the list sibling. x=60 is handled
-        // inside PalettePopup; y = menu+toolbar offset + rail-local popup-y.
+        // inside PalettePopup; y = caption+menu+toolbar offset +
+        // rail-local popup-y.
         if root.palette-open-index >= 0 : PalettePopup {
             entry: root.palette-entries[root.palette-open-index];
-            rail-y: 24px
+            rail-y: 56px
                 + (root.standard-toolbar-visible ? 34px : 0px)
                 + palette.popup-y;
             highlight: root.palette-hl;
@@ -1475,7 +1480,7 @@ export component MainWindow inherits Window {
             // rail bottom, so an unclamped dropdown would run off the window
             // bottom — pull it up so its bottom edge stays inside `body`.
             rail-y: min(
-                24px
+                56px
                     + (root.standard-toolbar-visible ? 34px : 0px)
                     + palette.overflow-y,
                 body.height - root.palette-overflow-height - 4px);
@@ -1500,7 +1505,7 @@ export component MainWindow inherits Window {
         }
 
         // MenuStrip dropdown overlay (menuStrip1 popups): covers body
-        // below the strip (24px strip) so the titles
+        // below the strip (56px = 32 caption + 24 strip) so the titles
         // stay clickable for hover-switching; any outside press dismisses.
         if root.menu-open-index >= 0 : MenuDropOverlay {
             open-index <=> root.menu-open-index;

@@ -25,6 +25,10 @@ export component EditIfWndInFocusForm inherits EditDialogBase {
     // editable combo's Text persists (CB_RESETCONTENT keeps edit text).
     changed window-titles => { windows-combo.current-index = -1; }
     in-out property <string> window-title-text;
+    /// Mirrors `cmbWindows.SelectedIndex` — set by Rust to the item index
+    /// on a case-insensitive caption match (C# `ComboBox.Text` selects
+    /// the matching item), else -1.
+    in-out property <int> window-title-index: -1;
     in-out property <bool> treat-as-regex: false;
 
     callback refresh-list();
@@ -65,6 +69,7 @@ export component EditIfWndInFocusForm inherits EditDialogBase {
         external-popup: true;
         values: root.window-titles;
         text <=> root.window-title-text;
+        current-index <=> root.window-title-index;
     }
 
     // btnRefresh "refresh" @417,127 75x22 (C# height 22)

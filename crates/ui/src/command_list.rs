@@ -534,6 +534,33 @@ mod tests {
     }
 
     #[test]
+    fn click_selection_collapses_multi_selection_on_plain_release() {
+        // Plain press+release (no drag) on an already-selected row emits
+        // `selection-changed(i, false, false)` on mouse-up — the WinForms
+        // ListView collapses the multi-selection to the clicked row and
+        // moves the anchor, exactly like a plain click_selection call.
+        let (sel, anchor) = click_selection(&[0, 2, 4], 2, false, false, 0, 6);
+        assert_eq!(sel, vec![2]);
+        assert_eq!(anchor, 2);
+        // The empty-area deselect sentinel is `selection-changed(-1)`;
+        // select-none itself is `apply_selection(rows, &[])` — both
+        // covered by the roundtrip/empty cases above and below.
+        let mut rows = vec![CommandRow {
+            name: SharedString::default(),
+            col2: SharedString::default(),
+            col3: SharedString::default(),
+            col4: SharedString::default(),
+            icon: slint::Image::default(),
+            color: DETAIL_BLACK,
+            detail_color: DETAIL_BLACK,
+            indent: 0,
+            selected: true,
+        }];
+        apply_selection(&mut rows, &[]);
+        assert!(selected_indices(&rows).is_empty());
+    }
+
+    #[test]
     fn apply_selection_roundtrip() {
         let mut rows = vec![
             CommandRow {

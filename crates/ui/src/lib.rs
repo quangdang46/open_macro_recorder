@@ -4,8 +4,6 @@
 // others. Include each generated file explicitly instead.
 //
 // Name collisions handled by wrapping the colliding entry points in modules:
-// - `demo.slint` and `ui/main_window.slint` both export `MainWindow`
-//   (demo is the hotkey spike preview; `crate::MainWindow` is the real shell)
 // - `ui/palette_rail.slint` and `ui/main_window.slint` both export
 //   `PaletteEntry`/`PaletteChild`
 // - `ui/menus.slint` exports `MenuRow`, which `main_window.slint` also defines
@@ -23,10 +21,6 @@
 // at the crate root so `openrecorder_ui::<Component>` resolves directly.
 
 include!(concat!(env!("OUT_DIR"), "/hotkey_control.rs"));
-
-pub mod demo {
-    include!(concat!(env!("OUT_DIR"), "/demo.rs"));
-}
 
 pub mod palette_widget {
     include!(concat!(env!("OUT_DIR"), "/palette_rail.rs"));

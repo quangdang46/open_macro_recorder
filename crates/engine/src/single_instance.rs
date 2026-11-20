@@ -343,9 +343,38 @@ pub fn send_request(addr: SocketAddr, request: &ShowMeRequest) -> io::Result<()>
     stream.set_nodelay(true)?;
     // Handshake first: only a real instance server sends the greeting.
     // A foreign service on the collided port gets an empty connection
-    // and no `ShowMeRequest` bytes.
+    // and no `ShowMeRequest` bytes. `read_exact` alone would loop per
+    // read under the per-read IO_TIMEOUT, so a dribbling peer could
+    // stretch the 29-byte greeting to ~2xIO_TIMEOUT — enforce the same
+    // total deadline the server's request read uses.
+    let deadline = Instant::now() + TOTAL_IO_TIMEOUT;
     let mut greeting = vec![0u8; INSTANCE_GREETING.len()];
-    stream.read_exact(&mut greeting)?;
+    let mut filled = 0;
+    while filled < greeting.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "greeting transfer deadline exceeded",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining.min(IO_TIMEOUT)))?;
+        match stream.read(&mut greeting[filled..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "peer closed before greeting",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
     if greeting != INSTANCE_GREETING {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -798,10 +827,13 @@ mod tests {
         let err = send_request(addr, &ShowMeRequest::default()).unwrap_err();
         // SO_RCVTIMEO surfaces as WouldBlock on most platforms,
         // TimedOut on some — either way the greeting read failed.
+        // UnexpectedEof is also valid: the fake peer's 10s read window
+        // races the client's TOTAL_IO_TIMEOUT deadline, so whichever
+        // fires first (peer drop vs deadline) may surface.
         assert!(
             matches!(
                 err.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof
             ),
             "unexpected error kind: {err:?}"
         );
@@ -859,6 +891,45 @@ mod tests {
             dispatch_rx.try_recv(),
             Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected)
         ));
+        server.join().unwrap();
+    }
+
+    /// A peer that dribbles the greeting one byte at a time (each gap
+    /// well under IO_TIMEOUT) must still complete the handshake — the
+    /// total-deadline read loop accepts slow-but-steady bytes, while a
+    /// peer that never finishes is cut off at TOTAL_IO_TIMEOUT.
+    #[test]
+    fn send_request_accepts_dribbled_greeting() {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // One byte every 50ms — 29 bytes ≈ 1.5s total, far above a
+            // single read's patience but under the total deadline.
+            for b in INSTANCE_GREETING {
+                stream.write_all(&[*b]).unwrap();
+                stream.flush().unwrap();
+                std::thread::sleep(StdDuration::from_millis(50));
+            }
+            let received = read_all_peer(&mut stream);
+            tx.send(received).unwrap();
+        });
+
+        send_request(
+            addr,
+            &ShowMeRequest {
+                path: Some("/tmp/dribble.mcr".into()),
+                ..ShowMeRequest::default()
+            },
+        )
+        .unwrap();
+
+        let received = rx.recv_timeout(StdDuration::from_secs(10)).unwrap();
+        assert_eq!(
+            ShowMeRequest::decode(&received).path.as_deref(),
+            Some("/tmp/dribble.mcr")
+        );
         server.join().unwrap();
     }
 }

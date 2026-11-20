@@ -449,7 +449,10 @@ Keyboard : A : KeyDown
 ",
     );
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        3000
+    ));
     assert_eq!(
         f.rig.send_keys(),
         with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
@@ -470,7 +473,10 @@ Keyboard : B : KeyDown
 ",
     );
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        3000
+    ));
     assert_eq!(
         f.rig.send_keys(),
         with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
@@ -495,7 +501,10 @@ Keyboard : C : KeyDown
 ",
     );
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        3000
+    ));
     assert_eq!(
         f.rig.send_keys(),
         with_stop_cleanup(vec![
@@ -520,7 +529,10 @@ ENDREPEAT
 ",
     );
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        3000
+    ));
     assert_eq!(f.rig.send_keys().len(), 9);
     assert!(f.rig.send_keys()[..6]
         .iter()
@@ -539,7 +551,10 @@ Keyboard : B : KeyDown
 ",
     );
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        3000
+    ));
     assert_eq!(
         f.rig.send_keys(),
         with_stop_cleanup(vec![
@@ -559,7 +574,10 @@ fn number_of_playbacks_repeats_whole_macro() {
     };
     let f = fixture(s, "Keyboard : A : KeyDown\n");
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        3000
+    ));
     assert_eq!(f.rig.send_keys().len(), 5);
     assert_eq!(f.engine.playback_count(), 2);
     let iterations = f
@@ -605,7 +623,10 @@ fn play_macro_inlines_child_commands() {
     );
     engine.load_collection(&collection);
     engine.start();
-    assert!(wait_for(|| engine.is_stopped() && !engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || engine.is_stopped() && !engine.worker_alive(),
+        3000
+    ));
     // PLAY MACRO itself is a no-op; the inlined child A runs, then B.
     assert_eq!(
         rig.send_keys(),
@@ -637,7 +658,10 @@ fn repeat_count_from_clipboard() {
     );
     engine.load_commands(vec![sc(repeat), key(65), sc(EndRepeatCommand)]);
     engine.start();
-    assert!(wait_for(|| engine.is_stopped() && !engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || engine.is_stopped() && !engine.worker_alive(),
+        3000
+    ));
     assert_eq!(rig.send_keys().len(), 6);
 }
 
@@ -655,7 +679,10 @@ fn repeat_count_from_prompt() {
     );
     engine.load_commands(vec![sc(repeat), key(65), sc(EndRepeatCommand)]);
     engine.start();
-    assert!(wait_for(|| engine.is_stopped() && !engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || engine.is_stopped() && !engine.worker_alive(),
+        3000
+    ));
     assert_eq!(rig.send_keys().len(), 5);
     assert!(rig.has_call("prompt_int"));
 }
@@ -677,7 +704,10 @@ fn delay_ignored_when_playback_ignore_timeouts() {
     let f = fixture(s, "DELAY : 1000\nKeyboard : A : KeyDown\n");
     let start = Instant::now();
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 8000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        8000
+    ));
     // ignore_timeouts -> coefficient 0.0 -> scaled ms = 0 -> pause_execution
     // returns immediately (ms <= 2). The delay is a strict no-op; this bound
     // covers only engine-thread spawn + two commands + stop cleanup, with
@@ -705,32 +735,40 @@ fn delay_scales_with_speed_coefficient() {
     let f = fixture(s, "DELAY : 30\nKeyboard : A : KeyDown\n");
     let start = Instant::now();
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        3000
+    ));
     let elapsed = start.elapsed();
     assert!(elapsed >= Duration::from_millis(85), "elapsed {elapsed:?}");
     assert!(elapsed < Duration::from_millis(500), "elapsed {elapsed:?}");
 }
 
-/// The <30ms speedup quirk: at `playback_speed = 0` (coefficient ~0.27) a
-/// short DELAY bracketed by two KEYBOARD commands keeps coefficient 1.0 —
-/// the full ~29ms instead of the scaled ~8ms.
+/// The <30ms speedup quirk: at `playback_speed = -10` (coefficient
+/// 1.3^-15 ~= 0.019) a short DELAY bracketed by two KEYBOARD commands
+/// keeps coefficient 1.0 — the full ~29ms instead of the scaled ~1ms.
+/// (`playback_speed` is lowered rather than the DELAY raised because the
+/// quirk only applies to delays < 30ms — 29 is the largest usable value.)
 #[test]
 fn short_delay_between_keys_keeps_full_duration() {
     let s = Settings {
-        playback_speed: 0,
+        playback_speed: -10,
         ..Default::default()
     };
 
     // Bracketed by keyboard commands -> speedup -> coefficient 1.0 ->
     // round(29 * 1.0) = 29ms, and pause_execution guarantees >= 29ms of
-    // real sleep. The scaled ~8ms (see below) fails this bound.
+    // real sleep. The scaled ~1ms (see below) fails this bound.
     let f = fixture(
         s.clone(),
         "Keyboard : A : KeyDown\nDELAY : 29\nKeyboard : B : KeyDown\n",
     );
     let start = Instant::now();
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        3000
+    ));
     let bracketed = start.elapsed();
     assert!(
         bracketed >= Duration::from_millis(28),
@@ -742,14 +780,17 @@ fn short_delay_between_keys_keeps_full_duration() {
     );
 
     // Same delay at index 0 (no prev keyboard) -> coefficient
-    // 1.3^(0-5) ~= 0.2693 -> round(29 * 0.2693) = 8ms — measurably faster
+    // 1.3^(-10-5) ~= 0.019 -> round(29 * 0.019) = 1ms — measurably faster
     // than the bracketed run even with thread-spawn overhead included in
-    // both. Wall-clock bounds, so the comparison (not absolutes) is the
-    // load-bearing assertion.
+    // both (~28ms gap vs ~21ms at playback_speed 0). Wall-clock bounds,
+    // so the comparison (not absolutes) is the load-bearing assertion.
     let f2 = fixture(s, "DELAY : 29\nKeyboard : A : KeyDown\n");
     let start = Instant::now();
     f2.engine.start();
-    assert!(wait_for(|| f2.engine.is_stopped() && !f2.engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || f2.engine.is_stopped() && !f2.engine.worker_alive(),
+        3000
+    ));
     let unbracketed = start.elapsed();
     assert!(
         unbracketed + Duration::from_millis(10) < bracketed,
@@ -769,7 +810,10 @@ fn first_screen_command_pauses_300ms() {
     );
     let start = Instant::now();
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        3000
+    ));
     // pause_execution(300, 0, None) guarantees >= 300ms of real sleep —
     // the engine's elapsed can only be larger, never smaller.
     let elapsed = start.elapsed();
@@ -798,7 +842,10 @@ fn pause_resume_via_hotkey_continues_at_cursor() {
     assert!(wait_for(|| !f.engine.worker_alive(), 8000));
 
     assert!(f.rig.press_hotkey(0x50)); // pause_resume -> resume
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        3000
+    ));
     assert_eq!(
         f.rig.send_keys(),
         with_stop_cleanup(vec![
@@ -832,7 +879,10 @@ fn abort_hotkey_stops_infinite_loop() {
     std::thread::sleep(Duration::from_millis(120));
     assert!(f.engine.worker_alive());
     assert!(f.rig.press_hotkey(0x51)); // abort_play_key = Q
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        3000
+    ));
     assert!(wait_for(|| !f.engine.worker_alive(), 3000));
     assert_eq!(finished_count(&f.events), 1);
 }
@@ -855,7 +905,10 @@ fn breakpoint_stops_playback() {
     let engine2 = engine.clone();
     rig.set_on_stop_playback(move || engine2.stop());
     engine.start();
-    assert!(wait_for(|| engine.is_stopped() && !engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || engine.is_stopped() && !engine.worker_alive(),
+        3000
+    ));
     // KeyDowns only — engine.stop() also releases stuck modifiers (KeyUp).
     let downs: Vec<String> = rig
         .send_keys()
@@ -881,7 +934,10 @@ fn wait_for_user_any_input_releases_on_watch() {
     // fixed sleep flakes when the worker thread is starved past 80ms.
     // `fire_watch` returns false (consuming nothing) until a watch exists.
     assert!(wait_for(|| f.rig.fire_watch(), 5000));
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 5000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        5000
+    ));
     assert!(f.rig.has_call("pb:pause_play_wait_for_user"));
     assert!(f.rig.has_call("pb:resume_play_wait_for_user"));
     assert!(f.rig.has_call("watch_any_input"));
@@ -910,7 +966,10 @@ fn wait_for_user_hotkey_times_out() {
     });
     let start = Instant::now();
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 8000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        8000
+    ));
     ticker.join().unwrap();
     // Timing contract: the wait loop runs `ctx.pause(100, 0)` — a real
     // >=100ms sleep with NO speed-coefficient scaling — at least once
@@ -950,7 +1009,10 @@ fn wait_for_window_times_out_and_continues() {
     });
     let start = Instant::now();
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 8000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        8000
+    ));
     ticker.join().unwrap();
     // Timing contract: `wait_loop` enters because tick delta starts at 0 <
     // 300 and `window_exists` is false, then `pause_execution(500, ..)`
@@ -979,7 +1041,10 @@ fn wait_for_window_condition_already_true() {
     f.rig.window_exists_result.store(true, Ordering::SeqCst);
     let start = Instant::now();
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || f.engine.is_stopped() && !f.engine.worker_alive(),
+        3000
+    ));
     // Condition already true -> `wait_loop`'s first check passes and NO
     // 500ms slice is slept; only engine spawn + two commands run. The
     // bound must stay under 500ms to catch a regression that sleeps a
@@ -1007,7 +1072,10 @@ fn load_commands_slice_supports_goto() {
         "GOTO : end\nKeyboard : A : KeyDown\nLABEL : end\nKeyboard : B : KeyDown\n",
     ));
     engine.start();
-    assert!(wait_for(|| engine.is_stopped() && !engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || engine.is_stopped() && !engine.worker_alive(),
+        3000
+    ));
     assert_eq!(
         rig.send_keys(),
         with_stop_cleanup(vec!["(vk=66, KeyDown)".to_string()])
@@ -1035,7 +1103,10 @@ fn constructed_commands_run() {
         key(66),
     ]);
     engine.start();
-    assert!(wait_for(|| engine.is_stopped() && !engine.worker_alive(), 3000));
+    assert!(wait_for(
+        || engine.is_stopped() && !engine.worker_alive(),
+        3000
+    ));
     assert_eq!(
         rig.send_keys(),
         with_stop_cleanup(vec![

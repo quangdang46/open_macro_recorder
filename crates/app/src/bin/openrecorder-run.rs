@@ -21,13 +21,12 @@ use openrecorder_app as app;
 
 const USAGE: &str = "usage: openrecorder-run [file.mcrpack|file.exe|file.mcr]";
 
-fn payload_arg() -> Result<Option<(String, app::PayloadSource)>> {
-    // `--` ends option scanning so dash-leading filenames work
-    // (`openrecorder-run -- -odd.mcr`); the original runner ignores
-    // argv entirely, so this only widens our file-arg extension.
-    let argv: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
-    let dd = argv.iter().position(|a| a == "--");
-    let positional: Vec<&String> = match dd {
+/// Positional payload candidates in `argv`: non-dash args before `--`,
+/// plus EVERYTHING after `--` (the end-of-options marker makes `-h` and
+/// other dash-leading names positional too — `-- -h` must try to play a
+/// file literally named `-h`).
+fn positional_args<'a>(argv: &'a [String]) -> Vec<&'a String> {
+    match argv.iter().position(|a| a == "--") {
         // `--` ends option scanning: everything after it is positional,
         // and non-flag args before it still count (`foo.mcr -- bar.mcr`
         // is two positionals -> usage error, not a silent drop).
@@ -37,7 +36,15 @@ fn payload_arg() -> Result<Option<(String, app::PayloadSource)>> {
             .chain(argv[i + 1..].iter())
             .collect(),
         None => argv.iter().filter(|a| !a.starts_with('-')).collect(),
-    };
+    }
+}
+
+fn payload_arg() -> Result<Option<(String, app::PayloadSource)>> {
+    // `--` ends option scanning so dash-leading filenames work
+    // (`openrecorder-run -- -odd.mcr`); the original runner ignores
+    // argv entirely, so this only widens our file-arg extension.
+    let argv: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
+    let positional = positional_args(&argv);
     let Some(path) = positional.first() else {
         return Ok(None);
     };
@@ -96,8 +103,15 @@ fn main() -> ExitCode {
     // exe invoked as `macro.exe --help` must still play its embedded
     // payload, and `runner file.mcr -h` plays the file.
     let args: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
-    let help = args.iter().any(|a| a == "-h" || a == "--help");
-    let has_positional = args.iter().any(|a| !a.starts_with('-'));
+    // `--` ends option scanning: only the region BEFORE it can carry a
+    // help flag, and anything after it is a positional payload
+    // candidate (`-- -h` plays the file named `-h`, never usage).
+    let help_region = match args.iter().position(|a| a == "--") {
+        Some(i) => &args[..i],
+        None => &args[..],
+    };
+    let help = help_region.iter().any(|a| a == "-h" || a == "--help");
+    let has_positional = !positional_args(&args).is_empty();
     // Honour `-h` only when there is genuinely nothing to play: no
     // positional payload AND no embedded one. Any other self-read
     // failure falls through to run(), which reports the real error.
@@ -128,5 +142,34 @@ fn main() -> ExitCode {
             eprintln!("openrecorder-run: panic: {text}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn positional_args_respects_double_dash() {
+        // Plain positional.
+        assert_eq!(positional_args(&argv(&["x.mcr"])).len(), 1);
+        // Dash-leading names before `--` are options, not positionals.
+        assert!(positional_args(&argv(&["-h", "--help"])).is_empty());
+        // After `--` EVERYTHING is positional — including `-h`.
+        let dash_h = argv(&["--", "-h"]);
+        let p = positional_args(&dash_h);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0], "-h");
+        let two = argv(&["--", "--help", "x.mcr"]);
+        assert_eq!(positional_args(&two).len(), 2);
+        // Positionals on both sides of `--` both count.
+        assert_eq!(positional_args(&argv(&["a.mcr", "--", "b.mcr"])).len(), 2);
+        // Bare `--` adds no positional.
+        assert!(positional_args(&argv(&["--"])).is_empty());
+        assert!(positional_args(&argv(&[])).is_empty());
     }
 }

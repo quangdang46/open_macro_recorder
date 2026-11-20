@@ -1588,6 +1588,19 @@ impl AppState {
     /// `command-selection-changed` — WinForms ListView click semantics via
     /// [`click_selection`].
     pub fn on_selection_changed(&mut self, index: usize, control: bool, shift: bool) {
+        // `selection-changed(-1)` is the command list's empty-area
+        // sentinel (command_list.slint `empty-ta`): a plain left-down on
+        // empty client space is WinForms `WM_LBUTTONDOWN` outside any
+        // item — it collapses the selection AND drops `FocusedItem`
+        // (Ctrl/Shift are filtered out Slint-side, so `control`/`shift`
+        // are always false here). `-1` arrives as `usize::MAX` through
+        // the shell's `i32 as usize` cast.
+        if index == usize::MAX {
+            self.selection.clear();
+            self.selection_anchor = None;
+            self.current = None;
+            return;
+        }
         let anchor = self.selection_anchor.unwrap_or(index);
         let (selection, new_anchor) = click_selection(
             &self.selection,
@@ -2843,19 +2856,18 @@ impl AppState {
                     MenuOutcome::ShowBulkTimeouts
                 }
             }
+            // C# `BulkEditCoordsViaPrompt` opens the PromptForm
+            // unconditionally and only checks `SelectedIndices().Count
+            // == 0` AFTER the dialog closes (MainForm.cs:1158-1172) —
+            // the menu items stay enabled whenever the doc is non-empty,
+            // so an empty selection still shows the prompt and discards
+            // on OK. `bulk_shift_coords` no-ops on empty selection like
+            // the C# post-dialog check.
             "edit.bulk-x" => {
-                if self.selection.is_empty() {
-                    MenuOutcome::Handled
-                } else {
-                    MenuOutcome::PromptInteger(IntegerPrompt::BulkCoordDelta { is_x: true })
-                }
+                MenuOutcome::PromptInteger(IntegerPrompt::BulkCoordDelta { is_x: true })
             }
             "edit.bulk-y" => {
-                if self.selection.is_empty() {
-                    MenuOutcome::Handled
-                } else {
-                    MenuOutcome::PromptInteger(IntegerPrompt::BulkCoordDelta { is_x: false })
-                }
+                MenuOutcome::PromptInteger(IntegerPrompt::BulkCoordDelta { is_x: false })
             }
             "edit.calc-duration" => MenuOutcome::Notify(NotifyMsg::plain(self.calc_duration())),
             "edit.in-notepad" => self.edit_in_notepad(),
@@ -3958,6 +3970,52 @@ mod tests {
         // Undo removes the appended tail at the recorded index.
         state.undo();
         assert_eq!(names(&state), vec!["DELAY", "DELAY"]);
+    }
+
+    #[test]
+    fn adopt_recording_insert_at_cursor_remaps_selection_by_recorded_count() {
+        // AG5: `recorded_count` — NOT the merged length — drives the
+        // InsertAtCursor selection shift. `merged.len()` (6) would
+        // over-shift every index at/past the insert point.
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"]);
+        // Selection straddles the insert point: index 1 stays put,
+        // indices >= 2 shift by the recorded count.
+        state.set_selection(&[1, 2, 3]);
+        state.set_current_index(Some(3));
+
+        // RecorderApp's InsertAtCursor merge: recorded commands land
+        // after the first selected row (selection[0] + 1 = 2).
+        let mut merged = state.collection().commands().to_vec();
+        let recorded = mcr::parse_multiline("COMMENT : a\nCOMMENT : b").unwrap();
+        for (offset, cmd) in recorded.into_iter().enumerate() {
+            merged.insert(2 + offset, cmd);
+        }
+        state.adopt_recording(
+            merged,
+            2,
+            "COMMENT : a\nCOMMENT : b\n".to_string(),
+            RecordMergeMode::InsertAtCursor,
+            2,
+        );
+
+        assert_eq!(
+            names(&state),
+            vec!["DELAY", "DELAY", "COMMENT", "COMMENT", "DELAY", "DELAY"]
+        );
+        // remap_after_insert(2, recorded_count=2): [1,2,3] -> [1,4,5],
+        // current 3 -> 5; index 1 below the insert point is untouched.
+        assert_eq!(state.selection(), &[1, 4, 5]);
+        assert_eq!(state.current_index(), Some(5));
+        // `BulkAddCommands` -> EnsureVisible fires for a mid-list insert.
+        assert_eq!(state.take_ensure_visible(), Some(2));
+        assert!(state.dirty());
+
+        // Undo removes the recorded pair at the insert index and shifts
+        // the surviving selection/focus back down.
+        state.undo();
+        assert_eq!(names(&state), vec!["DELAY", "DELAY", "DELAY", "DELAY"]);
+        assert_eq!(state.selection(), &[1, 2, 3]);
+        assert_eq!(state.current_index(), Some(3));
     }
 
     #[test]
