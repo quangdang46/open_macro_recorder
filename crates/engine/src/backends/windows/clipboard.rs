@@ -65,7 +65,7 @@ pub fn clipboard_get_text() -> Option<String> {
     }
     let result = (|| {
         // SAFETY: clipboard is open; handle is valid until CloseClipboard.
-        let Some(handle) = (unsafe { GetClipboardData(CF_UNICODETEXT) }.ok()) else {
+        let Some(handle) = unsafe { GetClipboardData(CF_UNICODETEXT) }.ok() else {
             return Some(String::new());
         };
         let hglobal = HGLOBAL(handle.0);

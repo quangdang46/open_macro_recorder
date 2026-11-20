@@ -157,8 +157,15 @@ fn pe_signed_payload_end(bytes: &[u8]) -> Option<usize> {
     // The security directory's file offset is authoritative whenever
     // the table is present — even when a (technically invalid)
     // trailing overlay follows the signature. `len - size` is only a
-    // fallback for entries whose offset is unusable.
-    if file_offset > 0 && file_offset < bytes.len() {
+    // fallback for entries whose offset is unusable. The claimed table
+    // must also fit inside the file — a crafted offset+size pair that
+    // runs past EOF would otherwise bless a mid-file payload end.
+    if file_offset > 0
+        && file_offset < bytes.len()
+        && file_offset
+            .checked_add(size)
+            .is_some_and(|end| end <= bytes.len())
+    {
         Some(file_offset)
     } else {
         bytes.len().checked_sub(size).filter(|&e| e > 0)
@@ -264,6 +271,10 @@ pub fn compile_macro(
     // runner payload.
     let commands = eng::mcr::parse_commands(&text)
         .with_context(|| format!("cannot parse {}", input.display()))?;
+    // `-o` naming the input `.mcr` would overwrite the source with exe
+    // bytes — the CLI applies this guard too, but this file API is
+    // reachable without it.
+    ensure_output_differs(input, output)?;
     compile_commands(&commands, output, runner_template, settings, licensed)
 }
 

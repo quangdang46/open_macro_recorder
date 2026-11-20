@@ -19,8 +19,10 @@
 // launcher-only. Persistence lives in `crate::launcher_dialogs`.
 //
 // internal notes:
-//   * DialogKeyScope maps Enter -> `ok()` / Esc -> `cancel()`; no other
-//     AcceptButton/CancelButton divergence.
+//   * DialogKeyScope maps Enter -> `ok()` / Esc -> `cancel()`; the Enter
+//     commit is gated by `enter-commits` so a FOCUSED button activates
+//     itself (WinForms focused-button semantics) — Enter on Cancel
+//     cancels instead of wrongly committing the settings.
 //   * The launcher HotkeyControl maps only Ctrl/Alt/Shift ->
 
 import { DialogKeyScope, DlgButton, DlgCheckBox } from "../edit_dialog_base.slint";
@@ -65,6 +67,12 @@ export component LauncherSettingsForm inherits DialogWindow {
         height: parent.height;
         // hkControl focused: bare Enter stores the chord first, then OK.
         hotkey-focused: hk.has-focus;
+        // WinForms activates the FOCUSED button on Enter: while OK or
+        // Cancel holds focus, Enter must reach the button's own handler
+        // (WinKeyScope `enter-activates`) instead of committing ok() —
+        // Enter on Cancel cancels. Checkboxes/labels/hotkey keep the
+        // AcceptButton -> ok() behaviour.
+        enter-commits: !(btn-ok.has-focus || btn-cancel.has-focus);
         ok => { root.ok(); }
         cancel => { root.cancel(); }
     auto-start-check := DlgCheckBox {
@@ -109,7 +117,7 @@ export component LauncherSettingsForm inherits DialogWindow {
     }
 
     // btnOk @138,235 75x23 — AcceptButton in C#.
-    DlgButton {
+    btn-ok := DlgButton {
         x: 138px;
         y: 235px;
         width: 75px;
@@ -118,7 +126,7 @@ export component LauncherSettingsForm inherits DialogWindow {
     }
 
     // btnCancel @219,235 75x23 — CancelButton in C#.
-    DlgButton {
+    btn-cancel := DlgButton {
         x: 219px;
         y: 235px;
         width: 75px;

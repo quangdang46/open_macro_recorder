@@ -175,6 +175,10 @@ fn last_sel(rows: &[NavRow]) -> i32 {
 /// "no highlight" (-1) Down lands on the first selectable row and Up
 /// on the last — the WinForms `ToolStripDropDown` rule.
 fn step(rows: &[NavRow], from: i32, dir: i32) -> i32 {
+    // `from` can go stale when the row set shrinks under an open menu
+    // (File > Recent rebuilds) — an out-of-range index would otherwise
+    // pin the highlight forever since the scan below returns -1.
+    let from = if from >= rows.len() as i32 { -1 } else { from };
     if from < 0 {
         return if dir > 0 {
             first_sel(rows)

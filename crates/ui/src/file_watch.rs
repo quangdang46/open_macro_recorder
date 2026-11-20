@@ -32,9 +32,23 @@ use notify::{EventKind, RecursiveMode, Watcher};
 
 /// Canonicalize so watcher event paths, `begin_self_write` keys and the
 /// `watched_path` comparison all agree — macOS `/tmp`, `/var` are
-/// symlinks and `notify` reports resolved paths.
+/// symlinks and `notify` reports resolved paths. When the file itself
+/// does not exist yet (first Save-As), canonicalize the PARENT — which
+/// does exist — and re-append the file name, so the self-write key
+/// still matches the resolved path `notify` will report for the echo.
 fn canon(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            match std::fs::canonicalize(parent) {
+                Ok(cp) => cp.join(name),
+                Err(_) => path.to_path_buf(),
+            }
+        }
+        _ => path.to_path_buf(),
+    }
 }
 
 /// How long a self-write suppression entry stays valid — echoes arrive

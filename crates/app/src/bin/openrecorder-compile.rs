@@ -147,6 +147,25 @@ fn run() -> Result<()> {
     };
     app::ensure_output_differs(&input, &output)?;
 
+    // `MainForm.CompileToEXE` shows the trial reminder BEFORE touching
+    // the runner template (MainForm.cs:1144 precedes
+    // `AssemblyDefinition.ReadAssembly` at :1164), so it appears even
+    // when the template is missing. `compile_macro` is
+    // read+parse+`compile_commands` — do the read/parse here so the
+    // command count (and the reminder) are known up front.
+    // `verifyResult != VerifyResult.OK` gates the 30-command cap — the
+    // CLI reads the same persisted licence (`license.json` / HKCU
+    // import) the UI uses.
+    let record = eng::load_license();
+    let licensed = eng::verify_credentials(&record.email, &record.code) == eng::VerifyResult::Ok;
+    let text = eng::mcr::read_text_csharp(&input.to_string_lossy())
+        .with_context(|| format!("cannot read {}", input.display()))?;
+    let commands = eng::mcr::parse_commands(&text)
+        .with_context(|| format!("cannot parse {}", input.display()))?;
+    if !licensed && commands.len() > app::TRIAL_COMMAND_LIMIT {
+        eprintln!("{}", app::TRIAL_LIMIT_MESSAGE);
+    }
+
     let runner = match &args.runner {
         Some(p) => p.clone(),
         None => app::default_runner_template().context(
@@ -163,24 +182,6 @@ fn run() -> Result<()> {
         bail!("output path is the runner template: {}", output.display());
     }
 
-    // `MainForm.CompileToEXE` gates the 30-command cap on
-    // `verifyResult != VerifyResult.OK` — the CLI reads the same
-    // persisted licence (`license.json` / HKCU import) the UI uses.
-    let record = eng::load_license();
-    let licensed = eng::verify_credentials(&record.email, &record.code) == eng::VerifyResult::Ok;
-
-    // `MainForm.CompileToEXE` shows the trial reminder BEFORE writing the
-    // exe (MainForm.cs:1144 precedes `assemblyDefinition.Write`), so it
-    // appears even when the compile itself fails. `compile_macro` is
-    // read+parse+`compile_commands` — do the read/parse here so the
-    // command count (and the reminder) are known up front.
-    let text = eng::mcr::read_text_csharp(&input.to_string_lossy())
-        .with_context(|| format!("cannot read {}", input.display()))?;
-    let commands = eng::mcr::parse_commands(&text)
-        .with_context(|| format!("cannot parse {}", input.display()))?;
-    if !licensed && commands.len() > app::TRIAL_COMMAND_LIMIT {
-        eprintln!("{}", app::TRIAL_LIMIT_MESSAGE);
-    }
     let report = app::compile_commands(&commands, &output, &runner, &args.settings, licensed)?;
     println!(
         "Build successful: {} command(s) compiled to {}",

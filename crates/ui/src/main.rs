@@ -1027,6 +1027,21 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     }
     {
         let weak = window.as_weak();
+        // Keyboard-opened ContextMenuStrip (Shift+F10 / Menu key):
+        // WinForms highlights the first selectable item on open; the
+        // mouse path leaves `sel_top` at -1. Seed it here — the slint
+        // open handler already reset the rest of the nav state.
+        window.on_context_menu_kb_opened(move || {
+            guard_ui_action(|| {
+                let Some(win) = weak.upgrade() else { return };
+                let items = win.get_context_menu_items();
+                let top = ui::context_nav::top_rows(&items);
+                win.set_context_nav_sel_top(ui::context_nav::first_sel(&top));
+            });
+        });
+    }
+    {
+        let weak = window.as_weak();
         // Incremental-search buffer: (text, last-keystroke). Resets after
         // a 1s pause; a repeated final char restarts the buffer so
         // "sss" cycles S-items like WinForms.

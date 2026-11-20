@@ -72,7 +72,7 @@ pub struct ContextNavResult {
 }
 
 /// First selectable row index, -1 when the level has none.
-fn first_sel(rows: &[NavRow]) -> i32 {
+pub fn first_sel(rows: &[NavRow]) -> i32 {
     rows.iter()
         .position(|r| r.selectable)
         .map(|i| i as i32)
@@ -93,6 +93,10 @@ fn last_sel(rows: &[NavRow]) -> i32 {
 /// on the last — the WinForms `ToolStripDropDown` rule shared with
 /// `menu_nav`/`popup_nav`.
 fn step(rows: &[NavRow], from: i32, dir: i32) -> i32 {
+    // `from` can go stale when the row set shrinks under an open menu —
+    // an out-of-range index would otherwise pin the highlight forever
+    // since the scan below returns -1.
+    let from = if from >= rows.len() as i32 { -1 } else { from };
     if from < 0 {
         return if dir > 0 {
             first_sel(rows)

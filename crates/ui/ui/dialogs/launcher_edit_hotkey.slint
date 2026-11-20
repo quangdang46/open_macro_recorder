@@ -20,8 +20,10 @@
 // The launcher HotkeyControl maps only Ctrl/Alt/Shift (HotkeyModifiersNative
 //
 // internal notes:
-//   * DialogKeyScope already maps Enter -> `ok()` / Esc -> `cancel()`
-//     (AcceptButton/CancelButton equivalents).
+//   * DialogKeyScope maps Enter -> `ok()` / Esc -> `cancel()`
+//     (AcceptButton/CancelButton equivalents), gated by `enter-commits`
+//     so a FOCUSED button (browse/OK/Cancel) activates itself on Enter
+//     like WinForms — same mechanism as EditDialogBase's btn-keys.
 //   * OpenFileDialog ("Macro files|*.mcr") is a `browse()` callback; the
 //     host supplies the picker (rfd is not a ui dependency yet).
 
@@ -75,6 +77,13 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
         height: parent.height;
         // hotkeyControl1 focused: bare Enter stores the chord first, then OK.
         hotkey-focused: hk.has-focus;
+        // WinForms activates the FOCUSED button on Enter: while browse,
+        // OK or Cancel holds focus, Enter must reach the button's own
+        // handler (WinKeyScope `enter-activates`) instead of committing
+        // ok() — Enter on "browse..." opens the picker, Enter on Cancel
+        // cancels. Everywhere else Enter is the AcceptButton -> ok().
+        enter-commits: !(btn-browse.has-focus || btn-ok.has-focus
+            || btn-cancel.has-focus);
         ok => { root.ok(); }
         cancel => { root.cancel(); }
     Text {
@@ -93,7 +102,7 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
     }
 
     // btnBrowse "browse..." @276,12 75x23
-    DlgButton {
+    btn-browse := DlgButton {
         x: 276px;
         y: 12px;
         width: 75px;
@@ -120,7 +129,7 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
     }
 
     // btnOK @195,101 75x23 — AcceptButton in C#.
-    DlgButton {
+    btn-ok := DlgButton {
         x: 195px;
         y: 101px;
         width: 75px;
@@ -129,7 +138,7 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
     }
 
     // btnCancel @276,101 75x23 — CancelButton in C#.
-    DlgButton {
+    btn-cancel := DlgButton {
         x: 276px;
         y: 101px;
         width: 75px;

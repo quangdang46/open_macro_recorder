@@ -509,6 +509,11 @@ export component MainWindow inherits Window {
     // Insert subtree carries insert_spec action ids — see
     // context_menu::is_edit_action for the routing rule.
     callback context-menu-action(string);
+    // Fired after a keyboard-opened (Shift+F10 / Menu key) context menu
+    // becomes visible — Rust seeds `context-nav-sel-top` with the first
+    // selectable row, matching WinForms ContextMenuStrip keyboard
+    // invocation (mouse opens start unhighlighted).
+    callback context-menu-kb-opened();
 
     // ---- context menu keyboard navigation (WinForms ContextMenuStrip)
     // State machine lives in Rust (`context_nav.rs`): `kb.key-pressed`
@@ -1352,29 +1357,11 @@ export component MainWindow inherits Window {
                             false
                         }
                         context-menu-request(x, y) => {
-                            // List-local -> body coords: 32px caption +
-                            // 24px MenuStrip + palette rail (41px design
-                            // ~0.68 AutoScale, 0px when "Show insert
-                            // toolbar" is off) + toolbar 34px. The list
-                            // renders flush at the rail edge (the C#
-                            // Margin's left inset is invisible), so
-                            // list-local x maps directly — no +4. The C#
-                            // ContextMenuStrip opens at the cursor, so
-                            // the rail width must track its visibility.
-                            root.context-menu-x =
-                                (root.insert-toolbar-visible ? 41px : 0px) + x;
-                            root.context-menu-y =
-                                56px
-                                + (root.standard-toolbar-visible ? 34px : 0px)
-                                + 5px + y;
-                            // Fresh open: no keyboard highlight or open
-                            // popups (WinForms right-click shows none).
-                            root.context-nav-sel-top = -1;
-                            root.context-nav-sel-sub = -1;
-                            root.context-nav-sel-leaf = -1;
-                            root.context-nav-sub1 = -1;
-                            root.context-nav-sub2 = -1;
-                            root.context-menu-visible = true;
+                            root.open-context-menu(x, y);
+                        }
+                        context-menu-keyboard-request(x, y) => {
+                            root.open-context-menu(x, y);
+                            root.context-menu-kb-opened();
                         }
                         escape-request() => {
                             root.context-nav-sel-top = -1;
@@ -1616,6 +1603,32 @@ export component MainWindow inherits Window {
         KeyBinding { keys: @keys(Control + Shift + F5); activated => { root.menu-shortcut("actions.play.x-times"); } }
         KeyBinding { keys: @keys(Control + F5); activated => { root.menu-shortcut("actions.play.selection"); } }
         KeyBinding { keys: @keys(Shift + F5); activated => { root.menu-shortcut("actions.play.from-cursor"); } }
+    }
+
+    /// Shared context-menu open: list-local -> body coords (32px caption
+    /// + 24px MenuStrip + palette rail + toolbar), fresh nav state.
+    function open-context-menu(x: length, y: length) {
+        // 32px caption + 24px MenuStrip + palette rail (41px design
+        // ~0.68 AutoScale, 0px when "Show insert toolbar" is off) +
+        // toolbar 34px. The list renders flush at the rail edge (the C#
+        // Margin's left inset is invisible), so list-local x maps
+        // directly — no +4. The C# ContextMenuStrip opens at the
+        // cursor, so the rail width must track its visibility.
+        root.context-menu-x =
+            (root.insert-toolbar-visible ? 41px : 0px) + x;
+        root.context-menu-y =
+            56px
+            + (root.standard-toolbar-visible ? 34px : 0px)
+            + 5px + y;
+        // Fresh open: no keyboard highlight or open popups (WinForms
+        // right-click shows none; the keyboard path re-seeds
+        // `context-nav-sel-top` via `context-menu-kb-opened`).
+        root.context-nav-sel-top = -1;
+        root.context-nav-sel-sub = -1;
+        root.context-nav-sel-leaf = -1;
+        root.context-nav-sub1 = -1;
+        root.context-nav-sub2 = -1;
+        root.context-menu-visible = true;
     }
 
 }

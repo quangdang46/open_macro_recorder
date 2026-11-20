@@ -10,13 +10,13 @@ export component ColorPickerForm inherits DialogWindow {
     dark-chrome: chrome-dark;
     // C# FormBorderStyle=FixedToolWindow(5): fixed size (no
     // MinimumSize, no resize), tool caption, TopMost, CenterScreen.
-    // WS_EX_TOOLWINDOW captions carry ONLY the close button — the
-    // MinimizeBox/MaximizeBox defaults are moot (no min/max glyphs).
+    // MinimizeBox/MaximizeBox keep their default true, so the caption
+    // carries all three buttons like the reference designer output.
     preferred-width: 284px;
     preferred-height: 145px;
     caption-height: 23px;
-    caption-show-min: false;
-    caption-show-max: false;
+    caption-show-min: true;
+    caption-show-max: true;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;

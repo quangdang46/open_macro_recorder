@@ -1075,13 +1075,15 @@ fn worker_main_inner(this: Arc<Shared>) {
             curr += 1;
             this.curr_cmd_number.store(curr, Ordering::SeqCst);
             // C# calls `SetProgeressBar()` unconditionally after
-            // `_currCmdNumber++` — the call fires even for the aborted
-            // command (it early-returns internally on IsStopped). Emit
-            // the event first so subscribers see the same sequence.
-            this.emit(PlaybackEvent::ProgressChanged {
-                current: curr,
-                total: cmd_len,
-            });
+            // `_currCmdNumber++`, but the method early-returns on
+            // `IsStopped` — on the abort path the progress update is
+            // suppressed, so only emit when still running.
+            if !this.is_stopped.load(Ordering::SeqCst) {
+                this.emit(PlaybackEvent::ProgressChanged {
+                    current: curr,
+                    total: cmd_len,
+                });
+            }
             if this.is_stopped.load(Ordering::SeqCst) {
                 this.finish();
                 return;

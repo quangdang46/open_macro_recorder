@@ -45,28 +45,6 @@ use super::screen_iface::{
 mod metrics {
     pub const CXSCREEN: i32 = 0; // SM_CXSCREEN
     pub const CYSCREEN: i32 = 1; // SM_CYSCREEN
-    pub const XVIRTUALSCREEN: i32 = 76; // SM_XVIRTUALSCREEN
-    pub const YVIRTUALSCREEN: i32 = 77; // SM_YVIRTUALSCREEN
-    pub const CXVIRTUALSCREEN: i32 = 78; // SM_CXVIRTUALSCREEN
-    pub const CYVIRTUALSCREEN: i32 = 79; // SM_CYVIRTUALSCREEN
-}
-
-/// Virtual-screen rect `(left, top, right, bottom)` covering every monitor:
-/// `SM_XVIRTUALSCREEN`, `SM_YVIRTUALSCREEN`, `+ SM_CX/CYVIRTUALSCREEN`.
-/// `#[cfg(windows)]` only — on other platforms the metrics do not exist.
-#[cfg(windows)]
-fn virtual_screen_rect() -> Rect {
-    // SAFETY: GetSystemMetrics has no preconditions and cannot fail.
-    unsafe {
-        Rect::new(
-            win::GetSystemMetrics(metrics::XVIRTUALSCREEN),
-            win::GetSystemMetrics(metrics::YVIRTUALSCREEN),
-            win::GetSystemMetrics(metrics::XVIRTUALSCREEN)
-                + win::GetSystemMetrics(metrics::CXVIRTUALSCREEN),
-            win::GetSystemMetrics(metrics::YVIRTUALSCREEN)
-                + win::GetSystemMetrics(metrics::CYVIRTUALSCREEN),
-        )
-    }
 }
 
 /// Primary-monitor width — port of `Host.ScreenWidth =
@@ -365,13 +343,4 @@ pub fn foreground_window_rect_strict() -> Option<Option<Rect>> {
         }
         Some(Some(Rect::new(r.left, r.top, r.right, r.bottom)))
     }
-}
-
-/// Convenience for callers that want the whole virtual screen as a capture
-/// rect (all monitors, negative origins included). Not used by the trait
-/// surface — `screen_match` builds its own regions — but handy for the
-/// headless/scheduler "capture everything" case.
-#[cfg(windows)]
-pub fn virtual_screen_capture_rect() -> Rect {
-    virtual_screen_rect()
 }

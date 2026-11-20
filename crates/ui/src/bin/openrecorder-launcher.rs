@@ -361,6 +361,13 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     // (EditHotkeyForm/SettingsForm) — same mechanism the recorder uses.
     openrecorder_ui::dialog_shell::set_launcher_dialog_parent(&window);
 
+    // Shared UI state — created BEFORE the window-level handlers below
+    // so they can gate on `dialog_open` (C# `ShowDialog` modality: the
+    // owner can't be closed/minimised/exited while a dialog is up).
+    // `LauncherRuntime` is cheaply cloneable (shared inner) — the local
+    // `runtime` below still wires the show/exit command channel.
+    let state = Rc::new(RefCell::new(LauncherState::new(runtime.clone())));
+
     // Custom WinForms caption on the launcher window itself: register
     // its NSWindow for the AppKit monitor (drag/close/edge-resize) and
     // install the monitor — this bin has no recorder main window, so
@@ -376,8 +383,14 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     // callbacks on every platform.
     {
         let weak_cap = window.as_weak();
+        let state_cap = Rc::clone(&state);
         window.on_minimize(move || {
             guard_ui_action(|| {
+                // C# `ShowDialog` disables the owner — its caption
+                // min/max can't fire while a launcher dialog is modal.
+                if state_cap.borrow().dialog_open {
+                    return;
+                }
                 if let Some(w) = weak_cap.upgrade() {
                     w.window().set_minimized(true);
                 }
@@ -386,8 +399,12 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     }
     {
         let weak_cap = window.as_weak();
+        let state_cap = Rc::clone(&state);
         window.on_maximize_toggle(move || {
             guard_ui_action(|| {
+                if state_cap.borrow().dialog_open {
+                    return;
+                }
                 if let Some(w) = weak_cap.upgrade() {
                     let maximized =
                         strips::toggle_window_maximize(w.window(), w.get_window_maximized());
@@ -430,8 +447,6 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             let _ = tx.send(LauncherCmd::Exit);
         }
     });
-
-    let state = Rc::new(RefCell::new(LauncherState::new(runtime)));
 
     // ---- playback strip (PlaybackForm port) -------------------------------
     // The launcher's `Replay` shows the same borderless top-most strip the
@@ -516,8 +531,18 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     // SaveHotkeysToRegistry + quit.
     {
         let runtime = state.borrow().runtime.clone();
+        let state_close = Rc::clone(&state);
         window.window().on_close_requested(move || {
             guard_ui_callback(|| {
+                // C# `ShowDialog` disables the owner — its close can't
+                // fire while a launcher dialog is modal. Veto (keep the
+                // window shown) rather than ignore: `quit_event_loop`
+                // below is the only path that ends the process, so
+                // swallowing the request without a response would leave
+                // the OS close hanging.
+                if state_close.borrow().dialog_open {
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
                 runtime.playback_strip_close();
                 if let Err(e) = runtime.save() {
                     eprintln!("openrecorder-launcher: cannot save hotkeys: {e}");
@@ -533,6 +558,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     // ---- toolbar callbacks ---------------------------------------------------
     {
         let weak = window.as_weak();
+        let state_mt = Rc::clone(&state);
         #[cfg(any(windows, target_os = "macos"))]
         let tray = Rc::clone(&tray);
         window.on_minimize_to_tray(move || {
@@ -541,6 +567,14 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             // already set `hidden = true`.)
             guard_ui_action(|| {
                 let Some(win) = weak.upgrade() else { return };
+                if state_mt.borrow().dialog_open {
+                    // C# `ShowDialog` disables the owner — it can't be
+                    // minimised to tray while a dialog is modal. Undo
+                    // the .slint-side `hidden = true` so the property
+                    // stays consistent with the still-visible window.
+                    win.set_hidden(false);
+                    return;
+                }
                 let _ = win.hide();
                 #[cfg(any(windows, target_os = "macos"))]
                 {
@@ -553,9 +587,16 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     }
     {
         let weak = window.as_weak();
+        let state_show = Rc::clone(&state);
         let tray = Rc::clone(&tray);
         window.on_show_requested(move || {
             guard_ui_action(|| {
+                // C# `Show()` on the disabled owner is a no-op while a
+                // dialog is modal — and `invoke_focus_list` would steal
+                // keyboard focus from it.
+                if state_show.borrow().dialog_open {
+                    return;
+                }
                 if let Some(win) = weak.upgrade() {
                     // Tray-layer restore — C# tray paths do a plain
                     // Show(), no TopMost pulse.
@@ -566,7 +607,17 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     }
     {
         let state = Rc::clone(&state);
-        window.on_exit_requested(move || guard_ui_action(|| exit_app(&state)));
+        window.on_exit_requested(move || {
+            guard_ui_action(|| {
+                // C# `ShowDialog` disables the owner — its caption X /
+                // exit path can't fire while a dialog is modal (the
+                // dialog's own X is the Cancel path).
+                if state.borrow().dialog_open {
+                    return;
+                }
+                exit_app(&state);
+            });
+        });
     }
 
     // ---- list callbacks -------------------------------------------------------
@@ -840,7 +891,18 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     if let Some(t) = tray.borrow().as_ref() {
                         for event in t.poll_events() {
                             match event {
-                                TrayEvent::ShowWindow => show_window(&win, &tray, false),
+                                // Unreachable while a dialog is modal
+                                // (the tray icon is hidden with the
+                                // window), but gate anyway — `show_window`
+                                // would steal focus from the dialog.
+                                TrayEvent::ShowWindow => {
+                                    if !state.borrow().dialog_open {
+                                        show_window(&win, &tray, false);
+                                    }
+                                }
+                                // C# `Application.Exit` is NOT blocked by
+                                // a modal dialog — the tray Exit path
+                                // still quits (same as `LauncherCmd::Exit`).
                                 TrayEvent::Exit => exit_app(&state),
                             }
                         }
@@ -855,7 +917,8 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // Windows/macOS only: without a tray backend (Linux) hiding
                 // the window would leave no restore path.
                 #[cfg(any(windows, target_os = "macos"))]
-                if !win.get_hidden()
+                if !state.borrow().dialog_open
+                    && !win.get_hidden()
                     && (win.window().is_minimized()
                         || strips::native_window_minimized(win.window()))
                 {
@@ -870,7 +933,14 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // Runtime handlers (instance-server ShowMe, request_exit).
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
-                        LauncherCmd::ShowWindow => show_window(&win, &tray, true),
+                        // C# `ShowMe` -> Show() on the disabled owner is
+                        // inert while a dialog is modal; skipping also
+                        // keeps `invoke_focus_list` from stealing focus.
+                        LauncherCmd::ShowWindow => {
+                            if !state.borrow().dialog_open {
+                                show_window(&win, &tray, true);
+                            }
+                        }
                         LauncherCmd::Exit => exit_app(&state),
                     }
                 }
