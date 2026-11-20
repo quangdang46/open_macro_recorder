@@ -1075,13 +1075,17 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
     }
     // `MessageBox.Show("Are you sure?", "Confirm", YesNo, Question)` —
     // the C# icon is Question (32); rfd has no Question level, so
-    // Warning is the closest available (internal notes.md).
+    // Warning is the closest available (internal notes.md). rfd runs a
+    // nested run loop on macOS — mark the owner modal so a second
+    // Delete keypress can't stack another confirm.
+    state.borrow_mut().dialog_open = true;
     let confirmed = openrecorder_ui::dialog_shell::message_dialog()
         .set_title("Confirm")
         .set_description("Are you sure?")
         .set_level(rfd::MessageLevel::Warning)
         .set_buttons(rfd::MessageButtons::YesNo)
         .show();
+    state.borrow_mut().dialog_open = false;
     if confirmed != rfd::MessageDialogResult::Yes {
         return;
     }

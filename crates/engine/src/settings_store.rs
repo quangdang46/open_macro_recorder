@@ -160,6 +160,9 @@ pub fn load_recent_files_from(path: &Path) -> Vec<String> {
         return Vec::new();
     };
     let mut files: Vec<String> = serde_json::from_str(&text).unwrap_or_default();
+    // C# `RecentFiles()` skips `IsNullOrEmpty` entries — a hand-edited
+    // `[""]` must not produce a phantom menu row.
+    files.retain(|f| !f.is_empty());
     files.truncate(MAX_RECENT_FILES);
     files
 }

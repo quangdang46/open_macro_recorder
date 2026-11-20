@@ -924,6 +924,9 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
         ctx.recorder.unregister_all_hotkeys();
     }
     let Some(cmd) = command_at(ctx, index) else {
+        // Opener can't run — consume the pending state through the
+        // Cancel path or every later edit/insert stays refused.
+        finish_edit(ctx, dialog_id, DialogOutcome::Cancelled);
         ctx.refresh.set(true);
         return;
     };
@@ -942,6 +945,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
             });
             if let Err(e) = result {
                 eprintln!("openrecorder: cannot open edit dialog: {e}");
+                finish_edit(ctx, dialog_id, DialogOutcome::Cancelled);
             }
         }};
     }
@@ -953,6 +957,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
             let result = $open(move |outcome| finish_edit(&ctx2, dialog_id, outcome));
             if let Err(e) = result {
                 eprintln!("openrecorder: cannot open edit dialog: {e}");
+                finish_edit(ctx, dialog_id, DialogOutcome::Cancelled);
             }
         }};
     }
@@ -973,7 +978,10 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                     );
                 }
                 Ok(None) => finish_edit(ctx, dialog_id, DialogOutcome::Cancelled),
-                Err(e) => eprintln!("openrecorder: cannot open edit dialog: {e}"),
+                Err(e) => {
+                    eprintln!("openrecorder: cannot open edit dialog: {e}");
+                    finish_edit(ctx, dialog_id, DialogOutcome::Cancelled);
+                }
             }
         }};
     }
@@ -1038,7 +1046,10 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                     });
                 }
                 Ok(None) => finish_edit(ctx, dialog_id, DialogOutcome::Cancelled),
-                Err(e) => eprintln!("openrecorder: cannot open edit dialog: {e}"),
+                Err(e) => {
+                    eprintln!("openrecorder: cannot open edit dialog: {e}");
+                    finish_edit(ctx, dialog_id, DialogOutcome::Cancelled);
+                }
             }
         }
         DialogKind::EditCloseWindow => edit2!(
@@ -1080,7 +1091,10 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                     });
                 }
                 Ok(None) => finish_edit(ctx, dialog_id, DialogOutcome::Cancelled),
-                Err(e) => eprintln!("openrecorder: cannot open edit dialog: {e}"),
+                Err(e) => {
+                    eprintln!("openrecorder: cannot open edit dialog: {e}");
+                    finish_edit(ctx, dialog_id, DialogOutcome::Cancelled);
+                }
             }
         }
         DialogKind::EditIfWndInFocus => {
@@ -1104,7 +1118,10 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                     });
                 }
                 Ok(None) => finish_edit(ctx, dialog_id, DialogOutcome::Cancelled),
-                Err(e) => eprintln!("openrecorder: cannot open edit dialog: {e}"),
+                Err(e) => {
+                    eprintln!("openrecorder: cannot open edit dialog: {e}");
+                    finish_edit(ctx, dialog_id, DialogOutcome::Cancelled);
+                }
             }
         }
         DialogKind::EditIfProcess => {
@@ -1127,7 +1144,10 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                     });
                 }
                 Ok(None) => finish_edit(ctx, dialog_id, DialogOutcome::Cancelled),
-                Err(e) => eprintln!("openrecorder: cannot open edit dialog: {e}"),
+                Err(e) => {
+                    eprintln!("openrecorder: cannot open edit dialog: {e}");
+                    finish_edit(ctx, dialog_id, DialogOutcome::Cancelled);
+                }
             }
         }
         DialogKind::EditSetClip => edit2!(
@@ -2980,6 +3000,10 @@ fn playback_finished_empty(ctx: &ShellCtx, start_index: usize, is_current: bool)
         .state
         .borrow_mut()
         .playback_finished(0, start_index, is_current);
+    // Same restore-push as `on_playback_finished`: a pending
+    // `x_times_restore` must not leave the recorder's settings stale.
+    ctx.recorder
+        .push_settings_no_hotkeys(ctx.state.borrow().settings().clone());
     ctx.refresh.set(true);
     if let Some(idx) = done.selected {
         ctx.state.borrow_mut().request_ensure_visible(idx);
@@ -3283,8 +3307,10 @@ pub fn on_playback_finished(
     // `frmPlay_PlaybackFinished` restores `Settings.NumberOfPlaybacks`
     // in the single global store; the recorder keeps its own copy, so
     // push the restored value back or the next PLAY hotkey inherits
-    // the stale X-times count.
-    sync_settings(ctx);
+    // the stale X-times count. `finish_playback` already cycled the
+    // hotkeys — push without re-arming.
+    ctx.recorder
+        .push_settings_no_hotkeys(ctx.state.borrow().settings().clone());
     ctx.refresh.set(true);
     // C# `frmPlay_PlaybackFinished` selects the last-played row and calls
     // `listCommands.EnsureVisible` (:627). PlayThenRecord never reaches

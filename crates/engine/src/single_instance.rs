@@ -235,6 +235,9 @@ impl ShowMeRequest {
     /// UTF-8. Only the extracted path is lossy-decoded.
     fn decode(buf: &[u8]) -> Self {
         if buf.starts_with(b"openrecorder-instance-v2\n") {
+            // A v2-marked buffer that fails strict decode is treated as
+            // a plain "bring to front" — NOT legacy-parsed, or the magic
+            // header line would surface as a bogus `.mcr` path.
             return Self::decode_v2(buf).unwrap_or_default();
         }
         let text = String::from_utf8_lossy(buf);
@@ -268,7 +271,9 @@ impl ShowMeRequest {
         let len_str = std::str::from_utf8(&after_flags[..nl2]).ok()?;
         let path_len: usize = len_str.parse().ok()?;
         let path_bytes = &after_flags[nl2 + 1..];
-        if path_len > path_bytes.len() {
+        // Strict: the declared length must consume the whole tail —
+        // the encoder never emits trailing bytes.
+        if path_len != path_bytes.len() {
             return None;
         }
         let path_bytes = &path_bytes[..path_len];

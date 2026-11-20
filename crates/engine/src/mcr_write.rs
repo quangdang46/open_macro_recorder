@@ -90,8 +90,19 @@ pub fn write_commands_to_file(
     path: impl AsRef<Path>,
     commands: &[SharedCommand],
 ) -> io::Result<()> {
+    // C# `StreamWriter.WriteLine(c.ToString())`: the platform newline is
+    // the line TERMINATOR only — a `'\n'` embedded inside a `to_line()`
+    // (unescaped label/caption/filename fields) stays LF. A global
+    // `replace('\n', newline)` would corrupt those on Windows.
     let newline = if cfg!(windows) { "\r\n" } else { "\n" };
-    std::fs::write(path, serialize_commands(commands).replace('\n', newline))
+    let mut out = String::new();
+    for cmd in commands {
+        if let Ok(c) = cmd.lock() {
+            out.push_str(&c.to_line());
+            out.push_str(newline);
+        }
+    }
+    std::fs::write(path, out)
 }
 
 // ---------------------------------------------------------------------------

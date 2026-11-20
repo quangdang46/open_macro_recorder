@@ -928,6 +928,14 @@ impl Inner {
         if self.is_recording() {
             return RecordStartOutcome::AlreadyRecording;
         }
+        // `InsertAtCursor` without a cursor index collapses to Replace in
+        // `merge_recorded` — normalize up front so `RecordMergeInfo.mode`
+        // and the selection remap see the same mode the merge used.
+        let (mode, at_index) = if mode == RecordMergeMode::InsertAtCursor && at_index.is_none() {
+            (RecordMergeMode::Replace, None)
+        } else {
+            (mode, at_index)
+        };
         // Original Record(): the overwrite prompt applies to Replace only.
         if mode == RecordMergeMode::Replace
             && at_index.is_none()
@@ -1508,8 +1516,11 @@ impl Inner {
 
         if mode == PlayMode::PlayAllThenRecord {
             // Original early-returns BEFORE `RegisterHotKeys` — the main
-            // chords are never re-armed in this window; `begin_recording`
-            // installs the record set itself.
+            // chords are never re-armed in this window. C#
+            // `PlaybackForm_FormClosing` unregisters `_hkAbort`/`_hkPause`
+            // before `PlaybackFinished` -> `Record()`; do the same so the
+            // abort-play chord can't squat a key the record set needs.
+            engine.unregister_playback_hotkeys();
             self.close_playback_strip.store(true, Ordering::SeqCst);
             self.begin_recording(RecordMergeMode::Append, None);
             return;
@@ -1705,6 +1716,19 @@ impl RecorderApp {
         if !self.inner.is_recording() {
             self.inner.clear_armed_hotkeys();
             self.inner.register_main_hotkeys();
+        }
+        self.inner.notify();
+    }
+
+    /// Push a settings snapshot WITHOUT the unregister/register hotkey
+    /// cycle — for paths where the armed set is already correct (e.g.
+    /// `playback_finished` restoring `NumberOfPlaybacks` right after
+    /// `finish_playback` re-armed the mains; cycling again would needlessly
+    /// respawn the macOS event tap).
+    pub fn push_settings_no_hotkeys(&self, settings: Settings) {
+        *lock(&self.inner.settings) = settings;
+        if let Some(engine) = self.inner.engine() {
+            engine.set_settings(self.inner.settings());
         }
         self.inner.notify();
     }

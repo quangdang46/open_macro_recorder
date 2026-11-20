@@ -142,8 +142,10 @@ impl IfFileExistsCommand {
         if self.filename.contains('*') || self.filename.contains('?') {
             // Path.GetDirectoryName/GetFileName split on both separators so
             // Windows-style paths behave like the C# on any host OS.
+            // Keep the separator: `Path.GetDirectoryName("C:\\*.txt")`
+            // returns `"C:\\"` (the root), not `"C:"` (drive-relative).
             let (dir, name) = match self.filename.rfind(['/', '\\']) {
-                Some(i) => (&self.filename[..i], &self.filename[i + 1..]),
+                Some(i) => (&self.filename[..=i], &self.filename[i + 1..]),
                 None => ("", self.filename.as_str()),
             };
             // `Path.GetDirectoryName("*.txt")` returns `""` (NOT null),
@@ -156,9 +158,21 @@ impl IfFileExistsCommand {
             if dir.is_empty() {
                 panic!("The path is empty.");
             }
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return false;
+            // `Path.GetDirectoryName` keeps the separator (`C:\*.txt` ->
+            // `C:\`), but on Unix a `\` inside an otherwise-/ path is a
+            // literal char — trim the trailing separator unless `dir` is
+            // a filesystem root (`/`, `\`, `X:\`).
+            let trimmed = dir.trim_end_matches(['/', '\\']);
+            let dir_fs = if trimmed.is_empty() || trimmed.ends_with(':') {
+                dir
+            } else {
+                trimmed
             };
+            // `Directory.GetFiles` throws for a missing/unreadable dir —
+            // same panic->"Error executing command" convention as the
+            // empty-dir case above (xplat's `catch { false }` is the
+            // approximation being deliberately improved on).
+            let entries = std::fs::read_dir(dir_fs).unwrap_or_else(|e| panic!("{e}"));
             return entries.flatten().any(|e| {
                 e.path().is_file() && wildcard_match(name, &e.file_name().to_string_lossy())
             });
@@ -574,18 +588,12 @@ pub struct IfPixelColorCommand {
 
 impl MacroCommand for IfPixelColorCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        let ok = match get_pixel_color(self.x, self.y, ctx.host) {
-            None => false,
-            Some(c) => {
-                let flag = self.color == c;
-                if self.not_equals {
-                    !flag
-                } else {
-                    flag
-                }
-            }
-        };
-        if_process(ok, ctx)
+        // C# `GetPixelUintColor` never fails: `GetPixel` returns
+        // CLR_INVALID (0xFFFFFFFF), swapped to 0x00FF00FF — so a failed
+        // read still feeds the NOTEquals comparison.
+        let c = get_pixel_color(self.x, self.y, ctx.host).unwrap_or(0x00FF00FF);
+        let flag = self.color == c;
+        if_process(if self.not_equals { !flag } else { flag }, ctx)
     }
     fn command_name(&self) -> &'static str {
         "IF PIXEL COLOR EQUALS"
@@ -894,16 +902,12 @@ impl IfPixelColorCommand {
     /// flow control; `relative_coordinates` is ignored exactly like the
     /// original `EvaluateCondition` (see the struct doc).
     pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
-        match get_pixel_color(self.x, self.y, host) {
-            None => false,
-            Some(c) => {
-                let eq = self.color == c;
-                if self.not_equals {
-                    !eq
-                } else {
-                    eq
-                }
-            }
+        let c = get_pixel_color(self.x, self.y, host).unwrap_or(0x00FF00FF);
+        let eq = self.color == c;
+        if self.not_equals {
+            !eq
+        } else {
+            eq
         }
     }
 }

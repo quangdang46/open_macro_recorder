@@ -184,6 +184,9 @@ pub struct HotkeyManager {
     ops: Arc<Mutex<VecDeque<HotkeyOp>>>,
     thread_id: AtomicU32,
     join: Mutex<Option<JoinHandle<()>>>,
+    /// Serializes `ensure_thread` so concurrent registrations can't spawn
+    /// duplicate pumps over the same `ops` queue.
+    spawn_lock: Mutex<()>,
 }
 
 impl HotkeyManager {
@@ -192,10 +195,15 @@ impl HotkeyManager {
             ops: Arc::new(Mutex::new(VecDeque::new())),
             thread_id: AtomicU32::new(0),
             join: Mutex::new(None),
+            spawn_lock: Mutex::new(()),
         }
     }
 
     fn ensure_thread(&self) -> bool {
+        // Serialize spawn: two concurrent callers must not both observe
+        // `thread_id == 0` and start duplicate pumps sharing `ops` (ops
+        // are per-pump state, so a stray pump would swallow unregisters).
+        let _spawn_guard = self.spawn_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.thread_id.load(Ordering::Acquire) != 0 {
             return true;
         }
@@ -599,17 +607,19 @@ impl InputHook {
             .spawn(move || {
                 let mut on_event = on_event;
                 loop {
+                    // Check quit EVERY iteration: a sustained event flood
+                    // keeps `recv_timeout` returning Ok, so a quit checked
+                    // only on timeout could starve `Drop`'s join forever.
+                    if dispatcher_quit_rx.try_recv().is_ok() {
+                        return;
+                    }
                     match events_rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(ev) => {
                             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 on_event(ev)
                             }));
                         }
-                        Err(_) => {
-                            if dispatcher_quit_rx.try_recv().is_ok() {
-                                return;
-                            }
-                        }
+                        Err(_) => {}
                     }
                 }
             })?;

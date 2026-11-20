@@ -583,12 +583,15 @@ impl MacroCommand for MouseCommand {
                     match ctx.host.foreground_window_rect_strict() {
                         None => ctx.host.set_cursor_pos(x, y),
                         Some(None) => {}
-                        Some(Some(rect)) => ctx.host.set_cursor_pos(rect.left + x, rect.top + y),
+                        Some(Some(rect)) => ctx
+                            .host
+                            .set_cursor_pos(rect.left.wrapping_add(x), rect.top.wrapping_add(y)),
                     }
                 }
                 CoordinatesMode::RelativeToCurrentMousePosition => {
                     let cur = ctx.host.get_cursor_pos().unwrap_or((0, 0));
-                    ctx.host.set_cursor_pos(cur.0 + x, cur.1 + y);
+                    ctx.host
+                        .set_cursor_pos(cur.0.wrapping_add(x), cur.1.wrapping_add(y));
                 }
                 CoordinatesMode::Absolute => ctx.host.set_cursor_pos(x, y),
             }
@@ -704,8 +707,8 @@ impl MacroCommand for MouseCommand {
         if self.coordinates_mode == CoordinatesMode::RelativeToCurrentMousePosition {
             return;
         }
-        self.mouse_x += dx;
-        self.mouse_y += dy;
+        self.mouse_x = self.mouse_x.wrapping_add(dx);
+        self.mouse_y = self.mouse_y.wrapping_add(dy);
     }
 
     // ---- EditMouseForm dialog accessors (batch 1) ----
@@ -955,9 +958,19 @@ impl MacroCommand for TypeEnvironmentCommand {
         // throw FormatException through the same path as TYPE DATE.
         // .NET returns the raw environment string; `var_os` + lossy
         // keeps non-UTF8 values instead of collapsing them to "".
-        let value = std::env::var_os(&self.var_name)
-            .map(|v| v.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        // `var_os` panics on a key containing '=' or NUL — .NET
+        // `GetEnvironmentVariable` performs no such validation and just
+        // returns null, so those names must read as unset here.
+        let value = if self.var_name.is_empty()
+            || self.var_name.contains('=')
+            || self.var_name.contains('\0')
+        {
+            String::new()
+        } else {
+            std::env::var_os(&self.var_name)
+                .map(|v| v.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
         let text = if ctx.compiled_runner {
             format_local_now(&value)
         } else {

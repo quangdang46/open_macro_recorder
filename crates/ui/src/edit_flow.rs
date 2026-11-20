@@ -608,7 +608,11 @@ enum PendingDialog {
     },
     /// EditSelected/EditCommandAt flow: OK marks dirty + selects; Cancel
     /// is a no-op (the command is only mutated by the dialog on OK).
-    Edit { id: u64, index: usize },
+    Edit {
+        id: u64,
+        index: usize,
+        command: SharedCommand,
+    },
 }
 
 /// Orchestration state for the recorder main window — the Rust counterpart
@@ -1268,6 +1272,12 @@ impl AppState {
     /// `insert-command` callback — palette rail + Insert menus, same ids
     /// as `insert_spec.rs` `action_id`s.
     pub fn insert_command(&mut self, action_id: &str) -> MenuOutcome {
+        // C# `ShowDialog` is modal — no collection mutation (including
+        // the import picker) may start while an edit/insert dialog is
+        // pending; the Slint dialogs are modeless so guard here.
+        if self.pending_dialog.is_some() {
+            return MenuOutcome::Unhandled;
+        }
         if action_id == "ImportMacro" {
             return MenuOutcome::PickImportFile;
         }
@@ -1343,7 +1353,7 @@ impl AppState {
         // serializing it is correct even if the row already left the
         // collection (record-Replace, file load).
         let payload = Self::serialize_commands(std::slice::from_ref(command));
-        self.undo.log(UndoActionKind::AddCommands, at, payload);
+        self.undo.log(UndoActionKind::AddCommands, index, payload);
     }
 
     /// Edit dispatch — `command-activate` (Enter/double-click) and
@@ -1378,6 +1388,7 @@ impl AppState {
                 self.pending_dialog = Some(PendingDialog::Edit {
                     id: dialog_id,
                     index,
+                    command: command.clone(),
                 });
                 MenuOutcome::ShowEditDialog {
                     index,
@@ -1439,11 +1450,13 @@ impl AppState {
             PendingDialog::Insert { index, command, .. } => {
                 self.finish_insert(index, &command);
             }
-            PendingDialog::Edit { index, .. } => {
+            PendingDialog::Edit { index, command, .. } => {
                 // C# `EditCommandAt` marks dirty on OK, then
                 // RefreshGrid + `Items[idx].Selected = true;
                 // Focused = true` — collapsing any multi-selection to
-                // the single edited row.
+                // the single edited row. Resolve the LIVE index: rows
+                // may have shifted while the modeless dialog was open.
+                let index = self.index_of_command(&command).unwrap_or(index);
                 if index < self.collection.len() {
                     self.dirty = true;
                     self.selection = vec![index];
@@ -1987,6 +2000,11 @@ impl AppState {
     /// first selected row, or at index 0 with no selection (C# quirk:
     /// NOT the end). Logs `AddCommands`, marks dirty.
     pub fn import_file(&mut self, path: &str) -> FileOutcome {
+        // Same modal guard as `insert_command` — a pending edit/insert
+        // dialog must not see its rows shift under it.
+        if self.pending_dialog.is_some() {
+            return FileOutcome::NotFound;
+        }
         self.load_file(path, true)
     }
 

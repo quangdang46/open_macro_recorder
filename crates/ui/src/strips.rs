@@ -1275,8 +1275,6 @@ pub struct ChromeWindowEntry(
 );
 #[cfg(target_os = "macos")]
 unsafe impl Send for ChromeWindowEntry {}
-#[cfg(target_os = "macos")]
-unsafe impl Sync for ChromeWindowEntry {}
 
 #[cfg(target_os = "macos")]
 pub static DIALOG_CHROME_WINDOWS: std::sync::Mutex<
@@ -1365,15 +1363,41 @@ fn register_chrome_window(
     window: &objc2::rc::Retained<objc2_app_kit::NSWindow>,
     chrome: DialogWindowChrome,
 ) {
+    // `ChromeWindowEntry` is `Send`-only because every map access is on
+    // the main thread (Slint timers + the NSEvent local monitor); enforce
+    // the invariant at the registration site.
+    debug_assert!(objc2::MainThreadMarker::new().is_some());
+    let key = objc2::rc::Retained::as_ptr(window) as usize;
     if let Ok(mut set) = DIALOG_CHROME_WINDOWS.lock() {
-        // Retain the window: a live entry can never have its address
-        // recycled by AppKit for an unrelated window, so the monitor's
-        // raw-pointer key stays unambiguous for the process lifetime.
-        set.insert(
-            objc2::rc::Retained::as_ptr(window) as usize,
-            ChromeWindowEntry(window.clone(), chrome),
-        );
+        // Retain the window: while the entry lives its address can't be
+        // recycled by AppKit for an unrelated window. The entry is
+        // removed on NSWindowWillClose below so the retained window
+        // (and its view tree) doesn't leak for the process lifetime.
+        set.insert(key, ChromeWindowEntry(window.clone(), chrome));
     }
+    // Drop the map entry when the window closes; afterwards the entry's
+    // own retain was the last one, so AppKit deallocs normally. The
+    // observer token + block are intentionally leaked (one per dialog,
+    // tiny) — dropping the token would unregister the observer before
+    // the close notification could fire.
+    let block = block2::RcBlock::new(
+        move |_note: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+            if let Ok(mut set) = DIALOG_CHROME_WINDOWS.lock() {
+                set.remove(&key);
+            }
+        },
+    );
+    unsafe {
+        let _token = objc2_foundation::NSNotificationCenter::defaultCenter()
+            .addObserverForName_object_queue_usingBlock(
+                Some(objc2_app_kit::NSWindowWillCloseNotification),
+                None,
+                None,
+                &block,
+            );
+        std::mem::forget(_token);
+    }
+    std::mem::forget(block);
 }
 
 /// Register a no-frame TOP-LEVEL window (the launcher's main window)

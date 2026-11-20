@@ -123,9 +123,10 @@ impl MacosHost {
                 true
             }
             Err(_) => {
-                if let Ok(mut list) = self.hotkeys.lock() {
-                    list.clear();
-                }
+                self.hotkeys
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
                 false
             }
         }
@@ -140,7 +141,12 @@ impl MacosHost {
         event: &core_graphics::event::CGEvent,
     ) -> bool {
         let keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
-        let Some(vk) = input::mac_keycode_to_vk(keycode as u16) else {
+        // `as u16` would alias keycodes >= 65536 onto valid ones; real
+        // HID keycodes are small but reject out-of-range explicitly.
+        let Ok(keycode) = u16::try_from(keycode) else {
+            return false;
+        };
+        let Some(vk) = input::mac_keycode_to_vk(keycode) else {
             return false;
         };
         let current = input::flags_to_hotkey_modifiers(event.get_flags());
@@ -208,9 +214,11 @@ impl PlatformHost for MacosHost {
 
     /// `MacHotkeyManager.TryRegister` — accepts ANY vk (dead keys and
     /// unmapped VKs register fine; they just never match a real
-    /// keycode). Re-registering the same `(vk, mods)` replaces the
-    /// existing entry. Returns false only when the tap itself cannot be
-    /// created (missing Accessibility/Input Monitoring permission).
+    /// keycode). Re-registering the same `(vk, mods)` REPLACES the
+    /// existing entry (`_hotkeys.RemoveAll` + `Add` — last-wins, unlike
+    /// Win32 `RegisterHotKey`). Returns false only when the tap itself
+    /// cannot be created (missing Accessibility/Input Monitoring
+    /// permission).
     fn try_register_hotkey(
         &self,
         vk: i32,
@@ -218,16 +226,8 @@ impl PlatformHost for MacosHost {
         on_press: Box<dyn FnMut() + Send>,
     ) -> bool {
         {
-            let mut list = match self.hotkeys.lock() {
-                Ok(l) => l,
-                Err(_) => return false,
-            };
-            // Win32 `RegisterHotKey` fails on a duplicate chord —
-            // first-wins. Mirror that instead of replacing the
-            // callback so colliding registrations resolve like C#.
-            if list.iter().any(|h| h.vk == vk && h.mods == mods) {
-                return false;
-            }
+            let mut list = self.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|h| !(h.vk == vk && h.mods == mods));
             list.push(HotkeyEntry {
                 vk,
                 mods,
@@ -240,17 +240,19 @@ impl PlatformHost for MacosHost {
     /// `MacHotkeyManager.Unregister` — remove every entry with this
     /// `(vk, mods)`; the tap stays alive while other hotkeys remain.
     fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
-        if let Ok(mut list) = self.hotkeys.lock() {
-            list.retain(|h| !(h.vk == vk && h.mods == mods));
-        }
+        self.hotkeys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|h| !(h.vk == vk && h.mods == mods));
     }
 
     /// `MacHotkeyManager.UnregisterAll` — clear the list AND dispose the
     /// tap (`_tap?.Dispose(); _tap = null`).
     fn unregister_hotkeys(&self) {
-        if let Ok(mut list) = self.hotkeys.lock() {
-            list.clear();
-        }
+        self.hotkeys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         *self.hotkey_tap.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 

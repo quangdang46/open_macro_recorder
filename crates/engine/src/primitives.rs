@@ -142,8 +142,79 @@ impl MouseEventCodes {
     /// .NET's numeric path is `Convert.ChangeType` → decimal `int.Parse`:
     /// `0x` hex literals are NOT accepted (they fall to the name lookup and
     /// become `LeftButtonDown`).
+    fn from_discriminant(v: i32) -> Self {
+        match v {
+            513 => Self::LeftButtonDown,
+            514 => Self::LeftButtonUp,
+            512 => Self::Move,
+            522 => Self::Wheel,
+            526 => Self::HorizontalWheel,
+            516 => Self::RightButtonDown,
+            517 => Self::RightButtonUp,
+            519 => Self::MiddleButtonDown,
+            520 => Self::MiddleButtonUp,
+            -1 => Self::Click,
+            -2 => Self::RightClick,
+            _ => Self::Other(v),
+        }
+    }
+
+    /// Discriminant for a member NAME (the same table the whole-string
+    /// name lookup uses); `None` for non-members — inside a comma list
+    /// an unknown element is an ArgumentException for the WHOLE value.
+    fn name_discriminant(name: &str) -> Option<i32> {
+        Some(match name {
+            "LeftButtonDown" => 513,
+            "LeftButtonUp" => 514,
+            "Move" => 512,
+            "Wheel" => 522,
+            "HorizontalWheel" => 526,
+            "RightButtonDown" => 516,
+            "RightButtonUp" => 517,
+            "MiddleButtonDown" => 519,
+            "MiddleButtonUp" => 520,
+            "Click" => -1,
+            "RightClick" => -2,
+            _ => return None,
+        })
+    }
+
+    /// Resolve one comma-list element to its i32 discriminant: decimal
+    /// numeric (i32 range) or member name. `Err(overflow)` propagates
+    /// like .NET's uncaught `OverflowException`; `Ok(None)` marks the
+    /// ArgumentException case (unknown name) which the caller maps to
+    /// the `LeftButtonDown` fallback for the whole value.
+    fn element_discriminant(part: &str) -> Result<Option<i32>, String> {
+        let p = part.trim();
+        if let Ok(v) = p.parse::<i64>() {
+            let v = i32::try_from(v).map_err(|_| format!("Enum.Parse overflow `{part}`"))?;
+            return Ok(Some(v));
+        }
+        let digits = p.strip_prefix(['+', '-']).unwrap_or(p);
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            // All-digit but i64-overflow -> OverflowException, not a name.
+            return Err(format!("Enum.Parse overflow `{part}`"));
+        }
+        Ok(Self::name_discriminant(p))
+    }
+
     pub fn from_event_name(name: &str) -> Result<Self, String> {
         let trimmed = name.trim();
+        // .NET `Enum.Parse` accepts comma-separated lists for ANY enum
+        // (not just [Flags]) and bitwise-ORs the discriminant values —
+        // "Click, Move" -> -1|512 = -1 -> Click; "Move, Wheel" ->
+        // 512|522 = 526 -> HorizontalWheel. An unknown element throws
+        // ArgumentException -> the same LeftButtonDown catch arm.
+        if trimmed.contains(',') {
+            let mut acc: i32 = 0;
+            for part in trimmed.split(',') {
+                match Self::element_discriminant(part)? {
+                    Some(v) => acc |= v,
+                    None => return Ok(Self::LeftButtonDown),
+                }
+            }
+            return Ok(Self::from_discriminant(acc));
+        }
         // .NET `int.Parse` inside `Enum.Parse` throws OverflowException
         // (uncaught) for out-of-int-range numerics — including values
         // beyond i64, which `parse::<i64>` rejects here. Treat an
@@ -158,20 +229,7 @@ impl MouseEventCodes {
         }
         if let Ok(v) = trimmed.parse::<i64>() {
             let v = i32::try_from(v).map_err(|_| format!("Enum.Parse overflow `{name}`"))?;
-            return Ok(match v {
-                513 => Self::LeftButtonDown,
-                514 => Self::LeftButtonUp,
-                512 => Self::Move,
-                522 => Self::Wheel,
-                526 => Self::HorizontalWheel,
-                516 => Self::RightButtonDown,
-                517 => Self::RightButtonUp,
-                519 => Self::MiddleButtonDown,
-                520 => Self::MiddleButtonUp,
-                -1 => Self::Click,
-                -2 => Self::RightClick,
-                _ => Self::Other(v),
-            });
+            return Ok(Self::from_discriminant(v));
         }
         Ok(match trimmed {
             "LeftButtonUp" => Self::LeftButtonUp,
@@ -883,5 +941,32 @@ mod tests {
             MouseEventCodes::from_event_name("not_a_number").unwrap(),
             MouseEventCodes::LeftButtonDown
         );
+    }
+
+    #[test]
+    fn mouse_event_name_comma_list_or_semantics() {
+        // .NET `Enum.Parse` ORs comma-separated discriminants for any
+        // enum: "Click, Move" -> -1|512 = -1 -> Click;
+        // "Move, Wheel" -> 512|522 = 522 -> Wheel;
+        // "513, 514" -> 515 -> Other(515).
+        assert_eq!(
+            MouseEventCodes::from_event_name("Click, Move").unwrap(),
+            MouseEventCodes::Click
+        );
+        assert_eq!(
+            MouseEventCodes::from_event_name("Move, Wheel").unwrap(),
+            MouseEventCodes::Wheel
+        );
+        assert_eq!(
+            MouseEventCodes::from_event_name("513, 514").unwrap(),
+            MouseEventCodes::Other(515)
+        );
+        // An unknown element -> ArgumentException -> LeftButtonDown.
+        assert_eq!(
+            MouseEventCodes::from_event_name("Click, Bogus").unwrap(),
+            MouseEventCodes::LeftButtonDown
+        );
+        // i64-overflow element still propagates OverflowException.
+        assert!(MouseEventCodes::from_event_name("Click, 99999999999999999999999").is_err());
     }
 }

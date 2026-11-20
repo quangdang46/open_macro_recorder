@@ -148,6 +148,16 @@ fn run() -> Result<()> {
              pass --runner <path> or build the workspace",
         )?,
     };
+    // `-o` naming the runner template would overwrite it with
+    // template+payload, corrupting every future compile (and making a
+    // bare `openrecorder-run` self-play that macro).
+    let same_runner = match (output.canonicalize(), runner.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => output == runner,
+    };
+    if same_runner {
+        bail!("output path is the runner template: {}", output.display());
+    }
 
     // `MainForm.CompileToEXE` gates the 30-command cap on
     // `verifyResult != VerifyResult.OK` — the CLI reads the same
