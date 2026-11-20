@@ -36,7 +36,9 @@ use notify::{EventKind, RecursiveMode, Watcher};
 /// does not exist yet (first Save-As), canonicalize the PARENT — which
 /// does exist — and re-append the file name, so the self-write key
 /// still matches the resolved path `notify` will report for the echo.
-fn canon(path: &Path) -> PathBuf {
+/// `pub(crate)` so `AppState::sync_file_watch` resolves candidate paths
+/// with the exact same rules before comparing against `watched_path`.
+pub(crate) fn canon(path: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(path) {
         return c;
     }
@@ -238,6 +240,52 @@ mod tests {
             }
         }
         out
+    }
+
+    /// `canon` on a not-yet-existing file must canonicalize the PARENT
+    /// (which exists) and re-append the file name — macOS `/tmp` is a
+    /// symlink to `/private/tmp`, so `temp_dir()` paths exercise the
+    /// resolution. This is the first-Save-As path where the file itself
+    /// can't be canonicalized.
+    #[test]
+    fn canon_canonicalizes_parent_when_file_missing() {
+        let dir = std::env::temp_dir().join(format!("orw-canon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("not-yet.mcr");
+        assert!(!missing.exists());
+        let want = std::fs::canonicalize(&dir).unwrap().join("not-yet.mcr");
+        assert_eq!(canon(&missing), want);
+        // Sanity: an existing file canonicalizes directly to itself.
+        let existing = dir.join("yes.mcr");
+        std::fs::write(&existing, "x").unwrap();
+        assert_eq!(canon(&existing), std::fs::canonicalize(&existing).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Watch armed on a path that does not exist yet (first Save-As in
+    /// a symlinked temp dir): the parent-dir watch must still deliver
+    /// the external create/modify once the file appears.
+    #[test]
+    fn watch_reports_external_write_to_previously_missing_file() {
+        let dir = std::env::temp_dir().join(format!("orw-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("late.mcr");
+        assert!(!file.exists());
+
+        let w = FileWatch::watch(&file).expect("watcher");
+        assert_eq!(w.watched_path(), &canon(&file));
+        let _ = w.take_pending();
+
+        // First write creates the file (Create-kind events are filtered
+        // out like FSW's Changed-only subscription); the second write is
+        // a Modify that must queue.
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+        std::fs::write(&file, "DELAY : 2\n").unwrap();
+        let pending = wait_pending(&w, Duration::from_secs(5));
+        assert!(!pending.is_empty(), "external write to missing file missed");
+        assert!(pending.iter().all(|p| p == &canon(&file)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

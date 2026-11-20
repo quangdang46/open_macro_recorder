@@ -397,14 +397,13 @@ impl Shared {
     /// (uses the `load_*` snapshot), saves the cursor, raises the timer,
     /// spawns the worker, blocks input and registers the hotkeys.
     fn start(this: &Arc<Self>) {
-        let cmd_len = {
-            let loaded = this.loaded_lock();
-            match loaded.as_ref() {
-                Some(l) if !l.commands.is_empty() => l.commands.len(),
-                _ => return,
-            }
-        };
-        debug_assert!(cmd_len > 0);
+        // C# `StartPlayback` has no empty-collection guard: the worker
+        // thread starts, skips the inner loop and `StopPlayback` fires
+        // `PlaybackFinished(0)` — reachable via Current mode with an
+        // empty selection. Only a never-loaded engine is a no-op.
+        if this.loaded_lock().is_none() {
+            return;
+        }
         // Guard against a second worker while one is alive (see module
         // docs). `worker_done` covers the pause-teardown window where
         // `is_finished()` hasn't flipped yet — a restart landing there
@@ -2299,13 +2298,68 @@ mod tests {
     }
 
     #[test]
-    fn empty_command_list_does_not_start() {
+    fn abort_mid_delay_suppresses_progress_changed() {
+        // C# `SetProgeressBar` early-returns on `IsStopped`: the
+        // ProgressChanged emitted after `_currCmdNumber++` must NOT
+        // fire on the abort path (playback.rs gates the emit on
+        // `!is_stopped`). First DELAY completes normally -> one
+        // ProgressChanged{current:1}; the second is aborted mid-sleep
+        // -> no ProgressChanged{current:2} may appear afterwards.
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![delay(50), delay(60000), kb(65)]);
+        f.engine.start();
+        // Wait until the first delay has completed (ProgressChanged
+        // for index 0) and the worker is inside the long second delay.
+        assert!(wait_for(
+            || f.events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, PlaybackEvent::ProgressChanged { current: 1, .. })),
+            3000
+        ));
+        std::thread::sleep(Duration::from_millis(50));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+        assert!(f.engine.is_stopped());
+        // Drain any in-flight tail, then verify no ProgressChanged was
+        // emitted after the stop — the last progress event must still
+        // be current==1 (the completed first delay only).
+        std::thread::sleep(Duration::from_millis(100));
+        let progress: Vec<usize> = f
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                PlaybackEvent::ProgressChanged { current, .. } => Some(*current),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(progress, vec![1]);
+        assert_eq!(finished_events(&f.events).len(), 1);
+        assert!(!f.host.has_call("send_key:65:KeyDown"));
+    }
+
+    #[test]
+    fn empty_command_list_runs_degenerate_finish() {
+        // C# `StartPlayback` has no empty guard: the worker starts, the
+        // inner loop is skipped and `StopPlayback` fires
+        // `PlaybackFinished(0)` — e.g. Current mode with no selection.
         let f = fixture(settings(), vec![]);
         f.engine.start();
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!f.engine.is_stopped() || !f.engine.worker_alive());
-        assert_eq!(finished_events(&f.events).len(), 0);
-        assert!(send_keys(&f.host).is_empty());
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(finished_events(&f.events).len(), 1);
+        assert!(matches!(
+            finished_events(&f.events)[0],
+            PlaybackEvent::Finished { last_cmd_played: 0 }
+        ));
+        // No command KeyDowns — only the finish-path modifier KeyUps.
+        assert!(send_keys(&f.host).iter().all(|c| c.ends_with("KeyUp")));
     }
 
     #[test]

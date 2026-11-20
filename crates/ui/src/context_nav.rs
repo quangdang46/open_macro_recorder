@@ -864,4 +864,60 @@ mod tests {
         assert_eq!(res.activate.as_deref(), Some("edit.edit-selected"));
         assert!(res.dismiss);
     }
+
+    #[test]
+    fn stale_selection_recovers_when_row_set_shrinks() {
+        // The context menu can rebuild (e.g. after deleting the
+        // selected macro) while a popup stays open — `step` clamps an
+        // out-of-range `from` to -1 so Down lands on the first
+        // selectable row instead of pinning the highlight forever.
+        let t = vec![row(true, false, -1, "a"), row(true, false, -1, "b")];
+        let s = vec![];
+        let l = vec![];
+        let c = ctx(&t, &s, &l);
+        let st = ContextNavState {
+            sel_top: 4, // stale: top level now has only 2 rows
+            ..Default::default()
+        };
+        // Down from the stale index -> first selectable row.
+        let res = nav_key(&st, NavKey::Down, &c);
+        assert_eq!(res.state.sel_top, 0);
+        // Up from the stale index -> last selectable row.
+        let res = nav_key(&st, NavKey::Up, &c);
+        assert_eq!(res.state.sel_top, 1);
+        // Enter on the still-stale index: `get` returns None, so no
+        // activation and no dismiss — no panic, no phantom fire.
+        let res = nav_key(&st, NavKey::Enter, &c);
+        assert!(res.activate.is_none());
+        assert!(!res.dismiss);
+        assert_eq!(res.state.sel_top, 4);
+        // Once re-highlighted, Enter activates the landed row.
+        let st_fixed = ContextNavState {
+            sel_top: 1,
+            ..Default::default()
+        };
+        let res = nav_key(&st_fixed, NavKey::Enter, &c);
+        assert_eq!(res.activate.as_deref(), Some("b"));
+        assert!(res.dismiss);
+    }
+
+    #[test]
+    fn stale_sub_selection_recovers_when_popup_shrinks() {
+        // Same clamp on the sub level: `sel_sub` out of range after the
+        // sub popup shrank must re-land on a selectable row.
+        let t = top();
+        let s = vec![row(true, false, -1, "m0")];
+        let l = vec![];
+        let st = ContextNavState {
+            sel_top: 2,
+            sel_sub: 2, // stale: sub level now has a single row
+            sub1: 2,
+            ..Default::default()
+        };
+        let c = ctx(&t, &s, &l);
+        let res = nav_key(&st, NavKey::Down, &c);
+        assert_eq!(res.state.sel_sub, 0);
+        let res = nav_key(&st, NavKey::Up, &c);
+        assert_eq!(res.state.sel_sub, 0);
+    }
 }

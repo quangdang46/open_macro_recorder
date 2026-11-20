@@ -1427,11 +1427,11 @@ impl Inner {
     fn play_selection_inner(&self, selected: &[usize]) {
         let mut indices = selected.to_vec();
         indices.sort_unstable();
-        if indices.is_empty() {
-            self.set_status("No selection");
-            return;
-        }
-        let start_index = indices[0];
+        // C# `ReplaySelected` has no selection guard: an empty selection
+        // yields an empty `cmdCollection` -> degenerate `Finished(0)`
+        // with `_startingListIndex = -1` -> no row re-selected. Passing
+        // start_index 0 gives the same `idx = -1` tail outcome.
+        let start_index = indices.first().copied().unwrap_or(0);
         let commands = self.with_collection(|c| c.select(&indices));
         let plays = self.settings().number_of_playbacks;
         self.start_playback(PlayMode::Selection, plays, commands, start_index);
@@ -1441,12 +1441,14 @@ impl Inner {
     fn play_from_cursor_inner(&self, selected: &[usize]) {
         let len = self.with_collection(|c| c.len());
         // C#: idx = FirstSelectedCommandIndex() (-1 -> 1), then Skip(idx).
+        // `idx >= len` yields an EMPTY collection in C# too — the
+        // degenerate finish then selects item `idx - 1`.
         let idx = selected.iter().copied().min().unwrap_or(1);
-        if idx >= len {
-            self.set_status("No cursor position");
-            return;
-        }
-        let commands = self.with_collection(|c| c.skip(idx));
+        let commands = if idx < len {
+            self.with_collection(|c| c.skip(idx))
+        } else {
+            Vec::new()
+        };
         let plays = self.settings().number_of_playbacks;
         self.start_playback(PlayMode::FromPosition, plays, commands, idx);
     }
@@ -1464,28 +1466,33 @@ impl Inner {
             Some(i) => i,
             None => len - 1,
         };
-        if idx >= len {
-            self.set_status("No cursor position");
-            return;
-        }
+        // C# `_endingListIndex = PlaybackPosition` with no upper clamp —
+        // a stale idx past the end takes EVERY item (`take` clamps).
         let commands = self.with_collection(|c| c.take(idx));
         let plays = self.settings().number_of_playbacks;
         self.start_playback(PlayMode::ToPosition, plays, commands, 0);
     }
 
     /// `OnPlayAtCursorClick` / step-by-step hotkey — plays ONLY the first
-    /// selected command once (`PlaybackModes.Current`).
+    /// selected command once (`PlaybackModes.Current`). With commands
+    /// present but no valid selection C# `ReplayCurrent` still runs:
+    /// `PrepareCollectionForPlayback` adds nothing → empty
+    /// `cmdCollection` → `Finished(0)` → item 0 gets selected.
     fn play_at_cursor_inner(&self, selected: &[usize]) {
         let len = self.with_collection(|c| c.len());
-        let idx = match selected.iter().copied().min() {
-            Some(i) if i < len => i,
-            _ => {
-                self.set_status("No cursor position");
-                return;
-            }
+        let idx = selected.iter().copied().min().filter(|&i| i < len);
+        let (commands, start_index) = match idx {
+            Some(i) => (self.with_collection(|c| c.at_cursor(i)), i),
+            // C# `ReplayCurrent` runs unconditionally: `PrepareCollection
+            // ForPlayback` adds nothing on empty selection → empty
+            // `cmdCollection` → `Finished(0)` → `_startingListIndex`
+            // stays 0 → `frmPlay_PlaybackFinished` selects item 0.
+            None if len > 0 => (Vec::new(), 0),
+            // len == 0: C# `Replay()`'s `IsListEmpty` guard returns
+            // before touching anything — silent, status unchanged.
+            None => return,
         };
-        let commands = self.with_collection(|c| c.at_cursor(idx));
-        self.start_playback(PlayMode::Current, 1, commands, idx);
+        self.start_playback(PlayMode::Current, 1, commands, start_index);
     }
 
     fn play_all_then_record_inner(&self) {
@@ -1529,7 +1536,11 @@ impl Inner {
         {
             return;
         }
-        if commands.is_empty() {
+        // C# `Replay()` guards on `listCommands.Items.IsListEmpty()` —
+        // the DOCUMENT list, not the play slice. Current mode with an
+        // empty selection still runs a degenerate 0-command playback:
+        // `Finished(0)` → `frmPlay_PlaybackFinished` selects item 0.
+        if self.with_collection(|c| c.is_empty()) {
             return;
         }
         let slice_len = commands.len();
@@ -1604,9 +1615,13 @@ impl Inner {
         // emits its synchronous StatusChanged, which then re-asserts the
         // same values through apply_event.
         lock(&self.playback_state).notify_started(&engine.play_status(), settings.hide_play_wnd);
-        engine.start();
-
+        // C# `Replay()` calls `Hide()` BEFORE `playbackForm.Show()` ->
+        // `StartPlayback` — store it before `start()` so a degenerate
+        // empty-slice worker (instant `Finished` -> finish tail ->
+        // `main_window_visible.store(true)`) can't be clobbered back to
+        // hidden afterwards.
         self.main_window_visible.store(false, Ordering::SeqCst);
+        engine.start();
         // C# OnPlayThenRecordClick overrides the status AFTER
         // StartPlayback; folding it in here keeps the ordering deterministic
         // (the worker's Finished can land before a post-call set_status).
@@ -2317,6 +2332,28 @@ impl RecorderApp {
         self.inner.play_at_cursor_inner(selected);
     }
 
+    /// Degenerate empty-slice playback — C# `PrepareCollectionForPlayback`
+    /// yields an empty `cmdCollection` for empty selections and
+    /// out-of-range cursor positions; `Replay()` still opens the
+    /// `PlaybackForm`, `StartPlayback` runs the instant finish, and the
+    /// strip stays in "Stopped." unless `AutoCloseAfterPlayback` armed
+    /// (Current / HidePlayWnd / autoplay). `is_current` maps to
+    /// `PlaybackModes.Current` (autoclose + the `+1` tail index).
+    pub fn play_empty_slice(&self, start_index: usize, is_current: bool) {
+        let mode = if is_current {
+            PlayMode::Current
+        } else {
+            PlayMode::Selection
+        };
+        let plays = if is_current {
+            1
+        } else {
+            self.settings().number_of_playbacks
+        };
+        self.inner
+            .start_playback(mode, plays, Vec::new(), start_index);
+    }
+
     /// `OnPlayThenRecordClick` — play all, then record (Append) when
     /// playback finishes.
     pub fn play_all_then_record(&self) {
@@ -2726,19 +2763,28 @@ mod tests {
     #[test]
     fn play_selection_and_cursor_guards() {
         let (app, _host) = test_app();
+        // Empty document: every play entry is C# `Replay()`'s
+        // `IsListEmpty` guard — silent, status unchanged, nothing plays.
+        let status_before = app.status_text().to_string();
         app.play_selection(&[]);
-        assert_eq!(app.status_text(), "No selection");
         app.play_at_cursor(&[]);
-        assert_eq!(app.status_text(), "No cursor position");
-        app.play_all(); // empty -> silent no-op
+        app.play_all();
+        assert_eq!(app.status_text(), status_before);
         assert!(!app.is_playing());
 
         app.with_collection_mut(|c| {
             c.add(key_cmd(0x41));
         });
+        // One command + default start index 1 -> `Skip(1)` is empty in
+        // C# too: degenerate `Finished(0)` selects item `1 + 0 - 1 = 0`.
         app.play_from_cursor(&[]);
-        // One command + default start index 1 -> "No cursor position".
-        assert_eq!(app.status_text(), "No cursor position");
+        assert!(wait_for(|| app.playback_state().finished));
+        app.playback_strip_close();
+        let result = app.last_playback_result().unwrap();
+        assert_eq!(result.mode, PlayMode::FromPosition);
+        assert_eq!(result.last_cmd_played, 0);
+        assert_eq!(result.start_index, 1);
+
         app.with_collection_mut(|c| {
             c.add(key_cmd(0x42));
         });
@@ -2750,6 +2796,48 @@ mod tests {
             app.last_playback_result().unwrap().mode,
             PlayMode::FromPosition
         );
+    }
+
+    #[test]
+    fn play_selection_empty_runs_degenerate_playback() {
+        // C# `ReplaySelected` has no selection guard: empty selection ->
+        // empty cmdCollection -> `Finished(0)` -> `_startingListIndex`
+        // stays -1 -> `num = -2` fails the bounds check -> no reselect.
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x41));
+            c.add(key_cmd(0x42));
+        });
+        app.play_selection(&[]);
+        assert!(wait_for(|| app.playback_state().finished));
+        app.playback_strip_close();
+        let result = app.last_playback_result().unwrap();
+        assert_eq!(result.mode, PlayMode::Selection);
+        assert_eq!(result.last_cmd_played, 0);
+        // start_index 0 -> tail idx = 0 + 0 - 1 = -1 -> out of bounds,
+        // same no-reselect outcome as C#'s -1 start.
+        assert_eq!(result.start_index, 0);
+    }
+
+    #[test]
+    fn play_at_cursor_empty_selection_runs_degenerate_playback() {
+        // C# `ReplayCurrent` with no selection: empty cmdCollection →
+        // Finished(0) → `frmPlay_PlaybackFinished` selects item 0.
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x41));
+            c.add(key_cmd(0x42));
+        });
+        app.play_at_cursor(&[]);
+        assert!(wait_for(|| app.playback_state().finished));
+        app.playback_strip_close();
+        let result = app.last_playback_result().unwrap();
+        assert_eq!(result.mode, PlayMode::Current);
+        // Degenerate run: no commands played, start index 0 — the
+        // `playback_finished` tail then selects item 0 (C#
+        // `frmPlay_PlaybackFinished` num = 0+0-1+1 = 0).
+        assert_eq!(result.last_cmd_played, 0);
+        assert_eq!(result.start_index, 0);
     }
 
     #[test]

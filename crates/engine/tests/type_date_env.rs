@@ -29,6 +29,28 @@ use openrecorder_engine::primitives::KeyboardEventType;
 use openrecorder_engine::settings::Settings;
 use openrecorder_engine::MacroCommand;
 
+/// RAII env-var guard: `set` records the prior value and `Drop` restores
+/// it (or removes the var), so a failed assert can't leak `set_var`
+/// state into the rest of the test binary.
+struct EnvVar(&'static str, Option<String>);
+
+impl EnvVar {
+    fn set(name: &'static str, value: &str) -> Self {
+        let prev = std::env::var(name).ok();
+        std::env::set_var(name, value);
+        EnvVar(name, prev)
+    }
+}
+
+impl Drop for EnvVar {
+    fn drop(&mut self) {
+        match &self.1 {
+            Some(v) => std::env::set_var(self.0, v),
+            None => std::env::remove_var(self.0),
+        }
+    }
+}
+
 /// Clipboard-only host: records the last text staged via
 /// `clipboard_set_text` (the value `set_clipboard_value` verified before
 /// the Ctrl+V). Everything else is a no-op default.
@@ -119,26 +141,24 @@ fn is_hhmm(s: &str) -> bool {
 fn type_environment_env_value_is_a_date_format() {
     // COMPILED-RUNNER mode: env var holds a .NET date-format string,
     // not literal text (extp_etl `TypeEnvirVar`).
-    std::env::set_var("OPENREC_ITEST_FORMAT", "HH:mm");
+    let _format = EnvVar::set("OPENREC_ITEST_FORMAT", "HH:mm");
     let mut cmd = TypeEnvironmentCommand {
         var_name: "OPENREC_ITEST_FORMAT".to_string(),
     };
     let text = typed_text_runner(&mut cmd).expect("clipboard text");
     assert!(is_hhmm(&text), "typed {text:?} is not HH:mm");
-    std::env::remove_var("OPENREC_ITEST_FORMAT");
 }
 
 #[test]
 fn type_environment_app_mode_pastes_raw_value() {
     // Recorder/launcher `TypeEnvirVar` types the variable's raw
     // contents — even when the value looks like a date format.
-    std::env::set_var("OPENREC_ITEST_RAW", "HH:mm");
+    let _raw = EnvVar::set("OPENREC_ITEST_RAW", "HH:mm");
     let mut cmd = TypeEnvironmentCommand {
         var_name: "OPENREC_ITEST_RAW".to_string(),
     };
     let text = typed_text(&mut cmd).expect("clipboard text");
     assert_eq!(text, "HH:mm");
-    std::env::remove_var("OPENREC_ITEST_RAW");
 }
 
 #[test]
@@ -168,7 +188,7 @@ fn type_environment_invalid_format_panics_like_format_exception() {
     // catch_unwind turns into the same "execution error" path as TYPE
     // DATE's invalid formats. 'q' is neither a standard specifier nor a
     // valid custom one. App mode types the raw value without parsing.
-    std::env::set_var("OPENREC_ITEST_BAD", "HH q");
+    let _bad = EnvVar::set("OPENREC_ITEST_BAD", "HH q");
     let mut cmd = TypeEnvironmentCommand {
         var_name: "OPENREC_ITEST_BAD".to_string(),
     };
@@ -181,7 +201,6 @@ fn type_environment_invalid_format_panics_like_format_exception() {
     };
     let text = typed_text(&mut cmd).expect("clipboard text");
     assert_eq!(text, "HH q");
-    std::env::remove_var("OPENREC_ITEST_BAD");
 }
 
 #[test]

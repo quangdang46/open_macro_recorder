@@ -671,6 +671,12 @@ pub struct AppState {
     pending_dialog: Option<PendingDialog>,
     next_dialog_id: u64,
     pending_record_mode: Option<RecordMergeMode>,
+    /// `_pendingRecordAt` — the first selected index captured when
+    /// recording STARTED (C# `RecordAt` anchor). The live path keeps it
+    /// in `record_play.rs`; this mirrors it for the test-only
+    /// [`AppState::finish_recording`] merge so a selection change while
+    /// recording can't move the InsertAtCursor merge point.
+    pending_record_at: Option<usize>,
     /// WinForms `EnsureVisible` target — bulk ops (paste / import /
     /// open / record-adopt) clear the selection, so the row to scroll
     /// into view travels explicitly. Selection-driven reveals (nav /
@@ -743,6 +749,7 @@ impl AppState {
             pending_dialog: None,
             next_dialog_id: 1,
             pending_record_mode: None,
+            pending_record_at: None,
             pending_ensure_visible: None,
             x_times_restore: None,
             type_buf: String::new(),
@@ -2089,6 +2096,7 @@ impl AppState {
         self.clear_list_view_state();
         self.pending_dialog = None;
         self.pending_record_mode = None;
+        self.pending_record_at = None;
         self.x_times_restore = None;
     }
 
@@ -2183,6 +2191,7 @@ impl AppState {
             self.clear_list_view_state();
             self.pending_dialog = None;
             self.pending_record_mode = None;
+            self.pending_record_at = None;
             self.x_times_restore = None;
         } else {
             for (offset, cmd) in parsed.iter().enumerate() {
@@ -2295,8 +2304,14 @@ impl AppState {
     /// `InitFileSystemWatcher` — (re)arm on `path`; a watcher already on
     /// the same file is kept. No-op for paths with no watchable parent.
     fn sync_file_watch(&mut self, path: &str) {
+        // Resolve like `FileWatch::canon` — canonicalize, else
+        // canonicalize the PARENT and re-append the name. `absolute()`
+        // alone does NOT resolve symlinks, so for a not-yet-existing
+        // file `/tmp/x.mcr` compared unequal to the watcher's stored
+        // `/private/tmp/x.mcr` and tore the watcher down on EVERY
+        // `save_file` attempt while the file stayed missing.
         let abs = std::fs::canonicalize(path)
-            .or_else(|_| std::path::absolute(path))
+            .or_else(|_| std::path::absolute(path).map(|p| crate::file_watch::canon(&p)))
             .unwrap_or_else(|_| std::path::PathBuf::from(path));
         let current = self
             .file_watch
@@ -2580,6 +2595,15 @@ impl AppState {
         // `index_of_command`. Dropping the pending state here would
         // orphan the still-open Slint dialog.
         self.pending_record_mode = Some(mode);
+        // C# `RecordAt` anchors InsertAtCursor at the first selected
+        // index AT RECORDING START (`_pendingRecordAt`) — capture it
+        // now, like `record_play::begin_recording_locked` does, so the
+        // finish-time selection can't move the merge point. Selection
+        // is sorted, so `first()` is the C# `SelectedIndices[0]` min.
+        self.pending_record_at = match mode {
+            RecordMergeMode::InsertAtCursor => self.selection.first().copied(),
+            _ => None,
+        };
         MenuOutcome::Record(mode)
     }
 
@@ -2593,7 +2617,12 @@ impl AppState {
             .take()
             .unwrap_or(RecordMergeMode::Replace);
         let existing: Vec<SharedCommand> = self.collection.commands().to_vec();
-        let sel = self.selection.clone();
+        // C# `RecordAt`/`_pendingRecordAt`: InsertAtCursor anchors at
+        // the first selected index captured when recording STARTED —
+        // NOT the finish-time selection, which may have changed or
+        // been cleared while the recorder ran (the live path gets this
+        // right via `record_play`'s `pending_record_at`).
+        let sel: Vec<usize> = self.pending_record_at.take().into_iter().collect();
         let recorded_len = recorded.len();
         let outcome = merge_recorded(&existing, recorded.clone(), mode, &sel);
         let payload = Self::serialize_commands(&recorded);
@@ -2686,6 +2715,7 @@ impl AppState {
         // `pending_dialog` intentionally survives — see
         // `begin_record_confirmed`.
         self.pending_record_mode = None;
+        self.pending_record_at = None;
         // `BulkAddCommands` keeps existing `ListViewItem`s — only
         // Replace wipes selection; InsertAtCursor shifts indices at or
         // past the insert point; Append leaves them untouched.

@@ -106,6 +106,14 @@ fn tick_count() -> i64 {
     (unsafe { GetTickCount64() }) as i64
 }
 
+/// `Marshal.GetHINSTANCE(Assembly.GetExecutingAssembly().GetModules()[0])`
+/// — the main module's HMODULE via `GetModuleHandleW(NULL)`. Used as the
+/// `hMod` argument to `SetWindowsHookExW` (`SystemHook.cs:167`).
+fn exe_module_handle() -> isize {
+    // SAFETY: NULL module name = the process's own executable module.
+    unsafe { GetModuleHandleW(PCWSTR::null()) }
+}
+
 /// `timeBeginPeriod`/`timeEndPeriod` via winmm.
 fn time_begin_period(ms: u32) {
     // SAFETY: plain winmm call.
@@ -131,8 +139,9 @@ fn time_end_period(ms: u32) {
 
 #[link(name = "kernel32")]
 extern "system" {
-    /// `WideCharToMultiByte` — CP_ACP conversion for CF_TEXT and the
-    /// ANSI `lpszEntry` buffer of `RasDialDlgA`.
+    /// `WideCharToMultiByte` — CP_ACP conversion for CF_TEXT clipboard
+    /// data. (The VPN entry name goes through `RasDialDlgW` as UTF-16 —
+    /// see `ras_dial_connection`.)
     fn WideCharToMultiByte(
         codepage: u32,
         flags: u32,
@@ -144,6 +153,10 @@ extern "system" {
         lpuseddefaultchar: *mut i32,
     ) -> i32;
     fn LoadLibraryW(lpfilename: PCWSTR) -> isize;
+    /// `GetModuleHandleW` — NULL name returns the executable's own
+    /// HMODULE (the `Marshal.GetHINSTANCE(main module)` equivalent used
+    /// as `hMod` for `SetWindowsHookExW` in SystemHook.cs).
+    fn GetModuleHandleW(lpmodulename: PCWSTR) -> isize;
     /// `GetProcAddress` takes an ANSI (LPSTR) procedure name.
     fn GetProcAddress(hmodule: isize, lpprocname: *const u8) -> *mut c_void;
     fn FreeLibrary(hmodule: isize) -> i32;
@@ -156,7 +169,9 @@ const CP_ACP: u32 = 0;
 /// NUL-terminated CP_ACP bytes of `text`, via two-call
 /// `WideCharToMultiByte` (size query, then convert). `None` on API
 /// failure — callers treat that as "no ANSI rendering", matching the
-/// C# paths that simply had no fallback.
+/// C# paths that simply had no fallback. Still needed for CF_TEXT
+/// clipboard data; the VPN path no longer uses it (RasDialDlgW takes
+/// UTF-16 directly).
 fn ansi_c_string(text: &str) -> Option<Vec<u8>> {
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0); // NUL terminator; cchWideChar = -1 expects it
@@ -467,9 +482,10 @@ impl PlatformHost for WindowsHost {
     fn last_injected_input_ms(&self) -> i64 {
         self.last_injected_ms.load(Ordering::Relaxed)
     }
-    /// `RASHelper.RASDialConnection` — the interactive `RasDialDlg`
-    /// dial dialog from rasdlg.dll (the C# P/Invoked `RasDialDlg`
-    /// directly; it did not spawn `rasdial.exe`).
+    /// `RASHelper.RASDialConnection` — the interactive `RasDialDlgW`
+    /// dial dialog from rasdlg.dll (the C# P/Invoked `RasDialDlg` with
+    /// `CharSet.Auto` = Unicode marshaling; it did not spawn
+    /// `rasdial.exe`).
     fn connect_vpn(&self, name: &str) {
         ras_dial_connection(name);
     }
@@ -532,14 +548,24 @@ struct RasDialDlgInfo {
     reserved2: usize,
 }
 
-/// `RasDialDlgA(lpszPhonebook, lpszEntry, lpszPhoneNumber, lpInfo)` —
-/// BOOL return.
-type RasDialDlgAFn =
-    unsafe extern "system" fn(*mut u8, *mut u8, *mut u8, *mut RasDialDlgInfo) -> i32;
+/// `RasDialDlgW(lpszPhonebook, lpszEntry, lpszPhoneNumber, lpInfo)` —
+/// BOOL return. The C# `RASHelper.RASDialDlg` P/Invoke declares
+/// `[DllImport("Rasdlg.dll", CharSet = CharSet.Auto)]`; `CharSet.Auto`
+/// marshals strings as UTF-16 on Windows, so the CLR resolves the
+/// `RasDialDlgW` entry point — NOT `RasDialDlgA`. (rasdlg.dll exports
+/// both.) Binding `W` keeps non-ASCII VPN entry names intact; the `A`
+/// binding plus CP_ACP conversion mangled them.
+///
+/// `RASDIALDLG` itself has no TCHAR/string fields — the entry name is
+/// a separate `LPCWSTR` parameter, and `reserved`/`reserved2` are
+/// `ULONG_PTR` — so the struct layout is identical for the A and W
+/// entry points and needs no adjustment.
+type RasDialDlgWFn =
+    unsafe extern "system" fn(*const u16, *const u16, *const u16, *mut RasDialDlgInfo) -> i32;
 
 /// `RASHelper.RASDialConnection(strEntryName)` →
 /// `RAS_DlgNT_Dial(NULL phone number, entry, NULL phonebook)`:
-/// `RasDialDlgA(NULL, entryAnsi, NULL, &info)` with `info.dwSize =
+/// `RasDialDlgW(NULL, entryUtf16, NULL, &info)` with `info.dwSize =
 /// sizeof(RASDIALDLG)` and all other fields zero. rasdlg.dll is loaded
 /// at runtime (LoadLibrary/GetProcAddress) exactly like the C#
 /// P/Invoke's lazy binding; a missing DLL or export makes the command a
@@ -551,7 +577,7 @@ fn ras_dial_connection(entry_name: &str) {
     if module == 0 {
         return;
     }
-    let proc_name = b"RasDialDlgA\0";
+    let proc_name = b"RasDialDlgW\0";
     // SAFETY: `module` is a valid HMODULE; GetProcAddress takes an ANSI
     // NUL-terminated name.
     let proc = unsafe { GetProcAddress(module, proc_name.as_ptr()) };
@@ -562,21 +588,18 @@ fn ras_dial_connection(entry_name: &str) {
         }
         return;
     }
-    // SAFETY: rasdlg.dll's RasDialDlgA has the documented signature.
-    let ras_dial_dlg: RasDialDlgAFn = unsafe { std::mem::transmute(proc) };
+    // SAFETY: rasdlg.dll's RasDialDlgW has the documented signature.
+    let ras_dial_dlg: RasDialDlgWFn = unsafe { std::mem::transmute(proc) };
 
     // lpszPhonebook = NULL → default phone book; lpszPhoneNumber = NULL;
-    // lpszEntry = ANSI entry name (CharSet.Auto → ANSI on .NET, matching
-    // RasDialDlgA). Pad the buffer: the API contract marks it IN-only,
-    // but the original's marshaled buffer was exactly name+NUL — 4 KiB
-    // headroom keeps any write-back in bounds at zero cost.
-    let Some(mut entry) = ansi_c_string(entry_name) else {
-        // SAFETY: balances LoadLibraryW.
-        unsafe {
-            let _ = FreeLibrary(module);
-        }
-        return;
-    };
+    // lpszEntry = UTF-16 entry name (CharSet.Auto = Unicode on Windows,
+    // matching RasDialDlgW — the CLR marshals `string` parameters as
+    // UTF-16 for the W entry point). Pad the buffer: the API contract
+    // marks it IN-only, but the original's marshaled buffer was exactly
+    // name+NUL — 4 KiB of UTF-16 headroom keeps any write-back in bounds
+    // at zero cost.
+    let mut entry: Vec<u16> = entry_name.encode_utf16().collect();
+    entry.push(0);
     entry.resize(4096, 0);
 
     let mut info: RasDialDlgInfo = unsafe { std::mem::zeroed() };
@@ -585,9 +608,9 @@ fn ras_dial_connection(entry_name: &str) {
     // rasdlg.h (packed(4), ULONG_PTR reserved fields).
     unsafe {
         let _ = ras_dial_dlg(
-            std::ptr::null_mut(),
-            entry.as_mut_ptr(),
-            std::ptr::null_mut(),
+            std::ptr::null(),
+            entry.as_ptr(),
+            std::ptr::null(),
             std::ptr::addr_of_mut!(info),
         );
         // SAFETY: balances LoadLibraryW.

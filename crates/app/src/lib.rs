@@ -482,10 +482,11 @@ fn play_payload_with(
     // extp_etl `Program.cs` has NO empty-macro check: an empty
     // collection still runs `PlaybackForm`, whose `ProcessCommandChain`
     // finishes immediately and `AutoCloseAfterPlayback` closes the form
-    // — process exit 0. `PlaybackEngine::start` no-ops on an empty
-    // collection (no `Finished` event), so return the equivalent code
-    // directly. Only a PARSE failure is fatal (the strict `.mcr` path
-    // already returned 1 above; the tolerant runner parse can't fail).
+    // — process exit 0. `PlaybackEngine::start` now runs that same
+    // degenerate finish (worker -> `Finished(0)`), so this early return
+    // is a shortcut to the identical exit code. Only a PARSE failure is
+    // fatal (the strict `.mcr` path already returned 1 above; the
+    // tolerant runner parse can't fail).
     if commands.is_empty() {
         return 0;
     }
@@ -1021,5 +1022,34 @@ mod tests {
         let out_ok = dir.join("out.exe");
         assert!(ensure_output_differs(&input, &out_ok).is_ok());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn compile_macro_rejects_input_equal_to_output() {
+        // The file-level API must apply the same guard the CLI does —
+        // `compile_macro(&mcr, &mcr, ..)` would overwrite the source
+        // `.mcr` with exe bytes.
+        let tmp = std::env::temp_dir().join(format!("or_compile_same_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mcr = tmp.join("same.mcr");
+        std::fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let runner = tmp.join("runner-fake");
+        std::fs::write(&runner, b"\xcf\xfa\xed\xfeFAKE-RUNNER").unwrap();
+
+        let err = compile_macro(
+            &mcr,
+            &mcr,
+            &runner,
+            &eng::CompiledExeSettings::default(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("identical"),
+            "unexpected error: {err:#}"
+        );
+        // The source file is untouched.
+        assert_eq!(std::fs::read(&mcr).unwrap(), b"DELAY : 1\n");
+        std::fs::remove_dir_all(&tmp).ok();
     }
 }

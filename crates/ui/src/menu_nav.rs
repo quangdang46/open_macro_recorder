@@ -1264,6 +1264,64 @@ mod tests {
     }
 
     #[test]
+    fn stale_selection_recovers_when_row_set_shrinks() {
+        // File > Recent rebuilds can shrink the open dropdown's rows
+        // under a stale `sel_drop` — `step` clamps an out-of-range
+        // `from` to -1 so Down lands on the first selectable row
+        // instead of pinning the highlight forever.
+        let mut menus = seven_menus();
+        menus[0] = vec![row(true, false, -1, "a"), row(true, false, -1, "b")];
+        let m = vec![];
+        let l = vec![];
+        let c = ctx(&menus, &m, &l);
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: 4, // stale: menus[0] now has only 2 rows
+            ..Default::default()
+        };
+        // Down from the stale index -> first selectable row.
+        let res = nav_key(&st, NavKey::Down, &c);
+        assert_eq!(res.state.sel_drop, 0);
+        // Up from the stale index -> last selectable row.
+        let res = nav_key(&st, NavKey::Up, &c);
+        assert_eq!(res.state.sel_drop, 1);
+        // Enter on the still-stale index: `get` returns None, so no
+        // activation and the state is kept — no panic, no phantom fire.
+        let res = nav_key(&st, NavKey::Enter, &c);
+        assert!(res.activate.is_none());
+        assert_eq!(res.state.open_index, 0);
+        assert_eq!(res.state.sel_drop, 4);
+        // Once re-highlighted by an arrow key, Enter activates normally.
+        let st_fixed = MenuNavState {
+            open_index: 0,
+            sel_drop: 1,
+            ..Default::default()
+        };
+        let res = nav_key(&st_fixed, NavKey::Enter, &c);
+        assert_eq!(res.activate, Some(("b".to_string(), 0)));
+    }
+
+    #[test]
+    fn stale_sub_selection_recovers_when_popup_shrinks() {
+        // Same clamp on the sub1 level: `sel_mid` out of range after the
+        // mid popup shrank must re-land on a selectable row.
+        let menus = seven_menus();
+        let mv = vec![row(true, false, -1, "m0")];
+        let lv = vec![];
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: 3,
+            sub1: 3,
+            sel_mid: 2, // stale: mid() shrank to a single row
+            ..Default::default()
+        };
+        let res = nav_key(&st, NavKey::Down, &ctx(&menus, &mv, &lv));
+        assert_eq!(res.state.sel_mid, 0);
+        let res = nav_key(&st, NavKey::Up, &ctx(&menus, &mv, &lv));
+        assert_eq!(res.state.sel_mid, 0);
+    }
+
+    #[test]
     fn enter_on_separator_does_nothing() {
         let st = MenuNavState {
             open_index: 0,

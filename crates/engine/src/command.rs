@@ -674,9 +674,13 @@ pub fn hotkey_string(vk: i32, mods: HotkeyModifiers) -> String {
 /// Port of `Ext.Like` — unanchored, case-insensitive wildcard match where
 /// `*` matches any run and `?` any single char; everything else literal.
 /// The C# trims NEITHER side (`Regex.IsMatch(input, pattern, IgnoreCase)`).
+/// .NET regex runs on UTF-16 code units: `?` (`.{1}`) consumes exactly ONE
+/// unit — an astral char is two, so `a?b` does NOT match "a😀b" — and `.`
+/// never matches `\n`. Matching is therefore done over `encode_utf16`
+/// units, not `char`s.
 pub fn like(text: &str, pattern: &str) -> bool {
-    let text: Vec<char> = text.to_lowercase().chars().collect();
-    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
+    let text: Vec<u16> = text.to_lowercase().encode_utf16().collect();
+    let pattern: Vec<u16> = pattern.to_lowercase().encode_utf16().collect();
     // Unanchored IsMatch == the pattern matches some substring of text,
     // i.e. some prefix of text[i..] for some start i.
     (0..=text.len()).any(|start| glob_matches_prefix(&pattern, &text[start..]))
@@ -696,8 +700,15 @@ pub fn window_exists_item_match(item: &str, title: &str, regex: Option<&regex::R
 }
 
 /// Whether `pattern` matches a prefix of `text` (pattern fully consumed;
-/// trailing text allowed). Iterative wildcard match with star backtracking.
-fn glob_matches_prefix(pattern: &[char], text: &[char]) -> bool {
+/// trailing text allowed). Iterative wildcard match with star backtracking
+/// over UTF-16 units: `*` (`.*`) and `?` (`.{1}`) are `.`-based, so neither
+/// crosses `\n` — `*` stops at a newline and `?` refuses it. `*` is tested
+/// BEFORE literal equality so a literal `*` in the text can't consume the
+/// pattern's wildcard (the C# `*` always becomes `.*`).
+fn glob_matches_prefix(pattern: &[u16], text: &[u16]) -> bool {
+    const STAR: u16 = '*' as u16;
+    const QUESTION: u16 = '?' as u16;
+    const NEWLINE: u16 = '\n' as u16;
     let (mut p, mut t) = (0usize, 0usize);
     let mut star_p = usize::MAX;
     let mut star_t = 0usize;
@@ -705,14 +716,15 @@ fn glob_matches_prefix(pattern: &[char], text: &[char]) -> bool {
         if p == pattern.len() {
             return true;
         }
-        if pattern[p] == '?' || pattern[p] == text[t] {
-            p += 1;
-            t += 1;
-        } else if pattern[p] == '*' {
+        if pattern[p] == STAR {
             star_p = p;
             star_t = t;
             p += 1;
-        } else if star_p != usize::MAX {
+        } else if (pattern[p] == QUESTION && text[t] != NEWLINE) || pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if star_p != usize::MAX && text[star_t] != NEWLINE {
+            // `*` extends by one more unit — only non-newline units.
             p = star_p + 1;
             star_t += 1;
             t = star_t;
@@ -720,7 +732,7 @@ fn glob_matches_prefix(pattern: &[char], text: &[char]) -> bool {
             return false;
         }
     }
-    while p < pattern.len() && pattern[p] == '*' {
+    while p < pattern.len() && pattern[p] == STAR {
         p += 1;
     }
     p == pattern.len()
@@ -916,6 +928,31 @@ mod tests {
         // C# matches the literal trailing space inside the subject.
         assert!(like("foo ", "foo "));
         assert!(!like("foo", "foo "));
+    }
+
+    #[test]
+    fn like_utf16_code_unit_semantics() {
+        // .NET `?` -> `.{1}` consumes ONE UTF-16 code unit: an astral
+        // char (surrogate pair) is two units, so `a?b` does NOT match
+        // "a😀b" — but `a??b` does.
+        assert!(!like("a😀b", "a?b"));
+        assert!(like("a😀b", "a??b"));
+        // `*` (`.*`) matches any run of non-newline units — it CAN span
+        // an astral char (each unit matched individually).
+        assert!(like("a😀b", "a*b"));
+        // Neither `.` nor `.*` crosses `\n` (RegexOptions.Singleline is
+        // not set) — window titles CAN contain `\n` via SetWindowText.
+        assert!(!like("a\nb", "a*b"));
+        assert!(!like("a\nb", "a?b"));
+        assert!(like("a\nb", "a\nb")); // literal newline still matches
+        assert!(!like("axb\ny", "a?b?y"));
+        // `*` cannot jump over the newline to reach a later literal.
+        assert!(!like("axb\nyc", "a*c"));
+        assert!(like("axb\nyc", "a*\nyc"));
+        // A literal `*` in the text is just a unit — the pattern's `*`
+        // stays a wildcard (C# `*` -> `.*` unconditionally).
+        assert!(like("a*b", "a?b"));
+        assert!(like("a*b", "a*b")); // pattern star still wildcards
     }
 
     #[test]

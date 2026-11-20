@@ -1871,9 +1871,13 @@ fn open_register_dialog(ctx: &ShellCtx) {
         let weak = form.as_weak();
         form.on_evaluate(move || {
             crate::dialog_shell::guard_dialog_action(|| {
-                // Disabled under the stub (`evaluate-enabled: false`); kept
-                // wired so a future license backend can fill it in.
-                let _ = weak.upgrade();
+                // C# `btnEvaluate.DialogResult = OK` closes the form.
+                // Disabled under the stub (`evaluate-enabled: false`);
+                // kept wired so a future license backend gets the close
+                // semantics for free.
+                if let Some(f) = weak.upgrade() {
+                    let _ = f.hide();
+                }
             })
         });
     }
@@ -2770,11 +2774,10 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
         // still runs `OnPlaybackBarClosed(0)` -> selects row 0.
         UiRequest::StepPlayback => {
             let sel = ctx.state.borrow().selection().to_vec();
-            if sel.is_empty() {
-                playback_finished_empty(ctx, 0, true);
-            } else {
-                ctx.recorder.play_at_cursor(&sel);
-            }
+            // `play_at_cursor` covers both arms: a valid selection plays
+            // that one command; an empty one runs C#'s degenerate
+            // `Finished(0)` playback (strip flashes, selects row 0).
+            ctx.recorder.play_at_cursor(&sel);
         }
         UiRequest::ConfirmYesNo { text, reply } => {
             // C# `IfMessageCommand` -> `TopMostMessageBox(text, form,
@@ -2796,9 +2799,7 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
             reply,
         } => {
             let spec = dialogs_misc::PromptSpec::for_playback_string(&text, multiline);
-            show_prompt_form(&spec, true, true, move |spec, _ok| {
-                let _ = reply.send(spec.string_result());
-            });
+            guarded_reply_prompt(&spec, reply, String::new(), |spec| spec.string_result());
         }
         UiRequest::PromptInt {
             text,
@@ -2806,13 +2807,36 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
             reply,
         } => {
             let spec = dialogs_misc::PromptSpec::for_playback_int(&text, default_value);
-            show_prompt_form(&spec, true, true, move |spec, _ok| {
-                let _ = reply.send(spec.int_result());
-            });
+            guarded_reply_prompt(&spec, reply, default_value, |spec| spec.int_result());
         }
         // Launcher-only — the recorder's host callback updates its own
         // strip state directly and never queues this.
         UiRequest::PlaybackWaitUser { .. } => {}
+    }
+}
+
+/// `PlaybackForm.PromptString`/`PromptInt` — the playback worker blocks
+/// on `rx.recv()`, so EVERY failure path must still send an answer.
+/// `show_prompt_form` already replies on its own `Err` paths; this
+/// guard additionally covers a panic mid-open (the caller's
+/// `catch_unwind` would otherwise drop `reply` unanswered and wedge
+/// `playing` with the hotkeys never re-armed). `fallback` is the same
+/// answer a never-shown prompt yields — empty string / the int default.
+fn guarded_reply_prompt<T: 'static>(
+    spec: &dialogs_misc::PromptSpec,
+    reply: std::sync::mpsc::Sender<T>,
+    fallback: T,
+    result: impl Fn(dialogs_misc::PromptSpec) -> T + 'static,
+) {
+    let fallback_reply = reply.clone();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        show_prompt_form(spec, true, true, move |spec, _ok| {
+            let _ = reply.send(result(spec));
+        });
+    }));
+    if let Err(e) = panicked {
+        report_dialog_panic(&*e);
+        let _ = fallback_reply.send(fallback);
     }
 }
 
@@ -2868,9 +2892,7 @@ pub fn service_playback_ui_request(req: UiRequest) {
             reply,
         } => {
             let spec = dialogs_misc::PromptSpec::for_playback_string(&text, multiline);
-            show_prompt_form(&spec, true, true, move |spec, _ok| {
-                let _ = reply.send(spec.string_result());
-            });
+            guarded_reply_prompt(&spec, reply, String::new(), |spec| spec.string_result());
         }
         UiRequest::PromptInt {
             text,
@@ -2878,9 +2900,7 @@ pub fn service_playback_ui_request(req: UiRequest) {
             reply,
         } => {
             let spec = dialogs_misc::PromptSpec::for_playback_int(&text, default_value);
-            show_prompt_form(&spec, true, true, move |spec, _ok| {
-                let _ = reply.send(spec.int_result());
-            });
+            guarded_reply_prompt(&spec, reply, default_value, |spec| spec.int_result());
         }
     }
 }
@@ -3007,11 +3027,7 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
         // (lowest) selected index and plays that one command.
         MenuOutcome::PlayStep => {
             let sel = ctx.state.borrow().selection().to_vec();
-            if sel.is_empty() {
-                playback_finished_empty(ctx, 0, true);
-            } else {
-                ctx.recorder.play_at_cursor(&sel);
-            }
+            ctx.recorder.play_at_cursor(&sel);
         }
         MenuOutcome::Record(mode) => start_record(ctx, mode),
         MenuOutcome::ConfirmRecordOverwrite(mode) => {
@@ -3207,37 +3223,23 @@ pub fn close_app(ctx: &ShellCtx, window: &slint::Window, autoclose: bool) -> boo
     true
 }
 
-/// C# `Replay` empty-slice path: `UnregisterHotkeys()` +
-/// `OnPlaybackBarClosed(0)` — no playback bar opens, but the finish
-/// handler still runs (X-times restore, `startIdx - 1 (+1 current)`
-/// re-selection, PlayThenRecord -> Append chain).
-fn playback_finished_empty(ctx: &ShellCtx, start_index: usize, is_current: bool) {
-    let done = ctx
-        .state
-        .borrow_mut()
-        .playback_finished(0, start_index, is_current);
-    // Same restore-push as `on_playback_finished`: a pending
-    // `x_times_restore` must not leave the recorder's settings stale.
-    ctx.recorder
-        .push_settings_no_hotkeys(ctx.state.borrow().settings().clone());
-    ctx.refresh.set(true);
-    if let Some(idx) = done.selected {
-        ctx.state.borrow_mut().request_ensure_visible(idx);
-    }
-}
-
 /// `MenuOutcome::Play` -> the matching `RecorderApp::play_*` entry.
 /// `PlayRequest` carries only the sliced command list, so the variant
 /// is recovered by comparing `Arc` identities against the document
 /// collection (the slices share the same `SharedCommand`s).
 fn dispatch_play(ctx: &ShellCtx, request: &PlayRequest) {
-    if request.commands.is_empty() {
-        playback_finished_empty(ctx, request.start_index, request.is_current);
-        return;
-    }
     // X-times / settings mutations live on `AppState`; keep the
     // recorder's copy in step before playback reads it.
     sync_settings(ctx);
+    if request.commands.is_empty() {
+        // C# `Replay()` still opens the PlaybackForm on an empty
+        // `cmdCollection`: the strip flashes "Stopped." and only
+        // autoclose modes (Current / HidePlayWnd / autoplay) close it
+        // immediately — the finish tail runs on strip Close.
+        ctx.recorder
+            .play_empty_slice(request.start_index, request.is_current);
+        return;
+    }
 
     let coll = ctx.state.borrow().collection().commands().to_vec();
     let same = |a: &SharedCommand, b: &SharedCommand| Arc::ptr_eq(a, b);

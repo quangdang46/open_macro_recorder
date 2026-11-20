@@ -122,3 +122,92 @@ fn compile_then_run_compiled_exe() {
 
     std::fs::remove_dir_all(&tmp).ok();
 }
+
+/// `MainForm.CompileToEXE` shows the trial reminder BEFORE touching the
+/// runner template — so with a >30-command macro and a missing
+/// `--runner`, stderr must contain the reminder BEFORE the runner
+/// error (openrecorder-compile.rs orders eprintln! calls that way).
+#[test]
+fn trial_reminder_precedes_runner_error() {
+    let dir = target_dir();
+    let compile = dir.join(if cfg!(windows) {
+        "openrecorder-compile.exe"
+    } else {
+        "openrecorder-compile"
+    });
+    assert!(compile.is_file(), "missing {}", compile.display());
+
+    let tmp = std::env::temp_dir().join(format!("or_compile_trial_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mcr = tmp.join("many.mcr");
+    let exe = tmp.join("many.exe");
+    // TRIAL_COMMAND_LIMIT + 1 commands -> over the cap when unlicensed.
+    let mut text = String::new();
+    for _ in 0..31 {
+        text.push_str("DELAY : 1\n");
+    }
+    std::fs::write(&mcr, &text).unwrap();
+
+    let out = run_with_timeout(
+        Command::new(&compile)
+            .arg(&mcr)
+            .arg("-o")
+            .arg(&exe)
+            .arg("--runner")
+            .arg("/nonexistent/path/to/openrecorder-run"),
+        30,
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let reminder = stderr.find("Only the first 30 commands");
+    let runner_err = stderr.find("runner template");
+    assert!(
+        reminder.is_some() && runner_err.is_some(),
+        "expected trial reminder then runner error, got:\n{stderr}"
+    );
+    assert!(
+        reminder.unwrap() < runner_err.unwrap(),
+        "trial reminder must precede the runner error:\n{stderr}"
+    );
+    assert!(!exe.exists());
+
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
+/// `-o` naming the runner template itself must be rejected — writing
+/// template+payload over it would corrupt every future compile
+/// (openrecorder-compile.rs `paths_same` guard). The fake runner path
+/// carries an `.exe` extension so the CLI's extension-less `-o`
+/// `.exe`-append doesn't mask the equality.
+#[test]
+fn output_equal_to_runner_is_rejected() {
+    let dir = target_dir();
+    let compile = dir.join(if cfg!(windows) {
+        "openrecorder-compile.exe"
+    } else {
+        "openrecorder-compile"
+    });
+    assert!(compile.is_file(), "missing {}", compile.display());
+
+    let tmp = std::env::temp_dir().join(format!("or_compile_same_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mcr = tmp.join("macro.mcr");
+    std::fs::write(&mcr, "DELAY : 10\n").unwrap();
+    // -o IS the --runner path verbatim (need not exist — the guard
+    // fires before the template is read).
+    let runner_fake = tmp.join("openrecorder-run.exe");
+    let out = run_with_timeout(
+        Command::new(&compile)
+            .arg(&mcr)
+            .arg("-o")
+            .arg(&runner_fake)
+            .arg("--runner")
+            .arg(&runner_fake),
+        30,
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("runner template"));
+    assert!(!runner_fake.exists());
+
+    std::fs::remove_dir_all(&tmp).ok();
+}

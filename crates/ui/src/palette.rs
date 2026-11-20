@@ -10,7 +10,7 @@
 //! are 30px / 6px (WinForms `ToolStripMenuItem.Size.Height = 30`,
 //! `ToolStripSeparator.Size.Height = 6` — `MainForm.cs` designer).
 
-use crate::insert_spec::{clone_insert_spec, view_insert_spec, EntryKind, PaletteEntry};
+use crate::insert_spec::{view_insert_spec, EntryKind, PaletteEntry};
 use std::path::PathBuf;
 
 /// Must match the `kind` ints in `ui/palette_rail.slint`.
@@ -167,8 +167,12 @@ pub fn palette_rows() -> Vec<PaletteEntryRow> {
 
 /// Rows for the Edit > Insert clone / context menu (`GetCloneInsertSpec`).
 /// The menus bead consumes this for text labels; icons are unused there.
+#[cfg(test)]
 pub fn clone_rows() -> Vec<PaletteEntryRow> {
-    clone_insert_spec().iter().map(entry_row).collect()
+    crate::insert_spec::clone_insert_spec()
+        .iter()
+        .map(entry_row)
+        .collect()
 }
 
 /// Total pixel height of the rail column — feed `PaletteRail.entries-height`

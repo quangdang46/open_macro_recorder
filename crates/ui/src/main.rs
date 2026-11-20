@@ -2099,10 +2099,26 @@ fn apply_startup_geometry(
     if settings.start_maximized {
         return;
     }
+    // Stored geometry is LOGICAL units (`save_window_geometry` divides
+    // by `scale_factor`). On Windows the screen metrics arrive in
+    // physical px (PMv1 `GetSystemMetrics` / `SPI_GETWORKAREA`) and
+    // must be normalized to logical BEFORE the C# math or the unset
+    // default lands ~sf× too far right/down at HiDPI. On macOS the
+    // same metrics are already points == Slint logical units.
+    let sf = window.scale_factor();
+    let to_logical = |px: i32| {
+        if cfg!(windows) {
+            (px as f32 / sf) as i32
+        } else {
+            px
+        }
+    };
+    let screen_w = to_logical(screen_w);
+    let screen_h = to_logical(screen_h);
     // C# asymmetry: the unset default centres on `Screen.Bounds`, but the
     // validity clamp uses `Screen.WorkingArea` (`Settings.cs:117-149`).
     let wa = openrecorder_ui::strips::primary_working_area()
-        .map(|(_, _, w, h)| (w, h))
+        .map(|(_, _, w, h)| (to_logical(w), to_logical(h)))
         .unwrap_or((screen_w, screen_h));
     let top = csharp_window_origin(settings.window_top, screen_h, wa.1, 700);
     let left = csharp_window_origin(settings.window_left, screen_w, wa.0, 900);
@@ -2123,7 +2139,6 @@ fn apply_startup_geometry(
     // CONTENT area to match — measured reference delta: stored 900x700
     // renders 892x698 under Wine, i.e. (-8,-2). `native_frame_extra`
     // still applies on top for any real NSWindow frame.
-    let sf = window.scale_factor();
     let (ex, ey) = openrecorder_ui::strips::native_frame_extra(window);
     let client_w = (w as f32 - openrecorder_ui::strips::WIN_FRAME_EMU.0 - ex / sf).max(1.0);
     let client_h = (h as f32 - openrecorder_ui::strips::WIN_FRAME_EMU.1 - ey / sf).max(1.0);

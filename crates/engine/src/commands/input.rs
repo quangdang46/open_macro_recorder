@@ -1289,6 +1289,28 @@ mod tests {
         }
     }
 
+    /// RAII env-var guard: `set` records the prior value and `Drop`
+    /// restores it (or removes the var), so a failed assert can't leak
+    /// `set_var` state into the rest of the test binary.
+    struct EnvVar(&'static str, Option<String>);
+
+    impl EnvVar {
+        fn set(name: &'static str, value: &str) -> Self {
+            let prev = std::env::var(name).ok();
+            std::env::set_var(name, value);
+            EnvVar(name, prev)
+        }
+    }
+
+    impl Drop for EnvVar {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
     fn mock_host() -> MockHost {
         MockHost {
             events: Mutex::new(Vec::new()),
@@ -1823,7 +1845,7 @@ mod tests {
         // `extp_etl` `TypeEnvirVar` (compiled-runner mode): the env
         // var's VALUE is a .NET date-format string —
         // `DateTime.Now.ToString(value ?? "")`.
-        std::env::set_var("OPENREC_TEST_FORMAT", "HH:mm");
+        let _format = EnvVar::set("OPENREC_TEST_FORMAT", "HH:mm");
         let commands = Vec::new();
         let host = mock_host();
         let mut playback = mock_playback();
@@ -1858,7 +1880,6 @@ mod tests {
         let clip2 = host2.clipboard.lock().unwrap().clone().unwrap();
         assert!(clip2.contains('/'), "G output {clip2:?}");
         assert!(clip2.ends_with("AM") || clip2.ends_with("PM"), "{clip2:?}");
-        std::env::remove_var("OPENREC_TEST_FORMAT");
     }
 
     #[test]
@@ -1866,7 +1887,7 @@ mod tests {
         // `reference/MacroRecorder` + `MacroLauncher` `TypeEnvirVar`:
         // the env var's raw VALUE is pasted verbatim — no date
         // formatting (the xplat reference matches this tree).
-        std::env::set_var("OPENREC_TEST_RAW", "not a date: 42");
+        let _raw = EnvVar::set("OPENREC_TEST_RAW", "not a date: 42");
         let commands = Vec::new();
         let host = mock_host();
         let mut playback = mock_playback();
@@ -1888,7 +1909,6 @@ mod tests {
         };
         run(&mut e2, 0, &commands, &host2, &mut playback, &settings);
         assert_eq!(host2.clipboard.lock().unwrap().as_deref(), Some(""));
-        std::env::remove_var("OPENREC_TEST_RAW");
     }
 
     #[test]

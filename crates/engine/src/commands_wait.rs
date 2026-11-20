@@ -261,17 +261,22 @@ impl MacroCommand for WaitForUserCommand {
             }
             // C# registers the abort hotkey unconditionally in the
             // non-WaitForAnything branch — even when the resume chord
-            // failed to register.
+            // failed to register. But `GetCanRegister` returns false for
+            // an empty chord (`Hotkey.Empty` -> `Register` throws
+            // NotSupportedException), so `AbortPlayKey == 0` never
+            // registers — same guard as the resume chord above
+            // (`> 0`, not `!= 0`: macOS accepts any vk including 0).
             let abort_flag = abort_macro.clone();
             let resume_flag = return_flow.clone();
-            let abort_registered = ctx.host.try_register_hotkey(
-                ctx.settings.abort_play_key,
-                ctx.settings.abort_play_key_mod,
-                Box::new(move || {
-                    abort_flag.store(true, Ordering::SeqCst);
-                    resume_flag.store(true, Ordering::SeqCst);
-                }),
-            );
+            let abort_registered = ctx.settings.abort_play_key > 0
+                && ctx.host.try_register_hotkey(
+                    ctx.settings.abort_play_key,
+                    ctx.settings.abort_play_key_mod,
+                    Box::new(move || {
+                        abort_flag.store(true, Ordering::SeqCst);
+                        resume_flag.store(true, Ordering::SeqCst);
+                    }),
+                );
             registered = Some((ok, abort_registered));
         }
 
@@ -938,6 +943,39 @@ mod tests {
         // flag — both registrations failed, so nothing is unregistered.
         assert_eq!(f.host.unregistered.lock().unwrap().len(), 0);
         assert_eq!(f.playback.pause_wait_calls.get(), 1);
+        assert_eq!(f.playback.resume_wait_calls.get(), 1);
+    }
+
+    #[test]
+    fn wait_for_user_abort_play_key_zero_never_registers() {
+        // C# `Hotkey.GetCanRegister` -> `Register` throws
+        // NotSupportedException on `Empty` (keyCode == 0) -> returns
+        // false, so AbortPlayKey == 0 registers nothing. The macOS
+        // backend would happily take vk 0 — the guard must skip the
+        // call entirely.
+        let mut f = Fixture::new();
+        f.settings.abort_play_key = 0;
+        f.host.fire_on_register = vec![88]; // resume chord fires
+        let mut cmd = WaitForUserCommand::new();
+        cmd.wait_for_anything = false;
+        cmd.process(&mut f.ctx());
+
+        let registered = f.host.registered.lock().unwrap();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(
+            registered[0],
+            (88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL)
+        );
+        drop(registered);
+
+        // Tail unregister only touches the resume chord (abort never
+        // registered -> `abort_ok` false -> no unregister call).
+        let unregistered = f.host.unregistered.lock().unwrap();
+        assert_eq!(unregistered.len(), 1);
+        assert_eq!(
+            unregistered[0],
+            (88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL)
+        );
         assert_eq!(f.playback.resume_wait_calls.get(), 1);
     }
 

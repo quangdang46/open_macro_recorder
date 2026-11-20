@@ -124,11 +124,36 @@ struct Inner {
     /// by [`LauncherPlaybackHost`] for the launcher binary to drain and
     /// service with real dialogs — the launcher's `PlaybackForm`.
     ui_requests: Mutex<Vec<UiRequest>>,
-    /// Entries deleted while their hotkey was still registered. C#
-    /// `HotkeyCollection.RemoveAt` never calls `UnregisterHotkey`, so
-    /// the OS hotkey keeps firing the removed `MacroHotkey` (and
-    /// squats the chord against re-registration) until process exit.
-    ghosts: Mutex<Vec<crate::launcher::HotkeyEntry>>,
+    /// Deleted entries whose orphaned `MacroHotkey` is still alive. C#
+    /// `HotkeyCollection.RemoveAt` never calls `UnregisterHotkey`, so a
+    /// registered entry's OS hotkey keeps firing the removed
+    /// `MacroHotkey` (and squats the chord against re-registration)
+    /// until process exit — and ANY deleted entry whose `ListViewItem`
+    /// survives as a ghost row keeps a live orphan whose checkbox can
+    /// re-arm the chord via `IsEnabled` -> `RegisterHotkey`, registered
+    /// or not.
+    ghosts: Mutex<Vec<GhostHotkey>>,
+}
+
+/// A deleted entry's orphaned `MacroHotkey` — see [`Inner::ghosts`].
+#[derive(Clone)]
+struct GhostHotkey {
+    /// The entry snapshot: the fields the ghost ROW displays and the
+    /// chord `set_ghost_enabled`/`ghost_update` are keyed by. `vk`/
+    /// `modifier` can diverge from `armed` after a hotkey edit — see
+    /// `armed`.
+    entry: crate::launcher::HotkeyEntry,
+    /// The chord actually armed at the OS — the `RegisterHotKey`
+    /// arguments — while `entry.registered` is set; `None` while C#'s
+    /// `_hotkey.Registered` is false (never registered, disabled, or a
+    /// failed `GetCanRegister` probe). Differs from
+    /// `(entry.vk, entry.modifier & 0x0F)` in the window
+    /// `EditHotkeyForm.btnOK_Click` creates by assigning `KeyCode`
+    /// FIRST — firing `Hotkey.Reregister` while `Modifiers` still holds
+    /// the pre-edit value — and `Modifiers` SECOND, an auto-property
+    /// that never re-registers (EditHotkeyForm.cs field order;
+    /// Hotkey.cs `KeyCode` setter vs `Modifiers` auto-property).
+    armed: Option<(i32, i32)>,
 }
 
 impl Inner {
@@ -460,12 +485,25 @@ impl LauncherRuntime {
             }
             store.entries.remove(index)
         };
-        if entry.registered {
+        // C# `HotkeyCollection.RemoveAt` leaves the orphaned
+        // `MacroHotkey` alive regardless of `Registered`: a registered
+        // entry keeps its OS hotkey (and squats the chord) until process
+        // exit even with NO ghost row, and ANY entry whose `ListViewItem`
+        // survived as a ghost row (`ghost_row` Some) gets a runtime
+        // ghost too — its checkbox drives `IsEnabled` ->
+        // `RegisterHotkey`, so a deleted DISABLED or chord-conflicted
+        // entry can still arm its chord. `armed` models
+        // `_hotkey.Registered` (`None` = never armed).
+        if entry.registered || ghost_row.is_some() {
+            let armed = entry.registered.then(|| (entry.vk, entry.modifier & 0x0F));
             self.inner
                 .ghosts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(entry.clone());
+                .push(GhostHotkey {
+                    entry: entry.clone(),
+                    armed,
+                });
         }
         self.remap_playing_indices(index, ghost_row);
         Some(entry)
@@ -680,8 +718,8 @@ impl LauncherRuntime {
         }
         self.inner.engine.pause_resume();
         if was_stopped && self.inner.engine.is_stopped() {
-            // `Shared::start` early-returned (empty loaded commands or a
-            // still-live worker veto) — no worker, no `Finished` event.
+            // `Shared::start` early-returned (never-loaded collection or
+            // a still-live worker veto) — no worker, no `Finished` event.
             // Undo the pre-arm; `playback_finished` may also have already
             // cleared the flags, which is the same end state.
             self.inner.playing.store(false, Ordering::SeqCst);
@@ -893,10 +931,10 @@ impl Inner {
     /// keep their OS registration in C#). `Hotkey.Register` fails with
     /// ERROR_HOTKEY_ALREADY_REGISTERED (1409) in that case.
     ///
-    /// Ghosts count only while `enabled && registered`: C#'s
+    /// Ghosts count only while `enabled` and armed: C#'s
     /// `MacroHotkey.IsEnabled = false` unregisters the orphan's hotkey,
     /// freeing the chord — mirrored by [`Self::set_ghost_enabled`],
-    /// which drops the OS registration and clears `registered`.
+    /// which drops the OS registration and clears `armed`.
     fn chord_held(&self, vk: i32, mods: i32) -> bool {
         let live = {
             let store = self.store_lock();
@@ -910,7 +948,10 @@ impl Inner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|e| e.enabled && e.registered && e.vk == vk && (e.modifier & 0x0F) == mods)
+            // The OS chord a ghost squats is its ARMED chord, which can
+            // differ from the displayed `(vk, modifier)` after an
+            // `EditHotkeyForm` commit (see [`GhostHotkey::armed`]).
+            .any(|g| g.entry.enabled && g.armed == Some((vk, mods)))
     }
 
     /// `Hotkey.Register` for the entry at `index` — skips empty chords,
@@ -1000,11 +1041,15 @@ impl Inner {
     /// `_hotkey_Pressed` -> `Replay`), enabling registers it again
     /// (`Hotkey.Register` fails silently on 1409 like a taken chord).
     ///
-    /// `vk`/`mods` identify the runtime ghost by its chord — the bin
-    /// passes its ghost-row snapshot's fields, kept in sync with the
-    /// runtime entry by [`Self::ghost_update`]. A ghost row whose
-    /// deleted entry was never registered has no runtime ghost and is
-    /// a no-op here (nothing was ever armed, like C#).
+    /// `vk`/`mods` identify the runtime ghost by its DISPLAY chord —
+    /// the bin passes its ghost-row snapshot's fields, kept in sync
+    /// with `GhostHotkey::entry` by [`Self::ghost_update`]. Every
+    /// deleted entry that produced a ghost row has a runtime ghost,
+    /// registered or not: C#'s orphaned `MacroHotkey` object stays
+    /// alive either way, so checking the box on a never-registered
+    /// orphan really does `RegisterHotkey` (and unchecking an
+    /// already-unregistered one is the `_hotkey.Registered` guard
+    /// no-op).
     ///
     /// FIDELITY NOTE: C# hotkeys are per-`MacroHotkey`; ours are
     /// chord-keyed with ONE OS registration + dispatch callback per
@@ -1016,34 +1061,41 @@ impl Inner {
     /// stale callback fires.
     fn set_ghost_enabled(&self, vk: i32, mods: i32, enabled: bool) {
         let mods = mods & 0x0F;
-        let was_registered = {
+        let armed = {
             let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(e) = ghosts
+            let Some(g) = ghosts
                 .iter_mut()
-                .find(|e| e.vk == vk && (e.modifier & 0x0F) == mods)
+                .find(|g| g.entry.vk == vk && (g.entry.modifier & 0x0F) == mods)
             else {
                 return;
             };
-            if e.enabled == enabled {
+            if g.entry.enabled == enabled {
                 return;
             }
-            e.enabled = enabled;
-            // The chord is released on disable; on enable `registered`
-            // is re-earned by the `try_register_hotkey` below.
-            std::mem::replace(&mut e.registered, false)
+            g.entry.enabled = enabled;
+            // The chord is released on disable; on enable `armed` is
+            // re-earned by the `try_register_hotkey` below.
+            g.entry.registered = false;
+            g.armed.take()
         };
         if !enabled {
-            // Only drop the OS registration when no OTHER holder keeps
-            // the chord (defensive — `chord_held` should already
-            // guarantee uniqueness, but a shared chord must not be
-            // killed for the other owner).
-            if was_registered && !self.chord_held(vk, mods) {
-                self.host.unregister_hotkey(vk, HotkeyModifiers(mods));
+            // `UnregisterHotkey` frees the ARMED chord (`_id`-keyed in
+            // C#, which can differ from the display chord after a
+            // quirky edit) — and only when no OTHER holder keeps it
+            // (defensive — `chord_held` should already guarantee
+            // uniqueness, but a shared chord must not be killed for
+            // the other owner).
+            if let Some((avk, amods)) = armed {
+                if !self.chord_held(avk, amods) {
+                    self.host.unregister_hotkey(avk, HotkeyModifiers(amods));
+                }
             }
             return;
         }
-        // `Hotkey.Register`: skip empty chords and chords already held
-        // (1409) — `try_register_hotkey` re-checks at the OS level.
+        // `Hotkey.Register` via `GetCanRegister`: skip empty chords and
+        // chords already held (1409) — at the CURRENT display chord,
+        // which also heals the edit-time modifier skew. `try_register_hotkey`
+        // re-checks at the OS level.
         if vk == 0 || self.chord_held(vk, mods) {
             return;
         }
@@ -1058,14 +1110,15 @@ impl Inner {
             }),
         );
         if ok {
-            if let Some(e) = self
+            if let Some(g) = self
                 .ghosts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter_mut()
-                .find(|e| e.vk == vk && (e.modifier & 0x0F) == mods)
+                .find(|g| g.entry.vk == vk && (g.entry.modifier & 0x0F) == mods)
             {
-                e.registered = true;
+                g.armed = Some((vk, mods));
+                g.entry.registered = true;
             }
         }
     }
@@ -1075,43 +1128,56 @@ impl Inner {
     /// registers the new one IMMEDIATELY — the setters fire even on
     /// `EditHotkeyForm.btnOK_Click`'s failed-OK path, which writes the
     /// fields before cancelling the close. `old_vk`/`old_mods`
-    /// identify the runtime ghost by its CURRENT chord; `entry` is the
-    /// committed snapshot (path/vk/modifier/enabled — the same object
-    /// the bin's ghost row displays). A ghost row whose deleted entry
-    /// was never registered has no runtime ghost: no OS hotkey exists,
-    /// so this is a no-op (the bin snapshot still updates for display).
+    /// identify the runtime ghost by its DISPLAY chord before the
+    /// edit; `entry` is the committed snapshot (path/vk/modifier/
+    /// enabled — the same object the bin's ghost row displays).
+    ///
+    /// BUG-FOR-BUG (EditHotkeyForm.cs `btnOK_Click` field order +
+    /// Hotkey.cs): `KeyCode` is assigned BEFORE `Modifiers`, and only
+    /// the `KeyCode` setter calls `Reregister` — `Modifiers` is an
+    /// auto-property that never re-registers. So the OS hotkey ends up
+    /// bound to (NEW vk, OLD modifiers) while the row displays
+    /// (NEW vk, NEW modifiers). `old_mods` — the pre-edit `Modifiers`
+    /// value — is therefore the modifier set the re-registration uses.
     fn ghost_update(&self, old_vk: i32, old_mods: i32, entry: &crate::launcher::HotkeyEntry) {
         let old_mods = old_mods & 0x0F;
-        let (pos, was_registered) = {
+        let (pos, armed) = {
             let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
             let Some(pos) = ghosts
                 .iter()
-                .position(|e| e.vk == old_vk && (e.modifier & 0x0F) == old_mods)
+                .position(|g| g.entry.vk == old_vk && (g.entry.modifier & 0x0F) == old_mods)
             else {
                 return;
             };
-            let was_registered = ghosts[pos].registered;
-            let e = &mut ghosts[pos];
-            e.vk = entry.vk;
-            e.modifier = entry.modifier;
-            e.path = entry.path.clone();
-            e.enabled = entry.enabled;
-            e.registered = false;
-            (pos, was_registered)
+            // `_hotkey.Registered` -> `Reregister` only acts when armed.
+            let armed = ghosts[pos].armed.take();
+            let g = &mut ghosts[pos];
+            g.entry.vk = entry.vk;
+            g.entry.modifier = entry.modifier;
+            g.entry.path = entry.path.clone();
+            g.entry.enabled = entry.enabled;
+            g.entry.registered = false;
+            (pos, armed)
+        };
+        let Some((avk, amods)) = armed else {
+            // Never armed (`_registered` false) — `Reregister` is a
+            // no-op; the display snapshot above still updated.
+            return;
         };
         // `Hotkey.Reregister` order: unregister the old chord first —
+        // the ARMED chord, which can differ from the pre-edit display
+        // chord `(old_vk, old_mods)` after an earlier quirky edit —
         // including when the chord is unchanged (path-only edit),
         // which then re-registers below.
-        if was_registered {
-            self.host
-                .unregister_hotkey(old_vk, HotkeyModifiers(old_mods));
-        }
-        let new_mods = entry.modifier & 0x0F;
-        if !entry.enabled || entry.is_empty() || self.chord_held(entry.vk, new_mods) {
+        self.host.unregister_hotkey(avk, HotkeyModifiers(amods));
+        // `Register` runs while `Modifiers` still holds the PRE-edit
+        // value: the OS chord becomes (new vk, OLD mods) even though
+        // the stored/displayed snapshot keeps (new vk, new mods).
+        if entry.is_empty() || self.chord_held(entry.vk, old_mods) {
             return;
         }
         let weak = self.weak();
-        let (vk, mods) = (entry.vk, new_mods);
+        let (vk, mods) = (entry.vk, old_mods);
         let ok = self.host.try_register_hotkey(
             vk,
             HotkeyModifiers(mods),
@@ -1122,13 +1188,14 @@ impl Inner {
             }),
         );
         if ok {
-            if let Some(e) = self
+            if let Some(g) = self
                 .ghosts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get_mut(pos)
             {
-                e.registered = true;
+                g.armed = Some((vk, mods));
+                g.entry.registered = true;
             }
         }
     }
@@ -1158,14 +1225,16 @@ impl Inner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find(|e| {
+            .find(|g| {
                 // C# `MacroHotkey.IsEnabled = false` on the orphan
                 // unregisters its hotkey, so `_hotkey_Pressed` ->
                 // `Replay` never fires — a disabled ghost must not
-                // replay even if its chord callback is still live.
-                e.enabled && e.registered && e.vk == vk && (e.modifier & 0x0F) == mods
+                // replay even if its chord callback is still live. The
+                // callback fires on the ARMED chord, which can differ
+                // from the display chord after a quirky edit.
+                g.entry.enabled && g.armed == Some((vk, mods))
             })
-            .cloned();
+            .map(|g| g.entry.clone());
         if let Some(entry) = ghost {
             // No list index — `playing_index` stays -1 like an unknown row.
             self.replay(usize::MAX, &entry);
@@ -1187,21 +1256,11 @@ impl Inner {
         match self.load_collection(&entry.path) {
             Ok(collection) => {
                 self.engine.load_collection(&collection);
-                if collection.commands().is_empty() {
-                    // `Shared::start` early-returns on an empty command
-                    // list and never emits `Finished` — leaving
-                    // `playing` set would wedge the launcher (the strip
-                    // shows forever and the hotkeys stay unregistered,
-                    // since `RegisterAllHotkeys` only runs from
-                    // `playback_finished`). C#'s `PlaybackForm` still
-                    // opens on an empty macro and its `FormClosing`
-                    // re-arms; the recoverable subset is: no playback,
-                    // restore `playing` and re-arm the hotkeys now.
-                    self.playing.store(false, Ordering::SeqCst);
-                    self.playing_index.store(-1, Ordering::SeqCst);
-                    self.register_all();
-                    return false;
-                }
+                // An empty `.mcr` still goes through `engine.start()`:
+                // C# `StartPlayback` has no empty guard — the worker
+                // finishes instantly, `Finished` fires and
+                // `playback_finished` re-arms the hotkeys, exactly like
+                // `PlaybackForm_FormClosing` -> `RegisterAllHotkeys`.
                 self.playing_index.store(index as i64, Ordering::SeqCst);
                 self.last_replay_index.store(index as i64, Ordering::SeqCst);
                 // New `PlaybackForm` in C# — bump BEFORE `engine.start()`
@@ -1850,21 +1909,27 @@ mod tests {
         wait_until_stopped(&rt);
         assert!(!rt.is_playing());
 
-        // Empty .mcr: no wedge — `playing` restored and the hotkeys
-        // re-armed (`RegisterAllHotkeys` ran: a fresh try_register).
+        // Empty .mcr: C# `StartPlayback` has no empty guard — the
+        // worker finishes instantly, `Finished` -> `playback_finished`
+        // restores `playing` and re-arms the hotkeys
+        // (`RegisterAllHotkeys`). `replay` reports true like any other
+        // accepted replay.
         let before = regs();
-        assert!(!rt.replay_index(1));
+        assert!(rt.replay_index(1));
+        wait_until_stopped(&rt);
         assert!(!rt.is_playing());
         assert_eq!(rt.playing_index(), None);
         assert!(regs() > before);
         assert!(host.press_registered_hotkey(0x59));
-        // Pressing replays the empty macro — still a no-op, no wedge.
+        // Pressing replays the empty macro — degenerate finish again,
+        // still no wedge.
+        wait_until_stopped(&rt);
         assert!(!rt.is_playing());
 
-        // Play-again on the stopped engine now targets the EMPTY loaded
-        // collection: `Shared::start` early-returns, so the pre-armed
-        // `playing`/`playing_index` must be undone.
+        // Play-again on the stopped engine restarts the SAME empty
+        // loaded collection: another degenerate finish, flags cleared.
         rt.play_pause_toggle();
+        wait_until_stopped(&rt);
         assert!(!rt.is_playing());
         assert_eq!(rt.playing_index(), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1940,6 +2005,109 @@ mod tests {
         assert!(host.press_registered_hotkey(0x59));
         assert!(rt.is_playing());
         wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M1 regression — C# `EditHotkeyForm.btnOK_Click` assigns `KeyCode`
+    /// BEFORE `Modifiers`, and only the `KeyCode` setter fires
+    /// `Hotkey.Reregister` (`Modifiers` is an auto-property that never
+    /// re-registers). The OS hotkey therefore ends up bound to
+    /// (NEW vk, OLD modifiers) while the row displays (NEW vk, NEW
+    /// modifiers) — replicated bug-for-bug for ghost entries.
+    #[test]
+    fn ghost_update_arms_new_vk_with_old_modifiers() {
+        let dir = std::env::temp_dir().join(format!("launcher-gmod-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "DELAY : 300\nKeyboard : A : KeyDown\n").unwrap();
+        let path = mcr.to_string_lossy().to_string();
+
+        // Alt+X (vk 0x58, mods 1) registered, then deleted under a
+        // surviving ghost row.
+        let (rt, host) = runtime_with(vec![entry(0x58, 1, &path, true)]);
+        rt.register_all();
+        assert!(rt.remove_entry_remap(0, Some(GHOST_ROW_ID_BASE)).is_some());
+
+        // Edit commits vk 0x58->0x59 AND Alt->Ctrl: the snapshot keeps
+        // both new values, but the OS re-registration must use the
+        // PRE-edit modifiers (Alt).
+        rt.ghost_update(0x58, 1, &entry(0x59, 2, &path, true));
+
+        // Old armed chord (0x58, Alt) freed; new OS chord is
+        // (0x59, Alt) — NOT the displayed (0x59, Ctrl).
+        assert!(host
+            .calls_named("unregister_hotkey")
+            .iter()
+            .any(|c| { c.args.contains("vk=88") && c.args.contains("HotkeyModifiers(1)") }));
+        let regs = host.calls_named("try_register_hotkey");
+        assert!(
+            regs.iter()
+                .any(|c| c.args.contains("vk=89") && c.args.contains("HotkeyModifiers(1)")),
+            "expected (vk=89, Alt) registration, got {regs:?}"
+        );
+        assert!(
+            !regs
+                .iter()
+                .any(|c| c.args.contains("vk=89") && c.args.contains("HotkeyModifiers(2)")),
+            "displayed (vk=89, Ctrl) must NOT be armed, got {regs:?}"
+        );
+
+        // Display snapshot vs armed chord diverge, bug-for-bug.
+        {
+            let ghosts = rt.inner.ghosts.lock().unwrap();
+            assert_eq!(ghosts.len(), 1);
+            assert_eq!(ghosts[0].entry.vk, 0x59);
+            assert_eq!(ghosts[0].entry.modifier, 2);
+            assert_eq!(ghosts[0].armed, Some((0x59, 1)));
+        }
+
+        // The quirky armed chord still dispatches to the ghost's path.
+        assert!(host.press_registered_hotkey(0x59));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M2 regression — C# `HotkeyCollection.RemoveAt` orphans the
+    /// `MacroHotkey` regardless of `Registered`: a deleted DISABLED
+    /// entry's ghost row checkbox drives `IsEnabled` ->
+    /// `RegisterHotkey`, so the chord can be armed after deletion.
+    #[test]
+    fn ghost_row_for_unregistered_entry_arms_on_enable() {
+        let dir = std::env::temp_dir().join(format!("launcher-garm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "DELAY : 300\nKeyboard : A : KeyDown\n").unwrap();
+        let path = mcr.to_string_lossy().to_string();
+
+        // Disabled entry: `register_all` never arms it.
+        let (rt, host) = runtime_with(vec![entry(0x58, 0, &path, false)]);
+        rt.register_all();
+        assert!(host.calls_named("try_register_hotkey").is_empty());
+
+        // Surviving ghost row -> runtime ghost exists with `armed` None.
+        assert!(rt.remove_entry_remap(0, Some(GHOST_ROW_ID_BASE)).is_some());
+        assert!(!host.press_registered_hotkey(0x58));
+
+        // Checking the ghost row's box registers the chord like C#'s
+        // `IsEnabled = true` -> `RegisterHotkey` on the orphan.
+        rt.set_ghost_enabled(0x58, 0, true);
+        assert_eq!(host.calls_named("try_register_hotkey").len(), 1);
+        assert!(host.press_registered_hotkey(0x58));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+
+        // Unchecking unregisters the armed chord again (the playback
+        // engine's own chords share this host — filter to vk=88).
+        rt.set_ghost_enabled(0x58, 0, false);
+        assert_eq!(
+            host.calls_named("unregister_hotkey")
+                .iter()
+                .filter(|c| c.args.contains("vk=88"))
+                .count(),
+            1
+        );
+        assert!(!host.press_registered_hotkey(0x58));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

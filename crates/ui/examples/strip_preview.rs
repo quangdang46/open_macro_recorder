@@ -44,14 +44,22 @@ fn main() {
             current: 3,
             total: 10,
         },
-        &ui::strips::StripEnv::new(settings.number_of_playbacks),
+        &ui::strips::StripEnv {
+            is_paused: false,
+            is_stopped: false,
+            hide_play_wnd: settings.hide_play_wnd,
+        },
     );
     state.apply_event(
         &PlaybackEvent::IterationChanged {
             iteration: 1,
             total_playbacks: settings.number_of_playbacks,
         },
-        &ui::strips::StripEnv::new(settings.number_of_playbacks),
+        &ui::strips::StripEnv {
+            is_paused: false,
+            is_stopped: false,
+            hide_play_wnd: settings.hide_play_wnd,
+        },
     );
     let ps = state;
     // Push state once — mirror of main.rs's per-tick sync, one-shot here.

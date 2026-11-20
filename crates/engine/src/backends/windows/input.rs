@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, MapVirtualKeyW, RegisterHotKey, SendInput, UnregisterHotKey,
@@ -620,12 +620,19 @@ impl InputHook {
                         gate: accepting,
                     });
                 }
-                // SAFETY: LL hooks with hMod NULL install for the calling
-                // thread; the procs are 'static fns.
-                let kbd =
-                    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook_proc), None, 0) };
+                // `SystemHook.cs` passes
+                // `Marshal.GetHINSTANCE(Assembly.GetExecutingAssembly()
+                // .GetModules()[0])` as hMod — the main module's
+                // HMODULE, which `GetModuleHandleW(NULL)` returns. Modern
+                // Windows accepts NULL for WH_KEYBOARD_LL/WH_MOUSE_LL,
+                // but passing the real module handle matches the C#.
+                let hmod = HINSTANCE(super::exe_module_handle() as *mut std::ffi::c_void);
+                // SAFETY: LL hooks; the procs are 'static fns.
+                let kbd = unsafe {
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook_proc), Some(hmod), 0)
+                };
                 let mouse =
-                    unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0) };
+                    unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), Some(hmod), 0) };
                 match (kbd, mouse) {
                     (Ok(k), Ok(m)) => {
                         let _ = ready_tx.send(Ok(tid));
@@ -764,7 +771,28 @@ impl InputHook {
                             }
                         }
                     }
-                })?;
+                });
+        let dispatcher = match dispatcher {
+            Ok(d) => d,
+            Err(e) => {
+                // Spawn failed AFTER the pump published RECORDER_TX and
+                // installed both LL hooks — no `InputHook` exists yet, so
+                // `Drop` never runs and the hooks would leak (every later
+                // `start` would fail "input recorder already active").
+                // Mirror `InputHook::drop`: WM_QUIT ends the pump's
+                // GetMessage loop, which unhooks both hooks and clears
+                // the owner-tagged slot; join so nothing outlives the
+                // `Err`.
+                // SAFETY: `tid` is the pump thread's id (reported via
+                // `ready_tx` before this point).
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+                let _ = pump.join();
+                clear_recorder_slot(hook_id);
+                return Err(e);
+            }
+        };
 
         Ok(Self {
             id: hook_id,

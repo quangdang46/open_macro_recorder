@@ -8,16 +8,16 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use regex::Regex;
 
 use windows::core::{BOOL, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Threading::AttachThreadInput;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, FindWindowW, GetDesktopWindow, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
     ShowWindowAsync, SystemParametersInfoW, GWLP_HWNDPARENT, SPIF_SENDCHANGE,
     SPI_GETFOREGROUNDLOCKTIMEOUT, SPI_SETFOREGROUNDLOCKTIMEOUT, SWP_SHOWWINDOW, SW_RESTORE,
     SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT,
 };
 
 use crate::command::like;
@@ -194,13 +194,20 @@ fn find_window_handle(class: &str, name: Option<&str>) -> HWND {
     }
 }
 
-/// Run `EnumWindows` with `ctx`; enumeration errors are ignored like the
-/// C# (the callback return value is the only control flow).
+/// Run `EnumWindows` with `ctx`. On a false return the C#
+/// `WinApi.GetDesktopWindowsTitles` throws
+/// `Exception("EnumDesktopWindows failed with code N.")` — panic AFTER
+/// the call returns (the callback already ran) so it reaches the
+/// playback engine's `catch_unwind`, same pattern as the invalid-regex
+/// panic in `find_window_by_title`.
 fn enum_windows(ctx: &mut EnumCtx) {
     let ptr = ctx as *mut EnumCtx;
     // SAFETY: ctx outlives the call; the callback only touches it.
-    unsafe {
-        let _ = EnumWindows(Some(enum_windows_proc), LPARAM(ptr as isize));
+    let ok = unsafe { EnumWindows(Some(enum_windows_proc), LPARAM(ptr as isize)) };
+    if ok.is_err() {
+        // SAFETY: plain Win32 error query.
+        let code = unsafe { GetLastError() }.0;
+        panic!("EnumDesktopWindows failed with code {code}.");
     }
 }
 
@@ -260,8 +267,12 @@ pub fn is_foreground_window_special() -> bool {
             return true;
         }
         let tray_class = HSTRING::from(TRAY_WND_CLASS);
-        // C# `FindWindow("Shell_TrayWnd", null)` — class name, not title.
-        let tray = FindWindowW(PCWSTR(tray_class.as_ptr()), PCWSTR::null());
+        // `RecordForm.cs:285` — `WinApi.FindWindow("Shell_TrayWnd", "")`:
+        // an EMPTY STRING title (a valid pointer to a NUL), not null.
+        // (WinApi.cs:209/322 use `null` for the enum-exclusion lookups —
+        // `find_window_handle` above already mirrors those.)
+        const EMPTY_WSTR: &[u16] = &[0];
+        let tray = FindWindowW(PCWSTR(tray_class.as_ptr()), PCWSTR(EMPTY_WSTR.as_ptr()));
         if let Ok(tray) = tray {
             if !tray.is_invalid() && hwnd == tray {
                 return true;
@@ -436,9 +447,11 @@ pub fn set_window_rect_by_title(title: &str, treat_as_regex: bool, state: i32, r
 /// `WinApi.GetHWndByCaption` + `GetWindowState` + `GetWndPosition` —
 /// `EditMoveWndForm.btnGetWndPos`. The button hardcodes
 /// `treatAsRegex: false`, so the non-regex matcher applies.
-/// `GetWindowState` maps `GetWindowPlacement.showCmd` 2->Minimized,
-/// 3->Maximized, else Normal — `IsIconic`/`IsZoomed` report the same
-/// states in the stored `MoveWindowCommand.state` codes (0/1/2).
+/// `GetWindowState` reads `GetWindowPlacement.showCmd` and maps
+/// 3->Maximized(2), 2->Minimized(1), else Normal(0) — verbatim, NOT
+/// `IsIconic`/`IsZoomed` (which can disagree with the stored
+/// `showCmd`, e.g. a window minimized while another app held
+/// foreground).
 /// `GetWndPosition` is `GetWindowRect` as (left, top, right, bottom)
 /// edges. `None` when no window matches or the rect query fails.
 pub fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
@@ -446,12 +459,18 @@ pub fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
     // SAFETY: `hwnd` is a live top-level window from EnumWindows; all
     // three queries are plain Win32 reads.
     unsafe {
-        let state = if IsIconic(hwnd).as_bool() {
-            1
-        } else if IsZoomed(hwnd).as_bool() {
-            2
-        } else {
-            0
+        // WinApi.cs GetWindowState: `lpwndpl.length =
+        // Marshal.SizeOf(lpwndpl)` then `GetWindowPlacement`; a failed
+        // call leaves showCmd 0 → Normal, like the C#'s zeroed struct.
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let _ = GetWindowPlacement(hwnd, &mut wp);
+        let state = match wp.showCmd {
+            3 => 2, // SW_SHOWMAXIMIZED → FormWindowState.Maximized
+            2 => 1, // SW_SHOWMINIMIZED → FormWindowState.Minimized
+            _ => 0, // everything else → FormWindowState.Normal
         };
         let mut rc = RECT::default();
         // C# `GetWndPosition` returns `Rectangle.Empty` on failure —

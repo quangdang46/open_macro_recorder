@@ -17,6 +17,15 @@ use crate::backends::windows_pure::strip_process_name_extension;
 
 /// All process names (without the ".exe" extension), like
 /// `Process.GetProcesses().Select(p => p.ProcessName)`.
+///
+/// RESIDUAL (needs Windows runtime verification): Toolhelp32 can report
+/// an EMPTY `szExeFile` for synthesized system processes (System/Idle —
+/// PID 0/4 on modern Windows), while .NET `Process.ProcessName`
+/// synthesizes names ("System", "Idle") for them. Those entries are
+/// dropped here by the `!base.is_empty()` filter, so
+/// `WAIT FOR PROCESS "System"`/`IF PROCESS EXISTS "Idle"` may behave
+/// differently than the C#. No special-casing was added — unverifiable
+/// on macOS; see docs/internal notes.md.
 pub(crate) fn process_names() -> Vec<String> {
     let mut names = Vec::new();
     // SAFETY: snapshot handle is closed on all paths below.

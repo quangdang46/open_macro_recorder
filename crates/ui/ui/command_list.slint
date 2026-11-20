@@ -159,7 +159,6 @@ export component CommandList inherits Rectangle {
     private property <length> drag-start-scroll: 0px;
 
     // Row drag-reorder state (listCommands_ItemDrag/DragOver/DragDrop).
-    private property <int> press-row: -1;
     private property <length> press-x: 0px;
     private property <length> press-y: 0px;
     private property <bool> drag-started: false;
@@ -384,7 +383,6 @@ export component CommandList inherits Rectangle {
                         }
                         // Potential drag start — ItemDrag fires after the
                         // OS drag threshold; we use 4px like WinForms.
-                        root.press-row = i;
                         root.press-x = row-ta.mouse-x;
                         root.press-y = row-ta.mouse-y;
                         root.drag-started = false;
