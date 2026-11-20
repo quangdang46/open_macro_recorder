@@ -878,6 +878,19 @@ export component MainWindow inherits Window {
             clicked => {
                 root.open-menu = -1;
                 root.caret-hl = -1;
+                // ToolStripManager: a click anywhere outside the MenuStrip
+                // (palette rail, toolbar, body background, list header —
+                // anything that reaches this catcher) ends keyboard menu
+                // mode. Same reset as `command-list.pointer-down`.
+                if (root.menu-kb) {
+                    root.menu-kb = false;
+                    root.menu-sel-top = -1;
+                    root.menu-sel-drop = -1;
+                    root.menu-sel-mid = -1;
+                    root.menu-sel-leaf = -1;
+                    root.menu-sub1 = -1;
+                    root.menu-sub2 = -1;
+                }
             }
         }
 

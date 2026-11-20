@@ -15,6 +15,11 @@ mod mock;
 /// off both platforms.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub(crate) mod process_match;
+/// Pure BGR→RGB/rect helpers for the Windows GDI capture path —
+/// compiled on every OS so the byte/rect math is unit-testable
+/// off-Windows (only `backends/windows/screen.rs` consumes them).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod screen_iface;
 #[cfg(windows)]
 pub mod windows;
 /// Pure helpers for the Windows backend — compiled on every OS so the

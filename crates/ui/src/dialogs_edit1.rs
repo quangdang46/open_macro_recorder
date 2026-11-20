@@ -1214,7 +1214,7 @@ pub fn open_edit_mouse(
     hooks: EditDialogHooks,
     on_closed: impl FnOnce(DialogOutcome) + 'static,
 ) -> Result<(), slint::PlatformError> {
-    let draft = match cmd.lock().ok().and_then(|c| MouseDraft::load(&*c)) {
+    let draft = match MouseDraft::load(&*cmd.lock().unwrap_or_else(|e| e.into_inner())) {
         Some(d) => d,
         None => {
             on_closed(DialogOutcome::Cancelled);
@@ -1287,9 +1287,7 @@ pub fn open_edit_mouse(
                     md();
                 }
                 let draft = MouseDraft::from_form(&f);
-                let Ok(mut guard) = cmd.lock() else {
-                    return;
-                };
+                let mut guard = cmd.lock().unwrap_or_else(|e| e.into_inner());
                 match draft.apply(&mut *guard) {
                     Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
                     Err(reject) => notify_reject(&hooks, &reject),
@@ -1335,7 +1333,7 @@ pub fn open_edit_keyboard(
     hooks: EditDialogHooks,
     on_closed: impl FnOnce(DialogOutcome) + 'static,
 ) -> Result<(), slint::PlatformError> {
-    let draft = match cmd.lock().ok().and_then(|c| KeyboardDraft::load(&*c)) {
+    let draft = match KeyboardDraft::load(&*cmd.lock().unwrap_or_else(|e| e.into_inner())) {
         Some(d) => d,
         None => {
             on_closed(DialogOutcome::Cancelled);
@@ -1363,9 +1361,7 @@ pub fn open_edit_keyboard(
                     md();
                 }
                 let draft = KeyboardDraft::from_form(&f);
-                let Ok(mut guard) = cmd.lock() else {
-                    return;
-                };
+                let mut guard = cmd.lock().unwrap_or_else(|e| e.into_inner());
                 match draft.apply(&mut *guard) {
                     Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
                     Err(reject) => notify_reject(&hooks, &reject),
@@ -1413,7 +1409,7 @@ pub fn open_edit_delay(
     hooks: EditDialogHooks,
     on_closed: impl FnOnce(DialogOutcome) + 'static,
 ) -> Result<(), slint::PlatformError> {
-    let draft = match cmd.lock().ok().and_then(|c| DelayDraft::load(&*c)) {
+    let draft = match DelayDraft::load(&*cmd.lock().unwrap_or_else(|e| e.into_inner())) {
         Some(d) => d,
         None => {
             on_closed(DialogOutcome::Cancelled);
@@ -1456,9 +1452,7 @@ pub fn open_edit_delay(
                 // Final sync so an edit inside the last poll interval isn't lost.
                 delay_poll_sync(&f, &baseline);
                 let draft = DelayDraft::from_form(&f);
-                let Ok(mut guard) = cmd.lock() else {
-                    return;
-                };
+                let mut guard = cmd.lock().unwrap_or_else(|e| e.into_inner());
                 match draft.apply(&mut *guard) {
                     Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
                     Err(reject) => notify_reject(&hooks, &reject),
@@ -1506,7 +1500,7 @@ pub fn open_edit_wait_for_window(
     hooks: EditDialogHooks,
     on_closed: impl FnOnce(DialogOutcome) + 'static,
 ) -> Result<(), slint::PlatformError> {
-    let draft = match cmd.lock().ok().and_then(|c| WaitForWindowDraft::load(&*c)) {
+    let draft = match WaitForWindowDraft::load(&*cmd.lock().unwrap_or_else(|e| e.into_inner())) {
         Some(d) => d,
         None => {
             on_closed(DialogOutcome::Cancelled);
@@ -1557,9 +1551,7 @@ pub fn open_edit_wait_for_window(
                     md();
                 }
                 let draft = WaitForWindowDraft::from_form(&f);
-                let Ok(mut guard) = cmd.lock() else {
-                    return;
-                };
+                let mut guard = cmd.lock().unwrap_or_else(|e| e.into_inner());
                 match draft.apply(&mut *guard) {
                     Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
                     Err(reject) => notify_reject_focus(&f, &hooks, &reject),
@@ -1606,7 +1598,7 @@ pub fn open_edit_wait_for_user(
     hooks: EditDialogHooks,
     on_closed: impl FnOnce(DialogOutcome) + 'static,
 ) -> Result<(), slint::PlatformError> {
-    let draft = match cmd.lock().ok().and_then(|c| WaitForUserDraft::load(&*c)) {
+    let draft = match WaitForUserDraft::load(&*cmd.lock().unwrap_or_else(|e| e.into_inner())) {
         Some(d) => d,
         None => {
             on_closed(DialogOutcome::Cancelled);
@@ -1634,9 +1626,7 @@ pub fn open_edit_wait_for_user(
                     md();
                 }
                 let draft = WaitForUserDraft::from_form(&f);
-                let Ok(mut guard) = cmd.lock() else {
-                    return;
-                };
+                let mut guard = cmd.lock().unwrap_or_else(|e| e.into_inner());
                 match draft.apply(&mut *guard) {
                     Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
                     Err(reject) => notify_reject(&hooks, &reject),
@@ -1684,7 +1674,7 @@ pub fn open_edit_wait_process(
     hooks: EditDialogHooks,
     on_closed: impl FnOnce(DialogOutcome) + 'static,
 ) -> Result<(), slint::PlatformError> {
-    let draft = match cmd.lock().ok().and_then(|c| WaitForProcessDraft::load(&*c)) {
+    let draft = match WaitForProcessDraft::load(&*cmd.lock().unwrap_or_else(|e| e.into_inner())) {
         Some(d) => d,
         None => {
             on_closed(DialogOutcome::Cancelled);
@@ -1732,9 +1722,7 @@ pub fn open_edit_wait_process(
                     md();
                 }
                 let draft = WaitForProcessDraft::from_form(&f);
-                let Ok(mut guard) = cmd.lock() else {
-                    return;
-                };
+                let mut guard = cmd.lock().unwrap_or_else(|e| e.into_inner());
                 match draft.apply(&mut *guard) {
                     Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
                     Err(reject) => notify_reject_focus(&f, &hooks, &reject),

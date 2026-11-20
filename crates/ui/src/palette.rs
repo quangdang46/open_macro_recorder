@@ -166,7 +166,7 @@ pub fn palette_rows() -> Vec<PaletteEntryRow> {
 }
 
 /// Rows for the Edit > Insert clone / context menu (`GetCloneInsertSpec`).
-/// The menus bead consumes this for text labels; icons are unused there.
+/// Test-only: production consumers use `clone_insert_spec` directly.
 #[cfg(test)]
 pub fn clone_rows() -> Vec<PaletteEntryRow> {
     crate::insert_spec::clone_insert_spec()

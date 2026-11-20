@@ -1168,8 +1168,12 @@ impl Inner {
         // the ARMED chord, which can differ from the pre-edit display
         // chord `(old_vk, old_mods)` after an earlier quirky edit —
         // including when the chord is unchanged (path-only edit),
-        // which then re-registers below.
-        self.host.unregister_hotkey(avk, HotkeyModifiers(amods));
+        // which then re-registers below. Same `chord_held` guard as
+        // `set_ghost_enabled`'s disable path: never tear down an OS
+        // registration another entry still claims.
+        if !self.chord_held(avk, amods) {
+            self.host.unregister_hotkey(avk, HotkeyModifiers(amods));
+        }
         // `Register` runs while `Modifiers` still holds the PRE-edit
         // value: the OS chord becomes (new vk, OLD mods) even though
         // the stored/displayed snapshot keeps (new vk, new mods).

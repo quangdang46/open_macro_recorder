@@ -2748,12 +2748,13 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
         UiRequest::ShowMessageModal { text, reply } => {
             // rfd `show()` blocks the UI thread until dismissed; the
             // reply releases the playback worker — the modal contract.
-            message_dialog()
-                .set_title("Message")
-                .set_description(&text)
-                .set_level(rfd::MessageLevel::Info)
-                .show();
-            let _ = reply.send(());
+            guarded_reply_rfd(reply, (), || {
+                message_dialog()
+                    .set_title("Message")
+                    .set_description(&text)
+                    .set_level(rfd::MessageLevel::Info)
+                    .show();
+            });
         }
         UiRequest::RunOnUiThread(action) => run_ui_action(action),
         // C# `BeginRecording(Replace)` overwrite prompt reached via the
@@ -2783,15 +2784,15 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
             // C# `IfMessageCommand` -> `TopMostMessageBox(text, form,
             // "Question", YesNo, Question)` — rfd has no question level;
             // Info is the closest and the topmost flag is not exposed.
-            let _ = reply.send(
+            guarded_reply_rfd(reply, false, || {
                 message_dialog()
                     .set_title("Question")
                     .set_description(&text)
                     .set_level(rfd::MessageLevel::Info)
                     .set_buttons(rfd::MessageButtons::YesNo)
                     .show()
-                    == rfd::MessageDialogResult::Yes,
-            );
+                    == rfd::MessageDialogResult::Yes
+            });
         }
         UiRequest::PromptString {
             text,
@@ -2840,6 +2841,29 @@ fn guarded_reply_prompt<T: 'static>(
     }
 }
 
+/// Same wedge guard as [`guarded_reply_prompt`] for the rfd message /
+/// Yes-No replies: if dialog construction or `show()` panics, the
+/// caller's `catch_unwind` would drop `reply` unanswered and the
+/// playback worker would block on `recv()` forever. `fallback` is the
+/// answer a dismissed dialog yields — `()` / `false`.
+fn guarded_reply_rfd<T: 'static>(
+    reply: std::sync::mpsc::Sender<T>,
+    fallback: T,
+    show: impl FnOnce() -> T,
+) {
+    let fallback_reply = reply.clone();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(show));
+    match panicked {
+        Ok(answer) => {
+            let _ = reply.send(answer);
+        }
+        Err(e) => {
+            report_dialog_panic(&*e);
+            let _ = fallback_reply.send(fallback);
+        }
+    }
+}
+
 /// Service a playback [`UiRequest`] WITHOUT a recorder [`ShellCtx`] — used
 /// by the Macro Launcher binary, whose `PlaybackForm` supplies the same
 /// `IPlaybackHost` dialogs but has no command list / recorder state.
@@ -2862,12 +2886,13 @@ pub fn service_playback_ui_request(req: UiRequest) {
                 .show();
         }
         UiRequest::ShowMessageModal { text, reply } => {
-            message_dialog()
-                .set_title("Message")
-                .set_description(&text)
-                .set_level(rfd::MessageLevel::Info)
-                .show();
-            let _ = reply.send(());
+            guarded_reply_rfd(reply, (), || {
+                message_dialog()
+                    .set_title("Message")
+                    .set_description(&text)
+                    .set_level(rfd::MessageLevel::Info)
+                    .show();
+            });
         }
         UiRequest::RunOnUiThread(action) => run_ui_action(action),
         // Recorder-only request — the launcher has no command list.
@@ -2876,15 +2901,15 @@ pub fn service_playback_ui_request(req: UiRequest) {
         // callback; this variant is launcher-only.
         UiRequest::PlaybackWaitUser { .. } => {}
         UiRequest::ConfirmYesNo { text, reply } => {
-            let _ = reply.send(
+            guarded_reply_rfd(reply, false, || {
                 message_dialog()
                     .set_title("Question")
                     .set_description(&text)
                     .set_level(rfd::MessageLevel::Info)
                     .set_buttons(rfd::MessageButtons::YesNo)
                     .show()
-                    == rfd::MessageDialogResult::Yes,
-            );
+                    == rfd::MessageDialogResult::Yes
+            });
         }
         UiRequest::PromptString {
             text,
@@ -2913,6 +2938,27 @@ pub fn service_playback_ui_request(req: UiRequest) {
 /// `menu-action`, `toolbar-action`, forwarded `ShowMe` requests and
 /// scheduler auto-open. Recurses for chained outcomes.
 pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) {
+    // A panic mid-outcome (e.g. inside dialog construction after
+    // `pending_dialog` was set and the main hotkeys were dropped for
+    // an Edit pending) would otherwise leave every later edit/insert
+    // refused and the hotkeys dead until restart — `guard_ui_action`
+    // only shows the ExceptionForm. Recover the pending dialog through
+    // the Cancel path and restore the mains, then re-panic so the
+    // ExceptionForm still surfaces the fault.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle_menu_outcome_inner(ctx, outcome, _action);
+    }));
+    if let Err(payload) = result {
+        let was_edit = ctx.state.borrow().pending_dialog_is_edit();
+        let _ = ctx.state.borrow_mut().cancel_dialog();
+        if was_edit {
+            ctx.recorder.register_main_hotkeys_pub();
+        }
+        std::panic::resume_unwind(payload);
+    }
+}
+
+fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) {
     match outcome {
         MenuOutcome::Handled => {
             // Keep the recorder's settings clone in step — it persists

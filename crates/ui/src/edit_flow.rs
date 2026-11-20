@@ -1103,10 +1103,9 @@ impl AppState {
     fn serialize_commands(cmds: &[SharedCommand]) -> String {
         let mut out = String::new();
         for cmd in cmds {
-            if let Ok(c) = cmd.lock() {
-                out.push_str(&c.to_line());
-                out.push('\n');
-            }
+            let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
+            out.push_str(&c.to_line());
+            out.push('\n');
         }
         out
     }
@@ -1115,7 +1114,7 @@ impl AppState {
     /// newline (asymmetric with the add payload, kept verbatim).
     fn serialize_joined(cmds: &[SharedCommand]) -> String {
         cmds.iter()
-            .filter_map(|cmd| cmd.lock().ok().map(|c| c.to_line()))
+            .map(|cmd| cmd.lock().unwrap_or_else(|e| e.into_inner()).to_line())
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -1668,10 +1667,9 @@ impl AppState {
     {
         let mut selection = Vec::new();
         for (i, cmd) in self.collection.commands().iter().enumerate() {
-            if let Ok(c) = cmd.lock() {
-                if pred(&*c) {
-                    selection.push(i);
-                }
+            let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
+            if pred(&*c) {
+                selection.push(i);
             }
         }
         self.selection = selection;
@@ -1883,10 +1881,9 @@ impl AppState {
         let mut text = String::new();
         for &i in &self.selection {
             if let Some(cmd) = self.collection.get(i) {
-                if let Ok(c) = cmd.lock() {
-                    text.push_str(&c.to_line());
-                    text.push_str("\r\n");
-                }
+                let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
+                text.push_str(&c.to_line());
+                text.push_str("\r\n");
             }
         }
         if let Some(host) = &self.clipboard_host {
@@ -2026,9 +2023,7 @@ impl AppState {
             let Some(cmd) = self.collection.get(i).cloned() else {
                 continue;
             };
-            let Ok(mut c) = cmd.lock() else {
-                continue;
-            };
+            let mut c = cmd.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ms) = c.delay_milliseconds() {
                 let applies = match mode {
                     DelayResetMode::All => true,
@@ -2056,9 +2051,7 @@ impl AppState {
             let Some(cmd) = self.collection.get(i).cloned() else {
                 continue;
             };
-            let Ok(mut c) = cmd.lock() else {
-                continue;
-            };
+            let mut c = cmd.lock().unwrap_or_else(|e| e.into_inner());
             c.shift_coordinates(if is_x { delta } else { 0 }, if is_x { 0 } else { delta });
         }
     }
@@ -2069,10 +2062,9 @@ impl AppState {
         let mut total: i64 = 0;
         for &i in &self.selection {
             if let Some(cmd) = self.collection.get(i) {
-                if let Ok(c) = cmd.lock() {
-                    if let Some(ms) = c.delay_milliseconds() {
-                        total += ms as i64;
-                    }
+                let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ms) = c.delay_milliseconds() {
+                    total += ms as i64;
                 }
             }
         }

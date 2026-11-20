@@ -227,8 +227,8 @@ pub fn remove_last_mouse_clicks(
     while removed < 2 && num2 > 0 {
         let code = commands[num2]
             .lock()
-            .ok()
-            .and_then(|c| c.mouse_event_code());
+            .unwrap_or_else(|e| e.into_inner())
+            .mouse_event_code();
         if let Some(code) = code {
             if is_mouse_click_code(code, mouse_buttons_swapped) {
                 removed += 1;

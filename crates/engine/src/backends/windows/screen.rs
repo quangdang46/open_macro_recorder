@@ -31,7 +31,7 @@ use crate::host::ScreenCaptureRgb24;
 use crate::primitives::Rect;
 
 #[cfg(windows)]
-use super::screen_iface::{
+use crate::backends::screen_iface::{
     bgr24_dib_to_rgb24, bgr24_stride, capture_rect_within_limits, normalize_rect,
 };
 

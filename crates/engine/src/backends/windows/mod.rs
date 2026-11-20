@@ -14,7 +14,6 @@ mod input;
 pub(crate) mod process;
 mod recorder;
 mod screen;
-mod screen_iface;
 pub mod window;
 
 pub use input::{watch_any_input, HotkeyManager, InputHook, RecordedInput};
@@ -564,7 +563,7 @@ type RasDialDlgWFn =
     unsafe extern "system" fn(*const u16, *const u16, *const u16, *mut RasDialDlgInfo) -> i32;
 
 /// `RASHelper.RASDialConnection(strEntryName)` →
-/// `RAS_DlgNT_Dial(NULL phone number, entry, NULL phonebook)`:
+/// `RAS_DlgNT_Dial(NULL phonebook, entry, NULL phone number)`:
 /// `RasDialDlgW(NULL, entryUtf16, NULL, &info)` with `info.dwSize =
 /// sizeof(RASDIALDLG)` and all other fields zero. rasdlg.dll is loaded
 /// at runtime (LoadLibrary/GetProcAddress) exactly like the C#

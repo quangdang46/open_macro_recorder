@@ -44,10 +44,11 @@ use crate::settings::Settings;
 pub fn serialize_commands(commands: &[SharedCommand]) -> String {
     let mut out = String::new();
     for cmd in commands {
-        if let Ok(c) = cmd.lock() {
-            out.push_str(&c.to_line());
-            out.push('\n');
-        }
+        // Recover poisoned guards like `collection::to_lines` — a
+        // panicked command must not silently vanish from a saved .mcr.
+        let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
+        out.push_str(&c.to_line());
+        out.push('\n');
     }
     out
 }
@@ -63,17 +64,26 @@ pub fn serialize_commands_with_delay_prefixes(commands: &[SharedCommand]) -> Str
     while i < commands.len() {
         // The guard is dropped at the end of this statement so the `next`
         // lock below can never deadlock on a duplicated SharedCommand.
-        let ms = commands[i].lock().ok().and_then(|c| c.delay_prefix_ms());
+        let ms = commands[i]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delay_prefix_ms();
         if let Some(ms) = ms {
             if let Some(next) = commands.get(i + 1) {
-                if let Ok(n) = next.lock() {
-                    out.push_str(&format!("{ms} : {}\n", n.to_line()));
-                    i += 2;
-                    continue;
-                }
+                // The guard is dropped at the end of this statement so
+                // the `commands[i]` lock below can never deadlock on a
+                // duplicated SharedCommand.
+                let line = {
+                    let n = next.lock().unwrap_or_else(|e| e.into_inner());
+                    n.to_line()
+                };
+                out.push_str(&format!("{ms} : {line}\n"));
+                i += 2;
+                continue;
             }
         }
-        if let Ok(c) = commands[i].lock() {
+        {
+            let c = commands[i].lock().unwrap_or_else(|e| e.into_inner());
             out.push_str(&c.to_line());
             out.push('\n');
         }
@@ -97,10 +107,9 @@ pub fn write_commands_to_file(
     let newline = if cfg!(windows) { "\r\n" } else { "\n" };
     let mut out = String::new();
     for cmd in commands {
-        if let Ok(c) = cmd.lock() {
-            out.push_str(&c.to_line());
-            out.push_str(newline);
-        }
+        let c = cmd.lock().unwrap_or_else(|e| e.into_inner());
+        out.push_str(&c.to_line());
+        out.push_str(newline);
     }
     std::fs::write(path, out)
 }

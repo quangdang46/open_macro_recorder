@@ -446,13 +446,17 @@ impl Shared {
         if this.block_input_enabled() {
             this.host.block_input(true);
         }
+        // C# registers the playback hotkeys in `PlaybackForm_Shown`,
+        // BEFORE `StartPlayback` spawns the worker — an instant
+        // (degenerate) finish must not outrun the registration and
+        // leave armed chords nothing will unregister.
+        this.register_playback_hotkeys();
         spawn_worker(this);
         this.has_started.store(true, Ordering::SeqCst);
         if this.settings_lock().pause_on_mouse {
             this.mouse_poll_stop.store(false, Ordering::SeqCst);
             spawn_mouse_poll(this);
         }
-        this.register_playback_hotkeys();
     }
 
     /// Port of `PlaybackEngine.Stop`.
@@ -890,7 +894,12 @@ fn worker_main(this: Arc<Shared>) {
             // (The pause-exit path stores `worker_done` itself inside
             // worker_main_inner before returning, so this store is only
             // reached by non-pause exits.)
-            this.finish();
+            // `finish()` itself can panic on a host failure — a second
+            // fault must not kill the worker before `Finished` is
+            // emitted, or headless `rx.recv()` waits wedge forever.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                this.finish();
+            }));
         }
         Ok(()) => {
             // Pause-exit that raced `stop()`: the worker saw `is_paused`,
@@ -901,7 +910,9 @@ fn worker_main(this: Arc<Shared>) {
             // completion already called `finish()` inside the loop, so
             // `finished` gates this to exactly the missed case.
             if this.is_stopped.load(Ordering::SeqCst) && !this.finished.load(Ordering::SeqCst) {
-                this.finish();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    this.finish();
+                }));
             }
         }
     }
@@ -921,6 +932,25 @@ fn worker_main_inner(this: Arc<Shared>) {
     };
     let cmd_len = loaded.commands.len();
     if cmd_len == 0 {
+        // C# `ProcessCommandChain`'s OUTER playback-count loop is NOT
+        // skipped for an empty command list: it emits one
+        // `lblPlayCount` update per pass for finite X-times, then
+        // `StopPlayback` → `PlaybackFinished(0)`. `NumberOfPlaybacks
+        // == 0` (infinite) would spin forever emitting updates in C#
+        // — the port keeps the instant finish there (documented
+        // divergence; reproducing a hang is deliberately avoided).
+        let num_playbacks = this.number_of_playbacks();
+        if num_playbacks > 0 {
+            let mut count = this.count_playbacks.load(Ordering::SeqCst);
+            while count < i64::from(num_playbacks) && !this.is_stopped.load(Ordering::SeqCst) {
+                this.emit(PlaybackEvent::IterationChanged {
+                    iteration: (count + 1) as usize,
+                    total_playbacks: num_playbacks,
+                });
+                count += 1;
+                this.count_playbacks.store(count, Ordering::SeqCst);
+            }
+        }
         this.finish();
         return;
     }
@@ -969,7 +999,7 @@ fn worker_main_inner(this: Arc<Shared>) {
                 let is_screen = loaded
                     .commands
                     .get(curr)
-                    .and_then(|c| c.lock().ok().map(|g| g.screen_search()))
+                    .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()).screen_search())
                     .unwrap_or(false);
                 if is_screen {
                     first_screen_cmd = false;
@@ -1253,8 +1283,9 @@ impl PlaybackEngine {
         for (index, command) in commands.iter().enumerate() {
             let name = command
                 .lock()
-                .ok()
-                .and_then(|c| c.label_name().map(str::to_string));
+                .unwrap_or_else(|e| e.into_inner())
+                .label_name()
+                .map(str::to_string);
             if let Some(name) = name {
                 label_commands.entry(name).or_insert(index);
             }

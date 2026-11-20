@@ -10,7 +10,9 @@
 //! is needed. The only thread-affine piece is the `CGEventTap` listener,
 //! which runs its own `CFRunLoop` on a dedicated thread.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -527,6 +529,13 @@ where
             CallbackResult::Keep
         }
     };
+    // Setup-timeout cancellation: if `finish_tap_setup` gives up waiting
+    // for the runloop handoff, the thread must not enter
+    // `CFRunLoop::run_current` unsupervised — exiting the `with_fn`
+    // closure lets `with_enabled` tear the tap down instead of leaving
+    // an orphaned live CGEventTap for the process lifetime.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_thread = Arc::clone(&cancel);
     let handle = std::thread::spawn(move || {
         // with_enabled installs the tap, adds its source to the current
         // runloop's common modes, then runs `with_fn` — which blocks in
@@ -542,14 +551,16 @@ where
                 // Hand the runloop to the guard so Drop can stop it even
                 // when no input event ever arrives.
                 let _ = tx.send(rl);
-                CFRunLoop::run_current();
+                if !cancel_thread.load(Ordering::Relaxed) {
+                    CFRunLoop::run_current();
+                }
             },
         );
     });
 
     // Wait until the tap thread has installed the tap and published its
     // runloop (or died trying — tx drops -> RecvError/timeout).
-    finish_tap_setup(rx, handle)
+    finish_tap_setup(rx, handle, cancel)
 }
 
 /// Spawn an ACTIVE `CGEventTap` for global hotkeys — port of
@@ -583,6 +594,9 @@ where
             CallbackResult::Keep
         }
     };
+    // Same setup-timeout cancellation as `spawn_event_tap`.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_thread = Arc::clone(&cancel);
     let handle = std::thread::spawn(move || {
         // Active tap (Default, not ListenOnly) so matched hotkeys can be
         // swallowed like the C# `return IntPtr.Zero`.
@@ -595,12 +609,14 @@ where
             || {
                 let rl = CFRunLoop::get_current();
                 let _ = tx.send(rl);
-                CFRunLoop::run_current();
+                if !cancel_thread.load(Ordering::Relaxed) {
+                    CFRunLoop::run_current();
+                }
             },
         );
     });
 
-    finish_tap_setup(rx, handle)
+    finish_tap_setup(rx, handle, cancel)
 }
 
 /// Shared tail of `spawn_event_tap`/`spawn_hotkey_tap`. On setup
@@ -608,11 +624,17 @@ where
 /// late — grab it, stop+wake it, and join, rather than `join()`-ing
 /// blindly into `CFRunLoop::run_current` forever (a permanent UI
 /// freeze when called from `try_register_hotkey`/`start_input_tap`).
-/// If the runloop never arrives the thread is stuck before
-/// `run_current`; detach it rather than hang the caller.
+/// `cancel` is set on every failure path so a thread that has not yet
+/// reached `run_current` exits the `with_enabled` closure instead —
+/// `with_enabled` then tears the tap down, so no orphaned live
+/// CGEventTap survives. If the runloop never arrives the thread is
+/// stuck before `run_current`; it is detached rather than hang the
+/// caller, and the flag still bounds the damage to whatever it was
+/// doing inside tap creation.
 fn finish_tap_setup(
     rx: mpsc::Receiver<CFRunLoop>,
     handle: JoinHandle<()>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<InputTap, String> {
     match rx.recv_timeout(Duration::from_secs(3)) {
         Ok(runloop) => Ok(InputTap {
@@ -620,6 +642,12 @@ fn finish_tap_setup(
             handle: Some(handle),
         }),
         Err(e) => {
+            // Arm cancellation BEFORE draining: a thread that publishes
+            // its runloop during the drain below may already have passed
+            // the flag check, so the explicit stop+wake+join there stays
+            // necessary; a thread that hasn't reached the check exits on
+            // its own and `join` returns immediately.
+            cancel.store(true, Ordering::Relaxed);
             for _ in 0..10 {
                 if let Ok(rl) = rx.recv_timeout(Duration::from_millis(200)) {
                     rl.stop();

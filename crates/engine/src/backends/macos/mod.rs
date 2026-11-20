@@ -260,10 +260,18 @@ impl PlatformHost for MacosHost {
 
     /// `MacHotkeyManager.TryRegister` — accepts ANY vk (dead keys and
     /// unmapped VKs register fine; they just never match a real
-    /// keycode). Re-registering the same `(vk, mods)` REPLACES the
-    /// existing entry (`_hotkeys.RemoveAll` + `Add` — last-wins, unlike
-    /// Win32 `RegisterHotKey`). Returns false only when the tap itself
-    /// cannot be created (missing Accessibility/Input Monitoring
+    /// keycode). Registering a chord that is ALREADY HELD fails like
+    /// Win32 `RegisterHotKey` error 1409 — first-wins, so a later
+    /// caller (e.g. a WAIT FOR USER abort chord) cannot steal a live
+    /// registration while its owner's bookkeeping still claims it
+    /// armed. The C# `MacHotkeyManager.TryRegister` had last-wins
+    /// RemoveAll+Add replace semantics; the port deliberately diverges
+    /// here because every caller already implements the 1409 contract
+    /// (`rearm_playback_chord` unregisters stale tracked chords first,
+    /// `commands_wait`/`register_entry_at`/`register_hotkey_inner` all
+    /// gate on their own `Registered` flags and treat `false` as
+    /// "chord taken"). Returns false on a held chord or when the tap
+    /// itself cannot be created (missing Accessibility/Input Monitoring
     /// permission).
     fn try_register_hotkey(
         &self,
@@ -272,15 +280,32 @@ impl PlatformHost for MacosHost {
         on_press: Box<dyn FnMut() + Send>,
     ) -> bool {
         {
-            let mut list = self.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
-            list.retain(|h| !(h.vk == vk && h.mods == mods));
-            list.push(HotkeyEntry {
-                vk,
-                mods,
-                callback: Arc::new(Mutex::new(on_press)),
-            });
+            let list = self.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
+            if list.iter().any(|h| h.vk == vk && h.mods == mods) {
+                return false;
+            }
         }
-        self.ensure_hotkey_tap()
+        // Ensure the tap BEFORE pushing: on tap-creation failure nothing
+        // is added, so `hotkeys` can never claim a registration that has
+        // no live tap behind it (every caller keys its `Registered`/
+        // `armed` bookkeeping off this bool). `ensure_hotkey_tap`'s own
+        // failure path still clears the vec defensively — the invariant
+        // "tap is None => vec is empty" makes that a no-op in practice.
+        if !self.ensure_hotkey_tap() {
+            return false;
+        }
+        let mut list = self.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-check under the lock: a concurrent registration of the same
+        // chord may have landed while `ensure_hotkey_tap` ran.
+        if list.iter().any(|h| h.vk == vk && h.mods == mods) {
+            return false;
+        }
+        list.push(HotkeyEntry {
+            vk,
+            mods,
+            callback: Arc::new(Mutex::new(on_press)),
+        });
+        true
     }
 
     /// `MacHotkeyManager.Unregister` — remove every entry with this

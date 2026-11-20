@@ -53,8 +53,11 @@ pub(crate) fn probe(
     commands: &[SharedCommand],
     index: usize,
 ) -> (CommandKind, Option<MouseEventCodes>) {
-    match commands.get(index).and_then(|c| c.lock().ok()) {
-        Some(c) => (c.kind(), c.mouse_event_code()),
+    match commands.get(index) {
+        Some(c) => {
+            let c = c.lock().unwrap_or_else(|e| e.into_inner());
+            (c.kind(), c.mouse_event_code())
+        }
         None => (CommandKind::Other, None),
     }
 }
@@ -153,7 +156,13 @@ impl CommandContext<'_> {
         if index == self.index {
             return Some(self.own_kind);
         }
-        self.commands.get(index)?.lock().ok().map(|c| c.kind())
+        Some(
+            self.commands
+                .get(index)?
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .kind(),
+        )
     }
 
     /// `MouseCommand.MouseEventCode` of the command at `index`, if it is a
@@ -166,8 +175,8 @@ impl CommandContext<'_> {
         self.commands
             .get(index)?
             .lock()
-            .ok()
-            .and_then(|c| c.mouse_event_code())
+            .unwrap_or_else(|e| e.into_inner())
+            .mouse_event_code()
     }
 
     /// Index of the command a LABEL name points to (C#
@@ -953,6 +962,45 @@ mod tests {
         // stays a wildcard (C# `*` -> `.*` unconditionally).
         assert!(like("a*b", "a?b"));
         assert!(like("a*b", "a*b")); // pattern star still wildcards
+    }
+
+    #[test]
+    fn like_brackets_are_literal_not_char_classes() {
+        // `Ext.Like` only knows `*` and `?` — `[`/`]` are literal text,
+        // NOT regex character classes. `a[bx]` matches only itself.
+        assert!(like("a[bx]", "a[bx]"));
+        assert!(!like("ab", "a[bx]"));
+        assert!(!like("ax", "a[bx]"));
+    }
+
+    #[test]
+    fn like_empty_side_edges() {
+        // Empty pattern matches any subject (unanchored, zero-width).
+        assert!(like("abc", ""));
+        assert!(like("", ""));
+        // Empty subject still matches a non-empty pattern if `*` can
+        // absorb nothing — `*` matches the empty run.
+        assert!(like("", "*"));
+        // ...but `?` needs one non-newline unit, so it fails on "".
+        assert!(!like("", "?"));
+        // `?` refuses `\n` even as the sole char.
+        assert!(!like("\n", "?"));
+    }
+
+    #[test]
+    fn like_case_fold_expansion_edge() {
+        // Rust `str::to_lowercase` uses FULL case folding: 'İ'
+        // (U+0130) expands to 'i' + U+0307 combining dot — 4 UTF-16
+        // units total, so `?` (one unit) can't span it.
+        // DIVERGENCE NOTE: .NET RegexOptions.IgnoreCase applies simple
+        // case folding per UTF-16 code unit, where U+0130 has no
+        // multi-char expansion — the C# original may well match
+        // `a?b` here. Pinned to current Rust behavior.
+        assert_eq!("aİb".to_lowercase().encode_utf16().count(), 4);
+        assert!(!like("aİb", "a?b"));
+        assert!(like("aİb", "a??b"));
+        // Same expansion for the pattern side.
+        assert!(!like("aib", "aİ?")); // pattern "aİ?" -> a,i,̇,? = 4 units
     }
 
     #[test]

@@ -1433,15 +1433,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // `_bAutoPlayAlreadyLaunched` is one-shot: `frmPlay_PlaybackFinished`
         // resets it, so only the FIRST finished playback can autoclose.
         let autoplay_pending = Cell::new(autoplay_launched);
-        // `generation` distinguishes back-to-back identical playbacks
-        // finishing inside one tick; without it the second finish would
-        // dedup away and leave the main window hidden / autoplay broken.
-        let mut last_handled_result: Option<(u64, isize, usize, ui::record_play::PlayMode)> = None;
         // Reentrancy guard: `on_playback_finished` can run a modal
         // dialog (dirty-save prompt, autoclose WM_CLOSE) whose nested
         // event loop may fire this tick again while a SECOND playback
-        // has already latched a new result. A nested pass defers —
-        // `last_handled_result` stays unset so the next tick retries.
+        // has already latched a new result. A nested pass defers — the
+        // undrained queue stays put so the next tick retries.
         let finish_in_progress = Cell::new(false);
         let mut window_visible: Option<bool> = None;
         let mut hide_ticks = 0u32;
@@ -1595,40 +1591,44 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     }
                 }
 
-                // Playback-finished edge: `last_playback_result` latches until
-                // the next `start_playback` clears it, so polling cannot miss
-                // a fast macro — compare against the last handled snapshot
-                // (generation included so identical back-to-back runs still
-                // count as distinct finishes).
-                let result = recorder.last_playback_result();
-                let result_key =
-                    result.map(|r| (r.generation, r.last_cmd_played, r.start_index, r.mode));
-                if result.is_none() {
-                    last_handled_result = None;
-                }
-                let playing = recorder.is_playing();
-                let finished_unhandled =
-                    !playing && result_key.is_some() && result_key != last_handled_result;
-                if finished_unhandled && !finish_in_progress.replace(true) {
-                    last_handled_result = result_key;
-                    // Own panic guard: a panic inside `on_playback_finished`
-                    // must not leave `finish_in_progress` latched — every
-                    // later finish would then dedup away silently.
-                    guard_ui_action(|| {
-                        if let Some(r) = result {
-                            dialog_shell::on_playback_finished(
-                                &ctx,
-                                autoplay_pending.replace(false),
-                                autoclose,
-                                r.last_cmd_played,
-                                r.start_index,
-                                r.mode,
-                                &win,
-                            );
-                        }
-                    });
-                    finish_in_progress.set(false);
-                    refresh.set(true);
+                // Playback-finished edge: finishes latch into a queue
+                // drained here in order — a fast restart (hotkey callback
+                // can re-arm inside `finish_playback`, unlike C#'s
+                // UI-thread `FormClosing`) must not erase an unhandled
+                // result. Each result is handled exactly once.
+                // Check the guard BEFORE draining — a nested tick while a
+                // modal runs must leave the queue untouched for the outer
+                // pass's next iteration.
+                if !finish_in_progress.get() {
+                    let results = recorder.take_playback_results();
+                    if !results.is_empty() {
+                        finish_in_progress.set(true);
+                        // Own panic guard: a panic inside `on_playback_finished`
+                        // must not leave `finish_in_progress` latched — every
+                        // later finish would then dedup away silently.
+                        guard_ui_action(|| {
+                            let last = results.len() - 1;
+                            for (i, r) in results.into_iter().enumerate() {
+                                dialog_shell::on_playback_finished(
+                                    &ctx,
+                                    // The autoplay flag belongs to the newest
+                                    // finish in the batch.
+                                    if i == last {
+                                        autoplay_pending.replace(false)
+                                    } else {
+                                        false
+                                    },
+                                    autoclose,
+                                    r.last_cmd_played,
+                                    r.start_index,
+                                    r.mode,
+                                    &win,
+                                );
+                            }
+                        });
+                        finish_in_progress.set(false);
+                        refresh.set(true);
+                    }
                 }
 
                 // Recording-finished edge: `RecorderApp` merged into its own
@@ -1820,9 +1820,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 // where the strip stays up but the engine already
                 // stopped), so undo/redo must stay unreachable until the
                 // main window is shown again.
-                state
-                    .borrow_mut()
-                    .set_transport_live(playing || recording || !recorder.main_window_visible());
+                state.borrow_mut().set_transport_live(
+                    recorder.is_playing() || recording || !recorder.main_window_visible(),
+                );
 
                 // Record strip (RecordForm): the pause caption follows
                 // `RecordStripState`. Tooltips are rebuilt every tick while

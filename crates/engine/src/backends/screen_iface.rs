@@ -1,12 +1,7 @@
 // Platform-neutral helpers for the Windows GDI screen-capture path
-// (`screen.rs`). Kept free of Win32 types so the byte/rect math can be
-// unit-tested on any host OS.
-//
-// wired by parent: add `pub mod screen_iface;` next to `pub mod screen;`
-// inside `backends/windows` (no `#[cfg(windows)]` needed on this file —
-// it is pure Rust). NOTE: `//!` cannot be used here because the file is
-// pulled in via `include!` inside an inline `mod`, where inner doc
-// comments are rejected (E0753).
+// (`windows/screen.rs`). Kept free of Win32 types and compiled on every
+// OS (`backends/mod.rs`) so the byte/rect math is unit-testable
+// off-Windows.
 
 use crate::primitives::Rect;
 

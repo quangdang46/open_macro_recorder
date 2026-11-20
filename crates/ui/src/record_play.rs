@@ -451,7 +451,12 @@ pub(crate) struct Inner {
     /// `Finished` event can't run the tail twice. Reset by `start_playback`.
     playback_tail_done: AtomicBool,
     last_record_merge: Mutex<Option<RecordMergeInfo>>,
-    last_playback_result: Mutex<Option<PlaybackResult>>,
+    /// Finished-run results in latch order. A queue (not a single slot)
+    /// because a fast restart can begin before the shell tick drains the
+    /// previous finish — C# can't interleave (UI-thread `FormClosing`),
+    /// but hotkey callbacks here can. `start_playback` must NOT clear
+    /// unhandled results or their finish tails would be lost.
+    last_playback_result: Mutex<Vec<PlaybackResult>>,
     /// Bumped on every `start_playback`; the Finished event handler
     /// captures the value so each result carries a unique id.
     playback_generation: AtomicU64,
@@ -1287,7 +1292,7 @@ impl Inner {
         let outcome = merge_recorded(&existing, recorded.clone(), mode, &selected);
         let undo_payload = recorded
             .iter()
-            .filter_map(|cmd| cmd.lock().ok().map(|c| c.to_line()))
+            .map(|cmd| cmd.lock().unwrap_or_else(|e| e.into_inner()).to_line())
             .map(|line| format!("{line}\n"))
             .collect::<String>();
         *lock(&self.last_record_merge) = Some(RecordMergeInfo {
@@ -1492,7 +1497,11 @@ impl Inner {
             // before touching anything — silent, status unchanged.
             None => return,
         };
-        self.start_playback(PlayMode::Current, 1, commands, start_index);
+        // C# `ReplayCurrent` does NOT override `NumberOfPlaybacks` —
+        // `ProcessCommandChain` loops `_countPlaybacks < N` for Current
+        // too, so step-by-step with X-times=N plays the command N times.
+        let plays = self.settings().number_of_playbacks;
+        self.start_playback(PlayMode::Current, plays, commands, start_index);
     }
 
     fn play_all_then_record_inner(&self) {
@@ -1527,9 +1536,9 @@ impl Inner {
         // settings. Drop the request instead. `worker_alive()` also
         // covers the stopped-but-still-finishing window (`stop()` sets
         // `is_stopped` synchronously while `finish()` runs on the
-        // worker): `finished()` can't be used here because an engine
-        // whose collection inlined to empty never starts and would
-        // block the slot forever.
+        // worker): `finished()` can't be used here because `is_stopped`
+        // flips synchronously while `finish()` still runs on the
+        // worker thread.
         if self
             .engine()
             .is_some_and(|e| !e.is_stopped() || e.worker_alive())
@@ -1601,7 +1610,6 @@ impl Inner {
         });
 
         *lock(&self.engine) = Some(Arc::clone(&engine));
-        *lock(&self.last_playback_result) = None;
         self.close_playback_strip.store(false, Ordering::SeqCst);
         self.playback_strip_dismissed.store(false, Ordering::SeqCst);
         self.pending_playback_finish.store(false, Ordering::SeqCst);
@@ -1723,7 +1731,13 @@ impl Inner {
         if self.playback_strip_dismissed.load(Ordering::SeqCst) {
             self.run_pending_playback_finish();
         }
-        engine.register_playback_hotkeys();
+        // If the drain above ran the finish tail, `finish_playback`
+        // already cleared every chord and re-armed the mains —
+        // re-registering playback chords now would steal them back
+        // (both backends fail `try_register_hotkey` on a held chord).
+        if !self.playback_tail_done.load(Ordering::SeqCst) {
+            engine.register_playback_hotkeys();
+        }
     }
 
     /// Run the deferred `frmPlay_PlaybackFinished` tail when the stopped
@@ -1824,7 +1838,7 @@ impl Inner {
 
         let last_cmd_played = engine.last_cmd_played();
         let start_index = *lock(&self.playback_start_index);
-        *lock(&self.last_playback_result) = Some(PlaybackResult {
+        lock(&self.last_playback_result).push(PlaybackResult {
             generation: self.playback_result_generation.load(Ordering::SeqCst),
             last_cmd_played,
             start_index,
@@ -1948,7 +1962,7 @@ impl RecorderApp {
             pending_playback_finish: AtomicBool::new(false),
             playback_tail_done: AtomicBool::new(false),
             last_record_merge: Mutex::new(None),
-            last_playback_result: Mutex::new(None),
+            last_playback_result: Mutex::new(Vec::new()),
             playback_generation: AtomicU64::new(0),
             playback_result_generation: AtomicU64::new(0),
             hotkey_warning: Mutex::new(None),
@@ -2148,8 +2162,17 @@ impl RecorderApp {
         lock(&self.inner.last_record_merge).take()
     }
 
+    /// Latest latched finish — tests/back-compat view; the shell tick
+    /// drains the whole queue via [`RecorderApp::take_playback_results`].
     pub fn last_playback_result(&self) -> Option<PlaybackResult> {
-        *lock(&self.inner.last_playback_result)
+        lock(&self.inner.last_playback_result).last().copied()
+    }
+
+    /// Drain every latched finish in order — each is handled exactly
+    /// once by the shell tick (take-and-clear like
+    /// `take_last_record_merge`).
+    pub fn take_playback_results(&self) -> Vec<PlaybackResult> {
+        std::mem::take(&mut *lock(&self.inner.last_playback_result))
     }
 
     /// `RegisterHotkeyWarn` failure text, if any — take-and-clear.
@@ -2345,11 +2368,8 @@ impl RecorderApp {
         } else {
             PlayMode::Selection
         };
-        let plays = if is_current {
-            1
-        } else {
-            self.settings().number_of_playbacks
-        };
+        // C# never overrides `NumberOfPlaybacks` for these modes either.
+        let plays = self.settings().number_of_playbacks;
         self.inner
             .start_playback(mode, plays, Vec::new(), start_index);
     }
@@ -2758,6 +2778,26 @@ mod tests {
         assert!(app.take_close_playback_strip());
         assert!(!app.take_close_playback_strip());
         // DontRestoreMousePosition was set for Current mode.
+    }
+
+    #[test]
+    fn play_at_cursor_honors_number_of_playbacks() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x41));
+            c.add(key_cmd(0x42));
+        });
+        // C# `ReplayCurrent` never overrides `Settings.NumberOfPlaybacks`
+        // — step playback with X-times=N runs the command N times.
+        let mut settings = app.settings();
+        settings.number_of_playbacks = 3;
+        app.set_settings(settings);
+        app.play_at_cursor(&[0]);
+        assert!(wait_for(|| app.playback_state().finished));
+        assert_eq!(app.playback_state().play_count, "3 of 3");
+        app.playback_strip_close();
+        let result = app.last_playback_result().unwrap();
+        assert_eq!(result.mode, PlayMode::Current);
     }
 
     #[test]

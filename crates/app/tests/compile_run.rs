@@ -154,7 +154,13 @@ fn trial_reminder_precedes_runner_error() {
             .arg("-o")
             .arg(&exe)
             .arg("--runner")
-            .arg("/nonexistent/path/to/openrecorder-run"),
+            .arg("/nonexistent/path/to/openrecorder-run")
+            // `load_license` reads the REAL config dir — redirect the
+            // child's home/config env so a licensed dev machine or CI
+            // image can't suppress the trial reminder this test needs.
+            .env("HOME", &tmp)
+            .env("XDG_CONFIG_HOME", tmp.join("xdg"))
+            .env("APPDATA", &tmp),
         30,
     );
     assert!(!out.status.success());
