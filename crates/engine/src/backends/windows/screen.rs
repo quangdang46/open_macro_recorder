@@ -33,7 +33,9 @@ use crate::host::ScreenCaptureRgb24;
 use crate::primitives::Rect;
 
 #[cfg(windows)]
-use super::screen_iface::{bgr24_dib_to_rgb24, bgr24_stride, normalize_rect};
+use super::screen_iface::{
+    bgr24_dib_to_rgb24, bgr24_stride, capture_rect_within_limits, normalize_rect,
+};
 
 // ---------------------------------------------------------------------------
 // Pure / metric helpers (compiled on every platform so `cargo check` stays
@@ -194,11 +196,20 @@ mod win {
 /// out-of-bounds edges are clipped by `BitBlt`, not pre-clamped.
 #[cfg(windows)]
 pub fn capture_screen_rgb24(rect: Rect) -> Option<ScreenCaptureRgb24> {
-    let rect = normalize_rect(rect);
-    let (w, h) = (rect.width(), rect.height());
-    if w <= 0 || h <= 0 {
+    // Guard BEFORE normalize_rect: an inverted SEARCH AREA/REGION must
+    // yield NO capture — xplat `WindowsBackend.CaptureRegion` returns
+    // null for `w <= 0 || h <= 0`, and normalizing first would silently
+    // resurrect it into a real capture. The same check also enforces
+    // MAX_CAPTURE_PIXELS so a crafted huge region can't drive the GDI
+    // bitmap / `vec![0u8; stride*h]` / `w*h*3` allocations into an
+    // uncatchable alloc abort (the C# threw OutOfMemoryException into
+    // the command error path instead).
+    if !capture_rect_within_limits(rect) {
         return None;
     }
+    // Well-formed by the guard above; normalize is a defensive no-op.
+    let rect = normalize_rect(rect);
+    let (w, h) = (rect.width(), rect.height());
 
     // Safety: all calls below are plain Win32 GDI; every handle is checked
     // and released in the same order as the C# `finally`.

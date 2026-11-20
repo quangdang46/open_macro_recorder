@@ -709,14 +709,18 @@ impl Shared {
     /// Port of `PlaybackEngine.NotifyMouseMove` — fed by the poll thread (or
     /// directly by a UI hook). >4 moves with <50ms gaps pauses playback.
     fn notify_mouse_move(&self) {
-        if !self.settings_lock().pause_on_mouse {
-            return;
-        }
         let now = self.host.tick_count();
         self.notify_mouse_move_at(now);
     }
 
     fn notify_mouse_move_at(&self, now: i64) {
+        // C# checks `Settings.PauseOnMouse` inside the mouse-event
+        // handler for EVERY event. The poll thread's injected-move-stale
+        // branch feeds this method directly (bypassing
+        // `notify_mouse_move`), so the gate lives in this single funnel.
+        if !self.settings_lock().pause_on_mouse {
+            return;
+        }
         let last = self.time_of_last_move.swap(now, Ordering::SeqCst);
         let gap = now.wrapping_sub(last);
         let counter = if gap < 50 {
@@ -857,10 +861,18 @@ fn worker_main(this: Arc<Shared>) {
     // means the worker loop is done. `JoinHandle::is_finished()` only
     // flips at thread teardown; without this a `resume()`/`start()` in
     // the gap could misread a dead worker as alive (or vice versa).
-    this.worker_done.store(true, Ordering::SeqCst);
     if result.is_err() {
+        // Run finish() BEFORE marking the worker done: finish() does
+        // cursor restore / block_input(false) / modifier KeyUps /
+        // Finished emit and can take time — a restart in that window
+        // must still observe a live worker or the liveness guard would
+        // spawn a second worker that this finish() then kills.
+        // (The pause-exit path stores `worker_done` itself inside
+        // worker_main_inner before returning, so this store is only
+        // reached by non-pause exits.)
         this.finish();
     }
+    this.worker_done.store(true, Ordering::SeqCst);
 }
 
 fn worker_main_inner(this: Arc<Shared>) {
@@ -2054,6 +2066,36 @@ mod tests {
             .collect();
         assert!(statuses.iter().any(|t| t.starts_with("Paused.")));
         assert!(statuses.iter().any(|t| t.starts_with("Playing...")));
+    }
+
+    #[test]
+    fn notify_mouse_move_at_honors_pause_on_mouse_setting() {
+        // The poll thread's injected-move-stale branch feeds
+        // `notify_mouse_move_at` directly, bypassing `notify_mouse_move`;
+        // the C# PauseOnMouse check must apply on that path too.
+        let mut s = settings();
+        s.pause_on_mouse = false;
+        let f = fixture(s, vec![delay(60000), kb(65)]);
+        f.engine.start();
+        for i in 0..12i64 {
+            f.engine.shared.notify_mouse_move_at(i * 10);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!f.engine.is_paused());
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
+
+        // Same feed with the setting ON pauses (>4 moves, <50ms gaps).
+        let mut s = settings();
+        s.pause_on_mouse = true;
+        let f = fixture(s, vec![delay(60000), kb(65)]);
+        f.engine.start();
+        for i in 0..12i64 {
+            f.engine.shared.notify_mouse_move_at(i * 10);
+        }
+        assert!(wait_for(|| f.engine.is_paused(), 2000));
+        f.engine.stop();
+        assert!(wait_for(|| !f.engine.worker_alive(), 5000));
     }
 
     #[test]

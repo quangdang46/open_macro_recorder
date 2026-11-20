@@ -50,6 +50,27 @@ pub fn bgr24_dib_to_rgb24(bgr: &[u8], width: i32, height: i32) -> Option<Vec<u8>
     Some(rgb)
 }
 
+/// Hard ceiling on a single capture, in pixels (2^28 ≈ 268 Mpx). The
+/// C# `new Bitmap(w, h)` + `new byte[]` buffers throw
+/// `OutOfMemoryException` on absurd regions — surfaced as a command
+/// error — while Rust allocation failure is an uncatchable abort, so
+/// oversized rects must be rejected BEFORE any buffer is sized. ~800
+/// MiB of RGB24 (plus the DIB working buffer) is far beyond any real
+/// monitor union while still allowing every plausible multi-monitor
+/// capture.
+pub const MAX_CAPTURE_PIXELS: i64 = 1 << 28;
+
+/// Pre-allocation validity check for a capture/search rect: well-formed
+/// (positive width AND height — an inverted rect must yield NO capture,
+/// like xplat `WindowsBackend.CaptureRegion`'s `w <= 0 || h <= 0` null)
+/// and within [`MAX_CAPTURE_PIXELS`]. Call BEFORE `normalize_rect`,
+/// which would silently resurrect an inverted rect into a real capture.
+pub fn capture_rect_within_limits(rect: Rect) -> bool {
+    rect.width() > 0
+        && rect.height() > 0
+        && i64::from(rect.width()) * i64::from(rect.height()) <= MAX_CAPTURE_PIXELS
+}
+
 /// Normalise a capture/search rect so `left <= right` and `top <= bottom`.
 /// The original never needed this (its rects are always well-formed), but
 /// multi-monitor negative origins make hand-built rects easy to flip; the
@@ -130,6 +151,26 @@ mod tests {
         assert!(bgr24_dib_to_rgb24(&[0; 3], 1, 1).is_none()); // needs 4
         assert!(bgr24_dib_to_rgb24(&[0; 8], 0, 1).is_none());
         assert!(bgr24_dib_to_rgb24(&[0; 8], 1, -1).is_none());
+    }
+
+    #[test]
+    fn capture_rect_rejects_inverted_and_oversized() {
+        // Well-formed rect passes.
+        assert!(capture_rect_within_limits(Rect::new(10, 20, 50, 60)));
+        // Inverted edges -> NO capture (xplat CaptureRegion null), even
+        // though normalize_rect would happily swap them.
+        assert!(!capture_rect_within_limits(Rect::new(50, 60, 10, 20)));
+        assert!(!capture_rect_within_limits(Rect::new(10, 20, 50, 10)));
+        // Zero-area edges -> NO capture.
+        assert!(!capture_rect_within_limits(Rect::new(10, 20, 10, 60)));
+        assert!(!capture_rect_within_limits(Rect::new(10, 20, 50, 20)));
+        // A crafted `.mcr` region like `0;0;100000;100000` requests
+        // 1e10 px — far over the cap (and would overflow i32 pixel math).
+        assert!(!capture_rect_within_limits(Rect::new(0, 0, 100000, 100000)));
+        // Exactly at the cap passes; one row over does not.
+        let side = 16384; // 2^14 -> 2^28 px == MAX_CAPTURE_PIXELS
+        assert!(capture_rect_within_limits(Rect::new(0, 0, side, side)));
+        assert!(!capture_rect_within_limits(Rect::new(0, 0, side + 1, side)));
     }
 
     #[test]

@@ -25,17 +25,26 @@ pub const MCR_PROG_ID: &str = "OpenMacroRecorder";
 /// Extension registered by [`register_mcr_association`].
 pub const MCR_EXTENSION: &str = ".mcr";
 
+/// `std::env::current_exe()` on Windows can return a verbatim `\\?\`
+/// path (long-path installs); C# `Assembly.GetExecutingAssembly().
+/// Location` never does, so the prefix is stripped before the path is
+/// formatted into registry values.
+fn registry_exe_path(exe: &Path) -> String {
+    let s = exe.display().to_string();
+    s.strip_prefix("\\?\\").map(str::to_string).unwrap_or(s)
+}
+
 /// `DefaultIcon` value: `location + ",0"` — the exe path followed by the
 /// icon index, verbatim C# (no quoting).
 pub fn icon_value(exe: &Path) -> String {
-    format!("{},0", exe.display())
+    format!("{},0", registry_exe_path(exe))
 }
 
 /// `shell\open\command` value: `location + " \"%1\""` — verbatim C#,
 /// including the *unquoted* exe path (a C# quirk: paths with spaces break
 /// the association; preserved for fidelity).
 pub fn open_command_value(exe: &Path) -> String {
-    format!("{} \"%1\"", exe.display())
+    format!("{} \"%1\"", registry_exe_path(exe))
 }
 
 /// Register `.mcr` -> `exe`. On Windows this performs the same HKCU writes

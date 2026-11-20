@@ -284,6 +284,27 @@ fn main() -> ExitCode {
     }
 }
 
+/// Panic boundary for Slint callback/timer bodies: a panic unwinding
+/// through the i-slint trampoline would abort the process, so every
+/// `on_*`/tick body runs inside [`guard_ui_action`] /
+/// [`guard_ui_callback`] and surfaces the payload via the ExceptionForm
+/// (same contract as `dialog_shell::run_ui_action`). `None` lets
+/// value-returning callbacks fall back to a caller-chosen default.
+fn guard_ui_callback<T>(f: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            dialog_shell::show_exception_dialog_in_loop(&dialog_shell::panic_text(&*e));
+            None
+        }
+    }
+}
+
+/// Unit-returning variant — keeps the `Option` out of callback tails.
+fn guard_ui_action(f: impl FnOnce()) {
+    let _ = guard_ui_callback(f);
+}
+
 fn main_inner() -> ExitCode {
     // Snapshot the OS dark-mode flag before `force_light_appearance`
     // pins the app to Aqua — the custom caption chrome follows the
@@ -483,11 +504,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             strip.set_stop_tip(stop_tip.into());
             {
                 let recorder = recorder.clone();
-                strip.on_toggle_pause(move || recorder.record_strip_pause_toggle());
+                strip.on_toggle_pause(move || {
+                    guard_ui_action(|| recorder.record_strip_pause_toggle())
+                });
             }
             {
                 let recorder = recorder.clone();
-                strip.on_stop(move || recorder.record_stop_from_strip());
+                strip.on_stop(move || guard_ui_action(|| recorder.record_stop_from_strip()));
             }
             // C# chrome: FormBorderStyle.None + TopMost + no taskbar.
             ui::strips::install_strip_chrome(&strip);
@@ -517,15 +540,15 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
             strip.set_stop_tip(stop_tip.into());
             {
                 let recorder = recorder.clone();
-                strip.on_pause_resume(move || recorder.play_pause_toggle());
+                strip.on_pause_resume(move || guard_ui_action(|| recorder.play_pause_toggle()));
             }
             {
                 let recorder = recorder.clone();
-                strip.on_stop(move || recorder.play_stop());
+                strip.on_stop(move || guard_ui_action(|| recorder.play_stop()));
             }
             {
                 let recorder = recorder.clone();
-                strip.on_close_strip(move || recorder.playback_strip_close());
+                strip.on_close_strip(move || guard_ui_action(|| recorder.playback_strip_close()));
             }
             // C# chrome: FormBorderStyle.None + TopMost + no taskbar.
             ui::strips::install_strip_chrome(&strip);
@@ -610,15 +633,19 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // `_bAutoClose` gates the FormClosing geometry write.
         let autoclose = launch.autoclose;
         window.window().on_close_requested(move || {
-            let Some(win) = weak_win.upgrade() else {
-                return slint::CloseRequestResponse::KeepWindowShown;
-            };
-            let win_window = win.window();
-            if dialog_shell::close_app(&ctx, win_window, autoclose) {
-                slint::CloseRequestResponse::HideWindow
-            } else {
-                slint::CloseRequestResponse::KeepWindowShown
-            }
+            guard_ui_callback(|| {
+                let Some(win) = weak_win.upgrade() else {
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                };
+                let win_window = win.window();
+                if dialog_shell::close_app(&ctx, win_window, autoclose) {
+                    slint::CloseRequestResponse::HideWindow
+                } else {
+                    slint::CloseRequestResponse::KeepWindowShown
+                }
+            })
+            // A panic keeps the window up rather than losing the close.
+            .unwrap_or(slint::CloseRequestResponse::KeepWindowShown)
         });
     }
 
@@ -636,40 +663,23 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     {
         let weak_cap = window.as_weak();
         window.on_caption_minimize(move || {
-            if let Some(w) = weak_cap.upgrade() {
-                w.window().set_minimized(true);
-            }
+            guard_ui_action(|| {
+                if let Some(w) = weak_cap.upgrade() {
+                    w.window().set_minimized(true);
+                }
+            });
         });
     }
     {
         let weak_cap = window.as_weak();
         let saved = Rc::clone(&saved_caption_rect);
         window.on_caption_maximize_toggle(move || {
-            let Some(w) = weak_cap.upgrade() else { return };
-            let win = w.window();
-            // `is_maximized()` is unreliable on borderless NSWindows, so
-            // the .slint property (fed by every toggle path) is the
-            // primary source of truth; OR with the OS query for safety.
-            let maximized = !(w.get_window_maximized() || win.is_maximized());
-            if maximized {
-                *saved.borrow_mut() = Some((win.position(), win.size()));
-            }
-            win.set_maximized(maximized);
-            w.set_window_maximized(maximized);
-            if !maximized {
-                if let Some((pos, size)) = saved.borrow_mut().take() {
-                    win.set_size(slint::WindowSize::Physical(size));
-                    win.set_position(pos);
-                }
-            }
-        });
-    }
-    {
-        let weak_cap = window.as_weak();
-        let saved = Rc::clone(&saved_caption_rect);
-        window.on_caption_double_click(move || {
-            if let Some(w) = weak_cap.upgrade() {
+            guard_ui_action(|| {
+                let Some(w) = weak_cap.upgrade() else { return };
                 let win = w.window();
+                // `is_maximized()` is unreliable on borderless NSWindows, so
+                // the .slint property (fed by every toggle path) is the
+                // primary source of truth; OR with the OS query for safety.
                 let maximized = !(w.get_window_maximized() || win.is_maximized());
                 if maximized {
                     *saved.borrow_mut() = Some((win.position(), win.size()));
@@ -682,7 +692,30 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         win.set_position(pos);
                     }
                 }
-            }
+            });
+        });
+    }
+    {
+        let weak_cap = window.as_weak();
+        let saved = Rc::clone(&saved_caption_rect);
+        window.on_caption_double_click(move || {
+            guard_ui_action(|| {
+                if let Some(w) = weak_cap.upgrade() {
+                    let win = w.window();
+                    let maximized = !(w.get_window_maximized() || win.is_maximized());
+                    if maximized {
+                        *saved.borrow_mut() = Some((win.position(), win.size()));
+                    }
+                    win.set_maximized(maximized);
+                    w.set_window_maximized(maximized);
+                    if !maximized {
+                        if let Some((pos, size)) = saved.borrow_mut().take() {
+                            win.set_size(slint::WindowSize::Physical(size));
+                            win.set_position(pos);
+                        }
+                    }
+                }
+            });
         });
     }
     {
@@ -690,49 +723,53 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak_cap = window.as_weak();
         let autoclose = launch.autoclose;
         window.on_caption_close(move || {
-            let Some(w) = weak_cap.upgrade() else { return };
-            let win_window = w.window();
-            if dialog_shell::close_app(&ctx, win_window, autoclose) {
-                let _ = win_window.hide();
-            }
+            guard_ui_action(|| {
+                let Some(w) = weak_cap.upgrade() else { return };
+                let win_window = w.window();
+                if dialog_shell::close_app(&ctx, win_window, autoclose) {
+                    let _ = win_window.hide();
+                }
+            });
         });
     }
     {
         let weak_cap = window.as_weak();
         window.on_caption_drag_begin(move || {
-            // Slint's WindowMoveArea threshold never fires under winit on
-            // macOS, so the .slint side calls this on the first
-            // move-while-pressed. Handoff to AppKit's own window drag —
-            // the same call winit's `drag_window()` makes — using the
-            // event currently being dispatched.
-            #[cfg(target_os = "macos")]
-            {
-                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                let Some(w) = weak_cap.upgrade() else { return };
-                let win = w.window();
-                let handle = win.window_handle();
-                let Ok(rwh) = handle.window_handle() else {
-                    return;
-                };
-                let RawWindowHandle::AppKit(appkit) = rwh.as_raw() else {
-                    return;
-                };
-                unsafe {
-                    let view = &*(appkit.ns_view.as_ptr() as *const objc2_app_kit::NSView);
-                    let Some(ns_window) = view.window() else {
+            guard_ui_action(|| {
+                // Slint's WindowMoveArea threshold never fires under winit on
+                // macOS, so the .slint side calls this on the first
+                // move-while-pressed. Handoff to AppKit's own window drag —
+                // the same call winit's `drag_window()` makes — using the
+                // event currently being dispatched.
+                #[cfg(target_os = "macos")]
+                {
+                    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                    let Some(w) = weak_cap.upgrade() else { return };
+                    let win = w.window();
+                    let handle = win.window_handle();
+                    let Ok(rwh) = handle.window_handle() else {
                         return;
                     };
-                    let Some(mtm) = objc2::MainThreadMarker::new() else {
+                    let RawWindowHandle::AppKit(appkit) = rwh.as_raw() else {
                         return;
                     };
-                    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-                    if let Some(ev) = app.currentEvent() {
-                        ns_window.performWindowDragWithEvent(&ev);
+                    unsafe {
+                        let view = &*(appkit.ns_view.as_ptr() as *const objc2_app_kit::NSView);
+                        let Some(ns_window) = view.window() else {
+                            return;
+                        };
+                        let Some(mtm) = objc2::MainThreadMarker::new() else {
+                            return;
+                        };
+                        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+                        if let Some(ev) = app.currentEvent() {
+                            ns_window.performWindowDragWithEvent(&ev);
+                        }
                     }
                 }
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = &weak_cap;
+                #[cfg(not(target_os = "macos"))]
+                let _ = &weak_cap;
+            });
         });
     }
     // Borderless edge/corner resize + registered-dialog caption
@@ -759,11 +796,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         let ctx = ctx.clone();
         window.on_menu_action(move |id| {
-            let Some(_win) = weak.upgrade() else { return };
-            let id = id.to_string();
-            let outcome = state.borrow_mut().menu_action(&id);
-            dialog_shell::sync_recorder_collection(&state, &recorder);
-            dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+            guard_ui_action(|| {
+                let Some(_win) = weak.upgrade() else { return };
+                let id = id.to_string();
+                let outcome = state.borrow_mut().menu_action(&id);
+                dialog_shell::sync_recorder_collection(&state, &recorder);
+                dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+            });
         });
     }
 
@@ -773,11 +812,14 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     {
         let state = Rc::clone(&state);
         window.on_chord_action(move |text, control, alt, shift, meta| {
-            state
-                .borrow()
-                .chord_action(&text, control, alt, shift, meta)
-                .unwrap_or("")
-                .into()
+            guard_ui_callback(|| {
+                state
+                    .borrow()
+                    .chord_action(&text, control, alt, shift, meta)
+                    .unwrap_or("")
+                    .into()
+            })
+            .unwrap_or_default()
         });
     }
 
@@ -789,11 +831,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         let ctx = ctx.clone();
         window.on_toolbar_action(move |id| {
-            let Some(_win) = weak.upgrade() else { return };
-            let id = id.to_string();
-            let outcome = state.borrow_mut().toolbar_action(&id);
-            dialog_shell::sync_recorder_collection(&state, &recorder);
-            dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+            guard_ui_action(|| {
+                let Some(_win) = weak.upgrade() else { return };
+                let id = id.to_string();
+                let outcome = state.borrow_mut().toolbar_action(&id);
+                dialog_shell::sync_recorder_collection(&state, &recorder);
+                dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+            });
         });
     }
     {
@@ -802,11 +846,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         let ctx = ctx.clone();
         window.on_toolbar_menu_action(move |id| {
-            let Some(_win) = weak.upgrade() else { return };
-            let id = id.to_string();
-            let outcome = state.borrow_mut().toolbar_menu_action(&id);
-            dialog_shell::sync_recorder_collection(&state, &recorder);
-            dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+            guard_ui_action(|| {
+                let Some(_win) = weak.upgrade() else { return };
+                let id = id.to_string();
+                let outcome = state.borrow_mut().toolbar_menu_action(&id);
+                dialog_shell::sync_recorder_collection(&state, &recorder);
+                dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+            });
         });
     }
 
@@ -817,11 +863,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         let ctx = ctx.clone();
         window.on_insert_command(move |id| {
-            let Some(_win) = weak.upgrade() else { return };
-            let id = id.to_string();
-            let outcome = state.borrow_mut().insert_command(&id);
-            dialog_shell::sync_recorder_collection(&state, &recorder);
-            dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+            guard_ui_action(|| {
+                let Some(_win) = weak.upgrade() else { return };
+                let id = id.to_string();
+                let outcome = state.borrow_mut().insert_command(&id);
+                dialog_shell::sync_recorder_collection(&state, &recorder);
+                dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+            });
         });
     }
 
@@ -835,28 +883,30 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     {
         let weak = window.as_weak();
         window.on_menu_nav_key(move |code| {
-            let Some(win) = weak.upgrade() else { return };
-            let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
-                return;
-            };
-            let (st, menus, mid, leaf) = gather_menu_nav_ctx(&win);
-            let ctx = ui::menu_nav::NavCtx {
-                menus: &menus,
-                mid: &mid,
-                leaf: &leaf,
-            };
-            let res = ui::menu_nav::nav_key(&st, key, &ctx);
-            push_menu_nav_state(&win, &res.state);
-            // Enter on a leaf fires the same callback a click would —
-            // `invoke_*` runs the `on_menu_action`/`on_insert_command`
-            // handlers registered above.
-            if let Some((action, kind)) = res.activate {
-                if kind == 0 {
-                    win.invoke_menu_action(action.into());
-                } else {
-                    win.invoke_insert_command(action.into());
+            guard_ui_action(|| {
+                let Some(win) = weak.upgrade() else { return };
+                let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
+                    return;
+                };
+                let (st, menus, mid, leaf) = gather_menu_nav_ctx(&win);
+                let ctx = ui::menu_nav::NavCtx {
+                    menus: &menus,
+                    mid: &mid,
+                    leaf: &leaf,
+                };
+                let res = ui::menu_nav::nav_key(&st, key, &ctx);
+                push_menu_nav_state(&win, &res.state);
+                // Enter on a leaf fires the same callback a click would —
+                // `invoke_*` runs the `on_menu_action`/`on_insert_command`
+                // handlers registered above.
+                if let Some((action, kind)) = res.activate {
+                    if kind == 0 {
+                        win.invoke_menu_action(action.into());
+                    } else {
+                        win.invoke_insert_command(action.into());
+                    }
                 }
-            }
+            });
         });
     }
     {
@@ -866,39 +916,42 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // "sss" cycles S-items like WinForms.
         let type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
         window.on_menu_nav_char(move |text| {
-            let Some(win) = weak.upgrade() else {
-                return false;
-            };
-            // ASCII graphic only — named keys arrive as PUA/control
-            // text and must fall through to other handlers.
-            let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
-            if chars.is_empty() {
-                return false;
-            }
-            let needle = {
-                let mut b = type_buf.borrow_mut();
-                if b.1.elapsed() > Duration::from_millis(1000) {
-                    b.0.clear();
+            guard_ui_callback(|| {
+                let Some(win) = weak.upgrade() else {
+                    return false;
+                };
+                // ASCII graphic only — named keys arrive as PUA/control
+                // text and must fall through to other handlers.
+                let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
+                if chars.is_empty() {
+                    return false;
                 }
-                b.1 = std::time::Instant::now();
-                for c in chars {
-                    let lc = c.to_ascii_lowercase();
-                    if b.0.chars().all(|b| b == lc) {
+                let needle = {
+                    let mut b = type_buf.borrow_mut();
+                    if b.1.elapsed() > Duration::from_millis(1000) {
                         b.0.clear();
                     }
-                    b.0.push(lc);
-                }
-                b.0.clone()
-            };
-            let (st, menus, mid, leaf) = gather_menu_nav_ctx(&win);
-            let ctx = ui::menu_nav::NavCtx {
-                menus: &menus,
-                mid: &mid,
-                leaf: &leaf,
-            };
-            let ns = ui::menu_nav::type_ahead(&st, &needle, &ctx);
-            push_menu_nav_state(&win, &ns);
-            true
+                    b.1 = std::time::Instant::now();
+                    for c in chars {
+                        let lc = c.to_ascii_lowercase();
+                        if b.0.chars().all(|b| b == lc) {
+                            b.0.clear();
+                        }
+                        b.0.push(lc);
+                    }
+                    b.0.clone()
+                };
+                let (st, menus, mid, leaf) = gather_menu_nav_ctx(&win);
+                let ctx = ui::menu_nav::NavCtx {
+                    menus: &menus,
+                    mid: &mid,
+                    leaf: &leaf,
+                };
+                let ns = ui::menu_nav::type_ahead(&st, &needle, &ctx);
+                push_menu_nav_state(&win, &ns);
+                true
+            })
+            .unwrap_or(false)
         });
     }
 
@@ -914,28 +967,30 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     {
         let weak = window.as_weak();
         window.on_context_nav_key(move |code| {
-            let Some(win) = weak.upgrade() else { return };
-            let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
-                return;
-            };
-            let (st, top, sub, leaf) = gather_context_nav_ctx(&win);
-            let ctx = ui::context_nav::ContextNavCtx {
-                top: &top,
-                sub: &sub,
-                leaf: &leaf,
-            };
-            let res = ui::context_nav::nav_key(&st, key, &ctx);
-            push_context_nav_state(&win, &res.state);
-            if res.dismiss {
-                win.set_context_menu_visible(false);
-            }
-            // Enter on a leaf fires the same callback a click would —
-            // `invoke_*` runs the `on_context_menu_action` handler
-            // registered below.
-            if let Some(action) = res.activate {
-                win.set_context_menu_visible(false);
-                win.invoke_context_menu_action(action.into());
-            }
+            guard_ui_action(|| {
+                let Some(win) = weak.upgrade() else { return };
+                let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
+                    return;
+                };
+                let (st, top, sub, leaf) = gather_context_nav_ctx(&win);
+                let ctx = ui::context_nav::ContextNavCtx {
+                    top: &top,
+                    sub: &sub,
+                    leaf: &leaf,
+                };
+                let res = ui::context_nav::nav_key(&st, key, &ctx);
+                push_context_nav_state(&win, &res.state);
+                if res.dismiss {
+                    win.set_context_menu_visible(false);
+                }
+                // Enter on a leaf fires the same callback a click would —
+                // `invoke_*` runs the `on_context_menu_action` handler
+                // registered below.
+                if let Some(action) = res.activate {
+                    win.set_context_menu_visible(false);
+                    win.invoke_context_menu_action(action.into());
+                }
+            });
         });
     }
     {
@@ -945,39 +1000,42 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // "sss" cycles S-items like WinForms.
         let type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
         window.on_context_nav_char(move |text| {
-            let Some(win) = weak.upgrade() else {
-                return false;
-            };
-            // ASCII graphic only — named keys arrive as PUA/control
-            // text and must fall through to other handlers.
-            let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
-            if chars.is_empty() {
-                return false;
-            }
-            let needle = {
-                let mut b = type_buf.borrow_mut();
-                if b.1.elapsed() > Duration::from_millis(1000) {
-                    b.0.clear();
+            guard_ui_callback(|| {
+                let Some(win) = weak.upgrade() else {
+                    return false;
+                };
+                // ASCII graphic only — named keys arrive as PUA/control
+                // text and must fall through to other handlers.
+                let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
+                if chars.is_empty() {
+                    return false;
                 }
-                b.1 = std::time::Instant::now();
-                for c in chars {
-                    let lc = c.to_ascii_lowercase();
-                    if b.0.chars().all(|b| b == lc) {
+                let needle = {
+                    let mut b = type_buf.borrow_mut();
+                    if b.1.elapsed() > Duration::from_millis(1000) {
                         b.0.clear();
                     }
-                    b.0.push(lc);
-                }
-                b.0.clone()
-            };
-            let (st, top, sub, leaf) = gather_context_nav_ctx(&win);
-            let ctx = ui::context_nav::ContextNavCtx {
-                top: &top,
-                sub: &sub,
-                leaf: &leaf,
-            };
-            let ns = ui::context_nav::type_ahead(&st, &needle, &ctx);
-            push_context_nav_state(&win, &ns);
-            true
+                    b.1 = std::time::Instant::now();
+                    for c in chars {
+                        let lc = c.to_ascii_lowercase();
+                        if b.0.chars().all(|b| b == lc) {
+                            b.0.clear();
+                        }
+                        b.0.push(lc);
+                    }
+                    b.0.clone()
+                };
+                let (st, top, sub, leaf) = gather_context_nav_ctx(&win);
+                let ctx = ui::context_nav::ContextNavCtx {
+                    top: &top,
+                    sub: &sub,
+                    leaf: &leaf,
+                };
+                let ns = ui::context_nav::type_ahead(&st, &needle, &ctx);
+                push_context_nav_state(&win, &ns);
+                true
+            })
+            .unwrap_or(false)
         });
     }
 
@@ -994,77 +1052,79 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     {
         let weak = window.as_weak();
         window.on_popup_nav_key(move |code| {
-            let Some(win) = weak.upgrade() else { return };
-            let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
-                return;
-            };
-            let Some((surface, rows, hl, from_overflow)) = gather_popup_nav(&win) else {
-                return;
-            };
-            // The palette-open index is needed again for Left's
-            // overflow-restore (find the row owning the submenu).
-            let pal_idx = win.get_palette_open_index();
-            let nav = ui::popup_nav::PopupNav {
-                surface,
-                rows: &rows,
-                highlight: hl,
-                from_overflow,
-            };
-            let res = ui::popup_nav::nav_key(&nav, key);
-            push_popup_hl(&win, surface, res.highlight);
-            if res.close {
-                close_popup(&win, surface);
-                // Closing resets the whole popup nav state.
-                win.set_caret_hl(-1);
-                win.set_palette_hl(-1);
-                win.set_overflow_hl(-1);
-                win.set_palette_popup_from_overflow(false);
-            }
-            if res.restore_overflow {
-                // Left inside an overflow-opened PalettePopup: reopen the
-                // "»" dropdown and highlight the row that owns the
-                // submenu (WinForms parent-dropdown rule).
-                let entries = win.get_palette_overflow_entries();
-                let mut idx = -1;
-                for i in 0..entries.row_count() {
-                    if let Some(e) = entries.row_data(i) {
-                        if e.spec_index == pal_idx {
-                            idx = i as i32;
-                            break;
+            guard_ui_action(|| {
+                let Some(win) = weak.upgrade() else { return };
+                let Some(key) = ui::menu_nav::NavKey::from_code(code) else {
+                    return;
+                };
+                let Some((surface, rows, hl, from_overflow)) = gather_popup_nav(&win) else {
+                    return;
+                };
+                // The palette-open index is needed again for Left's
+                // overflow-restore (find the row owning the submenu).
+                let pal_idx = win.get_palette_open_index();
+                let nav = ui::popup_nav::PopupNav {
+                    surface,
+                    rows: &rows,
+                    highlight: hl,
+                    from_overflow,
+                };
+                let res = ui::popup_nav::nav_key(&nav, key);
+                push_popup_hl(&win, surface, res.highlight);
+                if res.close {
+                    close_popup(&win, surface);
+                    // Closing resets the whole popup nav state.
+                    win.set_caret_hl(-1);
+                    win.set_palette_hl(-1);
+                    win.set_overflow_hl(-1);
+                    win.set_palette_popup_from_overflow(false);
+                }
+                if res.restore_overflow {
+                    // Left inside an overflow-opened PalettePopup: reopen the
+                    // "»" dropdown and highlight the row that owns the
+                    // submenu (WinForms parent-dropdown rule).
+                    let entries = win.get_palette_overflow_entries();
+                    let mut idx = -1;
+                    for i in 0..entries.row_count() {
+                        if let Some(e) = entries.row_data(i) {
+                            if e.spec_index == pal_idx {
+                                idx = i as i32;
+                                break;
+                            }
                         }
                     }
+                    win.set_palette_open_index(-1);
+                    win.set_palette_hl(-1);
+                    win.set_palette_popup_from_overflow(false);
+                    win.set_palette_overflow_open(true);
+                    win.set_overflow_hl(idx);
                 }
-                win.set_palette_open_index(-1);
-                win.set_palette_hl(-1);
-                win.set_palette_popup_from_overflow(false);
-                win.set_palette_overflow_open(true);
-                win.set_overflow_hl(idx);
-            }
-            if let Some(spec) = res.open_submenu {
-                // Same transition as the slint `open-submenu` callback:
-                // PalettePopup anchored at the "»" button's y, overflow
-                // closed, Left able to return here.
-                win.set_palette_open_index(spec);
-                win.set_palette_open_y(win.get_palette_overflow_y());
-                win.set_palette_overflow_open(false);
-                win.set_palette_hl(-1);
-                win.set_overflow_hl(-1);
-                win.set_palette_popup_from_overflow(true);
-            }
-            // Enter on a leaf fires the same callback a click would —
-            // `invoke_*` runs the `on_toolbar_menu_action` /
-            // `on_insert_command` handlers registered above.
-            match res.activate {
-                Some(ui::popup_nav::Activate::Caret(action)) => {
-                    win.set_open_menu(-1);
-                    win.set_caret_hl(-1);
-                    win.invoke_toolbar_menu_action(action.into());
+                if let Some(spec) = res.open_submenu {
+                    // Same transition as the slint `open-submenu` callback:
+                    // PalettePopup anchored at the "»" button's y, overflow
+                    // closed, Left able to return here.
+                    win.set_palette_open_index(spec);
+                    win.set_palette_open_y(win.get_palette_overflow_y());
+                    win.set_palette_overflow_open(false);
+                    win.set_palette_hl(-1);
+                    win.set_overflow_hl(-1);
+                    win.set_palette_popup_from_overflow(true);
                 }
-                Some(ui::popup_nav::Activate::Insert(action)) => {
-                    win.invoke_insert_command(action.into());
+                // Enter on a leaf fires the same callback a click would —
+                // `invoke_*` runs the `on_toolbar_menu_action` /
+                // `on_insert_command` handlers registered above.
+                match res.activate {
+                    Some(ui::popup_nav::Activate::Caret(action)) => {
+                        win.set_open_menu(-1);
+                        win.set_caret_hl(-1);
+                        win.invoke_toolbar_menu_action(action.into());
+                    }
+                    Some(ui::popup_nav::Activate::Insert(action)) => {
+                        win.invoke_insert_command(action.into());
+                    }
+                    None => {}
                 }
-                None => {}
-            }
+            });
         });
     }
     {
@@ -1074,42 +1134,45 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // "sss" cycles S-items like WinForms.
         let type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
         window.on_popup_nav_char(move |text| {
-            let Some(win) = weak.upgrade() else {
-                return false;
-            };
-            // ASCII graphic only — named keys arrive as PUA/control
-            // text and must fall through to other handlers.
-            let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
-            if chars.is_empty() {
-                return false;
-            }
-            let needle = {
-                let mut b = type_buf.borrow_mut();
-                if b.1.elapsed() > Duration::from_millis(1000) {
-                    b.0.clear();
+            guard_ui_callback(|| {
+                let Some(win) = weak.upgrade() else {
+                    return false;
+                };
+                // ASCII graphic only — named keys arrive as PUA/control
+                // text and must fall through to other handlers.
+                let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
+                if chars.is_empty() {
+                    return false;
                 }
-                b.1 = std::time::Instant::now();
-                for c in chars {
-                    let lc = c.to_ascii_lowercase();
-                    if b.0.chars().all(|b| b == lc) {
+                let needle = {
+                    let mut b = type_buf.borrow_mut();
+                    if b.1.elapsed() > Duration::from_millis(1000) {
                         b.0.clear();
                     }
-                    b.0.push(lc);
-                }
-                b.0.clone()
-            };
-            let Some((surface, rows, hl, from_overflow)) = gather_popup_nav(&win) else {
-                return false;
-            };
-            let nav = ui::popup_nav::PopupNav {
-                surface,
-                rows: &rows,
-                highlight: hl,
-                from_overflow,
-            };
-            let hl = ui::popup_nav::type_ahead(&nav, &needle);
-            push_popup_hl(&win, surface, hl);
-            true
+                    b.1 = std::time::Instant::now();
+                    for c in chars {
+                        let lc = c.to_ascii_lowercase();
+                        if b.0.chars().all(|b| b == lc) {
+                            b.0.clear();
+                        }
+                        b.0.push(lc);
+                    }
+                    b.0.clone()
+                };
+                let Some((surface, rows, hl, from_overflow)) = gather_popup_nav(&win) else {
+                    return false;
+                };
+                let nav = ui::popup_nav::PopupNav {
+                    surface,
+                    rows: &rows,
+                    highlight: hl,
+                    from_overflow,
+                };
+                let hl = ui::popup_nav::type_ahead(&nav, &needle);
+                push_popup_hl(&win, surface, hl);
+                true
+            })
+            .unwrap_or(false)
         });
     }
 
@@ -1121,15 +1184,17 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         let ctx = ctx.clone();
         window.on_context_menu_action(move |id| {
-            let Some(_win) = weak.upgrade() else { return };
-            let id = id.to_string();
-            let outcome = if ui::context_menu::is_edit_action(&id) {
-                state.borrow_mut().menu_action(&id)
-            } else {
-                state.borrow_mut().insert_command(&id)
-            };
-            dialog_shell::sync_recorder_collection(&state, &recorder);
-            dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+            guard_ui_action(|| {
+                let Some(_win) = weak.upgrade() else { return };
+                let id = id.to_string();
+                let outcome = if ui::context_menu::is_edit_action(&id) {
+                    state.borrow_mut().menu_action(&id)
+                } else {
+                    state.borrow_mut().insert_command(&id)
+                };
+                dialog_shell::sync_recorder_collection(&state, &recorder);
+                dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+            });
         });
     }
 
@@ -1140,9 +1205,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let refresh = Rc::clone(&refresh);
         let weak = window.as_weak();
         window.on_command_selection_changed(move |i, c, s| {
-            let Some(_win) = weak.upgrade() else { return };
-            state.borrow_mut().on_selection_changed(i as usize, c, s);
-            refresh.set(true);
+            guard_ui_action(|| {
+                let Some(_win) = weak.upgrade() else { return };
+                state.borrow_mut().on_selection_changed(i as usize, c, s);
+                refresh.set(true);
+            });
         });
     }
     {
@@ -1153,9 +1220,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let refresh = Rc::clone(&refresh);
         let weak = window.as_weak();
         window.on_command_focus_changed(move |i| {
-            let Some(_win) = weak.upgrade() else { return };
-            state.borrow_mut().on_focus_changed(i as usize);
-            refresh.set(true);
+            guard_ui_action(|| {
+                let Some(_win) = weak.upgrade() else { return };
+                state.borrow_mut().on_focus_changed(i as usize);
+                refresh.set(true);
+            });
         });
     }
     {
@@ -1164,11 +1233,13 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         let ctx = ctx.clone();
         window.on_command_activate(move |i| {
-            let Some(_win) = weak.upgrade() else { return };
-            let id = "command.activate".to_string();
-            let outcome = state.borrow_mut().activate_command(i as usize);
-            dialog_shell::sync_recorder_collection(&state, &recorder);
-            dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+            guard_ui_action(|| {
+                let Some(_win) = weak.upgrade() else { return };
+                let id = "command.activate".to_string();
+                let outcome = state.borrow_mut().activate_command(i as usize);
+                dialog_shell::sync_recorder_collection(&state, &recorder);
+                dialog_shell::handle_menu_outcome(&ctx, outcome, &id);
+            });
         });
     }
     // `command-navigate-request` — native ListView arrow/Page/Home/End
@@ -1178,15 +1249,17 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let refresh = Rc::clone(&refresh);
         let weak = window.as_weak();
         window.on_command_navigate_request(move |key, mods, page, top| {
-            let Some(_win) = weak.upgrade() else { return };
-            let mut s = state.borrow_mut();
-            s.navigate_key(key, mods, page, top);
-            // Native ListView keeps the focused row visible on arrow/Page/
-            // Home/End navigation (implicit EnsureVisible).
-            if let Some(i) = s.current_index() {
-                s.request_ensure_visible(i);
-            }
-            refresh.set(true);
+            guard_ui_action(|| {
+                let Some(_win) = weak.upgrade() else { return };
+                let mut s = state.borrow_mut();
+                s.navigate_key(key, mods, page, top);
+                // Native ListView keeps the focused row visible on arrow/Page/
+                // Home/End navigation (implicit EnsureVisible).
+                if let Some(i) = s.current_index() {
+                    s.request_ensure_visible(i);
+                }
+                refresh.set(true);
+            });
         });
     }
     // `command-space-request` — ListView VK_SPACE selection toggle on
@@ -1196,14 +1269,16 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let refresh = Rc::clone(&refresh);
         let weak = window.as_weak();
         window.on_command_space_request(move |mods| {
-            let Some(_win) = weak.upgrade() else { return };
-            let mut s = state.borrow_mut();
-            s.space_key(mods);
-            // comctl32 calls EnsureVisible after the key selection.
-            if let Some(i) = s.current_index() {
-                s.request_ensure_visible(i);
-            }
-            refresh.set(true);
+            guard_ui_action(|| {
+                let Some(_win) = weak.upgrade() else { return };
+                let mut s = state.borrow_mut();
+                s.space_key(mods);
+                // comctl32 calls EnsureVisible after the key selection.
+                if let Some(i) = s.current_index() {
+                    s.request_ensure_visible(i);
+                }
+                refresh.set(true);
+            });
         });
     }
     // `command-type-ahead` — ListView incremental search on the command
@@ -1214,19 +1289,22 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let refresh = Rc::clone(&refresh);
         let weak = window.as_weak();
         window.on_command_type_ahead(move |text| {
-            let Some(_win) = weak.upgrade() else {
-                return false;
-            };
-            let mut s = state.borrow_mut();
-            let consumed = s.type_ahead(&text);
-            if consumed {
-                // Type-ahead jumps the focused item — keep it visible.
-                if let Some(i) = s.current_index() {
-                    s.request_ensure_visible(i);
+            guard_ui_callback(|| {
+                let Some(_win) = weak.upgrade() else {
+                    return false;
+                };
+                let mut s = state.borrow_mut();
+                let consumed = s.type_ahead(&text);
+                if consumed {
+                    // Type-ahead jumps the focused item — keep it visible.
+                    if let Some(i) = s.current_index() {
+                        s.request_ensure_visible(i);
+                    }
+                    refresh.set(true);
                 }
-                refresh.set(true);
-            }
-            consumed
+                consumed
+            })
+            .unwrap_or(false)
         });
     }
     {
@@ -1235,10 +1313,12 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let refresh = Rc::clone(&refresh);
         let weak = window.as_weak();
         window.on_command_delete_request(move || {
-            let Some(_win) = weak.upgrade() else { return };
-            state.borrow_mut().delete_selected(false);
-            dialog_shell::sync_recorder_collection(&state, &recorder);
-            refresh.set(true);
+            guard_ui_action(|| {
+                let Some(_win) = weak.upgrade() else { return };
+                state.borrow_mut().delete_selected(false);
+                dialog_shell::sync_recorder_collection(&state, &recorder);
+                refresh.set(true);
+            });
         });
     }
     // `command-drag-drop` — `listCommands_DragDrop`: reorder the selected
@@ -1249,10 +1329,12 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let refresh = Rc::clone(&refresh);
         let weak = window.as_weak();
         window.on_command_drag_drop(move |row, after| {
-            let Some(_win) = weak.upgrade() else { return };
-            state.borrow_mut().reorder_drag(row, after);
-            dialog_shell::sync_recorder_collection(&state, &recorder);
-            refresh.set(true);
+            guard_ui_action(|| {
+                let Some(_win) = weak.upgrade() else { return };
+                state.borrow_mut().reorder_drag(row, after);
+                dialog_shell::sync_recorder_collection(&state, &recorder);
+                refresh.set(true);
+            });
         });
     }
 
@@ -1272,15 +1354,17 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // fires exactly once.
         let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         timer.start(slint::TimerMode::Repeated, SHELL_TICK * 4, move || {
-            if fired.load(std::sync::atomic::Ordering::SeqCst)
-                || dialog_shell::welcome_dialog_open()
-            {
-                return;
-            }
-            fired.store(true, std::sync::atomic::Ordering::SeqCst);
-            let Some(_win) = weak.upgrade() else { return };
-            let outcome = state.borrow_mut().menu_action("tools.schedule");
-            dialog_shell::handle_menu_outcome(&ctx, outcome, "tools.schedule");
+            guard_ui_action(|| {
+                if fired.load(std::sync::atomic::Ordering::SeqCst)
+                    || dialog_shell::welcome_dialog_open()
+                {
+                    return;
+                }
+                fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                let Some(_win) = weak.upgrade() else { return };
+                let outcome = state.borrow_mut().menu_action("tools.schedule");
+                dialog_shell::handle_menu_outcome(&ctx, outcome, "tools.schedule");
+            });
         });
         timer
     });
@@ -1340,379 +1424,387 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let screen_h = recorder.host().screen_height();
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, SHELL_TICK, move || {
-            let Some(win) = weak.upgrade() else { return };
-            let cutoff_px = win.get_palette_overflow_cutoff().round() as i32;
-            if last_overflow_cutoff != Some(cutoff_px) {
-                last_overflow_cutoff = Some(cutoff_px);
-                win.set_palette_overflow_entries(slint::ModelRc::new(slint::VecModel::from(
-                    ui::palette::palette_overflow_slint_entries(cutoff_px),
-                )));
-                win.set_palette_overflow_height(
-                    ui::palette::palette_overflow_height(cutoff_px) as f32
-                );
-                win.set_palette_overflow_width(
-                    ui::palette::palette_overflow_width(cutoff_px) as f32
-                );
-            }
-            if !geometry_applied {
-                geometry_attempts += 1;
-                let handle = win.window().window_handle();
-                if handle.window_handle().is_ok() {
-                    apply_startup_geometry(win.window(), &startup_settings, screen_w, screen_h);
-                    if startup_settings.start_maximized {
-                        win.window().set_maximized(true);
-                        win.set_window_maximized(true);
-                    }
-                    geometry_applied = true;
-                } else if geometry_attempts >= 40 {
-                    // Never realised — fall back to the autoscaled
-                    // designer ClientSize (~0.667x) so the window is
-                    // still usable.
-                    win.window()
-                        .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
-                            984.0, 781.0,
-                        )));
-                    geometry_applied = true;
+            guard_ui_action(|| {
+                let Some(win) = weak.upgrade() else { return };
+                let cutoff_px = win.get_palette_overflow_cutoff().round() as i32;
+                if last_overflow_cutoff != Some(cutoff_px) {
+                    last_overflow_cutoff = Some(cutoff_px);
+                    win.set_palette_overflow_entries(slint::ModelRc::new(slint::VecModel::from(
+                        ui::palette::palette_overflow_slint_entries(cutoff_px),
+                    )));
+                    win.set_palette_overflow_height(
+                        ui::palette::palette_overflow_height(cutoff_px) as f32,
+                    );
+                    win.set_palette_overflow_width(
+                        ui::palette::palette_overflow_width(cutoff_px) as f32
+                    );
                 }
-            }
+                if !geometry_applied {
+                    geometry_attempts += 1;
+                    let handle = win.window().window_handle();
+                    if handle.window_handle().is_ok() {
+                        apply_startup_geometry(win.window(), &startup_settings, screen_w, screen_h);
+                        if startup_settings.start_maximized {
+                            win.window().set_maximized(true);
+                            win.set_window_maximized(true);
+                        }
+                        geometry_applied = true;
+                    } else if geometry_attempts >= 40 {
+                        // Never realised — fall back to the autoscaled
+                        // designer ClientSize (~0.667x) so the window is
+                        // still usable.
+                        win.window()
+                            .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
+                                984.0, 781.0,
+                            )));
+                        geometry_applied = true;
+                    }
+                }
 
-            // Second-instance requests (C# `ShowMe`).
-            let reqs: Vec<eng::ShowMeRequest> = pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain(..)
-                .collect();
-            for req in reqs {
-                handle_show_me(req, &ctx, &win);
-            }
+                // Second-instance requests (C# `ShowMe`).
+                let reqs: Vec<eng::ShowMeRequest> = pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drain(..)
+                    .collect();
+                for req in reqs {
+                    handle_show_me(req, &ctx, &win);
+                }
 
-            // `.mcr` file watcher (`InitFileSystemWatcher`): each queued
-            // external change gets the C# "Reload?" Yes/No; Yes reloads
-            // the *current* file — "Untitled" after New no-ops like the
-            // C# `File.Exists("Untitled")` check.
-            for _changed in ctx.state.borrow().take_file_watch_events() {
-                let reload = dialog_shell::message_dialog()
-                    .set_title("Reload")
-                    .set_description("The macro was changed by another program. Reload?")
-                    .set_buttons(rfd::MessageButtons::YesNo)
-                    .show()
-                    == rfd::MessageDialogResult::Yes;
-                if reload {
-                    let current = ctx.state.borrow().file_path().map(str::to_string);
-                    if let Some(path) = current {
-                        // C# `LoadFile` -> `ReadCommandsFromFile` throws
-                        // out of the FSW handler into the unhandled-
-                        // exception path; surface it like every other
-                        // open path instead of dropping it silently.
-                        match ctx.state.borrow_mut().open_file(&path) {
-                            FileOutcome::Loaded { .. } => {
-                                dialog_shell::sync_recorder_collection(&ctx.state, &ctx.recorder);
+                // `.mcr` file watcher (`InitFileSystemWatcher`): each queued
+                // external change gets the C# "Reload?" Yes/No; Yes reloads
+                // the *current* file — "Untitled" after New no-ops like the
+                // C# `File.Exists("Untitled")` check.
+                for _changed in ctx.state.borrow().take_file_watch_events() {
+                    let reload = dialog_shell::message_dialog()
+                        .set_title("Reload")
+                        .set_description("The macro was changed by another program. Reload?")
+                        .set_buttons(rfd::MessageButtons::YesNo)
+                        .show()
+                        == rfd::MessageDialogResult::Yes;
+                    if reload {
+                        let current = ctx.state.borrow().file_path().map(str::to_string);
+                        if let Some(path) = current {
+                            // C# `LoadFile` -> `ReadCommandsFromFile` throws
+                            // out of the FSW handler into the unhandled-
+                            // exception path; surface it like every other
+                            // open path instead of dropping it silently.
+                            match ctx.state.borrow_mut().open_file(&path) {
+                                FileOutcome::Loaded { .. } => {
+                                    dialog_shell::sync_recorder_collection(
+                                        &ctx.state,
+                                        &ctx.recorder,
+                                    );
+                                }
+                                FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
+                                    eprintln!("openrecorder: cannot reload {path}: {e}");
+                                    dialog_shell::message_dialog()
+                                        .set_level(rfd::MessageLevel::Error)
+                                        .set_description(format!("Cannot load {path}:\n{e}"))
+                                        .show();
+                                }
+                                FileOutcome::NotFound => {}
                             }
-                            FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
-                                eprintln!("openrecorder: cannot reload {path}: {e}");
-                                dialog_shell::message_dialog()
-                                    .set_level(rfd::MessageLevel::Error)
-                                    .set_description(format!("Cannot load {path}:\n{e}"))
-                                    .show();
-                            }
-                            FileOutcome::NotFound => {}
+                        }
+                    }
+                    refresh.set(true);
+                }
+
+                // Playback-host UI requests — real dialogs via dialog_shell
+                // (incl. the duplicate-LABEL `ShowMessage` from the playback
+                // collection, C# `MessageBox.Show(text, "Warning", OK, 64)`).
+                for req in recorder.take_ui_requests() {
+                    // A panic inside the request drain would unwind through
+                    // the Slint tick trampoline and abort — surface it via
+                    // the ExceptionForm like the top-level net does.
+                    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        dialog_shell::service_ui_request(&ctx, req)
+                    })) {
+                        dialog_shell::show_exception_dialog_in_loop(&dialog_shell::panic_text(&*e));
+                    }
+                }
+
+                // Playback-finished edge: `last_playback_result` latches until
+                // the next `start_playback` clears it, so polling cannot miss
+                // a fast macro — compare against the last handled snapshot
+                // (generation included so identical back-to-back runs still
+                // count as distinct finishes).
+                let result = recorder.last_playback_result();
+                let result_key =
+                    result.map(|r| (r.generation, r.last_cmd_played, r.start_index, r.mode));
+                if result.is_none() {
+                    last_handled_result = None;
+                }
+                let playing = recorder.is_playing();
+                let finished_unhandled =
+                    !playing && result_key.is_some() && result_key != last_handled_result;
+                if finished_unhandled && !finish_in_progress.replace(true) {
+                    last_handled_result = result_key;
+                    if let Some(r) = result {
+                        dialog_shell::on_playback_finished(
+                            &ctx,
+                            autoplay_pending.replace(false),
+                            autoclose,
+                            r.last_cmd_played,
+                            r.start_index,
+                            r.mode,
+                            &win,
+                        );
+                    }
+                    finish_in_progress.set(false);
+                    refresh.set(true);
+                }
+
+                // Recording-finished edge: `RecorderApp` merged into its own
+                // collection (C# `BulkAddCommands` inside `RecordForm`);
+                // adopt the result into the document state — dirty flag and
+                // the `AddCommands` undo entry, verbatim. Take-and-clear so
+                // each finished recording applies exactly once.
+                if let Some(info) = recorder.take_last_record_merge() {
+                    let merged = recorder.with_collection(|c| c.commands().to_vec());
+                    state.borrow_mut().adopt_recording(
+                        merged,
+                        info.undo_index,
+                        info.undo_payload,
+                        info.mode,
+                    );
+                    refresh.set(true);
+                }
+
+                // Window visibility follows `main_window_visible` (the C#
+                // `Hide()`/`Show()` around Replay) — but Slint's
+                // `WindowInner::hide` calls `release_keepalive`, which posts
+                // `quit_event_loop` when the LAST keepalive window hides.
+                // Recording swaps main for RecordForm within one tick, so
+                // every SHOW must run before every HIDE or the app exits
+                // mid-transition (observed: RECORD click killed the process).
+                let want_record_strip =
+                    record_strip_weak.is_some() && recorder.record_strip_visible();
+                let want_playback_strip =
+                    playback_strip_weak.is_some() && recorder.playback_strip_visible();
+                let visible = recorder.main_window_visible();
+
+                // Show phase — strips first so their keepalive exists before
+                // the main window can hide.
+                if want_record_strip && !strip_shown {
+                    strip_shown = true;
+                    strip_paused = None;
+                    if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                        // RecordForm placement: `Top = WorkingArea.Top`,
+                        // `Left = WorkingArea.Left`, and the right-edge
+                        // basis is `Bounds.Width` (the original quirk —
+                        // full screen width, NOT the working-area width).
+                        let s = recorder.settings();
+                        let w = recorder.host().screen_width();
+                        let (wa_left, wa_top, _) = ui::strips::working_area_origin_extent(w);
+                        let (x, y) = ui::strips::record_strip_origin(
+                            wa_left,
+                            wa_top,
+                            w,
+                            s.play_rec_forms_on_the_right,
+                        );
+                        let _ = strip.show();
+                        // Position is re-applied every tick while shown —
+                        // set_position before the winit window exists is
+                        // dropped and the OS centres the strip instead.
+                        record_strip_pos = Some((x, y));
+                        // The OS window only exists after show() — the
+                        // creation-time install_strip_chrome retries all
+                        // fired while hidden. Re-arm now that it's real.
+                        ui::strips::install_strip_chrome(&strip);
+                        // HWND only exists post-show — re-arm the record-
+                        // strip identity registration too.
+                        ui::strips::install_record_strip_hwnd(&strip);
+                    }
+                }
+                if want_playback_strip && !playback_strip_shown {
+                    playback_strip_shown = true;
+                    playback_state_pushed = None;
+                    if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                        // PlaybackForm placement: `Top = WorkingArea.Top`,
+                        // `Left = WorkingArea.Left`, right-edge basis is
+                        // `WorkingArea.Width` (unlike RecordForm's
+                        // Bounds.Width quirk).
+                        let s = recorder.settings();
+                        let w = recorder.host().screen_width();
+                        let (wa_left, wa_top, wa_w) = ui::strips::working_area_origin_extent(w);
+                        let (x, y) = ui::strips::playback_strip_origin(
+                            wa_left,
+                            wa_top,
+                            wa_w,
+                            s.play_rec_forms_on_the_right,
+                        );
+                        let _ = strip.show();
+                        // Same deferred-position pattern as the record
+                        // strip — see `record_strip_pos` above.
+                        playback_strip_pos = Some((x, y));
+                        // Same as the record strip: chrome must be
+                        // (re)applied after the window is realised.
+                        ui::strips::install_strip_chrome(&strip);
+                    }
+                }
+                if visible && window_visible == Some(false) {
+                    window_visible = Some(true);
+                    let _ = win.show();
+                }
+
+                // Hide phase — runs after every show so the keepalive count
+                // never reaches zero mid-swap. `hide()` before the winit
+                // window exists is a no-op, so it is retried while unwanted
+                // — but throttled: `hide()` on the transition plus every
+                // 40 ticks. Calling it every 50 ms tick round-trips the
+                // window server and starved the shell tick to ~1 Hz during
+                // playback (the PlaybackForm strip never appeared).
+                if !want_record_strip {
+                    strip_hide_ticks += 1;
+                    if strip_shown {
+                        strip_shown = false;
+                        strip_paused = None;
+                        record_strip_pos = None;
+                    }
+                    if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                        if strip_hide_ticks == 1 || strip_hide_ticks.is_multiple_of(40) {
+                            let _ = strip.hide();
+                        }
+                    }
+                } else {
+                    strip_hide_ticks = 0;
+                }
+                if !want_playback_strip {
+                    playback_hide_ticks += 1;
+                    if playback_strip_shown {
+                        playback_strip_shown = false;
+                        playback_state_pushed = None;
+                        playback_strip_pos = None;
+                    }
+                    if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                        if playback_hide_ticks == 1 || playback_hide_ticks.is_multiple_of(40) {
+                            let _ = strip.hide();
+                        }
+                    }
+                } else {
+                    playback_hide_ticks = 0;
+                }
+                // Re-apply strip origins while shown: `set_position` is a
+                // no-op until the winit window is realised. The origin's
+                // units are platform-dependent — `strip_position_pixels`
+                // handles the Windows-physical vs macOS-points distinction.
+                if let (Some((x, y)), Some(strip)) = (
+                    record_strip_pos,
+                    record_strip_weak.as_ref().and_then(|w| w.upgrade()),
+                ) {
+                    let (px, py) =
+                        ui::strips::strip_position_pixels(x, y, strip.window().scale_factor());
+                    strip
+                        .window()
+                        .set_position(slint::PhysicalPosition::new(px, py));
+                }
+                if let (Some((x, y)), Some(strip)) = (
+                    playback_strip_pos,
+                    playback_strip_weak.as_ref().and_then(|w| w.upgrade()),
+                ) {
+                    let (px, py) =
+                        ui::strips::strip_position_pixels(x, y, strip.window().scale_factor());
+                    strip
+                        .window()
+                        .set_position(slint::PhysicalPosition::new(px, py));
+                }
+                // Hide runs on the visible->hidden transition plus a slow
+                // retry: the startup gate's `hide()` can land before the
+                // winit window exists (a no-op), and a transition-only hide
+                // would never recover. Calling `hide()` every 50 ms tick
+                // round-trips the window server each time and starved the
+                // tick to ~1 Hz during playback (PlaybackForm never
+                // appeared) — once per 2 s is plenty for the race.
+                if !visible {
+                    hide_ticks += 1;
+                    if window_visible != Some(false) || hide_ticks.is_multiple_of(40) {
+                        window_visible = Some(false);
+                        let _ = win.hide();
+                    }
+                } else {
+                    hide_ticks = 0;
+                }
+
+                // `RecordForm_FormClosing` (`RecordForm.cs:411-412`):
+                // `_mainForm.Show() + Focus()` — foreground the window on
+                // the recording-finished edge. Playback has its own
+                // BringToFront path in `on_playback_finished`.
+                let recording = recorder.is_recording();
+                if was_recording && !recording && visible {
+                    ui::strips::foreground_window(win.window());
+                }
+                was_recording = recording;
+
+                // Record strip (RecordForm): the pause caption follows
+                // `RecordStripState`. Tooltips are rebuilt every tick while
+                // visible — C# constructs a fresh RecordForm per recording
+                // and reads the CURRENT hotkey chords, so a mid-session
+                // rebind (Tools -> Bind hotkeys) must refresh them.
+                if want_record_strip {
+                    let paused = recorder.record_state().paused;
+                    if strip_paused != Some(paused) {
+                        strip_paused = Some(paused);
+                        if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                            strip.set_is_paused(paused);
+                            strip
+                                .set_pause_text(recorder.record_state().pause_button_text().into());
+                        }
+                    }
+                    let s = recorder.settings();
+                    let (pause_tip, stop_tip) = ui::strips::record_button_tips(&s);
+                    if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
+                        strip.set_pause_tip(pause_tip.into());
+                        strip.set_stop_tip(stop_tip.into());
+                    }
+                }
+
+                // Playback strip (PlaybackForm): push the whole
+                // `PlaybackStripState` only when it changed — engine events
+                // arrive on the worker thread, so the 50 ms tick is the
+                // marshalling point (same as the record strip).
+                if want_playback_strip {
+                    let state = recorder.playback_state();
+                    if playback_state_pushed.as_ref() != Some(&state) {
+                        playback_state_pushed = Some(state.clone());
+                        if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade())
+                        {
+                            strip.set_status_text(state.status_text.as_str().into());
+                            // C# `StatusText` setter resizes the form to the
+                            // AutoSize ToolStrip's content width — the strip
+                            // grows with the status text, tail never clipped.
+                            // Internal tail positions anchor to the Text
+                            // element's real rendered width in Slint.
+                            strip.set_progress_value(state.progress_value);
+                            strip.set_play_count(state.play_count.as_str().into());
+                            strip.set_paused(state.paused);
+                            strip.set_finished(state.finished);
+                            strip.set_pause_enabled(state.pause_enabled);
+                            strip.set_abort_enabled(state.abort_enabled);
+                            strip.set_exit_enabled(state.exit_enabled);
+                            // AutoToolTip = button Text: the pause button's
+                            // verb tracks Pause/Resume/Play, stop is static,
+                            // close has no hotkey suffix.
+                            let s = recorder.settings();
+                            strip.set_pause_tip(
+                                ui::strips::playback_pause_tip(state.pause_text, &s).into(),
+                            );
+                            strip.set_stop_tip(ui::strips::playback_button_tips(&s).1.into());
+                            strip.set_close_tip(ui::strips::PLAYBACK_CLOSE_TIP.into());
                         }
                     }
                 }
-                refresh.set(true);
-            }
 
-            // Playback-host UI requests — real dialogs via dialog_shell
-            // (incl. the duplicate-LABEL `ShowMessage` from the playback
-            // collection, C# `MessageBox.Show(text, "Warning", OK, 64)`).
-            for req in recorder.take_ui_requests() {
-                // A panic inside the request drain would unwind through
-                // the Slint tick trampoline and abort — surface it via
-                // the ExceptionForm like the top-level net does.
-                if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    dialog_shell::service_ui_request(&ctx, req)
-                })) {
-                    dialog_shell::show_exception_dialog_in_loop(&dialog_shell::panic_text(&*e));
+                if refresh.replace(false) {
+                    refresh_window(&win, &state.borrow(), &rows_sync);
                 }
-            }
-
-            // Playback-finished edge: `last_playback_result` latches until
-            // the next `start_playback` clears it, so polling cannot miss
-            // a fast macro — compare against the last handled snapshot
-            // (generation included so identical back-to-back runs still
-            // count as distinct finishes).
-            let result = recorder.last_playback_result();
-            let result_key =
-                result.map(|r| (r.generation, r.last_cmd_played, r.start_index, r.mode));
-            if result.is_none() {
-                last_handled_result = None;
-            }
-            let playing = recorder.is_playing();
-            let finished_unhandled =
-                !playing && result_key.is_some() && result_key != last_handled_result;
-            if finished_unhandled && !finish_in_progress.replace(true) {
-                last_handled_result = result_key;
-                if let Some(r) = result {
-                    dialog_shell::on_playback_finished(
-                        &ctx,
-                        autoplay_pending.replace(false),
-                        autoclose,
-                        r.last_cmd_played,
-                        r.start_index,
-                        r.mode,
-                        &win,
-                    );
+                // WinForms `EnsureVisible`: navigation / Find / post-playback /
+                // bulk-insert queue a row index on the state; scroll it into
+                // view now that `refresh_window` has republished the rows.
+                if let Some(idx) = state.borrow_mut().take_ensure_visible() {
+                    win.set_command_scroll_request(idx as i32);
                 }
-                finish_in_progress.set(false);
-                refresh.set(true);
-            }
-
-            // Recording-finished edge: `RecorderApp` merged into its own
-            // collection (C# `BulkAddCommands` inside `RecordForm`);
-            // adopt the result into the document state — dirty flag and
-            // the `AddCommands` undo entry, verbatim. Take-and-clear so
-            // each finished recording applies exactly once.
-            if let Some(info) = recorder.take_last_record_merge() {
-                let merged = recorder.with_collection(|c| c.commands().to_vec());
-                state.borrow_mut().adopt_recording(
-                    merged,
-                    info.undo_index,
-                    info.undo_payload,
-                    info.mode,
-                );
-                refresh.set(true);
-            }
-
-            // Window visibility follows `main_window_visible` (the C#
-            // `Hide()`/`Show()` around Replay) — but Slint's
-            // `WindowInner::hide` calls `release_keepalive`, which posts
-            // `quit_event_loop` when the LAST keepalive window hides.
-            // Recording swaps main for RecordForm within one tick, so
-            // every SHOW must run before every HIDE or the app exits
-            // mid-transition (observed: RECORD click killed the process).
-            let want_record_strip = record_strip_weak.is_some() && recorder.record_strip_visible();
-            let want_playback_strip =
-                playback_strip_weak.is_some() && recorder.playback_strip_visible();
-            let visible = recorder.main_window_visible();
-
-            // Show phase — strips first so their keepalive exists before
-            // the main window can hide.
-            if want_record_strip && !strip_shown {
-                strip_shown = true;
-                strip_paused = None;
-                if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                    // RecordForm placement: `Top = WorkingArea.Top`,
-                    // `Left = WorkingArea.Left`, and the right-edge
-                    // basis is `Bounds.Width` (the original quirk —
-                    // full screen width, NOT the working-area width).
-                    let s = recorder.settings();
-                    let w = recorder.host().screen_width();
-                    let (wa_left, wa_top, _) = ui::strips::working_area_origin_extent(w);
-                    let (x, y) = ui::strips::record_strip_origin(
-                        wa_left,
-                        wa_top,
-                        w,
-                        s.play_rec_forms_on_the_right,
-                    );
-                    let _ = strip.show();
-                    // Position is re-applied every tick while shown —
-                    // set_position before the winit window exists is
-                    // dropped and the OS centres the strip instead.
-                    record_strip_pos = Some((x, y));
-                    // The OS window only exists after show() — the
-                    // creation-time install_strip_chrome retries all
-                    // fired while hidden. Re-arm now that it's real.
-                    ui::strips::install_strip_chrome(&strip);
-                    // HWND only exists post-show — re-arm the record-
-                    // strip identity registration too.
-                    ui::strips::install_record_strip_hwnd(&strip);
-                }
-            }
-            if want_playback_strip && !playback_strip_shown {
-                playback_strip_shown = true;
-                playback_state_pushed = None;
-                if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                    // PlaybackForm placement: `Top = WorkingArea.Top`,
-                    // `Left = WorkingArea.Left`, right-edge basis is
-                    // `WorkingArea.Width` (unlike RecordForm's
-                    // Bounds.Width quirk).
-                    let s = recorder.settings();
-                    let w = recorder.host().screen_width();
-                    let (wa_left, wa_top, wa_w) = ui::strips::working_area_origin_extent(w);
-                    let (x, y) = ui::strips::playback_strip_origin(
-                        wa_left,
-                        wa_top,
-                        wa_w,
-                        s.play_rec_forms_on_the_right,
-                    );
-                    let _ = strip.show();
-                    // Same deferred-position pattern as the record
-                    // strip — see `record_strip_pos` above.
-                    playback_strip_pos = Some((x, y));
-                    // Same as the record strip: chrome must be
-                    // (re)applied after the window is realised.
-                    ui::strips::install_strip_chrome(&strip);
-                }
-            }
-            if visible && window_visible == Some(false) {
-                window_visible = Some(true);
-                let _ = win.show();
-            }
-
-            // Hide phase — runs after every show so the keepalive count
-            // never reaches zero mid-swap. `hide()` before the winit
-            // window exists is a no-op, so it is retried while unwanted
-            // — but throttled: `hide()` on the transition plus every
-            // 40 ticks. Calling it every 50 ms tick round-trips the
-            // window server and starved the shell tick to ~1 Hz during
-            // playback (the PlaybackForm strip never appeared).
-            if !want_record_strip {
-                strip_hide_ticks += 1;
-                if strip_shown {
-                    strip_shown = false;
-                    strip_paused = None;
-                    record_strip_pos = None;
-                }
-                if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                    if strip_hide_ticks == 1 || strip_hide_ticks.is_multiple_of(40) {
-                        let _ = strip.hide();
-                    }
-                }
-            } else {
-                strip_hide_ticks = 0;
-            }
-            if !want_playback_strip {
-                playback_hide_ticks += 1;
-                if playback_strip_shown {
-                    playback_strip_shown = false;
-                    playback_state_pushed = None;
-                    playback_strip_pos = None;
-                }
-                if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                    if playback_hide_ticks == 1 || playback_hide_ticks.is_multiple_of(40) {
-                        let _ = strip.hide();
-                    }
-                }
-            } else {
-                playback_hide_ticks = 0;
-            }
-            // Re-apply strip origins while shown: `set_position` is a
-            // no-op until the winit window is realised. The origin's
-            // units are platform-dependent — `strip_position_pixels`
-            // handles the Windows-physical vs macOS-points distinction.
-            if let (Some((x, y)), Some(strip)) = (
-                record_strip_pos,
-                record_strip_weak.as_ref().and_then(|w| w.upgrade()),
-            ) {
-                let (px, py) =
-                    ui::strips::strip_position_pixels(x, y, strip.window().scale_factor());
-                strip
-                    .window()
-                    .set_position(slint::PhysicalPosition::new(px, py));
-            }
-            if let (Some((x, y)), Some(strip)) = (
-                playback_strip_pos,
-                playback_strip_weak.as_ref().and_then(|w| w.upgrade()),
-            ) {
-                let (px, py) =
-                    ui::strips::strip_position_pixels(x, y, strip.window().scale_factor());
-                strip
-                    .window()
-                    .set_position(slint::PhysicalPosition::new(px, py));
-            }
-            // Hide runs on the visible->hidden transition plus a slow
-            // retry: the startup gate's `hide()` can land before the
-            // winit window exists (a no-op), and a transition-only hide
-            // would never recover. Calling `hide()` every 50 ms tick
-            // round-trips the window server each time and starved the
-            // tick to ~1 Hz during playback (PlaybackForm never
-            // appeared) — once per 2 s is plenty for the race.
-            if !visible {
-                hide_ticks += 1;
-                if window_visible != Some(false) || hide_ticks.is_multiple_of(40) {
-                    window_visible = Some(false);
-                    let _ = win.hide();
-                }
-            } else {
-                hide_ticks = 0;
-            }
-
-            // `RecordForm_FormClosing` (`RecordForm.cs:411-412`):
-            // `_mainForm.Show() + Focus()` — foreground the window on
-            // the recording-finished edge. Playback has its own
-            // BringToFront path in `on_playback_finished`.
-            let recording = recorder.is_recording();
-            if was_recording && !recording && visible {
-                ui::strips::foreground_window(win.window());
-            }
-            was_recording = recording;
-
-            // Record strip (RecordForm): the pause caption follows
-            // `RecordStripState`. Tooltips are rebuilt every tick while
-            // visible — C# constructs a fresh RecordForm per recording
-            // and reads the CURRENT hotkey chords, so a mid-session
-            // rebind (Tools -> Bind hotkeys) must refresh them.
-            if want_record_strip {
-                let paused = recorder.record_state().paused;
-                if strip_paused != Some(paused) {
-                    strip_paused = Some(paused);
-                    if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                        strip.set_is_paused(paused);
-                        strip.set_pause_text(recorder.record_state().pause_button_text().into());
-                    }
-                }
-                let s = recorder.settings();
-                let (pause_tip, stop_tip) = ui::strips::record_button_tips(&s);
-                if let Some(strip) = record_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                    strip.set_pause_tip(pause_tip.into());
-                    strip.set_stop_tip(stop_tip.into());
-                }
-            }
-
-            // Playback strip (PlaybackForm): push the whole
-            // `PlaybackStripState` only when it changed — engine events
-            // arrive on the worker thread, so the 50 ms tick is the
-            // marshalling point (same as the record strip).
-            if want_playback_strip {
-                let state = recorder.playback_state();
-                if playback_state_pushed.as_ref() != Some(&state) {
-                    playback_state_pushed = Some(state.clone());
-                    if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                        strip.set_status_text(state.status_text.as_str().into());
-                        // C# `StatusText` setter resizes the form to the
-                        // AutoSize ToolStrip's content width — the strip
-                        // grows with the status text, tail never clipped.
-                        // Internal tail positions anchor to the Text
-                        // element's real rendered width in Slint.
-                        strip.set_progress_value(state.progress_value);
-                        strip.set_play_count(state.play_count.as_str().into());
-                        strip.set_paused(state.paused);
-                        strip.set_finished(state.finished);
-                        strip.set_pause_enabled(state.pause_enabled);
-                        strip.set_abort_enabled(state.abort_enabled);
-                        strip.set_exit_enabled(state.exit_enabled);
-                        // AutoToolTip = button Text: the pause button's
-                        // verb tracks Pause/Resume/Play, stop is static,
-                        // close has no hotkey suffix.
-                        let s = recorder.settings();
-                        strip.set_pause_tip(
-                            ui::strips::playback_pause_tip(state.pause_text, &s).into(),
-                        );
-                        strip.set_stop_tip(ui::strips::playback_button_tips(&s).1.into());
-                        strip.set_close_tip(ui::strips::PLAYBACK_CLOSE_TIP.into());
-                    }
-                }
-            }
-
-            if refresh.replace(false) {
-                refresh_window(&win, &state.borrow(), &rows_sync);
-            }
-            // WinForms `EnsureVisible`: navigation / Find / post-playback /
-            // bulk-insert queue a row index on the state; scroll it into
-            // view now that `refresh_window` has republished the rows.
-            if let Some(idx) = state.borrow_mut().take_ensure_visible() {
-                win.set_command_scroll_request(idx as i32);
-            }
+            });
         });
         tick
     };
@@ -1729,7 +1821,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // macOS dark mode would otherwise give every window a dark
     // titlebar/traffic lights — the original is a light-theme app.
     // Fires once the run loop (and NSApplication) exists.
-    slint::Timer::single_shot(Duration::ZERO, ui::strips::force_light_appearance);
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        guard_ui_action(ui::strips::force_light_appearance)
+    });
 
     let code = match window.run() {
         Ok(()) => ExitCode::SUCCESS,

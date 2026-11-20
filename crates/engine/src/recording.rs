@@ -362,10 +362,14 @@ impl Recorder {
     }
 
     /// `AddDelay` — inserts `DELAY : <delta>` before the next event only when
-    /// `delta > 1` ms (wall clock via `host.tick_count`). Always advances the
-    /// clock; never fires `CommandsChanged`, exactly like the C#.
-    fn add_delay(&mut self, host: &dyn PlatformHost) {
-        let now = host.tick_count();
+    /// `delta > 1` ms. `event_ms` is the event's OWN tick when the feed came
+    /// through the platform hook channel (`Some` — C# hook callbacks record
+    /// synchronously on the hook thread, so the clock is sampled at event
+    /// time); `None` samples `host.tick_count()` at dispatch like before.
+    /// Always advances the clock; never fires `CommandsChanged`, exactly
+    /// like the C#.
+    fn add_delay(&mut self, host: &dyn PlatformHost, event_ms: Option<i64>) {
+        let now = event_ms.unwrap_or_else(|| host.tick_count());
         let delta = now - self.last_event_ms;
         self.last_event_ms = now;
         if delta > 1 {
@@ -396,7 +400,20 @@ impl Recorder {
         host: &dyn PlatformHost,
         settings: &Settings,
     ) {
-        self.on_key_event_inner(vk, event, false, false, host, settings);
+        self.on_key_event_inner(vk, event, false, false, None, host, settings);
+    }
+
+    /// Hook-channel feed — see [`Recorder::on_mouse_move_at`] for the
+    /// `event_ms`/gate contract. Windows `WH_KEYBOARD_LL` path.
+    pub fn on_key_event_at(
+        &mut self,
+        vk: i32,
+        event: KeyboardEventType,
+        event_ms: i64,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        self.on_key_event_inner(vk, event, false, false, Some(event_ms), host, settings);
     }
 
     /// `SysHook_KeyboardEvent` keyEventCode 260/261 path — C# only applies
@@ -409,7 +426,20 @@ impl Recorder {
         host: &dyn PlatformHost,
         settings: &Settings,
     ) {
-        self.on_key_event_inner(vk, event, true, false, host, settings);
+        self.on_key_event_inner(vk, event, true, false, None, host, settings);
+    }
+
+    /// Hook-channel feed for the `WM_SYSKEY*` path — see
+    /// [`Recorder::on_key_event_at`].
+    pub fn on_sys_key_event_at(
+        &mut self,
+        vk: i32,
+        event: KeyboardEventType,
+        event_ms: i64,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        self.on_key_event_inner(vk, event, true, false, Some(event_ms), host, settings);
     }
 
     /// macOS `MacInputRecorder.OnEvent` path — unlike the Windows SysHook
@@ -423,7 +453,18 @@ impl Recorder {
         host: &dyn PlatformHost,
         settings: &Settings,
     ) {
-        self.on_key_event_inner(vk, event, false, true, host, settings);
+        self.on_key_event_inner(vk, event, false, true, None, host, settings);
+    }
+
+    /// Dispatch-time gate for DIRECT feeds (manual/UI). `hook_ms` marks a
+    /// platform-hook-channel feed: the proc-side `accepting` flag already
+    /// filtered at enqueue time, so the `accepts_events` re-check is
+    /// skipped — C# hook callbacks record synchronously on the hook
+    /// thread, meaning an enqueued event always predates the pause/stop
+    /// mark; re-checking here would race the mark and drop the very tail
+    /// event `RemoveLastKeyEvent`/`RemoveLastMouseClicks` must trim.
+    fn accepts_direct_feed(&self, hook_ms: Option<i64>) -> bool {
+        hook_ms.is_some() || self.accepts_events()
     }
 
     /// macOS `flagsChanged` path — C# `OnEvent` case 12 clears
@@ -442,7 +483,7 @@ impl Recorder {
             return;
         }
         self.just_resumed = false;
-        self.add_delay(host);
+        self.add_delay(host, None);
         self.add(shared(KeyboardCommand {
             key_code: vk,
             key_event_type: if down {
@@ -459,10 +500,11 @@ impl Recorder {
         event: KeyboardEventType,
         is_sys: bool,
         clear_just_resumed_on_skip: bool,
+        hook_ms: Option<i64>,
         host: &dyn PlatformHost,
         settings: &Settings,
     ) {
-        if !self.accepts_events() || !settings.enable_keyboard_recording {
+        if !self.accepts_direct_feed(hook_ms) || !settings.enable_keyboard_recording {
             return;
         }
         if event == KeyboardEventType::KeyPress {
@@ -483,7 +525,7 @@ impl Recorder {
             return;
         }
         self.just_resumed = false;
-        self.add_delay(host);
+        self.add_delay(host, hook_ms);
         self.add(shared(KeyboardCommand {
             key_code: vk,
             key_event_type: event,
@@ -493,13 +535,38 @@ impl Recorder {
     /// Mouse move — recorded only when `Settings.RecordMouseMoves` (the C#
     /// checks this per hook message, so moves are opt-in while clicks are not).
     pub fn on_mouse_move(&mut self, x: i32, y: i32, host: &dyn PlatformHost, settings: &Settings) {
-        if !self.accepts_events()
+        self.on_mouse_move_inner(x, y, None, host, settings);
+    }
+
+    /// Hook-channel feed — see [`Recorder::on_key_event_at`] for the
+    /// `event_ms`/gate contract. `event_ms` is the LL-hook proc's tick
+    /// (`GetTickCount64` domain, same clock as `host.tick_count()`).
+    pub fn on_mouse_move_at(
+        &mut self,
+        x: i32,
+        y: i32,
+        event_ms: i64,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        self.on_mouse_move_inner(x, y, Some(event_ms), host, settings);
+    }
+
+    fn on_mouse_move_inner(
+        &mut self,
+        x: i32,
+        y: i32,
+        hook_ms: Option<i64>,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        if !self.accepts_direct_feed(hook_ms)
             || !settings.enable_mouse_recording
             || !settings.record_mouse_moves
         {
             return;
         }
-        self.add_delay(host);
+        self.add_delay(host, hook_ms);
         let cmd = self
             .mouse
             .create(x, y, MouseEventCodes::Move, 0, host, settings);
@@ -517,10 +584,35 @@ impl Recorder {
         host: &dyn PlatformHost,
         settings: &Settings,
     ) {
-        if !self.accepts_events() || !settings.enable_mouse_recording {
+        self.on_mouse_button_inner(x, y, code, None, host, settings);
+    }
+
+    /// Hook-channel feed — see [`Recorder::on_key_event_at`].
+    pub fn on_mouse_button_at(
+        &mut self,
+        x: i32,
+        y: i32,
+        code: MouseEventCodes,
+        event_ms: i64,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        self.on_mouse_button_inner(x, y, code, Some(event_ms), host, settings);
+    }
+
+    fn on_mouse_button_inner(
+        &mut self,
+        x: i32,
+        y: i32,
+        code: MouseEventCodes,
+        hook_ms: Option<i64>,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        if !self.accepts_direct_feed(hook_ms) || !settings.enable_mouse_recording {
             return;
         }
-        self.add_delay(host);
+        self.add_delay(host, hook_ms);
         let cmd = self.mouse.create(x, y, code, 0, host, settings);
         self.add(shared(cmd));
     }
@@ -538,14 +630,39 @@ impl Recorder {
         host: &dyn PlatformHost,
         settings: &Settings,
     ) {
-        if !self.accepts_events() || !settings.enable_mouse_recording {
+        self.on_mouse_wheel_inner(x, y, scroll, None, host, settings);
+    }
+
+    /// Hook-channel feed — see [`Recorder::on_key_event_at`].
+    pub fn on_mouse_wheel_at(
+        &mut self,
+        x: i32,
+        y: i32,
+        scroll: WheelScroll,
+        event_ms: i64,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        self.on_mouse_wheel_inner(x, y, scroll, Some(event_ms), host, settings);
+    }
+
+    fn on_mouse_wheel_inner(
+        &mut self,
+        x: i32,
+        y: i32,
+        scroll: WheelScroll,
+        hook_ms: Option<i64>,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        if !self.accepts_direct_feed(hook_ms) || !settings.enable_mouse_recording {
             return;
         }
         let wheel_delta = wheel_delta_units(scroll.raw_delta, scroll.units_per_notch);
         // C# `RecordForm.SysHook_MouseEvent` calls `AddDelay` before the
         // `MouseCommand` constructor for every mouse event — the delay
         // clock is sampled before the coordinate/foreground-window work.
-        self.add_delay(host);
+        self.add_delay(host, hook_ms);
         let cmd = if scroll.use_current_position {
             MouseCommand {
                 mouse_event_code: scroll.code,
@@ -1321,5 +1438,54 @@ mod tests {
         let out = rec.stop();
         assert_eq!(out.len(), 2); // trailing DELAY trimmed by stop()
         assert!(!gate.load(Ordering::Acquire));
+    }
+
+    // ---- hook-channel feeds (`*_at` variants) ----
+
+    #[test]
+    fn hook_feed_delays_use_event_time_not_dispatch_time() {
+        // MockHost::tick_count is constant, so drain-time sampling would
+        // produce zero deltas — the DELAYs below can only come from the
+        // event timestamps carried through the hook channel.
+        let (mut rec, host, settings) = started_recorder(0);
+        rec.on_key_event_at(0x41, KeyboardEventType::KeyDown, 1000, &host, &settings);
+        rec.on_key_event_at(0x42, KeyboardEventType::KeyDown, 1010, &host, &settings);
+        assert_eq!(rec.command_count(), 4); // delay+key, delay+key
+        assert_eq!(rec.commands()[0].lock().unwrap().command_name(), "DELAY");
+        assert_eq!(rec.commands()[2].lock().unwrap().command_name(), "DELAY");
+    }
+
+    #[test]
+    fn hook_feed_records_event_enqueued_before_pause_mark() {
+        // C# LL-hook callbacks record synchronously on the hook thread,
+        // so an event accepted before the pause hotkey ran is already in
+        // the command list when `pause()`+trim execute. The hook-channel
+        // feed must NOT re-check `accepts_events` at dispatch time.
+        let (mut rec, host, settings) = started_recorder(0);
+        rec.on_key_event_at(0x41, KeyboardEventType::KeyDown, 100, &host, &settings);
+        rec.pause();
+        // Delivered after the pause mark — still records (it was
+        // accepted at enqueue time).
+        rec.on_key_event_at(0x52, KeyboardEventType::KeyDown, 110, &host, &settings);
+        assert_eq!(rec.command_count(), 4);
+        // The pause hotkey's trim then removes the tail key event.
+        rec.trim_last_key_event(&settings);
+        assert_eq!(rec.command_count(), 3);
+        assert_eq!(key(&rec.commands()[1]), (0x41, KeyboardEventType::KeyDown));
+        // A DIRECT feed while paused is still gated off.
+        rec.on_key_event(0x43, KeyboardEventType::KeyDown, &host, &settings);
+        assert_eq!(rec.command_count(), 3);
+    }
+
+    #[test]
+    fn hook_feed_still_honours_settings_gates() {
+        let (mut rec, host, mut settings) = started_recorder(0);
+        settings.enable_keyboard_recording = false;
+        rec.on_key_event_at(0x41, KeyboardEventType::KeyDown, 100, &host, &settings);
+        assert_eq!(rec.command_count(), 0);
+        settings.enable_keyboard_recording = true;
+        settings.enable_mouse_recording = false;
+        rec.on_mouse_button_at(1, 2, MouseEventCodes::LeftButtonDown, 100, &host, &settings);
+        assert_eq!(rec.command_count(), 0);
     }
 }

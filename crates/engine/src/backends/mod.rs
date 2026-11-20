@@ -62,7 +62,8 @@ pub fn create_host() -> Box<dyn PlatformHost> {
 
 /// Playback-side host for runs without the recorder UI (`--play`, scheduled
 /// tasks). The UI shell supplies its own `PlaybackHost` implementation;
-/// this is the platform default.
+/// this is the platform default. (`MacOsPlaybackHost::is_stopped` reads its
+/// own `stopped` atomic which defaults to false — no func install needed.)
 #[cfg(target_os = "macos")]
 pub fn create_playback_host() -> Box<dyn PlaybackHost> {
     Box::new(MacOsPlaybackHost::new())
@@ -71,7 +72,14 @@ pub fn create_playback_host() -> Box<dyn PlaybackHost> {
 /// Playback-side host for non-macOS platforms (headless default).
 #[cfg(not(target_os = "macos"))]
 pub fn create_playback_host() -> Box<dyn PlaybackHost> {
-    Box::new(HeadlessHost::new())
+    // `HeadlessHost::is_stopped` defaults to TRUE (C# `IsStoppedFunc?.Invoke()
+    // ?? true`) — every DELAY/WAIT would return instantly for any consumer
+    // that doesn't install a func. The engine's PlaybackProxy ORs the
+    // engine stop flag, so `false` is the correct default here; cli.rs and
+    // app/lib.rs already install the same func as a workaround.
+    let mut host = HeadlessHost::new();
+    host.set_is_stopped_func(|| false);
+    Box::new(host)
 }
 
 /// .NET on Unix splits `ProcessStartInfo.Arguments` itself
@@ -108,4 +116,19 @@ pub(crate) fn split_arguments(args: &str) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: a fresh `create_playback_host` must NOT report stopped —
+    /// the bare `HeadlessHost` default (`IsStoppedFunc ?? true`) would make
+    /// every DELAY/WAIT return instantly for consumers that don't install
+    /// their own func.
+    #[test]
+    fn playback_host_is_not_stopped_by_default() {
+        let host = create_playback_host();
+        assert!(!host.is_stopped());
+    }
 }

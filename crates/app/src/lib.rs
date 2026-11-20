@@ -76,6 +76,13 @@ pub fn append_payload(template: &[u8], payload: &[u8]) -> Vec<u8> {
 /// the runner's own `.rodata` and tolerates the string appearing inside the
 /// payload itself.
 pub fn extract_embedded_payload(bytes: &[u8]) -> Option<&[u8]> {
+    // Authenticode signing (and other overlay tools) append data AFTER
+    // the payload — the PKCS#7 certificate table lives at end-of-file,
+    // pointed to by `IMAGE_DIRECTORY_ENTRY_SECURITY` (a file offset,
+    // not an RVA). The original is immune (Cecil patches a manifest
+    // resource inside the PE); mirror that by accepting the payload
+    // when it ends exactly at `len - cert_table_size`.
+    let cert_tail = pe_security_dir_size(bytes).unwrap_or(0);
     let mut search_from = bytes.len();
     while let Some(pos) = find_magic(&bytes[..search_from]) {
         let len_off = pos + PAYLOAD_MAGIC.len();
@@ -84,14 +91,52 @@ pub fn extract_embedded_payload(bytes: &[u8]) -> Option<&[u8]> {
                 u64::from_le_bytes(bytes[len_off..len_off + PAYLOAD_LEN_SIZE].try_into().ok()?)
                     as usize;
             let start = len_off + PAYLOAD_LEN_SIZE;
-            if start.checked_add(payload_len) == Some(bytes.len()) {
-                return Some(&bytes[start..]);
+            let lands_at = |end: usize| start.checked_add(payload_len) == Some(end);
+            let exact = lands_at(bytes.len());
+            let signed = cert_tail > 0 && bytes.len().checked_sub(cert_tail).is_some_and(lands_at);
+            if exact || signed {
+                return Some(&bytes[start..start + payload_len]);
             }
         }
         // This occurrence didn't validate — keep looking earlier ones.
         search_from = pos;
     }
     None
+}
+
+/// Size of the PE certificate table appended at end-of-file, if `bytes`
+/// is a PE image with a populated `IMAGE_DIRECTORY_ENTRY_SECURITY`
+/// (data-directory index 4 — its "VirtualAddress" field is a FILE
+/// offset). Returns `None` for non-PE input or an absent/empty entry.
+fn pe_security_dir_size(bytes: &[u8]) -> Option<usize> {
+    // DOS header: e_lfanew at 0x3C.
+    if bytes.len() < 0x40 || &bytes[..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes(bytes[0x3C..0x40].try_into().ok()?) as usize;
+    // PE signature + COFF header (20 bytes) + optional header magic.
+    if pe_off.checked_add(4 + 20 + 2)? > bytes.len() {
+        return None;
+    }
+    if &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+        return None;
+    }
+    let opt_off = pe_off + 4 + 20;
+    let magic = u16::from_le_bytes(bytes[opt_off..opt_off + 2].try_into().ok()?);
+    // Data directories start at optional-header offset 96 (PE32) / 112
+    // (PE32+); security is index 4 -> +32 bytes into the directory array.
+    let dd_base = match magic {
+        0x10B => opt_off + 96,
+        0x20B => opt_off + 112,
+        _ => return None,
+    };
+    let sec = dd_base.checked_add(4 * 8)?;
+    if sec + 8 > bytes.len() {
+        return None;
+    }
+    let _file_offset = u32::from_le_bytes(bytes[sec..sec + 4].try_into().ok()?);
+    let size = u32::from_le_bytes(bytes[sec + 4..sec + 8].try_into().ok()?);
+    (size > 0).then_some(size as usize)
 }
 
 fn find_magic(haystack: &[u8]) -> Option<usize> {
@@ -227,16 +272,65 @@ pub fn compile_commands(
             runner_template.display()
         )
     })?;
+    // `-o` naming the runner template would overwrite it with
+    // template+payload, corrupting every future compile (and making a
+    // bare `openrecorder-run` self-play that macro). The CLI checks
+    // this too, but the UI `file.compile-exe` path reaches here
+    // directly.
+    let same_runner = match (output.canonicalize(), runner_template.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => output == runner_template,
+    };
+    if same_runner {
+        bail!("output path is the runner template: {}", output.display());
+    }
+
+    // The template must be a runnable executable — the C#
+    // `AssemblyDefinition.ReadAssembly` throws on non-assemblies; the
+    // port previously accepted any readable file verbatim. Require a
+    // known binary magic (PE / Mach-O / ELF / FAT).
+    let magic_ok = template.len() >= 4
+        && (template.starts_with(b"MZ")
+            || template.starts_with(b"\x7fELF")
+            || template.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
+            || template.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+            || template.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
+            || template.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+            || template.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+            || template.starts_with(&[0xbe, 0xba, 0xfe, 0xca]));
+    if !magic_ok {
+        bail!(
+            "runner template {} is not a runnable executable",
+            runner_template.display()
+        );
+    }
+
     let exe = append_payload(&template, payload.as_bytes());
-    std::fs::write(output, &exe).with_context(|| format!("cannot write {}", output.display()))?;
+    // Write-then-rename so a crash mid-write can't leave a truncated
+    // exe that fails payload extraction (settings_store precedent).
+    let mut tmp_name = output.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_name);
+    std::fs::write(&tmp, &exe).with_context(|| format!("cannot write {}", tmp.display()))?;
     // The output must be directly executable (the C# `asm.Write(fileName)`
     // produces a runnable .exe; on Unix the template's mode isn't carried
     // over by `fs::write`, which creates 0644).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755))
-            .with_context(|| format!("cannot chmod {}", output.display()))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("cannot chmod {}", tmp.display()))?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, output) {
+        // Windows `rename` refuses to replace an existing destination.
+        if output.exists() {
+            std::fs::remove_file(output)
+                .with_context(|| format!("cannot replace {}", output.display()))?;
+            std::fs::rename(&tmp, output)
+                .with_context(|| format!("cannot write {}", output.display()))?;
+        } else {
+            return Err(e).with_context(|| format!("cannot write {}", output.display()));
+        }
     }
 
     Ok(CompileReport {
@@ -484,7 +578,8 @@ mod tests {
             text.push_str("DELAY : 1\n");
         }
         std::fs::write(&mcr, &text).unwrap();
-        std::fs::write(&runner, b"FAKE-RUNNER").unwrap();
+        // Mach-O magic so the runnable-executable guard accepts the fake.
+        std::fs::write(&runner, b"\xcf\xfa\xed\xfeFAKE-RUNNER").unwrap();
 
         let report = compile_macro(
             &mcr,

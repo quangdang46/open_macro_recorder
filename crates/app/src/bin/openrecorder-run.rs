@@ -89,10 +89,21 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    match run() {
-        Ok(code) => ExitCode::from(code as u8),
-        Err(e) => {
+    // Panic net: a backend/engine panic must not unwind out of `main`
+    // with a bare abort — report it like the other binaries' catch-all.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(Ok(code)) => ExitCode::from(code as u8),
+        Ok(Err(e)) => {
             eprintln!("openrecorder-run: {e:#}");
+            ExitCode::FAILURE
+        }
+        Err(payload) => {
+            let text = payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            eprintln!("openrecorder-run: panic: {text}");
             ExitCode::FAILURE
         }
     }

@@ -699,8 +699,15 @@ impl LauncherRuntime {
     /// Second-instance side: `PostMessage(HWND_BROADCAST, WM_SHOWME2)`
     /// equivalent — ask the running launcher to show itself, then exit.
     /// The launcher's `ShowMe` ignores file/flag payloads.
+    ///
+    /// HWND_BROADCAST reaches EVERY top-level window: the recorder's
+    /// `MainForm` also handles `WM_SHOWME2`, so a second launcher
+    /// instance pops both windows in C#. Mirror that with a best-effort
+    /// recorder forward (ignored when no recorder is running).
     pub fn forward_show_me() -> io::Result<()> {
-        forward_to_instance(InstanceKind::Launcher, &ShowMeRequest::default())
+        forward_to_instance(InstanceKind::Launcher, &ShowMeRequest::default())?;
+        let _ = forward_to_instance(InstanceKind::Recorder, &ShowMeRequest::default());
+        Ok(())
     }
 
     /// First-instance side: accept second-instance show-me requests and

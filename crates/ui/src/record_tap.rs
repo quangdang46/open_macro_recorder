@@ -57,11 +57,25 @@ impl InputTapHandle {
         }
         #[cfg(windows)]
         {
-            // Drop runs InputHook's unhook + thread joins.
+            // Drop runs InputHook's unhook + thread joins — the
+            // dispatcher drains every event enqueued before the unhook
+            // (C# `WinInputHook.Stop` -> `UninstallHooks` ordering), so
+            // the stop/pause trim that follows sees the triggering
+            // event as the command-list tail.
             self.hook = None;
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {}
+    }
+
+    /// Windows drain barrier — see `Inner::drain_input_tap`. No-op
+    /// where the tap delivers synchronously (macOS CGEventTap runs the
+    /// feed inside the tap callback, like the C# hook proc).
+    #[cfg(windows)]
+    pub(crate) fn flush(&self) {
+        if let Some(hook) = &self.hook {
+            hook.flush();
+        }
     }
 }
 
@@ -118,6 +132,14 @@ pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, Stri
                 .to_string())
         }
         Err(e) => {
+            // The tap thread may still be inside `recorder.start()` or
+            // about to block in `stop_rx.recv()` — a tap succeeding
+            // just after the timeout would wait on `stop_rx` forever
+            // while `stop_tx` is still alive here, so `join` would
+            // never return and `begin_recording` would hang the UI
+            // thread. Dropping `stop_tx` makes that `recv` fail so the
+            // thread tears the tap down and exits.
+            drop(stop_tx);
             let _ = join.join();
             Err(format!("input tap did not start: {e}"))
         }
@@ -138,10 +160,10 @@ pub(crate) fn start_input_tap(
     use openrecorder_engine::backends::InputHook;
 
     let ready_inner = inner.clone();
-    let hook = InputHook::start(
-        move |ev| {
+    let hook = InputHook::start_stamped(
+        move |ev, time_ms| {
             if let Some(inner) = inner.upgrade() {
-                inner.feed_windows_input(ev);
+                inner.feed_windows_input(ev, time_ms);
             }
         },
         accepting,

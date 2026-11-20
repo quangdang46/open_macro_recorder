@@ -399,6 +399,20 @@ export component LauncherWindow inherits DialogWindow {
                 content-width: listview.list-w;
                 content-height: listview.content-h;
 
+                // C# `lstHotKeys.DoubleClick` is a control-level event —
+                // double-clicking empty space below the last row still
+                // opens the editor. This area sits BEHIND the rows so
+                // only clicks no row claimed reach it.
+                TouchArea {
+                    x: 0px;
+                    y: 0px;
+                    width: listview.list-w;
+                    height: max(listview.content-h, parent.height);
+                    double-clicked => {
+                        root.edit-requested(-1);
+                    }
+                }
+
                 for row[i] in root.rows : row-view := Rectangle {
                     x: 0px;
                     y: i * listview.row-h;

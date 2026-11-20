@@ -7,8 +7,8 @@
 //! `WatchAnyInput` (WindowsInput.cs).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -221,7 +221,7 @@ impl HotkeyManager {
         match ready_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(tid) => {
                 self.thread_id.store(tid, Ordering::Release);
-                *self.join.lock().unwrap() = Some(handle);
+                *self.join.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
                 true
             }
             Err(_) => {
@@ -265,12 +265,15 @@ impl HotkeyManager {
             return false;
         }
         let (reply_tx, reply_rx) = channel::<bool>();
-        self.ops.lock().unwrap().push_back(HotkeyOp::Register {
-            vk,
-            mods,
-            callback,
-            reply: reply_tx,
-        });
+        self.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(HotkeyOp::Register {
+                vk,
+                mods,
+                callback,
+                reply: reply_tx,
+            });
         self.post_wake();
         // The pump answers promptly; a dead pump yields `false` like a
         // failed RegisterHotKey.
@@ -285,7 +288,7 @@ impl HotkeyManager {
         }
         self.ops
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .push_back(HotkeyOp::Unregister { vk, mods });
         self.post_wake();
     }
@@ -294,7 +297,10 @@ impl HotkeyManager {
         if self.thread_id.load(Ordering::Acquire) == 0 {
             return;
         }
-        self.ops.lock().unwrap().push_back(HotkeyOp::UnregisterAll);
+        self.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(HotkeyOp::UnregisterAll);
         self.post_wake();
     }
 }
@@ -305,12 +311,15 @@ impl Drop for HotkeyManager {
         if tid == 0 {
             return;
         }
-        self.ops.lock().unwrap().push_back(HotkeyOp::Shutdown);
+        self.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(HotkeyOp::Shutdown);
         // SAFETY: PostThreadMessageW with a valid thread id.
         unsafe {
             let _ = PostThreadMessageW(tid, WM_HOTKEY_WAKE, WPARAM(0), LPARAM(0));
         }
-        if let Some(handle) = self.join.lock().unwrap().take() {
+        if let Some(handle) = self.join.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
     }
@@ -347,7 +356,7 @@ fn hotkey_pump(ops: Arc<Mutex<VecDeque<HotkeyOp>>>, thread_id: Arc<AtomicU32>, r
                 }
                 WM_HOTKEY_WAKE => {
                     loop {
-                        let op = ops.lock().unwrap().pop_front();
+                        let op = ops.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
                         let Some(op) = op else { break };
                         match op {
                             HotkeyOp::Register {
@@ -486,10 +495,28 @@ impl RecordedInput {
 /// - The C# hook always returns `CallNextHookEx` — recording never
 ///   suppresses events.
 pub struct InputHook {
+    /// Ownership tag for [`RECORDER_TX`] — see [`RecorderSlot`].
+    id: u64,
     dispatcher_quit: Option<Sender<()>>,
     pump_thread_id: u32,
     join: Option<JoinHandle<()>>,
     dispatcher: Option<JoinHandle<()>>,
+}
+
+/// Internal channel payload. `Event` carries the proc-side tick
+/// (`GetTickCount64` — same clock domain as `PlatformHost::tick_count`)
+/// so `Recorder` DELAYs measure event-to-event time like the C#
+/// synchronous hook callbacks, not channel-drain time. `Flush` is a
+/// FIFO barrier used by [`InputHook::flush`] for the
+/// drain-before-trim ordering (see `Inner::record_pause_toggle`).
+enum TapMsg {
+    Event {
+        ev: RecordedInput,
+        time_ms: i64,
+    },
+    /// Replies once every `Event` ahead of it in the FIFO has been
+    /// delivered to `on_event`.
+    Flush(Sender<()>),
 }
 
 /// Single global slot for the event channel: hook procs are plain
@@ -501,7 +528,28 @@ pub struct InputHook {
 /// the xplat checks `_recording && !_paused` inside the proc, the
 /// original uninstalls the hooks on pause. It stays a cheap atomic load
 /// because the proc runs on the WH_KEYBOARD_LL/WH_MOUSE_LL callback.
-static RECORDER_TX: Mutex<Option<(Sender<RecordedInput>, Arc<AtomicBool>)>> = Mutex::new(None);
+///
+/// `owner` is a per-`InputHook::start` id: clears only remove the slot
+/// while that hook still owns it, so a stale pump exit or `Drop` can't
+/// disconnect a NEWER session's channel (the C# has a single
+/// `WinInputHook`; a second `start` while one is live is rejected
+/// instead of silently overwriting the slot).
+struct RecorderSlot {
+    owner: u64,
+    tx: Sender<TapMsg>,
+    gate: Arc<AtomicBool>,
+}
+
+static RECORDER_TX: Mutex<Option<RecorderSlot>> = Mutex::new(None);
+static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Clear the recorder slot iff `owner` still holds it.
+fn clear_recorder_slot(owner: u64) {
+    let mut slot = RECORDER_TX.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|s| s.owner == owner) {
+        *slot = None;
+    }
+}
 
 impl InputHook {
     /// Install both LL hooks. `on_event` is invoked on the dispatcher thread
@@ -509,12 +557,39 @@ impl InputHook {
     /// `accepting` is the recorder's hook-time gate flag (see
     /// [`Recorder::accepting_flag`](crate::recording::Recorder::accepting_flag)):
     /// while it reads false the procs still call `CallNextHookEx` but do
-    /// not enqueue. Returns `Err` if either hook fails to install.
+    /// not enqueue. Returns `Err` if either hook fails to install or
+    /// another recorder hook is already live (the C# single
+    /// `WinInputHook` equivalent — a second session must not hijack the
+    /// first's channel).
     pub fn start(
-        on_event: impl FnMut(RecordedInput) + Send + 'static,
+        mut on_event: impl FnMut(RecordedInput) + Send + 'static,
         accepting: Arc<AtomicBool>,
     ) -> std::io::Result<Self> {
-        let (events_tx, events_rx) = std::sync::mpsc::channel::<RecordedInput>();
+        // Untimed feed (engine `WinInputRecorder`): the proc-side tick
+        // is dropped, so its `Recorder` keeps sampling `host.tick_count()`
+        // at dispatch — the pre-existing approximation.
+        Self::start_inner(move |ev, _time_ms| on_event(ev), accepting)
+    }
+
+    /// Like [`InputHook::start`] but the callback also receives the
+    /// proc-side event tick (`GetTickCount64` domain — the same clock
+    /// `PlatformHost::tick_count` uses). The UI record tap uses this so
+    /// `Recorder` DELAYs measure event-to-event time like the C#
+    /// synchronous hook callbacks (`SysHook_*` runs inside the hook
+    /// proc), not channel-drain time.
+    pub fn start_stamped(
+        on_event: impl FnMut(RecordedInput, i64) + Send + 'static,
+        accepting: Arc<AtomicBool>,
+    ) -> std::io::Result<Self> {
+        Self::start_inner(on_event, accepting)
+    }
+
+    fn start_inner(
+        on_event: impl FnMut(RecordedInput, i64) + Send + 'static,
+        accepting: Arc<AtomicBool>,
+    ) -> std::io::Result<Self> {
+        let hook_id = NEXT_HOOK_ID.fetch_add(1, Ordering::Relaxed);
+        let (events_tx, events_rx) = std::sync::mpsc::channel::<TapMsg>();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
         let (dispatcher_quit_tx, dispatcher_quit_rx) = channel::<()>();
         // Shared so the start-timeout path can PostThreadMessageW(WM_QUIT)
@@ -528,9 +603,23 @@ impl InputHook {
                 let tid = unsafe { GetCurrentThreadId() };
                 pump_tid_for_thread.store(tid, Ordering::Release);
                 // Publish the event channel BEFORE installing the hooks so no
-                // early event can be lost.
-                *RECORDER_TX.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((events_tx, accepting));
+                // early event can be lost — but only into an EMPTY slot: a
+                // second recorder while one is live would hijack the first
+                // hook's events (its procs read the same slot), which the
+                // C#'s single `WinInputHook` made impossible.
+                {
+                    let mut slot = RECORDER_TX.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_some() {
+                        drop(slot);
+                        let _ = ready_tx.send(Err("input recorder already active".into()));
+                        return;
+                    }
+                    *slot = Some(RecorderSlot {
+                        owner: hook_id,
+                        tx: events_tx,
+                        gate: accepting,
+                    });
+                }
                 // SAFETY: LL hooks with hMod NULL install for the calling
                 // thread; the procs are 'static fns.
                 let kbd =
@@ -540,7 +629,11 @@ impl InputHook {
                 match (kbd, mouse) {
                     (Ok(k), Ok(m)) => {
                         let _ = ready_tx.send(Ok(tid));
-                        hook_pump_loop(k, m);
+                        // `catch_unwind` so a panic inside the pump can't
+                        // skip the owner-tagged slot clear below.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            hook_pump_loop(k, m);
+                        }));
                     }
                     (k, m) => {
                         if let Ok(h) = k {
@@ -551,10 +644,13 @@ impl InputHook {
                             // SAFETY: see above.
                             let _ = unsafe { UnhookWindowsHookEx(h) };
                         }
-                        *RECORDER_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        clear_recorder_slot(hook_id);
                         let _ = ready_tx.send(Err("SetWindowsHookEx failed".into()));
                     }
                 }
+                // Normal exit also lands here via `hook_pump_loop`
+                // returning — owner-tagged, idempotent.
+                clear_recorder_slot(hook_id);
             })?;
 
         let tid = match ready_rx.recv_timeout(Duration::from_secs(3)) {
@@ -586,7 +682,7 @@ impl InputHook {
                         let _ = PostThreadMessageW(ptid, WM_QUIT, WPARAM(0), LPARAM(0));
                     }
                 }
-                *RECORDER_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                clear_recorder_slot(hook_id);
                 // `pump` is dropped here → detached; the WM_QUIT above lets
                 // it exit on its own. Residual: a pump wedged inside
                 // SetWindowsHookEx before reaching its message loop leaks
@@ -602,58 +698,151 @@ impl InputHook {
         // Dispatcher thread: forwards channel events to the user callback.
         // mpsc has no select!, so poll the receiver with a short timeout and
         // check the quit channel in between.
-        let dispatcher = std::thread::Builder::new()
-            .name("WinInputDispatch".into())
-            .spawn(move || {
-                let mut on_event = on_event;
-                loop {
-                    // Check quit EVERY iteration: a sustained event flood
-                    // keeps `recv_timeout` returning Ok, so a quit checked
-                    // only on timeout could starve `Drop`'s join forever.
-                    if dispatcher_quit_rx.try_recv().is_ok() {
-                        return;
-                    }
-                    match events_rx.recv_timeout(Duration::from_millis(50)) {
-                        Ok(ev) => {
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                on_event(ev)
-                            }));
+        //
+        // Quit does NOT drop the backlog: `Drop` joins the pump first
+        // (unhook + slot clear), so by the time `draining` starts no new
+        // event can be enqueued and every queued `Event` predates the
+        // stop mark — delivering them reproduces the C# ordering where
+        // the LL-hook callback already recorded the stop-triggering
+        // input before `RemoveLast*` trims it.
+        let dispatcher =
+            std::thread::Builder::new()
+                .name("WinInputDispatch".into())
+                .spawn(move || {
+                    let mut on_event = on_event;
+                    let mut draining = false;
+                    // While draining, `Empty` should be unreachable (all
+                    // senders are gone once the slot clears) — tolerate a
+                    // bounded number of polls anyway so a pathological live
+                    // sender can't spin the thread forever.
+                    let mut empty_polls = 0u32;
+                    loop {
+                        // Check quit EVERY iteration: a sustained event flood
+                        // keeps `recv_timeout` returning Ok, so a quit checked
+                        // only on timeout could starve `Drop`'s join forever.
+                        if !draining && dispatcher_quit_rx.try_recv().is_ok() {
+                            draining = true;
                         }
-                        Err(_) => {}
+                        if draining {
+                            match events_rx.try_recv() {
+                                Ok(TapMsg::Event { ev, time_ms }) => {
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || on_event(ev, time_ms),
+                                    ));
+                                }
+                                // A `Flush` barrier queued before quit still
+                                // gets its reply — its caller is mid-trim.
+                                Ok(TapMsg::Flush(reply)) => {
+                                    let _ = reply.send(());
+                                }
+                                Err(TryRecvError::Empty) => {
+                                    empty_polls += 1;
+                                    if empty_polls > 500 {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
+                                Err(TryRecvError::Disconnected) => return,
+                            }
+                        } else {
+                            match events_rx.recv_timeout(Duration::from_millis(50)) {
+                                Ok(TapMsg::Event { ev, time_ms }) => {
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || on_event(ev, time_ms),
+                                    ));
+                                }
+                                Ok(TapMsg::Flush(reply)) => {
+                                    // FIFO: every Event ahead of the marker
+                                    // was already delivered above.
+                                    let _ = reply.send(());
+                                }
+                                Err(RecvTimeoutError::Timeout) => {}
+                                // All senders gone (slot cleared by pump exit
+                                // or a newer hook's publish) — the hook is
+                                // dead; no reason to idle until `Drop`.
+                                Err(RecvTimeoutError::Disconnected) => return,
+                            }
+                        }
                     }
-                }
-            })?;
+                })?;
 
         Ok(Self {
+            id: hook_id,
             dispatcher_quit: Some(dispatcher_quit_tx),
             pump_thread_id: tid,
             join: Some(pump),
             dispatcher: Some(dispatcher),
         })
     }
+
+    /// Drain barrier: returns once the dispatcher has delivered every
+    /// event enqueued before this call. Call AFTER closing the
+    /// recorder's `accepting` gate — hook procs hold the slot lock
+    /// across gate-check + send, so acquiring it here guarantees every
+    /// accepted event is already in the channel; the `Flush` marker
+    /// then lands behind them in FIFO order. Together with the
+    /// trusted hook-feed path in `Recorder` this reproduces the C#
+    /// ordering where LL-hook callbacks record synchronously on the
+    /// hook thread — by the time the pause/stop handler runs, the
+    /// triggering event is already the tail of the command list and
+    /// `RemoveLastKeyEvent`/`RemoveLastMouseClicks` trim IT.
+    ///
+    /// Best-effort: returns early when the slot is gone (hook already
+    /// stopped/replaced) or the dispatcher doesn't answer within the
+    /// timeout (a dead dispatcher means teardown is already underway).
+    pub fn flush(&self) {
+        // Quiesce in-flight procs and fetch the channel in one slot
+        // lock: procs hold it across gate-check + send, so once we hold
+        // it every event accepted before the gate closed is queued.
+        // (Caller MUST have closed `accepting` first — see docs.)
+        let tx = {
+            let slot = RECORDER_TX.lock().unwrap_or_else(|e| e.into_inner());
+            slot.as_ref()
+                .filter(|s| s.owner == self.id)
+                .map(|s| s.tx.clone())
+        };
+        let Some(tx) = tx else { return };
+        let (reply_tx, reply_rx) = channel::<()>();
+        if tx.send(TapMsg::Flush(reply_tx)).is_err() {
+            return;
+        }
+        // Generous bound: the dispatcher delivers the whole backlog
+        // first; deliveries are mutex+vec pushes (~µs each) so even a
+        // large queue answers in ms. A silent dispatcher (dead thread)
+        // must not stall the hotkey path.
+        let _ = reply_rx.recv_timeout(Duration::from_secs(2));
+    }
 }
 
 impl Drop for InputHook {
     fn drop(&mut self) {
         // Posting WM_QUIT ends the pump's GetMessage loop, which then
-        // unhooks both hooks and clears RECORDER_TX.
+        // unhooks both hooks. Join the pump FIRST: `WinInputHook.Stop`
+        // -> `UninstallHooks` ordering means no hook proc can enqueue
+        // after this point, and the pump's exit clears RECORDER_TX —
+        // dropping the channel's last sender so the dispatcher's drain
+        // below terminates instead of dropping the backlog (C# records
+        // synchronously on the hook thread, so every event the hooks
+        // saw before unhooking is already "recorded" — the trim that
+        // follows must see it as the command-list tail).
         if self.pump_thread_id != 0 {
             // SAFETY: valid thread id of our pump thread.
             unsafe {
                 let _ = PostThreadMessageW(self.pump_thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
             }
         }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        // Safety net if the pump died abnormally — owner-tagged so a
+        // newer hook's slot survives.
+        clear_recorder_slot(self.id);
         if let Some(tx) = self.dispatcher_quit.take() {
             let _ = tx.send(());
         }
         if let Some(d) = self.dispatcher.take() {
             let _ = d.join();
         }
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
-        // Safety net if the pump died abnormally.
-        *RECORDER_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -674,7 +863,9 @@ fn hook_pump_loop(kbd: HHOOK, mouse: HHOOK) {
         let _ = UnhookWindowsHookEx(kbd);
         let _ = UnhookWindowsHookEx(mouse);
     }
-    *RECORDER_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // The slot clear moved to the pump-thread closure so it is
+    // owner-tagged (`clear_recorder_slot`) and runs even if this loop
+    // exits abnormally.
 }
 
 unsafe extern "system" fn kbd_hook_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
@@ -695,15 +886,21 @@ unsafe extern "system" fn kbd_hook_proc(n_code: i32, w_param: WPARAM, l_param: L
             up: flags & pure::LLKHF_UP != 0,
             sys: matches!(w_param.0 as u32, WM_SYSKEYDOWN | WM_SYSKEYUP),
         };
-        if let Some((tx, gate)) = RECORDER_TX
+        // Proc-side event tick — `GetTickCount64`, the same clock domain
+        // as `PlatformHost::tick_count`, so `Recorder::add_delay` can
+        // measure event-to-event time like the C# synchronous callback.
+        let time_ms = super::tick_count();
+        if let Some(slot) = RECORDER_TX
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
             // Hook-time gate (xplat `_recording && !_paused` inside the
             // proc): paused/stopped input is dropped here, never enqueued.
-            if gate.load(Ordering::Acquire) {
-                let _ = tx.send(ev);
+            // The slot lock is held across gate-check + send — `flush`
+            // relies on that to quiesce in-flight procs.
+            if slot.gate.load(Ordering::Acquire) {
+                let _ = slot.tx.send(TapMsg::Event { ev, time_ms });
             }
         }
     }
@@ -727,13 +924,15 @@ unsafe extern "system" fn mouse_hook_proc(
             y: s.pt.y,
             mouse_data: s.mouseData,
         };
-        if let Some((tx, gate)) = RECORDER_TX
+        // Same proc-side tick as the keyboard proc — see above.
+        let time_ms = super::tick_count();
+        if let Some(slot) = RECORDER_TX
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            if gate.load(Ordering::Acquire) {
-                let _ = tx.send(ev);
+            if slot.gate.load(Ordering::Acquire) {
+                let _ = slot.tx.send(TapMsg::Event { ev, time_ms });
             }
         }
     }
@@ -786,7 +985,9 @@ pub fn watch_any_input(on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn Inpu
                 }
                 last_pos = pos;
                 if hit {
-                    on_input();
+                    // A panicking callback must not silently kill the
+                    // poll thread — same guard as the hook dispatcher.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_input()));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(25));

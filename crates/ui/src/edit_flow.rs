@@ -1339,12 +1339,17 @@ impl AppState {
 
     /// InsertCommand OK path: select the new row and log `AddCommands`.
     fn finish_insert(&mut self, at: usize, command: &SharedCommand) {
-        let index = self
-            .index_of_command(command)
-            .unwrap_or(at.min(self.collection.len().saturating_sub(1)));
-        self.selection = vec![index];
-        self.selection_anchor = Some(index);
-        self.current = Some(index);
+        // C# `MainForm.cs:735-741` selects the row ONLY when
+        // `IndexOf(final) >= 0` — a command that already left the
+        // collection (record merge, file load while the modeless
+        // dialog was open) leaves the selection untouched. The
+        // `AddCommands` undo entry is still logged unconditionally at
+        // the insert index (MainForm.cs:730).
+        if let Some(index) = self.index_of_command(command) {
+            self.selection = vec![index];
+            self.selection_anchor = Some(index);
+            self.current = Some(index);
+        }
         self.dirty = true;
         // C# logs `macroCommand.ToString()` — the (possibly dialog-edited)
         // inserted command itself. `PendingDialog::Insert.command` is the
@@ -1353,7 +1358,7 @@ impl AppState {
         // serializing it is correct even if the row already left the
         // collection (record-Replace, file load).
         let payload = Self::serialize_commands(std::slice::from_ref(command));
-        self.undo.log(UndoActionKind::AddCommands, index, payload);
+        self.undo.log(UndoActionKind::AddCommands, at, payload);
     }
 
     /// Edit dispatch — `command-activate` (Enter/double-click) and
@@ -1609,6 +1614,12 @@ impl AppState {
     /// `DeleteSelected` — logs `DeleteCommands` (unless `skip_undo`),
     /// removes the rows descending, marks dirty, clears the list view.
     pub fn delete_selected(&mut self, skip_undo: bool) {
+        // Reachable via the Delete key (`command-delete-request`), which
+        // bypasses menu dispatch — same owner-disabled guard as
+        // `menu_action` (C# `ShowDialog`).
+        if self.pending_dialog.is_some() {
+            return;
+        }
         if self.selection.is_empty() {
             return;
         }
@@ -1697,6 +1708,11 @@ impl AppState {
     /// - Does NOT set `_dirty` and is NOT undoable (the C# bypasses both).
     /// - Afterwards the moved rows stay selected, first one focused.
     pub fn reorder_drag(&mut self, row: i32, after: bool) {
+        // Drag-drop bypasses menu dispatch — same owner-disabled guard
+        // as `menu_action` (C# `ShowDialog`).
+        if self.pending_dialog.is_some() {
+            return;
+        }
         if self.selection.is_empty() {
             return;
         }
@@ -1913,6 +1929,11 @@ impl AppState {
     /// document is NOT marked dirty (closing afterwards skips the
     /// "Changes are not saved!" prompt — verbatim quirk).
     pub fn bulk_set_delays(&mut self, mode: DelayResetMode, value: i32) {
+        // The apply callback bypasses menu dispatch (the prompt opened
+        // earlier) — same owner-disabled guard as `menu_action`.
+        if self.pending_dialog.is_some() {
+            return;
+        }
         let sel = self.selection.clone();
         for i in sel {
             let Some(cmd) = self.collection.get(i).cloned() else {
@@ -1939,6 +1960,10 @@ impl AppState {
     /// are skipped inside `shift_coordinates`). Same C# quirk as
     /// [`Self::bulk_set_delays`]: no `WasChanged`, selection retained.
     pub fn bulk_shift_coords(&mut self, is_x: bool, delta: i32) {
+        // Same owner-disabled guard as `bulk_set_delays`.
+        if self.pending_dialog.is_some() {
+            return;
+        }
         let sel = self.selection.clone();
         for i in sel {
             let Some(cmd) = self.collection.get(i).cloned() else {
@@ -1993,6 +2018,13 @@ impl AppState {
     /// (Unix absolute paths are exempt — they contain no `:` either but
     /// are already absolute).
     pub fn open_file(&mut self, path: &str) -> FileOutcome {
+        // The file-watch "Reload?" and second-instance `ShowMe` paths
+        // call this directly, bypassing menu dispatch — same
+        // owner-disabled guard as `menu_action`/`import_file` (a reload
+        // would also orphan the pending dialog's row references).
+        if self.pending_dialog.is_some() {
+            return FileOutcome::NotFound;
+        }
         self.load_file(path, false)
     }
 
@@ -2132,12 +2164,18 @@ impl AppState {
     /// see [`AppState::save_as_file`] for the SaveAs tail.
     pub fn save_file(&mut self, path: &str) -> io::Result<()> {
         // C# `StreamWriter.WriteLine` emits `Environment.NewLine` — CRLF
-        // on Windows, LF on macOS/Linux. Command `to_line()` text never
-        // contains a raw '\n' (all embedded newlines are
-        // `{#crlf#}`-escaped), so the byte replace is exact.
+        // on Windows, LF on macOS/Linux — as the per-command TERMINATOR
+        // only: a `'\n'` embedded inside a `to_line()` payload (raw
+        // unescaped fields) must stay LF, so no global replace.
         // `File.CreateText` is UTF-8 without BOM — `fs::write` too.
         let newline = if cfg!(windows) { "\r\n" } else { "\n" };
-        let text = self.collection.to_lines().replace('\n', newline);
+        let mut text = String::new();
+        for cmd in self.collection.commands() {
+            if let Ok(c) = cmd.lock() {
+                text.push_str(&c.to_line());
+                text.push_str(newline);
+            }
+        }
         // C# `SaveAS` calls `InitFileSystemWatcher` BEFORE `SaveFile`
         // (MainForm.cs:1257-1258), and `SaveFile` wraps the write in
         // `EnableRaisingEvents = false` (MainForm.cs:1233-1242) — arm
@@ -2209,8 +2247,11 @@ impl AppState {
         meta: bool,
     ) -> Option<&'static str> {
         let vk = crate::hotkey::vk_for_text(text);
-        // Unmapped keys and modifier-only presses can't be ShortcutKeys.
-        if vk < 0 || (91..=92).contains(&vk) || (160..=165).contains(&vk) {
+        // Unmapped keys and modifier-only presses can't be ShortcutKeys
+        // — generic (16/17/18) and side-specific (160-165) modifier VKs
+        // plus the Win keys are all excluded.
+        if vk < 0 || (16..=18).contains(&vk) || (91..=92).contains(&vk) || (160..=165).contains(&vk)
+        {
             return None;
         }
         // Slint modifiers -> HotkeyModifiers flags (Alt=1 Ctrl=2 Shift=4 Win=8).
@@ -2438,11 +2479,13 @@ impl AppState {
             self.collection.clear();
             self.dirty = true;
         }
-        // Recording mutates the collection under any open modeless edit
-        // dialog — drop the pending state so its OK/Cancel can't touch
-        // rows of the new document (C# modal made this unreachable
-        // through the UI; global hotkeys could still fire there too).
-        self.pending_dialog = None;
+        // Recording does NOT clear `pending_dialog`: insert/edit
+        // dialogs do not suspend the global hotkeys in the C#, so the
+        // record hotkey CAN fire while one is open — the merge then
+        // runs under the pending dialog and its OK/Cancel still
+        // resolves the (possibly absent) `SharedCommand` via
+        // `index_of_command`. Dropping the pending state here would
+        // orphan the still-open Slint dialog.
         self.pending_record_mode = Some(mode);
         MenuOutcome::Record(mode)
     }
@@ -2490,7 +2533,11 @@ impl AppState {
         self.undo
             .log(UndoActionKind::AddCommands, outcome.undo_index, payload);
         self.dirty = true;
-        self.pending_dialog = None;
+        // `pending_dialog` intentionally survives the merge — see
+        // `begin_record_confirmed`: the record hotkey can fire while an
+        // edit/insert dialog is open and the dialog's OK/Cancel must
+        // still run (`finish_insert`/`cancel_dialog` resolve the
+        // possibly-absent command via `index_of_command`).
         let sel_mode = if effective_replace {
             RecordMergeMode::Replace
         } else {
@@ -2543,7 +2590,8 @@ impl AppState {
         self.undo
             .log(UndoActionKind::AddCommands, undo_index, undo_payload);
         self.dirty = true;
-        self.pending_dialog = None;
+        // `pending_dialog` intentionally survives — see
+        // `begin_record_confirmed`.
         self.pending_record_mode = None;
         // `BulkAddCommands` keeps existing `ListViewItem`s — only
         // Replace wipes selection; InsertAtCursor shifts indices at or
@@ -2570,6 +2618,15 @@ impl AppState {
     /// by [`MenuOutcome::ConfirmDiscard`]; re-dispatch with
     /// [`AppState::menu_action_confirmed`] after the user confirms.
     pub fn menu_action(&mut self, action: &str) -> MenuOutcome {
+        // C# `ShowDialog` disables the owner window — while an
+        // edit/insert dialog is pending NO main-window action may run
+        // (the Slint dialogs are modeless, so guard here; this must
+        // precede the dirty gate so no "Changes are not saved!" prompt
+        // can preempt the block). Global hotkeys are unaffected — they
+        // live in record_play.rs, not this dispatch.
+        if self.pending_dialog.is_some() {
+            return MenuOutcome::Unhandled;
+        }
         if self.dirty && requires_discard_confirm(action) {
             return MenuOutcome::ConfirmDiscard(action.to_string());
         }
@@ -2584,6 +2641,10 @@ impl AppState {
 
     /// `toolbar-action` — "record"/"play"/"settings" buttons.
     pub fn toolbar_action(&mut self, action: &str) -> MenuOutcome {
+        // Same owner-disabled guard as `menu_action` (C# `ShowDialog`).
+        if self.pending_dialog.is_some() {
+            return MenuOutcome::Unhandled;
+        }
         match action {
             "record" => self.begin_record(RecordMergeMode::Replace),
             "play" => self.play_all(),
@@ -2595,6 +2656,10 @@ impl AppState {
     /// `toolbar-menu-action` — caret dropdown ids (`record.*`/`play.*`),
     /// sharing the Actions-menu handlers.
     pub fn toolbar_menu_action(&mut self, action: &str) -> MenuOutcome {
+        // Same owner-disabled guard as `menu_action` (C# `ShowDialog`).
+        if self.pending_dialog.is_some() {
+            return MenuOutcome::Unhandled;
+        }
         match action {
             "record.at-cursor" => self.begin_record_at_cursor(),
             "record.append" => self.begin_record(RecordMergeMode::Append),
@@ -2619,6 +2684,14 @@ impl AppState {
     }
 
     fn dispatch(&mut self, action: &str) -> MenuOutcome {
+        // Central modality guard — `menu_action_confirmed` (post
+        // ConfirmDiscard) and the context-menu `edit.*` ids funnel here
+        // without passing `menu_action`'s own check. C# `ShowDialog`
+        // disables the owner, so every menu/context-menu action is a
+        // no-op while an edit/insert dialog is pending.
+        if self.pending_dialog.is_some() {
+            return MenuOutcome::Unhandled;
+        }
         // `file.open-recent:<path>` carries its payload in the id.
         if let Some(path) = action.strip_prefix("file.open-recent:") {
             return match self.open_file(path) {

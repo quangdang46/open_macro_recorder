@@ -391,6 +391,13 @@ pub(crate) struct Inner {
     /// C# `StatusBarText` (initial "Ready").
     status: Mutex<String>,
     ui_requests: Mutex<Vec<UiRequest>>,
+    /// Serializes the record-start critical section — C# is
+    /// single-UI-thread so `is_recording()`-check-then-store could
+    /// never race; two concurrent hotkey-thread calls here could both
+    /// pass the check and start two sessions. Held from BEFORE the
+    /// `is_recording` check through `begin_recording`'s store, released
+    /// on every exit (RAII guard).
+    record_lifecycle: Mutex<()>,
     /// Replace-mode overwrite confirmation in flight
     /// (`(mode, at_index)` like `_recordMode`/`_pendingRecordAt`).
     pending_record_confirm: Mutex<Option<(RecordMergeMode, Option<usize>)>>,
@@ -432,6 +439,11 @@ pub(crate) struct Inner {
     /// window re-show) is deferred to `FormClosed`, i.e. the strip's
     /// Close button. Cleared by `start_playback`/`finish_playback`.
     pending_playback_finish: AtomicBool,
+    /// Single-shot latch for the deferred finish tail: set by whichever
+    /// of `playback_finished` (immediate path) / `run_pending_playback_finish`
+    /// runs `finish_playback` first, so a strip close racing the worker's
+    /// `Finished` event can't run the tail twice. Reset by `start_playback`.
+    playback_tail_done: AtomicBool,
     last_record_merge: Mutex<Option<RecordMergeInfo>>,
     last_playback_result: Mutex<Option<PlaybackResult>>,
     /// Bumped on every `start_playback`; the Finished event handler
@@ -698,27 +710,9 @@ impl Inner {
     /// `Recorder::on_key_event` with the live settings/host snapshot.
     /// Called by [`RecorderApp::record_key_event`] and the platform taps.
     pub(crate) fn record_key_event(&self, vk: i32, event: KeyboardEventType) {
-        self.record_key_event_inner(vk, event, false);
-    }
-
-    /// `Recorder::on_sys_key_event` — WM_SYSKEY* path; see
-    /// [`RecorderApp::record_key_event`]. Only the Windows tap feed calls
-    /// this; other platforms never see SYSKEY messages.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn record_sys_key_event(&self, vk: i32, event: KeyboardEventType) {
-        self.record_key_event_inner(vk, event, true);
-    }
-
-    fn record_key_event_inner(&self, vk: i32, event: KeyboardEventType, is_sys: bool) {
         let settings = self.settings();
         let host = self.host.clone();
-        let _ = self.with_recorder(|rec| {
-            if is_sys {
-                rec.on_sys_key_event(vk, event, &*host, &settings)
-            } else {
-                rec.on_key_event(vk, event, &*host, &settings)
-            }
-        });
+        let _ = self.with_recorder(|rec| rec.on_key_event(vk, event, &*host, &settings));
     }
 
     /// macOS tap feed — `Recorder::on_key_event_macos` (the C#
@@ -749,6 +743,63 @@ impl Inner {
         let settings = self.settings();
         let host = self.host.clone();
         let _ = self.with_recorder(|rec| rec.on_mouse_wheel(x, y, scroll, &*host, &settings));
+    }
+
+    // ---- hook-channel feeds (Windows LL hooks) ----
+    //
+    // These route through the `Recorder::on_*_at` variants: `event_ms`
+    // is the hook proc's own tick (event time, not drain time) and the
+    // event bypasses the dispatch-time `accepts_events` gate — the
+    // proc-side `accepting` flag already filtered at enqueue time, so
+    // an enqueued event always predates the pause/stop mark (C# hook
+    // callbacks record synchronously on the hook thread). Kept
+    // callable on every OS so tests can exercise the ordering without
+    // real hooks.
+
+    /// `Recorder::on_key_event_at`/`on_sys_key_event_at` — see above.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn record_key_event_hook(
+        &self,
+        vk: i32,
+        event: KeyboardEventType,
+        is_sys: bool,
+        event_ms: i64,
+    ) {
+        let settings = self.settings();
+        let host = self.host.clone();
+        let _ = self.with_recorder(|rec| {
+            if is_sys {
+                rec.on_sys_key_event_at(vk, event, event_ms, &*host, &settings)
+            } else {
+                rec.on_key_event_at(vk, event, event_ms, &*host, &settings)
+            }
+        });
+    }
+
+    /// `Recorder::on_mouse_move_at` — see above.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn record_mouse_move_hook(&self, x: i32, y: i32, event_ms: i64) {
+        let settings = self.settings();
+        let host = self.host.clone();
+        let _ = self.with_recorder(|rec| rec.on_mouse_move_at(x, y, event_ms, &*host, &settings));
+    }
+
+    /// `Recorder::on_mouse_button_at` — see above.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn record_mouse_button_hook(&self, x: i32, y: i32, code: MouseEventCodes, event_ms: i64) {
+        let settings = self.settings();
+        let host = self.host.clone();
+        let _ = self
+            .with_recorder(|rec| rec.on_mouse_button_at(x, y, code, event_ms, &*host, &settings));
+    }
+
+    /// `Recorder::on_mouse_wheel_at` — see above.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn record_mouse_wheel_hook(&self, x: i32, y: i32, scroll: WheelScroll, event_ms: i64) {
+        let settings = self.settings();
+        let host = self.host.clone();
+        let _ = self
+            .with_recorder(|rec| rec.on_mouse_wheel_at(x, y, scroll, event_ms, &*host, &settings));
     }
 
     /// macOS tap drain entry point — maps one [`RecordedInputEvent`] onto
@@ -827,9 +878,11 @@ impl Inner {
     /// Windows tap drain entry point — the same `RecordedInput` →
     /// `Recorder::on_*` translation as `WinInputRecorder::dispatch_event`,
     /// but feeding this session's `Recorder` instead of the backend's own.
-    /// Runs on the hook dispatcher thread.
+    /// Runs on the hook dispatcher thread. `event_ms` is the hook proc's
+    /// own tick — DELAYs measure event-to-event time like the C#
+    /// synchronous hook callbacks, not drain time.
     #[cfg(windows)]
-    pub(crate) fn feed_windows_input(&self, ev: RecordedInput) {
+    pub(crate) fn feed_windows_input(&self, ev: RecordedInput, event_ms: i64) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
             WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
@@ -842,30 +895,39 @@ impl Inner {
                 } else {
                     KeyboardEventType::KeyDown
                 };
-                if sys {
-                    self.record_sys_key_event(vk as i32, ty);
-                } else {
-                    self.record_key_event(vk as i32, ty);
-                }
+                self.record_key_event_hook(vk as i32, ty, sys, event_ms);
             }
             RecordedInput::Mouse {
                 msg,
                 x,
                 y,
                 mouse_data,
+                ..
             } => match msg {
-                WM_MOUSEMOVE => self.record_mouse_move(x, y),
-                WM_LBUTTONDOWN => self.record_mouse_button(x, y, MouseEventCodes::LeftButtonDown),
-                WM_LBUTTONUP => self.record_mouse_button(x, y, MouseEventCodes::LeftButtonUp),
-                WM_RBUTTONDOWN => self.record_mouse_button(x, y, MouseEventCodes::RightButtonDown),
-                WM_RBUTTONUP => self.record_mouse_button(x, y, MouseEventCodes::RightButtonUp),
-                WM_MBUTTONDOWN => self.record_mouse_button(x, y, MouseEventCodes::MiddleButtonDown),
-                WM_MBUTTONUP => self.record_mouse_button(x, y, MouseEventCodes::MiddleButtonUp),
+                WM_MOUSEMOVE => self.record_mouse_move_hook(x, y, event_ms),
+                WM_LBUTTONDOWN => {
+                    self.record_mouse_button_hook(x, y, MouseEventCodes::LeftButtonDown, event_ms)
+                }
+                WM_LBUTTONUP => {
+                    self.record_mouse_button_hook(x, y, MouseEventCodes::LeftButtonUp, event_ms)
+                }
+                WM_RBUTTONDOWN => {
+                    self.record_mouse_button_hook(x, y, MouseEventCodes::RightButtonDown, event_ms)
+                }
+                WM_RBUTTONUP => {
+                    self.record_mouse_button_hook(x, y, MouseEventCodes::RightButtonUp, event_ms)
+                }
+                WM_MBUTTONDOWN => {
+                    self.record_mouse_button_hook(x, y, MouseEventCodes::MiddleButtonDown, event_ms)
+                }
+                WM_MBUTTONUP => {
+                    self.record_mouse_button_hook(x, y, MouseEventCodes::MiddleButtonUp, event_ms)
+                }
                 WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                     // Signed high word of mouseData — `(short)(mouseData >> 16)`.
                     // C# records the command even when the delta is zero.
                     let raw = (mouse_data >> 16) as u16 as i16 as i32;
-                    self.record_mouse_wheel(
+                    self.record_mouse_wheel_hook(
                         x,
                         y,
                         WheelScroll {
@@ -878,13 +940,35 @@ impl Inner {
                             units_per_notch: WINDOWS_WHEEL_DELTA,
                             use_current_position: false,
                         },
+                        event_ms,
                     );
                 }
                 // C# records every message verbatim, unknown ids included.
-                other => self.record_mouse_button(x, y, MouseEventCodes::Other(other as i32)),
+                other => self.record_mouse_button_hook(
+                    x,
+                    y,
+                    MouseEventCodes::Other(other as i32),
+                    event_ms,
+                ),
             },
         }
     }
+
+    /// Flush the platform input tap so every event accepted before the
+    /// recorder's gate closed has been fed — the drain-before-trim half
+    /// of the C# synchronous-hook ordering (LL-hook callbacks record on
+    /// the hook thread, so the pause/stop hotkey handler already sees
+    /// the triggering event as the command-list tail). No-op where the
+    /// tap delivers synchronously (macOS CGEventTap) or is absent.
+    #[cfg(windows)]
+    fn drain_input_tap(&self) {
+        if let Some(tap) = lock(&self.input_tap).as_ref() {
+            tap.flush();
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn drain_input_tap(&self) {}
 
     fn sync_record_state(&self) {
         let paused = lock(&self.recorder)
@@ -925,8 +1009,21 @@ impl Inner {
         mode: RecordMergeMode,
         at_index: Option<usize>,
     ) -> RecordStartOutcome {
+        // Claim the lifecycle guard BEFORE the `is_recording` check and
+        // hold it through `begin_recording`'s store — C# runs this on a
+        // single UI thread so the check-then-act race was unreachable;
+        // two concurrent hotkey-thread calls here could both pass it.
+        let _lifecycle = lock(&self.record_lifecycle);
         if self.is_recording() {
             return RecordStartOutcome::AlreadyRecording;
+        }
+        // Recording while a playback engine is live would capture the
+        // engine's own injected input — the symmetric gate to
+        // `start_playback`'s `is_recording` check (C# never arms the
+        // record hotkey during playback: `Replay` unregisters ALL
+        // hotkeys, so this is unreachable there).
+        if self.engine().is_some_and(|e| !e.is_stopped()) {
+            return RecordStartOutcome::Failed;
         }
         // `InsertAtCursor` without a cursor index collapses to Replace in
         // `merge_recorded` — normalize up front so `RecordMergeInfo.mode`
@@ -947,10 +1044,24 @@ impl Inner {
             lock(&self.ui_requests).push(UiRequest::ConfirmRecordOverwrite);
             return RecordStartOutcome::AwaitingConfirmation;
         }
-        self.begin_recording(mode, at_index)
+        self.begin_recording_locked(mode, at_index)
     }
 
+    /// Guarded entry for callers outside `record_start_pub`
+    /// (`confirm_record_start`, `finish_playback`'s play-then-record
+    /// chain). `record_start_pub` reaches `begin_recording_locked`
+    /// directly while already holding the guard.
     fn begin_recording(
+        &self,
+        mode: RecordMergeMode,
+        at_index: Option<usize>,
+    ) -> RecordStartOutcome {
+        let _lifecycle = lock(&self.record_lifecycle);
+        self.begin_recording_locked(mode, at_index)
+    }
+
+    /// `begin_recording` with `record_lifecycle` already held.
+    fn begin_recording_locked(
         &self,
         mode: RecordMergeMode,
         at_index: Option<usize>,
@@ -993,17 +1104,6 @@ impl Inner {
         *lock(&self.record_mode) = mode;
         *lock(&self.pending_record_at) = at_index;
         lock(&self.record_state).paused = false;
-
-        // C# `MainForm.Record` runs `listCommands.Items.Clear()` BEFORE
-        // the RecordForm is shown on the Replace path — the grid is
-        // empty for the whole session. The menu/confirm paths already
-        // re-sync the document up front; this covers the hotkey and
-        // no-confirm paths so `Inner.collection` isn't stale mid-record.
-        // End state is identical either way (Replace discards `existing`
-        // in `merge_recorded`).
-        if mode == RecordMergeMode::Replace {
-            self.with_collection_mut(|c| c.clear());
-        }
 
         // Original `RecordForm_Load` order: `UnregisterHotKeys()` (ALL
         // main hotkeys) -> `SystemHook.InstallHooks` ->
@@ -1051,6 +1151,20 @@ impl Inner {
             }
         }
 
+        // C# `MainForm.Record` runs `listCommands.Items.Clear()` BEFORE
+        // the RecordForm is shown on the Replace path — the grid is
+        // empty for the whole session. The menu/confirm paths already
+        // re-sync the document up front; this covers the hotkey and
+        // no-confirm paths so `Inner.collection` isn't stale mid-record.
+        // End state is identical either way (Replace discards `existing`
+        // in `merge_recorded`). This runs AFTER the tap install: a tap
+        // failure must leave the recorder-side collection untouched —
+        // clearing it earlier desynced it from the Slint document,
+        // which still showed the commands until a later sync.
+        if mode == RecordMergeMode::Replace {
+            self.with_collection_mut(|c| c.clear());
+        }
+
         // Original RecordForm_Load: `_hkAbort` registers BEFORE `_hkPause`
         // on RecordKey — a chord collision keeps the ABORT hotkey and
         // drops pause, the inverse of keeping the idle RECORD binding.
@@ -1084,7 +1198,11 @@ impl Inner {
     fn finish_recording_trimmed(&self, trim: StopTrim) {
         // Stop the platform tap FIRST so no more events arrive while the
         // session drains/merges (C# `WinInputHook.Stop` unhooks before the
-        // trim). Joining the tap thread also flushes every in-flight feed.
+        // trim). `InputHook::drop` joins the pump BEFORE signalling the
+        // dispatcher, so the dispatcher drains every event enqueued before
+        // the unhook — the stop-triggering click/key is the command-list
+        // tail the trims below are meant to remove (C# hook callbacks
+        // record synchronously, so it was already recorded there too).
         if let Some(mut tap) = lock(&self.input_tap).take() {
             tap.stop();
         }
@@ -1196,18 +1314,44 @@ impl Inner {
         }
         let settings = self.settings();
         let host = self.host.clone();
+        // Resume arm — no drain needed: the `accepting` gate stayed
+        // closed while paused so nothing new was enqueued.
+        let paused = lock(&self.recorder)
+            .as_ref()
+            .map(|r| r.is_paused())
+            .unwrap_or(false);
+        if paused {
+            let _ = self.with_recorder(|rec| rec.resume(&*host));
+            self.sync_record_state();
+            return;
+        }
+        // Pause arm. C# `_hkPause_Pressed`/`TogglePause` ordering relies
+        // on the hook callback having ALREADY recorded the triggering
+        // event synchronously, so `PauseRecording` + `RemoveLast*` trim
+        // sees it as the command-list tail. The LL-hook channel
+        // decouples hook time from dispatch time, so reproduce the
+        // ordering explicitly:
+        //   1. `pause()` closes the `accepting` gate — no NEW event can
+        //      be enqueued (procs check it under the slot lock).
+        //   2. `drain_input_tap()` flushes every event accepted before
+        //      the gate closed through the trusted hook feed — they
+        //      record even though `paused` is now set.
+        //   3. The trim removes the triggering event(s) off the tail.
+        {
+            let mut slot = lock(&self.recorder);
+            if let Some(rec) = slot.as_mut() {
+                rec.pause();
+            }
+        }
+        self.drain_input_tap();
         let _ = self.with_recorder(|rec| {
-            if rec.is_paused() {
-                rec.resume(&*host);
-            } else if hotkey_path {
+            if hotkey_path {
                 // `_hkPause_Pressed`: PauseRecording FIRST (bPause +
                 // unhook), THEN RemoveLastKeyEvent (RecordForm.cs:294-303).
-                rec.pause();
                 rec.trim_last_key_event(&settings);
             } else {
                 // `RecordForm.TogglePause` (button): PauseRecording,
                 // then RemoveLastMouseClicks.
-                rec.pause();
                 rec.trim_last_mouse_clicks(&*host, &settings);
             }
         });
@@ -1381,6 +1525,7 @@ impl Inner {
         self.close_playback_strip.store(false, Ordering::SeqCst);
         self.playback_strip_dismissed.store(false, Ordering::SeqCst);
         self.pending_playback_finish.store(false, Ordering::SeqCst);
+        self.playback_tail_done.store(false, Ordering::SeqCst);
 
         // Original Replay(): unregisters ALL main hotkeys; the engine
         // registers its own abort/pause inside Start().
@@ -1473,7 +1618,15 @@ impl Inner {
             // hides the window. Without this the strip lingered in
             // "Stopped." state after autoplay finished — observed live.
             self.close_playback_strip.store(true, Ordering::SeqCst);
-            self.finish_playback(engine);
+            // A deferred finish from an earlier run of this engine may
+            // still be pending — this finish's tail supersedes it.
+            self.pending_playback_finish.store(false, Ordering::SeqCst);
+            // `run_pending_playback_finish` may already have run this
+            // stop's tail (strip close raced the worker's `Finished`) —
+            // `playback_tail_done` keeps the tail single-shot.
+            if !self.playback_tail_done.swap(true, Ordering::SeqCst) {
+                self.finish_playback(engine);
+            }
             return;
         }
         // Stopped strip stays open: keep the playback abort/pause hotkeys
@@ -1488,10 +1641,26 @@ impl Inner {
     /// strip is closed — C# `FormClosing` unregisters the playback
     /// hotkeys, then `PlaybackFinished` fires the tail.
     fn run_pending_playback_finish(&self) {
-        if self.pending_playback_finish.swap(false, Ordering::SeqCst) {
-            if let Some(engine) = self.engine() {
-                self.finish_playback(&engine);
-            }
+        // The pending flag belongs to the run that emitted `Finished`.
+        // A strip Play restart (`pause_resume` -> `Shared::start`)
+        // leaves it set while a NEW worker is live — running the tail
+        // then would re-arm main hotkeys and restore settings while
+        // worker #2 still injects input, and worker #2's own `Finished`
+        // would run it AGAIN. Require a stopped engine; a live engine
+        // means the pending is stale — drop it (the new run's own
+        // `Finished` re-arms the deferred tail).
+        let Some(engine) = self.engine() else {
+            self.pending_playback_finish.store(false, Ordering::SeqCst);
+            return;
+        };
+        if !engine.is_stopped() {
+            self.pending_playback_finish.store(false, Ordering::SeqCst);
+            return;
+        }
+        if self.pending_playback_finish.swap(false, Ordering::SeqCst)
+            && !self.playback_tail_done.swap(true, Ordering::SeqCst)
+        {
+            self.finish_playback(&engine);
         }
     }
 
@@ -1499,6 +1668,9 @@ impl Inner {
     /// hotkey restore, `NumberOfPlaybacks` restore, play-then-record chain,
     /// window re-show and the last-played snapshot.
     fn finish_playback(&self, engine: &PlaybackEngine) {
+        // Both callers single-shot via `playback_tail_done`; latch here
+        // too so the tail can never run twice for one stop.
+        self.playback_tail_done.store(true, Ordering::SeqCst);
         // `PlaybackForm_FormClosing` tail safety: engine `finish()`
         // already stops the PauseOnMouse poll and releases
         // `BlockInput`, but a WAIT FOR USER tail or a deferred
@@ -1660,6 +1832,7 @@ impl RecorderApp {
             record_state: Mutex::new(RecordStripState::default()),
             status: Mutex::new("Ready".to_string()),
             ui_requests: Mutex::new(Vec::new()),
+            record_lifecycle: Mutex::new(()),
             pending_record_confirm: Mutex::new(None),
             record_mode: Mutex::new(RecordMergeMode::Replace),
             pending_record_at: Mutex::new(None),
@@ -1673,6 +1846,7 @@ impl RecorderApp {
             launched_with_args: AtomicBool::new(false),
             playback_strip_dismissed: AtomicBool::new(false),
             pending_playback_finish: AtomicBool::new(false),
+            playback_tail_done: AtomicBool::new(false),
             last_record_merge: Mutex::new(None),
             last_playback_result: Mutex::new(None),
             playback_generation: AtomicU64::new(0),
@@ -2076,12 +2250,19 @@ impl RecorderApp {
     /// (the deferred tail when playback already finished); `play_stop`
     /// covers a still-running engine (its `Finished` event then sees
     /// `playback_strip_dismissed` and runs the tail immediately).
+    ///
+    /// Order matters: `play_stop` FIRST so a still-running worker's
+    /// `Finished` sees `dismissed` and runs the tail directly, while an
+    /// already-finished worker leaves `pending_playback_finish` for the
+    /// drain. Running the drain before the stop would fire the tail
+    /// while a restarted worker is still injecting input — and the
+    /// worker's own `Finished` would run it again.
     pub fn playback_strip_close(&self) {
         self.inner
             .playback_strip_dismissed
             .store(true, Ordering::SeqCst);
-        self.inner.run_pending_playback_finish();
         self.play_stop();
+        self.inner.run_pending_playback_finish();
     }
 }
 
@@ -2770,5 +2951,63 @@ mod tests {
         assert_eq!(keys, vec![(0x41, KeyboardEventType::KeyDown)]);
         // Scroll{delta_y:6} -> round(6/3) = 2 notches, UseCurrentPosition.
         assert!(lines.iter().any(|l| l.contains(": Wheel : 2 : 1")));
+    }
+
+    /// Windows ordering fix: an event delivered through the hook channel
+    /// after the pause mark (accepted at enqueue time, like the C#
+    /// synchronous hook callback) must still record so the trim removes
+    /// IT — not an earlier legitimate command. The hook feed helpers are
+    /// not cfg-gated so this runs on every OS.
+    #[test]
+    fn pause_hotkey_trims_hook_feed_tail_event() {
+        let (app, _host) = test_app();
+        assert_eq!(app.record_start_replace(), RecordStartOutcome::Started);
+        app.record_key_event(0x41, KeyboardEventType::KeyDown); // legit earlier key
+                                                                // The pause chord's own keydown — enqueued before the mark.
+        app.inner
+            .record_key_event_hook(0x52, KeyboardEventType::KeyDown, false, 1000);
+        app.record_pause_toggle_hotkey();
+        assert!(app.record_state().paused);
+        // While paused a DIRECT feed drops; a hook feed still records
+        // (it was accepted before its own mark).
+        app.record_key_event(0x43, KeyboardEventType::KeyDown);
+        app.inner
+            .record_key_event_hook(0x44, KeyboardEventType::KeyDown, false, 1010);
+        app.record_stop_from_strip();
+        let vks: Vec<i32> = app.with_collection(|c| {
+            c.commands()
+                .iter()
+                .filter_map(|cmd| {
+                    cmd.lock()
+                        .ok()
+                        .and_then(|g| g.keyboard_key_info())
+                        .map(|(vk, _)| vk)
+                })
+                .collect()
+        });
+        assert!(vks.contains(&0x41), "earlier key kept: {vks:?}");
+        assert!(!vks.contains(&0x52), "pause chord trimmed: {vks:?}");
+        assert!(!vks.contains(&0x43), "paused direct feed dropped: {vks:?}");
+        assert!(vks.contains(&0x44), "pre-mark hook feed kept: {vks:?}");
+    }
+
+    /// `record_lifecycle`: two concurrent record-start calls (the C#
+    /// single-UI-thread race is unreachable there) must not both pass
+    /// the `is_recording` check — exactly one session starts.
+    #[test]
+    fn record_start_serialized_across_threads() {
+        let (app, _host) = test_app();
+        let app2 = app.clone();
+        let other = std::thread::spawn(move || app2.record_start_replace());
+        let r1 = app.record_start_replace();
+        let r2 = other.join().unwrap();
+        let started = [r1, r2]
+            .iter()
+            .filter(|o| **o == RecordStartOutcome::Started)
+            .count();
+        assert_eq!(started, 1, "outcomes: {r1:?} {r2:?}");
+        assert!(app.is_recording());
+        app.record_stop_from_strip();
+        assert!(!app.is_recording());
     }
 }

@@ -123,7 +123,11 @@ fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEve
     let pos = event.location();
     match etype {
         CGEventType::KeyDown | CGEventType::KeyUp => {
-            let keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+            // `as u16` would alias keycodes >= 65536 onto valid ones —
+            // same guard as the hotkey path in `mod.rs`.
+            let keycode =
+                u16::try_from(event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE))
+                    .ok()?;
             let vk = mac_keycode_to_vk(keycode)?;
             Some(RecordedInputEvent::Key {
                 vk,
@@ -133,7 +137,9 @@ fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEve
         CGEventType::FlagsChanged => {
             // flagsChanged carries no down/up; infer from the event's
             // modifier flags (same approach as the C# MacInputRecorder).
-            let keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+            let keycode =
+                u16::try_from(event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE))
+                    .ok()?;
             let vk = mac_keycode_to_vk(keycode)?;
             // Reference `IsModifierDown` defaults `false` for unmapped
             // keycodes (e.g. Caps Lock) — a `flagsChanged` there records

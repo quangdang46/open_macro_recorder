@@ -71,7 +71,9 @@ pub const PLAYBACK_PROGRESS_MAX: i32 = 50;
 /// Load; `Width = toolStrip1.Width` on every StatusText set — the strip
 /// tracks the ToolStrip's autosized content width (designer 345x31 for
 /// the default "Playing..." status), NOT the 547 designer client width.
+#[allow(dead_code)]
 pub const PLAYBACK_STRIP_WIDTH: i32 = 345;
+#[allow(dead_code)]
 pub const PLAYBACK_STRIP_HEIGHT: i32 = 31;
 /// PlaybackForm ctor runs BEFORE Load/StatusText: borderless
 /// (`FormBorderStyle.None`) so `Width == ClientSize.Width == 547`, and
@@ -82,7 +84,9 @@ pub const PLAYBACK_STRIP_DESIGNER_WIDTH: i32 = 547;
 /// RecordForm: `ClientSize 268x30`, then `Width = toolStrip1.Width` (~249 —
 /// reference_recordform.png measures the autosized strip at 249px) and
 /// `Height = toolStrip1.Height` (31) on Load.
+#[allow(dead_code)]
 pub const RECORD_STRIP_WIDTH: i32 = 249;
+#[allow(dead_code)]
 pub const RECORD_STRIP_HEIGHT: i32 = 31;
 /// RecordForm ctor runs BEFORE Load: `Left = Bounds.Width - Width` still
 /// sees the designer `Width` (268), then Load resizes the form to the
@@ -1375,13 +1379,25 @@ fn register_chrome_window(
         // (and its view tree) doesn't leak for the process lifetime.
         set.insert(key, ChromeWindowEntry(window.clone(), chrome));
     }
-    // Drop the map entry when the window closes; afterwards the entry's
-    // own retain was the last one, so AppKit deallocs normally. The
-    // observer token + block are intentionally leaked (one per dialog,
-    // tiny) — dropping the token would unregister the observer before
-    // the close notification could fire.
+    // Drop the map entry when THIS window closes; afterwards the
+    // entry's own retain was the last one, so AppKit deallocs normally.
+    // The observer is registered unfiltered (the block form takes no
+    // object), so it must check the notification's object — otherwise
+    // the first window close would fire every block and wipe ALL
+    // entries. Token + block are intentionally leaked (one per dialog,
+    // tiny); NSNotificationCenter auto-removes the observer once the
+    // window deallocs.
     let block = block2::RcBlock::new(
-        move |_note: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+        move |note: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+            let ours = unsafe {
+                (*note.as_ptr())
+                    .object()
+                    .map(|o| objc2::rc::Retained::as_ptr(&o) as usize == key)
+                    .unwrap_or(false)
+            };
+            if !ours {
+                return;
+            }
             if let Ok(mut set) = DIALOG_CHROME_WINDOWS.lock() {
                 set.remove(&key);
             }

@@ -151,15 +151,18 @@ pub fn vk_for_text(t: &str) -> i32 {
         "Return" => 13,
         "Escape" => 27,
         "Delete" => 46,
-        "Shift" => 160,   // VK_LSHIFT -> Keys.LShiftKey
-        "Control" => 162, // VK_LCONTROL -> Keys.LControlKey
-        "Alt" => 164,     // VK_LMENU -> Keys.LMenu
-        "AltGr" => 165,   // VK_RMENU -> Keys.RMenu
+        // WinForms `KeyEventArgs.KeyCode` reports the GENERIC
+        // ShiftKey/ControlKey/Menu (16/17/18) for BOTH left and right
+        // physical modifier presses — verified under the reference's .NET
+        // Framework 4.x (VK_LSHIFT and VK_RSHIFT both give KeyCode 16).
+        // AltGr keeps VK_RMENU 165 for the `needNonAltGrModifier` lists.
+        "Shift" | "ShiftR" => 16,     // -> Keys.ShiftKey
+        "Control" | "ControlR" => 17, // -> Keys.ControlKey
+        "Alt" => 18,                  // VK_MENU -> Keys.Menu
+        "AltGr" => 165,               // VK_RMENU -> Keys.RMenu
         "CapsLock" => 20,
-        "ShiftR" => 161,   // VK_RSHIFT -> Keys.RShiftKey
-        "ControlR" => 163, // VK_RCONTROL -> Keys.RControlKey
-        "Meta" => 91,      // VK_LWIN
-        "MetaR" => 92,     // VK_RWIN
+        "Meta" => 91,  // VK_LWIN
+        "MetaR" => 92, // VK_RWIN
         "Space" => 32,
         "UpArrow" => 38,
         "DownArrow" => 40,

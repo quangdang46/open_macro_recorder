@@ -182,6 +182,14 @@ impl MacroCommandsCollection {
     /// aborting the process (never-crash policy, see internal notes).
     const PLAY_MACRO_MAX_DEPTH: usize = 100;
 
+    /// Total-command budget for PLAY MACRO inlining — depth alone does
+    /// not bound the expansion: a branching include tree multiplies
+    /// commands exponentially (2^depth), which OOM-aborts the process.
+    /// Once `commands.len()` reaches this cap the PLAY MACRO command
+    /// itself is still kept (same as the depth/cycle guards) but its
+    /// file is no longer inlined. 100k is far above any real macro.
+    const PLAY_MACRO_MAX_COMMANDS: usize = 100_000;
+
     fn add_inner(&mut self, command: SharedCommand, depth: usize, import_stack: &mut Vec<String>) {
         let label_name = command
             .lock()
@@ -204,7 +212,12 @@ impl MacroCommandsCollection {
 
         self.commands.push(command);
 
-        if self.inline_play_macro && depth < Self::PLAY_MACRO_MAX_DEPTH {
+        // The command was pushed above, so over-budget PLAY MACRO rows
+        // are kept but never expanded — bounding total inlined commands.
+        if self.inline_play_macro
+            && depth < Self::PLAY_MACRO_MAX_DEPTH
+            && self.commands.len() < Self::PLAY_MACRO_MAX_COMMANDS
+        {
             if let Some(path) = play_macro_path {
                 // Cycle guard: the C# recurses unboundedly and overflows
                 // its own stack on a cyclic include; the port keeps the
@@ -631,6 +644,50 @@ mod tests {
         assert_eq!(to_line_of(&c, 4), "LABEL : in-a#ext1");
         assert_eq!(c.label_index("in-b#ext2"), Some(3));
         assert_eq!(c.label_index("in-a#ext1"), Some(4));
+    }
+
+    #[test]
+    fn play_macro_total_command_budget_bounds_expansion() {
+        // Binary include tree: each level.mcr plays the next level twice,
+        // so inlining would produce 2^depth commands — far past the depth
+        // cap's reach. The total-command budget must stop expansion
+        // (PLAY MACRO rows kept, files not inlined) instead of OOMing.
+        const DEPTH: usize = 20; // 2^20 = 1_048_576 >> PLAY_MACRO_MAX_COMMANDS
+        let mut files: Vec<(String, Vec<SharedCommand>)> = Vec::new();
+        for i in (0..DEPTH).rev() {
+            let next = format!("l{}.mcr", i + 1);
+            let cmds = if i + 1 == DEPTH {
+                vec![stub()]
+            } else {
+                vec![play(&next), play(&next)]
+            };
+            files.push((format!("l{}.mcr", i), cmds));
+        }
+        let mut c = MacroCommandsCollection::new();
+        c.set_parser(parser(
+            &files
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone()))
+                .collect::<Vec<_>>(),
+        ));
+        c.add(play("l0.mcr"));
+
+        // Bounded: the cap plus the commands already queued in suspended
+        // include loops (each pending frame contributes at most its file's
+        // item count, and depth is capped at PLAY_MACRO_MAX_DEPTH).
+        let cap = MacroCommandsCollection::PLAY_MACRO_MAX_COMMANDS;
+        assert!(
+            c.len() > cap,
+            "expansion should reach the budget, got {}",
+            c.len()
+        );
+        assert!(
+            c.len() <= cap + MacroCommandsCollection::PLAY_MACRO_MAX_DEPTH * 4,
+            "collection blew past the budget: {} commands",
+            c.len()
+        );
+        // PLAY MACRO rows past the budget are kept, not expanded.
+        assert!(c.imported_commands_counter() > 0);
     }
 
     #[test]

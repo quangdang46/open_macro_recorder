@@ -17,8 +17,9 @@
 //!   in C#; we apply it on every JSON load since JSON is our only store.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -64,8 +65,16 @@ pub fn load_settings() -> Settings {
             // E1 one-time import: a missing JSON store on Windows means
             // first run of the port — pull `HKCU\Software\OpenMacroRecorder\Macro
             // Recorder` once and persist it so later loads stay JSON.
+            // A present-but-CORRUPT file also triggers the import: the
+            // xplat non-atomic save could leave torn JSON that would
+            // otherwise shadow the HKCU values forever.
             #[cfg(windows)]
-            if !path.exists() {
+            let registry_shadowed = match fs::read_to_string(&path) {
+                Ok(text) => serde_json::from_str::<Settings>(&text).is_err(),
+                Err(_) => true,
+            };
+            #[cfg(windows)]
+            if registry_shadowed {
                 if let Some(mut imported) = import_windows_registry_settings() {
                     apply_pause_play_key_migration(&mut imported);
                     let _ = save_settings_to(&path, &imported);
@@ -101,15 +110,43 @@ pub fn save_settings(settings: &Settings) -> io::Result<()> {
     }
 }
 
-/// Write `json` to `path` via a sibling `*.tmp` file + rename — a crash
-/// mid-write leaves the previous store intact instead of a torn JSON
-/// file (the original's per-value registry writes were crash-safe per
-/// value; the JSON stores need the same guarantee).
+/// Write `json` to `path` via a UNIQUE sibling tmp file + rename — a
+/// crash mid-write leaves the previous store intact instead of a torn
+/// JSON file (the original's per-value registry writes were crash-safe
+/// per value; the JSON stores need the same guarantee). The tmp name is
+/// unique per writer (pid + counter + nanos): a fixed `<name>.tmp`
+/// sibling lets two concurrent writers interleave tmp content -> torn
+/// JSON -> full defaults on next load.
 pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".tmp");
+    tmp.push(format!(
+        ".tmp.{}.{:x}.{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, json)?;
+    // Owner-only on unix: license.json holds Email+Code — the analogue
+    // of the C# HKCU per-user ACL. Applied uniformly to every JSON store
+    // (harmless for settings/recent); `mode` only applies at creation,
+    // which the unique tmp name guarantees.
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(json.as_bytes())?;
+    // fsync the tmp file BEFORE rename so a crash can't leave a
+    // zero-length/partial target.
+    file.sync_all()?;
+    drop(file);
     fs::rename(&tmp, path)
 }
 
@@ -273,6 +310,8 @@ pub fn save_license_to(path: &Path, record: &LicenseRecord) -> io::Result<()> {
     }
     let json =
         serde_json::to_string(record).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    // Email+Code credentials: `write_json_atomic` creates the tmp file
+    // mode 0600 on unix (HKCU per-user ACL analogue) before the rename.
     write_json_atomic(path, &json)
 }
 
@@ -585,5 +624,39 @@ mod tests {
         let many: Vec<String> = (0..8).map(|i| format!("f{i}")).collect();
         save_recent_files_to(&path, &many).unwrap();
         assert_eq!(load_recent_files_from(&path).len(), MAX_RECENT_FILES);
+    }
+
+    #[test]
+    fn atomic_write_leaves_no_tmp_files() {
+        let path = temp_file("atomic");
+        save_settings_to(&path, &Settings::default()).unwrap();
+        save_settings_to(&path, &Settings::default()).unwrap();
+        // Unique per-writer tmp names are renamed away — no `.tmp*`
+        // siblings may linger in the store dir.
+        let leftovers = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+        // Target is still valid JSON after repeated saves.
+        assert_eq!(
+            load_settings_from(&path).playback_speed,
+            Settings::default().playback_speed
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_stores_are_owner_only_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let settings = temp_file("mode-settings");
+        save_settings_to(&settings, &Settings::default()).unwrap();
+        let license = temp_file("mode-license");
+        save_license_to(&license, &LicenseRecord::default()).unwrap();
+        for p in [settings, license] {
+            let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} mode {:o}", p.display(), mode);
+        }
     }
 }

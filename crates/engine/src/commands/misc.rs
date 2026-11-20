@@ -799,9 +799,17 @@ pub(crate) fn parse_int(s: &str) -> Result<i32, String> {
 }
 
 pub(crate) fn parse_uint(s: &str) -> Result<u32, String> {
-    s.trim()
-        .parse::<u32>()
-        .map_err(|_| format!("uint.Parse(`{s}`)"))
+    let t = s.trim();
+    // .NET `uint.Parse` uses NumberStyles.Integer (AllowLeadingSign):
+    // "-0"/"-00" parse to 0 — only a NONZERO negative overflows.
+    // Rust's `u32` parse rejects '-' outright, so handle the
+    // signed-zero spellings explicitly; "+0" already parses.
+    if let Some(rest) = t.strip_prefix('-') {
+        if !rest.is_empty() && rest.bytes().all(|b| b == b'0') {
+            return Ok(0);
+        }
+    }
+    t.parse::<u32>().map_err(|_| format!("uint.Parse(`{s}`)"))
 }
 
 /// `array[n] == "1"` flag read — missing or non-"1" is false, matching the
@@ -1600,5 +1608,21 @@ mod tests {
             .describe(),
             vec!["FIND PIXEL".to_string(), "0000FF".to_string()]
         );
+    }
+
+    #[test]
+    fn parse_uint_accepts_dotnet_signed_zero() {
+        // .NET `uint.Parse` (NumberStyles.Integer, AllowLeadingSign)
+        // accepts "-0"/"-00" as 0 — Rust's u32 parse rejects '-'.
+        assert_eq!(parse_uint("0").unwrap(), 0);
+        assert_eq!(parse_uint("-0").unwrap(), 0);
+        assert_eq!(parse_uint("+0").unwrap(), 0);
+        assert_eq!(parse_uint(" -00 ").unwrap(), 0);
+        assert_eq!(parse_uint("42").unwrap(), 42);
+        // Nonzero negatives and junk stay parse errors.
+        assert!(parse_uint("-1").is_err());
+        assert!(parse_uint("-01").is_err());
+        assert!(parse_uint("-").is_err());
+        assert!(parse_uint("abc").is_err());
     }
 }

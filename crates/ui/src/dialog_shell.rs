@@ -568,10 +568,13 @@ fn notify_request(request: &NotifyRequest) {
 /// Yes/No `MessageBox` — `true` on Yes. `title` is the C# caption
 /// (`"Confirmation"` for the dirty/record prompts, app name elsewhere).
 fn confirm_yes_no_titled(text: &str, title: &str) -> bool {
+    // C# `MessageBoxIcon.Question` (32) — rfd has no question level;
+    // Info is the closest (same choice as `UiRequest::ConfirmYesNo`),
+    // Warning would wrongly imply an error.
     message_dialog()
         .set_title(title)
         .set_description(text)
-        .set_level(rfd::MessageLevel::Warning)
+        .set_level(rfd::MessageLevel::Info)
         .set_buttons(rfd::MessageButtons::YesNo)
         .show()
         == rfd::MessageDialogResult::Yes
@@ -1545,14 +1548,18 @@ fn compile_to_exe(ctx: &ShellCtx) {
         output
     };
 
-    let (commands, compile_settings, licensed) = {
+    let (commands, compile_settings) = {
         let state = ctx.state.borrow();
         (
             state.collection().commands().to_vec(),
             eng::CompiledExeSettings::from(state.settings()),
-            state.is_licensed,
         )
     };
+    // C# `CompileToEXE` constructs a fresh `LicenseChecker` on every
+    // invocation — reload the license state here instead of trusting
+    // `state.is_licensed`, the startup snapshot (same fresh-load pattern
+    // as `About`/`Register`/`CheckUpdates` below).
+    let licensed = crate::licensing::LicenseState::load().is_licensed();
 
     // C# `num > 30 && verifyResult != OK` — the reminder only shows for
     // unlicensed builds over the cap.

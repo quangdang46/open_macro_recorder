@@ -151,10 +151,9 @@ impl MacosHost {
         };
         let current = input::flags_to_hotkey_modifiers(event.get_flags());
         let callback = {
-            let list = match entries.lock() {
-                Ok(l) => l,
-                Err(_) => return false,
-            };
+            // Poison-tolerant like every other lock in this file — a
+            // panicking callback must not wedge hotkey dispatch.
+            let list = entries.lock().unwrap_or_else(|e| e.into_inner());
             list.iter()
                 .find(|h| h.vk == vk && (current & h.mods) == h.mods)
                 .map(|h| Arc::clone(&h.callback))
@@ -323,6 +322,11 @@ impl PlatformHost for MacosHost {
     /// so `width`/`height` always equal the clamped point rect. This
     /// deliberately diverges from the xplat C# backend, which returns
     /// raw native pixels and is mis-scaled on Retina displays.
+    /// Inverted rects yield `None` (checked before AND after the
+    /// monitor-union clamp below), and the clamp bounds the allocation
+    /// to real monitor extents — a crafted huge SEARCH AREA cannot
+    /// inflate `w*h` the way an unclamped path could, so unlike the
+    /// Windows capture there is no explicit pixel ceiling here.
     fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
         if rect.width() <= 0 || rect.height() <= 0 {
             return None;
@@ -589,6 +593,15 @@ impl PlatformHost for MacosHost {
     /// and is fragile; documented as unsupported (returns false).
     fn block_input(&self, _block: bool) -> bool {
         false
+    }
+
+    /// `Environment.TickCount64`/`timeGetTime` are monotonic — the
+    /// host.rs default (unix-epoch millis) can jump backwards on clock
+    /// adjustments. WAIT FOR timeouts and recorded DELAY durations are
+    /// measured against this clock, so it must share `tick_ms()` with
+    /// `last_injected_input_ms` (same time base for the grace check).
+    fn tick_count(&self) -> i64 {
+        tick_ms()
     }
 
     fn last_injected_input_ms(&self) -> i64 {

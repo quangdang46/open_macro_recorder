@@ -221,6 +221,29 @@ fn main_inner() -> ExitCode {
     }
 }
 
+/// Panic boundary for Slint callback/timer bodies: a panic unwinding
+/// through the i-slint trampoline would abort the process, so every
+/// `on_*`/tick body runs inside [`guard_ui_action`] /
+/// [`guard_ui_callback`] and surfaces the payload via the ExceptionForm
+/// (same contract as the recorder's `main.rs` helpers). `None` lets
+/// value-returning callbacks fall back to a caller-chosen default.
+fn guard_ui_callback<T>(f: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            openrecorder_ui::dialog_shell::show_exception_dialog_in_loop(
+                &openrecorder_ui::dialog_shell::panic_text(&*e),
+            );
+            None
+        }
+    }
+}
+
+/// Unit-returning variant — keeps the `Option` out of callback tails.
+fn guard_ui_action(f: impl FnOnce()) {
+    let _ = guard_ui_callback(f);
+}
+
 fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     // `StartMinimized && arg[1] != "nominimize"` — computed before the
     // tray icon exists so `NotifyIcon.Visible` starts hidden instead of
@@ -310,19 +333,23 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     {
         let weak_cap = window.as_weak();
         window.on_minimize(move || {
-            if let Some(w) = weak_cap.upgrade() {
-                w.window().set_minimized(true);
-            }
+            guard_ui_action(|| {
+                if let Some(w) = weak_cap.upgrade() {
+                    w.window().set_minimized(true);
+                }
+            });
         });
     }
     {
         let weak_cap = window.as_weak();
         window.on_maximize_toggle(move || {
-            if let Some(w) = weak_cap.upgrade() {
-                let maximized =
-                    strips::toggle_window_maximize(w.window(), w.get_window_maximized());
-                w.set_window_maximized(maximized);
-            }
+            guard_ui_action(|| {
+                if let Some(w) = weak_cap.upgrade() {
+                    let maximized =
+                        strips::toggle_window_maximize(w.window(), w.get_window_maximized());
+                    w.set_window_maximized(maximized);
+                }
+            });
         });
     }
 
@@ -373,15 +400,15 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             strip.set_stop_tip(stop_tip.into());
             {
                 let runtime = state.borrow().runtime.clone();
-                strip.on_pause_resume(move || runtime.play_pause_toggle());
+                strip.on_pause_resume(move || guard_ui_action(|| runtime.play_pause_toggle()));
             }
             {
                 let runtime = state.borrow().runtime.clone();
-                strip.on_stop(move || runtime.play_stop());
+                strip.on_stop(move || guard_ui_action(|| runtime.play_stop()));
             }
             {
                 let runtime = state.borrow().runtime.clone();
-                strip.on_close_strip(move || runtime.playback_strip_close());
+                strip.on_close_strip(move || guard_ui_action(|| runtime.playback_strip_close()));
             }
             strips::install_strip_chrome(&strip);
             let _ = strip.hide();
@@ -434,11 +461,15 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     {
         let runtime = state.borrow().runtime.clone();
         window.window().on_close_requested(move || {
-            if let Err(e) = runtime.save() {
-                eprintln!("openrecorder-launcher: cannot save hotkeys: {e}");
-            }
-            let _ = slint::quit_event_loop();
-            slint::CloseRequestResponse::HideWindow
+            guard_ui_callback(|| {
+                if let Err(e) = runtime.save() {
+                    eprintln!("openrecorder-launcher: cannot save hotkeys: {e}");
+                }
+                let _ = slint::quit_event_loop();
+                slint::CloseRequestResponse::HideWindow
+            })
+            // A panic keeps the window up rather than losing the close.
+            .unwrap_or(slint::CloseRequestResponse::KeepWindowShown)
         });
     }
 
@@ -451,28 +482,32 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             // btnMin_Click -> WindowState.Minimized -> MainForm_Resize:
             // Hide() + _notifyIcon1.Visible = true. (The .slint side
             // already set `hidden = true`.)
-            let Some(win) = weak.upgrade() else { return };
-            let _ = win.hide();
-            #[cfg(any(windows, target_os = "macos"))]
-            {
-                if let Some(t) = tray.borrow().as_ref() {
-                    t.set_visible(true);
+            guard_ui_action(|| {
+                let Some(win) = weak.upgrade() else { return };
+                let _ = win.hide();
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    if let Some(t) = tray.borrow().as_ref() {
+                        t.set_visible(true);
+                    }
                 }
-            }
+            });
         });
     }
     {
         let weak = window.as_weak();
         let tray = Rc::clone(&tray);
         window.on_show_requested(move || {
-            if let Some(win) = weak.upgrade() {
-                show_window(&win, &tray);
-            }
+            guard_ui_action(|| {
+                if let Some(win) = weak.upgrade() {
+                    show_window(&win, &tray);
+                }
+            });
         });
     }
     {
         let state = Rc::clone(&state);
-        window.on_exit_requested(move || exit_app(&state));
+        window.on_exit_requested(move || guard_ui_action(|| exit_app(&state)));
     }
 
     // ---- list callbacks -------------------------------------------------------
@@ -480,170 +515,197 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let weak = window.as_weak();
         let state = Rc::clone(&state);
         window.on_new_hotkey(move || {
-            let Some(win) = weak.upgrade() else { return };
-            if state.borrow().dialog_open {
-                return;
-            }
-            let index = {
-                let st = state.borrow_mut();
-                // btnNew_Click -> MacroHotkeyCollection.Add + OpenForEditing.
-                st.runtime.add_entry(HotkeyEntry::default())
-            };
-            match index {
-                Some(index) => {
-                    state.borrow_mut().refresh_rows(&win);
-                    // `btnNew_Click`: a non-OK `OpenForEditing` removes the
-                    // just-added entry — `open_edit_dialog` handles it via
-                    // `is_new`.
-                    open_edit_dialog(&state, index, true, win.as_weak());
+            guard_ui_action(|| {
+                let Some(win) = weak.upgrade() else { return };
+                if state.borrow().dialog_open {
+                    return;
                 }
-                None => eprintln!("openrecorder-launcher: hotkey limit ({MAX_HOTKEYS}) reached"),
-            }
+                let index = {
+                    let st = state.borrow_mut();
+                    // btnNew_Click -> MacroHotkeyCollection.Add + OpenForEditing.
+                    st.runtime.add_entry(HotkeyEntry::default())
+                };
+                match index {
+                    Some(index) => {
+                        state.borrow_mut().refresh_rows(&win);
+                        // `btnNew_Click`: a non-OK `OpenForEditing` removes the
+                        // just-added entry — `open_edit_dialog` handles it via
+                        // `is_new`.
+                        open_edit_dialog(&state, index, true, win.as_weak());
+                    }
+                    None => {
+                        eprintln!("openrecorder-launcher: hotkey limit ({MAX_HOTKEYS}) reached")
+                    }
+                }
+            });
         });
     }
     {
         let weak = window.as_weak();
         let state = Rc::clone(&state);
         window.on_delete_request(move || {
-            let Some(win) = weak.upgrade() else { return };
-            if state.borrow().dialog_open {
-                return;
-            }
-            delete_selected(&state, &win);
+            guard_ui_action(|| {
+                let Some(win) = weak.upgrade() else { return };
+                if state.borrow().dialog_open {
+                    return;
+                }
+                delete_selected(&state, &win);
+            });
         });
     }
     {
         let state = Rc::clone(&state);
         window.on_play_request(move || {
-            // btnPlay_Click -> SelectedItems[0].Replay — first selected
-            // row in VIEW order.
-            let st = state.borrow();
-            if st.dialog_open {
-                return;
-            }
-            let Some(&entry_idx) = st.view_order.iter().find(|idx| st.selection.contains(idx))
-            else {
-                return;
-            };
-            st.runtime.replay_index(entry_idx);
+            guard_ui_action(|| {
+                // btnPlay_Click -> SelectedItems[0].Replay — first selected
+                // row in VIEW order.
+                let st = state.borrow();
+                if st.dialog_open {
+                    return;
+                }
+                let Some(&entry_idx) = st.view_order.iter().find(|idx| st.selection.contains(idx))
+                else {
+                    return;
+                };
+                st.runtime.replay_index(entry_idx);
+            });
         });
     }
     {
         let state = Rc::clone(&state);
         window.on_settings_request(move || {
-            if !state.borrow().dialog_open {
-                open_settings_dialog(&state);
-            }
+            guard_ui_action(|| {
+                if !state.borrow().dialog_open {
+                    open_settings_dialog(&state);
+                }
+            });
         });
     }
     {
         let weak = window.as_weak();
         let state = Rc::clone(&state);
         window.on_selection_changed(move |row, ctrl, shift| {
-            let Some(win) = weak.upgrade() else { return };
-            if state.borrow().dialog_open {
-                return;
-            }
-            selection_changed(&state, &win, row, ctrl, shift);
+            guard_ui_action(|| {
+                let Some(win) = weak.upgrade() else { return };
+                if state.borrow().dialog_open {
+                    return;
+                }
+                selection_changed(&state, &win, row, ctrl, shift);
+            });
         });
     }
     {
         let weak = window.as_weak();
         let state = Rc::clone(&state);
         window.on_row_toggled(move |row, enabled| {
-            let Some(win) = weak.upgrade() else { return };
-            let mut st = state.borrow_mut();
-            if st.dialog_open {
-                return;
-            }
-            if let Some(&idx) = st.view_order.get(row.max(0) as usize) {
-                st.runtime.set_enabled(idx, enabled);
-                // C# lstHotKeys_ItemChecked repaints the row via
-                // FormatListItem — refresh so the tick/enabled state
-                // shows without waiting for an unrelated refresh.
-                st.refresh_rows(&win);
-            }
+            guard_ui_action(|| {
+                let Some(win) = weak.upgrade() else { return };
+                let mut st = state.borrow_mut();
+                if st.dialog_open {
+                    return;
+                }
+                if let Some(&idx) = st.view_order.get(row.max(0) as usize) {
+                    st.runtime.set_enabled(idx, enabled);
+                    // C# lstHotKeys_ItemChecked repaints the row via
+                    // FormatListItem — refresh so the tick/enabled state
+                    // shows without waiting for an unrelated refresh.
+                    st.refresh_rows(&win);
+                }
+            });
         });
     }
     {
         let state = Rc::clone(&state);
         let weak_win = window.as_weak();
-        window.on_edit_requested(move |row| {
-            let st = state.borrow();
-            if st.dialog_open {
-                return;
-            }
-            // `lstHotKeys_DoubleClick` opens `SelectedItems[0]` — the
-            // first selected item in VIEW order, not necessarily the
-            // clicked row under a multi-selection.
-            let idx = st
-                .view_order
-                .iter()
-                .find(|e| st.selection.contains(e))
-                .copied()
-                .or_else(|| st.view_order.get(row.max(0) as usize).copied());
-            if let Some(idx) = idx {
-                open_edit_dialog(&state, idx, false, weak_win.clone());
-            }
+        window.on_edit_requested(move |_row| {
+            guard_ui_action(|| {
+                let st = state.borrow();
+                if st.dialog_open {
+                    return;
+                }
+                // `lstHotKeys_DoubleClick` opens `SelectedItems[0]` — the
+                // first selected item in VIEW order, not necessarily the
+                // clicked row under a multi-selection — and does NOTHING on
+                // an empty selection (`IsListEmpty` guard). The row index
+                // is only a hint for which item was clicked; it must not
+                // substitute for a missing selection.
+                let idx = st
+                    .view_order
+                    .iter()
+                    .find(|e| st.selection.contains(e))
+                    .copied();
+                if let Some(idx) = idx {
+                    open_edit_dialog(&state, idx, false, weak_win.clone());
+                }
+            });
         });
     }
     {
         let weak = window.as_weak();
         let state = Rc::clone(&state);
         window.on_sort_requested(move |col| {
-            let Some(win) = weak.upgrade() else { return };
-            if state.borrow().dialog_open {
-                return;
-            }
-            let mut st = state.borrow_mut();
-            // lstHotKeys_ColumnClick -> ListViewSorter + Sort() — the
-            // sort is applied to the CURRENT items right here; later
-            // refreshes keep this order until the next click.
-            (st.sort_col, st.sort_asc) = next_sort(st.sort_col, st.sort_asc, col);
-            let entries = st.runtime.entries();
-            if st.sort_col >= 0 {
-                st.view_order = entry_order_for_sort(&entries, st.sort_col, st.sort_asc);
-            } else {
-                st.view_order = (0..entries.len()).collect();
-            }
-            st.refresh_rows(&win);
+            guard_ui_action(|| {
+                let Some(win) = weak.upgrade() else { return };
+                if state.borrow().dialog_open {
+                    return;
+                }
+                let mut st = state.borrow_mut();
+                // lstHotKeys_ColumnClick -> ListViewSorter + Sort() — the
+                // sort is applied to the CURRENT items right here; later
+                // refreshes keep this order until the next click.
+                (st.sort_col, st.sort_asc) = next_sort(st.sort_col, st.sort_asc, col);
+                let entries = st.runtime.entries();
+                if st.sort_col >= 0 {
+                    st.view_order = entry_order_for_sort(&entries, st.sort_col, st.sort_asc);
+                } else {
+                    st.view_order = (0..entries.len()).collect();
+                }
+                st.refresh_rows(&win);
+            });
         });
     }
     {
         let weak = window.as_weak();
         let state = Rc::clone(&state);
         window.on_key_navigate(move |key, mods| {
-            let Some(win) = weak.upgrade() else { return };
-            if state.borrow().dialog_open {
-                return;
-            }
-            key_navigate(&state, &win, key, mods);
+            guard_ui_action(|| {
+                let Some(win) = weak.upgrade() else { return };
+                if state.borrow().dialog_open {
+                    return;
+                }
+                key_navigate(&state, &win, key, mods);
+            });
         });
     }
     {
         let state = Rc::clone(&state);
         let weak_win = window.as_weak();
         window.on_key_toggle(move || {
-            let Some(win) = weak_win.upgrade() else {
-                return;
-            };
-            if state.borrow().dialog_open {
-                return;
-            }
-            key_toggle(&state, &win);
+            guard_ui_action(|| {
+                let Some(win) = weak_win.upgrade() else {
+                    return;
+                };
+                if state.borrow().dialog_open {
+                    return;
+                }
+                key_toggle(&state, &win);
+            });
         });
     }
     {
         let state = Rc::clone(&state);
         let weak_win = window.as_weak();
         window.on_type_ahead(move |text| {
-            let Some(win) = weak_win.upgrade() else {
-                return false;
-            };
-            if state.borrow().dialog_open {
-                return false;
-            }
-            type_ahead(&state, &win, &text)
+            guard_ui_callback(|| {
+                let Some(win) = weak_win.upgrade() else {
+                    return false;
+                };
+                if state.borrow().dialog_open {
+                    return false;
+                }
+                type_ahead(&state, &win, &text)
+            })
+            .unwrap_or(false)
         });
     }
 
@@ -675,171 +737,179 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let mut playback_hide_ticks = 0u32;
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, TICK, move || {
-            let Some(win) = weak.upgrade() else { return };
+            guard_ui_action(|| {
+                let Some(win) = weak.upgrade() else { return };
 
-            // Tray-icon double-click / "Show" / "Exit" menu.
-            #[cfg(any(windows, target_os = "macos"))]
-            {
-                if let Some(t) = tray.borrow().as_ref() {
-                    for event in t.poll_events() {
-                        match event {
-                            TrayEvent::ShowWindow => show_window(&win, &tray),
-                            TrayEvent::Exit => exit_app(&state),
+                // Tray-icon double-click / "Show" / "Exit" menu.
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    if let Some(t) = tray.borrow().as_ref() {
+                        for event in t.poll_events() {
+                            match event {
+                                TrayEvent::ShowWindow => show_window(&win, &tray),
+                                TrayEvent::Exit => exit_app(&state),
+                            }
                         }
                     }
                 }
-            }
 
-            // `MainForm_Resize`: ANY minimise — titlebar button, Win+Down,
-            // taskbar — `Hide()`s the form and shows the tray icon. Slint
-            // exposes no minimise event, so poll `is_minimized` on the
-            // tick; unminimize first so `hide()` leaves a clean state
-            // (same end state as the C# `Hide()` — not iconic).
-            // Windows/macOS only: without a tray backend (Linux) hiding
-            // the window would leave no restore path.
-            #[cfg(any(windows, target_os = "macos"))]
-            if !win.get_hidden()
-                && (win.window().is_minimized() || strips::native_window_minimized(win.window()))
-            {
-                win.window().set_minimized(false);
-                win.set_hidden(true);
-                let _ = win.hide();
-                if let Some(t) = tray.borrow().as_ref() {
-                    t.set_visible(true);
-                }
-            }
-
-            // Runtime handlers (instance-server ShowMe, request_exit).
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                match cmd {
-                    LauncherCmd::ShowWindow => show_window(&win, &tray),
-                    LauncherCmd::Exit => exit_app(&state),
-                }
-            }
-
-            // Playing-state / entry-count diff -> row tint refresh.
-            if state.borrow().needs_refresh() {
-                state.borrow_mut().refresh_rows(&win);
-            }
-
-            // PlaybackForm strip: drain engine events into
-            // `PlaybackStripState`, then show/hide + push on change —
-            // same 50 ms marshalling point as `main.rs`.
-            {
-                let mut st = state.borrow_mut();
-                // `IPlaybackHost` UI requests (MESSAGE BOX / IF MESSAGE /
-                // prompts) — service with real dialogs, same as the
-                // recorder's `service_ui_request` but without ShellCtx.
-                for req in st.runtime.drain_ui_requests() {
-                    // Panic inside a Slint callback would abort across
-                    // the i-slint trampoline — route to the ExceptionForm.
-                    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        openrecorder_ui::dialog_shell::service_playback_ui_request(req)
-                    })) {
-                        openrecorder_ui::dialog_shell::show_exception_dialog_in_loop(
-                            &openrecorder_ui::dialog_shell::panic_text(&*e),
-                        );
+                // `MainForm_Resize`: ANY minimise — titlebar button, Win+Down,
+                // taskbar — `Hide()`s the form and shows the tray icon. Slint
+                // exposes no minimise event, so poll `is_minimized` on the
+                // tick; unminimize first so `hide()` leaves a clean state
+                // (same end state as the C# `Hide()` — not iconic).
+                // Windows/macOS only: without a tray backend (Linux) hiding
+                // the window would leave no restore path.
+                #[cfg(any(windows, target_os = "macos"))]
+                if !win.get_hidden()
+                    && (win.window().is_minimized()
+                        || strips::native_window_minimized(win.window()))
+                {
+                    win.window().set_minimized(false);
+                    win.set_hidden(true);
+                    let _ = win.hide();
+                    if let Some(t) = tray.borrow().as_ref() {
+                        t.set_visible(true);
                     }
                 }
-                for event in st.runtime.drain_playback_events() {
-                    let env = st.runtime.playback_env();
-                    st.playback_state.apply_event(&event, &env);
+
+                // Runtime handlers (instance-server ShowMe, request_exit).
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        LauncherCmd::ShowWindow => show_window(&win, &tray),
+                        LauncherCmd::Exit => exit_app(&state),
+                    }
                 }
-                // `AutoCloseAfterPlayback = true` (MacroHotkey.cs:119) —
-                // `playback_strip_visible` already returns false once
-                // `playing` flips, so the strip hides on Finished.
-                let want = st.runtime.playback_strip_visible();
-                // `NotifyStarted` fires once per playback run — on the
-                // `playing` false→true edge, matching the C# form being
-                // constructed fresh inside `Replay()`.
-                let playing_now = st.runtime.is_playing();
-                if playing_now && !st.playback_was_playing {
-                    // C# `PlaybackForm.NotifyStarted` on `Replay`.
-                    let env = st.runtime.playback_env();
-                    let play_status = st.runtime.play_status();
-                    st.playback_state
-                        .notify_started(&play_status, env.hide_play_wnd);
+
+                // Playing-state / entry-count diff -> row tint refresh.
+                if state.borrow().needs_refresh() {
+                    state.borrow_mut().refresh_rows(&win);
                 }
-                st.playback_was_playing = playing_now;
-                if want != st.playback_strip_shown {
-                    st.playback_strip_shown = want;
-                    st.playback_state.visible = want;
-                    if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                        if want {
-                            // PlaybackForm ctor placement: WorkingArea
-                            // top/left, WorkingArea.Width right basis.
-                            // `set_position` before the winit window is
-                            // realised is dropped — the origin is stored
-                            // and re-applied every tick while shown.
-                            let w = st.runtime.screen_width();
-                            let (wa_left, wa_top, wa_w) = strips::working_area_origin_extent(w);
-                            let (x, y) = strips::playback_strip_origin(
-                                wa_left,
-                                wa_top,
-                                wa_w,
-                                st.runtime.play_rec_forms_on_the_right(),
+
+                // PlaybackForm strip: drain engine events into
+                // `PlaybackStripState`, then show/hide + push on change —
+                // same 50 ms marshalling point as `main.rs`.
+                {
+                    let mut st = state.borrow_mut();
+                    // `IPlaybackHost` UI requests (MESSAGE BOX / IF MESSAGE /
+                    // prompts) — service with real dialogs, same as the
+                    // recorder's `service_ui_request` but without ShellCtx.
+                    for req in st.runtime.drain_ui_requests() {
+                        // Panic inside a Slint callback would abort across
+                        // the i-slint trampoline — route to the ExceptionForm.
+                        if let Err(e) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                openrecorder_ui::dialog_shell::service_playback_ui_request(req)
+                            }))
+                        {
+                            openrecorder_ui::dialog_shell::show_exception_dialog_in_loop(
+                                &openrecorder_ui::dialog_shell::panic_text(&*e),
                             );
-                            playback_strip_pos = Some((x, y));
-                            let _ = strip.show();
-                            strips::install_strip_chrome(&strip);
                         }
                     }
-                }
-                if want {
-                    // Re-apply the strip origin — see `record_strip_pos`
-                    // in main.rs for why this runs every tick.
-                    if let (Some((x, y)), Some(strip)) = (
-                        playback_strip_pos,
-                        playback_strip_weak.as_ref().and_then(|w| w.upgrade()),
-                    ) {
-                        let (px, py) =
-                            strips::strip_position_pixels(x, y, strip.window().scale_factor());
-                        strip
-                            .window()
-                            .set_position(slint::PhysicalPosition::new(px, py));
+                    for event in st.runtime.drain_playback_events() {
+                        let env = st.runtime.playback_env();
+                        st.playback_state.apply_event(&event, &env);
                     }
-                } else {
-                    // `hide()` before the winit window exists is a
-                    // no-op — retry while unwanted, but throttled:
-                    // every-tick `hide()` round-trips the window
-                    // server and starved the tick during playback
-                    // (same fix as `main.rs`'s shell tick).
-                    playback_strip_pos = None;
-                    playback_hide_ticks += 1;
-                    if playback_hide_ticks == 1 || playback_hide_ticks.is_multiple_of(40) {
+                    // `AutoCloseAfterPlayback = true` (MacroHotkey.cs:119) —
+                    // `playback_strip_visible` already returns false once
+                    // `playing` flips, so the strip hides on Finished.
+                    let want = st.runtime.playback_strip_visible();
+                    // `NotifyStarted` fires once per playback run — on the
+                    // `playing` false→true edge, matching the C# form being
+                    // constructed fresh inside `Replay()`.
+                    let playing_now = st.runtime.is_playing();
+                    if playing_now && !st.playback_was_playing {
+                        // C# `PlaybackForm.NotifyStarted` on `Replay`.
+                        let env = st.runtime.playback_env();
+                        let play_status = st.runtime.play_status();
+                        st.playback_state
+                            .notify_started(&play_status, env.hide_play_wnd);
+                    }
+                    st.playback_was_playing = playing_now;
+                    if want != st.playback_strip_shown {
+                        st.playback_strip_shown = want;
+                        st.playback_state.visible = want;
                         if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade())
                         {
-                            let _ = strip.hide();
+                            if want {
+                                // PlaybackForm ctor placement: WorkingArea
+                                // top/left, WorkingArea.Width right basis.
+                                // `set_position` before the winit window is
+                                // realised is dropped — the origin is stored
+                                // and re-applied every tick while shown.
+                                let w = st.runtime.screen_width();
+                                let (wa_left, wa_top, wa_w) = strips::working_area_origin_extent(w);
+                                let (x, y) = strips::playback_strip_origin(
+                                    wa_left,
+                                    wa_top,
+                                    wa_w,
+                                    st.runtime.play_rec_forms_on_the_right(),
+                                );
+                                playback_strip_pos = Some((x, y));
+                                let _ = strip.show();
+                                strips::install_strip_chrome(&strip);
+                            }
+                        }
+                    }
+                    if want {
+                        // Re-apply the strip origin — see `record_strip_pos`
+                        // in main.rs for why this runs every tick.
+                        if let (Some((x, y)), Some(strip)) = (
+                            playback_strip_pos,
+                            playback_strip_weak.as_ref().and_then(|w| w.upgrade()),
+                        ) {
+                            let (px, py) =
+                                strips::strip_position_pixels(x, y, strip.window().scale_factor());
+                            strip
+                                .window()
+                                .set_position(slint::PhysicalPosition::new(px, py));
+                        }
+                    } else {
+                        // `hide()` before the winit window exists is a
+                        // no-op — retry while unwanted, but throttled:
+                        // every-tick `hide()` round-trips the window
+                        // server and starved the tick during playback
+                        // (same fix as `main.rs`'s shell tick).
+                        playback_strip_pos = None;
+                        playback_hide_ticks += 1;
+                        if playback_hide_ticks == 1 || playback_hide_ticks.is_multiple_of(40) {
+                            if let Some(strip) =
+                                playback_strip_weak.as_ref().and_then(|w| w.upgrade())
+                            {
+                                let _ = strip.hide();
+                            }
+                        }
+                    }
+                    if want {
+                        playback_hide_ticks = 0;
+                        if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade())
+                        {
+                            let s = &st.playback_state;
+                            strip.set_status_text(s.status_text.as_str().into());
+                            // C# `StatusText` setter resizes the form to the
+                            // AutoSize ToolStrip's content width — same width
+                            // push as `main.rs`'s shell tick. Tail positions
+                            // anchor to the Text element's real width.
+                            strip.set_progress_value(s.progress_value);
+                            strip.set_play_count(s.play_count.as_str().into());
+                            strip.set_paused(s.paused);
+                            strip.set_finished(s.finished);
+                            strip.set_pause_enabled(s.pause_enabled);
+                            strip.set_abort_enabled(s.abort_enabled);
+                            strip.set_exit_enabled(s.exit_enabled);
+                            // AutoToolTip compatibility — same dynamic tips as the
+                            // recorder strip (Pause/Resume/Play verb).
+                            let settings = st.runtime.engine_settings();
+                            strip.set_pause_tip(
+                                strips::playback_pause_tip(s.pause_text, &settings).into(),
+                            );
+                            strip.set_stop_tip(strips::playback_button_tips(&settings).1.into());
+                            strip.set_close_tip(strips::PLAYBACK_CLOSE_TIP.into());
                         }
                     }
                 }
-                if want {
-                    playback_hide_ticks = 0;
-                    if let Some(strip) = playback_strip_weak.as_ref().and_then(|w| w.upgrade()) {
-                        let s = &st.playback_state;
-                        strip.set_status_text(s.status_text.as_str().into());
-                        // C# `StatusText` setter resizes the form to the
-                        // AutoSize ToolStrip's content width — same width
-                        // push as `main.rs`'s shell tick. Tail positions
-                        // anchor to the Text element's real width.
-                        strip.set_progress_value(s.progress_value);
-                        strip.set_play_count(s.play_count.as_str().into());
-                        strip.set_paused(s.paused);
-                        strip.set_finished(s.finished);
-                        strip.set_pause_enabled(s.pause_enabled);
-                        strip.set_abort_enabled(s.abort_enabled);
-                        strip.set_exit_enabled(s.exit_enabled);
-                        // AutoToolTip compatibility — same dynamic tips as the
-                        // recorder strip (Pause/Resume/Play verb).
-                        let settings = st.runtime.engine_settings();
-                        strip.set_pause_tip(
-                            strips::playback_pause_tip(s.pause_text, &settings).into(),
-                        );
-                        strip.set_stop_tip(strips::playback_button_tips(&settings).1.into());
-                        strip.set_close_tip(strips::PLAYBACK_CLOSE_TIP.into());
-                    }
-                }
-            }
+            });
         });
         // `run_event_loop` (not `ComponentHandle::run`) so the window can
         // start hidden for `StartLauncherMinimized` — `run()` always
@@ -847,7 +917,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         let _tick = tick;
         // macOS dark mode would otherwise give every window a dark
         // titlebar/traffic lights — the original is a light-theme app.
-        slint::Timer::single_shot(std::time::Duration::ZERO, strips::force_light_appearance);
+        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+            guard_ui_action(strips::force_light_appearance)
+        });
         // Same `Program.Main` catch-all the recorder has: a panic
         // escaping the event loop -> `ExceptionForm` -> exit 0.
         openrecorder_ui::dialog_shell::install_panic_hook();
@@ -905,10 +977,12 @@ fn selection_changed(
             st.selection = BTreeSet::from([idx]);
         }
     } else if ctrl {
+        // WinForms Ctrl+click toggles selection WITHOUT moving the
+        // anchor — a following Shift+click still ranges from the last
+        // plain-clicked item.
         if !st.selection.remove(&idx) {
             st.selection.insert(idx);
         }
-        st.anchor = Some(idx);
     } else {
         st.selection = BTreeSet::from([idx]);
         st.anchor = Some(idx);
@@ -928,29 +1002,43 @@ fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key
         if st.view_order.is_empty() {
             return;
         }
-        // Focus position = anchor, else first selected, else row 0.
-        let cur = st
+        // Focus position = anchor, else first selected. With neither,
+        // WinForms has no focused item yet: the first arrow press lands
+        // ON row 0 (not row 1) — model that with `has_focus` below.
+        let focus_pos = st
             .anchor
             .and_then(|a| st.view_order.iter().position(|&e| e == a))
             .or_else(|| {
                 st.selection
                     .iter()
                     .find_map(|s| st.view_order.iter().position(|&e| e == *s))
-            })
-            .unwrap_or(0) as i32;
+            });
+        let has_focus = focus_pos.is_some();
+        let cur = focus_pos.unwrap_or(0) as i32;
         // Page step = visible rows (17px pitch — WinForms ListView
         // font-driven item height, same as command_list.slint).
         let page = (window.get_list_viewport_h() / 17.0).floor().max(1.0) as i32;
         let len = st.view_order.len() as i32;
-        let new = match key {
-            0 => cur - 1,
-            1 => cur + 1,
-            2 => cur - page,
-            3 => cur + page,
-            4 => 0,
-            _ => len - 1,
-        }
-        .clamp(0, len - 1);
+        let new = if !has_focus {
+            // No focused item: arrows/Home land on row 0, End/Page on last.
+            if key == 4 {
+                0
+            } else if key == 5 || matches!(key, 2 | 3) {
+                len - 1
+            } else {
+                0
+            }
+        } else {
+            match key {
+                0 => cur - 1,
+                1 => cur + 1,
+                2 => cur - page,
+                3 => cur + page,
+                4 => 0,
+                _ => len - 1,
+            }
+            .clamp(0, len - 1)
+        };
         (new, mods == 1, mods == 2)
     };
     window.set_scroll_request(new_row);
@@ -998,9 +1086,13 @@ fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
 /// only accepts the key event on true, so arrows/Space/Enter (which
 /// arrive as PUA/control text) still reach the KeyBindings.
 fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text: &str) -> bool {
-    // ASCII graphic only: item labels are English; this also rejects
-    // the private-use/control strings Slint emits for named keys.
-    let chars: Vec<char> = text.chars().filter(|c| c.is_ascii_graphic()).collect();
+    // WinForms incremental search matches the item text (column 0 =
+    // Hotkey) and accepts any typed char. Reject control chars and the
+    // private-use strings Slint emits for named keys.
+    let chars: Vec<char> = text
+        .chars()
+        .filter(|c| !c.is_control() && !('\u{E000}'..='\u{F8FF}').contains(c))
+        .collect();
     if chars.is_empty() {
         return false;
     }
@@ -1040,8 +1132,7 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
     for off in 1..=n {
         let row = (cur + off) % n;
         let e = &entries[st.view_order[row]];
-        let hit = e.hotkey_display().to_lowercase().starts_with(&needle)
-            || e.path.to_lowercase().starts_with(&needle);
+        let hit = e.hotkey_display().to_lowercase().starts_with(&needle);
         if hit {
             drop(st);
             window.set_scroll_request(row as i32);
@@ -1150,50 +1241,52 @@ fn open_edit_dialog(
         let state = Rc::clone(state);
         let window_weak = window_weak.clone();
         form.on_ok(move || {
-            let Some(form) = weak.upgrade() else { return };
-            let draft = launcher_dialogs::HotkeyDraft::from_form(&form);
-            let runtime = state.borrow().runtime.clone();
-            match commit_edit(&runtime, index, &draft) {
-                Ok(()) => {
-                    let _ = form.hide();
-                    state.borrow_mut().dialog_open = false;
-                    runtime.register_all();
-                    // `MacroHotkey.OpenForEditing` OK path calls
-                    // `FormatListItem(item)` unconditionally — the row
-                    // refreshes for edits too, not just `btnNew_Click`.
-                    // Only the New path also does
-                    // `SelectedItems.Clear()` + `val.Selected = true` +
-                    // `FocusedItem = val`.
-                    let mut st = state.borrow_mut();
-                    if is_new {
-                        st.selection.clear();
-                        st.selection.insert(index);
-                        st.anchor = Some(index);
+            guard_ui_action(|| {
+                let Some(form) = weak.upgrade() else { return };
+                let draft = launcher_dialogs::HotkeyDraft::from_form(&form);
+                let runtime = state.borrow().runtime.clone();
+                match commit_edit(&runtime, index, &draft) {
+                    Ok(()) => {
+                        let _ = form.hide();
+                        state.borrow_mut().dialog_open = false;
+                        runtime.register_all();
+                        // `MacroHotkey.OpenForEditing` OK path calls
+                        // `FormatListItem(item)` unconditionally — the row
+                        // refreshes for edits too, not just `btnNew_Click`.
+                        // Only the New path also does
+                        // `SelectedItems.Clear()` + `val.Selected = true` +
+                        // `FocusedItem = val`.
+                        let mut st = state.borrow_mut();
+                        if is_new {
+                            st.selection.clear();
+                            st.selection.insert(index);
+                            st.anchor = Some(index);
+                        }
+                        if let Some(win) = window_weak.upgrade() {
+                            st.refresh_rows(&win);
+                        }
                     }
-                    if let Some(win) = window_weak.upgrade() {
-                        st.refresh_rows(&win);
+                    Err(message) => {
+                        // `btnOK_Click` assigns the fields BEFORE the
+                        // preventClosing check cancels the close — the
+                        // invalid values stick on the entry (no re-register;
+                        // hotkeys stay down until the dialog closes).
+                        let mut mutated = runtime.entries().get(index).cloned().unwrap_or_default();
+                        draft.apply_unchecked(&mut mutated);
+                        runtime.store_entry(index, mutated);
+                        // `MessageBox.Show("Please enter a valid path.")` —
+                        // the single-arg overload: empty caption, no icon,
+                        // OK only. rfd has no icon-less level, so Warning is
+                        // the closest available (internal notes.md).
+                        openrecorder_ui::dialog_shell::message_dialog()
+                            .set_title("")
+                            .set_description(message)
+                            .set_level(rfd::MessageLevel::Warning)
+                            .show();
+                        form.invoke_focus_path();
                     }
                 }
-                Err(message) => {
-                    // `btnOK_Click` assigns the fields BEFORE the
-                    // preventClosing check cancels the close — the
-                    // invalid values stick on the entry (no re-register;
-                    // hotkeys stay down until the dialog closes).
-                    let mut mutated = runtime.entries().get(index).cloned().unwrap_or_default();
-                    draft.apply_unchecked(&mut mutated);
-                    runtime.store_entry(index, mutated);
-                    // `MessageBox.Show("Please enter a valid path.")` —
-                    // the single-arg overload: empty caption, no icon,
-                    // OK only. rfd has no icon-less level, so Warning is
-                    // the closest available (internal notes.md).
-                    openrecorder_ui::dialog_shell::message_dialog()
-                        .set_title("")
-                        .set_description(message)
-                        .set_level(rfd::MessageLevel::Warning)
-                        .show();
-                    form.invoke_focus_path();
-                }
-            }
+            });
         });
     }
     {
@@ -1201,12 +1294,14 @@ fn open_edit_dialog(
         let state = Rc::clone(state);
         let window_weak = window_weak.clone();
         form.on_cancel(move || {
-            if let Some(form) = weak.upgrade() {
-                let _ = form.hide();
-            }
-            state.borrow_mut().dialog_open = false;
-            state.borrow().runtime.register_all();
-            cancel_new_entry(&state, index, is_new, &window_weak);
+            guard_ui_action(|| {
+                if let Some(form) = weak.upgrade() {
+                    let _ = form.hide();
+                }
+                state.borrow_mut().dialog_open = false;
+                state.borrow().runtime.register_all();
+                cancel_new_entry(&state, index, is_new, &window_weak);
+            });
         });
     }
     {
@@ -1214,28 +1309,33 @@ fn open_edit_dialog(
         let state = Rc::clone(state);
         let window_weak = window_weak.clone();
         form.window().on_close_requested(move || {
-            state.borrow_mut().dialog_open = false;
-            state.borrow().runtime.register_all();
-            cancel_new_entry(&state, index, is_new, &window_weak);
-            slint::CloseRequestResponse::HideWindow
+            guard_ui_callback(|| {
+                state.borrow_mut().dialog_open = false;
+                state.borrow().runtime.register_all();
+                cancel_new_entry(&state, index, is_new, &window_weak);
+                slint::CloseRequestResponse::HideWindow
+            })
+            .unwrap_or(slint::CloseRequestResponse::KeepWindowShown)
         });
     }
     {
         let weak = form.as_weak();
         form.on_browse(move || {
-            // `btnBrowse_Click`: InitialDirectory =
-            // GetDirectoryName(tbPath.Text), filter "Macro files|*.mcr".
-            let Some(form) = weak.upgrade() else { return };
-            let dir = launcher_dialogs::browse_initial_dir(form.get_path_text().as_ref());
-            let mut dialog = rfd::FileDialog::new()
-                .add_filter("Macro files", &["mcr"])
-                .set_file_name(launcher_dialogs::MACRO_FILE_DEFAULT_EXT);
-            if let Some(dir) = dir {
-                dialog = dialog.set_directory(dir);
-            }
-            if let Some(path) = dialog.pick_file() {
-                form.set_path_text(path.to_string_lossy().as_ref().into());
-            }
+            guard_ui_action(|| {
+                // `btnBrowse_Click`: InitialDirectory =
+                // GetDirectoryName(tbPath.Text), filter "Macro files|*.mcr".
+                let Some(form) = weak.upgrade() else { return };
+                let dir = launcher_dialogs::browse_initial_dir(form.get_path_text().as_ref());
+                let mut dialog = rfd::FileDialog::new()
+                    .add_filter("Macro files", &["mcr"])
+                    .set_file_name(launcher_dialogs::MACRO_FILE_DEFAULT_EXT);
+                if let Some(dir) = dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(path) = dialog.pick_file() {
+                    form.set_path_text(path.to_string_lossy().as_ref().into());
+                }
+            });
         });
     }
     match form.show() {
@@ -1296,31 +1396,38 @@ fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
         let weak = form.as_weak();
         let state = Rc::clone(state);
         form.on_ok(move || {
-            let Some(form) = weak.upgrade() else { return };
-            let draft = settings_draft_from_form(&form);
-            let runtime = state.borrow().runtime.clone();
-            if let Err(e) = commit_settings(&runtime, &draft) {
-                eprintln!("openrecorder-launcher: cannot save settings: {e}");
-            }
-            let _ = form.hide();
-            state.borrow_mut().dialog_open = false;
+            guard_ui_action(|| {
+                let Some(form) = weak.upgrade() else { return };
+                let draft = settings_draft_from_form(&form);
+                let runtime = state.borrow().runtime.clone();
+                if let Err(e) = commit_settings(&runtime, &draft) {
+                    eprintln!("openrecorder-launcher: cannot save settings: {e}");
+                }
+                let _ = form.hide();
+                state.borrow_mut().dialog_open = false;
+            });
         });
     }
     {
         let weak = form.as_weak();
         let state = Rc::clone(state);
         form.on_cancel(move || {
-            if let Some(form) = weak.upgrade() {
-                let _ = form.hide();
-            }
-            state.borrow_mut().dialog_open = false;
+            guard_ui_action(|| {
+                if let Some(form) = weak.upgrade() {
+                    let _ = form.hide();
+                }
+                state.borrow_mut().dialog_open = false;
+            });
         });
     }
     {
         let state = Rc::clone(state);
         form.window().on_close_requested(move || {
-            state.borrow_mut().dialog_open = false;
-            slint::CloseRequestResponse::HideWindow
+            guard_ui_callback(|| {
+                state.borrow_mut().dialog_open = false;
+                slint::CloseRequestResponse::HideWindow
+            })
+            .unwrap_or(slint::CloseRequestResponse::KeepWindowShown)
         });
     }
     match form.show() {

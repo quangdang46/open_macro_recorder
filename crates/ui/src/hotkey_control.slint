@@ -317,11 +317,18 @@ export component HotkeyControl inherits TextInput {
     /// 'a'..'z', '0'..'9' and US punctuation cover the printable keys; shifted
     /// variants are also accepted as a fallback for other backends.
     ///
-    /// Generic modifier keys map to the LEFT virtual-key codes (VK_LSHIFT
-    /// 160, VK_LCONTROL 162, VK_LMENU 164): WinForms KeyEventArgs.KeyCode
-    /// reports the side-specific VK, and Slint's generic Key.Shift/Control/Alt
-    /// is what the left side produces on the winit backend. The dedicated
-    /// Key.ShiftR/ControlR/AltGr map to the right-side VKs 161/163/165.
+    /// Modifier keys map to the GENERIC virtual-key codes
+    /// (VK_SHIFT 16, VK_CONTROL 17, VK_MENU 18): verified under the
+    /// reference's .NET Framework 4.x — `KeyEventArgs.KeyCode` reports
+    /// `Keys.ShiftKey`/`Keys.ControlKey`/`Keys.Menu` for BOTH the left
+    /// and right physical keys (VK_LSHIFT and VK_RSHIFT both give 16,
+    /// etc.), so there is no left/right distinction to preserve. This
+    /// is exactly what the capture-time drop check (`vk-code == 16 ||
+    /// 17 || 18`, C# `Redraw`'s `_hotkey == 18 || 16 || 17`) tests —
+    /// mapping them to the left-side VKs 160/162/164 previously let a
+    /// bare modifier press commit a real chord ("Shift + LShiftKey")
+    /// instead of the C# "Shift + None" cleared state. AltGr keeps
+    /// VK_RMENU 165 (the C# `needNonAltGrModifier` lists key off it).
     function vk-for-text(t: string) -> int {
         // Control characters / private-use codes for non-printable keys.
         if (t == Key.Backspace) { return 8; }
@@ -329,13 +336,11 @@ export component HotkeyControl inherits TextInput {
         if (t == Key.Return) { return 13; }
         if (t == Key.Escape) { return 27; }
         if (t == Key.Delete) { return 46; }
-        if (t == Key.Shift) { return 160; }   // VK_LSHIFT -> Keys.LShiftKey
-        if (t == Key.Control) { return 162; } // VK_LCONTROL -> Keys.LControlKey
-        if (t == Key.Alt) { return 164; }     // VK_LMENU -> Keys.LMenu
+        if (t == Key.Shift || t == Key.ShiftR) { return 16; }    // -> Keys.ShiftKey
+        if (t == Key.Control || t == Key.ControlR) { return 17; } // -> Keys.ControlKey
+        if (t == Key.Alt) { return 18; }      // VK_MENU -> Keys.Menu
         if (t == Key.AltGr) { return 165; }   // VK_RMENU -> Keys.RMenu
         if (t == Key.CapsLock) { return 20; }
-        if (t == Key.ShiftR) { return 161; }  // VK_RSHIFT -> Keys.RShiftKey
-        if (t == Key.ControlR) { return 163; } // VK_RCONTROL -> Keys.RControlKey
         if (t == Key.Meta) { return 91; }     // VK_LWIN
         if (t == Key.MetaR) { return 92; }    // VK_RWIN
         if (t == Key.Space) { return 32; }

@@ -1147,7 +1147,8 @@ pub struct ColorSample {
 /// backend — the C# WinApi calls never fail, ours can).
 pub fn sample_cursor_pixel(host: &dyn PlatformHost) -> Option<ColorSample> {
     let (x, y) = host.get_cursor_pos()?;
-    let rgb = host.get_pixel_rgb(x, y)?;
+    // CLR_INVALID -> 0x00FF00FF magenta like the C# color-picker readout.
+    let rgb = host.get_pixel_rgb(x, y).unwrap_or(0xFF00FF);
     Some(ColorSample { x, y, rgb })
 }
 
@@ -1735,11 +1736,12 @@ mod tests {
             ..Default::default()
         };
         assert!(sample_cursor_pixel(&host2).is_none());
+        // Pixel read failure -> CLR_INVALID magenta like the C# readout.
         let host3 = TestHost {
             pixel: None,
             ..Default::default()
         };
-        assert!(sample_cursor_pixel(&host3).is_none());
+        assert_eq!(sample_cursor_pixel(&host3).unwrap().rgb, 0xFF00FF);
     }
 
     #[test]

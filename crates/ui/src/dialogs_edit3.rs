@@ -206,7 +206,9 @@ pub fn sample_cursor_pixel(host: &dyn PlatformHost) -> Option<CursorPixel> {
     Some(CursorPixel {
         x,
         y,
-        color: host.get_pixel_rgb(x, y).unwrap_or(0),
+        // CLR_INVALID -> SwitchColorFormatBGRRGB -> 0x00FF00FF magenta,
+        // the same sentinel IF PIXEL COLOR EQUALS evaluates against.
+        color: host.get_pixel_rgb(x, y).unwrap_or(0xFF00FF),
     })
 }
 
