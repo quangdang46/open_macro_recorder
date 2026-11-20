@@ -473,7 +473,11 @@ impl Inner {
     fn notify(&self) {
         let listener = lock(&self.state_listener).clone();
         if let Some(f) = listener {
-            f();
+            // `notify` can run on worker/hotkey/tap threads — a listener
+            // panic must not cross those boundaries. Currently test-only
+            // (`set_state_listener` has no production caller), but keep
+            // the boundary safe if one is ever wired up.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f()));
         }
     }
 
@@ -1740,7 +1744,12 @@ impl Inner {
             // `PlaybackForm_FormClosing` unregisters `_hkAbort`/`_hkPause`
             // before `PlaybackFinished` -> `Record()`; do the same so the
             // abort-play chord can't squat a key the record set needs.
+            // `clear_armed_hotkeys` is empty today (mains are never
+            // re-armed mid-playback) but enforces the invariant — a
+            // future path that arms a main hotkey before finish would
+            // otherwise leak it into the recording session.
             engine.unregister_playback_hotkeys();
+            self.clear_armed_hotkeys();
             self.close_playback_strip.store(true, Ordering::SeqCst);
             self.begin_recording(RecordMergeMode::Append, None);
             return;

@@ -92,8 +92,12 @@ pub fn default_icon_path() -> PathBuf {
 }
 
 /// Decode an `.ico`/image file to the RGBA buffer `tray_icon::Icon`
-/// wants. `image::load_from_memory` picks the largest icon frame, which
-/// matches `NotifyIcon` picking a size-appropriate frame.
+/// wants. WinForms `NotifyIcon` picks a size-appropriate frame (~16-32px
+/// for the tray); `image` 0.25's `IcoDecoder::new` always selects the
+/// highest-bpp/largest `DirEntry` (`best_entry` is private — no frame
+/// selection API is exposed), so `load_from_memory` hands the tray a
+/// larger frame than WinForms would. Residual: the OS downscales it;
+/// picking a ~32px frame would need a hand-rolled ICO directory parse.
 pub fn icon_rgba(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let image = image::load_from_memory(&bytes).map_err(|e| format!("decode icon: {e}"))?;

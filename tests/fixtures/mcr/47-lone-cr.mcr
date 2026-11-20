@@ -1,0 +1,1 @@
+LABEL : crDELAY : 3COMMENT : old mac style

@@ -1464,7 +1464,21 @@ impl AppState {
         };
         match pending {
             PendingDialog::Insert { index, command, .. } => {
-                self.finish_insert(index, &command);
+                // The stored `index` was captured at dialog-open; a
+                // record merge can shift/remove rows while the
+                // modeless dialog is pending, leaving it stale. C#
+                // `InsertCommand` logs `AddCommands` at that stale `at`
+                // unconditionally (MainForm.cs:730), but undoing at a
+                // shifted position would delete an innocent row —
+                // resolve the undo index from the pending command's
+                // LIVE position (the same Arc-identity lookup
+                // `finish_insert` uses for selection). When the Arc is
+                // gone entirely (a Replace merge removed it), C# still
+                // logs at `at` — keep the stored index for compatibility; the
+                // `AddCommands` undo bounds-check (`index + count <=
+                // len`) makes an out-of-range index a safe no-op.
+                let at = self.index_of_command(&command).unwrap_or(index);
+                self.finish_insert(at, &command);
             }
             PendingDialog::Edit { index, command, .. } => {
                 // C# `EditCommandAt` marks dirty on OK, then

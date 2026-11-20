@@ -140,11 +140,11 @@ pub fn iteration_count_text(iteration: usize, total_playbacks: i32) -> String {
 /// right. Returns the strip width in px for a given status/count text.
 ///
 /// Width estimate: the strip labels render in the component's
-/// `default-font-family: "Tahoma"` (metric-identical to WinForms'
-/// Microsoft Sans Serif) at 11px, so measure
-/// with the real advance widths of that face when available (same
-/// trick the C# AutoSize ToolStrip uses with its own font metrics).
-/// Falls back to Arial metrics, then a per-class heuristic.
+/// `default-font-family: "Microsoft Sans Serif"` at 11px — measure
+/// with that face's real advance widths (the C# AutoSize ToolStrip
+/// uses its own font metrics; MSSansSerif is NOT metric-identical to
+/// Tahoma, so measuring Tahoma skews strip/popup widths). Falls back
+/// to Arial metrics, then a per-class heuristic.
 fn est_text_width(text: &str) -> f32 {
     font_text_width(text).unwrap_or_else(|| {
         text.chars()
@@ -165,8 +165,9 @@ fn ui_font() -> Option<&'static ab_glyph::FontVec> {
     static FONT: std::sync::OnceLock<Option<ab_glyph::FontVec>> = std::sync::OnceLock::new();
     FONT.get_or_init(|| {
         // WinForms `Control.DefaultFont` = Microsoft Sans Serif
-        // 8.25pt (micross.ttf); Tahoma is metric-identical and ships
-        // with macOS — prefer it, then Arial as fallback.
+        // 8.25pt — measure with the REAL face (macOS ships
+        // `Microsoft Sans Serif.ttf`; it is not metric-identical to
+        // Tahoma). Tahoma then Arial are fallbacks for hosts lacking it.
         let candidates: &[&str] = if cfg!(windows) {
             &[
                 r"C:\Windows\Fonts\micross.ttf",
@@ -175,6 +176,7 @@ fn ui_font() -> Option<&'static ab_glyph::FontVec> {
             ]
         } else if cfg!(target_os = "macos") {
             &[
+                "/System/Library/Fonts/Supplemental/Microsoft Sans Serif.ttf",
                 "/System/Library/Fonts/Supplemental/Tahoma.ttf",
                 "/System/Library/Fonts/Supplemental/Arial.ttf",
             ]
@@ -1638,6 +1640,106 @@ fn foreground_appkit(ns_view: *mut core::ffi::c_void) -> bool {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn foreground_window_handle(_handle: &slint::WindowHandle) -> bool {
+    false
+}
+
+/// C# launcher `ShowMe`'s `TopMost` pulse (`MacroLauncher.WinForms/
+/// MainForm.cs:53-63`): `TopMost = true` then restore the previous value
+/// — a z-order flicker that does NOT activate the app or steal key
+/// status. This is deliberately weaker than [`foreground_window`], which
+/// serves the recorder's `_mainForm.Show() + Focus()` /
+/// `RecordForm_FormClosing` paths where activation IS the C# behavior.
+/// Best-effort — returns `false` where no native handle is available.
+pub fn pulse_topmost(window: &slint::Window) -> bool {
+    pulse_topmost_handle(&window.window_handle())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn pulse_topmost_handle(handle: &slint::WindowHandle) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(rwh) = handle.window_handle() else {
+        return false;
+    };
+    match rwh.as_raw() {
+        #[cfg(windows)]
+        RawWindowHandle::Win32(win) => {
+            pulse_topmost_win32(win.hwnd.get() as *mut core::ffi::c_void)
+        }
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(appkit) => pulse_topmost_appkit(appkit.ns_view.as_ptr()),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn pulse_topmost_win32(hwnd: *mut core::ffi::c_void) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
+    };
+    let hwnd = hwnd as HWND;
+    unsafe {
+        // WinForms `TopMost` setter = `SetWindowPos` into/out of the
+        // topmost band; `SWP_NOACTIVATE` keeps the pulse from stealing
+        // foreground, matching the C# toggle which never calls Activate.
+        // Read `WS_EX_TOPMOST` first so an already-topmost window is
+        // restored to topmost, like `TopMost = topMost`.
+        let was_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) & WS_EX_TOPMOST != 0;
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let restore = if was_topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            restore,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn pulse_topmost_appkit(ns_view: *mut core::ffi::c_void) -> bool {
+    use objc2_app_kit::{NSFloatingWindowLevel, NSView};
+    unsafe {
+        let view = &*(ns_view as *const NSView);
+        if let Some(window) = view.window() {
+            // `WindowState = Normal` in `ShowMe` — winit does not report
+            // miniaturize on macOS, so probe `isMiniaturized` like
+            // `foreground_appkit` does.
+            if window.isMiniaturized() {
+                window.deminiaturize(None);
+            }
+            // `TopMost = true; TopMost = old`: WinForms' TopMost on
+            // macOS raises `NSWindow.level` into the floating band — a
+            // z-order flicker only. No `makeKeyAndOrderFront` and no
+            // `NSApplication.activate`: the C# pulse never steals key
+            // status.
+            let old_level = window.level();
+            window.setLevel(NSFloatingWindowLevel);
+            window.setLevel(old_level);
+        }
+    }
+    true
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn pulse_topmost_handle(_handle: &slint::WindowHandle) -> bool {
     false
 }
 

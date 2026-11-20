@@ -481,6 +481,19 @@ fn finished_count(events: &Arc<Mutex<Vec<PlaybackEvent>>>) -> usize {
         .count()
 }
 
+/// `ProgressChanged` fires once per executed command. For straight-line
+/// fixtures (no IF/GOTO/REPEAT flow control) that equals the parsed
+/// command count — `<int> : ` delay prefixes included, since each folds
+/// into its own `DelayCommand`.
+fn progress_count(events: &Arc<Mutex<Vec<PlaybackEvent>>>) -> usize {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, PlaybackEvent::ProgressChanged { .. }))
+        .count()
+}
+
 fn wait_finished(f: &Fixture, timeout_ms: u64) -> bool {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while Instant::now() < deadline {
@@ -835,6 +848,71 @@ fn simple_fixtures_play_to_completion() {
         });
         assert!(wait_finished(&f, 60_000), "{name} did not finish");
         assert_eq!(finished_count(&f.events), 1, "{name}");
+        match name {
+            // DELAYs are host-silent; the delay-prefixed Mouse Click,
+            // Enter KeyPress and TYPE TEXT still ran their host calls.
+            "01-delays.mcr" | "15-compiled-exe-trailer.mcr" => {
+                assert!(f.rig.has_call("set_cursor_pos"), "{name}");
+                assert!(f.rig.has_call("send_mouse_button"), "{name}");
+                assert!(f.rig.has_call("send_key"), "{name}");
+                assert!(f.rig.has_call("clipboard_set_text"), "{name}");
+                assert_eq!(
+                    progress_count(&f.events),
+                    parse(&fixture_text(name)).len(),
+                    "{name}"
+                );
+            }
+            // 19 Mouse commands: 18 position the cursor (the
+            // `useCurXY=1` Click skips it), 22 button/wheel injections
+            // (Click/RightClick are down+up pairs).
+            "02-mouse.mcr" => {
+                assert_eq!(f.rig.call_count("set_cursor_pos"), 18, "{name}");
+                assert_eq!(f.rig.call_count("send_mouse_button"), 22, "{name}");
+                assert_eq!(
+                    progress_count(&f.events),
+                    parse(&fixture_text(name)).len(),
+                    "{name}"
+                );
+            }
+            // 33 Keyboard commands -> 57 send_key calls (KeyPress is a
+            // down+up pair) plus the 3 modifier KeyUps at finish.
+            "03-keyboard.mcr" => {
+                assert_eq!(f.rig.call_count("send_key"), 60, "{name}");
+                assert!(!f.rig.has_call("set_cursor_pos"), "{name}");
+                assert!(!f.rig.has_call("send_mouse_button"), "{name}");
+                assert_eq!(
+                    progress_count(&f.events),
+                    parse(&fixture_text(name)).len(),
+                    "{name}"
+                );
+            }
+            // 4 TYPE TEXT + 2 TYPE DATE + 2 TYPE ENVIRONMENT clipboard
+            // dances (each: clear + set + Ctrl+V) and 4 SET CLIPBOARD.
+            // The first IF CLIPBOARD EQUALS is false and has no
+            // ELSE/ENDIF, so its scan runs off the end — INCREMENT
+            // CLIPBOARD, CLEAR CLIPBOARD, PASTE and WAIT FOR CURSOR
+            // never run (hence no is_wait_cursor).
+            "04-text-clipboard.mcr" => {
+                assert_eq!(f.rig.call_count("clipboard_clear"), 8, "{name}");
+                assert_eq!(f.rig.call_count("send_key"), 35, "{name}");
+                assert_eq!(f.rig.call_count("prompt_string"), 1, "{name}");
+                assert!(f.rig.has_call("clipboard_get_text"), "{name}");
+                assert!(!f.rig.has_call("is_wait_cursor"), "{name}");
+                assert_eq!(progress_count(&f.events), 13, "{name}");
+            }
+            // Only the 3 TYPE TEXTs before the IFs run their clipboard
+            // dances (3 clears, 12 paste send_keys + 3 finish KeyUps);
+            // the false IF CLIPBOARD EQUALS scans off the end, skipping
+            // the trailing TYPE TEXTs and SET CLIPBOARD.
+            "14-escapes.mcr" => {
+                assert_eq!(f.rig.call_count("show_message"), 1, "{name}");
+                assert_eq!(f.rig.call_count("confirm_yes_no"), 1, "{name}");
+                assert_eq!(f.rig.call_count("clipboard_clear"), 3, "{name}");
+                assert_eq!(f.rig.call_count("send_key"), 15, "{name}");
+                assert_eq!(progress_count(&f.events), 7, "{name}");
+            }
+            _ => unreachable!("unexpected fixture {name}"),
+        }
     }
 }
 
@@ -895,6 +973,26 @@ fn keyboard_and_mouse_fixtures_play_to_completion() {
         let f = play_fixture(name);
         assert!(wait_finished(&f, 15_000), "{name} did not finish");
         assert_eq!(finished_count(&f.events), 1, "{name}");
+        // Straight-line streams: every parsed command (delay-prefix
+        // DelayCommands included) produced a ProgressChanged.
+        assert_eq!(
+            progress_count(&f.events),
+            parse(&fixture_text(name)).len(),
+            "{name}"
+        );
+        if name.starts_with("28-keyboard") {
+            // Pure keyboard streams: send_key per key event, zero mouse.
+            assert!(f.rig.call_count("send_key") >= 10, "{name}");
+            assert!(!f.rig.has_call("set_cursor_pos"), "{name}");
+            assert!(!f.rig.has_call("send_mouse_button"), "{name}");
+        } else {
+            // Pure mouse streams: cursor moves + button/wheel injects.
+            // No keyboard commands, so the only send_key calls are the
+            // three modifier KeyUps the engine emits at finish.
+            assert!(f.rig.call_count("set_cursor_pos") >= 1, "{name}");
+            assert!(f.rig.call_count("send_mouse_button") >= 1, "{name}");
+            assert_eq!(f.rig.call_count("send_key"), 3, "{name}");
+        }
     }
 }
 
@@ -913,6 +1011,57 @@ fn file_cmd_fixtures_play_to_completion() {
         let f = play_fixture(name);
         assert!(wait_finished(&f, 15_000), "{name} did not finish");
         assert_eq!(finished_count(&f.events), 1, "{name}");
+        match name {
+            // DELETE FILE / COPY FILE are real fs ops on nonexistent
+            // fixture paths — they have NO host-call surface at all.
+            // The only send_key calls are the three modifier KeyUps
+            // the engine emits at finish.
+            "30-file-cmds-delete-copy.mcr" => {
+                assert_eq!(f.rig.call_count("send_key"), 3, "{name}");
+                assert!(!f.rig.has_call("open_file"), "{name}");
+                assert_eq!(
+                    progress_count(&f.events),
+                    parse(&fixture_text(name)).len(),
+                    "{name}"
+                );
+            }
+            // IF FILE EXISTS is pure fs too: the first false check's
+            // ELSE/ENDIF-less scan runs off the end, so at most a few
+            // probes run — but never any host surface beyond finish.
+            "30-file-cmds-if-exists.mcr" => {
+                assert_eq!(f.rig.call_count("send_key"), 3, "{name}");
+                assert!(!f.rig.has_call("open_file"), "{name}");
+            }
+            // Eight OPEN FILE commands (one delay-prefixed) -> eight
+            // open_file calls.
+            "30-file-cmds-open-file.mcr" => {
+                assert_eq!(f.rig.call_count("open_file"), 8, "{name}");
+                assert!(f.rig.log_contains("open_file", "notepad.exe"), "{name}");
+                assert_eq!(
+                    progress_count(&f.events),
+                    parse(&fixture_text(name)).len(),
+                    "{name}"
+                );
+            }
+            // Six RUN CSHARP commands -> six unsupported-execution
+            // messages through the playback host.
+            "30-file-cmds-run-csharp.mcr" => {
+                assert_eq!(f.rig.call_count("show_message"), 6, "{name}");
+                assert!(f
+                    .rig
+                    .messages
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|m| m.contains("RUN CSHARP execution is not supported")));
+                assert_eq!(
+                    progress_count(&f.events),
+                    parse(&fixture_text(name)).len(),
+                    "{name}"
+                );
+            }
+            _ => unreachable!("unexpected fixture {name}"),
+        }
     }
 }
 
@@ -940,9 +1089,11 @@ fn process_wait_exists_fixture_plays_to_completion() {
 /// `32-window-cmds-*.mcr`: SWITCH TO/CLOSE/MOVE WINDOW and the
 /// IF WINDOW IN FOCUS / IF WINDOW EXISTS families — no waits, so a
 /// scripted `window_exists = true` + foreground title is enough.
-/// `fg_title = "Untitled - Notepad"` satisfies the exact-match IN FOCUS
-/// checks and the `.*Notepad.*` regex; the stray `ELSE`/`ENDIF` pair in
-/// `32-window-cmds-if.mcr` has no owning IF and is inert.
+/// `fg_title = "Untitled - Notepad"` satisfies the `.*Notepad.*` regex
+/// and the bare `Notepad` like-match; the `Untitled :: - Notepad`
+/// captions unescape to "Untitled : - Notepad" (colon, not dash) and
+/// do NOT match — documented per-fixture below. The stray `ELSE`/`ENDIF`
+/// pair in `32-window-cmds-if.mcr` has no owning IF and is inert.
 #[test]
 fn window_cmd_fixtures_play_to_completion() {
     for name in [
@@ -957,19 +1108,43 @@ fn window_cmd_fixtures_play_to_completion() {
         });
         assert!(wait_finished(&f, 10_000), "{name} did not finish");
         assert_eq!(finished_count(&f.events), 1, "{name}");
+        match name {
+            // IF#1 `Notepad` like-matches "Untitled - Notepad"; IF#2's
+            // `Untitled :: - Notepad` unescapes to "Untitled : - Notepad"
+            // which does NOT regex-match the dash title -> false, and
+            // its ELSE/ENDIF scan (through the six nested IF WINDOW
+            // EXISTS) runs off the end — the SWITCH/CLOSE tail and the
+            // window_exists probes never run. Exactly two focus probes.
+            "32-window-cmds-if.mcr" => {
+                assert_eq!(f.rig.call_count("foreground_window_title"), 2, "{name}");
+                assert!(!f.rig.has_call("window_exists"), "{name}");
+            }
+            // Six MOVE WINDOW commands -> six set_window_rect_by_title.
+            "32-window-cmds-move.mcr" => {
+                assert_eq!(f.rig.call_count("set_window_rect_by_title"), 6, "{name}");
+            }
+            // Seven SWITCH TO WINDOW + five CLOSE WINDOW commands.
+            "32-window-cmds-switch-close.mcr" => {
+                assert_eq!(f.rig.call_count("switch_to_window_by_title"), 7, "{name}");
+                assert_eq!(f.rig.call_count("close_window_by_title"), 5, "{name}");
+            }
+            // Scripted host: 2 SWITCH (one delay-prefixed), 2 MOVE
+            // (one per IF body), 1 unconditional CLOSE (`200 :`), 1
+            // IF WINDOW EXISTS probe, 2 IF WINDOW IN FOCUS probes.
+            // The last IN FOCUS checks `Untitled :: - Notepad` which
+            // unescapes to "Untitled : - Notepad" — no match on the
+            // dash title — so its `100 : CLOSE WINDOW : Notepad` is
+            // skipped by the ELSE/ENDIF scan.
+            "32-window-cmds-workflow.mcr" => {
+                assert_eq!(f.rig.call_count("switch_to_window_by_title"), 2, "{name}");
+                assert_eq!(f.rig.call_count("set_window_rect_by_title"), 2, "{name}");
+                assert_eq!(f.rig.call_count("close_window_by_title"), 1, "{name}");
+                assert_eq!(f.rig.call_count("window_exists"), 1, "{name}");
+                assert_eq!(f.rig.call_count("foreground_window_title"), 2, "{name}");
+            }
+            _ => unreachable!("unexpected fixture {name}"),
+        }
     }
-    // The window surface was actually exercised.
-    let f = play_fixture_with("32-window-cmds-move.mcr", |rig| {
-        rig.window_exists_result.store(true, Ordering::SeqCst);
-    });
-    assert!(wait_finished(&f, 10_000));
-    assert!(f.rig.has_call("set_window_rect_by_title"));
-    let f = play_fixture_with("32-window-cmds-switch-close.mcr", |rig| {
-        rig.window_exists_result.store(true, Ordering::SeqCst);
-    });
-    assert!(wait_finished(&f, 10_000));
-    assert!(f.rig.has_call("switch_to_window_by_title"));
-    assert!(f.rig.has_call("close_window_by_title"));
 }
 
 /// `33-playmacro-*.mcr`: PLAY MACRO is a runtime no-op under
@@ -989,6 +1164,31 @@ fn playmacro_fixtures_play_to_completion() {
         let f = play_fixture(name);
         assert!(wait_finished(&f, 10_000), "{name} did not finish");
         assert_eq!(finished_count(&f.events), 1, "{name}");
+        match name {
+            // PLAY MACRO is a runtime no-op: no host calls beyond the
+            // finish boilerplate, and every parsed command (comments,
+            // the delay-prefixed PLAY MACRO) still produced a
+            // ProgressChanged — straight-line, so it equals parse len.
+            "33-playmacro-basic.mcr" => {
+                assert_eq!(f.rig.call_count("send_key"), 3, "{name}");
+                assert_eq!(
+                    progress_count(&f.events),
+                    parse(&fixture_text(name)).len(),
+                    "{name}"
+                );
+            }
+            // child: LABEL/GOTO flow plus one `Keyboard : A : KeyPress`
+            // -> 2 command send_key calls + 3 finish KeyUps.
+            "33-playmacro-child.mcr" => {
+                assert_eq!(f.rig.call_count("send_key"), 5, "{name}");
+            }
+            // edge: REPEAT/IF FILE EXISTS wrap PLAY MACRO no-ops; no
+            // input commands -> finish boilerplate only.
+            "33-playmacro-edge.mcr" | "33-playmacro-parent.mcr" => {
+                assert_eq!(f.rig.call_count("send_key"), 3, "{name}");
+            }
+            _ => unreachable!("unexpected fixture {name}"),
+        }
     }
 }
 
@@ -1009,6 +1209,29 @@ fn delay_prefix_fixtures_play_to_completion() {
         let f = play_fixture(name);
         assert!(wait_finished(&f, 10_000), "{name} did not finish");
         assert_eq!(finished_count(&f.events), 1, "{name}");
+        // The fixture's whole point: every `<int> : ` prefix folded
+        // into a DelayCommand, so the executed-command count (one
+        // ProgressChanged each) equals the parsed command count —
+        // including prefixes before unknown commands (`100 : NOT A
+        // REAL COMMAND`) and the double-prefix quirk.
+        assert_eq!(
+            progress_count(&f.events),
+            parse(&fixture_text(name)).len(),
+            "{name}"
+        );
+        if name == "34-delay-prefix-whitespace.mcr" {
+            // The one surviving Mouse command (`100 :  Mouse` with a
+            // leading-space keyword parses as delay-only) -> exactly
+            // one cursor move + one Click down/up pair.
+            assert_eq!(f.rig.call_count("set_cursor_pos"), 1, "{name}");
+            assert_eq!(f.rig.call_count("send_mouse_button"), 2, "{name}");
+        } else {
+            // values/quirks are pure DELAY streams — no input host
+            // calls beyond the finish boilerplate.
+            assert_eq!(f.rig.call_count("send_key"), 3, "{name}");
+            assert!(!f.rig.has_call("set_cursor_pos"), "{name}");
+            assert!(!f.rig.has_call("send_mouse_button"), "{name}");
+        }
     }
 }
 
@@ -1150,6 +1373,51 @@ fn pixel_and_image_edge_fixtures_play_to_completion() {
         let f = play_fixture(name);
         assert!(wait_finished(&f, 15_000), "{name} did not finish");
         assert_eq!(finished_count(&f.events), 1, "{name}");
+        // The Rig screen is 0x0 with no capture: every screen probe
+        // takes the documented not-found path, the first false IF's
+        // ELSE/ENDIF-less scan runs off the end, and no match ever
+        // moves the cursor.
+        assert!(!f.rig.has_call("set_cursor_pos"), "{name}");
+        match name {
+            // Eight FIND PIXEL commands, no IFs: all run; the 0x0
+            // screen makes find_pixel bail right after the dimension
+            // probes — no capture, no pixel reads.
+            "24-if-pixel-find-pixel.mcr" => {
+                assert_eq!(
+                    progress_count(&f.events),
+                    parse(&fixture_text(name)).len(),
+                    "{name}"
+                );
+                assert_eq!(f.rig.call_count("screen_width"), 8, "{name}");
+                assert_eq!(f.rig.call_count("screen_height"), 8, "{name}");
+                assert!(!f.rig.has_call("capture_screen_rgb24"), "{name}");
+            }
+            // First IF PIXEL COLOR EQUALS fails and scans off the end:
+            // exactly one get_pixel_rgb + one 1x1 capture probe.
+            "24-if-pixel-color-equals.mcr" => {
+                assert_eq!(f.rig.call_count("get_pixel_rgb"), 1, "{name}");
+                assert_eq!(f.rig.call_count("capture_screen_rgb24"), 1, "{name}");
+            }
+            // First IF PIXEL FOUND fails on the empty screen (find_pixel
+            // returns before any capture): one dimension probe pair.
+            "24-if-pixel-found.mcr" => {
+                assert_eq!(f.rig.call_count("screen_width"), 1, "{name}");
+                assert_eq!(f.rig.call_count("screen_height"), 1, "{name}");
+                assert!(!f.rig.has_call("capture_screen_rgb24"), "{name}");
+            }
+            // 25-if-image-*: IF IMAGE captures BEFORE checking its
+            // payload (documented quirk), so exactly one
+            // capture_screen_rgb24 runs before the first false
+            // IF IMAGE scans off the end; FIND IMAGE commands bail in
+            // image_search_region on the 0x0 screen (no capture).
+            "25-if-image-basics.mcr"
+            | "25-if-image-field-edges.mcr"
+            | "25-if-image-payload-quirks.mcr" => {
+                assert_eq!(f.rig.call_count("capture_screen_rgb24"), 1, "{name}");
+                assert!(f.rig.has_call("screen_width"), "{name}");
+            }
+            _ => unreachable!("unexpected fixture {name}"),
+        }
     }
 }
 

@@ -720,4 +720,145 @@ mod tests {
         // Recorder and launcher should (very likely) differ.
         assert_ne!(p1, port_for_mutex(LAUNCHER_MUTEX_NAME));
     }
+
+    /// Drain whatever a fake peer sends after the greeting exchange.
+    /// The peer drops/half-closes (or stays silent) so the read
+    /// terminates; a read timeout is the safety net.
+    fn read_all_peer(stream: &mut TcpStream) -> Vec<u8> {
+        stream
+            .set_read_timeout(Some(StdDuration::from_secs(10)))
+            .unwrap();
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => received.extend_from_slice(&chunk[..n]),
+            }
+        }
+        received
+    }
+
+    /// A foreign service occupying the port sends a garbage greeting:
+    /// `send_request` must error and must NOT write request bytes —
+    /// the port-collision safety `send_request`'s docs promise.
+    #[test]
+    fn send_request_rejects_garbage_greeting_without_writing() {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Wrong greeting at the right length so the client's
+            // `read_exact` completes and the comparison fails.
+            stream
+                .write_all(&vec![b'X'; INSTANCE_GREETING.len()])
+                .unwrap();
+            stream.flush().unwrap();
+            // A correct client drops the socket here (EOF); collect
+            // anything that arrives before then — it must be nothing.
+            let received = read_all_peer(&mut stream);
+            tx.send(received).unwrap();
+        });
+
+        let err = send_request(
+            addr,
+            &ShowMeRequest {
+                path: Some("/tmp/should-never-arrive.mcr".into()),
+                autoplay: true,
+                ..ShowMeRequest::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let received = rx.recv_timeout(StdDuration::from_secs(10)).unwrap();
+        assert!(
+            received.is_empty(),
+            "client wrote {received:?} after a bad greeting"
+        );
+        server.join().unwrap();
+    }
+
+    /// Same guarantee when the peer accepts TCP but never greets at
+    /// all: the client's greeting read times out (IO_TIMEOUT) and no
+    /// request bytes are written.
+    #[test]
+    fn send_request_no_greeting_errors_without_writing() {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Send nothing; just observe what the client writes.
+            let received = read_all_peer(&mut stream);
+            tx.send(received).unwrap();
+        });
+
+        let err = send_request(addr, &ShowMeRequest::default()).unwrap_err();
+        // SO_RCVTIMEO surfaces as WouldBlock on most platforms,
+        // TimedOut on some — either way the greeting read failed.
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "unexpected error kind: {err:?}"
+        );
+
+        let received = rx.recv_timeout(StdDuration::from_secs(15)).unwrap();
+        assert!(
+            received.is_empty(),
+            "client wrote {received:?} without a greeting"
+        );
+        server.join().unwrap();
+    }
+
+    /// A request larger than `MAX_REQUEST_BYTES` is rejected on size
+    /// alone — the server must NOT wait for the client's half-close/EOF
+    /// before erroring (a stalled client cannot park the accept loop).
+    #[test]
+    fn oversized_request_rejected_without_waiting_for_eof() {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (result_tx, result_rx) = mpsc::channel();
+        let (dispatch_tx, dispatch_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let result = handle_client(stream, &move |req| {
+                let _ = dispatch_tx.send(req);
+            });
+            result_tx.send(result).unwrap();
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(StdDuration::from_secs(10)))
+            .unwrap();
+        // Consume the greeting like a real client would.
+        let mut greeting = vec![0u8; INSTANCE_GREETING.len()];
+        client.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, INSTANCE_GREETING);
+
+        // Write more than the cap — one byte over is enough — but do
+        // NOT half-close: EOF never arrives, so a correct server must
+        // reject purely on the buffered size.
+        let payload = vec![b'x'; (MAX_REQUEST_BYTES + 1) as usize];
+        client.write_all(&payload).unwrap();
+        client.flush().unwrap();
+
+        // Correct behaviour errors in milliseconds; waiting for the
+        // EOF/total deadline would take ~TOTAL_IO_TIMEOUT (10s), so a
+        // 5s receive bound distinguishes the two.
+        let result = result_rx
+            .recv_timeout(StdDuration::from_secs(5))
+            .expect("server did not reject the oversized request promptly");
+        assert!(result.is_err(), "oversized request was accepted");
+        // And the callback must never have run.
+        assert!(matches!(
+            dispatch_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected)
+        ));
+        server.join().unwrap();
+    }
 }

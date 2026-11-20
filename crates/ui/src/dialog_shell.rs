@@ -540,11 +540,13 @@ fn center_dialog_screen_retry<T: ComponentHandle + 'static>(weak: slint::Weak<T>
     // The working area is in points on macOS and physical px on Windows;
     // `child_size`/`set_position` are always physical px.
     let (wx, wy) = crate::strips::strip_position_pixels(wx, wy, child.scale_factor());
-    let sf = child.scale_factor();
     #[cfg(windows)]
     let (ww, wh) = (ww, wh);
     #[cfg(not(windows))]
-    let (ww, wh) = ((ww as f32 * sf) as i32, (wh as f32 * sf) as i32);
+    let (ww, wh) = {
+        let sf = child.scale_factor();
+        ((ww as f32 * sf) as i32, (wh as f32 * sf) as i32)
+    };
     let x = wx + (ww - child_size.width as i32) / 2;
     let y = wy + (wh - child_size.height as i32) / 2;
     child.set_position(slint::PhysicalPosition::new(x, y));
@@ -3065,10 +3067,17 @@ pub fn confirm_app_close(ctx: &ShellCtx) -> bool {
     if !ctx.state.borrow().dirty() {
         return true;
     }
+    // C# `MessageBoxIcon.Question` (32) — rfd has no question level;
+    // Info is the closest (same choice as `confirm_yes_no_titled` and
+    // `UiRequest::ConfirmYesNo`), Warning would wrongly imply an error.
+    // Residual: C# also passes `MessageBoxDefaultButton.Button1`; rfd's
+    // `MessageDialog` exposes no default-button API, so the platform
+    // default applies (on macOS NSAlert's first button = Yes, which
+    // coincidentally matches Button1).
     let choice = message_dialog()
         .set_title("Confirm")
         .set_description("Changes are not saved! Would you like to save your changes?")
-        .set_level(rfd::MessageLevel::Warning)
+        .set_level(rfd::MessageLevel::Info)
         .set_buttons(rfd::MessageButtons::YesNoCancel)
         .show();
     match choice {
@@ -3126,7 +3135,11 @@ fn save_for_close(ctx: &ShellCtx) {
 /// reflects `WindowState == Maximized`; otherwise `Top`/`Left`/`Width`/
 /// `Height` are written back. C# stores them in the registry — the port
 /// persists through the JSON settings store like every other setting.
-pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window) {
+/// `component_maximized` is the Slint-side `window-maximized` flag —
+/// `window.is_maximized()` is unreliable on borderless NSWindows, so
+/// every caller ORs it with the flag its maximize paths keep in sync
+/// (same pattern as `main.rs` caption toggles / `strips.rs`).
+pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window, component_maximized: bool) {
     let mut state = ctx.state.borrow_mut();
     let mut settings = state.settings().clone();
     let sf = window.scale_factor();
@@ -3139,7 +3152,7 @@ pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window) {
     // C# Width/Height are outer dims, so add the frame extras back,
     // including the emulated Windows non-client frame our borderless
     // window does not have (`WIN_FRAME_EMU`, see `apply_startup_geometry`).
-    let maximized = window.is_maximized();
+    let maximized = component_maximized || window.is_maximized();
     if !maximized {
         let (ex, ey) = crate::strips::native_frame_extra(window);
         let (emu_w, emu_h) = crate::strips::WIN_FRAME_EMU;
@@ -3170,7 +3183,18 @@ pub fn close_app(ctx: &ShellCtx, window: &slint::Window, autoclose: bool) -> boo
         return false;
     }
     if app::cli::env_args_lossy().count() == 1 || !autoclose {
-        save_window_geometry(ctx, window);
+        // `is_maximized()` is unreliable on borderless NSWindows — OR it
+        // with the Slint-side `window-maximized` flag. `ctx.window` is
+        // the `MainWindow` weak and `close_app` only ever persists the
+        // main window's geometry (`MainForm_FormClosing`), so the flag
+        // is read straight from the component; a dead weak falls back
+        // to the OS query alone.
+        let component_maximized = ctx
+            .window
+            .upgrade()
+            .map(|w| w.get_window_maximized())
+            .unwrap_or(false);
+        save_window_geometry(ctx, window, component_maximized);
     }
     let _ = slint::quit_event_loop();
     true

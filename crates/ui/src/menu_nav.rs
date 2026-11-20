@@ -45,7 +45,22 @@ pub enum NavKey {
     Alt,
     /// F10 — same menu-mode toggle as Alt in WinForms.
     F10,
+    /// Home — first selectable row (WinForms ToolStripDropDown).
+    Home,
+    /// End — last selectable row.
+    End,
+    /// PageUp — highlight up one page of selectable rows.
+    PageUp,
+    /// PageDown — highlight down one page of selectable rows.
+    PageDown,
+    /// Space — activates the highlighted row like Enter (WinForms menus).
+    Space,
 }
+
+/// Rows a PageUp/PageDown moves the highlight by. WinForms pages by the
+/// dropdown's visible item count; the port has no viewport model for the
+/// menu surfaces, so a fixed page approximates it.
+pub const PAGE_ROWS: i32 = 10;
 
 impl NavKey {
     pub fn from_code(code: i32) -> Option<NavKey> {
@@ -58,6 +73,11 @@ impl NavKey {
             5 => NavKey::Esc,
             6 => NavKey::Alt,
             7 => NavKey::F10,
+            8 => NavKey::Home,
+            9 => NavKey::End,
+            10 => NavKey::PageUp,
+            11 => NavKey::PageDown,
+            12 => NavKey::Space,
             _ => return None,
         })
     }
@@ -142,9 +162,26 @@ fn first_sel(rows: &[NavRow]) -> i32 {
         .unwrap_or(-1)
 }
 
+/// Last selectable row index, -1 when the level has none.
+fn last_sel(rows: &[NavRow]) -> i32 {
+    rows.iter()
+        .rposition(|r| r.selectable)
+        .map(|i| i as i32)
+        .unwrap_or(-1)
+}
+
 /// Next selectable row after `from` in direction `dir` (+1/-1);
-/// -1 when the level ends (WinForms does not wrap vertically).
+/// -1 when the level ends (WinForms does not wrap vertically). From
+/// "no highlight" (-1) Down lands on the first selectable row and Up
+/// on the last — the WinForms `ToolStripDropDown` rule.
 fn step(rows: &[NavRow], from: i32, dir: i32) -> i32 {
+    if from < 0 {
+        return if dir > 0 {
+            first_sel(rows)
+        } else {
+            last_sel(rows)
+        };
+    }
     let mut i = from + dir;
     while i >= 0 && (i as usize) < rows.len() {
         if rows[i as usize].selectable {
@@ -153,6 +190,38 @@ fn step(rows: &[NavRow], from: i32, dir: i32) -> i32 {
         i += dir;
     }
     -1
+}
+
+/// Home/End target: first/last selectable row.
+fn edge_sel(rows: &[NavRow], first: bool) -> i32 {
+    if first {
+        first_sel(rows)
+    } else {
+        last_sel(rows)
+    }
+}
+
+/// PageUp/PageDown: advance the highlight up to `PAGE_ROWS` selectable
+/// rows in `dir`, stopping at the level's end. From "no highlight"
+/// (-1) PageDown lands on the first selectable row and PageUp on the
+/// last (same rule as `step`). Returns `from` when nothing moved.
+fn page_step(rows: &[NavRow], from: i32, dir: i32) -> i32 {
+    if from < 0 {
+        return if dir > 0 {
+            first_sel(rows)
+        } else {
+            last_sel(rows)
+        };
+    }
+    let mut cur = from;
+    for _ in 0..PAGE_ROWS {
+        let next = step(rows, cur, dir);
+        if next < 0 || next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
 }
 
 fn get(rows: &[NavRow], i: i32) -> Option<&NavRow> {
@@ -414,6 +483,71 @@ fn vertical_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level, dir: i32) {
     }
 }
 
+/// Home/End: jump the level's highlight to its first/last selectable
+/// row. On the title strip the "rows" are the TITLES menu titles
+/// (always selectable); PageUp/PageDown are dropdown-only keys and do
+/// nothing on the strip.
+fn edge_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level, first: bool) {
+    match lvl {
+        Level::Title => {
+            s.sel_top = if first { 0 } else { TITLES as i32 - 1 };
+            s.menu_kb = true;
+        }
+        Level::Drop => {
+            let rows = drop_rows_at(ctx, s.open_index);
+            let next = edge_sel(rows, first);
+            if next >= 0 {
+                s.sel_drop = next;
+            }
+            s.menu_kb = true;
+        }
+        Level::Sub1 => {
+            let next = edge_sel(ctx.mid, first);
+            if next >= 0 {
+                s.sel_mid = next;
+            }
+            s.menu_kb = true;
+        }
+        Level::Leaf => {
+            let next = edge_sel(ctx.leaf, first);
+            if next >= 0 {
+                s.sel_leaf = next;
+            }
+            s.menu_kb = true;
+        }
+    }
+}
+
+/// PageUp/PageDown: move the level's highlight a page of selectable
+/// rows. No-op on the title strip (WinForms menu bar has no paging).
+fn page_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level, dir: i32) {
+    match lvl {
+        Level::Title => {}
+        Level::Drop => {
+            let rows = drop_rows_at(ctx, s.open_index);
+            let next = page_step(rows, s.sel_drop, dir);
+            if next >= 0 {
+                s.sel_drop = next;
+            }
+            s.menu_kb = true;
+        }
+        Level::Sub1 => {
+            let next = page_step(ctx.mid, s.sel_mid, dir);
+            if next >= 0 {
+                s.sel_mid = next;
+            }
+            s.menu_kb = true;
+        }
+        Level::Leaf => {
+            let next = page_step(ctx.leaf, s.sel_leaf, dir);
+            if next >= 0 {
+                s.sel_leaf = next;
+            }
+            s.menu_kb = true;
+        }
+    }
+}
+
 /// Advance the menu navigation state machine by one key press.
 ///
 pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
@@ -447,9 +581,25 @@ pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
                 close_innermost(&mut s);
             }
         }
-        NavKey::Enter => {
+        NavKey::Enter | NavKey::Space => {
+            // WinForms menus treat Space like Enter on the selected item.
             if s.open_index >= 0 || s.menu_kb {
                 activate = enter_row(&mut s, ctx, level(st));
+            }
+        }
+        NavKey::Home | NavKey::End => {
+            if s.open_index >= 0 || s.menu_kb {
+                edge_key(&mut s, ctx, level(st), key == NavKey::Home);
+            }
+        }
+        NavKey::PageUp | NavKey::PageDown => {
+            if s.open_index >= 0 || s.menu_kb {
+                page_key(
+                    &mut s,
+                    ctx,
+                    level(st),
+                    if key == NavKey::PageDown { 1 } else { -1 },
+                );
             }
         }
         NavKey::Up => {
@@ -815,7 +965,9 @@ mod tests {
     }
 
     #[test]
-    fn up_from_no_selection_stays_until_down() {
+    fn up_from_no_selection_lands_on_last_row() {
+        // WinForms ToolStripDropDown: Up with no highlight selects the
+        // LAST selectable row (same rule popup_nav/context_nav follow).
         let st = MenuNavState {
             open_index: 0,
             sel_drop: -1,
@@ -825,9 +977,82 @@ mod tests {
         let m = vec![];
         let l = vec![];
         let res = nav_key(&st, NavKey::Up, &ctx(&menus, &m, &l));
-        assert_eq!(res.state.sel_drop, -1);
-        let res = nav_key(&res.state, NavKey::Down, &ctx(&menus, &m, &l));
+        assert_eq!(res.state.sel_drop, 4); // last selectable in drop()
+                                           // Down from -1 still selects the first selectable row.
+        let res = nav_key(&st, NavKey::Down, &ctx(&menus, &m, &l));
         assert_eq!(res.state.sel_drop, 0);
+    }
+
+    #[test]
+    fn home_end_jump_to_level_edges() {
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: 2,
+            ..Default::default()
+        };
+        let menus = seven_menus();
+        let m = vec![];
+        let l = vec![];
+        let c = ctx(&menus, &m, &l);
+        // Home -> first selectable (0), End -> last selectable (4).
+        let res = nav_key(&st, NavKey::Home, &c);
+        assert_eq!(res.state.sel_drop, 0);
+        let res = nav_key(&st, NavKey::End, &c);
+        assert_eq!(res.state.sel_drop, 4);
+        // Title level: Home/End move across the 7 menu titles.
+        let st_top = MenuNavState {
+            menu_kb: true,
+            sel_top: 3,
+            ..Default::default()
+        };
+        let res = nav_key(&st_top, NavKey::Home, &c);
+        assert_eq!(res.state.sel_top, 0);
+        let res = nav_key(&st_top, NavKey::End, &c);
+        assert_eq!(res.state.sel_top, TITLES as i32 - 1);
+    }
+
+    #[test]
+    fn page_keys_move_a_page_of_selectable_rows() {
+        // drop() selectable rows: 0,1,3,4 — fewer than PAGE_ROWS, so a
+        // page lands on the level's end.
+        let st = MenuNavState {
+            open_index: 0,
+            sel_drop: 0,
+            ..Default::default()
+        };
+        let menus = seven_menus();
+        let m = vec![];
+        let l = vec![];
+        let c = ctx(&menus, &m, &l);
+        let res = nav_key(&st, NavKey::PageDown, &c);
+        assert_eq!(res.state.sel_drop, 4);
+        let res = nav_key(&st, NavKey::PageUp, &c);
+        assert_eq!(res.state.sel_drop, 0);
+        // From -1 PageDown lands on the first selectable row.
+        let st_none = MenuNavState {
+            open_index: 0,
+            sel_drop: -1,
+            ..Default::default()
+        };
+        let res = nav_key(&st_none, NavKey::PageDown, &c);
+        assert_eq!(res.state.sel_drop, 0);
+    }
+
+    #[test]
+    fn space_activates_like_enter() {
+        let st = MenuNavState {
+            menu_kb: true,
+            open_index: 0,
+            sel_drop: 0,
+            ..Default::default()
+        };
+        let menus = seven_menus();
+        let m = vec![];
+        let l = vec![];
+        let c = ctx(&menus, &m, &l);
+        let res = nav_key(&st, NavKey::Space, &c);
+        assert_eq!(res.activate, Some(("a".to_string(), 0)));
+        assert_eq!(res.state.open_index, -1);
     }
 
     #[test]

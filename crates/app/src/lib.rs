@@ -148,7 +148,11 @@ fn pe_signed_payload_end(bytes: &[u8]) -> Option<usize> {
     if size == 0 {
         return None;
     }
-    if file_offset.checked_add(size) == Some(bytes.len()) && file_offset < bytes.len() {
+    // The security directory's file offset is authoritative whenever
+    // the table is present — even when a (technically invalid)
+    // trailing overlay follows the signature. `len - size` is only a
+    // fallback for entries whose offset is unusable.
+    if file_offset > 0 && file_offset < bytes.len() {
         Some(file_offset)
     } else {
         bytes.len().checked_sub(size).filter(|&e| e > 0)
@@ -737,5 +741,128 @@ mod tests {
         );
         assert_eq!(read_payload_file(&upper).unwrap().1, PayloadSource::RawMcr);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Minimal PE32 image buffer of `len` bytes: `MZ` at 0, `e_lfanew`
+    /// = 0x40, `PE\0\0` + a 20-byte COFF header, optional-header magic
+    /// 0x10B at 0x58, `NumberOfRvaAndSizes` at 0xB4 and the security
+    /// directory (index 4) at 0xD8. `len` may truncate the image at any
+    /// point — every read in `pe_signed_payload_end` is bounds-checked.
+    fn fake_pe_image(len: usize, num_dirs: u32, sec_file_offset: u32, sec_size: u32) -> Vec<u8> {
+        let mut img = vec![0u8; len];
+        if len >= 2 {
+            img[0..2].copy_from_slice(b"MZ");
+        }
+        if len >= 0x40 {
+            img[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        }
+        if len >= 0x44 {
+            img[0x40..0x44].copy_from_slice(b"PE\0\0");
+        }
+        if len >= 0x5A {
+            img[0x58..0x5A].copy_from_slice(&0x10Bu16.to_le_bytes());
+        }
+        if len >= 0xB8 {
+            img[0xB4..0xB8].copy_from_slice(&num_dirs.to_le_bytes());
+        }
+        if len >= 0xE0 {
+            img[0xD8..0xDC].copy_from_slice(&sec_file_offset.to_le_bytes());
+            img[0xDC..0xE0].copy_from_slice(&sec_size.to_le_bytes());
+        }
+        img
+    }
+
+    #[test]
+    fn pe_signed_payload_end_rejects_non_pe_and_truncation() {
+        assert_eq!(pe_signed_payload_end(b""), None);
+        assert_eq!(pe_signed_payload_end(b"MZ"), None);
+        assert_eq!(pe_signed_payload_end(b"this is not a pe image"), None);
+        // e_lfanew points past EOF.
+        let mut img = vec![0u8; 0x40];
+        img[0..2].copy_from_slice(b"MZ");
+        img[0x3C..0x40].copy_from_slice(&0x1000u32.to_le_bytes());
+        assert_eq!(pe_signed_payload_end(&img), None);
+        // PE signature + COFF header present but the optional header is
+        // truncated before the magic (needs pe_off + 4 + 20 + 2).
+        assert_eq!(pe_signed_payload_end(&fake_pe_image(0x50, 16, 0, 0)), None);
+        // Magic 0x10B present but truncated before the data-directory
+        // array — the NumberOfRvaAndSizes read must be bounds-checked
+        // (AE16 regression: this used to index out of bounds).
+        for len in [0x5Ausize, 0x60, 0xB0, 0xB4] {
+            let img = fake_pe_image(len, 16, 0x100, 0x20);
+            assert_eq!(pe_signed_payload_end(&img), None, "len {len:#x}");
+            // `extract_embedded_payload` reaches the same helper — it
+            // must return None, not panic.
+            assert_eq!(extract_embedded_payload(&img), None, "len {len:#x}");
+        }
+        // Directory array reachable but fewer than 5 entries — the
+        // security directory (index 4) does not exist.
+        assert_eq!(
+            pe_signed_payload_end(&fake_pe_image(0xE0, 4, 0x100, 0x20)),
+            None
+        );
+        // The security entry itself is truncated.
+        for len in [0xB8usize, 0xD8, 0xDC, 0xDF] {
+            let img = fake_pe_image(len, 16, 0x100, 0x20);
+            assert_eq!(pe_signed_payload_end(&img), None, "len {len:#x}");
+        }
+        // Empty security entry (size == 0).
+        assert_eq!(
+            pe_signed_payload_end(&fake_pe_image(0xE0, 16, 0x100, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn pe_signed_payload_end_offset_semantics() {
+        // file_offset + size == len: the certificate table reaches EOF.
+        assert_eq!(
+            pe_signed_payload_end(&fake_pe_image(0x200, 16, 0x100, 0x100)),
+            Some(0x100)
+        );
+        // Trailing overlay (file_offset + size < len): the security
+        // directory's file offset is authoritative — `len - size` is
+        // NOT used even though it would land elsewhere.
+        assert_eq!(
+            pe_signed_payload_end(&fake_pe_image(0x200, 16, 0x100, 0x40)),
+            Some(0x100)
+        );
+        // Unusable file offset (0 or past EOF) falls back to len - size.
+        assert_eq!(
+            pe_signed_payload_end(&fake_pe_image(0x200, 16, 0, 0x40)),
+            Some(0x1C0)
+        );
+        assert_eq!(
+            pe_signed_payload_end(&fake_pe_image(0x200, 16, 0x300, 0x40)),
+            Some(0x1C0)
+        );
+        // The fallback can't produce a non-positive end.
+        assert_eq!(
+            pe_signed_payload_end(&fake_pe_image(0x200, 16, 0, 0x400)),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_embedded_payload_in_signed_pe() {
+        // PE32 header (0xE0 bytes) whose security directory file offset
+        // marks where the certificate table begins; the payload ends
+        // exactly there, followed by the (fake) certificate bytes.
+        let header = fake_pe_image(0xE0, 16, 0, 0);
+        let payload = b"DELAY : 5\nabortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
+        let cert = b"\x30\x82\x01\x00FAKE-CERTIFICATE-TABLE";
+        let mut exe = append_payload(&header, payload);
+        let payload_end = exe.len();
+        exe.extend_from_slice(cert);
+        // Patch the security directory: file offset = payload end,
+        // size = cert-table length reaching EOF.
+        exe[0xD8..0xDC].copy_from_slice(&(payload_end as u32).to_le_bytes());
+        exe[0xDC..0xE0].copy_from_slice(&(cert.len() as u32).to_le_bytes());
+
+        // Sanity: the signed-end helper reports the cert-table offset.
+        assert_eq!(pe_signed_payload_end(&exe), Some(payload_end));
+        // The payload does NOT reach EOF (the cert table follows), so
+        // only the signed-PE path can accept it.
+        assert_eq!(extract_embedded_payload(&exe), Some(&payload[..]));
     }
 }

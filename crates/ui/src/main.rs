@@ -258,6 +258,26 @@ fn close_popup(win: &ui::MainWindow, surface: ui::popup_nav::Surface) {
     }
 }
 
+/// First selectable `PaletteChild` index of palette entry `spec`
+/// (kind != 1 = not a separator), -1 when none — the highlight a
+/// keyboard-opened `PalettePopup` starts on (WinForms selects the
+/// first item on keyboard open; mouse opens start at -1).
+fn first_palette_child(win: &ui::MainWindow, spec: i32) -> i32 {
+    let Some(entry) = win.get_palette_entries().row_data(spec as usize) else {
+        return -1;
+    };
+    (0..entry.children.row_count())
+        .find(|&i| {
+            entry
+                .children
+                .row_data(i)
+                .map(|c| c.kind != 1)
+                .unwrap_or(false)
+        })
+        .map(|i| i as i32)
+        .unwrap_or(-1)
+}
+
 fn main() -> ExitCode {
     // C# `Program.Main` wraps ALL of Main in try/catch ->
     // `ExceptionForm.ShowDialog(ex.ToString())` then `return` — the
@@ -1114,11 +1134,14 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 if let Some(spec) = res.open_submenu {
                     // Same transition as the slint `open-submenu` callback:
                     // PalettePopup anchored at the "»" button's y, overflow
-                    // closed, Left able to return here.
+                    // closed, Left able to return here. Unlike the mouse
+                    // path (which starts at -1), a KEYBOARD-opened submenu
+                    // highlights its first selectable child — WinForms
+                    // selects the first item on keyboard open.
                     win.set_palette_open_index(spec);
                     win.set_palette_open_y(win.get_palette_overflow_y());
                     win.set_palette_overflow_open(false);
-                    win.set_palette_hl(-1);
+                    win.set_palette_hl(first_palette_child(&win, spec));
                     win.set_overflow_hl(-1);
                     win.set_palette_popup_from_overflow(true);
                 }

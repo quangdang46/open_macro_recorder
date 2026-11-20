@@ -982,13 +982,16 @@ impl IfImageCommand {
     /// Keeps the `position_mouse_to_img` side effect: the C#
     /// `EvaluateCondition` moves the cursor on a hit too.
     pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
-        // Same null-image crash as `evaluate` — C# `EvaluateCondition`
-        // dereferences `ImageToFind` unconditionally.
-        let Some(bytes) = &self.image_bytes else {
-            panic!("IfImageCommand.EvaluateCondition: ImageToFind is null");
-        };
-        // C# IfImageCommand uses SearchRegion ?? full screen with NO
-        // clamping, captured via `FindImageCommand.GetScreenshotFromRect`.
+        // C# `IfImageCommand.EvaluateCondition` captures FIRST
+        // (`GetScreenshotFromRect` = cursor-park + 200 ms + capture),
+        // then dereferences `ImageToFind` inside `SearchBitmap` — a null
+        // image crashes the original AFTER the capture side-effects.
+        // The reference `btnTest_Click` calls this same
+        // `EvaluateCondition`, so Test and playback share the ordering
+        // (note: xplat's `EvaluateCondition` checks `ImageBytes == null`
+        // first and returns `NOTFound` — an intentional robustness fix;
+        // we match the original/reference ordering instead). This mirrors
+        // the private `evaluate` above.
         let region = self.search_region.unwrap_or(Rect::new(
             0,
             0,
@@ -999,6 +1002,9 @@ impl IfImageCommand {
         // C# `EvaluateCondition` still calls `CaptureWithCursorPark` even
         // when the stored image cannot be decoded).
         let Some(cap) = capture_with_cursor_park(region, host) else {
+            return self.not_found;
+        };
+        let Some(bytes) = &self.image_bytes else {
             return self.not_found;
         };
         let Some(small) = decode_to_rgb24(bytes) else {

@@ -1249,28 +1249,52 @@ mod tests {
         use std::time::Duration;
 
         let (tx, rx) = mpsc::channel();
-        let launcher = InstanceServer::bind(InstanceKind::Launcher, move |req| {
+        // `InstanceServer::bind` uses the deterministic per-kind port —
+        // a concurrent test binary or a live app holding it must skip
+        // the test, not fail it (`bind_at` ephemeral ports can't work
+        // here: `forward_show_me` always dials `instance_addr`).
+        let launcher = match InstanceServer::bind(InstanceKind::Launcher, move |req| {
             tx.send(req).unwrap();
-        })
-        .unwrap();
+        }) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "forward_show_me_targets_only_launcher_instance: skipping, \
+                     launcher instance port busy: {e}"
+                );
+                return;
+            }
+        };
         // A recorder-kind listener on its own fixed addr must stay
-        // silent — forward_show_me must not connect to it.
+        // silent — forward_show_me must not connect to it. If that
+        // port is busy the silence check is unverifiable, but the
+        // launcher-side assertion still runs.
         let (rtx, rrx) = mpsc::channel();
-        let recorder = InstanceServer::bind(InstanceKind::Recorder, move |req| {
+        let recorder = match InstanceServer::bind(InstanceKind::Recorder, move |req| {
             rtx.send(req).unwrap();
-        })
-        .unwrap();
+        }) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!(
+                    "forward_show_me_targets_only_launcher_instance: recorder \
+                     instance port busy, skipping silence check: {e}"
+                );
+                None
+            }
+        };
 
         LauncherRuntime::forward_show_me().unwrap();
         let got = rx
             .recv_timeout(Duration::from_secs(2))
             .expect("launcher instance did not receive ShowMe");
         assert_eq!(got, ShowMeRequest::default());
-        assert!(
-            rrx.recv_timeout(Duration::from_millis(300)).is_err(),
-            "recorder instance must not receive WM_SHOWME2 forwards"
-        );
+        if let Some(recorder) = recorder {
+            assert!(
+                rrx.recv_timeout(Duration::from_millis(300)).is_err(),
+                "recorder instance must not receive WM_SHOWME2 forwards"
+            );
+            recorder.shutdown();
+        }
         launcher.shutdown();
-        recorder.shutdown();
     }
 }

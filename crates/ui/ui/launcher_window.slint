@@ -499,11 +499,13 @@ export component LauncherWindow inherits DialogWindow {
                     }
 
                     // Checkbox hit-area: ItemChecked -> IsEnabled setter.
-                    // Declared before row-ta so it wins the click; it also
-                    // reports the selection click like a normal row click.
+                    // Declared before row-ta so it wins the click.
                     // 16px = the drawn checkbox's right edge (x:3 w:13) —
                     // WinForms ItemChecked only fires on the state image;
                     // clicks at x>=16 select the row without toggling.
+                    // A state-image click does NOT change SelectedItems
+                    // in WinForms — no selection-changed here (the row
+                    // still takes focus like any ListView click).
                     check-ta := TouchArea {
                         x: 0px;
                         y: 0px;
@@ -518,8 +520,6 @@ export component LauncherWindow inherits DialogWindow {
                                 // unfocused grey.
                                 list-fs.focus();
                                 root.row-toggled(i, !row.enabled);
-                                root.selection-changed(i, ev.modifiers.control,
-                                                       ev.modifiers.shift);
                             }
                         }
                         // C# lstHotKeys.DoubleClick is on the whole ListView —

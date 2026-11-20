@@ -18,7 +18,12 @@ export component EditCSharpForm inherits DialogWindow {
     // buttons; ShowIcon=false -> no caption icon.
     // C# MinimumSize=769x607 is an OUTER floor incl. the ~16x39px
     // WinForms frame -> client floor ~753x568 -> our outer floor
-    // 753x600 (32px caption replaces the frame's ~39px).
+    // 753x600 (32px caption replaces the frame's ~39px). Dialog .slint
+    // files use unscaled C# units 1:1 (only main_window.slint carries
+    // the 0.667 MS-Sans-Serif autoscale), so 753x600 IS the faithful
+    // MinimumSize translation — NOT a raw 769x607 copy, which would
+    // wrongly reserve the removed side frame. Same outer-floor
+    // treatment as misc_welcome.slint.
     preferred-width: 756px;
     preferred-height: 609px;
     min-width: 753px;

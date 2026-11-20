@@ -703,7 +703,8 @@ mod tests {
             if path.extension().is_none_or(|e| e != "mcr") {
                 continue;
             }
-            let text = std::fs::read_to_string(&path).unwrap();
+            // `File.OpenText` semantics so BOM/UTF-16 fixtures decode.
+            let text = crate::mcr::read_text_csharp(path.to_str().unwrap()).unwrap();
             let mut current = serialize_commands(&parse_tolerant(&text));
             let mut passes = 0;
             loop {

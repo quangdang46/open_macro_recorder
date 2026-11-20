@@ -869,41 +869,46 @@ fn hook_pump_loop(kbd: HHOOK, mouse: HHOOK) {
 }
 
 unsafe extern "system" fn kbd_hook_proc(n_code: i32, w_param: WPARAM, l_param: LPARAM) -> LRESULT {
-    // SAFETY: l_param points to a KBDLLHOOKSTRUCT for the duration of the
-    // callback. C# `KeyboardCallback` never inspects `code` — it records
-    // EVERY callback (HC_ACTION, HC_NOREMOVE, HC_SYSMODALUP alike), so
-    // neither do we.
-    {
-        let s = unsafe { *(l_param.0 as *const KBDLLHOOKSTRUCT) };
-        // C# `KeyboardCallback` forwards EVERY key event — no injected
-        // check — so playback input recorded mid-session lands in the
-        // macro exactly like the original.
-        let flags = s.flags.0;
-        let ev = RecordedInput::Key {
-            vk: s.vkCode,
-            scan: s.scanCode,
-            flags,
-            up: flags & pure::LLKHF_UP != 0,
-            sys: matches!(w_param.0 as u32, WM_SYSKEYDOWN | WM_SYSKEYUP),
-        };
-        // Proc-side event tick — `GetTickCount64`, the same clock domain
-        // as `PlatformHost::tick_count`, so `Recorder::add_delay` can
-        // measure event-to-event time like the C# synchronous callback.
-        let time_ms = super::tick_count();
-        if let Some(slot) = RECORDER_TX
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
+    // A panic unwinding out of an `extern "system"` proc is UB/abort —
+    // contain it and fall through to CallNextHookEx (record-never-
+    // suppress: the hook still passes the event on).
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: l_param points to a KBDLLHOOKSTRUCT for the duration of the
+        // callback. C# `KeyboardCallback` never inspects `code` — it records
+        // EVERY callback (HC_ACTION, HC_NOREMOVE, HC_SYSMODALUP alike), so
+        // neither do we.
         {
-            // Hook-time gate (xplat `_recording && !_paused` inside the
-            // proc): paused/stopped input is dropped here, never enqueued.
-            // The slot lock is held across gate-check + send — `flush`
-            // relies on that to quiesce in-flight procs.
-            if slot.gate.load(Ordering::Acquire) {
-                let _ = slot.tx.send(TapMsg::Event { ev, time_ms });
+            let s = unsafe { *(l_param.0 as *const KBDLLHOOKSTRUCT) };
+            // C# `KeyboardCallback` forwards EVERY key event — no injected
+            // check — so playback input recorded mid-session lands in the
+            // macro exactly like the original.
+            let flags = s.flags.0;
+            let ev = RecordedInput::Key {
+                vk: s.vkCode,
+                scan: s.scanCode,
+                flags,
+                up: flags & pure::LLKHF_UP != 0,
+                sys: matches!(w_param.0 as u32, WM_SYSKEYDOWN | WM_SYSKEYUP),
+            };
+            // Proc-side event tick — `GetTickCount64`, the same clock domain
+            // as `PlatformHost::tick_count`, so `Recorder::add_delay` can
+            // measure event-to-event time like the C# synchronous callback.
+            let time_ms = super::tick_count();
+            if let Some(slot) = RECORDER_TX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                // Hook-time gate (xplat `_recording && !_paused` inside the
+                // proc): paused/stopped input is dropped here, never enqueued.
+                // The slot lock is held across gate-check + send — `flush`
+                // relies on that to quiesce in-flight procs.
+                if slot.gate.load(Ordering::Acquire) {
+                    let _ = slot.tx.send(TapMsg::Event { ev, time_ms });
+                }
             }
         }
-    }
+    }));
     // Always pass through: recording observes, never suppresses
     // (C# returns CallNextHookEx unconditionally).
     unsafe { CallNextHookEx(None, n_code, w_param, l_param) }
@@ -914,28 +919,32 @@ unsafe extern "system" fn mouse_hook_proc(
     w_param: WPARAM,
     l_param: LPARAM,
 ) -> LRESULT {
-    // SAFETY: l_param points to a MSLLHOOKSTRUCT for the duration of the
-    // callback. C# `MouseCallback` likewise ignores `code` entirely.
-    {
-        let s = unsafe { *(l_param.0 as *const MSLLHOOKSTRUCT) };
-        let ev = RecordedInput::Mouse {
-            msg: w_param.0 as u32,
-            x: s.pt.x,
-            y: s.pt.y,
-            mouse_data: s.mouseData,
-        };
-        // Same proc-side tick as the keyboard proc — see above.
-        let time_ms = super::tick_count();
-        if let Some(slot) = RECORDER_TX
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
+    // Same panic containment as `kbd_hook_proc`: a panic inside the
+    // `extern "system"` proc must not unwind across the FFI boundary.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: l_param points to a MSLLHOOKSTRUCT for the duration of the
+        // callback. C# `MouseCallback` likewise ignores `code` entirely.
         {
-            if slot.gate.load(Ordering::Acquire) {
-                let _ = slot.tx.send(TapMsg::Event { ev, time_ms });
+            let s = unsafe { *(l_param.0 as *const MSLLHOOKSTRUCT) };
+            let ev = RecordedInput::Mouse {
+                msg: w_param.0 as u32,
+                x: s.pt.x,
+                y: s.pt.y,
+                mouse_data: s.mouseData,
+            };
+            // Same proc-side tick as the keyboard proc — see above.
+            let time_ms = super::tick_count();
+            if let Some(slot) = RECORDER_TX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                if slot.gate.load(Ordering::Acquire) {
+                    let _ = slot.tx.send(TapMsg::Event { ev, time_ms });
+                }
             }
         }
-    }
+    }));
     unsafe { CallNextHookEx(None, n_code, w_param, l_param) }
 }
 

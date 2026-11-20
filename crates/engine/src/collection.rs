@@ -238,7 +238,6 @@ impl MacroCommandsCollection {
                     .map(|p| p.parse_file(&path))
                     .unwrap_or_default();
                 self.nested_play_macro_counter += 1;
-                let suffix = format!("#ext{}", self.nested_play_macro_counter);
                 import_stack.push(key);
                 for item in imported {
                     // The outer gate only checks once per PLAY MACRO — a
@@ -247,6 +246,13 @@ impl MacroCommandsCollection {
                     if self.commands.len() >= Self::PLAY_MACRO_MAX_COMMANDS {
                         break;
                     }
+                    // C# builds `"#ext" + _nestedPlayMacroCounter` per
+                    // item INSIDE the loop: a nested PLAY MACRO earlier
+                    // in this same file bumps the shared counter via its
+                    // recursive `Add`, so later siblings get a higher
+                    // suffix (and a LABEL/GOTO pair can end up with
+                    // DIFFERENT suffixes — an original quirk we keep).
+                    let suffix = format!("#ext{}", self.nested_play_macro_counter);
                     if let Ok(mut c) = item.lock() {
                         c.apply_import_suffix(&suffix);
                     }
@@ -644,12 +650,35 @@ mod tests {
 
         // 0 PLAY a (kept); inlined a -> 1 PLAY b which inlines b ->
         // 2 PLAY a (kept, cycle -> no inline), 3 LABEL in-b#ext2;
-        // then a's own 4 LABEL in-a#ext1.
+        // then a's own 4 LABEL in-a#ext2 — the nested PLAY MACRO bumped
+        // the shared counter mid-loop, so a's later sibling gets #ext2,
+        // not the #ext1 its file's PLAY MACRO started with (C# quirk).
         assert_eq!(c.len(), 5);
         assert_eq!(to_line_of(&c, 3), "LABEL : in-b#ext2");
-        assert_eq!(to_line_of(&c, 4), "LABEL : in-a#ext1");
+        assert_eq!(to_line_of(&c, 4), "LABEL : in-a#ext2");
         assert_eq!(c.label_index("in-b#ext2"), Some(3));
-        assert_eq!(c.label_index("in-a#ext1"), Some(4));
+        assert_eq!(c.label_index("in-a#ext2"), Some(4));
+    }
+
+    #[test]
+    fn nested_play_macro_splits_label_goto_suffixes() {
+        // C# evaluates `"#ext" + _nestedPlayMacroCounter` per item inside
+        // the import loop: a nested PLAY MACRO between a LABEL and its
+        // GOTO bumps the counter, so the pair ends up with DIFFERENT
+        // suffixes and the jump is broken — an original quirk kept 1:1.
+        let mut c = MacroCommandsCollection::new();
+        c.set_parser(parser(&[
+            ("parent.mcr", vec![label("x"), play("child.mcr"), goto("x")]),
+            ("child.mcr", vec![stub()]),
+        ]));
+        c.add(play("parent.mcr"));
+
+        // 0 PLAY parent, 1 LABEL x#ext1, 2 PLAY child, 3 STUB (child's),
+        // 4 GOTO x#ext2 — the goto no longer targets the label.
+        assert_eq!(to_line_of(&c, 1), "LABEL : x#ext1");
+        assert_eq!(to_line_of(&c, 4), "GOTO : x#ext2");
+        assert_eq!(c.label_index("x#ext1"), Some(1));
+        assert!(c.label_index("x#ext2").is_none());
     }
 
     #[test]

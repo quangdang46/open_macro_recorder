@@ -214,8 +214,14 @@ fn main_inner() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(AcquireError::Io(e)) => {
-            // Same degraded-mode choice as the recorder's main.rs.
-            eprintln!("openrecorder-launcher: instance lock unavailable ({e}); continuing anyway");
+            // Same degraded-mode choice as the recorder's main.rs: an
+            // FS-level lock failure must not silently duplicate a
+            // running launcher — try forwarding first, run unguarded
+            // only when no instance server answers.
+            eprintln!("openrecorder-launcher: instance lock unavailable ({e}); trying forward");
+            if LauncherRuntime::forward_show_me().is_ok() {
+                return ExitCode::SUCCESS;
+            }
             run_launcher(runtime, args)
         }
     }
@@ -442,11 +448,13 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // C# lstHotKeys (TabIndex 1) is the default-focused control —
         // arrows/Space/type-ahead work before the first click.
         window.invoke_focus_list();
-        // Only `ShowMe` pulses `TopMost` + activates in C# — the tray
-        // double-click and menu-item paths do a plain Show() and must
-        // not raise the window above other topmost windows.
+        // Only `ShowMe` pulses `TopMost` in C# (`TopMost = true` then
+        // restore — a z-order flicker that never activates or steals
+        // key status) — the tray double-click and menu-item paths do a
+        // plain Show() and must not raise the window above other
+        // topmost windows.
         if pulse_topmost {
-            let _ = strips::foreground_window(window.window());
+            let _ = strips::pulse_topmost(window.window());
         }
         #[cfg(any(windows, target_os = "macos"))]
         {
@@ -458,8 +466,13 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
 
     fn exit_app(state: &Rc<RefCell<LauncherState>>) {
         // `exitToolStripMenuItem_Click` -> Application.Exit ->
-        // MainForm_FormClosing -> SaveHotkeysToRegistry.
+        // MainForm_FormClosing -> SaveHotkeysToRegistry. Application.Exit
+        // also closes PlaybackForm, whose FormClosing runs `_engine.Stop()`
+        // (restores the cursor, releases modifier KeyUps, stops the mouse
+        // pause poll) before unregistering the playback hotkeys — stop
+        // the engine first, same ordering as `playback_strip_close`.
         let runtime = state.borrow().runtime.clone();
+        runtime.playback_strip_close();
         if let Err(e) = runtime.save() {
             eprintln!("openrecorder-launcher: cannot save hotkeys: {e}");
         }
@@ -467,11 +480,14 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     }
 
     // `MainForm_FormClosing`: the C# close does NOT cancel — the app
-    // exits (only "Minimize to tray" hides). Save + quit on close.
+    // exits (only "Minimize to tray" hides). Application.Exit closes
+    // PlaybackForm too, so `_engine.Stop()` runs here as well before
+    // SaveHotkeysToRegistry + quit.
     {
         let runtime = state.borrow().runtime.clone();
         window.window().on_close_requested(move || {
             guard_ui_callback(|| {
+                runtime.playback_strip_close();
                 if let Err(e) = runtime.save() {
                     eprintln!("openrecorder-launcher: cannot save hotkeys: {e}");
                 }
@@ -1195,20 +1211,30 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
     }
     let mut st = state.borrow_mut();
     for &pos in &positions {
+        // `HotkeyCollection.RemoveAt(val.Index)`: `val.Index` is the
+        // ListView ROW index, used directly as a HotkeyCollection index
+        // — under a non-default sort this removes whichever entry sits
+        // at that insertion position (the documented C# bug, kept
+        // bug-for-bug; positions are descending view rows).
         st.runtime.remove_entry(pos);
-        // The store shifted: drop the removed index from the view order
-        // and decrement everything above it (positions are descending,
-        // matching the order the store saw the removals).
-        st.view_order.retain_mut(|i| {
-            if *i == pos {
-                false
-            } else {
-                if *i > pos {
-                    *i -= 1;
-                }
-                true
+        // `_lstHotKeys.Items.Remove(val)` removes the ListViewItem AT
+        // view position `pos` — drop that `view_order` slot, then shift
+        // every surviving entry index above the removed store index
+        // `pos` down by one (the collection shifted even though the
+        // rows didn't).
+        // Residual: when the view row's entry index differs from `pos`
+        // (active sort), the entry that loses its row survives in the
+        // store — C# leaves that MacroHotkey in HotkeyCollection with
+        // no ListViewItem until restart. `refresh_rows` re-appends
+        // unseen store indices, so the orphan resurfaces as a trailing
+        // row here; suppressing it would need a hidden-entry set that
+        // every index-remap site must maintain.
+        st.view_order.remove(pos);
+        for i in st.view_order.iter_mut() {
+            if *i > pos {
+                *i -= 1;
             }
-        });
+        }
     }
     st.selection.clear();
     st.anchor = None;

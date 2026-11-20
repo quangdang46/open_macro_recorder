@@ -871,8 +871,10 @@ fn wait_for_user_any_input_releases_on_watch() {
         "WAIT FOR USER : 88 : 3 : 1 : 0\nKeyboard : A : KeyDown\n",
     );
     f.engine.start();
-    std::thread::sleep(Duration::from_millis(80));
-    assert!(f.rig.fire_watch());
+    // Poll until the worker registers the input watch and fire it — a
+    // fixed sleep flakes when the worker thread is starved past 80ms.
+    // `fire_watch` returns false (consuming nothing) until a watch exists.
+    assert!(wait_for(|| f.rig.fire_watch(), 5000));
     assert!(wait_for(|| f.engine.is_stopped(), 5000));
     assert!(f.rig.has_call("pb:pause_play_wait_for_user"));
     assert!(f.rig.has_call("pb:resume_play_wait_for_user"));

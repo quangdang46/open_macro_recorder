@@ -156,6 +156,41 @@ fn vertical(rows: &[PopupRow], from: i32, dir: i32) -> i32 {
     from
 }
 
+/// Home/End target: first/last selectable row.
+fn edge(rows: &[PopupRow], first: bool) -> i32 {
+    if first {
+        first_sel(rows)
+    } else {
+        last_sel(rows)
+    }
+}
+
+/// PageUp/PageDown: advance the highlight up to `PAGE_ROWS` selectable
+/// rows in `dir`, stopping at the end. From -1 PageDown lands on the
+/// first selectable row and PageUp on the last.
+fn page(rows: &[PopupRow], from: i32, dir: i32) -> i32 {
+    // Same stale-index guard as `vertical`.
+    let from = if from >= rows.len() as i32 { -1 } else { from };
+    if from < 0 {
+        return if dir > 0 {
+            first_sel(rows)
+        } else {
+            last_sel(rows)
+        };
+    }
+    let mut cur = from;
+    for _ in 0..crate::menu_nav::PAGE_ROWS {
+        // `vertical` clamps at the ends by returning `from` — detect the
+        // stall and stop.
+        let next = vertical(rows, cur, dir);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
 /// Index of the next selectable row whose `text` starts with `needle`
 /// (already lowercase), searching AFTER `from` and wrapping — WinForms
 /// dropdown incremental search cycles. `from` may be -1 (searches from
@@ -188,7 +223,15 @@ pub fn nav_key(nav: &PopupNav, key: NavKey) -> PopupResult {
     match key {
         NavKey::Up => res.highlight = vertical(rows, nav.highlight, -1),
         NavKey::Down => res.highlight = vertical(rows, nav.highlight, 1),
-        NavKey::Enter => {
+        NavKey::Home | NavKey::End => res.highlight = edge(rows, key == NavKey::Home),
+        NavKey::PageUp | NavKey::PageDown => {
+            res.highlight = page(
+                rows,
+                nav.highlight,
+                if key == NavKey::PageDown { 1 } else { -1 },
+            )
+        }
+        NavKey::Enter | NavKey::Space => {
             // Enter on a highlighted row does exactly what its click
             // does; no highlight -> nothing (dropdown stays open).
             if let Some(row) = get(rows, nav.highlight) {
@@ -228,7 +271,16 @@ pub fn nav_key(nav: &PopupNav, key: NavKey) -> PopupResult {
                 res.restore_overflow = true;
             }
         }
-        NavKey::Esc => res.close = true,
+        NavKey::Esc => {
+            // WinForms Esc closes the INNERMOST dropdown: a PalettePopup
+            // reached via the "»" overflow popup peels back to the
+            // overflow popup (same as Left), it does not drop both.
+            if nav.surface == Surface::Palette && nav.from_overflow {
+                res.restore_overflow = true;
+            } else {
+                res.close = true;
+            }
+        }
         NavKey::Alt | NavKey::F10 => {}
     }
 
@@ -451,6 +503,44 @@ mod tests {
         assert_eq!(type_ahead(&n, "zzz"), 0);
         // From -1 the search starts at the top.
         assert_eq!(type_ahead(&nav(Surface::Palette, &rows, -1, false), "t"), 2);
+    }
+
+    #[test]
+    fn esc_on_overflow_opened_palette_restores_parent() {
+        // WinForms Esc closes the INNERMOST dropdown — a PalettePopup
+        // reached via "»" peels back to the overflow popup, same as Left.
+        let rows = palette();
+        let res = nav_key(&nav(Surface::Palette, &rows, 0, true), NavKey::Esc);
+        assert!(res.restore_overflow);
+        assert!(!res.close);
+        // A rail-opened PalettePopup (no parent) still closes outright.
+        let res = nav_key(&nav(Surface::Palette, &rows, 0, false), NavKey::Esc);
+        assert!(res.close);
+        assert!(!res.restore_overflow);
+        // Caret/overflow popups are top-level — Esc closes them.
+        let c = caret();
+        assert!(nav_key(&nav(Surface::Caret, &c, 0, false), NavKey::Esc).close);
+        let o = overflow();
+        assert!(nav_key(&nav(Surface::Overflow, &o, 0, false), NavKey::Esc).close);
+    }
+
+    #[test]
+    fn home_end_page_and_space_keys() {
+        let rows = caret(); // selectable: 0, 2
+                            // Home/End jump to the selectable edges.
+        let res = nav_key(&nav(Surface::Caret, &rows, 2, false), NavKey::Home);
+        assert_eq!(res.highlight, 0);
+        let res = nav_key(&nav(Surface::Caret, &rows, 0, false), NavKey::End);
+        assert_eq!(res.highlight, 2);
+        // Page keys move a page (fewer than PAGE_ROWS rows -> the end).
+        let res = nav_key(&nav(Surface::Caret, &rows, 0, false), NavKey::PageDown);
+        assert_eq!(res.highlight, 2);
+        let res = nav_key(&nav(Surface::Caret, &rows, 2, false), NavKey::PageUp);
+        assert_eq!(res.highlight, 0);
+        // Space activates the highlighted row like Enter.
+        let res = nav_key(&nav(Surface::Caret, &rows, 0, false), NavKey::Space);
+        assert_eq!(res.activate, Some(Activate::Caret("a".into())));
+        assert!(res.close);
     }
 
     #[test]

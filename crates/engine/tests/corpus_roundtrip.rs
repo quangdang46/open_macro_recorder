@@ -34,7 +34,9 @@ fn fixture_names() -> Vec<String> {
 }
 
 fn parse_fixture(name: &str) -> Vec<SharedCommand> {
-    let text = std::fs::read_to_string(format!("{FIXTURE_DIR}/{name}")).unwrap();
+    // `File.OpenText` semantics (BOM sniff + UTF-16 decode) so the
+    // `45-utf8-bom`/`46-utf16le-bom` fixtures parse like the C# loader.
+    let text = mcr::read_text_csharp(&format!("{FIXTURE_DIR}/{name}")).unwrap();
     mcr::parse_commands(&text).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 

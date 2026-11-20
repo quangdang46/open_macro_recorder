@@ -45,6 +45,11 @@ const MAIN_MIN_W_PX: f64 = 743.0;
 const MAIN_MIN_H_PX: f64 = 544.0;
 
 /// dir bits shared by both resize paths: 1=top 2=bottom 4=left 8=right.
+/// Approximation: the 16pt corner squares are generous vs Windows'
+/// border-sized corner zones, which leaves a dead band — points
+/// EDGE<d<=CORNER from an edge but >CORNER from both corners yield
+/// dir==0. Left as-is: Windows' real sizing border is ~8px and the
+/// extra corner reach is deliberate fat-finger generosity.
 fn edge_dir(dt: f64, db: f64, dl: f64, dr: f64) -> i32 {
     let mut dir = 0i32;
     if dt <= CORNER && dl <= CORNER {
@@ -269,8 +274,23 @@ fn chrome_monitor_event(
         win_obj.performClose(None);
         return std::ptr::null_mut();
     }
+    // Caption button cluster width — min|max|close at 46pt each,
+    // right-aligned (Windows order). Windows exempts the WHOLE
+    // cluster from edge-resize (same as the main window's
+    // MAIN_CAPTION_W band at ~210): without this a press on the
+    // min/max buttons' top sliver arms a top-edge resize and the
+    // click never reaches the Slint CaptionButtons.
+    let btn_w =
+        CLOSE_W * (chrome.has_close as u32 + chrome.has_min as u32 + chrome.has_max as u32) as f64;
     if chrome.sizable && !win_obj.isZoomed() {
-        let dir = edge_dir(dt, db, dl, dr);
+        // Presses inside the caption-button cluster are button
+        // clicks, never resizes — skip edge_dir entirely there.
+        let in_caption_buttons = dt <= chrome.caption_h && dr <= btn_w;
+        let dir = if in_caption_buttons {
+            0
+        } else {
+            edge_dir(dt, db, dl, dr)
+        };
         if dir != 0 {
             let (mw, mh) = if chrome.min_w > 0.0 {
                 (chrome.min_w, chrome.min_h)
@@ -286,8 +306,6 @@ fn chrome_monitor_event(
     // button cluster on the right — min/max presses must reach
     // the Slint CaptionButtons (46pt each, Windows order
     // min|max|close from the right edge).
-    let btn_w =
-        CLOSE_W * (chrome.has_close as u32 + chrome.has_min as u32 + chrome.has_max as u32) as f64;
     if dt <= chrome.caption_h && dr > btn_w {
         *cap.borrow_mut() = Some(win_ptr);
     }

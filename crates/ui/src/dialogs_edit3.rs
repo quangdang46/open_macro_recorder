@@ -3175,10 +3175,13 @@ mod tests {
             search_region: None,
         };
         assert!(nf.eval_condition(&host));
-        // no image -> C# `EvaluateCondition` dereferences `ImageToFind`
-        // unconditionally: NRE -> `btnTest_Click` catch -> "Error. Could
-        // not test the IF command." Our `eval_condition` panics the same
-        // way (callers that need the C# message box catch it).
+        // no image -> C# `EvaluateCondition` captures first, then
+        // dereferences `ImageToFind` unconditionally: NRE ->
+        // `btnTest_Click` catch -> "Error. Could not test the IF
+        // command." The port can't NRE, so `eval_condition` performs
+        // the same capture side-effects and returns `not_found` like
+        // the playback `evaluate` path (documented robustness
+        // deviation — xplat returns NOTFound before capturing).
         let none_img = IfImageCommand {
             image_bytes: None,
             position_mouse_to_img: false,
@@ -3186,6 +3189,6 @@ mod tests {
             not_found: true,
             search_region: None,
         };
-        assert!(std::panic::catch_unwind(|| none_img.eval_condition(&host)).is_err());
+        assert!(none_img.eval_condition(&host));
     }
 }

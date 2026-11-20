@@ -71,9 +71,35 @@ pub struct ContextNavResult {
     pub dismiss: bool,
 }
 
+/// First selectable row index, -1 when the level has none.
+fn first_sel(rows: &[NavRow]) -> i32 {
+    rows.iter()
+        .position(|r| r.selectable)
+        .map(|i| i as i32)
+        .unwrap_or(-1)
+}
+
+/// Last selectable row index, -1 when the level has none.
+fn last_sel(rows: &[NavRow]) -> i32 {
+    rows.iter()
+        .rposition(|r| r.selectable)
+        .map(|i| i as i32)
+        .unwrap_or(-1)
+}
+
 /// Next selectable row after `from` in direction `dir` (+1/-1);
-/// -1 when the level ends (WinForms does not wrap vertically).
+/// -1 when the level ends (WinForms does not wrap vertically). From
+/// "no highlight" (-1) Down lands on the first selectable row and Up
+/// on the last — the WinForms `ToolStripDropDown` rule shared with
+/// `menu_nav`/`popup_nav`.
 fn step(rows: &[NavRow], from: i32, dir: i32) -> i32 {
+    if from < 0 {
+        return if dir > 0 {
+            first_sel(rows)
+        } else {
+            last_sel(rows)
+        };
+    }
     let mut i = from + dir;
     while i >= 0 && (i as usize) < rows.len() {
         if rows[i as usize].selectable {
@@ -82,6 +108,36 @@ fn step(rows: &[NavRow], from: i32, dir: i32) -> i32 {
         i += dir;
     }
     -1
+}
+
+/// Home/End target: first/last selectable row.
+fn edge_sel(rows: &[NavRow], first: bool) -> i32 {
+    if first {
+        first_sel(rows)
+    } else {
+        last_sel(rows)
+    }
+}
+
+/// PageUp/PageDown: advance the highlight up to `PAGE_ROWS` selectable
+/// rows in `dir`, stopping at the level's end.
+fn page_step(rows: &[NavRow], from: i32, dir: i32) -> i32 {
+    if from < 0 {
+        return if dir > 0 {
+            first_sel(rows)
+        } else {
+            last_sel(rows)
+        };
+    }
+    let mut cur = from;
+    for _ in 0..crate::menu_nav::PAGE_ROWS {
+        let next = step(rows, cur, dir);
+        if next < 0 || next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
 }
 
 fn get(rows: &[NavRow], i: i32) -> Option<&NavRow> {
@@ -233,16 +289,43 @@ fn right_key(s: &mut ContextNavState, ctx: &ContextNavCtx, lvl: Level) {
     }
 }
 
-/// Up/Down: move the level's highlight, skipping non-selectable rows.
-/// No wrap at the ends; with no highlight yet, Down selects the first
-/// selectable row and Up stays put (same rule as `menu_nav`).
-fn vertical_key(s: &mut ContextNavState, ctx: &ContextNavCtx, lvl: Level, dir: i32) {
-    let (rows, sel) = match lvl {
+/// Rows + selection slot for the current level.
+fn level_rows<'a>(
+    s: &'a mut ContextNavState,
+    ctx: &'a ContextNavCtx,
+    lvl: Level,
+) -> (&'a [NavRow], &'a mut i32) {
+    match lvl {
         Level::Top => (ctx.top, &mut s.sel_top),
         Level::Sub => (ctx.sub, &mut s.sel_sub),
         Level::Leaf => (ctx.leaf, &mut s.sel_leaf),
-    };
+    }
+}
+
+/// Up/Down: move the level's highlight, skipping non-selectable rows.
+/// No wrap at the ends; with no highlight yet, Down selects the first
+/// selectable row and Up the last (the `ToolStripDropDown` rule).
+fn vertical_key(s: &mut ContextNavState, ctx: &ContextNavCtx, lvl: Level, dir: i32) {
+    let (rows, sel) = level_rows(s, ctx, lvl);
     let next = step(rows, *sel, dir);
+    if next >= 0 {
+        *sel = next;
+    }
+}
+
+/// Home/End: jump the level's highlight to its first/last selectable row.
+fn edge_key(s: &mut ContextNavState, ctx: &ContextNavCtx, lvl: Level, first: bool) {
+    let (rows, sel) = level_rows(s, ctx, lvl);
+    let next = edge_sel(rows, first);
+    if next >= 0 {
+        *sel = next;
+    }
+}
+
+/// PageUp/PageDown: move the level's highlight a page of selectable rows.
+fn page_key(s: &mut ContextNavState, ctx: &ContextNavCtx, lvl: Level, dir: i32) {
+    let (rows, sel) = level_rows(s, ctx, lvl);
+    let next = page_step(rows, *sel, dir);
     if next >= 0 {
         *sel = next;
     }
@@ -263,8 +346,8 @@ pub fn nav_key(st: &ContextNavState, key: NavKey, ctx: &ContextNavCtx) -> Contex
                 dismiss = true;
             }
         }
-        NavKey::Enter => {
-            // Enter on a leaf fires its action and closes the menu;
+        NavKey::Enter | NavKey::Space => {
+            // Enter/Space on a leaf fires its action and closes the menu;
             // on a popup row it opens the submenu (same as Right).
             if let Some(action) = enter_row(&mut s, ctx, lvl) {
                 activate = Some(action);
@@ -274,6 +357,13 @@ pub fn nav_key(st: &ContextNavState, key: NavKey, ctx: &ContextNavCtx) -> Contex
         }
         NavKey::Up => vertical_key(&mut s, ctx, lvl, -1),
         NavKey::Down => vertical_key(&mut s, ctx, lvl, 1),
+        NavKey::Home | NavKey::End => edge_key(&mut s, ctx, lvl, key == NavKey::Home),
+        NavKey::PageUp | NavKey::PageDown => page_key(
+            &mut s,
+            ctx,
+            lvl,
+            if key == NavKey::PageDown { 1 } else { -1 },
+        ),
         NavKey::Left => {
             if left_key(&mut s, lvl) {
                 reset(&mut s);
@@ -725,5 +815,49 @@ mod tests {
             assert!(!res.dismiss);
             assert!(res.activate.is_none());
         }
+    }
+
+    #[test]
+    fn up_from_no_selection_lands_on_last_row() {
+        // WinForms ToolStripDropDown: Up with no highlight selects the
+        // LAST selectable row.
+        let st = ContextNavState::default();
+        let t = top();
+        let s = vec![];
+        let l = vec![];
+        let c = ctx(&t, &s, &l);
+        let res = nav_key(&st, NavKey::Up, &c);
+        assert_eq!(res.state.sel_top, 4); // last selectable in top()
+                                          // Down from -1 still selects the first selectable row.
+        let res = nav_key(&st, NavKey::Down, &c);
+        assert_eq!(res.state.sel_top, 0);
+    }
+
+    #[test]
+    fn home_end_page_and_space_keys() {
+        let t = top();
+        let s = vec![];
+        let l = vec![];
+        let c = ctx(&t, &s, &l);
+        // Home/End jump to the level's selectable edges (top(): 0..4,
+        // index 1 is a separator).
+        let st = ContextNavState {
+            sel_top: 2,
+            ..Default::default()
+        };
+        assert_eq!(nav_key(&st, NavKey::Home, &c).state.sel_top, 0);
+        assert_eq!(nav_key(&st, NavKey::End, &c).state.sel_top, 4);
+        // PageDown from 0 reaches the last selectable row (fewer than
+        // PAGE_ROWS selectable rows exist).
+        let st0 = ContextNavState {
+            sel_top: 0,
+            ..Default::default()
+        };
+        assert_eq!(nav_key(&st0, NavKey::PageDown, &c).state.sel_top, 4);
+        assert_eq!(nav_key(&st0, NavKey::PageUp, &c).state.sel_top, 0);
+        // Space activates the highlighted row like Enter.
+        let res = nav_key(&st0, NavKey::Space, &c);
+        assert_eq!(res.activate.as_deref(), Some("edit.edit-selected"));
+        assert!(res.dismiss);
     }
 }

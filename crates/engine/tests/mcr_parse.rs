@@ -15,7 +15,9 @@ fn names(cmds: &[SharedCommand]) -> Vec<String> {
 }
 
 fn parse(path: &str) -> Result<Vec<SharedCommand>, ParseError> {
-    let text = std::fs::read_to_string(path).unwrap();
+    // `File.OpenText` semantics: BOM sniff (UTF-8/UTF-16) + lossy decode —
+    // required for the `45-utf8-bom`/`46-utf16le-bom` fixtures.
+    let text = mcr::read_text_csharp(path).unwrap();
     mcr::parse_commands(&text)
 }
 
@@ -143,6 +145,7 @@ fn malformed_lines_behave_per_manifest() {
     for line in [
         "BOGUS COMMAND : with fields",
         "UNKNOWNKEYWORD",
+        "1e3 : DELAY", // scientific notation is not an int prefix -> unknown
         "mouse : 1 : 2 : Click : 0 : 0 : 0",
         "MOUSE : 1 : 2 : Click : 0 : 0 : 0",
         " Keyboard : A : KeyPress",
@@ -179,6 +182,9 @@ fn malformed_lines_behave_per_manifest() {
         "IF IMAGE : Qk1G : 1",
         "Keyboard : SystemKeyUp",
         "Mouse : 10 : R20 : Click : 0 : 0 : 0",
+        // `21-edge-errors.mcr` — prefix consumed, remainder `DELAY :`
+        // strips to bare `DELAY` -> `array[1]` missing.
+        "500 : DELAY :",
     ] {
         assert!(mcr::parse_commands(line).is_err(), "{line} should error");
     }
@@ -632,6 +638,62 @@ fn mouse_coord_and_event_boundaries() {
     assert!(mcr::parse_commands("Mouse : 1 : 2 : 2147483648").is_err());
     // i32 coords themselves still bound-check.
     assert!(mcr::parse_commands("Mouse : 2147483648 : 0 : Click").is_err());
+}
+
+/// `48-prefix-sign-edge.mcr` + the `<int> : ` prefix sign/notation edges:
+/// `int.TryParse` accepts `+`/`-` signs (`-0` == 0 → prefix consumed with
+/// NO delay emitted) but rejects scientific notation (`1e3` → the whole
+/// line stays unknown). `500 : DELAY :` is a ParseError — after the prefix
+/// strip the remainder `DELAY :` hits the trailing-`" :"` strip inside
+/// `command_from_string`, leaving bare `DELAY` with no `array[1]`.
+#[test]
+fn delay_prefix_sign_sci_and_trailing_colon() {
+    assert!(mcr::parse_commands("1e3 : DELAY").unwrap().is_empty());
+
+    let cmds = mcr::parse_commands("+5 : DELAY : 10").unwrap();
+    assert_eq!(names(&cmds), vec!["DELAY".to_string(), "DELAY".to_string()]);
+    assert_eq!(cmds[0].lock().unwrap().to_line(), "DELAY : 5");
+    assert_eq!(cmds[1].lock().unwrap().to_line(), "DELAY : 10");
+
+    let cmds = mcr::parse_commands("-0 : DELAY : 10").unwrap();
+    assert_eq!(names(&cmds), vec!["DELAY".to_string()]);
+    assert_eq!(cmds[0].lock().unwrap().to_line(), "DELAY : 10");
+
+    assert!(mcr::parse_commands("500 : DELAY :").is_err());
+
+    // The fixture itself: `1e3` yields nothing; the sign forms yield 3
+    // DELAY commands total.
+    let cmds = parse(&format!("{FIXTURE_DIR}/48-prefix-sign-edge.mcr")).unwrap();
+    assert_eq!(names(&cmds), vec!["DELAY".to_string(); 3]);
+    assert_eq!(
+        cmds.iter()
+            .map(|c| c.lock().unwrap().to_line())
+            .collect::<Vec<_>>(),
+        vec![
+            "DELAY : 5".to_string(),
+            "DELAY : 10".to_string(),
+            "DELAY : 10".to_string()
+        ]
+    );
+}
+
+/// `45-utf8-bom.mcr` / `46-utf16le-bom.mcr` / `47-lone-cr.mcr`: the
+/// `read_text_csharp` (`File.OpenText`) path used by `parse()` decodes
+/// all three encodings/line-ending styles into the same commands.
+#[test]
+fn encoding_fixtures_decode_and_parse() {
+    for (name, expected) in [
+        ("45-utf8-bom.mcr", vec!["LABEL", "DELAY"]),
+        ("46-utf16le-bom.mcr", vec!["LABEL", "DELAY", "TYPE TEXT"]),
+        ("47-lone-cr.mcr", vec!["LABEL", "DELAY", "COMMENT"]),
+    ] {
+        let cmds = parse(&format!("{FIXTURE_DIR}/{name}")).unwrap();
+        assert_eq!(
+            names(&cmds),
+            expected.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "{name}"
+        );
+    }
 }
 
 /// `int.Parse` accepts surrounding whitespace and a leading sign; `to_line`

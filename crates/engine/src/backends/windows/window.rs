@@ -113,6 +113,17 @@ fn build_case_insensitive_regex(pattern: &str) -> Option<Regex> {
 
 /// `EnumWindows` callback: `lParam` is `*mut EnumCtx`.
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // A panic unwinding out of an `extern "system"` callback is UB/abort —
+    // contain it and keep enumerating (BOOL(1) = continue), matching the
+    // C# callback which never throws except the flagged invalid-regex case
+    // (handled via `invalid_regex_hit`, not a panic).
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        enum_windows_proc_inner(hwnd, lparam)
+    }))
+    .unwrap_or(BOOL(1))
+}
+
+unsafe fn enum_windows_proc_inner(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // SAFETY: lparam is the EnumCtx pointer passed to EnumWindows.
     let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx) };
     // SAFETY: plain Win32 queries on a valid HWND.

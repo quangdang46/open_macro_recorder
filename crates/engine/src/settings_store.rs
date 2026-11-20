@@ -451,6 +451,73 @@ fn import_windows_registry_settings() -> Option<Settings> {
     Some(s)
 }
 
+/// One `Hotkey{n}` row as read by the launcher's
+/// `LoadHotkeysFromRegistry` — `(key VK, modifiers, path, enabled)`.
+pub type LauncherHotkeyRow = (i32, i32, String, bool);
+
+/// `MacroHotkeyCollection.LoadHotkeysFromRegistry` — reads
+/// `Hotkey{n}key/modifier/path/enabled` under the same HKCU key until
+/// `Hotkey{n}key` is missing or `-1` (the C# `for(;;num++)` break).
+/// `None` off Windows or when the subkey is absent (the C# `key?.`
+/// null-conditional yields an empty collection — callers treat `None`
+/// as "no import" and fall back to the JSON/default store, which is
+/// equivalent for the empty case).
+#[cfg(windows)]
+pub fn import_windows_launcher_hotkeys() -> Option<Vec<LauncherHotkeyRow>> {
+    let key = registry_key()?;
+    let mut rows = Vec::new();
+    for num in 1usize.. {
+        let vk = reg_i32(&key, &format!("Hotkey{num}key"), -1);
+        if vk == -1 {
+            break;
+        }
+        // C# `GetValue(name, -1)` + `Convert.ToInt32` — missing or
+        // non-numeric modifier lands as -1 (all modifier bits set).
+        let modifier = reg_i32(&key, &format!("Hotkey{num}modifier"), -1);
+        let path = key
+            .get_value::<String, _>(&format!("Hotkey{num}path"))
+            .unwrap_or_default();
+        let enabled = reg_i32(&key, &format!("Hotkey{num}enabled"), 1) == 1;
+        rows.push((vk, modifier, path, enabled));
+    }
+    Some(rows)
+}
+
+#[cfg(not(windows))]
+pub fn import_windows_launcher_hotkeys() -> Option<Vec<LauncherHotkeyRow>> {
+    None
+}
+
+/// `MacroHotkeyCollection.SaveHotkeysToRegistry` — deletes
+/// `Hotkey1`–`Hotkey255` values, then writes the current entries at
+/// `Hotkey{n}` (n = index+1, `enabled` as DWORD 1/0 like C#'s int
+/// `SetValue`). No-op off Windows or when the key can't be created.
+#[cfg(windows)]
+pub fn export_windows_launcher_hotkeys(rows: &[LauncherHotkeyRow]) {
+    let Ok((key, _)) =
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(REGISTRY_SUBKEY)
+    else {
+        return;
+    };
+    for num in 1..256usize {
+        for suffix in ["key", "modifier", "path", "enabled"] {
+            let _ = key.delete_value(format!("Hotkey{num}{suffix}"));
+        }
+    }
+    for (i, (vk, mods, path, enabled)) in rows.iter().enumerate() {
+        let n = i + 1;
+        // C# `SetValue(name, int)` writes REG_DWORD; VK/modifier values
+        // are non-negative in practice (`as u32` preserves the bits).
+        let _ = key.set_value(format!("Hotkey{n}key"), &(*vk as u32));
+        let _ = key.set_value(format!("Hotkey{n}modifier"), &(*mods as u32));
+        let _ = key.set_value(format!("Hotkey{n}path"), path);
+        let _ = key.set_value(format!("Hotkey{n}enabled"), &(*enabled as u32));
+    }
+}
+
+#[cfg(not(windows))]
+pub fn export_windows_launcher_hotkeys(_rows: &[LauncherHotkeyRow]) {}
+
 /// `LicenseChecker` ctor: `GetValue("Email", "")` / `GetValue("Code", "")`
 /// under the same `HKCU\Software\OpenMacroRecorder\Macro Recorder` key.
 #[cfg(windows)]

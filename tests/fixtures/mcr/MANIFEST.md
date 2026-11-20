@@ -259,6 +259,7 @@ line 2. Each line is also covered individually via `parse_commands` in
 | `IF IMAGE : Qk1G : 1` | same payload failure via `IfImageCommand::try_from_base64` |
 | `Keyboard : SystemKeyUp` | only 2 fields — `array[2]` (event name) missing -> ParseError |
 | `Mouse : 10 : R20 : Click : 0 : 0 : 0` | `R`/`C` prefix is read from X only; Y `R20` hits `int.Parse` -> ParseError |
+| `500 : DELAY :` | `<int> : ` prefix consumed first, leaving remainder `DELAY :`; the trailing-`" :"` strip inside `CreateFromCommandString` reduces it to bare `DELAY` -> `array[1]` missing -> ParseError |
 
 
 ## Command-type coverage checklist
@@ -309,3 +310,7 @@ count is now derived from the directory rather than hardcoded).
 | `42-empty-middle-payloads` | `X :  : y` empty-middle fields store `""` across file/window/clipboard/flow commands (`SHUTDOWN` excluded — empty int field is a parse error). |
 | `43-wait-for-user-flags` | `WAIT FOR USER` non-`"1"` `anything` values (`yes`/`true`/empty/`0`) fall through to key/modifier parsing; timeout `-1` is `Math.Abs`'d at parse. |
 | `44-vpn-shutdown-cmds` | Isolated `RASCONNECT`/`SHUTDOWN` lines: VPN names with spaces and a raw ` :: ` field (RASCONNECT does NOT unescape — name arrives verbatim at `connect_vpn`), and `SHUTDOWN : 1/2/3` mapping to host codes 1/2/0 (file discriminant != `ShutdownSystem` code). |
+| `45-utf8-bom` | UTF-8 BOM (`EF BB BF`) + `LABEL : bom` / `DELAY : 5`. Decoded via `read_text_csharp` (`File.OpenText` BOM sniff) in the corpus test helpers — `fs::read_to_string` would leave a U+FEFF that breaks the `LABEL` prefix match. |
+| `46-utf16le-bom` | UTF-16LE with BOM (`FF FE`), CRLF newlines: `LABEL : utf16` / `DELAY : 7` / `TYPE TEXT : hi`. Not valid UTF-8 — requires the `read_text_csharp` decode path. |
+| `47-lone-cr` | Old-Mac line endings: `LABEL : cr` / `DELAY : 3` / `COMMENT : old mac style` separated by lone `\r` only (`StreamReader.ReadLine` treats `\r` as a terminator; `csharp_lines` mirrors it). |
+| `48-prefix-sign-edge` | `<int> : ` delay-prefix notation edges: `1e3 : DELAY` produces nothing (`int.TryParse` rejects scientific notation -> whole line unknown); `+5 : DELAY : 10` -> `DelayCommand(5)` + `DelayCommand(10)`; `-0 : DELAY : 10` -> `DelayCommand(10)` only (`-0` == 0, prefix consumed without emitting a delay). 3 commands total. |

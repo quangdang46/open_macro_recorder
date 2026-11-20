@@ -188,6 +188,44 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    /// Poll `take_pending` until the queue is non-empty or `timeout`
+    /// elapses. notify/FSEvents delivery latency under parallel
+    /// `cargo test` load can exceed a fixed sleep, so non-empty
+    /// assertions must wait on a deadline, not a constant.
+    fn wait_pending(w: &FileWatch, timeout: Duration) -> Vec<PathBuf> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let pending = w.take_pending();
+            if !pending.is_empty() || std::time::Instant::now() >= deadline {
+                return pending;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Drain until the queue has stayed empty for `quiet` (hard cap
+    /// `max_total`) and return everything seen. Used for negative
+    /// assertions: the caller pairs it with a sentinel delivery proof
+    /// so an empty result isn't vacuous.
+    fn drain_until_quiet(w: &FileWatch, quiet: Duration, max_total: Duration) -> Vec<PathBuf> {
+        let start = std::time::Instant::now();
+        let mut last_event = start;
+        let mut out = Vec::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+            let batch = w.take_pending();
+            if batch.is_empty() {
+                if last_event.elapsed() >= quiet || start.elapsed() >= max_total {
+                    break;
+                }
+            } else {
+                last_event = std::time::Instant::now();
+                out.extend(batch);
+            }
+        }
+        out
+    }
+
     #[test]
     fn watch_arms_and_reports_external_modify() {
         let dir = std::env::temp_dir().join(format!("orw-{}", std::process::id()));
@@ -196,23 +234,26 @@ mod tests {
         std::fs::write(&file, "DELAY : 1\n").unwrap();
 
         let w = FileWatch::watch(&file).expect("watcher");
-        // Our own write: arm suppression, echo must not queue.
+        // Drop events for the pre-watch write still in flight.
+        let _ = w.take_pending();
+        // Our own write: arm suppression, echo must not queue. The
+        // sentinel external write below proves the watcher still
+        // delivers, so this empty drain isn't vacuous.
         w.begin_self_write(&file, b"DELAY : 2\n");
         std::fs::write(&file, "DELAY : 2\n").unwrap();
         w.end_self_write();
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(w.take_pending().is_empty(), "self write echoed");
+        assert!(
+            drain_until_quiet(&w, Duration::from_millis(500), Duration::from_secs(5)).is_empty(),
+            "self write echoed"
+        );
 
         // External write -> queues (C# raises one Changed event per
         // notification with no debounce, so a single write can
         // legitimately produce several prompts).
         std::fs::write(&file, "DELAY : 3\n").unwrap();
-        std::thread::sleep(Duration::from_millis(700));
-        let pending = w.take_pending();
-        assert!(!pending.is_empty());
-        assert!(pending
-            .iter()
-            .all(|p| p == &std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone())));
+        let pending = wait_pending(&w, Duration::from_secs(5));
+        assert!(!pending.is_empty(), "external modify never delivered");
+        assert!(pending.iter().all(|p| p == &canon(&file)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -225,14 +266,15 @@ mod tests {
         std::fs::write(&file, "DELAY : 1\n").unwrap();
 
         let w = FileWatch::watch(&file).expect("watcher");
+        let _ = w.take_pending();
         // Our write, then an external overwrite before the echo is
         // processed — the content compare must still fire.
         w.begin_self_write(&file, b"DELAY : 2\n");
         std::fs::write(&file, "DELAY : 2\n").unwrap();
         w.end_self_write();
         std::fs::write(&file, "DELAY : 9\n").unwrap();
-        std::thread::sleep(Duration::from_millis(700));
-        assert!(!w.take_pending().is_empty(), "external overwrite missed");
+        let pending = wait_pending(&w, Duration::from_secs(5));
+        assert!(!pending.is_empty(), "external overwrite missed");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -247,9 +289,83 @@ mod tests {
         std::fs::write(&other, "DELAY : 1\n").unwrap();
 
         let w = FileWatch::watch(&file).expect("watcher");
+        let _ = w.take_pending();
+        // Sentinel modify on the watched file proves the watcher is
+        // delivering; the queue must then contain ONLY the watched
+        // path — `b.mcr` events are filtered out by file_name inside
+        // `notify_cb`, so any other path here is a real leak.
         std::fs::write(&other, "DELAY : 9\n").unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(w.take_pending().is_empty());
+        std::fs::write(&file, "DELAY : 2\n").unwrap();
+        let canon_file = canon(&file);
+        let first = wait_pending(&w, Duration::from_secs(5));
+        assert!(!first.is_empty(), "sentinel modify never delivered");
+        assert!(first.iter().all(|p| p == &canon_file));
+        for p in drain_until_quiet(&w, Duration::from_millis(500), Duration::from_secs(5)) {
+            assert_eq!(&p, &canon_file, "event for non-watched file queued");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `notify_cb` driven directly — no watcher, no sleeps. Covers the
+    /// `SELF_WRITE_TTL` expiry path the watcher tests cannot reach
+    /// deterministically: a backdated entry must NOT suppress.
+    #[test]
+    fn self_write_suppression_expires_after_ttl() {
+        let dir = std::env::temp_dir().join(format!("orw-ttl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ttl.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+
+        let pending: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let self_writes: Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>> =
+            Mutex::new(HashMap::new());
+        let writing = AtomicBool::new(false);
+        let file_name = file.file_name().unwrap();
+        let event =
+            || notify::Event::new(EventKind::Modify(ModifyKind::Any)).add_path(canon(&file));
+
+        // Fresh entry + identical bytes -> our own echo, suppressed.
+        let bytes = std::fs::read(&file).unwrap();
+        self_writes
+            .lock()
+            .unwrap()
+            .insert(canon(&file), (bytes.clone(), std::time::Instant::now()));
+        notify_cb(Ok(event()), file_name, &pending, &self_writes, &writing);
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "fresh self-write not suppressed"
+        );
+
+        // Same bytes but backdated beyond SELF_WRITE_TTL -> treated as
+        // external, the event lands in pending.
+        let stale = std::time::Instant::now()
+            .checked_sub(SELF_WRITE_TTL + Duration::from_secs(1))
+            .expect("instant backdated");
+        self_writes
+            .lock()
+            .unwrap()
+            .insert(canon(&file), (bytes.clone(), stale));
+        notify_cb(Ok(event()), file_name, &pending, &self_writes, &writing);
+        assert_eq!(
+            pending.lock().unwrap().len(),
+            1,
+            "expired self-write entry still suppressed"
+        );
+
+        // Fresh entry but the file's bytes changed (external overwrite
+        // before the echo) -> must fire.
+        std::fs::write(&file, "DELAY : 9\n").unwrap();
+        self_writes
+            .lock()
+            .unwrap()
+            .insert(canon(&file), (bytes, std::time::Instant::now()));
+        notify_cb(Ok(event()), file_name, &pending, &self_writes, &writing);
+        assert_eq!(
+            pending.lock().unwrap().len(),
+            2,
+            "self-write entry swallowed an external overwrite"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -475,7 +475,10 @@ impl PlatformHost for MacosHost {
 
     /// 1x1 region capture -> 0xRRGGBB (C# `GetPixelRgb`).
     fn get_pixel_rgb(&self, x: i32, y: i32) -> Option<u32> {
-        let cap = self.capture_screen_rgb24(Rect::new(x, y, x + 1, y + 1))?;
+        // `x + 1`/`y + 1` overflow-panics in debug builds on i32::MAX
+        // coords from crafted .mcr files — wrap like the C# unchecked math.
+        let cap =
+            self.capture_screen_rgb24(Rect::new(x, y, x.wrapping_add(1), y.wrapping_add(1)))?;
         let b = cap.rgb24;
         if b.len() < 3 {
             return None;

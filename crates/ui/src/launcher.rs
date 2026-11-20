@@ -152,7 +152,41 @@ impl LauncherStore {
     /// has no upper bound, so no truncation.
     pub fn load() -> Self {
         match launcher_path() {
-            Some(path) => Self::load_from(&path),
+            Some(path) => {
+                // E1-style one-time import: a missing or corrupt
+                // `launcher.json` on Windows means first run of the
+                // port — pull `Hotkey{n}*` from
+                // `HKCU\Software\OpenMacroRecorder\Macro Recorder` (the
+                // original's ONLY store) once and persist to JSON so
+                // later loads stay file-backed. Off Windows the
+                // import returns `None` and this is a plain load.
+                let shadowed = match fs::read_to_string(&path) {
+                    Ok(text) => serde_json::from_str::<LauncherStore>(&text).is_err(),
+                    Err(_) => true,
+                };
+                if shadowed {
+                    if let Some(rows) =
+                        openrecorder_engine::settings_store::import_windows_launcher_hotkeys()
+                    {
+                        let store = LauncherStore {
+                            entries: rows
+                                .into_iter()
+                                .map(|(vk, modifier, path, enabled)| HotkeyEntry {
+                                    vk,
+                                    modifier,
+                                    path,
+                                    enabled,
+                                    ..HotkeyEntry::default()
+                                })
+                                .collect(),
+                            ..LauncherStore::default()
+                        };
+                        let _ = store.save_to(&path);
+                        return store;
+                    }
+                }
+                Self::load_from(&path)
+            }
             None => Self::default(),
         }
     }
@@ -169,7 +203,20 @@ impl LauncherStore {
     /// surfacing them matches `settings_store::save_settings`).
     pub fn save(&self) -> io::Result<()> {
         match launcher_path() {
-            Some(path) => self.save_to(&path),
+            Some(path) => {
+                self.save_to(&path)?;
+                // C# `SaveHotkeysToRegistry` runs on every exit — keep
+                // the HKCU `Hotkey{n}*` values in sync so the original
+                // launcher sees the same bindings (no-op off Windows).
+                openrecorder_engine::settings_store::export_windows_launcher_hotkeys(
+                    &self
+                        .entries
+                        .iter()
+                        .map(|e| (e.vk, e.modifier, e.path.clone(), e.enabled))
+                        .collect::<Vec<_>>(),
+                );
+                Ok(())
+            }
             None => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "no platform config directory",

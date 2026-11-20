@@ -130,7 +130,9 @@ pub fn get_pixel_color(x: i32, y: i32, host: &dyn PlatformHost) -> Option<u32> {
     if let Some(c) = host.get_pixel_rgb(x, y) {
         return Some(c);
     }
-    let cap = host.capture_screen_rgb24(Rect::new(x, y, x + 1, y + 1))?;
+    // `x + 1`/`y + 1` would overflow-panic in debug builds on i32::MAX
+    // coords from crafted .mcr files — wrap like the C# unchecked math.
+    let cap = host.capture_screen_rgb24(Rect::new(x, y, x.wrapping_add(1), y.wrapping_add(1)))?;
     let b = cap.rgb24;
     if b.len() < 3 {
         return None;
@@ -279,12 +281,21 @@ pub fn capture_with_cursor_park(
         host.set_cursor_pos(nx, ny);
         pause_execution(200, 0, None);
     }
-    let cap = host.capture_screen_rgb24(region);
+    // C# wraps only the capture in `try`/`finally`: a panic inside
+    // `capture_screen_rgb24` must still restore the cursor (the
+    // `finally`), then propagate — `resume_unwind` keeps the panic
+    // payload intact so the engine's `catch_unwind` sees it unchanged.
+    let cap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        host.capture_screen_rgb24(region)
+    }));
     // Original restores unconditionally after the capture.
     if let Some((cx, cy)) = cursor {
         host.set_cursor_pos(cx, cy);
     }
-    cap
+    match cap {
+        Ok(c) => c,
+        Err(p) => std::panic::resume_unwind(p),
+    }
 }
 
 /// Port of the `FindImageCommand.ProcessCommand` region selection:

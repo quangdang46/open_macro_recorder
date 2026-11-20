@@ -1026,6 +1026,13 @@ impl RepeatDraft {
         if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Repeat(_))) {
             return Err(DialogReject::WrongCommand);
         }
+        // C# `EditRepeatForm.SaveCommand` rejects on the NumericUpDown's
+        // raw `.Text == "0"` string, so "0.0"/"00" would PASS its
+        // validation. Residual: `EditRepeatForm` only exposes the parsed
+        // `repeat-count`/`random-upper-limit` ints — the verbatim spin
+        // text stays inside `WinSpinInt` and isn't bound to a root
+        // property — so this checks the parsed value and also rejects
+        // "0.0"/"00"-style inputs the C# would accept.
         if (self.repeat_mode == 0 && self.repeat_count == 0)
             || (self.repeat_mode == 3 && self.random_upper_limit == 0)
         {

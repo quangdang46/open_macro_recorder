@@ -416,8 +416,15 @@ impl MouseDraft {
         let fields = MouseDialogFields {
             mouse_x: parse_clamped(&self.x_text, -MOUSE_XY_MAX, MOUSE_XY_MAX, "X")? as i32,
             mouse_y: parse_clamped(&self.y_text, -MOUSE_XY_MAX, MOUSE_XY_MAX, "Y")? as i32,
-            // `Enum.Parse` overflow is an uncaught C# exception; the
-            // dialog rejects it like any other invalid number.
+            // `GetMouseCodeByEventName` (InputCommands.cs:28-32): an
+            // unknown event name is an `ArgumentException` caught and
+            // mapped to `LeftButtonDown` — `from_event_name` already
+            // does that internally. The combo is user-editable
+            // (`EditableCombo` in edit1_mouse.slint), so free text can
+            // reach this. The only `Err` left is an out-of-i32-range
+            // numeric, which is an `OverflowException` the C# does NOT
+            // catch (dialog crash) — rejecting is the closest
+            // representable behavior.
             mouse_event_code: MouseEventCodes::from_event_name(&self.event_text)
                 .map_err(|_| DialogReject::InvalidNumber("Event"))?,
             wheel_delta,

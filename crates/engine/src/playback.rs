@@ -2134,11 +2134,20 @@ mod tests {
             })],
         );
         f.engine.start();
-        // Simulate user input after ~100ms to release the wait.
+        // Simulate user input to release the wait. Retry until the
+        // worker registers the input watch — a single fire after a fixed
+        // sleep can land before `watch_any_input` runs when the worker
+        // thread is starved. `fire_watch` consumes nothing while no
+        // watch is registered.
         let host2 = f.host.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            host2.fire_watch();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if host2.fire_watch() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         });
         let ok = wait_for(|| f.engine.is_stopped(), 5000);
         if !ok {

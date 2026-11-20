@@ -567,7 +567,8 @@ export component MainWindow inherits Window {
         || palette-open-index >= 0 || palette-overflow-open;
 
     // Navigation key press — codes match `menu_nav::NavKey::from_code`
-    // (0=Up 1=Down 2=Left 3=Right 4=Enter 5=Esc 6=Alt 7=F10).
+    // (0=Up 1=Down 2=Left 3=Right 4=Enter 5=Esc 6=Alt 7=F10
+    //  8=Home 9=End 10=PageUp 11=PageDown 12=Space).
     callback menu-nav-key(int);
     // Menu/dropdown incremental search — printable text while a menu is
     // open or menu mode is active (WinForms MenuStrip type-ahead).
@@ -625,14 +626,20 @@ export component MainWindow inherits Window {
             // Alt/F10 belong to the menu bar only — while the context
             // menu or a ToolStripDropDown popup is open it owns the
             // keyboard (WinForms dropdowns are modal-ish), so menu mode
-            // must not toggle underneath it.
+            // must not toggle underneath it. Modified presses
+            // (Ctrl+Alt, Ctrl+F10, Alt+F10, …) are not the bare
+            // menu-mode keys WinForms binds.
             if (!root.context-menu-visible && !root.toolstrip-popup-open
-                && event.text == Key.Alt) {
+                && event.text == Key.Alt
+                && !event.modifiers.control && !event.modifiers.meta
+                && !event.modifiers.shift) {
                 root.menu-nav-key(6);
                 return accept;
             }
             if (!root.context-menu-visible && !root.toolstrip-popup-open
-                && event.text == Key.F10) {
+                && event.text == Key.F10
+                && !event.modifiers.control && !event.modifiers.alt
+                && !event.modifiers.meta) {
                 // Shift+F10 opens the focused control's ContextMenuStrip
                 // (lstContextMenu when the command list has focus);
                 // bare F10 activates the menu bar.
@@ -658,32 +665,57 @@ export component MainWindow inherits Window {
             // list's `menu-modal` prop covers its own bindings).
             if (root.context-menu-visible) {
                 if (event.modifiers.control || event.modifiers.alt
-                    || event.modifiers.meta || event.modifiers.shift) {
+                    || event.modifiers.meta) {
                     return reject;
                 }
-                if (event.text == Key.UpArrow) {
-                    root.context-nav-key(0);
-                    return accept;
-                }
-                if (event.text == Key.DownArrow) {
-                    root.context-nav-key(1);
-                    return accept;
-                }
-                if (event.text == Key.LeftArrow) {
-                    root.context-nav-key(2);
-                    return accept;
-                }
-                if (event.text == Key.RightArrow) {
-                    root.context-nav-key(3);
-                    return accept;
-                }
-                if (event.text == Key.Return) {
-                    root.context-nav-key(4);
-                    return accept;
-                }
-                if (event.text == Key.Escape) {
-                    root.context-nav-key(5);
-                    return accept;
+                // Navigation keys need NO modifiers; Shift is allowed
+                // through only to type-ahead below (WinForms incremental
+                // search is case-insensitive — Shift+A searches "a").
+                if (!event.modifiers.shift) {
+                    if (event.text == Key.UpArrow) {
+                        root.context-nav-key(0);
+                        return accept;
+                    }
+                    if (event.text == Key.DownArrow) {
+                        root.context-nav-key(1);
+                        return accept;
+                    }
+                    if (event.text == Key.LeftArrow) {
+                        root.context-nav-key(2);
+                        return accept;
+                    }
+                    if (event.text == Key.RightArrow) {
+                        root.context-nav-key(3);
+                        return accept;
+                    }
+                    if (event.text == Key.Return) {
+                        root.context-nav-key(4);
+                        return accept;
+                    }
+                    if (event.text == Key.Escape) {
+                        root.context-nav-key(5);
+                        return accept;
+                    }
+                    if (event.text == Key.Home) {
+                        root.context-nav-key(8);
+                        return accept;
+                    }
+                    if (event.text == Key.End) {
+                        root.context-nav-key(9);
+                        return accept;
+                    }
+                    if (event.text == Key.PageUp) {
+                        root.context-nav-key(10);
+                        return accept;
+                    }
+                    if (event.text == Key.PageDown) {
+                        root.context-nav-key(11);
+                        return accept;
+                    }
+                    if (event.text == Key.Space || event.text == " ") {
+                        root.context-nav-key(12);
+                        return accept;
+                    }
                 }
                 // Type-ahead: printable text feeds the incremental-search
                 // buffer (WinForms ContextMenuStrip letter-jump). Rust
@@ -702,32 +734,57 @@ export component MainWindow inherits Window {
             // closes the others). The state machine is Rust `popup_nav`.
             if (root.toolstrip-popup-open) {
                 if (event.modifiers.control || event.modifiers.alt
-                    || event.modifiers.meta || event.modifiers.shift) {
+                    || event.modifiers.meta) {
                     return reject;
                 }
-                if (event.text == Key.UpArrow) {
-                    root.popup-nav-key(0);
-                    return accept;
-                }
-                if (event.text == Key.DownArrow) {
-                    root.popup-nav-key(1);
-                    return accept;
-                }
-                if (event.text == Key.LeftArrow) {
-                    root.popup-nav-key(2);
-                    return accept;
-                }
-                if (event.text == Key.RightArrow) {
-                    root.popup-nav-key(3);
-                    return accept;
-                }
-                if (event.text == Key.Return) {
-                    root.popup-nav-key(4);
-                    return accept;
-                }
-                if (event.text == Key.Escape) {
-                    root.popup-nav-key(5);
-                    return accept;
+                // Navigation keys need NO modifiers; Shift is allowed
+                // through only to type-ahead below (WinForms incremental
+                // search is case-insensitive — Shift+A searches "a").
+                if (!event.modifiers.shift) {
+                    if (event.text == Key.UpArrow) {
+                        root.popup-nav-key(0);
+                        return accept;
+                    }
+                    if (event.text == Key.DownArrow) {
+                        root.popup-nav-key(1);
+                        return accept;
+                    }
+                    if (event.text == Key.LeftArrow) {
+                        root.popup-nav-key(2);
+                        return accept;
+                    }
+                    if (event.text == Key.RightArrow) {
+                        root.popup-nav-key(3);
+                        return accept;
+                    }
+                    if (event.text == Key.Return) {
+                        root.popup-nav-key(4);
+                        return accept;
+                    }
+                    if (event.text == Key.Escape) {
+                        root.popup-nav-key(5);
+                        return accept;
+                    }
+                    if (event.text == Key.Home) {
+                        root.popup-nav-key(8);
+                        return accept;
+                    }
+                    if (event.text == Key.End) {
+                        root.popup-nav-key(9);
+                        return accept;
+                    }
+                    if (event.text == Key.PageUp) {
+                        root.popup-nav-key(10);
+                        return accept;
+                    }
+                    if (event.text == Key.PageDown) {
+                        root.popup-nav-key(11);
+                        return accept;
+                    }
+                    if (event.text == Key.Space || event.text == " ") {
+                        root.popup-nav-key(12);
+                        return accept;
+                    }
                 }
                 // Type-ahead: printable text feeds the incremental-search
                 // buffer (WinForms ToolStripDropDown letter-jump). Rust
@@ -741,32 +798,56 @@ export component MainWindow inherits Window {
                 return reject;
             }
             if (event.modifiers.control || event.modifiers.alt
-                || event.modifiers.meta || event.modifiers.shift) {
+                || event.modifiers.meta) {
                 return reject;
             }
-            if (event.text == Key.UpArrow) {
-                root.menu-nav-key(0);
-                return accept;
-            }
-            if (event.text == Key.DownArrow) {
-                root.menu-nav-key(1);
-                return accept;
-            }
-            if (event.text == Key.LeftArrow) {
-                root.menu-nav-key(2);
-                return accept;
-            }
-            if (event.text == Key.RightArrow) {
-                root.menu-nav-key(3);
-                return accept;
-            }
-            if (event.text == Key.Return) {
-                root.menu-nav-key(4);
-                return accept;
-            }
-            if (event.text == Key.Escape) {
-                root.menu-nav-key(5);
-                return accept;
+            // Navigation keys need NO modifiers; Shift is allowed
+            // through only to type-ahead below.
+            if (!event.modifiers.shift) {
+                if (event.text == Key.UpArrow) {
+                    root.menu-nav-key(0);
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    root.menu-nav-key(1);
+                    return accept;
+                }
+                if (event.text == Key.LeftArrow) {
+                    root.menu-nav-key(2);
+                    return accept;
+                }
+                if (event.text == Key.RightArrow) {
+                    root.menu-nav-key(3);
+                    return accept;
+                }
+                if (event.text == Key.Return) {
+                    root.menu-nav-key(4);
+                    return accept;
+                }
+                if (event.text == Key.Escape) {
+                    root.menu-nav-key(5);
+                    return accept;
+                }
+                if (event.text == Key.Home) {
+                    root.menu-nav-key(8);
+                    return accept;
+                }
+                if (event.text == Key.End) {
+                    root.menu-nav-key(9);
+                    return accept;
+                }
+                if (event.text == Key.PageUp) {
+                    root.menu-nav-key(10);
+                    return accept;
+                }
+                if (event.text == Key.PageDown) {
+                    root.menu-nav-key(11);
+                    return accept;
+                }
+                if (event.text == Key.Space || event.text == " ") {
+                    root.menu-nav-key(12);
+                    return accept;
+                }
             }
             // Type-ahead: remaining text while a menu is open / menu
             // mode is active feeds the incremental-search buffer

@@ -28,7 +28,14 @@ fn payload_arg() -> Result<Option<(String, app::PayloadSource)>> {
     let argv: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
     let dd = argv.iter().position(|a| a == "--");
     let positional: Vec<&String> = match dd {
-        Some(i) => argv[i + 1..].iter().collect(),
+        // `--` ends option scanning: everything after it is positional,
+        // and non-flag args before it still count (`foo.mcr -- bar.mcr`
+        // is two positionals -> usage error, not a silent drop).
+        Some(i) => argv[..i]
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .chain(argv[i + 1..].iter())
+            .collect(),
         None => argv.iter().filter(|a| !a.starts_with('-')).collect(),
     };
     let Some(path) = positional.first() else {

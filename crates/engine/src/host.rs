@@ -52,6 +52,9 @@ pub trait PlatformHost: Send + Sync {
         0xA2 // VK_LCONTROL
     }
     /// Register a global hotkey; callback fires on the host's input thread.
+    /// Implementations MUST contain panics in the callback — it may run
+    /// on an input-hook/tap thread where unwinding is UB (Windows/macOS
+    /// backends already wrap dispatch in `catch_unwind`).
     fn try_register_hotkey(
         &self,
         _vk: i32,
