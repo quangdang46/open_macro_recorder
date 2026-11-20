@@ -171,8 +171,9 @@ export component PaletteRail inherits Rectangle {
                         font-size: 6px;
                     }
 
-                    // Verbatim ToolTipText (only Pause/Break carries a tip at
-                    // rail level; BREAKPOINT/PAUSE tips live in the popup).
+                    // Verbatim ToolTipText — every spec entry carries a
+                    // rail-level tip (BREAKPOINT/PAUSE tips also appear
+                    // in the popup).
                     if entry.tip != "" : Tooltip {
                         text: @markdown("\{entry.tip}");
                     }

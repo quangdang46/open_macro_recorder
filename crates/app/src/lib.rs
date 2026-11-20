@@ -80,9 +80,9 @@ pub fn extract_embedded_payload(bytes: &[u8]) -> Option<&[u8]> {
     // the payload — the PKCS#7 certificate table lives at end-of-file,
     // pointed to by `IMAGE_DIRECTORY_ENTRY_SECURITY` (a file offset,
     // not an RVA). The original is immune (Cecil patches a manifest
-    // resource inside the PE); mirror that by accepting the payload
-    // when it ends exactly at `len - cert_table_size`.
-    let cert_tail = pe_security_dir_size(bytes).unwrap_or(0);
+    // resource inside the PE); mirror that by also accepting the
+    // payload when it ends where the certificate table begins.
+    let signed_end = pe_signed_payload_end(bytes);
     let mut search_from = bytes.len();
     while let Some(pos) = find_magic(&bytes[..search_from]) {
         let len_off = pos + PAYLOAD_MAGIC.len();
@@ -93,7 +93,7 @@ pub fn extract_embedded_payload(bytes: &[u8]) -> Option<&[u8]> {
             let start = len_off + PAYLOAD_LEN_SIZE;
             let lands_at = |end: usize| start.checked_add(payload_len) == Some(end);
             let exact = lands_at(bytes.len());
-            let signed = cert_tail > 0 && bytes.len().checked_sub(cert_tail).is_some_and(lands_at);
+            let signed = signed_end.is_some_and(lands_at);
             if exact || signed {
                 return Some(&bytes[start..start + payload_len]);
             }
@@ -104,11 +104,13 @@ pub fn extract_embedded_payload(bytes: &[u8]) -> Option<&[u8]> {
     None
 }
 
-/// Size of the PE certificate table appended at end-of-file, if `bytes`
-/// is a PE image with a populated `IMAGE_DIRECTORY_ENTRY_SECURITY`
-/// (data-directory index 4 — its "VirtualAddress" field is a FILE
-/// offset). Returns `None` for non-PE input or an absent/empty entry.
-fn pe_security_dir_size(bytes: &[u8]) -> Option<usize> {
+/// Offset where the embedded payload ends in a signed PE image — i.e.
+/// where the certificate table begins. The security directory's
+/// "VirtualAddress" field is a FILE offset; when the table reaches EOF
+/// exactly (`file_offset + size == len`) that offset is authoritative.
+/// Otherwise fall back to `len - size` (overlay-tolerant). Returns
+/// `None` for non-PE input or an absent/empty entry.
+fn pe_signed_payload_end(bytes: &[u8]) -> Option<usize> {
     // DOS header: e_lfanew at 0x3C.
     if bytes.len() < 0x40 || &bytes[..2] != b"MZ" {
         return None;
@@ -134,9 +136,16 @@ fn pe_security_dir_size(bytes: &[u8]) -> Option<usize> {
     if sec + 8 > bytes.len() {
         return None;
     }
-    let _file_offset = u32::from_le_bytes(bytes[sec..sec + 4].try_into().ok()?);
-    let size = u32::from_le_bytes(bytes[sec + 4..sec + 8].try_into().ok()?);
-    (size > 0).then_some(size as usize)
+    let file_offset = u32::from_le_bytes(bytes[sec..sec + 4].try_into().ok()?) as usize;
+    let size = u32::from_le_bytes(bytes[sec + 4..sec + 8].try_into().ok()?) as usize;
+    if size == 0 {
+        return None;
+    }
+    if file_offset.checked_add(size) == Some(bytes.len()) && file_offset < bytes.len() {
+        Some(file_offset)
+    } else {
+        bytes.len().checked_sub(size).filter(|&e| e > 0)
+    }
 }
 
 fn find_magic(haystack: &[u8]) -> Option<usize> {
@@ -308,29 +317,44 @@ pub fn compile_commands(
     let exe = append_payload(&template, payload.as_bytes());
     // Write-then-rename so a crash mid-write can't leave a truncated
     // exe that fails payload extraction (settings_store precedent).
+    // Unique tmp name + cleanup on every failure path — a fixed
+    // `<output>.tmp` lets concurrent compiles collide and orphans the
+    // tmp on write/chmod/rename errors.
     let mut tmp_name = output.as_os_str().to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(
+        ".tmp.{}.{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     let tmp = std::path::PathBuf::from(tmp_name);
-    std::fs::write(&tmp, &exe).with_context(|| format!("cannot write {}", tmp.display()))?;
-    // The output must be directly executable (the C# `asm.Write(fileName)`
-    // produces a runnable .exe; on Unix the template's mode isn't carried
-    // over by `fs::write`, which creates 0644).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-            .with_context(|| format!("cannot chmod {}", tmp.display()))?;
+    let write_result = std::fs::write(&tmp, &exe)
+        .with_context(|| format!("cannot write {}", tmp.display()))
+        .and_then(|()| {
+            // The output must be directly executable (the C# `asm.Write`
+            // produces a runnable .exe; on Unix the template's mode isn't
+            // carried over by `fs::write`, which creates 0644).
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+                    .with_context(|| format!("cannot chmod {}", tmp.display()))?;
+            }
+            Ok(())
+        });
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
+    // `std::fs::rename` maps to MoveFileExW(REPLACE_EXISTING|COPY_ALLOWED|
+    // WRITE_THROUGH) on Windows — it DOES replace an existing file
+    // atomically on the same volume, so no remove-first fallback (which
+    // would leave a data-loss window if the second rename failed).
     if let Err(e) = std::fs::rename(&tmp, output) {
-        // Windows `rename` refuses to replace an existing destination.
-        if output.exists() {
-            std::fs::remove_file(output)
-                .with_context(|| format!("cannot replace {}", output.display()))?;
-            std::fs::rename(&tmp, output)
-                .with_context(|| format!("cannot write {}", output.display()))?;
-        } else {
-            return Err(e).with_context(|| format!("cannot write {}", output.display()));
-        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("cannot write {}", output.display()));
     }
 
     Ok(CompileReport {

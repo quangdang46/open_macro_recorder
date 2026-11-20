@@ -1196,6 +1196,20 @@ impl Inner {
     }
 
     fn finish_recording_trimmed(&self, trim: StopTrim) {
+        // Serialize against `record_start_pub`/`record_pause_toggle` —
+        // C# ran all of this on one UI thread; the hotkey-thread abort
+        // and a UI-thread stop/pause could otherwise interleave into a
+        // double trim or a torn-down mid-setup session.
+        let _lifecycle = lock(&self.record_lifecycle);
+        // C# `UninstallHooks` detaches the managed handlers BEFORE
+        // unhooking, so input during teardown is dropped, not recorded.
+        // Close the `accepting` gate first — procs stop enqueueing —
+        // while already-queued events still drain through the trusted
+        // feed and reach the trim below (they were "recorded" before
+        // `UninstallHooks` in C# too).
+        if let Some(rec) = lock(&self.recorder).as_mut() {
+            rec.mark_stopped();
+        }
         // Stop the platform tap FIRST so no more events arrive while the
         // session drains/merges (C# `WinInputHook.Stop` unhooks before the
         // trim). `InputHook::drop` joins the pump BEFORE signalling the
@@ -1309,6 +1323,9 @@ impl Inner {
     }
 
     fn record_pause_toggle(&self, hotkey_path: bool) {
+        // Same lifecycle mutex as start/finish — two toggles (hotkey +
+        // strip button) racing could double-pause or pause mid-teardown.
+        let _lifecycle = lock(&self.record_lifecycle);
         if !self.is_recording() {
             return;
         }
@@ -1458,6 +1475,15 @@ impl Inner {
         // play path is reachable mid-recording; queued UiRequests could
         // still land here — gate at the single funnel.
         if self.is_recording() {
+            return;
+        }
+        // Symmetric to `record_start_pub`'s engine-live gate: C# can't
+        // reach this (hotkeys unregistered + window hidden during
+        // playback) but queued `UiRequest`s can. Replacing the engine
+        // slot would orphan the live worker — it keeps injecting input
+        // and its `Finished` would run the tail against the NEW run's
+        // settings. Drop the request instead.
+        if self.engine().is_some_and(|e| !e.is_stopped()) {
             return;
         }
         if commands.is_empty() {
@@ -1653,8 +1679,15 @@ impl Inner {
             self.pending_playback_finish.store(false, Ordering::SeqCst);
             return;
         };
-        if !engine.is_stopped() {
-            self.pending_playback_finish.store(false, Ordering::SeqCst);
+        // `is_stopped` alone is not enough: `playback_strip_close` calls
+        // `play_stop()` first, so a strip-Play RESTART's worker reads
+        // stopped while still mid-macro — draining then would run the
+        // tail under live worker #2 and worker #2's own `Finished` would
+        // be swallowed by `playback_tail_done`. `finished()` flips only
+        // when the CURRENT generation's `finish()` ran, so a restarted
+        // run correctly vetoes the stale pending (its own `Finished`
+        // drives the tail via the `playback_strip_dismissed` path).
+        if !engine.is_stopped() || !engine.finished() {
             return;
         }
         if self.pending_playback_finish.swap(false, Ordering::SeqCst)

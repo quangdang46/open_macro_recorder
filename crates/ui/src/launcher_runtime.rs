@@ -700,14 +700,14 @@ impl LauncherRuntime {
     /// equivalent — ask the running launcher to show itself, then exit.
     /// The launcher's `ShowMe` ignores file/flag payloads.
     ///
-    /// HWND_BROADCAST reaches EVERY top-level window: the recorder's
-    /// `MainForm` also handles `WM_SHOWME2`, so a second launcher
-    /// instance pops both windows in C#. Mirror that with a best-effort
-    /// recorder forward (ignored when no recorder is running).
+    /// C# broadcasts `WM_SHOWME2` to EVERY top-level window, but only the
+    /// launcher's `WndProc` handles that message — the recorder's
+    /// `MainForm` handles `WM_SHOWME` (a different `RegisterWindowMessage`
+    /// id) and ignores `WM_SHOWME2`. Forwarding to the recorder would
+    /// un-minimize/foreground it where C# leaves it alone, so only the
+    /// launcher instance is contacted.
     pub fn forward_show_me() -> io::Result<()> {
-        forward_to_instance(InstanceKind::Launcher, &ShowMeRequest::default())?;
-        let _ = forward_to_instance(InstanceKind::Recorder, &ShowMeRequest::default());
-        Ok(())
+        forward_to_instance(InstanceKind::Launcher, &ShowMeRequest::default())
     }
 
     /// First-instance side: accept second-instance show-me requests and
@@ -1235,5 +1235,41 @@ mod tests {
         rt.request_exit();
         assert_eq!(shown.load(Ordering::SeqCst), 2);
         assert_eq!(exited.load(Ordering::SeqCst), 1);
+    }
+
+    /// `forward_show_me` must contact ONLY the launcher instance — the
+    /// C# `WM_SHOWME2` broadcast is handled solely by the launcher's
+    /// `WndProc`; the recorder's `MainForm` handles `WM_SHOWME` (a
+    /// different message id) and ignores `WM_SHOWME2`, so forwarding to
+    /// the recorder instance would wrongly un-minimize/foreground it.
+    #[test]
+    fn forward_show_me_targets_only_launcher_instance() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        let launcher = InstanceServer::bind(InstanceKind::Launcher, move |req| {
+            tx.send(req).unwrap();
+        })
+        .unwrap();
+        // A recorder-kind listener on its own fixed addr must stay
+        // silent — forward_show_me must not connect to it.
+        let (rtx, rrx) = mpsc::channel();
+        let recorder = InstanceServer::bind(InstanceKind::Recorder, move |req| {
+            rtx.send(req).unwrap();
+        })
+        .unwrap();
+
+        LauncherRuntime::forward_show_me().unwrap();
+        let got = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("launcher instance did not receive ShowMe");
+        assert_eq!(got, ShowMeRequest::default());
+        assert!(
+            rrx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "recorder instance must not receive WM_SHOWME2 forwards"
+        );
+        launcher.shutdown();
+        recorder.shutdown();
     }
 }

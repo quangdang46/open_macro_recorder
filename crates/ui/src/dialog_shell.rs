@@ -419,7 +419,9 @@ fn center_dialog_retry<T: ComponentHandle + 'static>(
     if attempt < MAX_ATTEMPTS && !stable {
         let weak = weak.clone();
         slint::Timer::single_shot(RETRY, move || {
-            center_dialog_retry(weak, attempt + 1, Some(dims));
+            crate::dialog_shell::guard_dialog_action(|| {
+                center_dialog_retry(weak, attempt + 1, Some(dims));
+            })
         });
     }
 }
@@ -514,7 +516,9 @@ fn center_dialog_screen_retry<T: ComponentHandle + 'static>(weak: slint::Weak<T>
         if attempt < MAX_ATTEMPTS {
             let weak = weak.clone();
             slint::Timer::single_shot(RETRY, move || {
-                center_dialog_screen_retry(weak, attempt + 1);
+                crate::dialog_shell::guard_dialog_action(|| {
+                    center_dialog_screen_retry(weak, attempt + 1);
+                })
             });
         }
         return;
@@ -653,6 +657,7 @@ fn edit1_hooks(ctx: &ShellCtx) -> EditDialogHooks {
             }))
         },
         mark_dirty: Some(dirty_mark(ctx)),
+        prevent_form_close: None,
     }
 }
 
@@ -671,6 +676,10 @@ fn edit2_hooks(ctx: &ShellCtx, host: &Arc<dyn eng::PlatformHost>) -> Edit2Dialog
             }
         })),
         mark_dirty: Some(dirty_mark(ctx)),
+        // One cell per opened dialog — the failed-Test latch is shared
+        // by the OK/Cancel/X close paths in `attach_ok_cancel` and the
+        // `btnTest` helpers reached through `as_edit1_hooks`.
+        prevent_form_close: Some(Rc::new(std::cell::Cell::new(false))),
     }
 }
 
@@ -819,13 +828,22 @@ impl_edit2_if_chrome!(
     crate::EditIfProcessForm,
 );
 
+/// C# `BaseEditForm.OnClosing`: `e.Cancel = PreventFormClose;
+/// PreventFormClose = false` — consume the armed latch; `true` means
+/// THIS close attempt is cancelled and the dialog stays open once.
+fn take_prevent_close(cell: &Option<Rc<Cell<bool>>>) -> bool {
+    cell.as_ref().is_some_and(|c| c.replace(false))
+}
+
 /// Batch-2 `btnOK`/`btnCancel` wiring — the `edit2_*.slint` forwarders
 /// expose `on_ok_pressed`/`on_cancel_pressed`; `commit` is the draft's
-/// `from_form(..).commit(&cmd)` pair captured per kind.
+/// `from_form(..).commit(&cmd)` pair captured per kind. `prevent_close`
+/// is the shared `PreventFormClose` latch (see [`EditDialogHooks`]).
 fn attach_ok_cancel<C>(
     form: &C,
     notify: Option<Rc<dyn Fn(NotifyRequest)>>,
     mark_dirty: Option<Rc<dyn Fn()>>,
+    prevent_close: Option<Rc<Cell<bool>>>,
     closed: &Rc<dyn Fn(DialogOutcome)>,
     commit: impl Fn(&C) -> Result<(), DialogReject> + 'static,
 ) where
@@ -838,31 +856,50 @@ fn attach_ok_cancel<C>(
         hide_recorder: None,
         set_main_hidden: None,
         mark_dirty: mark_dirty.clone(),
+        prevent_form_close: prevent_close.clone(),
     };
+    let prevent_ok = prevent_close.clone();
     form.on_ok_cb(move || {
-        let Some(f) = weak.upgrade() else {
-            return;
-        };
-        if let Some(md) = &hooks.mark_dirty {
-            md();
-        }
-        match commit(&f) {
-            Ok(()) => {
-                let _ = f.hide();
-                closed_ok(DialogOutcome::Confirmed);
+        crate::dialog_shell::guard_dialog_action(|| {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            if let Some(md) = &hooks.mark_dirty {
+                md();
             }
-            Err(reject) => {
-                dialogs_edit1::notify_reject_focus(&f, &hooks, &reject);
+            match commit(&f) {
+                Ok(()) => {
+                    // C# `OnClosing` runs AFTER `SaveCommand`: an armed
+                    // latch (failed Test) cancels this successful close once.
+                    if take_prevent_close(&prevent_ok) {
+                        return;
+                    }
+                    let _ = f.hide();
+                    closed_ok(DialogOutcome::Confirmed);
+                }
+                Err(reject) => {
+                    // A rejected OK is still a close attempt in C# —
+                    // `OnClosing` consumed and reset the latch.
+                    let _ = take_prevent_close(&prevent_ok);
+                    dialogs_edit1::notify_reject_focus(&f, &hooks, &reject);
+                }
             }
-        }
+        })
     });
     let weak = form.as_weak();
     let closed_cancel = closed.clone();
+    let prevent_cancel = prevent_close.clone();
     form.on_cancel_cb(move || {
-        if let Some(f) = weak.upgrade() {
-            let _ = f.hide();
-            closed_cancel(DialogOutcome::Cancelled);
-        }
+        crate::dialog_shell::guard_dialog_action(|| {
+            if let Some(f) = weak.upgrade() {
+                // C# `OnClosing` cancels the close once when armed.
+                if take_prevent_close(&prevent_cancel) {
+                    return;
+                }
+                let _ = f.hide();
+                closed_cancel(DialogOutcome::Cancelled);
+            }
+        })
     });
     {
         // Native window close (traffic-light X / WM_CLOSE) takes the
@@ -870,11 +907,19 @@ fn attach_ok_cancel<C>(
         // yielded DialogResult.Cancel.
         let weak = form.as_weak();
         let closed_x = closed.clone();
+        let prevent_x = prevent_close.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                closed_x(DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    // C# `OnClosing`: `e.Cancel = PreventFormClose` keeps
+                    // the window up for exactly one armed attempt.
+                    if take_prevent_close(&prevent_x) {
+                        return slint::CloseRequestResponse::KeepWindowShown;
+                    }
+                    closed_x(DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
 }
@@ -892,27 +937,31 @@ fn attach_if_chrome<C>(
     let weak = form.as_weak();
     let hooks2 = hooks.clone();
     form.on_test_cb(move || {
-        let Some(f) = weak.upgrade() else {
-            return;
-        };
-        // `btnTest_Click` wraps `EvaluateCondition()` in try/catch — any
-        // throw (invalid regex, `GetFiles("")`, bad image) shows "Error.
-        // Could not test the IF command." A panic here would otherwise
-        // unwind through the Slint callback and kill the app.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&f)));
-        dialogs_edit2::notify_if_test(&hooks2, result.unwrap_or(None));
+        crate::dialog_shell::guard_dialog_action(|| {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            // `btnTest_Click` wraps `EvaluateCondition()` in try/catch — any
+            // throw (invalid regex, `GetFiles("")`, bad image) shows "Error.
+            // Could not test the IF command." A panic here would otherwise
+            // unwind through the Slint callback and kill the app.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&f)));
+            dialogs_edit2::notify_if_test(&hooks2, result.unwrap_or(None));
+        })
     });
     let weak = form.as_weak();
     let notify = hooks.notify.clone();
     form.on_help_cb(move || {
-        if weak.upgrade().is_some() {
-            if let Some(n) = &notify {
-                n(NotifyRequest::titled(
-                    dialogs_edit3::IF_HELP_MESSAGE,
-                    "IF statements tip",
-                ));
+        crate::dialog_shell::guard_dialog_action(|| {
+            if weak.upgrade().is_some() {
+                if let Some(n) = &notify {
+                    n(NotifyRequest::titled(
+                        dialogs_edit3::IF_HELP_MESSAGE,
+                        "IF statements tip",
+                    ));
+                }
             }
-        }
+        })
     });
 }
 
@@ -976,6 +1025,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                         &form,
                         notify.clone(),
                         Some(dirty_mark(ctx)),
+                        hooks2.prevent_form_close.clone(),
                         &closed,
                         move |f| commit(f, &cmd2),
                     );
@@ -1039,6 +1089,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                         &form,
                         notify.clone(),
                         Some(dirty_mark(ctx)),
+                        hooks2.prevent_form_close.clone(),
                         &closed,
                         move |f| IfFileExistsDraft::from_form(f).commit(&cmd2),
                     );
@@ -1081,6 +1132,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                         &form,
                         notify.clone(),
                         Some(dirty_mark(ctx)),
+                        hooks2.prevent_form_close.clone(),
                         &closed,
                         move |f| WindowTitleDraft::from_if_window_exists_form(f).commit(&cmd2),
                     );
@@ -1108,6 +1160,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                         &form,
                         notify.clone(),
                         Some(dirty_mark(ctx)),
+                        hooks2.prevent_form_close.clone(),
                         &closed,
                         move |f| WindowTitleDraft::from_if_wnd_in_focus_form(f).commit(&cmd2),
                     );
@@ -1135,6 +1188,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
                         &form,
                         notify.clone(),
                         Some(dirty_mark(ctx)),
+                        hooks2.prevent_form_close.clone(),
                         &closed,
                         move |f| IfProcessDraft::from_form(f).commit(&cmd2),
                     );
@@ -1297,54 +1351,63 @@ fn open_settings_dialog(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         form.on_smart_rec_info(move || {
-            if let Some(f) = weak.upgrade() {
-                let _ = f;
-                notify_user_titled(dialogs_misc::SMART_REC_INFO_TEXT, "Info");
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    let _ = f;
+                    notify_user_titled(dialogs_misc::SMART_REC_INFO_TEXT, "Info");
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
         form.on_ok(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let result = {
-                let mut state = ctx2.state.borrow_mut();
-                dialogs_misc::save_settings_form(&f, state.settings_mut())
-            };
-            match result {
-                Ok(()) => {
-                    let _ = f.hide();
-                    sync_settings(&ctx2);
-                    ctx2.recorder.save_settings();
-                    ctx2.recorder.register_main_hotkeys_pub();
-                    ctx2.refresh.set(true);
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let result = {
+                    let mut state = ctx2.state.borrow_mut();
+                    dialogs_misc::save_settings_form(&f, state.settings_mut())
+                };
+                match result {
+                    Ok(()) => {
+                        let _ = f.hide();
+                        sync_settings(&ctx2);
+                        ctx2.recorder.save_settings();
+                        ctx2.recorder.register_main_hotkeys_pub();
+                        ctx2.refresh.set(true);
+                    }
+                    Err(conflict) => {
+                        // C# shows conflict.message and keeps the dialog open.
+                        notify_user_titled(conflict.message, "Error");
+                    }
                 }
-                Err(conflict) => {
-                    // C# shows conflict.message and keeps the dialog open.
-                    notify_user_titled(conflict.message, "Error");
-                }
-            }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let ctx3 = ctx.clone();
         form.on_cancel(move || {
-            if let Some(f) = weak.upgrade() {
-                let _ = f.hide();
-                ctx3.recorder.register_main_hotkeys_pub();
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    let _ = f.hide();
+                    ctx3.recorder.register_main_hotkeys_pub();
+                }
+            })
         });
     }
     {
         // C# `SettingsForm_FormClosing` cancels the close whenever
         // `DialogResult == None` — the title-bar X and Alt+F4 are dead;
         // only OK/Cancel (which set DialogResult) can dismiss the form.
-        form.window()
-            .on_close_requested(move || slint::CloseRequestResponse::KeepWindowShown);
+        form.window().on_close_requested(move || {
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                slint::CloseRequestResponse::KeepWindowShown
+            })
+        });
     }
     if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show settings dialog: {e}");
@@ -1390,43 +1453,47 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         form.on_ok(move || {
-            let Some(form) = weak.upgrade() else { return };
-            let draft = dialogs_misc::schedule_draft_from_form(&form);
-            // C#'s DateTimePicker can't emit an invalid date so OK never
-            // fails; our text field can — keep the dialog open on error.
-            match draft.to_spec() {
-                Ok(spec) => {
-                    create_scheduled_task(&spec, form.get_macro_file_path().as_ref());
-                    let _ = form.hide();
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(form) = weak.upgrade() else { return };
+                let draft = dialogs_misc::schedule_draft_from_form(&form);
+                // C#'s DateTimePicker can't emit an invalid date so OK never
+                // fails; our text field can — keep the dialog open on error.
+                match draft.to_spec() {
+                    Ok(spec) => {
+                        create_scheduled_task(&spec, form.get_macro_file_path().as_ref());
+                        let _ = form.hide();
+                    }
+                    Err(e) => {
+                        eprintln!("openrecorder: cannot schedule macro: {e:?}");
+                        // C#'s DateTimePicker can't emit an invalid date; our
+                        // text field can — surface the failure instead of
+                        // silently swallowing it (dialog stays open).
+                        let detail = match e {
+                            dialogs_misc::ScheduleError::MissingMacroFile => {
+                                "no macro file selected".to_string()
+                            }
+                            dialogs_misc::ScheduleError::InvalidFirstRun => {
+                                "first run must be yyyy-MM-dd  HH:mm".to_string()
+                            }
+                        };
+                        message_dialog()
+                            .set_title("Schedule")
+                            .set_description(&detail)
+                            .set_level(rfd::MessageLevel::Warning)
+                            .show();
+                    }
                 }
-                Err(e) => {
-                    eprintln!("openrecorder: cannot schedule macro: {e:?}");
-                    // C#'s DateTimePicker can't emit an invalid date; our
-                    // text field can — surface the failure instead of
-                    // silently swallowing it (dialog stays open).
-                    let detail = match e {
-                        dialogs_misc::ScheduleError::MissingMacroFile => {
-                            "no macro file selected".to_string()
-                        }
-                        dialogs_misc::ScheduleError::InvalidFirstRun => {
-                            "first run must be yyyy-MM-dd  HH:mm".to_string()
-                        }
-                    };
-                    message_dialog()
-                        .set_title("Schedule")
-                        .set_description(&detail)
-                        .set_level(rfd::MessageLevel::Warning)
-                        .show();
-                }
-            }
+            })
         });
     }
     {
         let weak = form.as_weak();
         form.on_cancel(move || {
-            if let Some(form) = weak.upgrade() {
-                let _ = form.hide();
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(form) = weak.upgrade() {
+                    let _ = form.hide();
+                }
+            })
         });
     }
     {
@@ -1438,51 +1505,55 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
         // `first-run-edit-text` directly.
         let weak = form.as_weak();
         form.on_first_run_commit(move |text| {
-            let Some(form) = weak.upgrade() else { return };
-            match dialogs_misc::FirstRunDateTime::parse(&text) {
-                Some(dt) => {
-                    form.set_first_run_year(dt.year);
-                    form.set_first_run_month(dt.month as i32);
-                    form.set_first_run_day(dt.day as i32);
-                    form.set_first_run_hour(dt.hour as i32);
-                    form.set_first_run_minute(dt.minute as i32);
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(form) = weak.upgrade() else { return };
+                match dialogs_misc::FirstRunDateTime::parse(&text) {
+                    Some(dt) => {
+                        form.set_first_run_year(dt.year);
+                        form.set_first_run_month(dt.month as i32);
+                        form.set_first_run_day(dt.day as i32);
+                        form.set_first_run_hour(dt.hour as i32);
+                        form.set_first_run_minute(dt.minute as i32);
+                    }
+                    None => {
+                        let current = dialogs_misc::FirstRunDateTime {
+                            year: form.get_first_run_year(),
+                            month: form.get_first_run_month() as u32,
+                            day: form.get_first_run_day() as u32,
+                            hour: form.get_first_run_hour() as u32,
+                            minute: form.get_first_run_minute() as u32,
+                        };
+                        form.set_first_run_edit_text(current.format().into());
+                    }
                 }
-                None => {
-                    let current = dialogs_misc::FirstRunDateTime {
-                        year: form.get_first_run_year(),
-                        month: form.get_first_run_month() as u32,
-                        day: form.get_first_run_day() as u32,
-                        hour: form.get_first_run_hour() as u32,
-                        minute: form.get_first_run_minute() as u32,
-                    };
-                    form.set_first_run_edit_text(current.format().into());
-                }
-            }
+            })
         });
     }
     {
         form.on_open_task_scheduler(move || {
-            // C# `Process.Start("control.exe", "schedtasks")` /
-            // xplat `open -a 'System Settings'` on macOS.
-            #[cfg(windows)]
-            {
-                let _ = std::process::Command::new("control.exe")
-                    .arg("schedtasks")
-                    .spawn();
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let _ = std::process::Command::new("open")
-                    .arg("x-apple.systempreferences:com.apple.loginitems")
-                    .spawn();
-            }
-            // C# `linkLabel1_LinkClicked` only runs
-            // `Process.Start("control.exe", "schedtasks")` — it does NOT
-            // set DialogResult, so the form stays open.
-            #[cfg(not(any(windows, target_os = "macos")))]
-            {
-                eprintln!("openrecorder: no task scheduler on this platform");
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                // C# `Process.Start("control.exe", "schedtasks")` /
+                // xplat `open -a 'System Settings'` on macOS.
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("control.exe")
+                        .arg("schedtasks")
+                        .spawn();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = std::process::Command::new("open")
+                        .arg("x-apple.systempreferences:com.apple.loginitems")
+                        .spawn();
+                }
+                // C# `linkLabel1_LinkClicked` only runs
+                // `Process.Start("control.exe", "schedtasks")` — it does NOT
+                // set DialogResult, so the form stays open.
+                #[cfg(not(any(windows, target_os = "macos")))]
+                {
+                    eprintln!("openrecorder: no task scheduler on this platform");
+                }
+            })
         });
     }
 
@@ -1622,9 +1693,11 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         form.on_closed(move || {
-            if let Some(f) = weak.upgrade() {
-                let _ = f.hide();
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    let _ = f.hide();
+                }
+            })
         });
     }
     // C# `FormBorderStyle.Sizable` + default boxes -> resizable chrome
@@ -1632,17 +1705,21 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
     {
         let weak = form.as_weak();
         form.on_minimize(move || {
-            if let Some(f) = weak.upgrade() {
-                f.window().set_minimized(true);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    f.window().set_minimized(true);
+                }
+            })
         });
         let weak = form.as_weak();
         form.on_maximize_toggle(move || {
-            if let Some(f) = weak.upgrade() {
-                let maximized =
-                    crate::strips::toggle_window_maximize(f.window(), f.get_window_maximized());
-                f.set_window_maximized(maximized);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    let maximized =
+                        crate::strips::toggle_window_maximize(f.window(), f.get_window_maximized());
+                    f.set_window_maximized(maximized);
+                }
+            })
         });
     }
     if let Err(e) = form.show() {
@@ -1720,9 +1797,11 @@ fn open_about_dialog() {
     {
         let weak = form.as_weak();
         form.on_ok(move || {
-            if let Some(f) = weak.upgrade() {
-                let _ = f.hide();
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    let _ = f.hide();
+                }
+            })
         });
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
@@ -1751,31 +1830,37 @@ fn open_register_dialog(ctx: &ShellCtx) {
         let weak = form.as_weak();
         let host = ctx.recorder.host().clone();
         form.on_purchase(move || {
-            // C# `btnPurchase_Click` only opens the URL — the dialog
-            // stays open.
-            host.open_url(dialogs_misc::TRIAL_PURCHASE_URL);
-            let _ = weak.upgrade();
+            crate::dialog_shell::guard_dialog_action(|| {
+                // C# `btnPurchase_Click` only opens the URL — the dialog
+                // stays open.
+                host.open_url(dialogs_misc::TRIAL_PURCHASE_URL);
+                let _ = weak.upgrade();
+            })
         });
     }
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
         form.on_register(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let draft = dialogs_misc::trial_draft_from_form(&f);
-            let result =
-                crate::licensing::LicenseState::load().register(&draft.username, &draft.serial);
-            apply_register_result(&ctx2, result, true);
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let draft = dialogs_misc::trial_draft_from_form(&f);
+                let result =
+                    crate::licensing::LicenseState::load().register(&draft.username, &draft.serial);
+                apply_register_result(&ctx2, result, true);
+            })
         });
     }
     {
         let weak = form.as_weak();
         form.on_evaluate(move || {
-            // Disabled under the stub (`evaluate-enabled: false`); kept
-            // wired so a future license backend can fill it in.
-            let _ = weak.upgrade();
+            crate::dialog_shell::guard_dialog_action(|| {
+                // Disabled under the stub (`evaluate-enabled: false`); kept
+                // wired so a future license backend can fill it in.
+                let _ = weak.upgrade();
+            })
         });
     }
     {
@@ -1783,12 +1868,17 @@ fn open_register_dialog(ctx: &ShellCtx) {
         // the form (DialogResult.Cancel); no state is applied.
         let weak = form.as_weak();
         form.on_closed(move || {
-            if let Some(f) = weak.upgrade() {
-                let _ = f.hide();
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    let _ = f.hide();
+                }
+            })
         });
-        form.window()
-            .on_close_requested(move || slint::CloseRequestResponse::HideWindow);
+        form.window().on_close_requested(move || {
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                slint::CloseRequestResponse::HideWindow
+            })
+        });
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show register dialog: {e}");
@@ -1898,57 +1988,63 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
         // dismissing must not apply `choice` (no CancelButton either).
         let weak = form.as_weak();
         form.on_dismissed(move || {
-            if let Some(f) = weak.upgrade() {
-                let _ = f.hide();
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    let _ = f.hide();
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
         form.on_ok(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let (choice, username, serial) = dialogs_misc::update_fail_draft_from_form(&f);
-            {
-                let mut state = ctx2.state.borrow_mut();
-                dialogs_misc::update_fail_apply_choice(choice, state.settings_mut());
-                state.persist_settings_now();
-            }
-            match choice {
-                UpdateFailChoice::CheckPricing => {
-                    // `btnOK_Click`: `Process.Start(url)` then
-                    // `Thread.Sleep(4000)` — the dialog stays open
-                    // (frozen) for 4s before `AcceptButton` closes it.
-                    ctx2.recorder
-                        .host()
-                        .open_url(dialogs_misc::TRIAL_PURCHASE_URL);
-                    let weak2 = f.as_weak();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_secs(4));
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(f) = weak2.upgrade() {
-                                let _ = f.hide();
-                            }
-                        });
-                    });
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let (choice, username, serial) = dialogs_misc::update_fail_draft_from_form(&f);
+                {
+                    let mut state = ctx2.state.borrow_mut();
+                    dialogs_misc::update_fail_apply_choice(choice, state.settings_mut());
+                    state.persist_settings_now();
                 }
-                _ => {
-                    let _ = f.hide();
-                    // C# `btnOK_Click` calls `LicenseChecker.Register(username,
-                    // serial)` inline and discards the RESULT — but
-                    // `Register`'s own side effects still run (thank-you
-                    // + exit on OK, invalid box on Wrong; NO upgrade
-                    // prompt — that's TrialForm-only).
-                    if choice == UpdateFailChoice::EnterSerial {
-                        let result =
-                            crate::licensing::LicenseState::load().register(&username, &serial);
-                        apply_register_result(&ctx2, result, false);
+                match choice {
+                    UpdateFailChoice::CheckPricing => {
+                        // `btnOK_Click`: `Process.Start(url)` then
+                        // `Thread.Sleep(4000)` — the dialog stays open
+                        // (frozen) for 4s before `AcceptButton` closes it.
+                        ctx2.recorder
+                            .host()
+                            .open_url(dialogs_misc::TRIAL_PURCHASE_URL);
+                        let weak2 = f.as_weak();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_secs(4));
+                            let _ = slint::invoke_from_event_loop(move || {
+                                crate::dialog_shell::guard_dialog_action(|| {
+                                    if let Some(f) = weak2.upgrade() {
+                                        let _ = f.hide();
+                                    }
+                                });
+                            });
+                        });
+                    }
+                    _ => {
+                        let _ = f.hide();
+                        // C# `btnOK_Click` calls `LicenseChecker.Register(username,
+                        // serial)` inline and discards the RESULT — but
+                        // `Register`'s own side effects still run (thank-you
+                        // + exit on OK, invalid box on Wrong; NO upgrade
+                        // prompt — that's TrialForm-only).
+                        if choice == UpdateFailChoice::EnterSerial {
+                            let result =
+                                crate::licensing::LicenseState::load().register(&username, &serial);
+                            apply_register_result(&ctx2, result, false);
+                        }
                     }
                 }
-            }
-            ctx2.refresh.set(true);
+                ctx2.refresh.set(true);
+            })
         });
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
@@ -2038,52 +2134,58 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
         form.on_record(move || {
-            if let Some(f) = weak.upgrade() {
-                commit_disable(&ctx2, &f);
-                set_welcome_open(false);
-                release_welcome_modality(&ctx2, &f);
-                let _ = f.hide();
-            }
-            handle_menu_outcome(
-                &ctx2,
-                MenuOutcome::Record(eng::RecordMergeMode::Replace),
-                "welcome.record",
-            );
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    commit_disable(&ctx2, &f);
+                    set_welcome_open(false);
+                    release_welcome_modality(&ctx2, &f);
+                    let _ = f.hide();
+                }
+                handle_menu_outcome(
+                    &ctx2,
+                    MenuOutcome::Record(eng::RecordMergeMode::Replace),
+                    "welcome.record",
+                );
+            })
         });
     }
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
         form.on_recent_picked(move |path| {
-            if let Some(f) = weak.upgrade() {
-                commit_disable(&ctx2, &f);
-                set_welcome_open(false);
-                release_welcome_modality(&ctx2, &f);
-                let _ = f.hide();
-            }
-            let path = path.to_string();
-            match ctx2.state.borrow_mut().open_file(&path) {
-                FileOutcome::Loaded { .. } => post_dialog(&ctx2),
-                FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
-                    // Same error surface as the recent-menu open.
-                    eprintln!("openrecorder: cannot load {path}: {e}");
-                    message_dialog()
-                        .set_level(rfd::MessageLevel::Error)
-                        .set_description(format!("Cannot load {path}:\n{e}"))
-                        .show();
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    commit_disable(&ctx2, &f);
+                    set_welcome_open(false);
+                    release_welcome_modality(&ctx2, &f);
+                    let _ = f.hide();
                 }
-                FileOutcome::NotFound => {}
-            }
+                let path = path.to_string();
+                match ctx2.state.borrow_mut().open_file(&path) {
+                    FileOutcome::Loaded { .. } => post_dialog(&ctx2),
+                    FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
+                        // Same error surface as the recent-menu open.
+                        eprintln!("openrecorder: cannot load {path}: {e}");
+                        message_dialog()
+                            .set_level(rfd::MessageLevel::Error)
+                            .set_description(format!("Cannot load {path}:\n{e}"))
+                            .show();
+                    }
+                    FileOutcome::NotFound => {}
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
         form.on_closed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            finish_welcome(&ctx2, &f);
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                finish_welcome(&ctx2, &f);
+            })
         });
     }
     {
@@ -2091,10 +2193,12 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
         form.window().on_close_requested(move || {
-            if let Some(f) = weak.upgrade() {
-                finish_welcome(&ctx2, &f);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if let Some(f) = weak.upgrade() {
+                    finish_welcome(&ctx2, &f);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     set_welcome_open(true);
@@ -2162,7 +2266,9 @@ fn schedule_welcome_modality(ctx: ShellCtx, weak: slint::Weak<WelcomeForm>, atte
         return;
     }
     slint::Timer::single_shot(RETRY, move || {
-        schedule_welcome_modality(ctx, weak, attempt + 1);
+        crate::dialog_shell::guard_dialog_action(|| {
+            schedule_welcome_modality(ctx, weak, attempt + 1);
+        })
     });
 }
 
@@ -2296,27 +2402,31 @@ fn show_prompt_form(
         let weak = form.as_weak();
         let on_result = on_result.clone();
         form.window().on_close_requested(move || {
-            let Some(f) = weak.upgrade() else {
-                return slint::CloseRequestResponse::HideWindow;
-            };
-            if respond_on_close {
-                let spec = dialogs_misc::prompt_spec_from_form(&f);
-                let _ = f.hide();
-                on_result(spec, false);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                let Some(f) = weak.upgrade() else {
+                    return slint::CloseRequestResponse::HideWindow;
+                };
+                if respond_on_close {
+                    let spec = dialogs_misc::prompt_spec_from_form(&f);
+                    let _ = f.hide();
+                    on_result(spec, false);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     {
         let weak = form.as_weak();
         let on_result = on_result.clone();
         form.on_ok(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let spec = dialogs_misc::prompt_spec_from_form(&f);
-            let _ = f.hide();
-            on_result(spec, true);
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let spec = dialogs_misc::prompt_spec_from_form(&f);
+                let _ = f.hide();
+                on_result(spec, true);
+            })
         });
     }
     {
@@ -2326,16 +2436,18 @@ fn show_prompt_form(
         let weak = form.as_weak();
         let on_result = on_result.clone();
         form.on_dismissed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if respond_on_close {
-                let spec = dialogs_misc::prompt_spec_from_form(&f);
-                let _ = f.hide();
-                on_result(spec, false);
-            } else {
-                let _ = f.hide();
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if respond_on_close {
+                    let spec = dialogs_misc::prompt_spec_from_form(&f);
+                    let _ = f.hide();
+                    on_result(spec, false);
+                } else {
+                    let _ = f.hide();
+                }
+            })
         });
     }
     // C# PromptForm defaults to CenterScreen + TopMost + taskbar entry;
@@ -2393,22 +2505,26 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
         let weak = form.as_weak();
         let ctx2 = ctx.clone();
         form.on_ok(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let draft = dialogs_misc::bulk_draft_from_form(&f);
-            let (mode, value) = draft.to_result();
-            let _ = f.hide();
-            ctx2.state.borrow_mut().bulk_set_delays(mode, value);
-            post_dialog(&ctx2);
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let draft = dialogs_misc::bulk_draft_from_form(&f);
+                let (mode, value) = draft.to_result();
+                let _ = f.hide();
+                ctx2.state.borrow_mut().bulk_set_delays(mode, value);
+                post_dialog(&ctx2);
+            })
         });
     }
     {
         let weak = form.as_weak();
         form.on_cancel(move || {
-            if let Some(f) = weak.upgrade() {
-                let _ = f.hide();
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    let _ = f.hide();
+                }
+            })
         });
     }
     if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {
@@ -2469,29 +2585,35 @@ fn build_exception_dialog(text: &str) -> Option<ExceptionForm> {
         let weak = form.as_weak();
         let text = text.to_string();
         form.on_copy_details(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let host = openrecorder_engine::create_host();
-            dialogs_misc::exception_copy_details(&*host, &text);
-            f.set_copy_enabled(false);
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let host = openrecorder_engine::create_host();
+                dialogs_misc::exception_copy_details(&*host, &text);
+                f.set_copy_enabled(false);
+            })
         });
     }
     {
         let weak = form.as_weak();
         form.on_closed(move || {
-            if weak.upgrade().is_some() {
-                let _ = slint::quit_event_loop();
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    let _ = slint::quit_event_loop();
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                let _ = slint::quit_event_loop();
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    let _ = slint::quit_event_loop();
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
@@ -2526,6 +2648,41 @@ pub fn show_exception_dialog_in_loop(text: &str) {
 // ===========================================================================
 // Playback UiRequests
 // ===========================================================================
+
+/// Report a caught dialog-callback panic through the ExceptionForm —
+/// the ExceptionForm path is itself panic-capable, so it gets its own
+/// `catch_unwind`.
+fn report_dialog_panic(payload: &(dyn std::any::Any + Send)) {
+    let text = panic_text(payload);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        show_exception_dialog_in_loop(&text);
+    }));
+}
+
+/// Panic boundary for dialog `on_*` callback bodies — same contract as
+/// the recorder's `guard_ui_action`: a panic surfaces via the
+/// ExceptionForm instead of unwinding through the i-slint trampoline
+/// and aborting the process.
+pub fn guard_dialog_action(f: impl FnOnce()) {
+    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        report_dialog_panic(&*e);
+    }
+}
+
+/// [`guard_dialog_action`] for `window().on_close_requested` bodies —
+/// the callback must return a [`slint::CloseRequestResponse`]; on panic
+/// the window is kept shown (nothing is dismissed on a faulted close).
+pub fn guard_dialog_action_close(
+    f: impl FnOnce() -> slint::CloseRequestResponse,
+) -> slint::CloseRequestResponse {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(e) => {
+            report_dialog_panic(&*e);
+            slint::CloseRequestResponse::KeepWindowShown
+        }
+    }
+}
 
 /// Run a caller-supplied UI action under `catch_unwind` — a panic
 /// inside a Slint callback/tick would unwind through the i-slint

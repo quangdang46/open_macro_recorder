@@ -47,7 +47,7 @@
 //!   `WinApi.GetPixelUintColor` path — no 1x1-capture fallback that
 //!   `screen_match::get_pixel_color` adds for playback).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Cursor;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -68,7 +68,8 @@ use slint::ComponentHandle;
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    notify_reject_focus, DialogOutcome, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
+    arm_prevent_form_close, notify_reject_focus, DialogOutcome, DialogReject, EditDialogHooks,
+    FocusField, NotifyRequest,
 };
 use crate::dialogs_edit2::lock_command;
 use crate::{
@@ -449,6 +450,9 @@ impl PixelSearchDraft {
     ) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply_if_pixel_found(&mut *guard) {
+            // `SaveCommand`'s `PreventFormClose = true` — the NEXT
+            // close attempt is cancelled once (C# `OnClosing` quirk).
+            arm_prevent_form_close(hooks);
             notify_reject_focus(form, hooks, &reject);
         }
         let EditDialogFields::IfPixelFound(f) = guard.edit_dialog_fields()? else {
@@ -725,6 +729,9 @@ impl IfPixelColorDraft {
     ) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
+            // `SaveCommand`'s `PreventFormClose = true` — the NEXT
+            // close attempt is cancelled once (C# `OnClosing` quirk).
+            arm_prevent_form_close(hooks);
             notify_reject_focus(form, hooks, &reject);
         }
         let EditDialogFields::IfPixelColor(f) = guard.edit_dialog_fields()? else {
@@ -1147,6 +1154,9 @@ impl IfImageDraft {
     ) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
+            // `SaveCommand`'s `PreventFormClose = true` — the NEXT
+            // close attempt is cancelled once (C# `OnClosing` quirk).
+            arm_prevent_form_close(hooks);
             notify_reject_focus(form, hooks, &reject);
         }
         let EditDialogFields::IfImage(f) = guard.edit_dialog_fields()? else {
@@ -1274,27 +1284,40 @@ type ClosedHook = Option<Box<dyn FnOnce(DialogOutcome, Option<SharedCommand>)>>;
 struct DialogSession {
     finished: bool,
     on_closed: ClosedHook,
+    /// C# `BaseEditForm.PreventFormClose` — armed by a FAILED
+    /// `SaveCommand` on the `btnTest` path (through
+    /// [`EditDialogHooks::prevent_form_close`]); [`finish_dialog`]
+    /// consumes it once: the NEXT close of any kind is cancelled.
+    prevent_form_close: Rc<Cell<bool>>,
 }
 
 /// Hide the window and report the outcome exactly once. Local copy of
 /// the `dialogs_edit1`/`dialogs_edit4` helper, private to those modules.
+/// Returns `false` when the C# `PreventFormClose` latch cancelled this
+/// close attempt — the window stays open and nothing is reported.
 fn finish_dialog<C: ComponentHandle>(
     weak: &slint::Weak<C>,
     session: &Rc<RefCell<DialogSession>>,
     outcome: DialogOutcome,
     replacement: Option<SharedCommand>,
-) {
+) -> bool {
+    // C# `OnClosing`: `e.Cancel = PreventFormClose; PreventFormClose =
+    // false` — runs for EVERY close attempt (OK, Cancel, X alike).
+    if session.borrow().prevent_form_close.replace(false) {
+        return false;
+    }
     if let Some(f) = weak.upgrade() {
         let _ = f.hide();
     }
     let mut s = session.borrow_mut();
     if s.finished {
-        return;
+        return true;
     }
     s.finished = true;
     if let Some(cb) = s.on_closed.take() {
         cb(outcome, replacement);
     }
+    true
 }
 
 fn new_session(
@@ -1303,7 +1326,26 @@ fn new_session(
     Rc::new(RefCell::new(DialogSession {
         finished: false,
         on_closed: Some(Box::new(on_closed)),
+        prevent_form_close: Rc::new(Cell::new(false)),
     }))
+}
+
+/// `BaseEditForm.OnClosing`'s latch consumption for paths that don't
+/// reach [`finish_dialog`] (a rejected OK still ran `OnClosing` in C#
+/// and reset the flag). Returns the pre-consumption state.
+fn take_prevent_close(session: &Rc<RefCell<DialogSession>>) -> bool {
+    session.borrow().prevent_form_close.replace(false)
+}
+
+/// Wire the session's `PreventFormClose` cell into `hooks` so the
+/// `btnTest` `SaveCommand` helpers can arm it — call once per opener
+/// before the hooks are cloned into the callbacks.
+fn hooks_with_prevent_close(
+    mut hooks: EditDialogHooks,
+    session: &Rc<RefCell<DialogSession>>,
+) -> EditDialogHooks {
+    hooks.prevent_form_close = Some(Rc::clone(&session.borrow().prevent_form_close));
+    hooks
 }
 
 // `focus-field` forwarders — the batch-3 IF dialogs whose C#
@@ -1402,9 +1444,11 @@ fn open_color_picker(
         let weak = picker.as_weak();
         let host = host.clone();
         picker.on_poll(move || {
-            if let Some(f) = weak.upgrade() {
-                color_picker_poll(&f, &*host);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    color_picker_poll(&f, &*host);
+                }
+            })
         });
     }
     {
@@ -1414,19 +1458,21 @@ fn open_color_picker(
         let set_dialog_hidden = set_dialog_hidden.clone();
         let on_pick = on_pick.clone();
         picker.on_confirm(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(pick) = color_picker_confirm(&f, &*host) {
-                on_pick(pick);
-            }
-            if let Some(set) = &set_main_hidden {
-                set(false);
-            }
-            if let Some(set) = &set_dialog_hidden {
-                set(false);
-            }
-            let _ = f.hide();
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(pick) = color_picker_confirm(&f, &*host) {
+                    on_pick(pick);
+                }
+                if let Some(set) = &set_main_hidden {
+                    set(false);
+                }
+                if let Some(set) = &set_dialog_hidden {
+                    set(false);
+                }
+                let _ = f.hide();
+            })
         });
     }
     {
@@ -1436,23 +1482,25 @@ fn open_color_picker(
         let set_dialog_hidden = set_dialog_hidden.clone();
         let on_pick = on_pick.clone();
         picker.on_closed(move || {
-            if let Some(set) = &set_main_hidden {
-                set(false);
-            }
-            if let Some(set) = &set_dialog_hidden {
-                set(false);
-            }
-            if let Some(f) = weak.upgrade() {
-                let _ = f.hide();
-            }
-            // No F2 confirm — X/Y/RgbColor are still their 0 defaults,
-            // so the caller writes "000000"/black (and "0"/"0" coords
-            // on EditIfPixelForm) exactly like the C#.
-            on_pick(CursorPixel {
-                x: 0,
-                y: 0,
-                color: 0,
-            });
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(set) = &set_main_hidden {
+                    set(false);
+                }
+                if let Some(set) = &set_dialog_hidden {
+                    set(false);
+                }
+                if let Some(f) = weak.upgrade() {
+                    let _ = f.hide();
+                }
+                // No F2 confirm — X/Y/RgbColor are still their 0 defaults,
+                // so the caller writes "000000"/black (and "0"/"0" coords
+                // on EditIfPixelForm) exactly like the C#.
+                on_pick(CursorPixel {
+                    x: 0,
+                    y: 0,
+                    color: 0,
+                });
+            })
         });
     }
     {
@@ -1460,10 +1508,12 @@ fn open_color_picker(
         // route through the same cancel path as the caption X.
         let weak = picker.as_weak();
         picker.window().on_close_requested(move || {
-            if let Some(f) = weak.upgrade() {
-                f.invoke_closed();
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if let Some(f) = weak.upgrade() {
+                    f.invoke_closed();
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     {
@@ -1473,19 +1523,23 @@ fn open_color_picker(
         // `caption-maximized` for the restore glyph.
         let weak = picker.as_weak();
         picker.on_minimize(move || {
-            if let Some(f) = weak.upgrade() {
-                f.window().set_minimized(true);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    f.window().set_minimized(true);
+                }
+            })
         });
     }
     {
         let weak = picker.as_weak();
         picker.on_maximize_toggle(move || {
-            if let Some(f) = weak.upgrade() {
-                let maximized =
-                    crate::strips::toggle_window_maximize(f.window(), f.get_window_maximized());
-                f.set_window_maximized(maximized);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    let maximized =
+                        crate::strips::toggle_window_maximize(f.window(), f.get_window_maximized());
+                    f.set_window_maximized(maximized);
+                }
+            })
         });
     }
     // ColorPickerForm is FixedToolWindow (FormBorderStyle=5) +
@@ -1528,13 +1582,15 @@ fn finish_overlay_selection(
     set_dialog_hidden: Option<Rc<dyn Fn(bool)>>,
 ) {
     slint::Timer::single_shot(OVERLAY_SETTLE, move || {
-        on_region(rect);
-        if let Some(set) = &set_main_hidden {
-            set(false);
-        }
-        if let Some(set) = &set_dialog_hidden {
-            set(false);
-        }
+        crate::dialog_shell::guard_dialog_action(|| {
+            on_region(rect);
+            if let Some(set) = &set_main_hidden {
+                set(false);
+            }
+            if let Some(set) = &set_dialog_hidden {
+                set(false);
+            }
+        })
     });
 }
 
@@ -1561,10 +1617,12 @@ fn overlay_pin_to_origin_retry(weak: slint::Weak<ImageOverlayForm>, attempt: u8)
         return;
     }
     slint::Timer::single_shot(RETRY, move || {
-        if let Some(f) = weak.upgrade() {
-            f.window().set_position(slint::PhysicalPosition::new(0, 0));
-            overlay_pin_to_origin_retry(weak, attempt + 1);
-        }
+        crate::dialog_shell::guard_dialog_action(|| {
+            if let Some(f) = weak.upgrade() {
+                f.window().set_position(slint::PhysicalPosition::new(0, 0));
+                overlay_pin_to_origin_retry(weak, attempt + 1);
+            }
+        })
     });
 }
 
@@ -1596,19 +1654,21 @@ fn open_region_overlay(
         let set_main_hidden = set_main_hidden.clone();
         let set_dialog_hidden = set_dialog_hidden.clone();
         overlay.on_region_selected(move |x, y, w, h| {
-            let rect = overlay_rect(x, y, w, h);
-            // C# `MouseUp` -> `Close()`: the overlay is gone BEFORE
-            // `ShowDialog` returns and the capture runs — hide first so
-            // the screenshot can't see it, then defer the capture tail.
-            if let Some(f) = weak.upgrade() {
-                let _ = f.hide();
-            }
-            finish_overlay_selection(
-                rect,
-                on_region.clone(),
-                set_main_hidden.clone(),
-                set_dialog_hidden.clone(),
-            );
+            crate::dialog_shell::guard_dialog_action(|| {
+                let rect = overlay_rect(x, y, w, h);
+                // C# `MouseUp` -> `Close()`: the overlay is gone BEFORE
+                // `ShowDialog` returns and the capture runs — hide first so
+                // the screenshot can't see it, then defer the capture tail.
+                if let Some(f) = weak.upgrade() {
+                    let _ = f.hide();
+                }
+                finish_overlay_selection(
+                    rect,
+                    on_region.clone(),
+                    set_main_hidden.clone(),
+                    set_dialog_hidden.clone(),
+                );
+            })
         });
     }
     {
@@ -1617,17 +1677,19 @@ fn open_region_overlay(
         let set_main_hidden = set_main_hidden.clone();
         let set_dialog_hidden = set_dialog_hidden.clone();
         overlay.on_cancelled(move || {
-            // Same close ordering as the selection path — C# Escape
-            // runs `Close()` and `ShowDialog` returns `(0,0,0,0)`.
-            if let Some(f) = weak.upgrade() {
-                let _ = f.hide();
-            }
-            finish_overlay_selection(
-                Rect::EMPTY,
-                on_region.clone(),
-                set_main_hidden.clone(),
-                set_dialog_hidden.clone(),
-            );
+            crate::dialog_shell::guard_dialog_action(|| {
+                // Same close ordering as the selection path — C# Escape
+                // runs `Close()` and `ShowDialog` returns `(0,0,0,0)`.
+                if let Some(f) = weak.upgrade() {
+                    let _ = f.hide();
+                }
+                finish_overlay_selection(
+                    Rect::EMPTY,
+                    on_region.clone(),
+                    set_main_hidden.clone(),
+                    set_dialog_hidden.clone(),
+                );
+            })
         });
     }
     if let Err(e) = overlay.show() {
@@ -1674,30 +1736,34 @@ pub fn open_edit_find_pixel(
         let session = session.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            match PixelSearchDraft::from_find_pixel_form(&f).build_find_pixel_shared() {
-                Ok(new_cmd) => {
-                    finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd))
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
                 }
-                Err(message) => {
-                    f.invoke_focus_field("rgb".into());
-                    notify_request(&hooks, NotifyRequest::error(message));
+                match PixelSearchDraft::from_find_pixel_form(&f).build_find_pixel_shared() {
+                    Ok(new_cmd) => {
+                        finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd));
+                    }
+                    Err(message) => {
+                        f.invoke_focus_field("rgb".into());
+                        notify_request(&hooks, NotifyRequest::error(message));
+                    }
                 }
-            }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+                }
+            })
         });
     }
     {
@@ -1705,26 +1771,28 @@ pub fn open_edit_find_pixel(
         let host = host.clone();
         let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_pick_color(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let weak2 = f.as_weak();
-            let host2 = host.clone();
-            if let Err(e) = open_color_picker(
-                &host2,
-                set_main_hidden.clone(),
-                dialog_hide_setter!(&f),
-                move |pick| {
-                    if let Some(f) = weak2.upgrade() {
-                        let mut d = PixelSearchDraft::from_find_pixel_form(&f);
-                        d.apply_f2_pick(pick);
-                        f.set_rgb_text(d.rgb_text.as_str().into());
-                        PixelSearchDraft::sync_find_pixel_swatch_text(&f);
-                    }
-                },
-            ) {
-                eprintln!("openrecorder: cannot open color picker: {e}");
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let weak2 = f.as_weak();
+                let host2 = host.clone();
+                if let Err(e) = open_color_picker(
+                    &host2,
+                    set_main_hidden.clone(),
+                    dialog_hide_setter!(&f),
+                    move |pick| {
+                        if let Some(f) = weak2.upgrade() {
+                            let mut d = PixelSearchDraft::from_find_pixel_form(&f);
+                            d.apply_f2_pick(pick);
+                            f.set_rgb_text(d.rgb_text.as_str().into());
+                            PixelSearchDraft::sync_find_pixel_swatch_text(&f);
+                        }
+                    },
+                ) {
+                    eprintln!("openrecorder: cannot open color picker: {e}");
+                }
+            })
         });
     }
     {
@@ -1733,15 +1801,17 @@ pub fn open_edit_find_pixel(
         let weak = form.as_weak();
         let host = host.clone();
         form.on_f2_pick(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(pick) = sample_cursor_pixel(&*host) {
-                let mut d = PixelSearchDraft::from_find_pixel_form(&f);
-                d.apply_f2_pick(pick);
-                f.set_rgb_text(d.rgb_text.as_str().into());
-                PixelSearchDraft::sync_find_pixel_swatch_text(&f);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(pick) = sample_cursor_pixel(&*host) {
+                    let mut d = PixelSearchDraft::from_find_pixel_form(&f);
+                    d.apply_f2_pick(pick);
+                    f.set_rgb_text(d.rgb_text.as_str().into());
+                    PixelSearchDraft::sync_find_pixel_swatch_text(&f);
+                }
+            })
         });
     }
     {
@@ -1749,28 +1819,30 @@ pub fn open_edit_find_pixel(
         let host = host.clone();
         let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_capture_rect(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let weak2 = f.as_weak();
-            let host2 = host.clone();
-            if let Err(e) = open_region_overlay(
-                &host2,
-                set_main_hidden.clone(),
-                dialog_hide_setter!(&f),
-                move |rect| {
-                    if let Some(f) = weak2.upgrade() {
-                        let mut d = PixelSearchDraft::default();
-                        d.apply_rect_capture(rect);
-                        f.set_top_text(d.top_text.as_str().into());
-                        f.set_bottom_text(d.bottom_text.as_str().into());
-                        f.set_left_text(d.left_text.as_str().into());
-                        f.set_right_text(d.right_text.as_str().into());
-                    }
-                },
-            ) {
-                eprintln!("openrecorder: cannot open region capture: {e}");
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let weak2 = f.as_weak();
+                let host2 = host.clone();
+                if let Err(e) = open_region_overlay(
+                    &host2,
+                    set_main_hidden.clone(),
+                    dialog_hide_setter!(&f),
+                    move |rect| {
+                        if let Some(f) = weak2.upgrade() {
+                            let mut d = PixelSearchDraft::default();
+                            d.apply_rect_capture(rect);
+                            f.set_top_text(d.top_text.as_str().into());
+                            f.set_bottom_text(d.bottom_text.as_str().into());
+                            f.set_left_text(d.left_text.as_str().into());
+                            f.set_right_text(d.right_text.as_str().into());
+                        }
+                    },
+                ) {
+                    eprintln!("openrecorder: cannot open region capture: {e}");
+                }
+            })
         });
     }
     {
@@ -1780,10 +1852,12 @@ pub fn open_edit_find_pixel(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1811,35 +1885,41 @@ pub fn open_edit_if_pixel_found(
     form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_if_pixel_found_form(&form);
     let session = new_session(on_closed);
+    let hooks = hooks_with_prevent_close(hooks, &session);
     {
         let weak = form.as_weak();
         let session = session.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            match PixelSearchDraft::from_if_pixel_found_form(&f).build_if_pixel_found_shared() {
-                Ok(new_cmd) => {
-                    finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd))
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
                 }
-                Err(message) => {
-                    f.invoke_focus_field("rgb".into());
-                    notify_request(&hooks, NotifyRequest::error(message));
+                match PixelSearchDraft::from_if_pixel_found_form(&f).build_if_pixel_found_shared() {
+                    Ok(new_cmd) => {
+                        finish_dialog(&weak, &session, DialogOutcome::Confirmed, Some(new_cmd));
+                    }
+                    Err(message) => {
+                        let _ = take_prevent_close(&session);
+                        f.invoke_focus_field("rgb".into());
+                        notify_request(&hooks, NotifyRequest::error(message));
+                    }
                 }
-            }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+                }
+            })
         });
     }
     {
@@ -1848,33 +1928,37 @@ pub fn open_edit_if_pixel_found(
         let hooks = hooks.clone();
         let cmd = cmd.clone();
         form.on_test_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            // `btnTest_Click`: `SaveCommand()` writes the draft onto the
-            // LIVE command, then `EvaluateCondition()` runs on the
-            // effective fields — a rejected save still evaluates the
-            // stored (old) values, exactly like the C#.
-            notify_test_eval(
-                &hooks,
-                || {
-                    PixelSearchDraft::from_if_pixel_found_form(&f)
-                        .test_if_pixel_found(&cmd, &*host, &hooks, &f)
-                },
-                |h, result| notify_test_option(h, result),
-            );
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                // `btnTest_Click`: `SaveCommand()` writes the draft onto the
+                // LIVE command, then `EvaluateCondition()` runs on the
+                // effective fields — a rejected save still evaluates the
+                // stored (old) values, exactly like the C#.
+                notify_test_eval(
+                    &hooks,
+                    || {
+                        PixelSearchDraft::from_if_pixel_found_form(&f)
+                            .test_if_pixel_found(&cmd, &*host, &hooks, &f)
+                    },
+                    |h, result| notify_test_option(h, result),
+                );
+            })
         });
     }
     {
         let weak = form.as_weak();
         let hooks = hooks.clone();
         form.on_help_pressed(move || {
-            if weak.upgrade().is_some() {
-                notify_request(
-                    &hooks,
-                    NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"),
-                );
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    notify_request(
+                        &hooks,
+                        NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"),
+                    );
+                }
+            })
         });
     }
     {
@@ -1882,26 +1966,28 @@ pub fn open_edit_if_pixel_found(
         let host = host.clone();
         let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_pick_color(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let weak2 = f.as_weak();
-            let host2 = host.clone();
-            if let Err(e) = open_color_picker(
-                &host2,
-                set_main_hidden.clone(),
-                dialog_hide_setter!(&f),
-                move |pick| {
-                    if let Some(f) = weak2.upgrade() {
-                        let mut d = PixelSearchDraft::from_if_pixel_found_form(&f);
-                        d.apply_f2_pick(pick);
-                        f.set_rgb_text(d.rgb_text.as_str().into());
-                        PixelSearchDraft::sync_if_pixel_found_swatch_text(&f);
-                    }
-                },
-            ) {
-                eprintln!("openrecorder: cannot open color picker: {e}");
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let weak2 = f.as_weak();
+                let host2 = host.clone();
+                if let Err(e) = open_color_picker(
+                    &host2,
+                    set_main_hidden.clone(),
+                    dialog_hide_setter!(&f),
+                    move |pick| {
+                        if let Some(f) = weak2.upgrade() {
+                            let mut d = PixelSearchDraft::from_if_pixel_found_form(&f);
+                            d.apply_f2_pick(pick);
+                            f.set_rgb_text(d.rgb_text.as_str().into());
+                            PixelSearchDraft::sync_if_pixel_found_swatch_text(&f);
+                        }
+                    },
+                ) {
+                    eprintln!("openrecorder: cannot open color picker: {e}");
+                }
+            })
         });
     }
     {
@@ -1909,15 +1995,17 @@ pub fn open_edit_if_pixel_found(
         let weak = form.as_weak();
         let host = host.clone();
         form.on_f2_pick(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(pick) = sample_cursor_pixel(&*host) {
-                let mut d = PixelSearchDraft::from_if_pixel_found_form(&f);
-                d.apply_f2_pick(pick);
-                f.set_rgb_text(d.rgb_text.as_str().into());
-                PixelSearchDraft::sync_if_pixel_found_swatch_text(&f);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(pick) = sample_cursor_pixel(&*host) {
+                    let mut d = PixelSearchDraft::from_if_pixel_found_form(&f);
+                    d.apply_f2_pick(pick);
+                    f.set_rgb_text(d.rgb_text.as_str().into());
+                    PixelSearchDraft::sync_if_pixel_found_swatch_text(&f);
+                }
+            })
         });
     }
     {
@@ -1925,28 +2013,30 @@ pub fn open_edit_if_pixel_found(
         let host = host.clone();
         let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_capture_rect(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let weak2 = f.as_weak();
-            let host2 = host.clone();
-            if let Err(e) = open_region_overlay(
-                &host2,
-                set_main_hidden.clone(),
-                dialog_hide_setter!(&f),
-                move |rect| {
-                    if let Some(f) = weak2.upgrade() {
-                        let mut d = PixelSearchDraft::default();
-                        d.apply_rect_capture(rect);
-                        f.set_top_text(d.top_text.as_str().into());
-                        f.set_bottom_text(d.bottom_text.as_str().into());
-                        f.set_left_text(d.left_text.as_str().into());
-                        f.set_right_text(d.right_text.as_str().into());
-                    }
-                },
-            ) {
-                eprintln!("openrecorder: cannot open region capture: {e}");
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let weak2 = f.as_weak();
+                let host2 = host.clone();
+                if let Err(e) = open_region_overlay(
+                    &host2,
+                    set_main_hidden.clone(),
+                    dialog_hide_setter!(&f),
+                    move |rect| {
+                        if let Some(f) = weak2.upgrade() {
+                            let mut d = PixelSearchDraft::default();
+                            d.apply_rect_capture(rect);
+                            f.set_top_text(d.top_text.as_str().into());
+                            f.set_bottom_text(d.bottom_text.as_str().into());
+                            f.set_left_text(d.left_text.as_str().into());
+                            f.set_right_text(d.right_text.as_str().into());
+                        }
+                    },
+                ) {
+                    eprintln!("openrecorder: cannot open region capture: {e}");
+                }
+            })
         });
     }
     {
@@ -1956,10 +2046,18 @@ pub fn open_edit_if_pixel_found(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_none() {
+                    return slint::CloseRequestResponse::HideWindow;
+                }
+                // C# `OnClosing` `e.Cancel = PreventFormClose` — an armed
+                // latch keeps the window up for exactly one attempt.
+                if finish_dialog(&weak, &session, DialogOutcome::Cancelled, None) {
+                    slint::CloseRequestResponse::HideWindow
+                } else {
+                    slint::CloseRequestResponse::KeepWindowShown
+                }
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1987,38 +2085,46 @@ pub fn open_edit_if_pixel(
     form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
+    let hooks = hooks_with_prevent_close(hooks, &session);
     {
         let weak = form.as_weak();
         let session = session.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            match IfPixelColorDraft::from_form(&f).build() {
-                Ok(cmd) => finish_dialog(
-                    &weak,
-                    &session,
-                    DialogOutcome::Confirmed,
-                    Some(mcr::shared_command(cmd)),
-                ),
-                Err(message) => {
-                    f.invoke_focus_field("rgb".into());
-                    notify_request(&hooks, NotifyRequest::error(message));
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
                 }
-            }
+                match IfPixelColorDraft::from_form(&f).build() {
+                    Ok(cmd) => {
+                        finish_dialog(
+                            &weak,
+                            &session,
+                            DialogOutcome::Confirmed,
+                            Some(mcr::shared_command(cmd)),
+                        );
+                    }
+                    Err(message) => {
+                        let _ = take_prevent_close(&session);
+                        f.invoke_focus_field("rgb".into());
+                        notify_request(&hooks, NotifyRequest::error(message));
+                    }
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+                }
+            })
         });
     }
     {
@@ -2027,30 +2133,34 @@ pub fn open_edit_if_pixel(
         let hooks = hooks.clone();
         let cmd = cmd.clone();
         form.on_test_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            // `btnTest_Click`: `SaveCommand()` writes the draft onto the
-            // LIVE command, then `EvaluateCondition()` runs on the
-            // effective fields — a rejected save still evaluates the
-            // stored (old) values, exactly like the C#.
-            notify_test_eval(
-                &hooks,
-                || IfPixelColorDraft::from_form(&f).test(&cmd, &*host, &hooks, &f),
-                |h, result| notify_test_option(h, result),
-            );
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                // `btnTest_Click`: `SaveCommand()` writes the draft onto the
+                // LIVE command, then `EvaluateCondition()` runs on the
+                // effective fields — a rejected save still evaluates the
+                // stored (old) values, exactly like the C#.
+                notify_test_eval(
+                    &hooks,
+                    || IfPixelColorDraft::from_form(&f).test(&cmd, &*host, &hooks, &f),
+                    |h, result| notify_test_option(h, result),
+                );
+            })
         });
     }
     {
         let weak = form.as_weak();
         let hooks = hooks.clone();
         form.on_help_pressed(move || {
-            if weak.upgrade().is_some() {
-                notify_request(
-                    &hooks,
-                    NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"),
-                );
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    notify_request(
+                        &hooks,
+                        NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"),
+                    );
+                }
+            })
         });
     }
     {
@@ -2058,25 +2168,27 @@ pub fn open_edit_if_pixel(
         let host = host.clone();
         let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_pick_color(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let weak2 = f.as_weak();
-            let host2 = host.clone();
-            if let Err(e) = open_color_picker(
-                &host2,
-                set_main_hidden.clone(),
-                dialog_hide_setter!(&f),
-                move |pick| {
-                    if let Some(f) = weak2.upgrade() {
-                        let mut d = IfPixelColorDraft::from_form(&f);
-                        d.apply_color_pick(pick);
-                        d.apply_to_form(&f);
-                    }
-                },
-            ) {
-                eprintln!("openrecorder: cannot open color picker: {e}");
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let weak2 = f.as_weak();
+                let host2 = host.clone();
+                if let Err(e) = open_color_picker(
+                    &host2,
+                    set_main_hidden.clone(),
+                    dialog_hide_setter!(&f),
+                    move |pick| {
+                        if let Some(f) = weak2.upgrade() {
+                            let mut d = IfPixelColorDraft::from_form(&f);
+                            d.apply_color_pick(pick);
+                            d.apply_to_form(&f);
+                        }
+                    },
+                ) {
+                    eprintln!("openrecorder: cannot open color picker: {e}");
+                }
+            })
         });
     }
     {
@@ -2084,14 +2196,16 @@ pub fn open_edit_if_pixel(
         let weak = form.as_weak();
         let host = host.clone();
         form.on_f2_pick(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(pick) = sample_cursor_pixel(&*host) {
-                let mut d = IfPixelColorDraft::from_form(&f);
-                d.apply_f2_pick(pick);
-                d.apply_to_form(&f);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(pick) = sample_cursor_pixel(&*host) {
+                    let mut d = IfPixelColorDraft::from_form(&f);
+                    d.apply_f2_pick(pick);
+                    d.apply_to_form(&f);
+                }
+            })
         });
     }
     {
@@ -2101,10 +2215,18 @@ pub fn open_edit_if_pixel(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_none() {
+                    return slint::CloseRequestResponse::HideWindow;
+                }
+                // C# `OnClosing` `e.Cancel = PreventFormClose` — an armed
+                // latch keeps the window up for exactly one attempt.
+                if finish_dialog(&weak, &session, DialogOutcome::Cancelled, None) {
+                    slint::CloseRequestResponse::HideWindow
+                } else {
+                    slint::CloseRequestResponse::KeepWindowShown
+                }
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -2140,35 +2262,41 @@ pub fn open_edit_find_image(
         let hooks = hooks.clone();
         let image_bytes = Rc::clone(&image_bytes);
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let mut d = FindImageDraft::from_form(&f);
-            d.image_bytes = image_bytes.borrow().clone();
-            match d.build() {
-                Ok(cmd) => finish_dialog(
-                    &weak,
-                    &session,
-                    DialogOutcome::Confirmed,
-                    Some(mcr::shared_command(cmd)),
-                ),
-                Err(message) => {
-                    f.invoke_focus_field("capture".into());
-                    notify_request(&hooks, NotifyRequest::error(message));
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
                 }
-            }
+                let mut d = FindImageDraft::from_form(&f);
+                d.image_bytes = image_bytes.borrow().clone();
+                match d.build() {
+                    Ok(cmd) => {
+                        finish_dialog(
+                            &weak,
+                            &session,
+                            DialogOutcome::Confirmed,
+                            Some(mcr::shared_command(cmd)),
+                        );
+                    }
+                    Err(message) => {
+                        f.invoke_focus_field("capture".into());
+                        notify_request(&hooks, NotifyRequest::error(message));
+                    }
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+                }
+            })
         });
     }
     {
@@ -2177,30 +2305,32 @@ pub fn open_edit_find_image(
         let image_bytes = Rc::clone(&image_bytes);
         let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_capture_image(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let weak2 = f.as_weak();
-            let image_bytes2 = Rc::clone(&image_bytes);
-            let host2 = host.clone();
-            let host3 = host.clone();
-            if let Err(e) = open_region_overlay(
-                &host2,
-                set_main_hidden.clone(),
-                dialog_hide_setter!(&f),
-                move |rect| {
-                    // `SelectorUtils.CaptureImage`: overlay rect -> capture ->
-                    // BMP bytes; an empty/cancelled rect yields `None` (the
-                    // C# null bitmap -> "No image specified" on OK).
-                    let bytes = capture_image_bytes(&*host3, rect);
-                    *image_bytes2.borrow_mut() = bytes.clone();
-                    if let Some(f) = weak2.upgrade() {
-                        FindImageDraft::from_form(&f).apply_capture_to_form(&f, bytes);
-                    }
-                },
-            ) {
-                eprintln!("openrecorder: cannot open region capture: {e}");
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let weak2 = f.as_weak();
+                let image_bytes2 = Rc::clone(&image_bytes);
+                let host2 = host.clone();
+                let host3 = host.clone();
+                if let Err(e) = open_region_overlay(
+                    &host2,
+                    set_main_hidden.clone(),
+                    dialog_hide_setter!(&f),
+                    move |rect| {
+                        // `SelectorUtils.CaptureImage`: overlay rect -> capture ->
+                        // BMP bytes; an empty/cancelled rect yields `None` (the
+                        // C# null bitmap -> "No image specified" on OK).
+                        let bytes = capture_image_bytes(&*host3, rect);
+                        *image_bytes2.borrow_mut() = bytes.clone();
+                        if let Some(f) = weak2.upgrade() {
+                            FindImageDraft::from_form(&f).apply_capture_to_form(&f, bytes);
+                        }
+                    },
+                ) {
+                    eprintln!("openrecorder: cannot open region capture: {e}");
+                }
+            })
         });
     }
     {
@@ -2208,28 +2338,30 @@ pub fn open_edit_find_image(
         let host = host.clone();
         let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_capture_rect(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let weak2 = f.as_weak();
-            let host2 = host.clone();
-            if let Err(e) = open_region_overlay(
-                &host2,
-                set_main_hidden.clone(),
-                dialog_hide_setter!(&f),
-                move |rect| {
-                    if let Some(f) = weak2.upgrade() {
-                        let mut region = ImageRegionFields::default();
-                        region.apply_capture(rect);
-                        f.set_left_text(region.left_text.as_str().into());
-                        f.set_top_text(region.top_text.as_str().into());
-                        f.set_width_text(region.width_text.as_str().into());
-                        f.set_height_text(region.height_text.as_str().into());
-                    }
-                },
-            ) {
-                eprintln!("openrecorder: cannot open region capture: {e}");
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let weak2 = f.as_weak();
+                let host2 = host.clone();
+                if let Err(e) = open_region_overlay(
+                    &host2,
+                    set_main_hidden.clone(),
+                    dialog_hide_setter!(&f),
+                    move |rect| {
+                        if let Some(f) = weak2.upgrade() {
+                            let mut region = ImageRegionFields::default();
+                            region.apply_capture(rect);
+                            f.set_left_text(region.left_text.as_str().into());
+                            f.set_top_text(region.top_text.as_str().into());
+                            f.set_width_text(region.width_text.as_str().into());
+                            f.set_height_text(region.height_text.as_str().into());
+                        }
+                    },
+                ) {
+                    eprintln!("openrecorder: cannot open region capture: {e}");
+                }
+            })
         });
     }
     {
@@ -2239,10 +2371,12 @@ pub fn open_edit_find_image(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -2272,41 +2406,49 @@ pub fn open_edit_if_image(
     form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
+    let hooks = hooks_with_prevent_close(hooks, &session);
     {
         let weak = form.as_weak();
         let session = session.clone();
         let hooks = hooks.clone();
         let image_bytes = Rc::clone(&image_bytes);
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let mut d = IfImageDraft::from_form(&f);
-            d.image_bytes = image_bytes.borrow().clone();
-            match d.build() {
-                Ok(cmd) => finish_dialog(
-                    &weak,
-                    &session,
-                    DialogOutcome::Confirmed,
-                    Some(mcr::shared_command(cmd)),
-                ),
-                Err(message) => {
-                    f.invoke_focus_field("capture".into());
-                    notify_request(&hooks, NotifyRequest::error(message));
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
                 }
-            }
+                let mut d = IfImageDraft::from_form(&f);
+                d.image_bytes = image_bytes.borrow().clone();
+                match d.build() {
+                    Ok(cmd) => {
+                        finish_dialog(
+                            &weak,
+                            &session,
+                            DialogOutcome::Confirmed,
+                            Some(mcr::shared_command(cmd)),
+                        );
+                    }
+                    Err(message) => {
+                        let _ = take_prevent_close(&session);
+                        f.invoke_focus_field("capture".into());
+                        notify_request(&hooks, NotifyRequest::error(message));
+                    }
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
+                }
+            })
         });
     }
     {
@@ -2316,34 +2458,38 @@ pub fn open_edit_if_image(
         let image_bytes = Rc::clone(&image_bytes);
         let cmd = cmd.clone();
         form.on_test_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            // `btnTest_Click`: `SaveCommand()` writes the draft onto the
-            // LIVE command, then `EvaluateCondition()` runs on the
-            // effective fields — a rejected save still evaluates the
-            // stored (old) values, exactly like the C#.
-            notify_test_eval(
-                &hooks,
-                || {
-                    let mut d = IfImageDraft::from_form(&f);
-                    d.image_bytes = image_bytes.borrow().clone();
-                    d.test(&cmd, &*host, &hooks, &f)
-                },
-                |h, result| notify_test_option(h, result),
-            );
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                // `btnTest_Click`: `SaveCommand()` writes the draft onto the
+                // LIVE command, then `EvaluateCondition()` runs on the
+                // effective fields — a rejected save still evaluates the
+                // stored (old) values, exactly like the C#.
+                notify_test_eval(
+                    &hooks,
+                    || {
+                        let mut d = IfImageDraft::from_form(&f);
+                        d.image_bytes = image_bytes.borrow().clone();
+                        d.test(&cmd, &*host, &hooks, &f)
+                    },
+                    |h, result| notify_test_option(h, result),
+                );
+            })
         });
     }
     {
         let weak = form.as_weak();
         let hooks = hooks.clone();
         form.on_help_pressed(move || {
-            if weak.upgrade().is_some() {
-                notify_request(
-                    &hooks,
-                    NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"),
-                );
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    notify_request(
+                        &hooks,
+                        NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"),
+                    );
+                }
+            })
         });
     }
     {
@@ -2352,27 +2498,29 @@ pub fn open_edit_if_image(
         let image_bytes = Rc::clone(&image_bytes);
         let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_capture_image(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let weak2 = f.as_weak();
-            let image_bytes2 = Rc::clone(&image_bytes);
-            let host2 = host.clone();
-            let host3 = host.clone();
-            if let Err(e) = open_region_overlay(
-                &host2,
-                set_main_hidden.clone(),
-                dialog_hide_setter!(&f),
-                move |rect| {
-                    let bytes = capture_image_bytes(&*host3, rect);
-                    *image_bytes2.borrow_mut() = bytes.clone();
-                    if let Some(f) = weak2.upgrade() {
-                        IfImageDraft::from_form(&f).apply_capture_to_form(&f, bytes);
-                    }
-                },
-            ) {
-                eprintln!("openrecorder: cannot open region capture: {e}");
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let weak2 = f.as_weak();
+                let image_bytes2 = Rc::clone(&image_bytes);
+                let host2 = host.clone();
+                let host3 = host.clone();
+                if let Err(e) = open_region_overlay(
+                    &host2,
+                    set_main_hidden.clone(),
+                    dialog_hide_setter!(&f),
+                    move |rect| {
+                        let bytes = capture_image_bytes(&*host3, rect);
+                        *image_bytes2.borrow_mut() = bytes.clone();
+                        if let Some(f) = weak2.upgrade() {
+                            IfImageDraft::from_form(&f).apply_capture_to_form(&f, bytes);
+                        }
+                    },
+                ) {
+                    eprintln!("openrecorder: cannot open region capture: {e}");
+                }
+            })
         });
     }
     {
@@ -2380,28 +2528,30 @@ pub fn open_edit_if_image(
         let host = host.clone();
         let set_main_hidden = hooks.set_main_hidden.clone();
         form.on_capture_rect(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let weak2 = f.as_weak();
-            let host2 = host.clone();
-            if let Err(e) = open_region_overlay(
-                &host2,
-                set_main_hidden.clone(),
-                dialog_hide_setter!(&f),
-                move |rect| {
-                    if let Some(f) = weak2.upgrade() {
-                        let mut region = ImageRegionFields::default();
-                        region.apply_capture(rect);
-                        f.set_left_text(region.left_text.as_str().into());
-                        f.set_top_text(region.top_text.as_str().into());
-                        f.set_width_text(region.width_text.as_str().into());
-                        f.set_height_text(region.height_text.as_str().into());
-                    }
-                },
-            ) {
-                eprintln!("openrecorder: cannot open region capture: {e}");
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let weak2 = f.as_weak();
+                let host2 = host.clone();
+                if let Err(e) = open_region_overlay(
+                    &host2,
+                    set_main_hidden.clone(),
+                    dialog_hide_setter!(&f),
+                    move |rect| {
+                        if let Some(f) = weak2.upgrade() {
+                            let mut region = ImageRegionFields::default();
+                            region.apply_capture(rect);
+                            f.set_left_text(region.left_text.as_str().into());
+                            f.set_top_text(region.top_text.as_str().into());
+                            f.set_width_text(region.width_text.as_str().into());
+                            f.set_height_text(region.height_text.as_str().into());
+                        }
+                    },
+                ) {
+                    eprintln!("openrecorder: cannot open region capture: {e}");
+                }
+            })
         });
     }
     {
@@ -2411,10 +2561,18 @@ pub fn open_edit_if_image(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled, None);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_none() {
+                    return slint::CloseRequestResponse::HideWindow;
+                }
+                // C# `OnClosing` `e.Cancel = PreventFormClose` — an armed
+                // latch keeps the window up for exactly one attempt.
+                if finish_dialog(&weak, &session, DialogOutcome::Cancelled, None) {
+                    slint::CloseRequestResponse::HideWindow
+                } else {
+                    slint::CloseRequestResponse::KeepWindowShown
+                }
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;

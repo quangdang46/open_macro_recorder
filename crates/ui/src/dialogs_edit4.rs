@@ -69,7 +69,7 @@
 //! - The `btnTest` result MessageBox has a separate title in C#; the
 //!   single-string notify shows `"Testing the IF-command: True|False"`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -86,7 +86,8 @@ use slint::ComponentHandle;
 
 use crate::dialogs_edit1::impl_focus_field;
 use crate::dialogs_edit1::{
-    notify_reject_focus, DialogOutcome, DialogReject, EditDialogHooks, FocusField, NotifyRequest,
+    arm_prevent_form_close, notify_reject_focus, DialogOutcome, DialogReject, EditDialogHooks,
+    FocusField, NotifyRequest,
 };
 use crate::dialogs_edit2::{
     lock_command, notify_reject, string_model, INVALID_PATH_MESSAGE, INVALID_TEXT_MESSAGE,
@@ -184,34 +185,66 @@ pub fn label_values_for_dialog(collection: &MacroCommandsCollection) -> Vec<Stri
 struct DialogSession {
     finished: bool,
     on_closed: Option<Box<dyn FnOnce(DialogOutcome)>>,
+    /// C# `BaseEditForm.PreventFormClose` — armed by a FAILED
+    /// `SaveCommand` on the `btnTest` path (through
+    /// [`EditDialogHooks::prevent_form_close`]); [`finish_dialog`]
+    /// consumes it once: the NEXT close of any kind is cancelled.
+    prevent_form_close: Rc<Cell<bool>>,
 }
 
 /// Hide the window and report the outcome exactly once (OK after a
 /// successful `SaveCommand`, or Cancel). Local copy of the
 /// `dialogs_edit1` helper, which is private to that module.
+/// Returns `false` when the C# `PreventFormClose` latch cancelled this
+/// close attempt — the window stays open and nothing is reported.
 fn finish_dialog<C: ComponentHandle>(
     weak: &slint::Weak<C>,
     session: &Rc<RefCell<DialogSession>>,
     outcome: DialogOutcome,
-) {
+) -> bool {
+    // C# `OnClosing`: `e.Cancel = PreventFormClose; PreventFormClose =
+    // false` — runs for EVERY close attempt (OK, Cancel, X alike).
+    if session.borrow().prevent_form_close.replace(false) {
+        return false;
+    }
     if let Some(f) = weak.upgrade() {
         let _ = f.hide();
     }
     let mut s = session.borrow_mut();
     if s.finished {
-        return;
+        return true;
     }
     s.finished = true;
     if let Some(cb) = s.on_closed.take() {
         cb(outcome);
     }
+    true
 }
 
 fn new_session(on_closed: impl FnOnce(DialogOutcome) + 'static) -> Rc<RefCell<DialogSession>> {
     Rc::new(RefCell::new(DialogSession {
         finished: false,
         on_closed: Some(Box::new(on_closed)),
+        prevent_form_close: Rc::new(Cell::new(false)),
     }))
+}
+
+/// `BaseEditForm.OnClosing`'s latch consumption for paths that don't
+/// reach [`finish_dialog`] (a rejected OK still ran `OnClosing` in C#
+/// and reset the flag).
+fn take_prevent_close(session: &Rc<RefCell<DialogSession>>) {
+    session.borrow().prevent_form_close.replace(false);
+}
+
+/// Wire the session's `PreventFormClose` cell into `hooks` so the
+/// `btnTest` `SaveCommand` helpers can arm it — call once per opener
+/// before the hooks are cloned into the callbacks.
+fn hooks_with_prevent_close(
+    mut hooks: EditDialogHooks,
+    session: &Rc<RefCell<DialogSession>>,
+) -> EditDialogHooks {
+    hooks.prevent_form_close = Some(Rc::clone(&session.borrow().prevent_form_close));
+    hooks
 }
 
 /// `btnTest_Click` result box — the C# `MessageBox.Show(ok.ToString(),
@@ -495,6 +528,9 @@ impl IfClipDraft {
     ) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
+            // `SaveCommand`'s `PreventFormClose = true` — the NEXT
+            // close attempt is cancelled once (C# `OnClosing` quirk).
+            arm_prevent_form_close(hooks);
             notify_reject_focus(form, hooks, &reject);
         }
         let EditDialogFields::IfClip(f) = guard.edit_dialog_fields()? else {
@@ -581,6 +617,9 @@ impl IfCurIterDraft {
     pub fn test(&self, cmd: &SharedCommand, hooks: &EditDialogHooks) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
+            // `SaveCommand`'s `PreventFormClose = true` — the NEXT
+            // close attempt is cancelled once (C# `OnClosing` quirk).
+            arm_prevent_form_close(hooks);
             notify_reject(hooks, &reject);
         }
         let EditDialogFields::IfCurIter(f) = guard.edit_dialog_fields()? else {
@@ -675,6 +714,9 @@ impl IfMessageDraft {
     ) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
+            // `SaveCommand`'s `PreventFormClose = true` — the NEXT
+            // close attempt is cancelled once (C# `OnClosing` quirk).
+            arm_prevent_form_close(hooks);
             notify_reject_focus(form, hooks, &reject);
         }
         let EditDialogFields::IfMessage(f) = guard.edit_dialog_fields()? else {
@@ -848,9 +890,10 @@ impl PlayMacroDraft {
                 focus: "path",
             });
         }
-        // C# `Trim().Length` counts UTF-16 units; `chars().count()` is the
-        // closest portable equivalent (equal for BMP text).
-        if self.path.trim().chars().count() > PLAY_MACRO_PATH_MAX {
+        // C# `Trim().Length` counts UTF-16 code units —
+        // `encode_utf16().count()` matches exactly (a `chars().count()`
+        // would under-count non-BMP text).
+        if self.path.trim().encode_utf16().count() > PLAY_MACRO_PATH_MAX {
             return Err(DialogReject::MessageFocused {
                 text: PLAY_MACRO_PATH_TOO_LONG_MESSAGE,
                 focus: "path",
@@ -1190,26 +1233,32 @@ pub fn open_edit_comment(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = CommentDraft::from_form(&f);
-            match draft.commit(&cmd) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = CommentDraft::from_form(&f);
+                match draft.commit(&cmd) {
+                    Ok(()) => {
+                        finish_dialog(&weak, &session, DialogOutcome::Confirmed);
+                    }
+                    Err(reject) => notify_reject_focus(&f, &hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -1219,10 +1268,12 @@ pub fn open_edit_comment(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1312,30 +1363,34 @@ pub fn open_edit_csharp(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = CSharpDraft::from_form(&f);
-            match draft.commit(&cmd) {
-                Ok(()) => {
-                    persist_csharp_form_size(&f);
-                    finish_dialog(&weak, &session, DialogOutcome::Confirmed);
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
                 }
-                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
-            }
+                let draft = CSharpDraft::from_form(&f);
+                match draft.commit(&cmd) {
+                    Ok(()) => {
+                        persist_csharp_form_size(&f);
+                        finish_dialog(&weak, &session, DialogOutcome::Confirmed);
+                    }
+                    Err(reject) => notify_reject_focus(&f, &hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel(move || {
-            if let Some(f) = weak.upgrade() {
-                persist_csharp_form_size(&f);
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    persist_csharp_form_size(&f);
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -1345,11 +1400,13 @@ pub fn open_edit_csharp(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if let Some(f) = weak.upgrade() {
-                persist_csharp_form_size(&f);
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if let Some(f) = weak.upgrade() {
+                    persist_csharp_form_size(&f);
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     {
@@ -1358,19 +1415,23 @@ pub fn open_edit_csharp(
         // `caption-maximized` for the restore glyph.
         let weak = form.as_weak();
         form.on_minimize(move || {
-            if let Some(f) = weak.upgrade() {
-                f.window().set_minimized(true);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    f.window().set_minimized(true);
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         form.on_maximize_toggle(move || {
-            if let Some(f) = weak.upgrade() {
-                let maximized =
-                    crate::strips::toggle_window_maximize(f.window(), f.get_window_maximized());
-                f.set_window_maximized(maximized);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    let maximized =
+                        crate::strips::toggle_window_maximize(f.window(), f.get_window_maximized());
+                    f.set_window_maximized(maximized);
+                }
+            })
         });
     }
     crate::dialog_shell::show_centered_resizable(&form)?;
@@ -1414,26 +1475,32 @@ pub fn open_edit_goto(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = GotoDraft::from_form(&f);
-            match draft.commit(&cmd) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = GotoDraft::from_form(&f);
+                match draft.commit(&cmd) {
+                    Ok(()) => {
+                        finish_dialog(&weak, &session, DialogOutcome::Confirmed);
+                    }
+                    Err(reject) => notify_reject_focus(&f, &hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -1443,10 +1510,12 @@ pub fn open_edit_goto(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1474,32 +1543,44 @@ pub fn open_edit_if_clip(
     form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
+    let hooks = hooks_with_prevent_close(hooks, &session);
     {
         let weak = form.as_weak();
         let session = session.clone();
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = IfClipDraft::from_form(&f);
-            match draft.commit(&cmd) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = IfClipDraft::from_form(&f);
+                match draft.commit(&cmd) {
+                    Ok(()) => {
+                        finish_dialog(&weak, &session, DialogOutcome::Confirmed);
+                    }
+                    Err(reject) => {
+                        // Rejected OK is still a close attempt in C# —
+                        // `OnClosing` consumed and reset the latch.
+                        take_prevent_close(&session);
+                        notify_reject_focus(&f, &hooks, &reject);
+                    }
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -1508,25 +1589,29 @@ pub fn open_edit_if_clip(
         let host = host.clone();
         let hooks = hooks.clone();
         form.on_test_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let draft = IfClipDraft::from_form(&f);
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                draft.test(&cmd, &*host, &hooks, &f)
-            }));
-            match result {
-                Ok(r) => notify_if_result(&hooks, r),
-                Err(_) => notify_request_plain_error(&hooks),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let draft = IfClipDraft::from_form(&f);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    draft.test(&cmd, &*host, &hooks, &f)
+                }));
+                match result {
+                    Ok(r) => notify_if_result(&hooks, r),
+                    Err(_) => notify_request_plain_error(&hooks),
+                }
+            })
         });
     }
     {
         let notify = hooks.notify.clone();
         form.on_help_pressed(move || {
-            if let Some(n) = &notify {
-                n(NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(n) = &notify {
+                    n(NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
+                }
+            })
         });
     }
     {
@@ -1536,10 +1621,18 @@ pub fn open_edit_if_clip(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_none() {
+                    return slint::CloseRequestResponse::HideWindow;
+                }
+                // C# `OnClosing` `e.Cancel = PreventFormClose` — an armed
+                // latch keeps the window up for exactly one attempt.
+                if finish_dialog(&weak, &session, DialogOutcome::Cancelled) {
+                    slint::CloseRequestResponse::HideWindow
+                } else {
+                    slint::CloseRequestResponse::KeepWindowShown
+                }
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1565,32 +1658,44 @@ pub fn open_edit_if_cur_iter(
     form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
+    let hooks = hooks_with_prevent_close(hooks, &session);
     {
         let weak = form.as_weak();
         let session = session.clone();
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = IfCurIterDraft::from_form(&f);
-            match draft.commit(&cmd) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = IfCurIterDraft::from_form(&f);
+                match draft.commit(&cmd) {
+                    Ok(()) => {
+                        finish_dialog(&weak, &session, DialogOutcome::Confirmed);
+                    }
+                    Err(reject) => {
+                        // Rejected OK is still a close attempt in C# —
+                        // `OnClosing` consumed and reset the latch.
+                        take_prevent_close(&session);
+                        notify_reject(&hooks, &reject);
+                    }
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -1598,24 +1703,29 @@ pub fn open_edit_if_cur_iter(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_test_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let draft = IfCurIterDraft::from_form(&f);
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draft.test(&cmd, &hooks)));
-            match result {
-                Ok(r) => notify_if_result(&hooks, r),
-                Err(_) => notify_request_plain_error(&hooks),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let draft = IfCurIterDraft::from_form(&f);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    draft.test(&cmd, &hooks)
+                }));
+                match result {
+                    Ok(r) => notify_if_result(&hooks, r),
+                    Err(_) => notify_request_plain_error(&hooks),
+                }
+            })
         });
     }
     {
         let notify = hooks.notify.clone();
         form.on_help_pressed(move || {
-            if let Some(n) = &notify {
-                n(NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(n) = &notify {
+                    n(NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
+                }
+            })
         });
     }
     {
@@ -1625,10 +1735,18 @@ pub fn open_edit_if_cur_iter(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_none() {
+                    return slint::CloseRequestResponse::HideWindow;
+                }
+                // C# `OnClosing` `e.Cancel = PreventFormClose` — an armed
+                // latch keeps the window up for exactly one attempt.
+                if finish_dialog(&weak, &session, DialogOutcome::Cancelled) {
+                    slint::CloseRequestResponse::HideWindow
+                } else {
+                    slint::CloseRequestResponse::KeepWindowShown
+                }
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1656,32 +1774,44 @@ pub fn open_edit_if_message(
     form.set_chrome_dark(crate::strips::chrome_dark());
     draft.apply_to_form(&form);
     let session = new_session(on_closed);
+    let hooks = hooks_with_prevent_close(hooks, &session);
     {
         let weak = form.as_weak();
         let session = session.clone();
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = IfMessageDraft::from_form(&f);
-            match draft.commit(&cmd) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = IfMessageDraft::from_form(&f);
+                match draft.commit(&cmd) {
+                    Ok(()) => {
+                        finish_dialog(&weak, &session, DialogOutcome::Confirmed);
+                    }
+                    Err(reject) => {
+                        // Rejected OK is still a close attempt in C# —
+                        // `OnClosing` consumed and reset the latch.
+                        take_prevent_close(&session);
+                        notify_reject_focus(&f, &hooks, &reject);
+                    }
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -1690,25 +1820,29 @@ pub fn open_edit_if_message(
         let playback = playback.clone();
         let hooks = hooks.clone();
         form.on_test_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let draft = IfMessageDraft::from_form(&f);
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                draft.test(&cmd, &*playback, &hooks, &f)
-            }));
-            match result {
-                Ok(r) => notify_if_result(&hooks, r),
-                Err(_) => notify_request_plain_error(&hooks),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let draft = IfMessageDraft::from_form(&f);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    draft.test(&cmd, &*playback, &hooks, &f)
+                }));
+                match result {
+                    Ok(r) => notify_if_result(&hooks, r),
+                    Err(_) => notify_request_plain_error(&hooks),
+                }
+            })
         });
     }
     {
         let notify = hooks.notify.clone();
         form.on_help_pressed(move || {
-            if let Some(n) = &notify {
-                n(NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(n) = &notify {
+                    n(NotifyRequest::titled(IF_HELP_MESSAGE, "IF statements tip"));
+                }
+            })
         });
     }
     {
@@ -1718,10 +1852,18 @@ pub fn open_edit_if_message(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_none() {
+                    return slint::CloseRequestResponse::HideWindow;
+                }
+                // C# `OnClosing` `e.Cancel = PreventFormClose` — an armed
+                // latch keeps the window up for exactly one attempt.
+                if finish_dialog(&weak, &session, DialogOutcome::Cancelled) {
+                    slint::CloseRequestResponse::HideWindow
+                } else {
+                    slint::CloseRequestResponse::KeepWindowShown
+                }
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1753,26 +1895,32 @@ pub fn open_edit_label(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = LabelDraft::from_form(&f);
-            match draft.commit(&cmd) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = LabelDraft::from_form(&f);
+                match draft.commit(&cmd) {
+                    Ok(()) => {
+                        finish_dialog(&weak, &session, DialogOutcome::Confirmed);
+                    }
+                    Err(reject) => notify_reject_focus(&f, &hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -1782,10 +1930,12 @@ pub fn open_edit_label(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1817,26 +1967,32 @@ pub fn open_edit_message_box(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = MessageBoxDraft::from_form(&f);
-            match draft.commit(&cmd) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = MessageBoxDraft::from_form(&f);
+                match draft.commit(&cmd) {
+                    Ok(()) => {
+                        finish_dialog(&weak, &session, DialogOutcome::Confirmed);
+                    }
+                    Err(reject) => notify_reject_focus(&f, &hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -1846,10 +2002,12 @@ pub fn open_edit_message_box(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1886,38 +2044,46 @@ pub fn open_edit_play_macro(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = PlayMacroDraft::from_form(&f);
-            match draft.commit(&cmd) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = PlayMacroDraft::from_form(&f);
+                match draft.commit(&cmd) {
+                    Ok(()) => {
+                        finish_dialog(&weak, &session, DialogOutcome::Confirmed);
+                    }
+                    Err(reject) => notify_reject_focus(&f, &hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let browse = browse.clone();
         form.on_browse(move || {
-            let (Some(f), Some(b)) = (weak.upgrade(), &browse) else {
-                return;
-            };
-            if let Some(path) = b() {
-                f.set_path(path.as_str().into());
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let (Some(f), Some(b)) = (weak.upgrade(), &browse) else {
+                    return;
+                };
+                if let Some(path) = b() {
+                    f.set_path(path.as_str().into());
+                }
+            })
         });
     }
     {
@@ -1927,10 +2093,12 @@ pub fn open_edit_play_macro(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1973,26 +2141,32 @@ pub fn open_edit_ras(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = RasDraft::from_form(&f);
-            match draft.commit(&cmd) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = RasDraft::from_form(&f);
+                match draft.commit(&cmd) {
+                    Ok(()) => {
+                        finish_dialog(&weak, &session, DialogOutcome::Confirmed);
+                    }
+                    Err(reject) => notify_reject(&hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -2002,10 +2176,12 @@ pub fn open_edit_ras(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -2037,26 +2213,32 @@ pub fn open_edit_repeat(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = RepeatDraft::from_form(&f);
-            match draft.commit(&cmd) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = RepeatDraft::from_form(&f);
+                match draft.commit(&cmd) {
+                    Ok(()) => {
+                        finish_dialog(&weak, &session, DialogOutcome::Confirmed);
+                    }
+                    Err(reject) => notify_reject_focus(&f, &hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -2066,10 +2248,12 @@ pub fn open_edit_repeat(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -2101,26 +2285,32 @@ pub fn open_edit_shutdown(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = ShutdownDraft::from_form(&f);
-            match draft.commit(&cmd) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = ShutdownDraft::from_form(&f);
+                match draft.commit(&cmd) {
+                    Ok(()) => {
+                        finish_dialog(&weak, &session, DialogOutcome::Confirmed);
+                    }
+                    Err(reject) => notify_reject(&hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -2130,10 +2320,12 @@ pub fn open_edit_shutdown(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -2167,26 +2359,32 @@ pub fn open_edit_url(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = UrlDraft::from_form(&f);
-            match draft.commit(&cmd) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = UrlDraft::from_form(&f);
+                match draft.commit(&cmd) {
+                    Ok(()) => {
+                        finish_dialog(&weak, &session, DialogOutcome::Confirmed);
+                    }
+                    Err(reject) => notify_reject_focus(&f, &hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -2195,11 +2393,13 @@ pub fn open_edit_url(
         let host = host.clone();
         let hooks = hooks.clone();
         form.on_test_launch(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            let draft = UrlDraft::from_form(&f);
-            draft.test_launch(&cmd, &*host, &hooks);
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                let draft = UrlDraft::from_form(&f);
+                draft.test_launch(&cmd, &*host, &hooks);
+            })
         });
     }
     {
@@ -2209,10 +2409,12 @@ pub fn open_edit_url(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;

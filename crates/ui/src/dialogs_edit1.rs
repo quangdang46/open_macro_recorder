@@ -40,7 +40,7 @@
 //!   timers (100ms/50ms) rather than WinForms `KeyUp`/`ValueChanged`
 //!   events — same visible behaviour, coarser granularity.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -207,6 +207,20 @@ pub struct EditDialogHooks {
     /// invoked at the top of every OK handler so rejected OKs still
     /// dirty the document (test/help buttons must NOT call it).
     pub mark_dirty: Option<Rc<dyn Fn()>>,
+    /// C# `BaseEditForm.PreventFormClose` — armed by a FAILED
+    /// `SaveCommand` on the `btnTest` path; the dialog's close
+    /// chokepoint consumes it once (the NEXT close of any kind is
+    /// cancelled). `None` for dialogs without a Test button.
+    pub prevent_form_close: Option<Rc<Cell<bool>>>,
+}
+
+/// `SaveCommand`'s `PreventFormClose = true` on the `btnTest` path —
+/// every `test*` helper calls this when `apply` rejects so the NEXT
+/// close attempt is cancelled once (the C# `OnClosing` quirk).
+pub(crate) fn arm_prevent_form_close(hooks: &EditDialogHooks) {
+    if let Some(cell) = &hooks.prevent_form_close {
+        cell.set(true);
+    }
 }
 
 /// WinForms `NumericUpDown` text parse (en-US assumption, like the rest
@@ -1212,36 +1226,44 @@ pub fn open_edit_mouse(
         let weak = form.as_weak();
         let host = host.clone();
         form.on_poll(move || {
-            if let Some(f) = weak.upgrade() {
-                mouse_poll_cursor(&f, &*host);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    mouse_poll_cursor(&f, &*host);
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let host = host.clone();
         form.on_capture_position(move || {
-            if let Some(f) = weak.upgrade() {
-                let mut d = MouseDraft::from_form(&f);
-                mouse_capture_position(&mut d, &*host);
-                d.apply_to_form(&f);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    let mut d = MouseDraft::from_form(&f);
+                    mouse_capture_position(&mut d, &*host);
+                    d.apply_to_form(&f);
+                }
+            })
         });
     }
     {
         let hide = hooks.hide_recorder.clone();
         form.on_hide_recorder(move || {
-            if let Some(h) = &hide {
-                h();
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(h) = &hide {
+                    h();
+                }
+            })
         });
     }
     {
         let notify = hooks.notify.clone();
         form.on_field_help(move |key: SharedString| {
-            if let Some(n) = &notify {
-                n(NotifyRequest::titled(mouse_help_text(key.as_str()), "Help"));
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(n) = &notify {
+                    n(NotifyRequest::titled(mouse_help_text(key.as_str()), "Help"));
+                }
+            })
         });
     }
     {
@@ -1250,29 +1272,33 @@ pub fn open_edit_mouse(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = MouseDraft::from_form(&f);
-            let Ok(mut guard) = cmd.lock() else {
-                return;
-            };
-            match draft.apply(&mut *guard) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = MouseDraft::from_form(&f);
+                let Ok(mut guard) = cmd.lock() else {
+                    return;
+                };
+                match draft.apply(&mut *guard) {
+                    Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                    Err(reject) => notify_reject(&hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if let Some(_f) = weak.upgrade() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(_f) = weak.upgrade() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -1282,10 +1308,12 @@ pub fn open_edit_mouse(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1320,29 +1348,33 @@ pub fn open_edit_keyboard(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = KeyboardDraft::from_form(&f);
-            let Ok(mut guard) = cmd.lock() else {
-                return;
-            };
-            match draft.apply(&mut *guard) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = KeyboardDraft::from_form(&f);
+                let Ok(mut guard) = cmd.lock() else {
+                    return;
+                };
+                match draft.apply(&mut *guard) {
+                    Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                    Err(reject) => notify_reject(&hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -1352,10 +1384,12 @@ pub fn open_edit_keyboard(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1391,9 +1425,11 @@ pub fn open_edit_delay(
         let weak = form.as_weak();
         let baseline = baseline.clone();
         form.on_poll(move || {
-            if let Some(f) = weak.upgrade() {
-                delay_poll_sync(&f, &baseline);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    delay_poll_sync(&f, &baseline);
+                }
+            })
         });
     }
     {
@@ -1403,31 +1439,35 @@ pub fn open_edit_delay(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            // Final sync so an edit inside the last poll interval isn't lost.
-            delay_poll_sync(&f, &baseline);
-            let draft = DelayDraft::from_form(&f);
-            let Ok(mut guard) = cmd.lock() else {
-                return;
-            };
-            match draft.apply(&mut *guard) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                // Final sync so an edit inside the last poll interval isn't lost.
+                delay_poll_sync(&f, &baseline);
+                let draft = DelayDraft::from_form(&f);
+                let Ok(mut guard) = cmd.lock() else {
+                    return;
+                };
+                match draft.apply(&mut *guard) {
+                    Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                    Err(reject) => notify_reject(&hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -1437,10 +1477,12 @@ pub fn open_edit_delay(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1486,10 +1528,12 @@ pub fn open_edit_wait_for_window(
         let weak = form.as_weak();
         let host = host.clone();
         form.on_refresh_list(move || {
-            if let Some(f) = weak.upgrade() {
-                // C# FillWindowsList clears items but keeps cmbWindows.Text.
-                f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    // C# FillWindowsList clears items but keeps cmbWindows.Text.
+                    f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+                }
+            })
         });
     }
     {
@@ -1498,29 +1542,33 @@ pub fn open_edit_wait_for_window(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = WaitForWindowDraft::from_form(&f);
-            let Ok(mut guard) = cmd.lock() else {
-                return;
-            };
-            match draft.apply(&mut *guard) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = WaitForWindowDraft::from_form(&f);
+                let Ok(mut guard) = cmd.lock() else {
+                    return;
+                };
+                match draft.apply(&mut *guard) {
+                    Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                    Err(reject) => notify_reject_focus(&f, &hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -1530,10 +1578,12 @@ pub fn open_edit_wait_for_window(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1569,29 +1619,33 @@ pub fn open_edit_wait_for_user(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = WaitForUserDraft::from_form(&f);
-            let Ok(mut guard) = cmd.lock() else {
-                return;
-            };
-            match draft.apply(&mut *guard) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject(&hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = WaitForUserDraft::from_form(&f);
+                let Ok(mut guard) = cmd.lock() else {
+                    return;
+                };
+                match draft.apply(&mut *guard) {
+                    Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                    Err(reject) => notify_reject(&hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -1601,10 +1655,12 @@ pub fn open_edit_wait_for_user(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1648,9 +1704,11 @@ pub fn open_edit_wait_process(
         let weak = form.as_weak();
         let host = host.clone();
         form.on_refresh_list(move || {
-            if let Some(f) = weak.upgrade() {
-                f.set_process_names(string_model(process_names_for_dialog(&*host)));
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    f.set_process_names(string_model(process_names_for_dialog(&*host)));
+                }
+            })
         });
     }
     {
@@ -1659,29 +1717,33 @@ pub fn open_edit_wait_process(
         let cmd = cmd.clone();
         let hooks = hooks.clone();
         form.on_ok_pressed(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            if let Some(md) = &hooks.mark_dirty {
-                md();
-            }
-            let draft = WaitForProcessDraft::from_form(&f);
-            let Ok(mut guard) = cmd.lock() else {
-                return;
-            };
-            match draft.apply(&mut *guard) {
-                Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
-                Err(reject) => notify_reject_focus(&f, &hooks, &reject),
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                if let Some(md) = &hooks.mark_dirty {
+                    md();
+                }
+                let draft = WaitForProcessDraft::from_form(&f);
+                let Ok(mut guard) = cmd.lock() else {
+                    return;
+                };
+                match draft.apply(&mut *guard) {
+                    Ok(()) => finish_dialog(&weak, &session, DialogOutcome::Confirmed),
+                    Err(reject) => notify_reject_focus(&f, &hooks, &reject),
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let session = session.clone();
         form.on_cancel_pressed(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+            })
         });
     }
     {
@@ -1691,10 +1753,12 @@ pub fn open_edit_wait_process(
         let weak = form.as_weak();
         let session = session.clone();
         form.window().on_close_requested(move || {
-            if weak.upgrade().is_some() {
-                finish_dialog(&weak, &session, DialogOutcome::Cancelled);
-            }
-            slint::CloseRequestResponse::HideWindow
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if weak.upgrade().is_some() {
+                    finish_dialog(&weak, &session, DialogOutcome::Cancelled);
+                }
+                slint::CloseRequestResponse::HideWindow
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;

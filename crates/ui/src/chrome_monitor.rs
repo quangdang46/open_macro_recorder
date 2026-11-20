@@ -329,6 +329,10 @@ pub fn install_caption_monitor(main_window: Option<&slint::Window>) {
             .unwrap_or(fallback)
         });
     unsafe {
+        // The returned `NSEventMonitor` is dropped — the monitor
+        // self-retains for the app's lifetime through its block cycle
+        // (the block holds `cap`/`dst`/`our_addr_ev`, and AppKit holds
+        // the block), so no explicit retain is needed.
         NSEvent::addLocalMonitorForEventsMatchingMask_handler(
             NSEventMask::LeftMouseDown | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp,
             &block,

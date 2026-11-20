@@ -241,6 +241,12 @@ impl MacroCommandsCollection {
                 let suffix = format!("#ext{}", self.nested_play_macro_counter);
                 import_stack.push(key);
                 for item in imported {
+                    // The outer gate only checks once per PLAY MACRO — a
+                    // single huge child file could otherwise overshoot the
+                    // budget arbitrarily. Stop expanding mid-file too.
+                    if self.commands.len() >= Self::PLAY_MACRO_MAX_COMMANDS {
+                        break;
+                    }
                     if let Ok(mut c) = item.lock() {
                         c.apply_import_suffix(&suffix);
                     }
@@ -672,12 +678,11 @@ mod tests {
         ));
         c.add(play("l0.mcr"));
 
-        // Bounded: the cap plus the commands already queued in suspended
-        // include loops (each pending frame contributes at most its file's
-        // item count, and depth is capped at PLAY_MACRO_MAX_DEPTH).
+        // Bounded: the mid-file break makes the cap exact — expansion
+        // stops the moment `commands.len()` reaches PLAY_MACRO_MAX_COMMANDS.
         let cap = MacroCommandsCollection::PLAY_MACRO_MAX_COMMANDS;
         assert!(
-            c.len() > cap,
+            c.len() >= cap,
             "expansion should reach the budget, got {}",
             c.len()
         );

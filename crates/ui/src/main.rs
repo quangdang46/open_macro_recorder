@@ -294,7 +294,13 @@ fn guard_ui_callback<T>(f: impl FnOnce() -> T) -> Option<T> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => Some(v),
         Err(e) => {
-            dialog_shell::show_exception_dialog_in_loop(&dialog_shell::panic_text(&*e));
+            // The ExceptionForm path is itself panic-capable (dialog
+            // construction, nested run loop) — a second fault must not
+            // unwind through the trampoline either.
+            let text = dialog_shell::panic_text(&*e);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dialog_shell::show_exception_dialog_in_loop(&text);
+            }));
             None
         }
     }
@@ -1540,17 +1546,22 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     !playing && result_key.is_some() && result_key != last_handled_result;
                 if finished_unhandled && !finish_in_progress.replace(true) {
                     last_handled_result = result_key;
-                    if let Some(r) = result {
-                        dialog_shell::on_playback_finished(
-                            &ctx,
-                            autoplay_pending.replace(false),
-                            autoclose,
-                            r.last_cmd_played,
-                            r.start_index,
-                            r.mode,
-                            &win,
-                        );
-                    }
+                    // Own panic guard: a panic inside `on_playback_finished`
+                    // must not leave `finish_in_progress` latched — every
+                    // later finish would then dedup away silently.
+                    guard_ui_action(|| {
+                        if let Some(r) = result {
+                            dialog_shell::on_playback_finished(
+                                &ctx,
+                                autoplay_pending.replace(false),
+                                autoclose,
+                                r.last_cmd_played,
+                                r.start_index,
+                                r.mode,
+                                &win,
+                            );
+                        }
+                    });
                     finish_in_progress.set(false);
                     refresh.set(true);
                 }

@@ -135,19 +135,32 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
     // (harmless for settings/recent); `mode` only applies at creation,
     // which the unique tmp name guarantees.
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    // `create_new` not `create`: a (theoretical) tmp-name collision must
+    // error rather than silently truncate another writer's tmp file.
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
     let mut file = opts.open(&tmp)?;
-    file.write_all(json.as_bytes())?;
-    // fsync the tmp file BEFORE rename so a crash can't leave a
-    // zero-length/partial target.
-    file.sync_all()?;
+    let write_result = file
+        .write_all(json.as_bytes())
+        .and_then(|()| file.sync_all());
     drop(file);
-    fs::rename(&tmp, path)
+    // Any failure leaves an orphaned tmp file — remove it so repeated
+    // failures can't accumulate litter in the config dir.
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+        write_result?;
+    }
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 /// Write `settings` to `path` as compact JSON (same shape as C#
@@ -658,5 +671,21 @@ mod tests {
             let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{} mode {:o}", p.display(), mode);
         }
+    }
+
+    /// `write_json_atomic` uses `create_new` on a unique tmp sibling —
+    /// a SECOND write to the same path must still succeed (tmp names
+    /// never collide with the just-renamed-away first tmp) and the
+    /// target must hold the latest payload.
+    #[test]
+    fn atomic_second_write_to_same_path_succeeds() {
+        let path = temp_file("atomic-second");
+        write_json_atomic(&path, "{\"a\":1}").unwrap();
+        write_json_atomic(&path, "{\"a\":2}").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":2}");
+        // And once more for good measure — the tmp counter keeps
+        // incrementing across calls.
+        write_json_atomic(&path, "{\"a\":3}").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":3}");
     }
 }

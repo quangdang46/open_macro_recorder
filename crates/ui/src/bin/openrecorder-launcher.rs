@@ -231,9 +231,12 @@ fn guard_ui_callback<T>(f: impl FnOnce() -> T) -> Option<T> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => Some(v),
         Err(e) => {
-            openrecorder_ui::dialog_shell::show_exception_dialog_in_loop(
-                &openrecorder_ui::dialog_shell::panic_text(&*e),
-            );
+            // The ExceptionForm path is itself panic-capable — a second
+            // fault must not unwind through the trampoline either.
+            let text = openrecorder_ui::dialog_shell::panic_text(&*e);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                openrecorder_ui::dialog_shell::show_exception_dialog_in_loop(&text);
+            }));
             None
         }
     }

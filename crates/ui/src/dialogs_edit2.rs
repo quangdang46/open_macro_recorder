@@ -67,6 +67,7 @@
 //!   `ok-pressed`/`cancel-pressed`/`test-pressed`/`help-pressed`
 //!   forwarding `edit1_*.slint` already has; the shell wires them.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, MutexGuard};
 
@@ -122,6 +123,14 @@ impl_focus_field!(
 /// mutex (treated like `DialogReject::WrongCommand` by callers).
 pub fn lock_command(cmd: &SharedCommand) -> Option<MutexGuard<'_, dyn MacroCommand + 'static>> {
     cmd.lock().ok()
+}
+
+/// `SaveCommand`'s `PreventFormClose = true` on the `btnTest`/
+/// `btnTestLaunch` path — see [`EditDialogHooks::prevent_form_close`].
+fn arm_prevent_close(hooks: &Edit2DialogHooks) {
+    if let Some(cell) = &hooks.prevent_form_close {
+        cell.set(true);
+    }
 }
 
 /// Report a [`DialogReject`] through the shell-supplied notify hook —
@@ -370,6 +379,9 @@ impl FileOpenDraft {
     ) -> Option<()> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
+            // `SaveCommand`'s `PreventFormClose = true` — the NEXT
+            // close attempt is cancelled once (C# `OnClosing` quirk).
+            arm_prevent_close(hooks);
             notify_reject_focus(form, &hooks.as_edit1_hooks(), &reject);
         }
         let EditDialogFields::FileOpen(f) = guard.edit_dialog_fields()? else {
@@ -577,6 +589,9 @@ impl IfFileExistsDraft {
     ) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
+            // `SaveCommand`'s `PreventFormClose = true` — the NEXT
+            // close attempt is cancelled once (C# `OnClosing` quirk).
+            arm_prevent_close(hooks);
             notify_reject_focus(form, &hooks.as_edit1_hooks(), &reject);
         }
         let EditDialogFields::FilePath(f) = guard.edit_dialog_fields()? else {
@@ -672,6 +687,9 @@ impl WindowTitleDraft {
     ) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
+            // `SaveCommand`'s `PreventFormClose = true` — the NEXT
+            // close attempt is cancelled once (C# `OnClosing` quirk).
+            arm_prevent_close(hooks);
             notify_reject_focus(form, &hooks.as_edit1_hooks(), &reject);
         }
         let f = match guard.edit_dialog_fields()? {
@@ -697,6 +715,9 @@ impl WindowTitleDraft {
     ) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
+            // `SaveCommand`'s `PreventFormClose = true` — the NEXT
+            // close attempt is cancelled once (C# `OnClosing` quirk).
+            arm_prevent_close(hooks);
             notify_reject_focus(form, &hooks.as_edit1_hooks(), &reject);
         }
         let f = match guard.edit_dialog_fields()? {
@@ -935,6 +956,9 @@ impl IfProcessDraft {
     ) -> Option<bool> {
         let mut guard = lock_command(cmd)?;
         if let Err(reject) = self.apply(&mut *guard) {
+            // `SaveCommand`'s `PreventFormClose = true` — the NEXT
+            // close attempt is cancelled once (C# `OnClosing` quirk).
+            arm_prevent_close(hooks);
             notify_reject_focus(form, &hooks.as_edit1_hooks(), &reject);
         }
         let EditDialogFields::ProcessName(f) = guard.edit_dialog_fields()? else {
@@ -1322,6 +1346,11 @@ pub struct Edit2DialogHooks {
     /// See [`EditDialogHooks::mark_dirty`] — same `WasChanged`-before-
     /// validation quirk, forwarded through [`Self::as_edit1_hooks`].
     pub mark_dirty: Option<Rc<dyn Fn()>>,
+    /// See [`EditDialogHooks::prevent_form_close`] — the C#
+    /// `PreventFormClose` latch armed by a FAILED `SaveCommand` on the
+    /// `btnTest`/`btnTestLaunch` path; consumed once by the next close
+    /// attempt (wired in `dialog_shell::attach_ok_cancel`).
+    pub prevent_form_close: Option<Rc<Cell<bool>>>,
 }
 
 impl Edit2DialogHooks {
@@ -1333,6 +1362,7 @@ impl Edit2DialogHooks {
             hide_recorder: None,
             set_main_hidden: None,
             mark_dirty: self.mark_dirty.clone(),
+            prevent_form_close: self.prevent_form_close.clone(),
         }
     }
 }
@@ -1378,9 +1408,11 @@ pub fn open_edit_file_open(
         let weak = form.as_weak();
         let hooks = hooks.clone();
         form.on_browse_file(move || {
-            apply_browse(&weak, &hooks, BrowseTarget::FileOpenPath, |f, p| {
-                f.set_path_text(p.into());
-            });
+            crate::dialog_shell::guard_dialog_action(|| {
+                apply_browse(&weak, &hooks, BrowseTarget::FileOpenPath, |f, p| {
+                    f.set_path_text(p.into());
+                });
+            })
         });
     }
     {
@@ -1389,10 +1421,12 @@ pub fn open_edit_file_open(
         let host = host.clone();
         let hooks2 = hooks.clone();
         form.on_test_launch(move || {
-            let Some(f) = weak.upgrade() else {
-                return;
-            };
-            FileOpenDraft::from_form(&f).test_launch(&cmd, &*host, &hooks2, &f);
+            crate::dialog_shell::guard_dialog_action(|| {
+                let Some(f) = weak.upgrade() else {
+                    return;
+                };
+                FileOpenDraft::from_form(&f).test_launch(&cmd, &*host, &hooks2, &f);
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1417,18 +1451,22 @@ pub fn open_edit_copy_file(
         let weak = form.as_weak();
         let hooks = hooks.clone();
         form.on_browse_from(move || {
-            apply_browse(&weak, &hooks, BrowseTarget::CopyFileFrom, |f, p| {
-                f.set_from_text(p.into());
-            });
+            crate::dialog_shell::guard_dialog_action(|| {
+                apply_browse(&weak, &hooks, BrowseTarget::CopyFileFrom, |f, p| {
+                    f.set_from_text(p.into());
+                });
+            })
         });
     }
     {
         let weak = form.as_weak();
         let hooks = hooks.clone();
         form.on_browse_to(move || {
-            apply_browse(&weak, &hooks, BrowseTarget::CopyFileTo, |f, p| {
-                f.set_to_text(p.into());
-            });
+            crate::dialog_shell::guard_dialog_action(|| {
+                apply_browse(&weak, &hooks, BrowseTarget::CopyFileTo, |f, p| {
+                    f.set_to_text(p.into());
+                });
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1453,9 +1491,11 @@ pub fn open_edit_del_file(
         let weak = form.as_weak();
         let hooks = hooks.clone();
         form.on_browse_file(move || {
-            apply_browse(&weak, &hooks, BrowseTarget::DelFilePath, |f, p| {
-                f.set_path_text(p.into());
-            });
+            crate::dialog_shell::guard_dialog_action(|| {
+                apply_browse(&weak, &hooks, BrowseTarget::DelFilePath, |f, p| {
+                    f.set_path_text(p.into());
+                });
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1480,9 +1520,11 @@ pub fn open_edit_if_file_exists(
         let weak = form.as_weak();
         let hooks = hooks.clone();
         form.on_browse_file(move || {
-            apply_browse(&weak, &hooks, BrowseTarget::IfFileExistsPath, |f, p| {
-                f.set_path_text(p.into());
-            });
+            crate::dialog_shell::guard_dialog_action(|| {
+                apply_browse(&weak, &hooks, BrowseTarget::IfFileExistsPath, |f, p| {
+                    f.set_path_text(p.into());
+                });
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1515,9 +1557,11 @@ pub fn open_edit_close_window(
         let weak = form.as_weak();
         let host = host.clone();
         form.on_refresh_list(move || {
-            if let Some(f) = weak.upgrade() {
-                f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+                }
+            })
         });
     }
     let _ = hooks;
@@ -1543,9 +1587,11 @@ pub fn open_edit_switch_to_window(
         let weak = form.as_weak();
         let host = host.clone();
         form.on_refresh_list(move || {
-            if let Some(f) = weak.upgrade() {
-                f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+                }
+            })
         });
     }
     let _ = hooks;
@@ -1573,9 +1619,11 @@ pub fn open_edit_if_window_exists(
         let weak = form.as_weak();
         let host = host.clone();
         form.on_refresh_list(move || {
-            if let Some(f) = weak.upgrade() {
-                f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+                }
+            })
         });
     }
     let _ = hooks;
@@ -1603,9 +1651,11 @@ pub fn open_edit_if_wnd_in_focus(
         let weak = form.as_weak();
         let host = host.clone();
         form.on_refresh_list(move || {
-            if let Some(f) = weak.upgrade() {
-                f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+                }
+            })
         });
     }
     let _ = hooks;
@@ -1652,9 +1702,11 @@ pub fn open_edit_move_wnd(
         let weak = form.as_weak();
         let host = host.clone();
         form.on_refresh_list(move || {
-            if let Some(f) = weak.upgrade() {
-                f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    f.set_window_titles(string_model(window_titles_for_dialog(&*host)));
+                }
+            })
         });
     }
     {
@@ -1662,25 +1714,29 @@ pub fn open_edit_move_wnd(
         // Enter) rebuilds the `btnGetWndPos` caption from the item text.
         let weak = form.as_weak();
         form.on_title_picked(move |title| {
-            if let Some(f) = weak.upgrade() {
-                f.set_get_size_text(move_wnd_get_size_text(title.as_str()).as_str().into());
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    f.set_get_size_text(move_wnd_get_size_text(title.as_str()).as_str().into());
+                }
+            })
         });
     }
     {
         let weak = form.as_weak();
         let probe = hooks.window_probe.clone();
         form.on_get_size(move || {
-            let (Some(f), Some(probe)) = (weak.upgrade(), probe.as_ref()) else {
-                return;
-            };
-            let title = f.get_window_title_text().to_string();
-            let Some(p) = probe(&title) else {
-                return;
-            };
-            let mut d = MoveWndDraft::from_form(&f);
-            d.apply_window_probe(p);
-            d.apply_to_form(&f);
+            crate::dialog_shell::guard_dialog_action(|| {
+                let (Some(f), Some(probe)) = (weak.upgrade(), probe.as_ref()) else {
+                    return;
+                };
+                let title = f.get_window_title_text().to_string();
+                let Some(p) = probe(&title) else {
+                    return;
+                };
+                let mut d = MoveWndDraft::from_form(&f);
+                d.apply_window_probe(p);
+                d.apply_to_form(&f);
+            })
         });
     }
     crate::dialog_shell::show_centered(&form)?;
@@ -1707,9 +1763,11 @@ pub fn open_edit_if_process(
         let weak = form.as_weak();
         let host = host.clone();
         form.on_refresh_list(move || {
-            if let Some(f) = weak.upgrade() {
-                f.set_process_names(string_model(process_names_for_dialog(&*host)));
-            }
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    f.set_process_names(string_model(process_names_for_dialog(&*host)));
+                }
+            })
         });
     }
     let _ = hooks;

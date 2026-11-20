@@ -861,16 +861,30 @@ fn worker_main(this: Arc<Shared>) {
     // means the worker loop is done. `JoinHandle::is_finished()` only
     // flips at thread teardown; without this a `resume()`/`start()` in
     // the gap could misread a dead worker as alive (or vice versa).
-    if result.is_err() {
-        // Run finish() BEFORE marking the worker done: finish() does
-        // cursor restore / block_input(false) / modifier KeyUps /
-        // Finished emit and can take time — a restart in that window
-        // must still observe a live worker or the liveness guard would
-        // spawn a second worker that this finish() then kills.
-        // (The pause-exit path stores `worker_done` itself inside
-        // worker_main_inner before returning, so this store is only
-        // reached by non-pause exits.)
-        this.finish();
+    match result {
+        Err(_) => {
+            // Run finish() BEFORE marking the worker done: finish() does
+            // cursor restore / block_input(false) / modifier KeyUps /
+            // Finished emit and can take time — a restart in that window
+            // must still observe a live worker or the liveness guard would
+            // spawn a second worker that this finish() then kills.
+            // (The pause-exit path stores `worker_done` itself inside
+            // worker_main_inner before returning, so this store is only
+            // reached by non-pause exits.)
+            this.finish();
+        }
+        Ok(()) => {
+            // Pause-exit that raced `stop()`: the worker saw `is_paused`,
+            // stored `worker_done` and returned Ok, while `stop()` saw a
+            // live worker and skipped `finish()` — without this the run
+            // would end `is_stopped` with `Finished` never emitted (strip
+            // stuck "Paused.", hotkeys never re-armed). A normal
+            // completion already called `finish()` inside the loop, so
+            // `finished` gates this to exactly the missed case.
+            if this.is_stopped.load(Ordering::SeqCst) && !this.finished.load(Ordering::SeqCst) {
+                this.finish();
+            }
+        }
     }
     this.worker_done.store(true, Ordering::SeqCst);
 }
@@ -1298,6 +1312,14 @@ impl PlaybackEngine {
     /// Whether the playback worker thread is currently alive.
     pub fn worker_alive(&self) -> bool {
         self.shared.worker_alive()
+    }
+    /// Whether `finish()` has run for the current generation — set at the
+    /// top of `finish()` and reset by `start()`. Unlike `worker_alive()`
+    /// (JoinHandle teardown lag) this flips the moment the run's tail
+    /// work begins, so a stopped-but-still-tearing-down worker reads as
+    /// finished.
+    pub fn finished(&self) -> bool {
+        self.shared.finished.load(Ordering::SeqCst)
     }
     /// C# `CurrentCommandIndex`.
     pub fn current_command_index(&self) -> usize {

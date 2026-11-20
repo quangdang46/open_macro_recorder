@@ -1508,25 +1508,47 @@ impl AppState {
     /// (C# `edited != cmd` -> `_commands[idx] = edited`). Dirty marking is
     /// the caller's job via [`AppState::touch`].
     pub fn replace_command(&mut self, index: usize, command: SharedCommand) {
-        if index < self.collection.len() {
-            // No replace API on the collection — remove+insert_at keeps
-            // label indices consistent for everything after `index`.
-            self.collection.remove_at(index);
-            self.collection.insert_at(index, command.clone());
-            // Batch-3 dialogs swap the collection slot with a fresh
-            // command — keep a pending Insert's stored command in sync
-            // so `finish_insert` serializes the edited command (C#
-            // logs `macroCommand.ToString()` of the post-edit object).
-            if let Some(PendingDialog::Insert {
-                index: pending_index,
+        // Batch-3 INSERT dialogs: the pending row may have shifted under
+        // a record merge while the modeless dialog was open — resolve
+        // the LIVE index of the pending command (C# `IndexOf(cmd)`)
+        // instead of trusting the dialog-open position, or the edited
+        // command lands on an innocent row and the unedited pending row
+        // survives. A Replace merge removes the Arc entirely: skip the
+        // collection write but still sync `pending_command` below so
+        // `finish_insert` serializes the edited command (C# `final =
+        // edited` still logs for undo). For `PendingDialog::Edit` the
+        // positional index IS C#-faithful (`_commands[idx] = edited`,
+        // MainForm.cs:762 — including the stale-index quirk).
+        let target = match &self.pending_dialog {
+            Some(PendingDialog::Insert {
+                command: pending, ..
+            }) => self.index_of_command(pending),
+            _ => Some(index),
+        };
+        if let Some(pos) = target {
+            if pos < self.collection.len() {
+                // No replace API on the collection — remove+insert_at
+                // keeps label indices consistent for everything after.
+                self.collection.remove_at(pos);
+                self.collection.insert_at(pos, command.clone());
+            }
+        }
+        // Keep the pending command in sync with the replacement so
+        // `finish_insert`/`confirm_dialog` serialize and resolve the
+        // EDITED command, not the stale pre-edit Arc (C# `macroCommand`
+        // is the post-edit object).
+        match &mut self.pending_dialog {
+            Some(PendingDialog::Insert {
                 command: pending_command,
                 ..
-            }) = &mut self.pending_dialog
-            {
-                if *pending_index == index {
-                    *pending_command = command;
-                }
+            })
+            | Some(PendingDialog::Edit {
+                command: pending_command,
+                ..
+            }) => {
+                *pending_command = command;
             }
+            None => {}
         }
     }
 
@@ -1893,6 +1915,9 @@ impl AppState {
     /// shift-select anchor survive unchanged. Returns the selected index
     /// (app should EnsureVisible).
     pub fn find(&mut self, text: &str) -> Option<usize> {
+        if self.pending_dialog.is_some() {
+            return None;
+        }
         let all = self.collection.to_lines();
         // Case-insensitive search that returns a byte offset into `all`
         // itself — `to_lowercase()` can change byte length (e.g. 'İ'),
@@ -2329,12 +2354,15 @@ impl AppState {
 
     /// `OnPlayClick` — play the whole list.
     pub fn play_all(&mut self) -> MenuOutcome {
+        if self.pending_dialog.is_some() {
+            return MenuOutcome::Handled;
+        }
         self.play_all_request()
     }
 
     /// `PlaySelection`.
     pub fn play_selection(&mut self) -> MenuOutcome {
-        if self.collection.is_empty() {
+        if self.pending_dialog.is_some() || self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
         let commands = self.collection.select(&self.selection);
@@ -2349,7 +2377,7 @@ impl AppState {
 
     /// `PlayFromCursor` — `Skip(start)`, start = first selected or 1.
     pub fn play_from_cursor(&mut self) -> MenuOutcome {
-        if self.collection.is_empty() {
+        if self.pending_dialog.is_some() || self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
         let start = self.selection.first().copied().unwrap_or(1);
@@ -2363,7 +2391,7 @@ impl AppState {
 
     /// `PlayToCursor` — `Take(end + 1)`, end = first selected or last row.
     pub fn play_to_cursor(&mut self) -> MenuOutcome {
-        if self.collection.is_empty() {
+        if self.pending_dialog.is_some() || self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
         let end = self
@@ -2385,7 +2413,7 @@ impl AppState {
     /// selection plays nothing — routed via `PlayStep` to share the
     /// hotkey path (`play_at_cursor` -> "No cursor position").
     pub fn play_step(&mut self) -> MenuOutcome {
-        if self.collection.is_empty() {
+        if self.pending_dialog.is_some() || self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
         MenuOutcome::PlayStep
@@ -2395,6 +2423,9 @@ impl AppState {
     /// previous `NumberOfPlaybacks` for [`AppState::playback_finished`]
     /// to restore (C# `_tmpXTimesPlayback`).
     pub fn play_x_times(&mut self, times: i32) -> MenuOutcome {
+        if self.pending_dialog.is_some() {
+            return MenuOutcome::Handled;
+        }
         self.x_times_restore = Some(self.settings.number_of_playbacks);
         self.settings.number_of_playbacks = times;
         self.persist_settings_now();
@@ -2406,6 +2437,9 @@ impl AppState {
     /// `AutoCloseAfterPlayback` + `Record(count)` in
     /// `frmPlay_PlaybackFinished`).
     pub fn play_then_record(&mut self) -> MenuOutcome {
+        if self.pending_dialog.is_some() {
+            return MenuOutcome::Handled;
+        }
         match self.play_all_request() {
             MenuOutcome::Play(mut request) => {
                 request.play_then_record = true;
@@ -4271,5 +4305,142 @@ mod tests {
         // vk=0 (unassigned) never matches.
         state.settings.record_key = 0;
         assert_eq!(state.chord_action("r", true, false, false, false), None);
+    }
+
+    // ---------- wave-22 regressions: pending-dialog row drift ----------
+
+    /// `replace_command` must resolve a pending INSERT dialog's command
+    /// via live `index_of_command` (Arc identity), not the stale
+    /// dialog-open index — rows can shift under the modeless dialog
+    /// (record merge, collection edits). Here a row is inserted BEFORE
+    /// the pending row, so the dialog-open index points at an innocent
+    /// command; the replacement must land on the pending Arc's live
+    /// position and `finish_insert` must serialize/select the EDITED
+    /// command.
+    #[test]
+    fn replace_command_resolves_pending_insert_live_index() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        // No focus -> the insert appends at index 3.
+        assert!(matches!(
+            state.insert_command("DelayCommand"),
+            MenuOutcome::ShowEditDialog { .. }
+        ));
+        assert_eq!(state.collection().len(), 4);
+
+        // Shift every row down: the pending command moves 3 -> 4 while
+        // the dialog-open index stays 3.
+        let shift = mcr::parse_multiline("COMMENT : shift").unwrap().remove(0);
+        state.collection_mut().insert_at(0, shift);
+
+        // Pass the STALE dialog-open index — the fix must ignore it for
+        // PendingDialog::Insert and use the pending Arc's live index.
+        let replacement = mcr::parse_multiline("COMMENT : edited").unwrap().remove(0);
+        state.replace_command(3, replacement.clone());
+
+        // Row 3 is still the untouched "DELAY : 3"; row 4 (the pending
+        // command's live position) now holds the replacement.
+        let row3 = state.collection().get(3).unwrap().lock().unwrap().to_line();
+        let row4 = state.collection().get(4).unwrap().lock().unwrap().to_line();
+        assert!(!row3.contains("edited"), "row3 = {row3}");
+        assert!(row4.contains("edited"), "row4 = {row4}");
+
+        // confirm_dialog -> finish_insert resolves the SYNCED pending
+        // command: selects its live index (4) and logs an AddCommands
+        // undo entry whose payload is the EDITED command, not the
+        // stale pre-edit Arc.
+        assert!(matches!(state.confirm_dialog(), MenuOutcome::Handled));
+        assert_eq!(state.selection(), &[4]);
+        let expected = AppState::serialize_commands(std::slice::from_ref(&replacement));
+        let last = state.undo_engine().actions.last().unwrap();
+        assert_eq!(last.kind, UndoActionKind::AddCommands);
+        assert_eq!(last.commands_str, expected);
+        assert!(last.commands_str.contains("edited"));
+    }
+
+    /// Replace-merge case: a record `Replace`/`adopt_recording` clears
+    /// the collection, so the pending INSERT Arc is gone entirely.
+    /// `replace_command` must skip the collection write (the passed
+    /// index may name a live, innocent row) but STILL sync
+    /// `pending_command` — `finish_insert` serializes the edited
+    /// command into the undo payload exactly like C# `final = edited`.
+    #[test]
+    fn replace_command_with_pending_arc_removed_skips_write_but_syncs() {
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        assert!(matches!(
+            state.insert_command("DelayCommand"),
+            MenuOutcome::ShowEditDialog { .. }
+        ));
+        assert_eq!(state.collection().len(), 2);
+
+        // Simulate a Replace-mode record merge: the whole collection is
+        // rebuilt, so the pending INSERT Arc is no longer present.
+        let merged = mcr::parse_multiline("DELAY : 9").unwrap();
+        state.adopt_recording(
+            merged,
+            0,
+            "DELAY : 9\n".to_string(),
+            RecordMergeMode::Replace,
+        );
+        assert_eq!(names(&state), vec!["DELAY"]);
+
+        // Index 0 names a LIVE row — a positional write would corrupt
+        // it. With the pending Arc absent, replace_command must skip
+        // the collection write entirely.
+        let replacement = mcr::parse_multiline("COMMENT : edited").unwrap().remove(0);
+        state.replace_command(0, replacement.clone());
+        assert_eq!(names(&state), vec!["DELAY"]);
+        let row0 = state.collection().get(0).unwrap().lock().unwrap().to_line();
+        assert!(!row0.contains("edited"), "row0 = {row0}");
+
+        // confirm_dialog still runs finish_insert: the command isn't in
+        // the collection so selection is untouched, but the undo
+        // payload is the EDITED command (pending_command was synced).
+        state.set_selection(&[0]);
+        assert!(matches!(state.confirm_dialog(), MenuOutcome::Handled));
+        assert_eq!(state.selection(), &[0]);
+        let expected = AppState::serialize_commands(std::slice::from_ref(&replacement));
+        let last = state.undo_engine().actions.last().unwrap();
+        assert_eq!(last.kind, UndoActionKind::AddCommands);
+        assert_eq!(last.commands_str, expected);
+        assert!(last.commands_str.contains("edited"));
+    }
+
+    // ---------- wave-22 regressions: pending-dialog play guards ----------
+
+    /// While an edit/insert dialog is pending (C# `ShowDialog` disables
+    /// the owner window), every play entry point and `find` must
+    /// early-return — no `Play`/`PlayStep` outcome, no
+    /// `number_of_playbacks` mutation, no selection change.
+    #[test]
+    fn play_paths_and_find_noop_while_dialog_pending() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2"]);
+        state.set_selection(&[0]);
+        state.settings.number_of_playbacks = 4;
+        assert!(matches!(
+            state.insert_command("DelayCommand"),
+            MenuOutcome::ShowEditDialog { .. }
+        ));
+
+        for outcome in [
+            state.play_all(),
+            state.play_selection(),
+            state.play_from_cursor(),
+            state.play_to_cursor(),
+            state.play_step(),
+            state.play_then_record(),
+        ] {
+            assert!(
+                matches!(outcome, MenuOutcome::Handled),
+                "expected Handled while dialog pending"
+            );
+        }
+        // play_x_times must not stash/overwrite number_of_playbacks.
+        assert!(matches!(state.play_x_times(9), MenuOutcome::Handled));
+        assert_eq!(state.settings.number_of_playbacks, 4);
+        // find must not touch the selection.
+        assert_eq!(state.find("DELAY"), None);
+        assert_eq!(state.selection(), &[0]);
+        // The pending dialog itself is untouched.
+        assert!(state.pending_dialog.is_some());
     }
 }

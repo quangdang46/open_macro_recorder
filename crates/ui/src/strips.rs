@@ -1385,8 +1385,9 @@ fn register_chrome_window(
     // object), so it must check the notification's object — otherwise
     // the first window close would fire every block and wipe ALL
     // entries. Token + block are intentionally leaked (one per dialog,
-    // tiny); NSNotificationCenter auto-removes the observer once the
-    // window deallocs.
+    // tiny); NSNotificationCenter does NOT auto-remove block observers
+    // on window dealloc — they persist for the process lifetime
+    // (harmless: each checks its own window key).
     let block = block2::RcBlock::new(
         move |note: std::ptr::NonNull<objc2_foundation::NSNotification>| {
             let ours = unsafe {
