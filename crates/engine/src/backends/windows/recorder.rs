@@ -110,7 +110,10 @@ impl InputRecorder for WinInputRecorder {
         }
         let shared = Arc::clone(&self.shared);
         let accepting = Arc::clone(&shared.accepting);
-        match InputHook::start(move |ev| dispatch_event(&shared, ev), accepting) {
+        match InputHook::start_stamped(
+            move |ev, time_ms| dispatch_event(&shared, ev, time_ms),
+            accepting,
+        ) {
             Ok(hook) => {
                 self.hook = Some(hook);
                 // `WinInputHook.Start` / RecordForm_Load:
@@ -133,6 +136,12 @@ impl InputRecorder for WinInputRecorder {
 
     fn pause(&mut self) {
         lock(&self.shared.recorder).pause();
+        // FIFO barrier: events accepted before the gate closed must
+        // reach the recorder before the caller trims (C# synchronous
+        // hook ordering).
+        if let Some(hook) = &self.hook {
+            hook.flush();
+        }
     }
 
     fn resume(&mut self, host: &dyn PlatformHost) {
@@ -157,6 +166,13 @@ impl InputRecorder for WinInputRecorder {
     /// between the flag flip and the unhook can pass `accepts_events`.
     fn stop(&mut self) -> Vec<SharedCommand> {
         lock(&self.shared.recorder).mark_stopped();
+        // Drain events accepted before `mark_stopped` closed the gate —
+        // InputHook::drop joins the pump first, so the dispatcher still
+        // delivers the backlog; flush() makes the ordering explicit for
+        // the trim below (best-effort, same as the UI tap).
+        if let Some(hook) = &self.hook {
+            hook.flush();
+        }
         self.hook = None; // Drop unhooks + joins the pump/dispatcher threads.
                           // `stop()` has no `PlatformHost` parameter; the winmm call is
                           // process-global so the module-level FFI is equivalent.
@@ -165,9 +181,11 @@ impl InputRecorder for WinInputRecorder {
     }
 }
 
-/// Translate one [`RecordedInput`] into the matching [`Recorder::on_*`]
-/// call. Runs on the hook dispatcher thread.
-fn dispatch_event(shared: &Shared, ev: RecordedInput) {
+/// Translate one [`RecordedInput`] into the matching [`Recorder::on_*_at`]
+/// call. Runs on the hook dispatcher thread; `event_ms` is the proc-side
+/// `GetTickCount64` stamp so DELAYs measure event-to-event time like the
+/// C# synchronous hook callbacks.
+fn dispatch_event(shared: &Shared, ev: RecordedInput, event_ms: i64) {
     let settings = lock(&shared.settings);
     let host: &dyn PlatformHost = &shared.host;
     let mut rec = lock(&shared.recorder);
@@ -181,9 +199,9 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput) {
             // C# `SysHook_KeyboardEvent`: WM_SYSKEYUP bypasses the
             // empty-list/just-resumed skip that WM_KEYUP gets.
             if sys {
-                rec.on_sys_key_event(vk as i32, ty, host, &settings);
+                rec.on_sys_key_event_at(vk as i32, ty, event_ms, host, &settings);
             } else {
-                rec.on_key_event(vk as i32, ty, host, &settings);
+                rec.on_key_event_at(vk as i32, ty, event_ms, host, &settings);
             }
         }
         RecordedInput::Mouse {
@@ -192,30 +210,30 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput) {
             y,
             mouse_data,
         } => match msg {
-            WM_MOUSEMOVE => rec.on_mouse_move(x, y, host, &settings),
+            WM_MOUSEMOVE => rec.on_mouse_move_at(x, y, event_ms, host, &settings),
             WM_LBUTTONDOWN => {
-                rec.on_mouse_button(x, y, MouseEventCodes::LeftButtonDown, host, &settings)
+                rec.on_mouse_button_at(x, y, MouseEventCodes::LeftButtonDown, event_ms, host, &settings)
             }
             WM_LBUTTONUP => {
-                rec.on_mouse_button(x, y, MouseEventCodes::LeftButtonUp, host, &settings)
+                rec.on_mouse_button_at(x, y, MouseEventCodes::LeftButtonUp, event_ms, host, &settings)
             }
             WM_RBUTTONDOWN => {
-                rec.on_mouse_button(x, y, MouseEventCodes::RightButtonDown, host, &settings)
+                rec.on_mouse_button_at(x, y, MouseEventCodes::RightButtonDown, event_ms, host, &settings)
             }
             WM_RBUTTONUP => {
-                rec.on_mouse_button(x, y, MouseEventCodes::RightButtonUp, host, &settings)
+                rec.on_mouse_button_at(x, y, MouseEventCodes::RightButtonUp, event_ms, host, &settings)
             }
             WM_MBUTTONDOWN => {
-                rec.on_mouse_button(x, y, MouseEventCodes::MiddleButtonDown, host, &settings)
+                rec.on_mouse_button_at(x, y, MouseEventCodes::MiddleButtonDown, event_ms, host, &settings)
             }
             WM_MBUTTONUP => {
-                rec.on_mouse_button(x, y, MouseEventCodes::MiddleButtonUp, host, &settings)
+                rec.on_mouse_button_at(x, y, MouseEventCodes::MiddleButtonUp, event_ms, host, &settings)
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 // Signed high word of mouseData — `(short)(mouseData >> 16)`.
                 // C# records the command even when the delta is zero.
                 let raw = (mouse_data >> 16) as u16 as i16 as i32;
-                rec.on_mouse_wheel(
+                rec.on_mouse_wheel_at(
                     x,
                     y,
                     WheelScroll {
@@ -228,6 +246,7 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput) {
                         units_per_notch: WINDOWS_WHEEL_DELTA,
                         use_current_position: false,
                     },
+                    event_ms,
                     host,
                     &settings,
                 );
@@ -236,7 +255,7 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput) {
             // `(MouseEventCodes)mouseEventCode` preserves unknown ids
             // (XBUTTON 523-525, etc.) with WheelDelta = 0.
             other => {
-                rec.on_mouse_button(x, y, MouseEventCodes::Other(other as i32), host, &settings)
+                rec.on_mouse_button_at(x, y, MouseEventCodes::Other(other as i32), event_ms, host, &settings)
             }
         },
     }
