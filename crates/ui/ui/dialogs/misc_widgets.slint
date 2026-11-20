@@ -418,7 +418,9 @@ export component WinTrackBar inherits Rectangle {
     opacity: root.enabled ? 1.0 : 0.5;
 
     // WinForms keyboard focus: TrackBar is a tab stop; arrow keys move the
-    // thumb by SmallChange (1) — Space does nothing on a TrackBar.
+    // thumb by SmallChange (1), PageUp/PageDown by LargeChange (5 — the
+    // C# trackBar1 never sets LargeChange, so the WinForms default 5
+    // applies) and Home/End jump to Minimum/Maximum. Space does nothing.
     kb-scope := FocusScope {
         width: 100%;
         height: 100%;
@@ -431,6 +433,22 @@ export component WinTrackBar inherits Rectangle {
             }
             if (event.text == Key.RightArrow || event.text == Key.UpArrow) {
                 root.value = Math.min(root.maximum, root.value + 1);
+                return accept;
+            }
+            if (event.text == Key.PageUp) {
+                root.value = Math.min(root.maximum, root.value + 5);
+                return accept;
+            }
+            if (event.text == Key.PageDown) {
+                root.value = Math.max(root.minimum, root.value - 5);
+                return accept;
+            }
+            if (event.text == Key.Home) {
+                root.value = root.minimum;
+                return accept;
+            }
+            if (event.text == Key.End) {
+                root.value = root.maximum;
                 return accept;
             }
             reject

@@ -85,11 +85,11 @@ pub trait PlatformHost: Send + Sync {
     fn clipboard_restore_formats(&self, _snapshot: Box<dyn Any + Send>) {}
 
     // ---- screen ----
-    /// Absolute right/bottom clamp bound for the union of all active
-    /// displays (equal to width/height when the union origin is 0,0 —
-    /// the common case). Engine clamps (`FIND PIXEL`/`IF PIXEL`
-    /// full-screen defaults) consume this; UI placement code that needs
-    /// C# `Screen.PrimaryScreen.Bounds` semantics must use
+    /// Absolute right/bottom clamp bound. On Windows this is the PRIMARY
+    /// display size (`Screen.PrimaryScreen.Bounds` compatibility); on macOS the
+    /// monitor-union edge (documented C6/AE2 improvement). Engine clamps
+    /// (`FIND PIXEL`/`IF PIXEL` full-screen defaults) consume this; UI
+    /// placement code that needs primary-display semantics must use
     /// [`primary_screen_width`](Self::primary_screen_width) instead.
     fn screen_width(&self) -> i32 {
         0

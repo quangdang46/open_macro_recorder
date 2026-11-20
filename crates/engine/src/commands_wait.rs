@@ -240,14 +240,19 @@ impl MacroCommand for WaitForUserCommand {
             }));
         } else {
             // Original skips the wait entirely when the hotkey can't register.
+            // `key <= 0` can never register (C# `Hotkey.Empty`/`Register`
+            // throws → `GetCanRegister` false; Windows `RegisterHotKey`
+            // fails) — macOS `try_register_hotkey` would otherwise accept
+            // the dead chord and wait forever.
             let flag = return_flow.clone();
-            let ok = ctx.host.try_register_hotkey(
-                self.key,
-                self.modifiers,
-                Box::new(move || {
-                    flag.store(true, Ordering::SeqCst);
-                }),
-            );
+            let ok = self.key > 0
+                && ctx.host.try_register_hotkey(
+                    self.key,
+                    self.modifiers,
+                    Box::new(move || {
+                        flag.store(true, Ordering::SeqCst);
+                    }),
+                );
             if !ok {
                 // C# sets `_returnFlow = true` and FALLS THROUGH to the
                 // unregister + PauseExecution(100) + ResumePlayWaitForUser
@@ -566,7 +571,7 @@ impl MacroCommand for WaitForProcessCommand {
     }
 }
 
-/// Port of `WaitForCursorCommand` — non-editable marker, Gray row.
+/// Port of `WaitForCursorCommand` — non-editable marker, Red row.
 #[derive(Default)]
 pub struct WaitForCursorCommand;
 

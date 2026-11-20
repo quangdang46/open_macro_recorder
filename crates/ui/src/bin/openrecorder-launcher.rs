@@ -672,8 +672,13 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 if st.dialog_open {
                     return;
                 }
-                if let Some(&idx) = st.view_order.get(row.max(0) as usize) {
-                    st.runtime.set_enabled(idx, enabled);
+                // Negative row ids are ignored — `max(0)` would silently
+                // toggle row 0 instead.
+                let Some(row) = usize::try_from(row).ok() else {
+                    return;
+                };
+                if let Some(&idx) = st.view_order.get(row) {
+                    toggle_row_enabled(&mut st, idx, enabled);
                     // C# lstHotKeys_ItemChecked repaints the row via
                     // FormatListItem — refresh so the tick/enabled state
                     // shows without waiting for an unrelated refresh.
@@ -1127,7 +1132,11 @@ fn selection_changed(
     shift: bool,
 ) {
     let mut st = state.borrow_mut();
-    let Some(&idx) = st.view_order.get(row.max(0) as usize) else {
+    // Negative row ids are ignored — `max(0)` would silently select row 0.
+    let Ok(row) = usize::try_from(row) else {
+        return;
+    };
+    let Some(&idx) = st.view_order.get(row) else {
         return;
     };
     if shift {
@@ -1138,7 +1147,7 @@ fn selection_changed(
             let anchor_pos = st.view_order.iter().position(|&e| e == anchor);
             match anchor_pos {
                 Some(ap) => {
-                    let clicked_pos = row.max(0) as usize;
+                    let clicked_pos = row;
                     let (lo, hi) = if ap <= clicked_pos {
                         (ap, clicked_pos)
                     } else {
@@ -1243,14 +1252,20 @@ fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
         pos.and_then(|p| st.view_order.get(p).copied())
     };
     let Some(idx) = idx else { return };
-    let enabled = state
-        .borrow()
-        .runtime
-        .entries()
-        .get(idx)
-        .map(|e| e.enabled)
-        .unwrap_or(true);
-    state.borrow().runtime.set_enabled(idx, !enabled);
+    // Read the enabled state from whichever table owns the row id —
+    // live rows index the store, ghost rows index `ghosts` (the old
+    // `entries().get(ghost_id)` always missed and read `true`).
+    let enabled = {
+        let st = state.borrow();
+        let entries = st.runtime.entries();
+        row_entry(&entries, &st.ghosts, idx)
+            .map(|e| e.enabled)
+            .unwrap_or(true)
+    };
+    {
+        let mut st = state.borrow_mut();
+        toggle_row_enabled(&mut st, idx, !enabled);
+    }
     state.borrow_mut().refresh_rows(window);
 }
 
@@ -1322,6 +1337,27 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
     true
 }
 
+/// `lstHotKeys_ItemChecked` -> `MacroHotkey.IsEnabled` for row id `idx`
+/// — a live store index or a ghost row id. Ghost rows flip BOTH the
+/// bin-side snapshot (display) and the runtime ghost (OS chord +
+/// dispatch), like C#'s `IsEnabled` setter on the orphaned
+/// `MacroHotkey`. Before this, `set_enabled(ghost_id)` missed the
+/// store lookup and the checkbox silently reverted.
+fn toggle_row_enabled(st: &mut LauncherState, idx: usize, enabled: bool) {
+    if is_ghost_row(idx) {
+        let slot = idx - GHOST_ROW_ID_BASE;
+        if let Some(snap) = st.ghosts.get(slot).cloned() {
+            st.runtime
+                .set_ghost_enabled(snap.vk, snap.modifier, enabled);
+            if let Some(g) = st.ghosts.get_mut(slot) {
+                g.enabled = enabled;
+            }
+        }
+    } else {
+        st.runtime.set_enabled(idx, enabled);
+    }
+}
+
 /// `btnDelete_Click`: one "Are you sure?" confirm for the whole
 /// selection, then `HotkeyCollection.RemoveAt(val.Index)` per selected
 /// `ListViewItem` iterated BACKWARDS. `val.Index` is the position in
@@ -1383,6 +1419,13 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
         // Snapshot the doomed store entry BEFORE removal — it is the
         // `Tag` of whichever ListViewItem survives as a ghost row.
         let deleted = runtime.entries().get(pos).cloned();
+        let Some(deleted) = deleted else {
+            // `RemoveAt(pos)` out of range — C# throws; the port keeps
+            // its graceful no-op, but must skip BEFORE
+            // `apply_delete_remap` mutates the view (previously the
+            // view shifted while the store didn't -> desync).
+            continue;
+        };
         let after = store_len.saturating_sub(1);
         // View-side remap runs FIRST: it decides whether a ghost row is
         // created and returns its id, which the runtime needs for the
@@ -1395,7 +1438,7 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
             anchor,
             pos,
             after,
-            deleted.as_ref(),
+            Some(&deleted),
         );
         runtime.remove_entry_remap(pos, ghost_row);
         store_len = after;
@@ -1588,12 +1631,25 @@ fn open_edit_dialog(
                 // has no store slot, so commit onto the snapshot like
                 // C#'s `EditedMacroHotkey` field writes + `FormatListItem`.
                 let committed = match ghost_slot {
-                    Some(slot) => state
-                        .borrow_mut()
-                        .ghosts
-                        .get_mut(slot)
-                        .map(|entry| draft.commit(entry))
-                        .unwrap_or(Ok(())),
+                    Some(slot) => {
+                        // `MacroHotkey.KeyCode`/`Modifiers` setters call
+                        // `Hotkey.Reregister` — capture the pre-commit
+                        // chord so the runtime ghost drops the old OS
+                        // registration and arms the new one (updating
+                        // only the snapshot would leave dispatch stale).
+                        let old = state.borrow().ghosts.get(slot).cloned();
+                        let mut st = state.borrow_mut();
+                        let res = match st.ghosts.get_mut(slot) {
+                            Some(entry) => draft.commit(entry),
+                            None => Ok(()),
+                        };
+                        if res.is_ok() {
+                            if let (Some(old), Some(entry)) = (old, st.ghosts.get(slot)) {
+                                runtime.ghost_update(old.vk, old.modifier, entry);
+                            }
+                        }
+                        res
+                    }
                     None => commit_edit(&runtime, index, &draft),
                 };
                 match committed {
@@ -1625,8 +1681,15 @@ fn open_edit_dialog(
                         // ghost row the mutation sticks on the snapshot.
                         match ghost_slot {
                             Some(slot) => {
-                                if let Some(entry) = state.borrow_mut().ghosts.get_mut(slot) {
+                                // The failed-OK field writes fire the
+                                // same `Hotkey.Reregister` setters —
+                                // rebind the runtime ghost too, not
+                                // just the display snapshot.
+                                let mut st = state.borrow_mut();
+                                if let Some(entry) = st.ghosts.get_mut(slot) {
+                                    let old = entry.clone();
                                     draft.apply_unchecked(entry);
+                                    runtime.ghost_update(old.vk, old.modifier, entry);
                                 }
                             }
                             None => {

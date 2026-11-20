@@ -345,7 +345,7 @@ pub fn send_request(addr: SocketAddr, request: &ShowMeRequest) -> io::Result<()>
     // A foreign service on the collided port gets an empty connection
     // and no `ShowMeRequest` bytes. `read_exact` alone would loop per
     // read under the per-read IO_TIMEOUT, so a dribbling peer could
-    // stretch the 29-byte greeting to ~2xIO_TIMEOUT — enforce the same
+    // stretch the 31-byte greeting to ~2xIO_TIMEOUT — enforce the same
     // total deadline the server's request read uses.
     let deadline = Instant::now() + TOTAL_IO_TIMEOUT;
     let mut greeting = vec![0u8; INSTANCE_GREETING.len()];
@@ -905,7 +905,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            // One byte every 50ms — 29 bytes ≈ 1.5s total, far above a
+            // One byte every 50ms — 31 bytes ≈ 1.6s total, far above a
             // single read's patience but under the total deadline.
             for b in INSTANCE_GREETING {
                 stream.write_all(&[*b]).unwrap();

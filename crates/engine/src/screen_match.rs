@@ -324,7 +324,14 @@ pub fn image_search_region(
         // C# `if (!fg.HasValue) return null` — no foreground window means
         // the command no-ops before any capture.
         let r = host.get_foreground_window_rect()?;
-        Rect::new(r.left, r.top, r.right + 1, r.bottom + 1)
+        // wrapping like the C# unchecked `+1` — a host returning i32::MAX
+        // edges wraps identically instead of debug-panicking.
+        Rect::new(
+            r.left,
+            r.top,
+            r.right.wrapping_add(1),
+            r.bottom.wrapping_add(1),
+        )
     } else {
         search_region.unwrap_or_else(|| Rect::new(0, 0, host.screen_width(), host.screen_height()))
     };
@@ -343,9 +350,18 @@ pub fn image_search_region(
 /// offset, i.e. C# `found.X + found.Width / 2 + region.Left` (and same for Y).
 /// `found` is in capture/haystack coordinates.
 pub fn match_center_screen_pos(found: Rect, region: Rect) -> (i32, i32) {
+    // wrapping like the C# unchecked int math — `region` is unclamped
+    // for IF IMAGE, so crafted .mcr edges can overflow i32 (debug panic
+    // vs C# wrap; release already wraps).
     (
-        found.left + found.width() / 2 + region.left,
-        found.top + found.height() / 2 + region.top,
+        found
+            .left
+            .wrapping_add(found.width() / 2)
+            .wrapping_add(region.left),
+        found
+            .top
+            .wrapping_add(found.height() / 2)
+            .wrapping_add(region.top),
     )
 }
 

@@ -442,14 +442,15 @@ pub(crate) fn show_centered<T: ComponentHandle + 'static>(
 
 /// `Sizable` variant of [`show_centered`] — `EditCSharpForm`
 /// (`FormBorderStyle.Sizable` = 4): resizable, standard 32px caption,
-/// min/max/close buttons, `ShowIcon=false`, resize floor from
+/// max/close buttons only (`MinimizeBox=false` + `ShowInTaskbar=false`
+/// inherited from `BaseEditForm`), `ShowIcon=false`, resize floor from
 /// `MinimumSize = 769x607` (outer). The only caller.
 pub(crate) fn show_centered_resizable<T: ComponentHandle + 'static>(
     form: &T,
 ) -> Result<(), slint::PlatformError> {
     form.show()?;
     center_dialog(form);
-    crate::strips::install_dialog_chrome(form);
+    crate::strips::install_csharp_editor_dialog_chrome(form);
     Ok(())
 }
 

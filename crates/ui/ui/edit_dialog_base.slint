@@ -117,9 +117,24 @@ export component WinKeyScope inherits FocusScope {
     /// WinForms: Space on a focused Button/CheckBox/RadioButton/LinkLabel
     /// performs the control's click action.
     callback space-pressed();
+    /// WinForms `Button` also activates on Enter (the FOCUSED button, not
+    /// the AcceptButton). Only DlgButton sets this — CheckBox/RadioButton/
+    /// LinkLabel keep the default so Enter still reaches the dialog's
+    /// AcceptButton logic like the original.
+    in property <bool> enter-activates: false;
 
     capture-key-pressed(event) => {
         if (root.enabled && event.text == Key.Space) {
+            root.space-pressed();
+            return accept;
+        }
+        // Bare Enter on a button: WinForms keyData == Keys.Return with no
+        // Keys.Modifiers bits — `meta` is NOT excluded (Win is not a
+        // Keys modifier, so Win+Enter still activates the button), same
+        // reasoning as DialogKeyScope's Escape branch.
+        if (root.enter-activates && root.enabled && event.text == Key.Return
+            && !event.modifiers.control && !event.modifiers.alt
+            && !event.modifiers.shift) {
             root.space-pressed();
             return accept;
         }
@@ -157,6 +172,9 @@ export component DlgButton inherits Rectangle {
         width: 100%;
         height: 100%;
         enabled: root.enabled;
+        // WinForms: Enter activates the FOCUSED Button (its Click), so a
+        // focused Cancel button cancels instead of firing AcceptButton.
+        enter-activates: true;
         space-pressed => { root.clicked(); }
 
         Text {
@@ -938,10 +956,12 @@ export component DialogKeyScope inherits FocusScope {
         }
         // WinForms IsDialogKey only matches bare Enter — Ctrl/Alt/Shift+Enter
         // falls through to KeyDown (e.g. HotkeyControl rejects it as an
-        // invalid chord instead of committing the dialog).
+        // invalid chord instead of committing the dialog). `meta` is NOT
+        // excluded: Win is not a `Keys` modifier, so Win+Enter still hits
+        // keyData == Enter -> AcceptButton (same reasoning as Escape).
         if (event.text == Key.Return && root.enter-commits
             && !event.modifiers.control && !event.modifiers.alt
-            && !event.modifiers.shift && !event.modifiers.meta) {
+            && !event.modifiers.shift) {
             if (root.hotkey-focused) {
                 // Defer to the focused HotkeyControl: capture phase runs
                 // before the control's `key-pressed`, so rejecting here
@@ -963,7 +983,7 @@ export component DialogKeyScope inherits FocusScope {
     key-pressed(event) => {
         if (event.text == Key.Return && root.enter-commits
             && !event.modifiers.control && !event.modifiers.alt
-            && !event.modifiers.shift && !event.modifiers.meta) {
+            && !event.modifiers.shift) {
             root.ok();
             return accept;
         }
@@ -1063,6 +1083,12 @@ export component EditDialogBase inherits DialogWindow {
     // focus belongs to the dialog's `focus-primary()`.
     btn-keys := DialogKeyScope {
         field-focus-claimed: true;
+        // WinForms activates the FOCUSED button on Enter: while OK,
+        // Cancel or Test holds focus, Enter must reach the button's own
+        // handler (WinKeyScope `enter-activates`) instead of committing
+        // ok() — Enter on Cancel cancels, Enter on Test tests.
+        enter-commits: !(btnOk.has-focus || btnCancel.has-focus
+            || btnTest.has-focus);
         ok => { root.ok(); }
         cancel => { root.cancel(); }
 
@@ -1084,7 +1110,12 @@ export component EditDialogBase inherits DialogWindow {
             clicked => { root.cancel(); }
         }
 
-        if root.show-if-chrome : btnTest := DlgButton {
+        // Always instantiated (not `if`) so `btnTest.has-focus` is
+        // reachable for the `enter-commits` binding above; `visible:`
+        // keeps it hidden, unfocusable and unclickable for non-IF
+        // dialogs — Slint skips invisible items in Tab traversal.
+        btnTest := DlgButton {
+            visible: root.show-if-chrome;
             x: 12px;
             y: 340px;
             width: 134px;

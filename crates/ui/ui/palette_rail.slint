@@ -4,7 +4,7 @@
 // ToolStripSeparators, ToolTipText tooltips, Visible = Settings.InsertToolbar).
 // The xplat reference's `_toolPalette` uses `VerticalStackWithOverflow`: rows
 // that fit stay top-aligned and the rest collapse into a "»" overflow
-// dropdown (`PaletteOverflowPopup`). (The reference original used Flow —
+// dropdown (`PaletteOverflowPopup`). (The reference original used Table —
 // a hard clip with no affordance — but the Wine reference is the xplat rewrite.)
 //
 // The entry tree is data-driven: `entries` is fed from
@@ -70,7 +70,7 @@ export component PaletteRail inherits Rectangle {
     // The reference rail uses ToolStripLayoutStyle.VerticalStackWithOverflow:
     // entries that fit stay top-aligned and the rest collapse into a "»"
     // overflow dropdown pinned at the bottom of the visible strip. The
-    // reference original used Flow (hard clip); the Wine reference is the
+    // reference original used Table (hard clip); the Wine reference is the
     // xplat rewrite, so overflow is the compatibility target.
     // `viewport` = entry-column height (rail height minus the 5px top
     // inset). `item-avail` reserves one row for the overflow button when
@@ -96,7 +96,7 @@ export component PaletteRail inherits Rectangle {
     // WinForms' no-selection-on-mouse-open rule.
     callback popup-state-changed();
 
-    // Clipped entry column — the C# Flow-layout ToolStrip shows only
+    // Clipped entry column — the C# Table-layout ToolStrip shows only
     // what fits and clips the rest (no scroll, no overflow chevron).
     // y:5px — the reference's toolStrip2 items are inset ~5px below the
     // strip top (ToolStrip internal top padding / item margin), so the
@@ -110,7 +110,7 @@ export component PaletteRail inherits Rectangle {
         clip: true;
 
         // y:0px required — Slint auto-centers height-set elements lacking
-        // y; the entry column must top-align like the C# Flow ToolStrip,
+        // y; the entry column must top-align like the C# Table ToolStrip,
         // not centre when it underfills the rail.
         vbox := VerticalLayout {
             y: 0px;

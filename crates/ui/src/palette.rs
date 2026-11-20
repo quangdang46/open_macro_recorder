@@ -19,7 +19,7 @@ pub const KIND_SEPARATOR: i32 = 1;
 pub const KIND_SUBMENU: i32 = 2;
 
 // Row heights in px — keep in sync with palette_rail.slint.
-// The C# rail is `LayoutStyle = (ToolStripLayoutStyle)2` = Flow: items
+// The C# rail is `LayoutStyle = (ToolStripLayoutStyle)2` = Table: items
 // that don't fit the strip height are clipped, not scrolled or overflowed.
 // Separators are `ToolStripSeparator.Size = (57, 6)` in toolStrip2.
 // MainForm AutoScaleDimensions 9x20 gives ~0.667 runtime scale, but

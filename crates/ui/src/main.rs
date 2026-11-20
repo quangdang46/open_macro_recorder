@@ -1799,7 +1799,15 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     ui::strips::foreground_window(win.window());
                 }
                 was_recording = recording;
-                state.borrow_mut().set_transport_live(playing || recording);
+                // Key on window visibility, not just engine liveness: C#
+                // hides MainForm for the whole transport (recording,
+                // playback, and the deferred post-playback-finish window
+                // where the strip stays up but the engine already
+                // stopped), so undo/redo must stay unreachable until the
+                // main window is shown again.
+                state
+                    .borrow_mut()
+                    .set_transport_live(playing || recording || !recorder.main_window_visible());
 
                 // Record strip (RecordForm): the pause caption follows
                 // `RecordStripState`. Tooltips are rebuilt every tick while

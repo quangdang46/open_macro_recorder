@@ -371,6 +371,25 @@ fn close_all(s: &mut MenuNavState) {
     s.sub2 = -1;
 }
 
+/// Collapse an open top-level dropdown back to the menu bar. When menu
+/// mode was keyboard-initiated (`menu_kb`) WinForms keeps the title
+/// highlighted and menu mode active; a MOUSE-opened dropdown
+/// (`menu_kb == false` — click/hover opens never enter menu mode)
+/// dismisses entirely instead of leaving phantom menu mode behind.
+fn collapse_drop_to_title(s: &mut MenuNavState) {
+    if s.menu_kb {
+        s.sel_top = s.open_index;
+        s.open_index = -1;
+        s.sel_drop = -1;
+        s.sel_mid = -1;
+        s.sel_leaf = -1;
+        s.sub1 = -1;
+        s.sub2 = -1;
+    } else {
+        close_all(s);
+    }
+}
+
 /// Close the innermost popup only (WinForms Esc inside a submenu).
 fn close_innermost(s: &mut MenuNavState) {
     if s.sub2 >= 0 {
@@ -402,16 +421,10 @@ fn left_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
             open_dropdown(s, ctx, next);
         }
         Level::Drop => {
-            // Parent level = the menu bar: close the dropdown, keep menu
-            // mode with this title highlighted (MainForm behaviour).
-            s.sel_top = s.open_index;
-            s.open_index = -1;
-            s.sel_drop = -1;
-            s.sel_mid = -1;
-            s.sel_leaf = -1;
-            s.sub1 = -1;
-            s.sub2 = -1;
-            s.menu_kb = true;
+            // Parent level = the menu bar: keyboard-opened menus keep
+            // the title highlighted in menu mode; mouse-opened ones
+            // dismiss entirely (WinForms distinguishes the two).
+            collapse_drop_to_title(s);
         }
         Level::Sub1 | Level::Leaf => close_innermost(s),
     }
@@ -588,18 +601,10 @@ pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
                     // WinForms MenuStrip Esc pops ONE level: an open
                     // dropdown (no submenu) returns to the menu bar with
                     // its title still highlighted and menu mode kept —
-                    // same target as Left/Alt on the drop level. Only
-                    // Esc on the title strip exits menu mode entirely.
-                    Level::Drop => {
-                        s.sel_top = s.open_index;
-                        s.open_index = -1;
-                        s.sel_drop = -1;
-                        s.sel_mid = -1;
-                        s.sel_leaf = -1;
-                        s.sub1 = -1;
-                        s.sub2 = -1;
-                        s.menu_kb = true;
-                    }
+                    // but only when menu mode was keyboard-initiated;
+                    // a mouse-opened dropdown dismisses entirely.
+                    // Only Esc on the title strip exits menu mode.
+                    Level::Drop => collapse_drop_to_title(&mut s),
                     Level::Title => close_all(&mut s),
                     _ => close_innermost(&mut s),
                 }

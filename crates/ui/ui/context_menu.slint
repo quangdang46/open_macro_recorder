@@ -144,6 +144,11 @@ export component ContextMenuLeafPanel inherits Rectangle {
                     width: 24px;
                     height: 24px;
                     source: item.icon;
+                    // WinForms ToolStripMenuItem greys disabled item
+                    // images (GrayText #6d6d6d, same as the label);
+                    // `colorize` draws the source as an alpha mask in
+                    // that colour. Transparent = no colorization.
+                    colorize: item.enabled ? transparent : #6d6d6d;
                 }
                 Text {
                     x: 43px;
@@ -208,6 +213,12 @@ export component ContextMenuSubPanel inherits Rectangle {
     in property <length> vp-w: 100000px;
     in property <length> abs-left: 0px;
 
+    // Fired when a MOUSE gesture (click/hover) changes `open-sub` so
+    // MainWindow can drop the stale keyboard `sel-*` highlights —
+    // same role as MenuStrip's `index-changed`. Keyboard-driven changes
+    // arrive through the two-way binding and do NOT fire this.
+    callback popup-mouse();
+
     private property <length> item-row-h: 30px;
     private property <length> sep-row-h: 6px;
 
@@ -265,6 +276,11 @@ export component ContextMenuSubPanel inherits Rectangle {
                     width: 24px;
                     height: 24px;
                     source: item.icon;
+                    // WinForms ToolStripMenuItem greys disabled item
+                    // images (GrayText #6d6d6d, same as the label);
+                    // `colorize` draws the source as an alpha mask in
+                    // that colour. Transparent = no colorization.
+                    colorize: item.enabled ? transparent : #6d6d6d;
                 }
                 Text {
                     x: 43px;
@@ -309,6 +325,7 @@ export component ContextMenuSubPanel inherits Rectangle {
                     clicked => {
                         if (item.children.length > 0) {
                             root.open-sub = root.open-sub == i ? -1 : i;
+                            root.popup-mouse();
                         } else if (item.action != "") {
                             root.item-activated(item.action);
                         }
@@ -319,6 +336,7 @@ export component ContextMenuSubPanel inherits Rectangle {
                     changed has-hover => {
                         if (ta.has-hover) {
                             root.open-sub = item.children.length > 0 ? i : -1;
+                            root.popup-mouse();
                         }
                     }
                 }
@@ -373,6 +391,11 @@ export component ContextMenuPanel inherits Rectangle {
     // WinForms, where only one popup path stays open.
     changed open-sub => { root.open-sub2 = -1; }
 
+    // Mouse-driven popup changes (this panel's rows AND the nested
+    // `ContextMenuSubPanel`'s leaf popups, forwarded below) — see
+    // `ContextMenuSubPanel.popup-mouse`.
+    callback popup-mouse();
+
     private property <length> item-row-h: 30px;
     private property <length> sep-row-h: 6px;
 
@@ -430,6 +453,11 @@ export component ContextMenuPanel inherits Rectangle {
                     width: 24px;
                     height: 24px;
                     source: item.icon;
+                    // WinForms ToolStripMenuItem greys disabled item
+                    // images (GrayText #6d6d6d, same as the label);
+                    // `colorize` draws the source as an alpha mask in
+                    // that colour. Transparent = no colorization.
+                    colorize: item.enabled ? transparent : #6d6d6d;
                 }
                 Text {
                     x: 43px;
@@ -474,6 +502,7 @@ export component ContextMenuPanel inherits Rectangle {
                     clicked => {
                         if (item.children.length > 0) {
                             root.open-sub = root.open-sub == i ? -1 : i;
+                            root.popup-mouse();
                         } else if (item.action != "") {
                             root.item-activated(item.action);
                         }
@@ -481,6 +510,7 @@ export component ContextMenuPanel inherits Rectangle {
                     changed has-hover => {
                         if (ta.has-hover) {
                             root.open-sub = item.children.length > 0 ? i : -1;
+                            root.popup-mouse();
                         }
                     }
                 }
@@ -505,6 +535,7 @@ export component ContextMenuPanel inherits Rectangle {
                 open-sub <=> root.open-sub2;
                 key-sel: root.sel-sub;
                 sel-leaf: root.sel-leaf;
+                popup-mouse() => { root.popup-mouse(); }
                 item-activated(a) => { root.item-activated(a); }
             }
         }
@@ -534,6 +565,11 @@ export component ContextMenu inherits Rectangle {
     callback item-activated(string);
     // Any press outside the panel (any button) or programmatic close.
     callback dismissed();
+    // A mouse gesture (click/hover) changed a popup index — MainWindow
+    // resets the stale keyboard `sel-*` highlights (MenuStrip's
+    // `index-changed` pattern). Keyboard-driven popup changes arrive via
+    // the `open-sub*` bindings and do not fire this.
+    callback popup-mouse();
 
     // ContextMenuStrip flips the menu to the other side of the cursor
     // when it would overflow the window, then clamps inside it.
@@ -566,6 +602,7 @@ export component ContextMenu inherits Rectangle {
         key-sel: root.sel-top;
         sel-sub: root.sel-sub;
         sel-leaf: root.sel-leaf;
+        popup-mouse() => { root.popup-mouse(); }
         item-activated(a) => {
             root.item-activated(a);
             root.dismissed();

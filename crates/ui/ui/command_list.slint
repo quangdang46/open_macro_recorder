@@ -10,7 +10,8 @@
 //   * 21px header row with "Command" + 3 unnamed columns (always visible in
 //     View.Details; reference: border y95, face y96-114, border y115)
 //   * per-row icon (16x16), name in `color`, detail columns in
-//     `detail-color` (black for red rows — see command_list.rs)
+//     `detail-color` (same color as `color` — WinForms subitems inherit
+//     the item ForeColor; see command_list.rs)
 //   * `indent` * 16px left offset on column 0 only — C#
 //     `ListViewItem.IndentCount` units are small-image widths and
 //     subitems keep their column positions (indent level comes from

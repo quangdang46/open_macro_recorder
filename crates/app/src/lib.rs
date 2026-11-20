@@ -574,12 +574,47 @@ fn normalized_absolute(path: &Path) -> std::path::PathBuf {
 /// "Same target" check for paths where either side may not exist yet:
 /// canonicalize when BOTH resolve (symlink-aware), otherwise compare
 /// cwd-absolute normalized spellings so `./`, `..` and subdirectory
-/// detours can't slip past a lexical `==` compare.
+/// detours can't slip past a lexical `==` compare. For the mixed case
+/// (one side missing) the deepest EXISTING ancestor is canonicalized
+/// first so a symlinked parent directory can't hide an overwrite of the
+/// real target.
 pub fn paths_same(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(x), Ok(y)) => x == y,
-        _ => normalized_absolute(a) == normalized_absolute(b),
+        _ => normalized_symlink_aware(a) == normalized_symlink_aware(b),
     }
+}
+
+/// Like [`normalized_absolute`] but resolves symlinks in the deepest
+/// existing ancestor: `linkdir/x` where `linkdir` is a symlink compares
+/// equal to the real directory's `x`.
+fn normalized_symlink_aware(path: &Path) -> std::path::PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    // Walk up to the deepest ancestor that exists and canonicalize it.
+    let mut ancestor = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if ancestor.exists() {
+            break;
+        }
+        match ancestor.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                match ancestor.parent() {
+                    Some(p) => ancestor = p,
+                    None => break,
+                }
+            }
+            None => break,
+        }
+    }
+    let mut base = ancestor
+        .canonicalize()
+        .unwrap_or_else(|_| ancestor.to_path_buf());
+    for comp in tail.iter().rev() {
+        base.push(comp);
+    }
+    normalized_absolute(&base)
 }
 
 /// Guard for CLI use: reject obviously wrong invocations early.

@@ -1308,12 +1308,10 @@ impl TypeEnvirDraft {
 // Each returns `Ok(Some(form))` with the shown component handle once the
 // window is up, `Ok(None)` when the command isn't the matching editable
 // type (the C# `ShowDialog` never opens — the shell treats it as
-// Cancelled). The handle is returned rather than closed over an
-// `on_closed` callback because the `.slint` files do not yet forward the
-// `EditDialogBase` `ok`/`cancel`/`test`/`help` callbacks (see the module
-// internal notes) — the shell attaches `on_ok_pressed`/`on_cancel_pressed`/
-// `on_test_pressed`/`on_help_pressed` itself once the forwarders land,
-// reusing the `*Draft::from_form`/`apply`/`commit`/`test_*` helpers here.
+// Cancelled). The handle is returned so the shell can attach
+// `on_ok_pressed`/`on_cancel_pressed`/`on_test_pressed`/`on_help_pressed`
+// via `attach_ok_cancel`, reusing the `*Draft::from_form`/`apply`/`commit`/
+// `test_*` helpers here.
 //
 // What IS wired now: every dialog-specific callback the `.slint` files
 // actually declare — `browse-*` file pickers, `refresh-list` window/

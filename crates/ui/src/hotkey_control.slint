@@ -199,15 +199,18 @@ export component HotkeyControl inherits TextInput {
         root.chord-changed(root.vk-code, root.modifier-flags);
         if (vk == 13
             && !event.modifiers.control && !event.modifiers.alt
-            && !event.modifiers.shift && !event.modifiers.meta) {
+            && !event.modifiers.shift) {
             // Bare Enter: the chord is stored (C# HotkeyControl_KeyDown
             // runs before ProcessDialogKey), but the key is left
             // unhandled so the dialog's AcceptButton logic still fires —
             // the port's DialogKeyScope rejects Enter in its capture
             // phase while `hotkey-focused` is set, and this reject lets
             // the event bubble back up to its `key-pressed`, which calls
-            // ok() with the chord already committed. Modified Enter is
-            // not a WinForms dialog key, so it stays swallowed here.
+            // ok() with the chord already committed. `meta` is NOT
+            // excluded: Win is not a `Keys` modifier, so Win+Enter still
+            // hits keyData == Enter -> AcceptButton (same reasoning as
+            // the Escape branch). Modified Enter (Ctrl/Alt/Shift) is not
+            // a WinForms dialog key, so it stays swallowed here.
             return reject;
         }
         return accept;

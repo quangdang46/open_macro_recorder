@@ -990,11 +990,12 @@ fn worker_main_inner(this: Arc<Shared>) {
                 }
             }
 
-            // DIVERGENCE (documented): the C# `PlaybackForm.ProcessCommand`
-            // has NO try/catch — a command exception is an unhandled
-            // worker-thread exception that terminates the process. Rust
-            // catches panics/errors, shows the message and CONTINUES with
-            // the next command — strictly more robust, deliberately kept.
+            // DIVERGENCE (documented): the reference C#
+            // `PlaybackForm.ProcessCommand` has NO try/catch, but the
+            // verified xplat reference wraps ProcessCommand in try/catch,
+            // shows "Error executing command" and CONTINUES. Rust
+            // catches panics/errors and does the same — matching the
+            // reference, strictly more robust than the original.
             // Settings is cloned per command rather than locked for the whole
             // process() call: DELAY/WAIT commands sleep inside process() and
             // holding the mutex would stall pause()/pause_status() on the UI

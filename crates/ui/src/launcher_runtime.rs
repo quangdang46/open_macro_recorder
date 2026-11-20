@@ -542,6 +542,27 @@ impl LauncherRuntime {
         }
     }
 
+    /// Ghost-row checkbox (`lstHotKeys_ItemChecked` on an orphan row)
+    /// — [`Inner::set_ghost_enabled`]. `vk`/`modifier` identify the
+    /// runtime ghost by its chord; the caller passes its ghost-row
+    /// snapshot's fields.
+    pub fn set_ghost_enabled(&self, vk: i32, modifier: i32, enabled: bool) {
+        self.inner.set_ghost_enabled(vk, modifier, enabled);
+    }
+
+    /// Ghost-row hotkey-field commit — [`Inner::ghost_update`], the
+    /// `Hotkey.Reregister` equivalent for orphan entries. `old_vk`/
+    /// `old_modifier` are the ghost's chord BEFORE the edit; `entry`
+    /// is the committed snapshot.
+    pub fn ghost_update(
+        &self,
+        old_vk: i32,
+        old_modifier: i32,
+        entry: &crate::launcher::HotkeyEntry,
+    ) {
+        self.inner.ghost_update(old_vk, old_modifier, entry);
+    }
+
     /// `MainForm_FormClosing` -> `SaveHotkeysToRegistry`.
     pub fn save(&self) -> io::Result<()> {
         self.inner.store_lock().save()
@@ -642,14 +663,29 @@ impl LauncherRuntime {
         // `playing_index` at the end of the last run, so re-arm them or
         // the strip hides mid-run and the row tint/play-count go stale
         // while commands still execute.
+        //
+        // Arm BEFORE `pause_resume` -> `Shared::start`, mirroring
+        // `replay()` which sets `playing` before `engine.start()`: an
+        // instant-finishing worker runs `finish()` ->
+        // `playback_finished` on the worker thread and clears the flags.
+        // Arming after a post-hoc `!is_stopped()` check could interleave
+        // with that finish and leave `playing` true on a stopped engine.
         let was_stopped = self.inner.engine.is_stopped();
-        self.inner.engine.pause_resume();
-        if was_stopped && !self.inner.engine.is_stopped() {
+        if was_stopped {
             self.inner.playing.store(true, Ordering::SeqCst);
             self.inner.playing_index.store(
                 self.inner.last_replay_index.load(Ordering::SeqCst),
                 Ordering::SeqCst,
             );
+        }
+        self.inner.engine.pause_resume();
+        if was_stopped && self.inner.engine.is_stopped() {
+            // `Shared::start` early-returned (empty loaded commands or a
+            // still-live worker veto) — no worker, no `Finished` event.
+            // Undo the pre-arm; `playback_finished` may also have already
+            // cleared the flags, which is the same end state.
+            self.inner.playing.store(false, Ordering::SeqCst);
+            self.inner.playing_index.store(-1, Ordering::SeqCst);
         }
     }
 
@@ -858,6 +894,11 @@ impl Inner {
     /// `Hotkey.Registered` flag is set, or by a ghost (deleted entries
     /// keep their OS registration in C#). `Hotkey.Register` fails with
     /// ERROR_HOTKEY_ALREADY_REGISTERED (1409) in that case.
+    ///
+    /// Ghosts count only while `enabled && registered`: C#'s
+    /// `MacroHotkey.IsEnabled = false` unregisters the orphan's hotkey,
+    /// freeing the chord — mirrored by [`Self::set_ghost_enabled`],
+    /// which drops the OS registration and clears `registered`.
     fn chord_held(&self, vk: i32, mods: i32) -> bool {
         let live = {
             let store = self.store_lock();
@@ -871,7 +912,7 @@ impl Inner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|e| e.vk == vk && (e.modifier & 0x0F) == mods)
+            .any(|e| e.enabled && e.registered && e.vk == vk && (e.modifier & 0x0F) == mods)
     }
 
     /// `Hotkey.Register` for the entry at `index` — skips empty chords,
@@ -955,6 +996,145 @@ impl Inner {
         }
     }
 
+    /// `MacroHotkey.IsEnabled` setter on an orphan (ghost) entry — the
+    /// deleted object's checkbox still flips its `Hotkey`: disabling
+    /// unregisters the still-live OS hotkey (stopping
+    /// `_hotkey_Pressed` -> `Replay`), enabling registers it again
+    /// (`Hotkey.Register` fails silently on 1409 like a taken chord).
+    ///
+    /// `vk`/`mods` identify the runtime ghost by its chord — the bin
+    /// passes its ghost-row snapshot's fields, kept in sync with the
+    /// runtime entry by [`Self::ghost_update`]. A ghost row whose
+    /// deleted entry was never registered has no runtime ghost and is
+    /// a no-op here (nothing was ever armed, like C#).
+    ///
+    /// FIDELITY NOTE: C# hotkeys are per-`MacroHotkey`; ours are
+    /// chord-keyed with ONE OS registration + dispatch callback per
+    /// chord. That is equivalent here because `chord_held` guarantees
+    /// at most one holder per chord — unregistering/registering the
+    /// chord IS the per-entry operation. The residual approximation:
+    /// `enabled` is also honoured inside `hotkey_pressed`/`chord_held`
+    /// as a guard, so a disabled ghost can never replay even if a
+    /// stale callback fires.
+    fn set_ghost_enabled(&self, vk: i32, mods: i32, enabled: bool) {
+        let mods = mods & 0x0F;
+        let was_registered = {
+            let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(e) = ghosts
+                .iter_mut()
+                .find(|e| e.vk == vk && (e.modifier & 0x0F) == mods)
+            else {
+                return;
+            };
+            if e.enabled == enabled {
+                return;
+            }
+            e.enabled = enabled;
+            // The chord is released on disable; on enable `registered`
+            // is re-earned by the `try_register_hotkey` below.
+            std::mem::replace(&mut e.registered, false)
+        };
+        if !enabled {
+            // Only drop the OS registration when no OTHER holder keeps
+            // the chord (defensive — `chord_held` should already
+            // guarantee uniqueness, but a shared chord must not be
+            // killed for the other owner).
+            if was_registered && !self.chord_held(vk, mods) {
+                self.host.unregister_hotkey(vk, HotkeyModifiers(mods));
+            }
+            return;
+        }
+        // `Hotkey.Register`: skip empty chords and chords already held
+        // (1409) — `try_register_hotkey` re-checks at the OS level.
+        if vk == 0 || self.chord_held(vk, mods) {
+            return;
+        }
+        let weak = self.weak();
+        let ok = self.host.try_register_hotkey(
+            vk,
+            HotkeyModifiers(mods),
+            Box::new(move || {
+                if let Some(inner) = weak.upgrade() {
+                    inner.hotkey_pressed(vk, mods);
+                }
+            }),
+        );
+        if ok {
+            if let Some(e) = self
+                .ghosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter_mut()
+                .find(|e| e.vk == vk && (e.modifier & 0x0F) == mods)
+            {
+                e.registered = true;
+            }
+        }
+    }
+
+    /// `MacroHotkey.KeyCode`/`Modifiers` setters -> `Hotkey.Reregister`
+    /// for a ghost (orphan) entry: C# unregisters the old chord and
+    /// registers the new one IMMEDIATELY — the setters fire even on
+    /// `EditHotkeyForm.btnOK_Click`'s failed-OK path, which writes the
+    /// fields before cancelling the close. `old_vk`/`old_mods`
+    /// identify the runtime ghost by its CURRENT chord; `entry` is the
+    /// committed snapshot (path/vk/modifier/enabled — the same object
+    /// the bin's ghost row displays). A ghost row whose deleted entry
+    /// was never registered has no runtime ghost: no OS hotkey exists,
+    /// so this is a no-op (the bin snapshot still updates for display).
+    fn ghost_update(&self, old_vk: i32, old_mods: i32, entry: &crate::launcher::HotkeyEntry) {
+        let old_mods = old_mods & 0x0F;
+        let (pos, was_registered) = {
+            let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pos) = ghosts
+                .iter()
+                .position(|e| e.vk == old_vk && (e.modifier & 0x0F) == old_mods)
+            else {
+                return;
+            };
+            let was_registered = ghosts[pos].registered;
+            let e = &mut ghosts[pos];
+            e.vk = entry.vk;
+            e.modifier = entry.modifier;
+            e.path = entry.path.clone();
+            e.enabled = entry.enabled;
+            e.registered = false;
+            (pos, was_registered)
+        };
+        // `Hotkey.Reregister` order: unregister the old chord first —
+        // including when the chord is unchanged (path-only edit),
+        // which then re-registers below.
+        if was_registered {
+            self.host
+                .unregister_hotkey(old_vk, HotkeyModifiers(old_mods));
+        }
+        let new_mods = entry.modifier & 0x0F;
+        if !entry.enabled || entry.is_empty() || self.chord_held(entry.vk, new_mods) {
+            return;
+        }
+        let weak = self.weak();
+        let (vk, mods) = (entry.vk, new_mods);
+        let ok = self.host.try_register_hotkey(
+            vk,
+            HotkeyModifiers(mods),
+            Box::new(move || {
+                if let Some(inner) = weak.upgrade() {
+                    inner.hotkey_pressed(vk, mods);
+                }
+            }),
+        );
+        if ok {
+            if let Some(e) = self
+                .ghosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(pos)
+            {
+                e.registered = true;
+            }
+        }
+    }
+
     /// `Hotkey.Pressed` -> `MacroHotkey._hotkey_Pressed` -> `Replay`.
     /// C# dispatches by unique hotkey id to the `MacroHotkey` that
     /// actually registered; with chord-keyed dispatch the owner is the
@@ -980,7 +1160,13 @@ impl Inner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find(|e| e.vk == vk && (e.modifier & 0x0F) == mods)
+            .find(|e| {
+                // C# `MacroHotkey.IsEnabled = false` on the orphan
+                // unregisters its hotkey, so `_hotkey_Pressed` ->
+                // `Replay` never fires — a disabled ghost must not
+                // replay even if its chord callback is still live.
+                e.enabled && e.registered && e.vk == vk && (e.modifier & 0x0F) == mods
+            })
             .cloned();
         if let Some(entry) = ghost {
             // No list index — `playing_index` stays -1 like an unknown row.
@@ -1003,6 +1189,21 @@ impl Inner {
         match self.load_collection(&entry.path) {
             Ok(collection) => {
                 self.engine.load_collection(&collection);
+                if collection.commands().is_empty() {
+                    // `Shared::start` early-returns on an empty command
+                    // list and never emits `Finished` — leaving
+                    // `playing` set would wedge the launcher (the strip
+                    // shows forever and the hotkeys stay unregistered,
+                    // since `RegisterAllHotkeys` only runs from
+                    // `playback_finished`). C#'s `PlaybackForm` still
+                    // opens on an empty macro and its `FormClosing`
+                    // re-arms; the recoverable subset is: no playback,
+                    // restore `playing` and re-arm the hotkeys now.
+                    self.playing.store(false, Ordering::SeqCst);
+                    self.playing_index.store(-1, Ordering::SeqCst);
+                    self.register_all();
+                    return false;
+                }
                 self.playing_index.store(index as i64, Ordering::SeqCst);
                 self.last_replay_index.store(index as i64, Ordering::SeqCst);
                 // New `PlaybackForm` in C# — bump BEFORE `engine.start()`
@@ -1622,6 +1823,124 @@ mod tests {
         // A fresh Replay() bumps it again.
         assert!(rt.replay_index(0));
         assert_eq!(rt.playback_run_id(), run1 + 1);
+        wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: an `.mcr` parsing to ZERO commands must not wedge
+    /// the launcher — `Shared::start` early-returns with no `Finished`
+    /// event, so `replay` itself restores `playing` and re-arms the
+    /// hotkeys (the C# `PlaybackForm.FormClosing` recoverable subset).
+    #[test]
+    fn replay_empty_mcr_is_noop_and_rearms_hotkeys() {
+        let dir = std::env::temp_dir().join(format!("launcher-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.mcr");
+        std::fs::write(&real, "DELAY : 200\nKeyboard : A : KeyDown\n").unwrap();
+        let empty = dir.join("empty.mcr");
+        std::fs::write(&empty, "").unwrap();
+
+        let (rt, host) = runtime_with(vec![
+            entry(0x58, 0, &real.to_string_lossy(), true),
+            entry(0x59, 0, &empty.to_string_lossy(), true),
+        ]);
+        rt.register_all();
+        let regs = || host.calls_named("try_register_hotkey").len();
+
+        // Sanity: a real macro plays to Finished (`is_stopped` -> true).
+        assert!(rt.replay_index(0));
+        wait_until_stopped(&rt);
+        assert!(!rt.is_playing());
+
+        // Empty .mcr: no wedge — `playing` restored and the hotkeys
+        // re-armed (`RegisterAllHotkeys` ran: a fresh try_register).
+        let before = regs();
+        assert!(!rt.replay_index(1));
+        assert!(!rt.is_playing());
+        assert_eq!(rt.playing_index(), None);
+        assert!(regs() > before);
+        assert!(host.press_registered_hotkey(0x59));
+        // Pressing replays the empty macro — still a no-op, no wedge.
+        assert!(!rt.is_playing());
+
+        // Play-again on the stopped engine now targets the EMPTY loaded
+        // collection: `Shared::start` early-returns, so the pre-armed
+        // `playing`/`playing_index` must be undone.
+        rt.play_pause_toggle();
+        assert!(!rt.is_playing());
+        assert_eq!(rt.playing_index(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ghost-row checkbox: disabling the orphan unregisters its still-
+    /// live OS chord and blocks replay; re-enabling registers it again
+    /// — C# `MacroHotkey.IsEnabled` on the deleted object.
+    #[test]
+    fn ghost_disable_unregisters_and_blocks_replay() {
+        let dir = std::env::temp_dir().join(format!("launcher-gdis-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "DELAY : 300\nKeyboard : A : KeyDown\n").unwrap();
+        let path = mcr.to_string_lossy().to_string();
+
+        let (rt, host) = runtime_with(vec![entry(0x58, 0, &path, true)]);
+        rt.register_all();
+        assert!(rt.remove_entry(0).is_some()); // registered -> runtime ghost
+        assert!(host.calls_named("unregister_hotkey").is_empty());
+
+        rt.set_ghost_enabled(0x58, 0, false);
+        assert_eq!(host.calls_named("unregister_hotkey").len(), 1);
+        // The chord is gone from the backend — nothing can fire it.
+        assert!(!host.press_registered_hotkey(0x58));
+        assert!(!rt.is_playing());
+
+        // The freed chord can be taken by a live entry (C# compatibility: the
+        // disabled orphan's hotkey no longer squats it).
+        rt.add_entry(entry(0x58, 0, &path, true));
+        assert!(host.press_registered_hotkey(0x58));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+
+        // Re-enabling the ghost while the chord is taken fails silently
+        // like C#'s 1409 — and the live entry keeps dispatching.
+        rt.set_ghost_enabled(0x58, 0, true);
+        assert!(host.press_registered_hotkey(0x58));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ghost-row hotkey edit: `MacroHotkey.KeyCode`/`Modifiers`
+    /// setters -> `Hotkey.Reregister` — the old chord is dropped and
+    /// the new one armed, so dispatch/`chord_held` stay consistent.
+    #[test]
+    fn ghost_rebind_unregisters_old_and_registers_new_chord() {
+        let dir = std::env::temp_dir().join(format!("launcher-greb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "DELAY : 300\nKeyboard : A : KeyDown\n").unwrap();
+        let path = mcr.to_string_lossy().to_string();
+
+        let (rt, host) = runtime_with(vec![entry(0x58, 0, &path, true)]);
+        rt.register_all();
+        assert!(rt.remove_entry(0).is_some());
+
+        // Commit a new hotkey on the ghost (vk 0x58 -> 0x59).
+        let new_snapshot = entry(0x59, 0, &path, true);
+        rt.ghost_update(0x58, 0, &new_snapshot);
+
+        // Old chord dead, new chord armed and replaying the ghost's
+        // stored path (playing_index stays -1 like any ghost replay).
+        assert!(!host.press_registered_hotkey(0x58));
+        assert!(host.press_registered_hotkey(0x59));
+        assert!(rt.is_playing());
+        wait_until_stopped(&rt);
+
+        // Path-only edit re-registers the SAME chord (Reregister
+        // unregisters first, then registers) — still one live chord.
+        rt.ghost_update(0x59, 0, &entry(0x59, 0, &path, true));
+        assert!(host.press_registered_hotkey(0x59));
+        assert!(rt.is_playing());
         wait_until_stopped(&rt);
         let _ = std::fs::remove_dir_all(&dir);
     }

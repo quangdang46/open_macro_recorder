@@ -249,15 +249,54 @@ pub fn color_picker_confirm(
 pub fn overlay_set_screen(form: &ImageOverlayForm, host: &dyn PlatformHost) {
     // C# maximizes on the PRIMARY display (`Screen.PrimaryScreen`),
     // not the all-monitor union.
-    form.set_screen_width(host.primary_screen_width() as f32);
-    form.set_screen_height(host.primary_screen_height() as f32);
+    let sf = form.window().scale_factor();
+    form.set_screen_width(overlay_screen_logical(host.primary_screen_width(), sf));
+    form.set_screen_height(overlay_screen_logical(host.primary_screen_height(), sf));
+}
+
+/// Host screen px -> Slint logical units for window sizing. On Windows
+/// the process is `PER_MONITOR_AWARE_V2`, so `GetSystemMetrics` returns
+/// PHYSICAL px while Slint lengths are logical — divide by the window
+/// scale factor or the overlay renders `scale`× oversized at >100% DPI.
+/// On macOS host metrics are already points == logical units.
+#[cfg(windows)]
+fn overlay_screen_logical(px: i32, scale_factor: f32) -> f32 {
+    px as f32 / scale_factor.max(f32::EPSILON)
+}
+
+/// See the Windows variant — non-Windows host metrics are already
+/// logical units.
+#[cfg(not(windows))]
+fn overlay_screen_logical(px: i32, _scale_factor: f32) -> f32 {
+    px as f32
+}
+
+/// Slint logical drag coords -> engine screen px. Windows engine
+/// coordinates are physical px, so logical units must be scaled back
+/// up; macOS engine coordinates are points == logical units.
+#[cfg(windows)]
+fn overlay_logical_to_engine(v: f32, scale_factor: f32) -> i32 {
+    (v * scale_factor) as i32
+}
+
+/// See the Windows variant.
+#[cfg(not(windows))]
+fn overlay_logical_to_engine(v: f32, _scale_factor: f32) -> i32 {
+    v as i32
 }
 
 /// `region-selected(x, y, w, h)` floats (window px == screen px, overlay
 /// anchored at the origin) -> engine `Rect` edges. The .slint already
 /// normalizes drag direction with min/abs like the C# MouseMove logic.
-pub fn overlay_rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
-    Rect::new(x as i32, y as i32, (x + w) as i32, (y + h) as i32)
+/// `scale_factor` is the overlay window's DPI scale (see
+/// [`overlay_screen_logical`]).
+pub fn overlay_rect(x: f32, y: f32, w: f32, h: f32, scale_factor: f32) -> Rect {
+    Rect::new(
+        overlay_logical_to_engine(x, scale_factor),
+        overlay_logical_to_engine(y, scale_factor),
+        overlay_logical_to_engine(x + w, scale_factor),
+        overlay_logical_to_engine(y + h, scale_factor),
+    )
 }
 
 /// `SelectorUtils.CaptureImage`: overlay rect -> cursor-parked capture ->
@@ -1682,7 +1721,13 @@ fn open_region_overlay(
         let set_dialog_hidden = set_dialog_hidden.clone();
         overlay.on_region_selected(move |x, y, w, h| {
             crate::dialog_shell::guard_dialog_action(|| {
-                let rect = overlay_rect(x, y, w, h);
+                // Read the scale factor while the window is still up —
+                // logical drag coords must map back to engine px.
+                let sf = weak
+                    .upgrade()
+                    .map(|f| f.window().scale_factor())
+                    .unwrap_or(1.0);
+                let rect = overlay_rect(x, y, w, h, sf);
                 // C# `MouseUp` -> `Close()`: the overlay is gone BEFORE
                 // `ShowDialog` returns and the capture runs — hide first so
                 // the screenshot can't see it, then defer the capture tail.
@@ -1741,6 +1786,10 @@ fn open_region_overlay(
         }
         return Err(e);
     }
+    // Re-apply the screen size now that the window is realized — the
+    // pre-show `scale_factor()` can still be the 1.0 default, which
+    // would mis-size the overlay at >100% DPI on Windows.
+    overlay_set_screen(&overlay, &**host);
     // C# `WindowState=Maximized` — pin the window to the origin so
     // window-relative mouse coords equal screen coords.
     overlay_pin_to_origin(&overlay);
@@ -3066,7 +3115,7 @@ mod tests {
 
     #[test]
     fn overlay_rect_normalizes_edges() {
-        let r = overlay_rect(10.0, 20.0, 30.0, 40.0);
+        let r = overlay_rect(10.0, 20.0, 30.0, 40.0, 1.0);
         assert_eq!(r, Rect::new(10, 20, 40, 60));
     }
 
