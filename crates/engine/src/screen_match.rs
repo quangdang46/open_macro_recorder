@@ -187,13 +187,16 @@ pub fn find_pixel(
 
     let cap = host.capture_screen_rgb24(Rect::new(x0, y0, x1 + 1, y1 + 1))?;
     let (cw, ch, rgb) = (cap.width, cap.height, cap.rgb24);
-    if rgb.len() < (cw * ch * 3) as usize {
+    // i128 math: crafted regions can carry absurd capture dims where the
+    // i32 `cw * ch * 3` would overflow-panic in debug builds (the C#
+    // unchecked int wraps; either way the length check fails safely).
+    if (rgb.len() as i128) < cw as i128 * ch as i128 * 3 {
         return None;
     }
 
     for y in 0..ch {
         for x in 0..cw {
-            let i = ((y * cw + x) * 3) as usize;
+            let i = ((y as i64 * cw as i64 + x as i64) * 3) as usize;
             let c = ((rgb[i] as u32) << 16) | ((rgb[i + 1] as u32) << 8) | rgb[i + 2] as u32;
             if c == color {
                 return Some((x0 + x, y0 + y));
@@ -220,7 +223,11 @@ pub fn search_bitmap(
         return None;
     }
     let (small, big) = (needle.rgb24(), haystack.rgb24());
-    if small.len() < (sw * sh * 3) as usize || big.len() < (bw * bh * 3) as usize {
+    // i128 length checks — same reason as `find_pixel`: unclamped parsed
+    // dims must not overflow-panic before the comparison can fail.
+    if (small.len() as i128) < sw as i128 * sh as i128 * 3
+        || (big.len() as i128) < bw as i128 * bh as i128 * 3
+    {
         return None;
     }
     // C# `1 + similarity` is unchecked int arithmetic — wraps on
@@ -270,10 +277,13 @@ pub fn capture_with_cursor_park(
     let cursor = host.get_cursor_pos();
     let parked = cursor.is_some_and(|(cx, cy)| region.contains(cx, cy));
     if parked {
-        let mut nx = region.left - 100;
+        // wrapping like the C# unchecked int math — an unclamped parsed
+        // region can carry i32::MIN/huge edges that would overflow-panic
+        // in debug builds.
+        let mut nx = region.left.wrapping_sub(100);
         let mut ny = region.top;
         if nx < 0 {
-            nx = region.right + 100;
+            nx = region.right.wrapping_add(100);
         }
         if ny < 0 {
             ny = region.bottom / 2;

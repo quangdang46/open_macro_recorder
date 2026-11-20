@@ -379,7 +379,8 @@ export component PaletteOverflowPopup inherits Rectangle {
     // Rust-computed popup content size (`palette_overflow_height/width`).
     in property <length> popup-height;
     in property <length> popup-width;
-    // body-coord y of the popup's top edge (24 + toolbar + rail.overflow-y).
+    // body-coord y of the popup's top edge (56 + rail.overflow-y —
+    // 32px caption + 24px menu strip; see main_window.slint).
     in property <length> rail-y;
     in property <length> popup-x: 41px;
     // Keyboard highlight (WinForms ToolStripDropDown selection): entry

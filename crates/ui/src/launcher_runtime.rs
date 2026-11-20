@@ -43,7 +43,7 @@
 //! until then the window simply hides and the callbacks are the contract.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use openrecorder_engine::backends;
@@ -62,6 +62,16 @@ use openrecorder_engine::single_instance::{
 use crate::launcher::{rows_from_entries, LauncherStore};
 use crate::record_play::UiRequest;
 use crate::LauncherRow;
+
+/// Row-id space shared with the launcher bin (`openrecorder-launcher.rs`).
+/// Live list rows use the store entry index; GHOST rows — the sorted-
+/// delete orphans whose `ListViewItem.Tag` `MacroHotkey` was removed from
+/// `HotkeyCollection` but whose item stays visible/replayable until
+/// restart (C# `Items.Remove(val)` only drops the clicked item) — use
+/// ids at or above this base into the bin's ghost snapshot table.
+/// `playing_index`/`last_replay_index` store these ids as `i64` so a
+/// ghost row can carry the play-again tint like a live row.
+pub const GHOST_ROW_ID_BASE: usize = usize::MAX / 4;
 
 /// `on_fatal` sink — C# `Program.Main`'s `ExceptionForm` path.
 type FatalCallback = dyn Fn(String) + Send + Sync;
@@ -82,14 +92,22 @@ struct Inner {
     /// keep an explicit re-entrancy guard (documented divergence: C#'s
     /// second `Replay` would open a second `PlaybackForm`).
     playing: AtomicBool,
-    /// Entry index currently playing (-1 = none) — UI status tint.
-    playing_index: AtomicI32,
-    /// Index of the last `replay()` — `playback_finished` clears
+    /// Row id currently playing (-1 = none) — UI status tint. Holds a
+    /// store index for live rows or a [`GHOST_ROW_ID_BASE`] id for a
+    /// ghost row (see that const); `i64` because ghost ids exceed `i32`.
+    playing_index: AtomicI64,
+    /// Row id of the last `replay()` — `playback_finished` clears
     /// `playing_index`, but the strip's Play-again (`pause_resume` on a
     /// stopped engine -> `StartPlayback`) restarts the SAME loaded macro
     /// and needs the row tint back (C# keeps one PlaybackForm whose
     /// Play-again never loses the entry association).
-    last_replay_index: AtomicI32,
+    last_replay_index: AtomicI64,
+    /// Monotonic id of the current/last `Replay()` run — incremented
+    /// once per fresh `MacroHotkey.Replay` (a NEW `PlaybackForm` in C#),
+    /// NOT on Play-again restarts (`StartPlayback` on the same form).
+    /// The strip glue keys `NotifyStarted` off this so a restarted run
+    /// keeps the stale `lblPlayCount`/`tbtnPlayPause` text like C#.
+    playback_run: AtomicU64,
     /// Weak self-ref for hotkey/Finished callbacks (installed post-`Arc`).
     me: Mutex<Weak<Inner>>,
     /// Fatal-error sink — C# `Program.Main`'s catch shows `ExceptionForm`
@@ -346,8 +364,9 @@ impl LauncherRuntime {
             host,
             engine,
             playing: AtomicBool::new(false),
-            playing_index: AtomicI32::new(-1),
-            last_replay_index: AtomicI32::new(-1),
+            playing_index: AtomicI64::new(-1),
+            last_replay_index: AtomicI64::new(-1),
+            playback_run: AtomicU64::new(0),
             me: Mutex::new(Weak::new()),
             on_fatal: Mutex::new(None),
             on_show: Mutex::new(None),
@@ -416,7 +435,24 @@ impl LauncherRuntime {
     /// `HotkeyCollection.RemoveAt` does NOT unregister the OS hotkey:
     /// the removed `MacroHotkey` stays live (and keeps replaying) until
     /// process exit, so a registered entry moves to the ghost list.
+    /// Playing/last-replay row ids shift down with the store compaction
+    /// ([`Self::remove_entry_remap`] with no ghost row).
     pub fn remove_entry(&self, index: usize) -> Option<crate::launcher::HotkeyEntry> {
+        self.remove_entry_remap(index, None)
+    }
+
+    /// [`Self::remove_entry`] plus the `playing_index`/`last_replay_index`
+    /// remap for the store compaction. `ghost_row` is the launcher bin's
+    /// ghost-row id ([`GHOST_ROW_ID_BASE`] + snapshot slot) when the
+    /// deleted entry's `ListViewItem` survives as an orphan row — a row
+    /// id pointing at `index` retargets to it so the play tint follows
+    /// the orphan like C#'s `PlaybackForm` keeps running on the removed
+    /// `MacroHotkey`. `None` clears it (the entry is gone).
+    pub fn remove_entry_remap(
+        &self,
+        index: usize,
+        ghost_row: Option<usize>,
+    ) -> Option<crate::launcher::HotkeyEntry> {
         let entry = {
             let mut store = self.inner.store_lock();
             if index >= store.entries.len() {
@@ -431,7 +467,36 @@ impl LauncherRuntime {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(entry.clone());
         }
+        self.remap_playing_indices(index, ghost_row);
         Some(entry)
+    }
+
+    /// Shift `playing_index`/`last_replay_index` after `remove_entry`
+    /// deleted store index `removed`: live row ids above it move down
+    /// one; an id equal to it retargets to `ghost_row` or clears to -1
+    /// (a deleted entry can't be "now playing" — but C# keeps the
+    /// PlaybackForm running on the orphaned object, so the ghost row
+    /// keeps the tint when one exists). Ghost row ids (>=
+    /// [`GHOST_ROW_ID_BASE`]) and negative sentinels are untouched.
+    fn remap_playing_indices(&self, removed: usize, ghost_row: Option<usize>) {
+        for atomic in [&self.inner.playing_index, &self.inner.last_replay_index] {
+            let cur = atomic.load(Ordering::SeqCst);
+            let next = if cur < 0 {
+                cur
+            } else {
+                match usize::try_from(cur) {
+                    // Ghost row id or an unrepresentable value — the
+                    // store compaction can't move it.
+                    Ok(v) if v >= GHOST_ROW_ID_BASE => cur,
+                    Ok(v) if v == removed => ghost_row.map(|g| g as i64).unwrap_or(-1),
+                    Ok(v) if v > removed => cur - 1,
+                    _ => cur,
+                }
+            };
+            if next != cur {
+                atomic.store(next, Ordering::SeqCst);
+            }
+        }
     }
 
     /// `EditHotkeyForm` OK path. C# `OpenForEditing` wraps the whole
@@ -655,9 +720,20 @@ impl LauncherRuntime {
         self.inner.host.primary_screen_width()
     }
 
+    /// Row id (store index or [`GHOST_ROW_ID_BASE`] ghost id) currently
+    /// playing — `None` when nothing plays. Negative sentinels
+    /// (`usize::MAX` replay index, -1) map to `None`.
     pub fn playing_index(&self) -> Option<usize> {
-        let i = self.inner.playing_index.load(Ordering::SeqCst);
-        usize::try_from(i).ok()
+        usize::try_from(self.inner.playing_index.load(Ordering::SeqCst)).ok()
+    }
+
+    /// Monotonic id of the latest `Replay()` run — see the
+    /// `playback_run` field docs. The launcher strip fires
+    /// `PlaybackForm.NotifyStarted` only when this changes, so the
+    /// Play-again restart (`StartPlayback` on the same C# form) keeps
+    /// the stale `lblPlayCount`/`tbtnPlayPause` text.
+    pub fn playback_run_id(&self) -> u64 {
+        self.inner.playback_run.load(Ordering::SeqCst)
     }
 
     // ---------------- tray / show-me callbacks ----------------------------
@@ -927,8 +1003,12 @@ impl Inner {
         match self.load_collection(&entry.path) {
             Ok(collection) => {
                 self.engine.load_collection(&collection);
-                self.playing_index.store(index as i32, Ordering::SeqCst);
-                self.last_replay_index.store(index as i32, Ordering::SeqCst);
+                self.playing_index.store(index as i64, Ordering::SeqCst);
+                self.last_replay_index.store(index as i64, Ordering::SeqCst);
+                // New `PlaybackForm` in C# — bump BEFORE `engine.start()`
+                // so the strip tick can never observe `playing` without
+                // the matching run id.
+                self.playback_run.fetch_add(1, Ordering::SeqCst);
                 self.engine.start();
                 true
             }
@@ -1407,6 +1487,142 @@ mod tests {
         );
         wait_until_stopped(&runtime);
         assert!(!runtime.is_playing());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue-2 regression: `remove_entry` compacts the store, so a
+    /// playing/last-replay row id above the removed index must shift
+    /// down — otherwise the play-again tint marks the wrong row.
+    #[test]
+    fn remove_entry_remaps_playing_and_last_replay_indices() {
+        let dir = std::env::temp_dir().join(format!("launcher-remap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "DELAY : 500\nKeyboard : A : KeyDown\n").unwrap();
+        let path = mcr.to_string_lossy().to_string();
+
+        let (rt, _host) = runtime_with(vec![
+            entry(0x58, 0, &path, true),
+            entry(0x59, 0, &path, true),
+            entry(0x5A, 0, &path, true),
+        ]);
+        // Play entry 2 (top of the list), then delete entry 0 — the
+        // playing row id must shift 2 -> 1, not keep tinting row 2
+        // (which is now a different macro).
+        assert!(rt.replay_index(2));
+        assert_eq!(rt.playing_index(), Some(2));
+        assert!(rt.remove_entry_remap(0, None).is_some());
+        assert_eq!(rt.playing_index(), Some(1));
+        wait_until_stopped(&rt);
+        assert_eq!(rt.playing_index(), None);
+
+        // last_replay_index rides the same remap: play entry 1 (new
+        // index of old entry 2), let it finish, delete entry 0 again
+        // -> last replay becomes 0 and Play-again tints row 0.
+        assert!(rt.replay_index(1));
+        wait_until_stopped(&rt);
+        assert!(rt.remove_entry(0).is_some());
+        assert_eq!(rt.entries().len(), 1);
+        rt.play_pause_toggle(); // stopped engine -> StartPlayback
+        assert!(rt.is_playing());
+        assert_eq!(rt.playing_index(), Some(0));
+        wait_until_stopped(&rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A deleted-while-playing entry with a surviving ghost row keeps
+    /// the tint on the GHOST id (C# PlaybackForm runs on the orphan);
+    /// without a ghost row the id clears.
+    #[test]
+    fn remove_entry_remap_targets_ghost_row_or_clears() {
+        let dir = std::env::temp_dir().join(format!("launcher-gremap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "DELAY : 500\nKeyboard : A : KeyDown\n").unwrap();
+        let path = mcr.to_string_lossy().to_string();
+
+        let ghost_id = GHOST_ROW_ID_BASE;
+        let (rt, _host) = runtime_with(vec![
+            entry(0x58, 0, &path, true),
+            entry(0x59, 0, &path, true),
+        ]);
+        assert!(rt.replay_index(1));
+        assert!(rt.remove_entry_remap(1, Some(ghost_id)).is_some());
+        assert_eq!(rt.playing_index(), Some(ghost_id));
+        wait_until_stopped(&rt);
+
+        // No ghost: the deleted entry's row id clears to None.
+        let (rt2, _h2) = runtime_with(vec![entry(0x58, 0, &path, true)]);
+        assert!(rt2.replay_index(0));
+        assert!(rt2.remove_entry(0).is_some());
+        assert_eq!(rt2.playing_index(), None);
+        wait_until_stopped(&rt2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ghost row replay: `replay_entry` with a `GHOST_ROW_ID_BASE` id
+    /// plays the snapshot's stored path, tints the ghost row id, and
+    /// does NOT re-register the deleted entry's hotkey chord.
+    #[test]
+    fn ghost_row_replay_uses_stored_path_without_reregistering() {
+        let dir = std::env::temp_dir().join(format!("launcher-grow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "DELAY : 500\nKeyboard : A : KeyDown\n").unwrap();
+
+        let ghost = entry(0x58, 0, &mcr.to_string_lossy(), true);
+        let ghost_id = GHOST_ROW_ID_BASE;
+        let (rt, host) = runtime_with(Vec::new());
+        let before = host
+            .calls_named("try_register_hotkey")
+            .iter()
+            .filter(|c| c.args.contains("vk=88"))
+            .count();
+        assert!(rt.replay_entry(ghost_id, &ghost));
+        assert!(rt.is_playing());
+        assert_eq!(rt.playing_index(), Some(ghost_id));
+        // The ghost's chord was never registered by this replay — only
+        // the engine's playback chords may register.
+        let after = host
+            .calls_named("try_register_hotkey")
+            .iter()
+            .filter(|c| c.args.contains("vk=88"))
+            .count();
+        assert_eq!(before, after);
+        wait_until_stopped(&rt);
+        assert_eq!(rt.playing_index(), None);
+        // Restart-equivalent: the store never saw the ghost — entries
+        // stay empty and nothing persists it.
+        assert!(rt.entries().is_empty());
+        assert!(rt.store().entries.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `playback_run_id` increments once per fresh `Replay()` — the
+    /// strip's `NotifyStarted` key — and NOT on Play-again restarts.
+    #[test]
+    fn playback_run_id_skips_play_again_restarts() {
+        let dir = std::env::temp_dir().join(format!("launcher-prun-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("ok.mcr");
+        std::fs::write(&mcr, "DELAY : 300\nKeyboard : A : KeyDown\n").unwrap();
+
+        let (rt, _host) = runtime_with(vec![entry(0x58, 0, &mcr.to_string_lossy(), true)]);
+        assert_eq!(rt.playback_run_id(), 0);
+        assert!(rt.replay_index(0));
+        let run1 = rt.playback_run_id();
+        assert_eq!(run1, 1);
+        wait_until_stopped(&rt);
+        // Play-again on the stopped engine restarts the SAME run — no
+        // new PlaybackForm in C#, so no new run id.
+        rt.play_pause_toggle();
+        assert!(rt.is_playing());
+        assert_eq!(rt.playback_run_id(), run1);
+        wait_until_stopped(&rt);
+        // A fresh Replay() bumps it again.
+        assert!(rt.replay_index(0));
+        assert_eq!(rt.playback_run_id(), run1 + 1);
+        wait_until_stopped(&rt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

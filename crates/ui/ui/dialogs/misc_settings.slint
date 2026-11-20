@@ -144,6 +144,11 @@ export component SettingsForm inherits DialogWindow {
         height: parent.height;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
+        // Any focused HotkeyControl: bare Enter stores the chord first,
+        // then OK (WinForms HotkeyControl_KeyDown -> ProcessDialogKey).
+        hotkey-focused: hk-pause-play.has-focus || hk-abort-play.has-focus
+            || hk-record.has-focus || hk-abort-rec.has-focus
+            || hk-step-by-step.has-focus;
     tab-frame := Rectangle {
         x: 12px;
         y: 12px;
@@ -567,7 +572,7 @@ export component SettingsForm inherits DialogWindow {
             text: "Play / Pause / Resume playback:";
             color: #000000;
         }
-        HotkeyControl {
+        hk-pause-play := HotkeyControl {
             x: 218px;
             y: 74px;
             width: 172px;
@@ -581,7 +586,7 @@ export component SettingsForm inherits DialogWindow {
             text: "Abort playback:";
             color: #000000;
         }
-        HotkeyControl {
+        hk-abort-play := HotkeyControl {
             x: 218px;
             y: 101px;
             width: 172px;
@@ -595,7 +600,7 @@ export component SettingsForm inherits DialogWindow {
             text: "Start / Pause / Resume recording:";
             color: #000000;
         }
-        HotkeyControl {
+        hk-record := HotkeyControl {
             x: 218px;
             y: 186px;
             width: 172px;
@@ -609,7 +614,7 @@ export component SettingsForm inherits DialogWindow {
             text: "Abort recording:";
             color: #000000;
         }
-        HotkeyControl {
+        hk-abort-rec := HotkeyControl {
             x: 218px;
             y: 212px;
             width: 172px;
@@ -625,7 +630,7 @@ export component SettingsForm inherits DialogWindow {
             text: "Step-by-step playback";
             color: #000000;
         }
-        HotkeyControl {
+        hk-step-by-step := HotkeyControl {
             x: 218px;
             y: 127px;
             width: 172px;

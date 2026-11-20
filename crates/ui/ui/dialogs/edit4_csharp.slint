@@ -1,7 +1,8 @@
 // EditCSharpForm — port of EditForms/EditCSharpForm.cs.
 // RUN C# command editor. Unlike the other edit dialogs this one is a large
 // SIZABLE form (ClientSize 756x577, MinimumSize 769x607 outer,
-// FormBorderStyle=Sizable=4, MaximizeBox=true, MinimizeBox default true,
+// FormBorderStyle=Sizable=4, MaximizeBox=true, MinimizeBox=false —
+// inherited from BaseEditForm and never re-enabled —
 // ShowIcon=false) and does NOT use the 504x375 BaseEditForm metrics for
 // its buttons — OK/Cancel are anchored bottom-right (designer offsets:
 // OK right-margin 93px, Cancel 12px, bottom margin 12px).
@@ -14,8 +15,8 @@ export component EditCSharpForm inherits DialogWindow {
     dark-chrome: chrome-dark;
     // Custom WinForms caption (no-frame): standard 32px caption + 577px
     // client = 609px outer. C# FormBorderStyle=Sizable(4) — resizable;
-    // MaximizeBox=true + MinimizeBox default true -> min/max/close
-    // buttons; ShowIcon=false -> no caption icon.
+    // MaximizeBox=true but MinimizeBox=false (BaseEditForm) -> max/close
+    // buttons only; ShowIcon=false -> no caption icon.
     // C# MinimumSize=769x607 is an OUTER floor incl. the ~16x39px
     // WinForms frame -> client floor ~753x568 -> our outer floor
     // 753x600 (32px caption replaces the frame's ~39px). Dialog .slint
@@ -30,7 +31,7 @@ export component EditCSharpForm inherits DialogWindow {
     min-height: 600px;
     caption-height: 32px;
     caption-show-icon: false;
-    caption-show-min: true;
+    caption-show-min: false;
     caption-show-max: true;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";

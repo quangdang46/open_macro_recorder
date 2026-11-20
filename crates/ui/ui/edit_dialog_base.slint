@@ -908,6 +908,14 @@ export component DialogKeyScope inherits FocusScope {
     // focusable programmatically and on click for Enter/Escape handling).
     focus-on-tab-navigation: false;
     in property <bool> enter-commits: true;
+    /// True while a `HotkeyControl` descendant has keyboard focus.
+    /// WinForms order is `HotkeyControl_KeyDown` (stores the chord)
+    /// BEFORE `ProcessDialogKey` fires the AcceptButton — so a bare
+    /// Enter must reach the control first. When set, the capture-phase
+    /// Enter branch below rejects and the bubble-phase `key-pressed`
+    /// performs the commit after the chord is stored. Dialogs bind this
+    /// to `hotkey-control.has-focus`.
+    in property <bool> hotkey-focused: false;
     // Set by a dialog's `focus-primary()` when C# `ActiveControl` points at
     // an editable field: the scope must not reclaim focus on open.
     in-out property <bool> field-focus-claimed: false;
@@ -931,6 +939,28 @@ export component DialogKeyScope inherits FocusScope {
         // WinForms IsDialogKey only matches bare Enter — Ctrl/Alt/Shift+Enter
         // falls through to KeyDown (e.g. HotkeyControl rejects it as an
         // invalid chord instead of committing the dialog).
+        if (event.text == Key.Return && root.enter-commits
+            && !event.modifiers.control && !event.modifiers.alt
+            && !event.modifiers.shift && !event.modifiers.meta) {
+            if (root.hotkey-focused) {
+                // Defer to the focused HotkeyControl: capture phase runs
+                // before the control's `key-pressed`, so rejecting here
+                // lets it store the chord first; its bare-Enter reject
+                // then bubbles back to `key-pressed` below which fires
+                // ok() — the WinForms KeyDown -> ProcessDialogKey order.
+                return reject;
+            }
+            root.ok();
+            return accept;
+        }
+        reject
+    }
+
+    // Bubble phase (focused item -> ancestors): only reached for a bare
+    // Enter that capture-key-pressed rejected because `hotkey-focused`
+    // was set — i.e. the HotkeyControl already stored the chord. This is
+    // the AcceptButton half of the WinForms sequence.
+    key-pressed(event) => {
         if (event.text == Key.Return && root.enter-commits
             && !event.modifiers.control && !event.modifiers.alt
             && !event.modifiers.shift && !event.modifiers.meta) {

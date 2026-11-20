@@ -103,12 +103,20 @@ fn send_control_v(host: &dyn PlatformHost, _playback: &mut dyn PlaybackHost) {
 /// snapshot -> pause 300ms -> clear -> set text (with poll) -> pause 100ms ->
 /// Ctrl+V -> pause 1000ms -> restore snapshot.
 ///
+/// `text` is a `FnOnce` evaluated INSIDE the dance — after the clear,
+/// exactly where the C# evaluates its `SetClipboardValue` argument
+/// (`DateTime.Now.ToString(FormatString)` for TYPE DATE and compiled
+/// TYPE ENVIRONMENT must read the clock ~400ms later than the command
+/// entry, not at snapshot time). A panic inside `text()` propagates like
+/// the C# `FormatException`: the clipboard is left CLEARED and the
+/// snapshot is NOT restored (the C# has no `finally` around the dance).
+///
 /// Callers keep their own guards: TYPE TEXT returns early on empty text
 /// while TYPE ENVIRONMENT pastes even an empty value (raw env value in
 /// app mode, `ToString("")` -> "G" date in compiled-runner mode) — the
 /// helper performs the full sequence unconditionally.
 pub fn type_text_via_clipboard(
-    text: &str,
+    text: impl FnOnce() -> String,
     host: &dyn PlatformHost,
     playback: &mut dyn PlaybackHost,
 ) {
@@ -117,7 +125,8 @@ pub fn type_text_via_clipboard(
     // these sleeps ignore the stop flag exactly like the C#.
     pause_execution(300, 0, None);
     host.clipboard_clear();
-    set_clipboard_value(text, host);
+    let text = text();
+    set_clipboard_value(&text, host);
     pause_execution(100, 0, None);
     send_control_v(host, playback);
     pause_execution(1000, 0, None);
@@ -324,7 +333,7 @@ mod tests {
         let mut playback = MockPlayback::running();
 
         let start = Instant::now();
-        type_text_via_clipboard("hi", &host, &mut playback);
+        type_text_via_clipboard(|| "hi".to_string(), &host, &mut playback);
         let elapsed = start.elapsed();
 
         // 300 + 100 + (3x100 ctrl-v) + 1000 = ~1700ms of pauses.
@@ -358,7 +367,7 @@ mod tests {
         let host = MockHost::new(false).with_text("keep me");
         let mut playback = MockPlayback::running();
 
-        type_text_via_clipboard("typed", &host, &mut playback);
+        type_text_via_clipboard(|| "typed".to_string(), &host, &mut playback);
 
         let entries = host.entries();
         // No all-formats calls at all.
@@ -371,6 +380,42 @@ mod tests {
             .unwrap();
         assert_eq!(entries[last_set], "set_text(keep me)");
         assert_eq!(host.text.lock().unwrap().clone(), "keep me");
+    }
+
+    #[test]
+    fn type_text_dance_evaluates_text_after_clear_before_set() {
+        // The `FnOnce` runs where the C# evaluates the SetClipboardValue
+        // argument: post-clear, pre-set — and a panic there leaves the
+        // clipboard CLEARED with no snapshot restore (no C# `finally`).
+        let host = MockHost::new(false).with_text("old");
+        let mut playback = MockPlayback::running();
+        type_text_via_clipboard(
+            || {
+                // The snapshot+300ms pause already ran; clipboard is cleared.
+                assert_eq!(host.text.lock().unwrap().clone(), "");
+                "fresh".to_string()
+            },
+            &host,
+            &mut playback,
+        );
+        let entries = host.entries();
+        let clear_pos = entries.iter().position(|e| e == "clear").unwrap();
+        let set_pos = entries.iter().position(|e| e == "set_text(fresh)").unwrap();
+        assert!(clear_pos < set_pos);
+
+        // Panic inside the producer: propagates, clipboard stays cleared,
+        // snapshot never restored (text stays "" — no trailing set_text).
+        let host2 = MockHost::new(false).with_text("keep");
+        let mut playback2 = MockPlayback::running();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            type_text_via_clipboard(|| panic!("boom"), &host2, &mut playback2)
+        }));
+        assert!(r.is_err());
+        assert_eq!(host2.text.lock().unwrap().clone(), "");
+        assert!(
+            !host2.entries().iter().any(|e| e == "set_text(keep)"),
+            "no restore after mid-dance panic"
+        );
     }
 
     #[test]

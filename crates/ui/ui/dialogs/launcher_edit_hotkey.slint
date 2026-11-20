@@ -73,6 +73,8 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
         y: 0px;
         width: 100%;
         height: parent.height;
+        // hotkeyControl1 focused: bare Enter stores the chord first, then OK.
+        hotkey-focused: hk.has-focus;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
     Text {
@@ -108,7 +110,7 @@ export component LauncherEditHotkeyForm inherits DialogWindow {
     }
 
     // hotkeyControl1 @96,41 255x20 — launcher variant (no Win modifier).
-    HotkeyControl {
+    hk := HotkeyControl {
         x: 96px;
         y: 41px;
         width: 255px;

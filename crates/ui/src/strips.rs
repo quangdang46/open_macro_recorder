@@ -736,7 +736,79 @@ fn apply_strip_chrome_window(window: &slint::Window) -> bool {
 }
 
 fn apply_dialog_chrome_window(window: &slint::Window) -> bool {
-    apply_dialog_chrome_handle(&window.window_handle(), DialogChrome::Resizable)
+    apply_dialog_chrome_handle(&window.window_handle(), resizable_dialog_chrome(window))
+}
+
+/// `install_dialog_chrome` serves BOTH `EditCSharpForm` and the port's
+/// `HotkeyBindDialog` (dialog_shell.rs `show_centered_resizable` + the
+/// bind-dialog opener share this one install path and neither file may
+/// be split per-form here). The two need different chrome — C#
+/// `EditCSharpForm` inherits `ShowInTaskbar=false`/`MinimizeBox=false`
+/// from `BaseEditForm`, while the port-invented HotkeyBindDialog is a
+/// plain resizable window that keeps its taskbar entry and min button.
+/// The only signal available inside strips.rs is the native window
+/// title ("Edit selected command" is unique to the C# editor).
+fn resizable_dialog_chrome(window: &slint::Window) -> DialogChrome {
+    if native_window_title_is(window, "Edit selected command") {
+        DialogChrome::CSharpEditor
+    } else {
+        DialogChrome::Resizable
+    }
+}
+
+/// Read the OS window title and compare it to `want`. Returns `false`
+/// when the handle/backend/title is unavailable — the caller then keeps
+/// the generic `Resizable` chrome (the safe default for HotkeyBind).
+#[cfg(windows)]
+fn native_window_title_is(window: &slint::Window, want: &str) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    let handle = window.window_handle();
+    let Ok(rwh) = handle.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(win) = rwh.as_raw() else {
+        return false;
+    };
+    let hwnd = win.hwnd.get() as HWND;
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return false;
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..n.max(0) as usize]) == want
+    }
+}
+
+/// See the Windows variant — NSWindow.title via the AppKit view.
+#[cfg(target_os = "macos")]
+fn native_window_title_is(window: &slint::Window, want: &str) -> bool {
+    use objc2_app_kit::NSView;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = window.window_handle();
+    let Ok(rwh) = handle.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(appkit) = rwh.as_raw() else {
+        return false;
+    };
+    unsafe {
+        let view = &*(appkit.ns_view.as_ptr() as *const NSView);
+        let Some(ns_window) = view.window() else {
+            return false;
+        };
+        ns_window
+            .title()
+            .isEqualToString(&objc2_foundation::NSString::from_str(want))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn native_window_title_is(_window: &slint::Window, _want: &str) -> bool {
+    false
 }
 
 fn apply_fixed_dialog_chrome_window(window: &slint::Window) -> bool {
@@ -1144,8 +1216,14 @@ enum DialogChrome {
     /// and NO topmost/foreground raise.
     FixedTaskbarPlain,
     /// `FormBorderStyle.Sizable` — resizable with min/max buttons.
-    /// Used by `EditCSharpForm` and generic resizable dialogs.
+    /// Used by resizable dialogs that keep a taskbar entry (the port's
+    /// HotkeyBindDialog).
     Resizable,
+    /// `EditCSharpForm` — `FormBorderStyle.Sizable` with `MaximizeBox=true`
+    /// but `MinimizeBox=false` and `ShowInTaskbar=false` (both inherited
+    /// from `BaseEditForm`): resizable, max/close caption only, no
+    /// taskbar entry (`WS_EX_TOOLWINDOW`).
+    CSharpEditor,
     /// `ColorPickerForm` — `FormBorderStyle.FixedToolWindow` (5):
     /// fixed size, tool caption, `MinimizeBox`/`MaximizeBox` default
     /// true -> min/max/close buttons.
@@ -1206,7 +1284,10 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool
                 WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX
             }
             DialogChrome::Welcome => WS_MAXIMIZEBOX | WS_MINIMIZEBOX,
-            DialogChrome::SizableToolWindow | DialogChrome::Resizable | DialogChrome::Raised => 0,
+            DialogChrome::SizableToolWindow
+            | DialogChrome::Resizable
+            | DialogChrome::CSharpEditor
+            | DialogChrome::Raised => 0,
         };
         if drop != 0 {
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
@@ -1228,14 +1309,16 @@ fn chrome_dialog_win32(hwnd: *mut core::ffi::c_void, mode: DialogChrome) -> bool
             let _ = SetForegroundWindow(hwnd);
         }
         // ShowInTaskbar=false -> tool window (Fixed family + Welcome +
-        // both ToolWindow border styles). The taskbar variants keep
-        // their entry.
+        // both ToolWindow border styles + EditCSharpForm, which inherits
+        // ShowInTaskbar=false from BaseEditForm). The taskbar variants
+        // keep their entry.
         let toolwindow = matches!(
             mode,
             DialogChrome::Fixed
                 | DialogChrome::Welcome
                 | DialogChrome::FixedToolWindow
                 | DialogChrome::SizableToolWindow
+                | DialogChrome::CSharpEditor
         );
         if toolwindow {
             let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -1323,6 +1406,8 @@ fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, mode: DialogChrome) -> 
         // apart from button presses (min/max fall through to Slint).
         if mode != DialogChrome::Raised && !window.styleMask().contains(NSWindowStyleMask::Titled) {
             let (has_min, has_max, sizable) = match mode {
+                // EditCSharpForm: MaximizeBox=true, MinimizeBox=false.
+                DialogChrome::CSharpEditor => (false, true, true),
                 DialogChrome::Resizable | DialogChrome::SizableToolWindow => (true, true, true),
                 DialogChrome::FixedToolWindow => (true, true, false),
                 DialogChrome::Welcome => (false, false, true),

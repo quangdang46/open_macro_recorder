@@ -1799,6 +1799,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     ui::strips::foreground_window(win.window());
                 }
                 was_recording = recording;
+                state.borrow_mut().set_transport_live(playing || recording);
 
                 // Record strip (RecordForm): the pause caption follows
                 // `RecordStripState`. Tooltips are rebuilt every tick while

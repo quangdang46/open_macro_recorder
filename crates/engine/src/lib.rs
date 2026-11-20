@@ -25,9 +25,8 @@ pub use backends::{
     MACOS_SCROLL_UNITS_PER_NOTCH,
 };
 pub use clipboard::{
-    clipboard_matches, clipboard_text, clipboard_value_matches, empty_clipboard,
-    increment_clipboard, paste, restore, set_clipboard_value, snapshot_all,
-    type_text_via_clipboard, ClipboardSnapshot,
+    clipboard_matches, clipboard_text, empty_clipboard, increment_clipboard, paste, restore,
+    set_clipboard_value, snapshot_all, type_text_via_clipboard, ClipboardSnapshot,
 };
 pub use collection::{
     FileMacroParser, MacroCommandsCollection, MacroFileParser, DUP_LABEL_WARNING,
@@ -39,8 +38,7 @@ pub use command::{
 };
 pub use host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
 pub use license::{
-    build_date_time, serial_expiration_date, trial_days_left, verify_credentials, verify_key,
-    verify_key_at, verify_key_info, KeyInfo, VerifyResult, PUBLIC_KEY_XML,
+    serial_expiration_date, trial_days_left, verify_credentials, VerifyResult, PUBLIC_KEY_XML,
 };
 pub use mcr_write::{
     apply_compiled_exe_trailer, compiled_exe_trailer_line, extract_compiled_exe_trailer,
@@ -49,8 +47,8 @@ pub use mcr_write::{
 };
 pub use playback::{PlaybackEngine, PlaybackEvent};
 pub use primitives::{
-    key_name_by_vk, keys_enum_name, keys_representation, vk_by_key_name, ClipboardCompareType,
-    CoordinatesMode, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect, ShutdownType,
+    key_name_by_vk, keys_representation, vk_by_key_name, ClipboardCompareType, CoordinatesMode,
+    HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect, ShutdownType,
 };
 pub use recording::{
     merge_recorded, remove_last_key_event, remove_last_mouse_clicks, wheel_delta_units,
@@ -60,7 +58,7 @@ pub use recording::{
 pub use screen_match::{
     capture_with_cursor_park, decode_base64_image, decode_to_rgb24, find_pixel,
     get_bitmap_as_base64, get_pixel_color, image_search_region, match_center_screen_pos,
-    search_bitmap, set_cursor_to_match, Rgb24Data, Rgb24Image,
+    search_bitmap, set_cursor_to_match, Rgb24Image,
 };
 pub use settings::Settings;
 pub use settings_store::{

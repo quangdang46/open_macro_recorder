@@ -35,6 +35,8 @@ export component EditWaitForUserForm inherits EditDialogBase {
     dlg-keys := DialogKeyScope {
         width: 100%;
         height: 100%;
+        // hkWait focused: bare Enter stores the chord first, then OK.
+        hotkey-focused: hk.has-focus;
         ok => { root.ok-pressed(); }
         cancel => { root.cancel-pressed(); }
     grp := GroupBoxPanel {

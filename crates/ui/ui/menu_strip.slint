@@ -183,6 +183,11 @@ export component MenuLeafPanel inherits Rectangle {
                     width: 24px;
                     height: 24px;
                     source: item.icon;
+                    // WinForms ToolStripMenuItem greys disabled item
+                    // images (GrayText #6d6d6d, same as the label);
+                    // `colorize` draws the source as an alpha mask in
+                    // that colour. Transparent = no colorization.
+                    colorize: item.enabled ? transparent : #6d6d6d;
                 }
                 // Checkmark in the image margin (View-menu toggles).
                 if item.checked : Text {
@@ -307,6 +312,11 @@ export component MenuMidPanel inherits Rectangle {
                     width: 24px;
                     height: 24px;
                     source: item.icon;
+                    // WinForms ToolStripMenuItem greys disabled item
+                    // images (GrayText #6d6d6d, same as the label);
+                    // `colorize` draws the source as an alpha mask in
+                    // that colour. Transparent = no colorization.
+                    colorize: item.enabled ? transparent : #6d6d6d;
                 }
                 if item.checked : Text {
                     x: 8px;
@@ -587,6 +597,11 @@ export component MenuDropPanel inherits Rectangle {
                     width: 24px;
                     height: 24px;
                     source: item.icon;
+                    // WinForms ToolStripMenuItem greys disabled item
+                    // images (GrayText #6d6d6d, same as the label);
+                    // `colorize` draws the source as an alpha mask in
+                    // that colour. Transparent = no colorization.
+                    colorize: item.enabled ? transparent : #6d6d6d;
                 }
                 if item.checked : Text {
                     x: 8px;

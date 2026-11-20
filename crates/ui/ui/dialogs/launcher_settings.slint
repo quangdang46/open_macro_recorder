@@ -63,6 +63,8 @@ export component LauncherSettingsForm inherits DialogWindow {
         y: 0px;
         width: 100%;
         height: parent.height;
+        // hkControl focused: bare Enter stores the chord first, then OK.
+        hotkey-focused: hk.has-focus;
         ok => { root.ok(); }
         cancel => { root.cancel(); }
     auto-start-check := DlgCheckBox {
@@ -97,7 +99,7 @@ export component LauncherSettingsForm inherits DialogWindow {
     }
 
     // hkControl @12,165 282x20 — launcher variant (no Win modifier).
-    HotkeyControl {
+    hk := HotkeyControl {
         x: 12px;
         y: 165px;
         width: 282px;

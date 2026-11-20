@@ -30,7 +30,7 @@ pub use macos::{
     MacInputRecorder, MacOsPlaybackHost, MacosHost, RecordedInputEvent, RecordedMouseButton,
     MACOS_SCROLL_UNITS_PER_NOTCH,
 };
-pub use mock::{MockHost, MockInputWatch, RecordedCall};
+pub use mock::{MockHost, RecordedCall};
 #[cfg(windows)]
 pub use windows::{InputHook, RecordedInput, WinInputRecorder, WindowsHost};
 
@@ -38,8 +38,8 @@ use crate::host::{PlatformHost, PlaybackHost};
 
 /// Factory for the platform backend used by the recorder UI and `--play`.
 ///
-/// macOS returns [`MacosHost`]; other OSes still get a panic stub until
-/// their backend beads land.
+/// macOS returns [`MacosHost`]; Windows returns `WindowsHost` and other
+/// OSes fall through to `HeadlessHost` (see the cfg variants below).
 #[cfg(target_os = "macos")]
 pub fn create_host() -> Box<dyn PlatformHost> {
     Box::new(MacosHost::new())

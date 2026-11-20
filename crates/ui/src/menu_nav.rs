@@ -391,11 +391,15 @@ fn close_innermost(s: &mut MenuNavState) {
 fn left_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
     match lvl {
         Level::Title => {
-            s.sel_top = if s.sel_top < 0 {
+            // WinForms MenuStrip: Left/Right on the menu bar move to the
+            // adjacent title AND open its dropdown (arrow-only menu
+            // traversal), like Down/Enter do for the highlighted title.
+            let next = if s.sel_top < 0 {
                 TITLES as i32 - 1
             } else {
                 (s.sel_top - 1).rem_euclid(TITLES as i32)
             };
+            open_dropdown(s, ctx, next);
         }
         Level::Drop => {
             // Parent level = the menu bar: close the dropdown, keep menu
@@ -408,7 +412,6 @@ fn left_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
             s.sub1 = -1;
             s.sub2 = -1;
             s.menu_kb = true;
-            let _ = ctx;
         }
         Level::Sub1 | Level::Leaf => close_innermost(s),
     }
@@ -419,11 +422,14 @@ fn left_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
 fn right_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
     match lvl {
         Level::Title => {
-            s.sel_top = if s.sel_top < 0 {
+            // WinForms MenuStrip: Right on the menu bar moves to the
+            // adjacent title AND opens its dropdown.
+            let next = if s.sel_top < 0 {
                 0
             } else {
                 (s.sel_top + 1).rem_euclid(TITLES as i32)
             };
+            open_dropdown(s, ctx, next);
         }
         Level::Drop => {
             let row = get(drop_rows_at(ctx, s.open_index), s.sel_drop);
@@ -578,7 +584,25 @@ pub fn nav_key(st: &MenuNavState, key: NavKey, ctx: &NavCtx) -> NavResult {
         }
         NavKey::Esc => {
             if s.open_index >= 0 || s.menu_kb {
-                close_innermost(&mut s);
+                match level(st) {
+                    // WinForms MenuStrip Esc pops ONE level: an open
+                    // dropdown (no submenu) returns to the menu bar with
+                    // its title still highlighted and menu mode kept —
+                    // same target as Left/Alt on the drop level. Only
+                    // Esc on the title strip exits menu mode entirely.
+                    Level::Drop => {
+                        s.sel_top = s.open_index;
+                        s.open_index = -1;
+                        s.sel_drop = -1;
+                        s.sel_mid = -1;
+                        s.sel_leaf = -1;
+                        s.sub1 = -1;
+                        s.sub2 = -1;
+                        s.menu_kb = true;
+                    }
+                    Level::Title => close_all(&mut s),
+                    _ => close_innermost(&mut s),
+                }
             }
         }
         NavKey::Enter | NavKey::Space => {
@@ -904,7 +928,9 @@ mod tests {
     }
 
     #[test]
-    fn title_left_right_wraps() {
+    fn title_left_right_opens_adjacent_dropdown() {
+        // WinForms MenuStrip: Left/Right on the menu bar move to the
+        // adjacent title AND open its dropdown (arrow-only traversal).
         let st = MenuNavState {
             menu_kb: true,
             sel_top: 0,
@@ -914,12 +940,32 @@ mod tests {
         let m = vec![];
         let l = vec![];
         let c = ctx(&menus, &m, &l);
+        // Left wraps to the last title and opens its dropdown.
         let res = nav_key(&st, NavKey::Left, &c);
         assert_eq!(res.state.sel_top, TITLES as i32 - 1);
-        let res = nav_key(&res.state, NavKey::Right, &c);
-        assert_eq!(res.state.sel_top, 0);
-        let res = nav_key(&res.state, NavKey::Right, &c);
+        assert_eq!(res.state.open_index, TITLES as i32 - 1);
+        assert_eq!(res.state.sel_drop, 0);
+        assert!(res.state.menu_kb);
+        // Right from the open dropdown's title level is not reachable
+        // here (level is Drop now); restart at title level for Right.
+        let st_top = MenuNavState {
+            menu_kb: true,
+            sel_top: 0,
+            ..Default::default()
+        };
+        let res = nav_key(&st_top, NavKey::Right, &c);
         assert_eq!(res.state.sel_top, 1);
+        assert_eq!(res.state.open_index, 1);
+        assert_eq!(res.state.sel_drop, 0);
+        // Right wraps past Help back to File.
+        let st_help = MenuNavState {
+            menu_kb: true,
+            sel_top: TITLES as i32 - 1,
+            ..Default::default()
+        };
+        let res = nav_key(&st_help, NavKey::Right, &c);
+        assert_eq!(res.state.open_index, 0);
+        assert_eq!(res.state.sel_top, 0);
     }
 
     #[test]
@@ -1134,10 +1180,40 @@ mod tests {
         assert_eq!(res.state.sel_mid, -1);
         assert_eq!(res.state.open_index, 0);
         assert_eq!(res.state.sel_drop, 3);
-        // Esc at drop level closes everything.
+        // Esc at drop level returns to the menu bar: dropdown closed,
+        // title highlighted, menu mode kept (WinForms pops one level).
         let res = nav_key(&res.state, NavKey::Esc, &c);
         assert_eq!(res.state.open_index, -1);
+        assert_eq!(res.state.sel_top, 0);
+        assert!(res.state.menu_kb);
+        // A second Esc on the title strip exits menu mode entirely.
+        let res = nav_key(&res.state, NavKey::Esc, &c);
         assert!(!res.state.menu_kb);
+        assert_eq!(res.state.sel_top, -1);
+    }
+
+    #[test]
+    fn esc_at_drop_returns_to_title_then_exits() {
+        let st = MenuNavState {
+            menu_kb: true,
+            open_index: 2,
+            sel_drop: 1,
+            ..Default::default()
+        };
+        let menus = seven_menus();
+        let m = vec![];
+        let l = vec![];
+        let c = ctx(&menus, &m, &l);
+        // First Esc: dropdown -> menu bar, title 2 stays highlighted.
+        let res = nav_key(&st, NavKey::Esc, &c);
+        assert_eq!(res.state.open_index, -1);
+        assert_eq!(res.state.sel_top, 2);
+        assert_eq!(res.state.sel_drop, -1);
+        assert!(res.state.menu_kb);
+        // Second Esc: title level -> menu mode off.
+        let res = nav_key(&res.state, NavKey::Esc, &c);
+        assert!(!res.state.menu_kb);
+        assert_eq!(res.state.sel_top, -1);
     }
 
     #[test]

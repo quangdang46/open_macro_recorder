@@ -852,7 +852,9 @@ impl MacroCommand for TypeTextCommand {
         if self.text.is_empty() {
             return None;
         }
-        type_text_via_clipboard(&self.text, ctx.host, ctx.playback);
+        // C# evaluates `Text` as the `SetClipboardValue` argument — after
+        // the snapshot/300ms/clear dance, not at command entry.
+        type_text_via_clipboard(|| self.text.clone(), ctx.host, ctx.playback);
         None
     }
 
@@ -904,8 +906,17 @@ impl MacroCommand for TypeDateCommand {
         if self.format_string.is_empty() {
             return None;
         }
-        let text = format_local_now(&self.format_string);
-        type_text_via_clipboard(&text, ctx.host, ctx.playback);
+        // C# `DateTime.Now.ToString(FormatString)` is the
+        // `SetClipboardValue` argument — evaluated AFTER snapshot+300ms+
+        // clear inside the clipboard dance, so the clock read happens
+        // ~400ms into the command. Passing it lazily also preserves the
+        // error state: a FormatException panics post-clear leaving the
+        // clipboard cleared with no restore.
+        type_text_via_clipboard(
+            || format_local_now(&self.format_string),
+            ctx.host,
+            ctx.playback,
+        );
         None
     }
 
@@ -971,12 +982,23 @@ impl MacroCommand for TypeEnvironmentCommand {
                 .map(|v| v.to_string_lossy().into_owned())
                 .unwrap_or_default()
         };
-        let text = if ctx.compiled_runner {
-            format_local_now(&value)
-        } else {
-            value
-        };
-        type_text_via_clipboard(&text, ctx.host, ctx.playback);
+        // The env var read stays ahead of the dance — the C#
+        // `GetEnvironmentVariable` runs before `GetClipboard`. Only the
+        // compiled-runner `DateTime.Now.ToString(value)` is lazy: it is
+        // the `SetClipboardValue` argument, evaluated after
+        // snapshot+300ms+clear inside `type_text_via_clipboard`.
+        let compiled = ctx.compiled_runner;
+        type_text_via_clipboard(
+            move || {
+                if compiled {
+                    format_local_now(&value)
+                } else {
+                    value
+                }
+            },
+            ctx.host,
+            ctx.playback,
+        );
         None
     }
 

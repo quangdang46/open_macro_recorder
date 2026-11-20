@@ -168,10 +168,20 @@ fn run() -> Result<()> {
     // persisted licence (`license.json` / HKCU import) the UI uses.
     let record = eng::load_license();
     let licensed = eng::verify_credentials(&record.email, &record.code) == eng::VerifyResult::Ok;
-    let report = app::compile_macro(&input, &output, &runner, &args.settings, licensed)?;
-    if report.truncated {
+
+    // `MainForm.CompileToEXE` shows the trial reminder BEFORE writing the
+    // exe (MainForm.cs:1144 precedes `assemblyDefinition.Write`), so it
+    // appears even when the compile itself fails. `compile_macro` is
+    // read+parse+`compile_commands` — do the read/parse here so the
+    // command count (and the reminder) are known up front.
+    let text = eng::mcr::read_text_csharp(&input.to_string_lossy())
+        .with_context(|| format!("cannot read {}", input.display()))?;
+    let commands = eng::mcr::parse_commands(&text)
+        .with_context(|| format!("cannot parse {}", input.display()))?;
+    if !licensed && commands.len() > app::TRIAL_COMMAND_LIMIT {
         eprintln!("{}", app::TRIAL_LIMIT_MESSAGE);
     }
+    let report = app::compile_commands(&commands, &output, &runner, &args.settings, licensed)?;
     println!(
         "Build successful: {} command(s) compiled to {}",
         report.compiled_commands,

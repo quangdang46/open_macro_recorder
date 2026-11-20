@@ -30,11 +30,11 @@ use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use openrecorder_engine::single_instance::AcquireError;
-use openrecorder_ui::launcher::{entry_order_for_sort, next_sort, HotkeyEntry, MAX_HOTKEYS};
+use openrecorder_ui::launcher::{next_sort, HotkeyEntry, MAX_HOTKEYS};
 use openrecorder_ui::launcher_dialogs::{
     self, commit_edit, commit_settings, settings_draft_from_form,
 };
-use openrecorder_ui::launcher_runtime::LauncherRuntime;
+use openrecorder_ui::launcher_runtime::{LauncherRuntime, GHOST_ROW_ID_BASE};
 use openrecorder_ui::strips::{self, PlaybackStripState};
 #[cfg(any(windows, target_os = "macos"))]
 use openrecorder_ui::tray::TrayEvent;
@@ -70,11 +70,20 @@ type TraySlot = Rc<RefCell<PlatformTray>>;
 /// All UI-thread only (`Rc<RefCell>`), like `main.rs`'s `AppState`.
 struct LauncherState {
     runtime: LauncherRuntime,
-    /// `view_order[row]` = entry index shown at that row. Identity until
+    /// `view_order[row]` = row id shown at that row: a store entry index
+    /// for live rows, or `GHOST_ROW_ID_BASE + slot` into `ghosts` for
+    /// ghost rows (see `hidden`/`apply_delete_remap`). Identity until
     /// the first `sort-requested` (C# `ListViewSorter.Order` starts
     /// `None`).
     view_order: Vec<usize>,
-    /// Sorted state for `entry_order_for_sort`.
+    /// Snapshots of `MacroHotkey`s whose ListViewItem survived
+    /// `btnDelete_Click` while their collection entry was removed — the
+    /// sorted-delete ghost rows. C# keeps the orphaned item visible with
+    /// its stale text and replayable via its `Tag` until process
+    /// restart; the snapshot plays the `Tag`'s role (display text,
+    /// hotkey, macro path). Session-only like C# — never persisted.
+    ghosts: Vec<HotkeyEntry>,
+    /// Sorted state for `sorted_row_order`.
     sort_col: i32,
     sort_asc: bool,
     /// Selected ENTRY indices (not row indices — survives re-sort).
@@ -98,11 +107,12 @@ struct LauncherState {
     playback_state: PlaybackStripState,
     /// Whether the strip window is currently shown.
     playback_strip_shown: bool,
-    /// `is_playing` edge detector — `PlaybackForm.NotifyStarted` runs
-    /// once per `Replay()` (form ctor), NOT on every
-    /// `playback_strip_visible` false→true transition (pause under
-    /// `HidePlayWnd` would otherwise re-fire it and reset the strip).
-    playback_was_playing: bool,
+    /// `playback_run_id` the strip last fired `NotifyStarted` for — C#
+    /// `Replay()` builds a NEW `PlaybackForm` (designer defaults:
+    /// lblPlayCount="-", tbtnPlayPause="Pause") while the Play-again
+    /// `StartPlayback` runs on the SAME form and keeps the stale text,
+    /// so the reset must key on the run id, not the `playing` edge.
+    playback_notified_run: u64,
     /// C# `ShowDialog` modality: while an edit/settings dialog is up the
     /// owner window cannot be clicked — no New/Delete/Play/Edit/sort/
     /// checkbox/selection until it closes.
@@ -125,13 +135,14 @@ impl LauncherState {
             selection: BTreeSet::new(),
             anchor: None,
             hidden: BTreeSet::new(),
+            ghosts: Vec::new(),
             last_signature: (len, playing),
             playback_state: PlaybackStripState {
                 visible: false,
                 ..PlaybackStripState::default()
             },
             playback_strip_shown: false,
-            playback_was_playing: false,
+            playback_notified_run: 0,
             type_buf: String::new(),
             type_at: std::time::Instant::now() - std::time::Duration::from_secs(60),
         }
@@ -147,9 +158,11 @@ impl LauncherState {
         // `view_order` therefore persists; shrink remaps happen at the
         // delete site and unseen store indices append here — EXCEPT
         // `hidden` orphans, which have a store entry but no ListViewItem
-        // (C# leaves them invisible until restart).
+        // (C# leaves them invisible until restart). Ghost rows
+        // (`GHOST_ROW_ID_BASE` ids) are real ListViewItems in C# and
+        // stay put.
         let n = entries.len();
-        self.view_order.retain(|&i| i < n);
+        self.view_order.retain(|&i| i < n || i >= GHOST_ROW_ID_BASE);
         self.hidden.retain(|&i| i < n);
         for i in 0..n {
             if !self.view_order.contains(&i) && !self.hidden.contains(&i) {
@@ -157,17 +170,21 @@ impl LauncherState {
             }
         }
         let playing = self.runtime.playing_index();
+        let ghosts = &self.ghosts;
         let rows: Vec<LauncherRow> = self
             .view_order
             .iter()
-            .map(|&idx| {
-                let e = &entries[idx];
+            .map(|&id| {
+                // Live rows index the store; ghost rows index `ghosts`.
+                // Every retained id resolves — `unwrap_or_default` only
+                // guards a corrupt view_order.
+                let e = row_entry(&entries, ghosts, id).cloned().unwrap_or_default();
                 LauncherRow {
                     hotkey: e.hotkey_display().into(),
                     macro_path: e.path.as_str().into(),
                     enabled: e.enabled,
-                    selected: self.selection.contains(&idx),
-                    playing: playing == Some(idx),
+                    selected: self.selection.contains(&id),
+                    playing: playing == Some(id),
                 }
             })
             .collect();
@@ -600,16 +617,25 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         window.on_play_request(move || {
             guard_ui_action(|| {
                 // btnPlay_Click -> SelectedItems[0].Replay — first selected
-                // row in VIEW order.
+                // row in VIEW order. A ghost row replays its snapshot —
+                // C# `Tag as MacroHotkey` is the orphaned object whose
+                // `Replay()` gates on `File.Exists(Macropath)` the same
+                // way. The ghost row id doubles as the playing-index id
+                // so the tint lands on the orphan row.
                 let st = state.borrow();
                 if st.dialog_open {
                     return;
                 }
-                let Some(&entry_idx) = st.view_order.iter().find(|idx| st.selection.contains(idx))
-                else {
+                let Some(&id) = st.view_order.iter().find(|id| st.selection.contains(id)) else {
                     return;
                 };
-                st.runtime.replay_index(entry_idx);
+                if is_ghost_row(id) {
+                    if let Some(entry) = st.ghosts.get(id - GHOST_ROW_ID_BASE).cloned() {
+                        st.runtime.replay_entry(id, &entry);
+                    }
+                } else {
+                    st.runtime.replay_index(id);
+                }
             });
         });
     }
@@ -697,14 +723,29 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // refreshes keep this order until the next click.
                 (st.sort_col, st.sort_asc) = next_sort(st.sort_col, st.sort_asc, col);
                 let entries = st.runtime.entries();
-                if st.sort_col >= 0 {
-                    st.view_order = entry_order_for_sort(&entries, st.sort_col, st.sort_asc);
+                st.view_order = if st.sort_col >= 0 {
+                    // `ListView.Sort` orders EVERY item — ghost rows
+                    // included — by the same column text.
+                    sorted_row_order(
+                        &entries,
+                        &st.ghosts,
+                        &st.view_order,
+                        &st.hidden,
+                        st.sort_col,
+                        st.sort_asc,
+                    )
                 } else {
-                    st.view_order = (0..entries.len()).collect();
-                }
+                    // Pre-sort state can't have ghost rows (they need a
+                    // prior non-identity view), but keep any that exist
+                    // rather than dropping real items.
+                    let mut order: Vec<usize> = (0..entries.len()).collect();
+                    order.extend(st.view_order.iter().copied().filter(|&i| is_ghost_row(i)));
+                    order
+                };
                 // `ListView.Sort` reorders existing Items only — hidden
                 // orphans have no ListViewItem, so a re-sort must not
                 // resurrect them (C# keeps them invisible until restart).
+                // Ghost ids never collide with `hidden` store indices.
                 let hidden = st.hidden.clone();
                 st.view_order.retain(|i| !hidden.contains(i));
                 st.refresh_rows(&win);
@@ -870,23 +911,29 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                             );
                         }
                     }
-                    // `NotifyStarted` fires once per playback run — on the
-                    // `playing` false→true edge, matching the C# form being
-                    // constructed fresh inside `Replay()`. It must run
-                    // BEFORE this tick's events are applied: `notify_started`
-                    // resets play_count/progress to the designer defaults,
-                    // and the run's first `IterationChanged` arrives in the
-                    // same drain — applying it first would leave the strip
-                    // stuck at "-" for the whole playback.
-                    let playing_now = st.runtime.is_playing();
-                    if playing_now && !st.playback_was_playing {
+                    // `NotifyStarted` fires once per `Replay()` — C#
+                    // builds a NEW `PlaybackForm` inside `Replay()`, so
+                    // the designer defaults (lblPlayCount="-",
+                    // tbtnPlayPause="Pause") apply only to fresh runs.
+                    // The strip Play-again (`StartPlayback` on the SAME
+                    // form) must NOT re-fire it: lblPlayCount keeps its
+                    // stale text and the pause tooltip stays stuck at
+                    // "Play(<hk>)"/"Resume(<hk>)". `playback_run_id`
+                    // increments only on fresh replays — key on it, not
+                    // the `playing` edge (which play-again also trips).
+                    // It must run BEFORE this tick's events are applied:
+                    // `notify_started` resets play_count/progress, and
+                    // the run's first `IterationChanged` arrives in the
+                    // same drain.
+                    let run_id = st.runtime.playback_run_id();
+                    if run_id != 0 && run_id != st.playback_notified_run {
+                        st.playback_notified_run = run_id;
                         // C# `PlaybackForm.NotifyStarted` on `Replay`.
                         let env = st.runtime.playback_env();
                         let play_status = st.runtime.play_status();
                         st.playback_state
                             .notify_started(&play_status, env.hide_play_wnd);
                     }
-                    st.playback_was_playing = playing_now;
                     for event in st.runtime.drain_playback_events() {
                         let env = st.runtime.playback_env();
                         st.playback_state.apply_event(&event, &env);
@@ -1006,6 +1053,67 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             }
         }
     }
+}
+
+/// Whether a `view_order`/selection/anchor id is a ghost row (sorted-
+/// delete orphan) rather than a live store index.
+fn is_ghost_row(id: usize) -> bool {
+    id >= GHOST_ROW_ID_BASE
+}
+
+/// Resolve a row id to its entry snapshot — live rows index the store,
+/// ghost rows index `ghosts` (`GHOST_ROW_ID_BASE + slot`).
+fn row_entry<'a>(
+    entries: &'a [HotkeyEntry],
+    ghosts: &'a [HotkeyEntry],
+    id: usize,
+) -> Option<&'a HotkeyEntry> {
+    if is_ghost_row(id) {
+        ghosts.get(id - GHOST_ROW_ID_BASE)
+    } else {
+        entries.get(id)
+    }
+}
+
+/// `ListView.Sort()` order over the CURRENT items — every live store
+/// index without a `hidden` orphan slot PLUS the ghost rows already in
+/// `view_order` (C# sorts every ListViewItem, orphans included) by the
+/// same case-insensitive column text `entry_order_for_sort` uses.
+/// Stable like the C# `ListView.Sort` approximation: ties keep their
+/// prior relative order (live indices ascending, then ghost rows in
+/// view order).
+fn sorted_row_order(
+    entries: &[HotkeyEntry],
+    ghosts: &[HotkeyEntry],
+    view_order: &[usize],
+    hidden: &BTreeSet<usize>,
+    column: i32,
+    ascending: bool,
+) -> Vec<usize> {
+    let col = if column == 1 { 1 } else { 0 };
+    let mut order: Vec<usize> = (0..entries.len()).filter(|i| !hidden.contains(i)).collect();
+    order.extend(view_order.iter().copied().filter(|&i| is_ghost_row(i)));
+    let keys: Vec<String> = order
+        .iter()
+        .map(|&id| {
+            let e = row_entry(entries, ghosts, id);
+            match (col, e) {
+                (1, Some(e)) => e.path.to_lowercase(),
+                (_, Some(e)) => e.hotkey_display().to_lowercase(),
+                _ => String::new(),
+            }
+        })
+        .collect();
+    let mut indexed: Vec<(usize, &String)> = order.iter().copied().zip(keys.iter()).collect();
+    indexed.sort_by(|(_, a), (_, b)| {
+        let ord = a.cmp(b);
+        if ascending {
+            ord
+        } else {
+            ord.reverse()
+        }
+    });
+    indexed.into_iter().map(|(id, _)| id).collect()
 }
 
 /// `lstHotKeys_ItemChecked`-adjacent selection logic — plain click
@@ -1199,8 +1307,11 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
     let n = st.view_order.len();
     for off in 1..=n {
         let row = (cur + off) % n;
-        let e = &entries[st.view_order[row]];
-        let hit = e.hotkey_display().to_lowercase().starts_with(&needle);
+        // Ghost rows match on their snapshot's stale hotkey text —
+        // C# incremental search reads the item text verbatim.
+        let hit = row_entry(&entries, &st.ghosts, st.view_order[row])
+            .map(|e| e.hotkey_display().to_lowercase().starts_with(&needle))
+            .unwrap_or(false);
         if hit {
             drop(st);
             window.set_scroll_request(row as i32);
@@ -1257,6 +1368,7 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
     let LauncherState {
         view_order,
         hidden,
+        ghosts,
         selection,
         anchor,
         ..
@@ -1267,55 +1379,98 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
         // — under a non-default sort this removes whichever entry sits
         // at that insertion position (the documented C# bug, kept
         // bug-for-bug; positions are descending view rows).
-        runtime.remove_entry(pos);
-        store_len = store_len.saturating_sub(1);
-        // `_lstHotKeys.Items.Remove(val)` removes the ListViewItem at
-        // view position `pos` — `apply_delete_remap` drops that
-        // `view_order` slot, shifts every surviving entry index above
-        // the removed store index `pos` down by one (the collection
-        // shifted even though the rows didn't), and records the orphan
-        // in `hidden` when the row's entry survives in the store.
-        apply_delete_remap(view_order, hidden, selection, anchor, pos, store_len);
+        //
+        // Snapshot the doomed store entry BEFORE removal — it is the
+        // `Tag` of whichever ListViewItem survives as a ghost row.
+        let deleted = runtime.entries().get(pos).cloned();
+        let after = store_len.saturating_sub(1);
+        // View-side remap runs FIRST: it decides whether a ghost row is
+        // created and returns its id, which the runtime needs for the
+        // playing-index remap inside `remove_entry_remap`.
+        let ghost_row = apply_delete_remap(
+            view_order,
+            hidden,
+            ghosts,
+            selection,
+            anchor,
+            pos,
+            after,
+            deleted.as_ref(),
+        );
+        runtime.remove_entry_remap(pos, ghost_row);
+        store_len = after;
     }
     st.refresh_rows(window);
 }
 
 /// One `btnDelete_Click` iteration's index bookkeeping
 /// (`HotkeyCollection.RemoveAt(val.Index)` + `Items.Remove(val)`),
-/// factored out for unit tests.
+/// factored out for unit tests. Runs BEFORE the store removal so the
+/// ghost-row id it allocates can be handed to
+/// [`LauncherRuntime::remove_entry_remap`]; `deleted` is the store
+/// entry `RemoveAt(pos)` is about to drop (`None` when `pos` is out of
+/// range — C# `RemoveAt` would throw; the port keeps its graceful
+/// no-op).
 ///
 /// `pos` is BOTH the store index removed from the collection (the C#
 /// `val.Index` bug — a view position used as a collection index) AND
 /// the view position whose `ListViewItem` is removed. `view_order[pos]`
-/// is the entry index of that removed row: when it differs from `pos`,
+/// is the entry id of that removed row: when it differs from `pos`,
 /// the entry survives in the store with no `ListViewItem` — C# leaves
 /// that `MacroHotkey` invisible (still holding its OS registration)
 /// until process restart, so its post-shift index goes into `hidden`
 /// and `refresh_rows`/re-sorts keep it hidden for the session.
 ///
-/// `selection`/`anchor` hold ENTRY indices and get the same store-index
-/// shift. C# `Items.Remove(val)` deselects the removed item, so both
-/// the deleted store index `pos` and the removed row's entry `victim`
-/// leave the selection/anchor; an anchor on a removed row becomes
-/// `None` (focus then falls back to the selection via
-/// `key_navigate`/`type_ahead`). `store_len` is the entry count AFTER
-/// `remove_entry` — a stale `victim >= store_len` (a row still pointing
-/// at an entry an earlier iteration already deleted) is not an orphan.
+/// GHOST ROWS: `Items.Remove(val)` drops ONLY the clicked item — any
+/// OTHER `ListViewItem` whose `Tag` is the deleted `MacroHotkey` (a
+/// `view_order` slot still holding live id `pos`) stays VISIBLE with
+/// its stale text and replayable via the orphaned object until restart.
+/// The store-index shift can't represent that (the id `pos` would
+/// collide with the entry shifting into the slot), so the surviving
+/// row's id is replaced by `GHOST_ROW_ID_BASE + ghosts.len()` and the
+/// entry snapshot pushed onto `ghosts` BEFORE the shift — ghost ids
+/// are immune to it. Returns the ghost row id for the runtime's
+/// playing-index remap, or `None`.
+///
+/// `selection`/`anchor` hold row ids and get the same store-index
+/// shift (ghost ids exempt). C# `Items.Remove(val)` deselects the
+/// removed item, so the removed row's id `victim` leaves the
+/// selection/anchor; an anchor on a removed row becomes `None` (focus
+/// then falls back to the selection via `key_navigate`/`type_ahead`).
+/// A selected/anchored GHOST-bound row keeps its state under the new
+/// ghost id. `store_len` is the entry count AFTER `remove_entry` — a
+/// stale `victim >= store_len` (a row still pointing at an entry an
+/// earlier iteration already deleted) is not an orphan.
+#[allow(clippy::too_many_arguments)]
 fn apply_delete_remap(
     view_order: &mut Vec<usize>,
     hidden: &mut BTreeSet<usize>,
+    ghosts: &mut Vec<HotkeyEntry>,
     selection: &mut BTreeSet<usize>,
     anchor: &mut Option<usize>,
     pos: usize,
     store_len: usize,
-) {
+    deleted: Option<&HotkeyEntry>,
+) -> Option<usize> {
     debug_assert!(pos < view_order.len());
-    // `val` — the ListViewItem at view position `pos` — wraps entry
-    // index `view_order[pos]`, captured BEFORE the store-index shift.
+    // `val` — the ListViewItem at view position `pos` — wraps row id
+    // `view_order[pos]`, captured BEFORE the store-index shift.
     let victim = view_order[pos];
     view_order.remove(pos);
+    // The surviving item tagged with the deleted `MacroHotkey` (live id
+    // `pos` at some other view position) becomes a ghost row. Identity
+    // deletes (`victim == pos`) remove that item too — no ghost.
+    let mut ghost_row = None;
+    if let Some(entry) = deleted {
+        if let Some(j) = view_order.iter().position(|&v| v == pos) {
+            let id = GHOST_ROW_ID_BASE + ghosts.len();
+            ghosts.push(entry.clone());
+            view_order[j] = id;
+            ghost_row = Some(id);
+        }
+    }
     for i in view_order.iter_mut() {
-        if *i > pos {
+        if *i < GHOST_ROW_ID_BASE && *i > pos {
             *i -= 1;
         }
     }
@@ -1335,31 +1490,52 @@ fn apply_delete_remap(
             }
         })
         .collect();
-    selection.retain(|&i| i != pos && i != victim);
-    *selection = selection
-        .iter()
-        .map(|&i| if i > pos { i - 1 } else { i })
-        .collect();
+    // The removed row's id `victim` leaves the selection (C#
+    // `Items.Remove` deselects it); the deleted store id `pos` either
+    // becomes the ghost id (the row survives selected) or leaves too.
+    // Live ids above `pos` shift down; ghost ids never move.
+    let mut next_selection = BTreeSet::new();
+    for &i in selection.iter() {
+        if i == victim {
+            continue;
+        }
+        if i == pos {
+            match ghost_row {
+                Some(g) => {
+                    next_selection.insert(g);
+                }
+                None => {}
+            }
+        } else if i < GHOST_ROW_ID_BASE && i > pos {
+            next_selection.insert(i - 1);
+        } else {
+            next_selection.insert(i);
+        }
+    }
+    *selection = next_selection;
     *anchor = anchor.and_then(|a| {
-        if a == pos || a == victim {
+        if a == victim {
             None
-        } else if a > pos {
+        } else if a == pos {
+            ghost_row
+        } else if a < GHOST_ROW_ID_BASE && a > pos {
             Some(a - 1)
         } else {
             Some(a)
         }
     });
     // The row at view position `pos` lost its ListViewItem. If its entry
-    // isn't the store entry just deleted (`victim != pos`) and still
-    // exists in the store (`victim' < store_len`), the entry is now an
-    // orphan — record its POST-shift index so refresh/sort keep it
-    // hidden until restart, like C#.
-    if victim != pos {
+    // isn't the store entry just deleted (`victim != pos`), is a live
+    // store id, and still exists in the store (`victim' < store_len`),
+    // the entry is now an orphan — record its POST-shift index so
+    // refresh/sort keep it hidden until restart, like C#.
+    if victim != pos && victim < GHOST_ROW_ID_BASE {
         let orphan = if victim > pos { victim - 1 } else { victim };
         if orphan < store_len {
             hidden.insert(orphan);
         }
     }
+    ghost_row
 }
 
 /// `btnNew_Click`'s / `lstHotKeys_DoubleClick`'s `OpenForEditing` ->
@@ -1381,13 +1557,16 @@ fn open_edit_dialog(
         }
     };
     form.set_chrome_dark(openrecorder_ui::strips::chrome_dark());
-    let entry = state
-        .borrow()
-        .runtime
-        .entries()
-        .get(index)
-        .cloned()
-        .unwrap_or_default();
+    // Ghost rows edit their snapshot — C# `EditedMacroHotkey` is the
+    // orphaned `MacroHotkey` (absent from `HotkeyCollection`, so the
+    // edit never reaches the store or a re-registration).
+    let ghost_slot = is_ghost_row(index).then(|| index - GHOST_ROW_ID_BASE);
+    let entry = {
+        let st = state.borrow();
+        row_entry(&st.runtime.entries(), &st.ghosts, index)
+            .cloned()
+            .unwrap_or_default()
+    };
     launcher_dialogs::HotkeyDraft::load_entry(&entry, &form);
 
     // `MacroHotkey.OpenForEditing`: `UnregisterAllHotkeys()` before
@@ -1405,7 +1584,19 @@ fn open_edit_dialog(
                 let Some(form) = weak.upgrade() else { return };
                 let draft = launcher_dialogs::HotkeyDraft::from_form(&form);
                 let runtime = state.borrow().runtime.clone();
-                match commit_edit(&runtime, index, &draft) {
+                // Ghost row: `commit_edit` writes the store — a ghost
+                // has no store slot, so commit onto the snapshot like
+                // C#'s `EditedMacroHotkey` field writes + `FormatListItem`.
+                let committed = match ghost_slot {
+                    Some(slot) => state
+                        .borrow_mut()
+                        .ghosts
+                        .get_mut(slot)
+                        .map(|entry| draft.commit(entry))
+                        .unwrap_or(Ok(())),
+                    None => commit_edit(&runtime, index, &draft),
+                };
+                match committed {
                     Ok(()) => {
                         let _ = form.hide();
                         state.borrow_mut().dialog_open = false;
@@ -1430,10 +1621,21 @@ fn open_edit_dialog(
                         // `btnOK_Click` assigns the fields BEFORE the
                         // preventClosing check cancels the close — the
                         // invalid values stick on the entry (no re-register;
-                        // hotkeys stay down until the dialog closes).
-                        let mut mutated = runtime.entries().get(index).cloned().unwrap_or_default();
-                        draft.apply_unchecked(&mut mutated);
-                        runtime.store_entry(index, mutated);
+                        // hotkeys stay down until the dialog closes). For a
+                        // ghost row the mutation sticks on the snapshot.
+                        match ghost_slot {
+                            Some(slot) => {
+                                if let Some(entry) = state.borrow_mut().ghosts.get_mut(slot) {
+                                    draft.apply_unchecked(entry);
+                                }
+                            }
+                            None => {
+                                let mut mutated =
+                                    runtime.entries().get(index).cloned().unwrap_or_default();
+                                draft.apply_unchecked(&mut mutated);
+                                runtime.store_entry(index, mutated);
+                            }
+                        }
                         // `MessageBox.Show("Please enter a valid path.")` —
                         // the single-arg overload: empty caption, no icon,
                         // OK only. rfd has no icon-less level, so Warning is
@@ -1634,8 +1836,19 @@ fn set_dock_icon() {
 
 #[cfg(test)]
 mod tests {
-    use super::apply_delete_remap;
+    use super::{apply_delete_remap, row_entry, sorted_row_order, HotkeyEntry};
+    use openrecorder_ui::launcher_runtime::GHOST_ROW_ID_BASE;
     use std::collections::BTreeSet;
+
+    fn entry(vk: i32, path: &str) -> HotkeyEntry {
+        HotkeyEntry {
+            vk,
+            modifier: 0,
+            path: path.to_string(),
+            enabled: true,
+            registered: false,
+        }
+    }
 
     /// Sorted-view delete: view row 4 wraps entry index 2 while store
     /// index 4 is removed (`RemoveAt(val.Index)` bug). Entry 2 survives
@@ -1645,17 +1858,23 @@ mod tests {
     fn sorted_delete_hides_orphan_and_deselects_removed_row() {
         let mut view_order = vec![3, 1, 4, 0, 2];
         let mut hidden = BTreeSet::new();
+        let mut ghosts = Vec::new();
         let mut selection = BTreeSet::from([2, 4]);
         let mut anchor = Some(4);
         // pos=4: victim = view_order[4] = 2; store_len after removal = 4.
-        apply_delete_remap(
+        // `deleted=None` simulates an out-of-range RemoveAt — no ghost.
+        let ghost = apply_delete_remap(
             &mut view_order,
             &mut hidden,
+            &mut ghosts,
             &mut selection,
             &mut anchor,
             4,
             4,
+            None,
         );
+        assert_eq!(ghost, None);
+        assert!(ghosts.is_empty());
         assert_eq!(view_order, vec![3, 1, 4, 0]);
         assert_eq!(hidden, BTreeSet::from([2]));
         // i==pos (4) and i==victim (2) both leave; nothing left to shift.
@@ -1669,16 +1888,21 @@ mod tests {
     fn identity_delete_leaves_no_orphan() {
         let mut view_order: Vec<usize> = (0..5).collect();
         let mut hidden = BTreeSet::new();
+        let mut ghosts = Vec::new();
         let mut selection = BTreeSet::from([2, 4]);
         let mut anchor = Some(4);
-        apply_delete_remap(
+        let ghost = apply_delete_remap(
             &mut view_order,
             &mut hidden,
+            &mut ghosts,
             &mut selection,
             &mut anchor,
             2,
             4,
+            Some(&entry(0x58, "a.mcr")),
         );
+        assert_eq!(ghost, None);
+        assert!(ghosts.is_empty());
         // Slot 2 drops; surviving entry indices above store idx 2
         // shift down: rows now show entries {0,1,2,3} = old {0,1,3,4}.
         assert_eq!(view_order, vec![0, 1, 2, 3]);
@@ -1698,19 +1922,27 @@ mod tests {
         // already hidden orphans.
         let mut view_order = vec![0, 2, 4];
         let mut hidden = BTreeSet::from([1, 3]);
+        let mut ghosts = Vec::new();
         let mut selection = BTreeSet::new();
         let mut anchor = None;
         // pos=1 removes store idx 1 — which happens to BE a hidden
         // orphan, so it leaves `hidden`; the row at view pos 1 wraps
         // entry 2 -> new orphan at post-shift index 1; old hidden 3 -> 2.
-        apply_delete_remap(
+        // `deleted=Some` but no view_order slot holds live id 1 (it's a
+        // hidden orphan) -> no ghost row, like C# (no ListViewItem has
+        // that Tag).
+        let ghost = apply_delete_remap(
             &mut view_order,
             &mut hidden,
+            &mut ghosts,
             &mut selection,
             &mut anchor,
             1,
             4,
+            Some(&entry(0x59, "gone.mcr")),
         );
+        assert_eq!(ghost, None);
+        assert!(ghosts.is_empty());
         assert_eq!(view_order, vec![0, 3]);
         assert_eq!(hidden, BTreeSet::from([1, 2]));
     }
@@ -1725,17 +1957,121 @@ mod tests {
         // pos=2 removes store idx 2; the row's stale victim=4 is gone.
         let mut view_order = vec![3, 1, 4, 0];
         let mut hidden = BTreeSet::new();
+        let mut ghosts = Vec::new();
         let mut selection = BTreeSet::new();
         let mut anchor = None;
-        apply_delete_remap(
+        let ghost = apply_delete_remap(
             &mut view_order,
             &mut hidden,
+            &mut ghosts,
             &mut selection,
             &mut anchor,
             2,
             3,
+            Some(&entry(0x5A, "x.mcr")),
         );
+        // No view_order slot holds live id 2 (the deleted store entry)
+        // — its ListViewItem was the removed row itself, so no ghost.
+        assert_eq!(ghost, None);
+        assert!(ghosts.is_empty());
         assert_eq!(view_order, vec![2, 1, 0]);
         assert!(hidden.is_empty());
+    }
+
+    /// The audit's duplicate-row case: sorted view [2,0,1], delete view
+    /// pos 0 -> store index 0 is removed while the row bound to entry 0
+    /// (view slot 1) keeps its ListViewItem in C#. It must become a
+    /// ghost row with the deleted entry's snapshot — NOT collapse into
+    /// a duplicate live id.
+    #[test]
+    fn sorted_delete_keeps_orphan_row_as_ghost() {
+        let mut view_order = vec![2, 0, 1];
+        let mut hidden = BTreeSet::new();
+        let mut ghosts = Vec::new();
+        let mut selection = BTreeSet::from([0, 2]);
+        let mut anchor = Some(0);
+        let deleted = entry(0x58, "ghost.mcr");
+        // pos=0: victim = view_order[0] = 2; store_len after = 2.
+        let ghost = apply_delete_remap(
+            &mut view_order,
+            &mut hidden,
+            &mut ghosts,
+            &mut selection,
+            &mut anchor,
+            0,
+            2,
+            Some(&deleted),
+        );
+        assert_eq!(ghost, Some(GHOST_ROW_ID_BASE));
+        // Row order: [ghost(old entry 0), live new-0 (old entry 1)].
+        // Old entry 2 lost its row but survives in the store -> hidden.
+        assert_eq!(view_order, vec![GHOST_ROW_ID_BASE, 0]);
+        assert_eq!(ghosts, vec![deleted]);
+        assert_eq!(hidden, BTreeSet::from([1]));
+        // Selection: victim 2 (the removed row's entry) dropped; the
+        // ghost-bound row's id 0 followed it to the ghost id.
+        assert_eq!(selection, BTreeSet::from([GHOST_ROW_ID_BASE]));
+        // Anchor 0 is the ghost-bound row (not the removed victim) —
+        // it follows the row to the ghost id.
+        assert_eq!(anchor, Some(GHOST_ROW_ID_BASE));
+        // The ghost snapshot resolves display fields like a live row.
+        let entries: Vec<HotkeyEntry> = vec![entry(0x59, "b.mcr")];
+        let e = row_entry(&entries, &ghosts, view_order[0]).unwrap();
+        assert_eq!(e.path, "ghost.mcr");
+        assert_eq!(e.vk, 0x58);
+    }
+
+    /// A second sorted delete stacks ghost ids without colliding, and
+    /// ghost ids survive later store-index shifts untouched.
+    #[test]
+    fn ghost_ids_survive_later_deletes() {
+        let mut view_order = vec![GHOST_ROW_ID_BASE, 2, 0, 1];
+        let mut hidden = BTreeSet::new();
+        let mut ghosts = vec![entry(0x58, "g0.mcr")];
+        let mut selection = BTreeSet::new();
+        let mut anchor = None;
+        // pos=1 removes store idx 1; row at slot 1 wraps entry 2.
+        let ghost = apply_delete_remap(
+            &mut view_order,
+            &mut hidden,
+            &mut ghosts,
+            &mut selection,
+            &mut anchor,
+            1,
+            2,
+            Some(&entry(0x59, "g1.mcr")),
+        );
+        // Live id 1 sits at view slot 3 -> second ghost row.
+        assert_eq!(ghost, Some(GHOST_ROW_ID_BASE + 1));
+        assert_eq!(ghosts.len(), 2);
+        // pos=1 removes view slot 1 (victim=2). Remaining [G,0,1]; the
+        // live id 1 at slot 2 becomes ghost+1; live id 0 stays (0 < pos).
+        assert_eq!(
+            view_order,
+            vec![GHOST_ROW_ID_BASE, 0, GHOST_ROW_ID_BASE + 1]
+        );
+        // victim=2 -> orphan post-shift = 1 < store_len 2 -> hidden.
+        assert_eq!(hidden, BTreeSet::from([1]));
+    }
+
+    /// `sorted_row_order` sorts ghost rows by their snapshot text
+    /// alongside live entries — C# `ListView.Sort` orders every item.
+    #[test]
+    fn sorted_row_order_includes_ghost_rows() {
+        let entries = vec![
+            entry(0x5A, "z.mcr"), // "Z"
+            entry(0x58, "a.mcr"), // "X"
+        ];
+        let ghosts = vec![entry(0x59, "m.mcr")]; // "Y"
+        let ghost_id = GHOST_ROW_ID_BASE;
+        let view_order = vec![0, ghost_id, 1];
+        let hidden = BTreeSet::new();
+        // Hotkey column ascending: X(0x58), Y(0x59 ghost), Z(0x5A) ->
+        // live ids [1, 0] interleaved with the ghost by display text.
+        let order = sorted_row_order(&entries, &ghosts, &view_order, &hidden, 0, true);
+        assert_eq!(order, vec![1, ghost_id, 0]);
+        // Macro column descending: z.mcr, m.mcr(ghost), a.mcr.
+        let order = sorted_row_order(&entries, &ghosts, &view_order, &hidden, 1, false);
+        assert_eq!(order, vec![0, ghost_id, 1]);
     }
 }

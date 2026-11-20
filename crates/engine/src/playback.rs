@@ -45,6 +45,12 @@
 //! - "Reset all RepeatCommand counters" in `Start()` is a no-op here:
 //!   `RepeatState` lives on `CommandContext::repeaters`, which the engine
 //!   clears — the Rust port moved loop state off the command objects.
+//! - `pause_execution` slices its sleep into <=50ms chunks checking
+//!   `is_stopped` twice per slice, while the C# `PauseExecution` sleeps
+//!   the FULL remaining time in a single `MsgWaitForMultipleObjects`
+//!   call (abort latency ~= the rest of the delay). The port's abort
+//!   latency is therefore <=~50ms — a deliberate improvement already
+//!   approximated by the verified C# port (see `command.rs`).
 //!
 //! `PlaybackHost` still sits behind `Mutex<Box<dyn ..>>` (its methods take
 //! `&mut self`), but [`PlaybackProxy`] locks it per method call rather than
@@ -648,6 +654,15 @@ impl Shared {
     /// then register. `vk <= 0` leaves tracking untouched (the original
     /// only ever registers non-empty hotkeys, and a live registration
     /// outlives a settings edit mid-playback).
+    ///
+    /// `<= 0` rather than C# `Hotkey.Empty`'s `keyCode == 0`: skipping
+    /// and attempting observably differ — with `== 0` a negative VK
+    /// would unregister the tracked chord and then fail
+    /// `try_register_hotkey`, leaving NOTHING armed, while `<= 0` keeps
+    /// the live registration. The original never hits this (its
+    /// `_hkAbort`/`_hkPause` KeyCodes freeze at PlaybackForm load, and
+    /// Settings is modal), and `<= 0` also avoids registering dead
+    /// entries on the macOS backend which accepts any VK.
     fn rearm_playback_chord(
         &self,
         slot: &Mutex<Option<(i32, HotkeyModifiers)>>,

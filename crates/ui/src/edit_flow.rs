@@ -682,6 +682,10 @@ pub struct AppState {
     /// ListView incremental-search buffer + last keystroke (type-ahead).
     type_buf: String,
     type_at: std::time::Instant,
+    /// Set by the app tick while recording or playback is live — the
+    /// C# owner window is hidden and its hotkeys unregistered, so menu
+    /// edits are unreachable; this guards the programmatic path too.
+    transport_live: bool,
 }
 
 impl Default for AppState {
@@ -743,6 +747,7 @@ impl AppState {
             x_times_restore: None,
             type_buf: String::new(),
             type_at: std::time::Instant::now() - std::time::Duration::from_secs(60),
+            transport_live: false,
         }
     }
 
@@ -815,6 +820,12 @@ impl AppState {
 
     pub fn dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// App tick reports recording/playback liveness so `dispatch` can
+    /// refuse undo/redo while the C# owner would be hidden.
+    pub fn set_transport_live(&mut self, live: bool) {
+        self.transport_live = live;
     }
 
     /// C# `_dirty && !ConfirmDiscard()` gate — true when the next
@@ -2769,6 +2780,11 @@ impl AppState {
         // disables the owner, so every menu/context-menu action is a
         // no-op while an edit/insert dialog is pending.
         if self.pending_dialog.is_some() {
+            return MenuOutcome::Unhandled;
+        }
+        if self.transport_live && matches!(action, "edit.undo" | "edit.redo") {
+            // C# has no undo path while the owner is hidden for
+            // recording/playback — keep the programmatic dispatch honest.
             return MenuOutcome::Unhandled;
         }
         // `file.open-recent:<path>` carries its payload in the id.
