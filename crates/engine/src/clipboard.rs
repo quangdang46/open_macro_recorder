@@ -23,9 +23,10 @@ const SET_CLIPBOARD_POLL: Duration = Duration::from_millis(10);
 /// Opaque clipboard snapshot — port of the `object` returned by
 /// `ClipboardHelper.Snapshot()`. `Formats` wraps whatever
 /// `PlatformHost::clipboard_snapshot_formats` produced (the Windows backend
-/// skips the GDI-handle formats CF_BITMAP/CF_METAFILEPICT/CF_PALETTE/
-/// CF_ENHMETAFILE — C# enumerates them but their handle payloads can't
-/// round-trip through HGLOBAL anyway); `Text` is the text-only
+/// skips the handle-backed formats CF_BITMAP/CF_PALETTE/CF_ENHMETAFILE —
+/// their GlobalLock fails anyway; CF_METAFILEPICT(3) is HGLOBAL-backed
+/// and DOES round-trip, matching the reference original which skips
+/// nothing); `Text` is the text-only
 /// fallback used when all-formats snapshots are unsupported.
 pub enum ClipboardSnapshot {
     Formats(Box<dyn Any + Send>),
@@ -60,7 +61,8 @@ pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
 /// mismatched read just burns the deadline. Hosts that can't read the
 /// clipboard back at all (`None`, e.g. the headless default) return
 /// right after the set, like the C#'s `ClipboardGetText == null` early
-/// return.
+/// return; real backends return `Some("")` on failure so the poll still
+/// runs (C# `ClipboardGet` never yields null).
 pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) {
     host.clipboard_set_text(text);
     if host.clipboard_get_text().is_none() {

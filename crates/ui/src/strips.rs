@@ -716,6 +716,8 @@ fn schedule_chrome_attempt<T: slint::ComponentHandle + 'static>(
             // which is sampled once at `Window::window_handle()` time).
             let applied = weak.upgrade().is_some_and(|form| apply(form.window()));
             if applied {
+                #[cfg(target_os = "macos")]
+                record_chrome_owner(&weak);
                 return;
             }
             let n = attempts.get() + 1;
@@ -901,6 +903,8 @@ fn schedule_alpha_attempt<T: slint::ComponentHandle + 'static>(
         crate::dialog_shell::guard_dialog_action(move || {
             let applied = weak.upgrade().is_some_and(|form| apply(form.window()));
             if applied {
+                #[cfg(target_os = "macos")]
+                record_chrome_owner(&weak);
                 return;
             }
             let n = attempts.get() + 1;
@@ -1291,6 +1295,16 @@ pub static DIALOG_CHROME_WINDOWS: std::sync::Mutex<
     std::collections::BTreeMap<usize, ChromeWindowEntry>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Owner-liveness probes for [`DIALOG_CHROME_WINDOWS`] entries, keyed
+/// by the same NSWindow address. `hide()` maps to `orderOut` (no
+/// NSWindowWillClose), so an invisible entry can be either a dead
+/// dialog (leak) or a live dialog temporarily hidden by a capture
+/// picker — only the component `Weak` can tell them apart.
+#[cfg(target_os = "macos")]
+pub static DIALOG_CHROME_OWNERS: std::sync::Mutex<
+    std::collections::BTreeMap<usize, Box<dyn Fn() -> bool + Send + Sync>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 #[cfg(target_os = "macos")]
 fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, mode: DialogChrome) -> bool {
     use objc2_app_kit::{NSModalPanelWindowLevel, NSView, NSWindowStyleMask};
@@ -1368,6 +1382,43 @@ fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, mode: DialogChrome) -> 
     true
 }
 
+/// NSWindow address for a Slint window on macOS — the same key
+/// [`register_chrome_window`] uses. `None` off-AppKit or pre-realisation.
+#[cfg(target_os = "macos")]
+fn appkit_window_key(window: &slint::Window) -> Option<usize> {
+    use objc2_app_kit::NSView;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = window.window_handle();
+    let Ok(rwh) = handle.window_handle() else {
+        return None;
+    };
+    let RawWindowHandle::AppKit(appkit) = rwh.as_raw() else {
+        return None;
+    };
+    unsafe {
+        let view = &*(appkit.ns_view.as_ptr() as *const NSView);
+        view.window()
+            .map(|w| objc2::rc::Retained::as_ptr(&w) as usize)
+    }
+}
+
+/// Store a component-liveness probe for the window `weak` owns, so the
+/// chrome-map sweep can distinguish a dead dialog (orderOut, never
+/// `close`) from a live one temporarily hidden by a capture picker.
+#[cfg(target_os = "macos")]
+fn record_chrome_owner<T: slint::ComponentHandle + 'static>(weak: &slint::Weak<T>) {
+    let Some(key) = weak.upgrade().and_then(|f| appkit_window_key(f.window())) else {
+        return;
+    };
+    let probe_weak = weak.clone();
+    if let Ok(mut owners) = DIALOG_CHROME_OWNERS.lock() {
+        owners.insert(
+            key,
+            Box::new(move || probe_weak.upgrade().is_some()) as Box<dyn Fn() -> bool + Send + Sync>,
+        );
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn register_chrome_window(
     window: &objc2::rc::Retained<objc2_app_kit::NSWindow>,
@@ -1386,11 +1437,21 @@ fn register_chrome_window(
         //
         // `hide()` maps to `orderOut`, which does NOT post
         // NSWindowWillClose — a closed-but-never-`close`d dialog would
-        // keep its entry (and retained window) forever. Every
-        // registered no-frame dialog is built fresh per open and only
-        // ever hides on close, so sweeping invisible entries here is
-        // safe and bounds the leak to "until the next dialog opens".
-        set.retain(|_, e| e.0.isVisible());
+        // keep its entry (and retained window) forever. Sweep entries
+        // that are BOTH invisible and owner-dead: a live dialog
+        // temporarily hidden by a capture picker (`parent.Hide()`)
+        // must keep its entry or it loses caption drag on restore.
+        // Entries with no probe are kept (can't prove they're dead).
+        let owners = DIALOG_CHROME_OWNERS.lock().ok();
+        set.retain(|k, e| {
+            e.0.isVisible()
+                || owners
+                    .as_ref()
+                    .and_then(|o| o.get(k))
+                    .map(|alive| alive())
+                    .unwrap_or(true)
+        });
+        drop(owners);
         set.insert(key, ChromeWindowEntry(window.clone(), chrome));
     }
     // Drop the map entry when THIS window closes; afterwards the
@@ -1417,6 +1478,9 @@ fn register_chrome_window(
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let Ok(mut set) = DIALOG_CHROME_WINDOWS.lock() {
                     set.remove(&key);
+                }
+                if let Ok(mut owners) = DIALOG_CHROME_OWNERS.lock() {
+                    owners.remove(&key);
                 }
             }));
         },

@@ -124,7 +124,19 @@ impl MacosHost {
             x1 = x1.max(mx as i64 + mw as i64);
             y1 = y1.max(my as i64 + mh as i64);
         }
-        (x1 > i64::MIN && y1 > i64::MIN).then_some((x1, y1))
+        // A union lying entirely at negative coordinates (e.g. lid-
+        // closed MacBook with only a left-positioned external active)
+        // would report a non-positive "size" while capture still works
+        // — fall back to the main display dims instead.
+        (x1 > i64::MIN && y1 > i64::MIN && x1 > 0 && y1 > 0).then_some((x1, y1))
+    }
+
+    /// C# `Screen.PrimaryScreen.Bounds` — the main display's own
+    /// width/height, NOT the monitor union (window centering and strip
+    /// placement must match the primary-only semantics).
+    fn primary_display_size(&self) -> (i32, i32) {
+        let b = CGDisplay::main().bounds();
+        (b.size.width as i32, b.size.height as i32)
     }
 
     fn stamp_injected(&self) {
@@ -336,13 +348,21 @@ impl PlatformHost for MacosHost {
     fn screen_width(&self) -> i32 {
         self.screen_union_edges()
             .map(|(x1, _)| x1 as i32)
-            .unwrap_or_else(|| CGDisplay::main().bounds().size.width as i32)
+            .unwrap_or_else(|| self.primary_display_size().0)
     }
 
     fn screen_height(&self) -> i32 {
         self.screen_union_edges()
             .map(|(_, y1)| y1 as i32)
-            .unwrap_or_else(|| CGDisplay::main().bounds().size.height as i32)
+            .unwrap_or_else(|| self.primary_display_size().1)
+    }
+
+    fn primary_screen_width(&self) -> i32 {
+        self.primary_display_size().0
+    }
+
+    fn primary_screen_height(&self) -> i32 {
+        self.primary_display_size().1
     }
 
     /// Capture `rect` (global points, exclusive right/bottom) to RGB24 —
@@ -373,7 +393,11 @@ impl PlatformHost for MacosHost {
         // Intersect with the union of all monitor bounds. A single
         // flaky monitor must not fail the whole capture — skip it.
         let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
-        for m in Monitor::all().ok()? {
+        // `Monitor::all()` failure falls back to the main display like
+        // `screen_width`/`screen_height` do — a transient enumeration
+        // error must not kill every capture.
+        let monitors = Monitor::all().unwrap_or_default();
+        for m in monitors {
             let (Ok(mx), Ok(my), Ok(mw), Ok(mh)) = (m.x(), m.y(), m.width(), m.height()) else {
                 continue;
             };
@@ -385,7 +409,13 @@ impl PlatformHost for MacosHost {
             y1 = y1.max(my + mh);
         }
         if x1 <= x0 || y1 <= y0 {
-            return None;
+            // Enumeration produced nothing usable — clamp to the main
+            // display bounds instead of failing outright.
+            let b = CGDisplay::main().bounds();
+            x0 = b.origin.x as i64;
+            y0 = b.origin.y as i64;
+            x1 = x0 + b.size.width as i64;
+            y1 = y0 + b.size.height as i64;
         }
         let left = (rect.left as i64).clamp(x0, x1);
         let top = (rect.top as i64).clamp(y0, y1);

@@ -54,19 +54,24 @@ fn close_clipboard() {
     }
 }
 
-/// `ClipboardGet` — CF_UNICODETEXT as a Rust String. `None` when the
-/// clipboard can't be opened or holds no text (the C# returned "").
+/// `ClipboardGet` — CF_UNICODETEXT as a Rust String. The C# returns
+/// `""` on EVERY failure path (open fail, no CF_UNICODETEXT, lock
+/// fail), so this never returns `None`: an unreadable clipboard reads
+/// as empty text, which also makes `SetClipboardValue`'s 1 s verify
+/// poll run to the deadline under contention like the original.
 pub fn clipboard_get_text() -> Option<String> {
     if !open_clipboard() {
-        return None;
+        return Some(String::new());
     }
     let result = (|| {
         // SAFETY: clipboard is open; handle is valid until CloseClipboard.
-        let handle = unsafe { GetClipboardData(CF_UNICODETEXT) }.ok()?;
+        let Some(handle) = (unsafe { GetClipboardData(CF_UNICODETEXT) }.ok()) else {
+            return Some(String::new());
+        };
         let hglobal = HGLOBAL(handle.0);
         let ptr = unsafe { GlobalLock(hglobal) };
         if ptr.is_null() {
-            return None;
+            return Some(String::new());
         }
         // Read UTF-16 code units up to the NUL terminator, bounded by the
         // HGLOBAL size so a non-NUL-terminated CF_UNICODETEXT can't read
@@ -209,7 +214,8 @@ pub fn clipboard_snapshot_formats() -> ClipboardSnapshot {
                 continue;
             }
             let size = GlobalSize(hglobal);
-            if size <= isize::MAX as usize {
+            // C# `ClipboardSnapshotAll` skips `size > int.MaxValue`.
+            if size <= i32::MAX as usize {
                 let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
                 list.push((format, bytes));
             }

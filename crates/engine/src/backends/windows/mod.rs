@@ -337,9 +337,10 @@ impl PlatformHost for WindowsHost {
     fn foreground_window_rect_strict(&self) -> Option<Option<Rect>> {
         screen::foreground_window_rect_strict()
     }
-    /// C# compatibility: desktop / taskbar (`Shell_TrayWnd`) / own-process window.
-    /// No `SHQueryUserNotificationState` fullscreen check — the C# never
-    /// had one (see `window.rs` docs).
+    /// C# compatibility: desktop / taskbar (`Shell_TrayWnd`) / the record-strip
+    /// HWND (reference `RecordForm.cs` compares `this.Handle`, NOT
+    /// `Process.Id` like the xplat). No `SHQueryUserNotificationState`
+    /// fullscreen check — the C# never had one (see `window.rs` docs).
     fn is_foreground_window_special(&self) -> bool {
         window::is_foreground_window_special()
     }

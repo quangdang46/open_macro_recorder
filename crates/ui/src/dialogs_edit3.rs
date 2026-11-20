@@ -247,8 +247,10 @@ pub fn color_picker_confirm(
 /// Size the overlay window to the host screen — the C# form is
 /// `WindowState=Maximized` on the primary display.
 pub fn overlay_set_screen(form: &ImageOverlayForm, host: &dyn PlatformHost) {
-    form.set_screen_width(host.screen_width() as f32);
-    form.set_screen_height(host.screen_height() as f32);
+    // C# maximizes on the PRIMARY display (`Screen.PrimaryScreen`),
+    // not the all-monitor union.
+    form.set_screen_width(host.primary_screen_width() as f32);
+    form.set_screen_height(host.primary_screen_height() as f32);
 }
 
 /// `region-selected(x, y, w, h)` floats (window px == screen px, overlay

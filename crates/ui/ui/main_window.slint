@@ -1221,6 +1221,25 @@ export component MainWindow inherits Window {
                             // don't let Enter/double-click fire through it.
                             if (!root.menu-owns-keys) { root.command-activate(i); }
                         }
+                        activate-selection() => {
+                            // Empty-area double-click: same modal gate,
+                            // same SelectedItems[0] edit path.
+                            if (!root.menu-owns-keys) { root.command-activate(-1); }
+                        }
+                        pointer-down() => {
+                            // ToolStripManager: a click outside the menu
+                            // strip ends keyboard menu mode (the list is
+                            // outside it). Mirrors the `dismissed` reset.
+                            if (root.menu-kb) {
+                                root.menu-kb = false;
+                                root.menu-sel-top = -1;
+                                root.menu-sel-drop = -1;
+                                root.menu-sel-mid = -1;
+                                root.menu-sel-leaf = -1;
+                                root.menu-sub1 = -1;
+                                root.menu-sub2 = -1;
+                            }
+                        }
                         delete-request() => {
                             if (!root.menu-owns-keys) { root.command-delete-request(); }
                         }
@@ -1247,10 +1266,15 @@ export component MainWindow inherits Window {
                         }
                         context-menu-request(x, y) => {
                             // List-local -> body coords: 24px MenuStrip +
-                            // palette rail 41px (60 design * ~0.68
-                            // AutoScale) + the 4px/5px Margin inset
-                            // (Margin is not autoscaled) + toolbar 34px.
-                            root.context-menu-x = 45px + x;
+                            // palette rail (41px design ~0.68 AutoScale,
+                            // 0px when "Show insert toolbar" is off) +
+                            // the 4px/5px Margin inset (Margin is not
+                            // autoscaled) + toolbar 34px. The C#
+                            // ContextMenuStrip opens at the cursor, so
+                            // the rail width must track its visibility.
+                            root.context-menu-x =
+                                (root.insert-toolbar-visible ? 41px : 0px)
+                                + 4px + x;
                             root.context-menu-y =
                                 24px
                                 + (root.standard-toolbar-visible ? 34px : 0px)

@@ -91,6 +91,11 @@ export component CommandList inherits Rectangle {
     callback focus-changed(int);
     // Enter or double-click on `current-index` — open the edit dialog.
     callback activate(int);
+    // `ListView.DoubleClick` is a control-level event: it also fires on
+    // empty client space and edits `SelectedItems[0]` (no-op when the
+    // selection is empty). Rows call `activate(i)`; empty-ta reports
+    // through this callback instead.
+    callback activate-selection();
     // Backspace — delete the current selection.
     callback delete-request();
     // Row drag reorder — fires once on release after a >4px press-drag.
@@ -120,6 +125,10 @@ export component CommandList inherits Rectangle {
     // the list has focus. Returns true when consumed so named keys
     // (arrows/Enter/Space arrive as PUA/control text) fall through.
     callback type-ahead(string) -> bool;
+    // Any pointer press inside the list client area — WinForms
+    // ToolStripManager ends keyboard menu mode on a click outside the
+    // menu strip, so the parent clears `menu-kb` here.
+    callback pointer-down();
 
     // ---- metrics (keep in sync with command_list.rs / MainForm.cs) ------
     private property <length> row-h: 17px;      // WinForms item height (16px image + 1px gridline, measured)
@@ -170,11 +179,17 @@ export component CommandList inherits Rectangle {
         width: root.list-w;
         height: 100%;
         pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down
-                && ev.button == PointerEventButton.right) {
-                fs.focus();
-                root.context-menu-request(empty-ta.mouse-x, empty-ta.mouse-y);
+            if (ev.kind == PointerEventKind.down) {
+                root.pointer-down();
+                if (ev.button == PointerEventButton.right) {
+                    fs.focus();
+                    root.context-menu-request(empty-ta.mouse-x, empty-ta.mouse-y);
+                }
             }
+        }
+        double-clicked => {
+            fs.focus();
+            root.activate-selection();
         }
     }
 
@@ -324,6 +339,9 @@ export component CommandList inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down) {
+                        root.pointer-down();
+                    }
                     if (ev.kind == PointerEventKind.down
                         && ev.button == PointerEventButton.left) {
                         // WinForms ListView applies selection on mouse-DOWN,
@@ -368,23 +386,36 @@ export component CommandList inherits Rectangle {
                             // the TouchArea keeps pointer capture while
                             // pressed, so the drag tracks outside the row.
                             let cy = i * root.row-h + row-ta.mouse-y;
-                            let h = max(
-                                min(floor(cy / root.row-h),
-                                    root.rows.length - 1), 0);
-                            root.drop-row = h;
-                            // DragOver midpoint rule: AppearsAfterItem when
-                            // point.Y > itemRect.Top + Height/2.
-                            root.drop-after =
-                                cy - h * root.row-h > root.row-h / 2;
-                            // Edge auto-scroll while dragging.
+                            // vy is flick-viewport coords: 0 at the
+                            // flickable's top edge, which sits below the
+                            // header. The native ListView auto-scrolls in
+                            // symmetric edge bands measured from the
+                            // client area, not skewed by header-h.
                             let vy = cy + flick.content-y;
-                            if (vy < root.header-h + 24px) {
-                                flick.content-y =
-                                    min(flick.content-y + 8px, 0px);
-                            } else if (vy > root.header-h + root.view-h - 24px) {
-                                flick.content-y =
-                                    max(flick.content-y - 8px,
-                                        -root.max-scroll);
+                            // DragLeave equivalent: the pointer left the
+                            // ListView (header included) — hide the mark.
+                            if (vy < -root.header-h || vy > root.view-h
+                                || row-ta.mouse-x < 0px
+                                || row-ta.mouse-x > root.list-w) {
+                                root.drop-row = -1;
+                            } else {
+                                let h = max(
+                                    min(floor(cy / root.row-h),
+                                        root.rows.length - 1), 0);
+                                root.drop-row = h;
+                                // DragOver midpoint rule: AppearsAfterItem
+                                // when point.Y > itemRect.Top + Height/2.
+                                root.drop-after =
+                                    cy - h * root.row-h > root.row-h / 2;
+                                // Edge auto-scroll while dragging.
+                                if (vy < 24px) {
+                                    flick.content-y =
+                                        min(flick.content-y + 8px, 0px);
+                                } else if (vy > root.view-h - 24px) {
+                                    flick.content-y =
+                                        max(flick.content-y - 8px,
+                                            -root.max-scroll);
+                                }
                             }
                         }
                     } else if (ev.kind == PointerEventKind.up

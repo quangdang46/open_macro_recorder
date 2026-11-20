@@ -1426,8 +1426,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // with window height, so rebuild the hidden-entry model + popup size
         // whenever it changes (VerticalStackWithOverflow compatibility).
         let mut last_overflow_cutoff: Option<i32> = None;
-        let screen_w = recorder.host().screen_width();
-        let screen_h = recorder.host().screen_height();
+        // C# `Screen.PrimaryScreen.Bounds` — primary display only;
+        // `screen_width` is the all-monitor union edge (engine clamps).
+        let screen_w = recorder.host().primary_screen_width();
+        let screen_h = recorder.host().primary_screen_height();
         let tick = slint::Timer::default();
         tick.start(slint::TimerMode::Repeated, SHELL_TICK, move || {
             guard_ui_action(|| {
@@ -1473,8 +1475,15 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     .unwrap_or_else(|e| e.into_inner())
                     .drain(..)
                     .collect();
-                for req in reqs {
-                    handle_show_me(req, &ctx, &win);
+                // C# `LastOpenFile` is last-writer-wins: N rapid second
+                // instances each broadcast WM_SHOWME, and EVERY handler
+                // reads the registry value at handle time — i.e. the
+                // LAST forwarded path, N times. Our queued requests are
+                // the broadcasts; resolve each against the newest one.
+                if let Some(latest) = reqs.last() {
+                    for _ in &reqs {
+                        handle_show_me(latest.clone(), &ctx, &win);
+                    }
                 }
 
                 // `.mcr` file watcher (`InitFileSystemWatcher`): each queued
@@ -1606,7 +1615,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         // basis is `Bounds.Width` (the original quirk —
                         // full screen width, NOT the working-area width).
                         let s = recorder.settings();
-                        let w = recorder.host().screen_width();
+                        // RecordForm uses `Screen.PrimaryScreen.Bounds.Width`
+                        // — primary display, not the monitor union.
+                        let w = recorder.host().primary_screen_width();
                         let (wa_left, wa_top, _) = ui::strips::working_area_origin_extent(w);
                         let (x, y) = ui::strips::record_strip_origin(
                             wa_left,
@@ -1637,7 +1648,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         // `WorkingArea.Width` (unlike RecordForm's
                         // Bounds.Width quirk).
                         let s = recorder.settings();
-                        let w = recorder.host().screen_width();
+                        let w = recorder.host().primary_screen_width();
                         let (wa_left, wa_top, wa_w) = ui::strips::working_area_origin_extent(w);
                         let (x, y) = ui::strips::playback_strip_origin(
                             wa_left,

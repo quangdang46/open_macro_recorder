@@ -1934,7 +1934,12 @@ impl RecorderApp {
         // cycling mains here would unregister them; C# keeps every
         // hotkey dead for the whole RecordForm session and re-arms on
         // stop, which `finish_recording` already does.
-        if !self.inner.is_recording() {
+        // A live playback owns the chord slots (abort/pause/step or a
+        // WAIT FOR USER resume chord) — cycling mains here would
+        // unregister the engine's hotkeys. Unreachable in C# (the
+        // settings dialog is modal over a hidden main window) but
+        // guard anyway for queued UiRequest paths.
+        if !self.inner.is_recording() && !self.is_playing() {
             self.inner.clear_armed_hotkeys();
             self.inner.register_main_hotkeys();
         }

@@ -38,14 +38,13 @@ use openrecorder_engine::host::PlatformHost;
 use openrecorder_engine::primitives::HotkeyModifiers;
 use openrecorder_engine::settings::Settings;
 use openrecorder_engine::settings_store::MAX_RECENT_FILES;
-use slint::{Color, Model as _, ModelRc, SharedString, VecModel};
+use slint::{Model as _, ModelRc, SharedString, VecModel};
 
 use crate::edit_flow::DelayResetMode;
 use crate::hotkey::{key_name, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
 use crate::{
-    AboutForm, BulkEditTimeoutsForm, ColorPickerForm, ExceptionForm, HotkeyBindDialog,
-    HotkeyBindRow, ImageOverlayForm, PromptForm, ScheduleForm, SettingsForm, TrialForm,
-    UpdateFailForm, UpdateProgressForm, WelcomeForm,
+    AboutForm, BulkEditTimeoutsForm, ExceptionForm, HotkeyBindDialog, HotkeyBindRow, PromptForm,
+    ScheduleForm, SettingsForm, TrialForm, UpdateFailForm, UpdateProgressForm, WelcomeForm,
 };
 
 // ===========================================================================
@@ -749,11 +748,14 @@ impl ScheduleSpec {
     }
 
     /// `TaskName()` — `Path.GetFileName(MacroFilePath) + " - Macro"`.
+    /// Platform separators only (unix: `/`; the backslash is a legal
+    /// filename char there), matching `Path.GetFileName` on the host.
     pub fn task_name(macro_file_path: &str) -> String {
-        let file_name = macro_file_path
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(macro_file_path);
+        let seps: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+        let file_name = match macro_file_path.rfind(seps) {
+            Some(i) => &macro_file_path[i + 1..],
+            None => macro_file_path,
+        };
         format!("{file_name} - Macro")
     }
 }
@@ -1108,131 +1110,9 @@ pub fn exception_copy_details(host: &dyn PlatformHost, text: &str) {
     host.clipboard_set_text(text);
 }
 
-/// After a successful copy the C# button disables itself; the shell
-/// should flip `copy-enabled` to false (kept as a data helper for tests).
-pub fn exception_mark_copied(copy_enabled: &mut bool) {
-    *copy_enabled = false;
-}
-
-// ---- Slint wrappers -------------------------------------------------------
-
-pub fn exception_draft_from_form(form: &ExceptionForm) -> (String, bool) {
-    (
-        form.get_exception_text().to_string(),
-        form.get_copy_enabled(),
-    )
-}
-
 pub fn apply_exception_to_form(form: &ExceptionForm, text: &str) {
     form.set_exception_text(text.into());
     form.set_copy_enabled(true);
-}
-
-// ===========================================================================
-// ColorPickerForm (284x122) — live cursor-color sampler (50ms poll, F2)
-// ===========================================================================
-
-/// `timer1_Tick`/`KeyUp(F2)` result: cursor position + pixel as `0xRRGGBB`.
-/// (`PlatformHost::get_pixel_rgb` already returns the post-`SwitchColorFormatBGRRGB`
-/// 0xRRGGBB layout — no BGR swap needed here.)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ColorSample {
-    pub x: i32,
-    pub y: i32,
-    pub rgb: u32,
-}
-
-/// `timer1_Tick` body: sample the pixel under the cursor. `None` when the
-/// host can't report the cursor position or the pixel (unsupported
-/// backend — the C# WinApi calls never fail, ours can).
-pub fn sample_cursor_pixel(host: &dyn PlatformHost) -> Option<ColorSample> {
-    let (x, y) = host.get_cursor_pos()?;
-    // CLR_INVALID -> 0x00FF00FF magenta like the C# color-picker readout.
-    let rgb = host.get_pixel_rgb(x, y).unwrap_or(0xFF00FF);
-    Some(ColorSample { x, y, rgb })
-}
-
-fn rgb_to_color(rgb: u32) -> Color {
-    Color::from_rgb_u8(
-        ((rgb >> 16) & 0xff) as u8,
-        ((rgb >> 8) & 0xff) as u8,
-        (rgb & 0xff) as u8,
-    )
-}
-
-/// Write a [`ColorSample`] into the readout fields (`lblX`/`lblY` text +
-/// `lblColor.BackColor`). `last-*` properties are only set by
-/// [`confirm_color_picker`] — they record the committed F2 sample.
-pub fn apply_color_sample_to_form(form: &ColorPickerForm, sample: &ColorSample) {
-    form.set_cursor_x(sample.x.to_string().as_str().into());
-    form.set_cursor_y(sample.y.to_string().as_str().into());
-    form.set_sampled_color(rgb_to_color(sample.rgb));
-}
-
-/// `timer1_Tick` equivalent — poll once and update the form. Returns the
-/// sample (or `None` when unsupported) so callers can also stash it.
-pub fn poll_color_picker(form: &ColorPickerForm, host: &dyn PlatformHost) -> Option<ColorSample> {
-    let sample = sample_cursor_pixel(host)?;
-    apply_color_sample_to_form(form, &sample);
-    Some(sample)
-}
-
-/// `ColorPickerForm_KeyUp` F2 path: re-sample at confirm time, write the
-/// `last-*` props and return the committed `(x, y, rgb)`.
-pub fn confirm_color_picker(
-    form: &ColorPickerForm,
-    host: &dyn PlatformHost,
-) -> Option<ColorSample> {
-    let sample = sample_cursor_pixel(host)?;
-    apply_color_sample_to_form(form, &sample);
-    form.set_last_x(sample.x);
-    form.set_last_y(sample.y);
-    form.set_last_rgb(sample.rgb as i32);
-    Some(sample)
-}
-
-// ===========================================================================
-// ImageOverlayForm — fullscreen rubber-band region select
-// ===========================================================================
-
-/// `SelectedRectangle` — normalized (x, y always the top-left) like the
-/// Slint drag math (`min`/`abs`).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct OverlayRegion {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-impl OverlayRegion {
-    /// `EditFindImageOverlayForm_MouseUp`: rectangle from the press point
-    /// to the current cursor, normalized.
-    pub fn from_drag(start: (f32, f32), current: (f32, f32)) -> Self {
-        Self {
-            x: start.0.min(current.0),
-            y: start.1.min(current.1),
-            width: (current.0 - start.0).abs(),
-            height: (current.1 - start.1).abs(),
-        }
-    }
-
-    /// C# `new Rectangle(0,0,0,0)` initial value — a click without drag.
-    pub fn empty() -> Self {
-        Self {
-            x: 0.0,
-            y: 0.0,
-            width: 0.0,
-            height: 0.0,
-        }
-    }
-}
-
-/// Rust knows the monitor metrics; size the overlay to the screen before
-/// showing (the `.slint` defaults to 1920x1080).
-pub fn apply_overlay_screen_size(form: &ImageOverlayForm, width: f32, height: f32) {
-    form.set_screen_width(width);
-    form.set_screen_height(height);
 }
 
 // ===========================================================================
@@ -1713,55 +1593,6 @@ mod tests {
         let host = TestHost::default();
         exception_copy_details(&host, "boom\ntrace");
         assert_eq!(host.clipboard.lock().unwrap().as_slice(), ["boom\ntrace"]);
-        let mut enabled = true;
-        exception_mark_copied(&mut enabled);
-        assert!(!enabled);
-    }
-
-    #[test]
-    fn color_sample_reads_cursor_pixel() {
-        let host = TestHost::default();
-        let s = sample_cursor_pixel(&host).unwrap();
-        assert_eq!(
-            s,
-            ColorSample {
-                x: 10,
-                y: 20,
-                rgb: 0xA1B2C3
-            }
-        );
-        // No cursor -> None.
-        let host2 = TestHost {
-            cursor: None,
-            ..Default::default()
-        };
-        assert!(sample_cursor_pixel(&host2).is_none());
-        // Pixel read failure -> CLR_INVALID magenta like the C# readout.
-        let host3 = TestHost {
-            pixel: None,
-            ..Default::default()
-        };
-        assert_eq!(sample_cursor_pixel(&host3).unwrap().rgb, 0xFF00FF);
-    }
-
-    #[test]
-    fn overlay_region_normalizes_drag_direction() {
-        // Drag up-left.
-        let r = OverlayRegion::from_drag((100.0, 100.0), (40.0, 30.0));
-        assert_eq!(
-            r,
-            OverlayRegion {
-                x: 40.0,
-                y: 30.0,
-                width: 60.0,
-                height: 70.0
-            }
-        );
-        // Drag down-right.
-        let r = OverlayRegion::from_drag((10.0, 20.0), (110.0, 220.0));
-        assert_eq!(r.width, 100.0);
-        assert_eq!(r.height, 200.0);
-        assert_eq!(OverlayRegion::empty().width, 0.0);
     }
 
     // ---------------- HotkeyBind ----------------------------------------

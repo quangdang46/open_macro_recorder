@@ -90,8 +90,12 @@ impl MacroCommand for RepeatCommand {
         // ProcessCommand — before the count is resolved — so a throw in
         // resolution leaves the command on the stack with RepeatCount
         // still at its setter-written value (0 for the dynamic modes).
-        // Push first, then write the resolved count into the state.
-        let mut state = RepeatState::new(ctx.index, self.repeat_count);
+        // Push first, then write the resolved count into the pushed
+        // state — a throw in resolution leaves the phantom entry like
+        // the C# (the stack holds the command, count still at its
+        // setter-written value).
+        ctx.repeaters
+            .push(RepeatState::new(ctx.index, self.repeat_count));
         // Resolved once per REPEAT execution — mirrors the C# assigning
         // RepeatCount inside ProcessCommand.
         if self.prompt_number_repeats {
@@ -115,7 +119,6 @@ impl MacroCommand for RepeatCommand {
             // the i64 field wrap into a multi-billion-iteration range.
             let upper = self.random_repeats_upper_limit;
             if upper < -1 || upper >= i32::MAX as i64 {
-                ctx.repeaters.push(state);
                 ctx.playback.show_message(&format!(
                     "Error executing command '{}':\nparsing \"REPEAT\": random upper limit must be greater than or equal to -1",
                     self.command_name()
@@ -124,8 +127,9 @@ impl MacroCommand for RepeatCommand {
             }
             self.repeat_count = rand::rng().random_range(0..=upper.max(0));
         }
-        state.repeat_count = self.repeat_count;
-        ctx.repeaters.push(state);
+        if let Some(top) = ctx.repeaters.last_mut() {
+            top.repeat_count = self.repeat_count;
+        }
         None
     }
 
@@ -287,14 +291,16 @@ impl MacroCommand for WaitForUserCommand {
         // hotkey (unregister is chord-scoped, not per-instance).
         if !self.wait_for_anything {
             if let Some((resume_ok, abort_ok)) = registered {
-                if resume_ok {
-                    ctx.host.unregister_hotkey(self.key, self.modifiers);
-                }
+                // C# unregisters the ABORT chord first, then the resume
+                // chord (`WaitForUserCommand.cs:87-94`).
                 if abort_ok {
                     ctx.host.unregister_hotkey(
                         ctx.settings.abort_play_key,
                         ctx.settings.abort_play_key_mod,
                     );
+                }
+                if resume_ok {
+                    ctx.host.unregister_hotkey(self.key, self.modifiers);
                 }
             }
         }
@@ -897,13 +903,15 @@ mod tests {
 
         let unregistered = f.host.unregistered.lock().unwrap();
         assert_eq!(unregistered.len(), 2);
+        // C# `WaitForUserCommand.cs:87-94` unregisters the abort chord
+        // first, then the resume chord.
         assert_eq!(
             unregistered[0],
-            (88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL)
+            (f.settings.abort_play_key, f.settings.abort_play_key_mod)
         );
         assert_eq!(
             unregistered[1],
-            (f.settings.abort_play_key, f.settings.abort_play_key_mod)
+            (88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL)
         );
         assert_eq!(f.host.watch_any_input_calls.load(Ordering::SeqCst), 0);
         assert_eq!(f.playback.resume_wait_calls.get(), 1);

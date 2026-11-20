@@ -29,16 +29,14 @@
 //!   Windows `RegisterWindowMessage`/`PostMessage` cannot be reproduced
 //!   portably from Rust, so the socket is the documented equivalent.
 
-use std::collections::hash_map::DefaultHasher;
 use std::fs::OpenOptions;
-use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fd_lock::RwLock;
 
@@ -299,6 +297,9 @@ const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 /// Per-read timeout so a stalled client cannot park the accept loop.
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Whole-transfer deadline — bounds head-of-line blocking even when a
+/// client trickles bytes just under the per-read timeout.
+const TOTAL_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Deterministic loopback port for `kind`, derived from the original
 /// mutex name. Collisions are possible in principle; on bind failure the
@@ -307,9 +308,15 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 fn port_for_mutex(mutex_name: &str) -> u16 {
     const BASE: u32 = 49152; // IANA dynamic/private range start
     const RANGE: u32 = 16384;
-    let mut h = DefaultHasher::new();
-    mutex_name.hash(&mut h);
-    (BASE + (h.finish() % RANGE as u64) as u32) as u16
+    // FNV-1a — `DefaultHasher` output is not stable across Rust
+    // toolchains, which would strand a still-running old instance on a
+    // different port after an upgrade.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in mutex_name.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (BASE + (h % RANGE as u64) as u32) as u32 as u16
 }
 
 /// Loopback address the first instance listens on and second instances
@@ -438,14 +445,36 @@ fn accept_loop(
     }
 }
 
-fn handle_client(stream: TcpStream, on_request: &impl Fn(ShowMeRequest)) -> io::Result<()> {
+fn handle_client(mut stream: TcpStream, on_request: &impl Fn(ShowMeRequest)) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_nodelay(true)?;
     // Read at most MAX_REQUEST_BYTES + 1; the client half-closes after
-    // writing so EOF terminates the read.
+    // writing so EOF terminates the read. The per-read timeout alone
+    // would let a client dribble one byte per <IO_TIMEOUT and stall the
+    // accept loop indefinitely — enforce a total deadline too.
+    let deadline = Instant::now() + TOTAL_IO_TIMEOUT;
     let mut buf = Vec::new();
-    let mut limited = stream.take(MAX_REQUEST_BYTES + 1);
-    limited.read_to_end(&mut buf)?;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || buf.len() as u64 > MAX_REQUEST_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request transfer deadline exceeded",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining.min(IO_TIMEOUT)))?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
     if buf.len() as u64 > MAX_REQUEST_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

@@ -411,6 +411,13 @@ impl ScheduledMacros {
     /// Returns what [`apply`] reported.
     pub fn register(&mut self, entry: &ScheduledMacro, env: &SchedulerEnv) -> ApplyOutcome {
         let outcome = self.apply(entry, env);
+        // C# `btnOK_Click` -> `Apply(m)` THROWS on a plist write failure,
+        // so the upsert+`Save` below never runs and the entry is NOT
+        // persisted. `SkippedMissingFile` is not an exception — the
+        // entry still saves in C#.
+        if matches!(outcome, ApplyOutcome::Failed(_)) {
+            return outcome;
+        }
         match self.all.iter().position(|m| m.file == entry.file) {
             Some(i) => self.all[i] = entry.clone(),
             None => self.all.push(entry.clone()),
@@ -544,12 +551,23 @@ impl ScheduledMacros {
 pub fn task_name(m: &ScheduledMacro) -> String {
     // C# `Path.GetFileName` — platform separators only ('/' on
     // unix, '/'+'\\' on Windows); a backslash is a legal filename
-    // char on unix and must NOT split there.
-    let file_name = std::path::Path::new(m.file.as_str())
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(m.file.as_str());
+    // char on unix and must NOT split there. A trailing separator
+    // yields "" (unlike `Path::file_name`'s None -> whole-path
+    // fallback), matching `GetFileName("/a/b/") == ""`.
+    let file_name = platform_file_name(m.file.as_str());
     format!("{file_name} - Macro")
+}
+
+/// `Path.GetFileName` equivalent: substring after the last platform
+/// directory separator, or the whole string when there is none. Unix
+/// treats `\\` as a filename char; Windows accepts both separators.
+/// Trailing separators produce an empty name like the C# API.
+pub fn platform_file_name(path: &str) -> &str {
+    let seps: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    match path.rfind(seps) {
+        Some(i) => &path[i + 1..],
+        None => path,
+    }
 }
 
 /// POSIX single-quote escaping for `sh -c` command strings: wrap in
@@ -693,7 +711,7 @@ pub fn describe(m: &ScheduledMacro) -> String {
         Frequency::Hourly => format!("Every {}h {}m", m.interval_hours, m.interval_minutes),
         Frequency::Daily => format!("Daily at {}", m.time),
     };
-    let file_name = m.file.rsplit(['/', '\\']).next().unwrap_or(m.file.as_str());
+    let file_name = platform_file_name(m.file.as_str());
     format!("{when}  →  {file_name}")
 }
 

@@ -81,12 +81,20 @@ pub fn register_segoe_ui() -> usize {
 /// queries can't run before registration completes).
 fn real_ms_sans_serif_present() -> bool {
     const NAMES: &[&str] = &["microsoft sans serif.ttf", "micross.ttf", "microssbd.ttf"];
-    for dir in [
-        "/System/Library/Fonts/Supplemental",
-        "/Library/Fonts",
-        "/System/Library/Fonts",
-    ] {
-        let Ok(entries) = std::fs::read_dir(dir) else {
+    // Same search space as `candidate_dirs` — a user- or Wine-installed
+    // real face must also suppress the Tahoma override.
+    let mut dirs = vec![
+        PathBuf::from("/System/Library/Fonts/Supplemental"),
+        PathBuf::from("/Library/Fonts"),
+        PathBuf::from("/System/Library/Fonts"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join("Library/Fonts"));
+        dirs.push(home.join(".wine-mr/drive_c/windows/Fonts"));
+        dirs.push(home.join(".wine/drive_c/windows/Fonts"));
+    }
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {

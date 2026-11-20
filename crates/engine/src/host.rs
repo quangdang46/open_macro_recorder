@@ -82,11 +82,29 @@ pub trait PlatformHost: Send + Sync {
     fn clipboard_restore_formats(&self, _snapshot: Box<dyn Any + Send>) {}
 
     // ---- screen ----
+    /// Absolute right/bottom clamp bound for the union of all active
+    /// displays (equal to width/height when the union origin is 0,0 —
+    /// the common case). Engine clamps (`FIND PIXEL`/`IF PIXEL`
+    /// full-screen defaults) consume this; UI placement code that needs
+    /// C# `Screen.PrimaryScreen.Bounds` semantics must use
+    /// [`primary_screen_width`](Self::primary_screen_width) instead.
     fn screen_width(&self) -> i32 {
         0
     }
     fn screen_height(&self) -> i32 {
         0
+    }
+    /// C# `Screen.PrimaryScreen.Bounds` width/height — the MAIN display
+    /// only, 0-origin. Window centering, strip placement and overlay
+    /// sizing use these; they must NOT see secondary-monitor extents.
+    /// Defaults to [`screen_width`](Self::screen_width) for backends
+    /// where the primary display is the only display (Windows
+    /// `GetSystemMetrics`, headless).
+    fn primary_screen_width(&self) -> i32 {
+        self.screen_width()
+    }
+    fn primary_screen_height(&self) -> i32 {
+        self.screen_height()
     }
     fn capture_screen_rgb24(&self, _rect: Rect) -> Option<ScreenCaptureRgb24> {
         None

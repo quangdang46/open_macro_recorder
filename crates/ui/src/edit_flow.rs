@@ -790,6 +790,17 @@ impl AppState {
         }
     }
 
+    /// Dirty-mark for mutations that can legally run while an insert
+    /// dialog is pending (the record merge). Bumps the pending row's
+    /// `was_dirty` snapshot too, so insert-Cancel's restore keeps the
+    /// flag — C# `WasChanged` is never reset by the cancel path.
+    fn note_pending_safe_dirty(&mut self) {
+        self.dirty = true;
+        if let Some(PendingDialog::Insert { was_dirty, .. }) = &mut self.pending_dialog {
+            *was_dirty = true;
+        }
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -1498,8 +1509,14 @@ impl AppState {
                     let shifted = if c > pos { c - 1 } else { c };
                     (shifted < self.collection.len()).then_some(shifted)
                 });
+                // Restore the pre-insert dirty flag ONLY when the row was
+                // actually removed. If the pending command is already gone
+                // (a record merge ran while the dialog was open — legal in
+                // C#), `dirty` may have been set by that merge; restoring
+                // the stale `was_dirty` would silently drop the flag and
+                // lose data on close without a prompt.
+                self.dirty = was_dirty;
             }
-            self.dirty = was_dirty;
         }
         MenuOutcome::Handled
     }
@@ -2566,7 +2583,7 @@ impl AppState {
         }
         self.undo
             .log(UndoActionKind::AddCommands, outcome.undo_index, payload);
-        self.dirty = true;
+        self.note_pending_safe_dirty();
         // `pending_dialog` intentionally survives the merge — see
         // `begin_record_confirmed`: the record hotkey can fire while an
         // edit/insert dialog is open and the dialog's OK/Cancel must
@@ -2623,7 +2640,7 @@ impl AppState {
         }
         self.undo
             .log(UndoActionKind::AddCommands, undo_index, undo_payload);
-        self.dirty = true;
+        self.note_pending_safe_dirty();
         // `pending_dialog` intentionally survives — see
         // `begin_record_confirmed`.
         self.pending_record_mode = None;

@@ -624,9 +624,10 @@ impl LauncherRuntime {
 
     /// Full screen width — `playback_strip_origin`'s width basis
     /// (`PlatformHost` exposes no working-area rect; same approximation
-    /// as the recorder's strip in `main.rs`).
+    /// as the recorder's strip in `main.rs`). Primary display only —
+    /// C# `Screen.PrimaryScreen` semantics, not the monitor union.
     pub fn screen_width(&self) -> i32 {
-        self.inner.host.screen_width()
+        self.inner.host.primary_screen_width()
     }
 
     pub fn playing_index(&self) -> Option<usize> {

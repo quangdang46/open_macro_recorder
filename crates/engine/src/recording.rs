@@ -777,8 +777,9 @@ impl Recorder {
     /// trailing-DELAY trim — the xplat clears `_recording` BEFORE
     /// `UnhookWindowsHookEx`, so platform backends call this first, then
     /// unhook, then [`Recorder::stop`] for the trim + command list.
-    /// Idempotent; events already enqueued still hit the dispatch-time
-    /// `accepts_events` gate and drop.
+    /// Idempotent; hook-fed events bypass the `accepts_events` gate via
+    /// `accepts_direct_feed` (they must reach the trim), while queued
+    /// non-hook events still drop at dispatch.
     pub fn mark_stopped(&mut self) {
         self.recording = false;
         self.sync_accepting();

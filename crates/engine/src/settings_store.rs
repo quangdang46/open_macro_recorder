@@ -191,8 +191,16 @@ fn apply_pause_play_key_migration(settings: &mut Settings) {
 pub fn load_recent_files() -> Vec<String> {
     match recent_path() {
         Some(path) => {
+            // Same shadowing guard as `load_settings`/`load_license`: a
+            // present-but-corrupt recent.json must not hide valid HKCU
+            // `RecentFile1..5` values forever.
             #[cfg(windows)]
-            if !path.exists() {
+            let registry_shadowed = match fs::read_to_string(&path) {
+                Ok(text) => serde_json::from_str::<Vec<String>>(&text).is_err(),
+                Err(_) => true,
+            };
+            #[cfg(windows)]
+            if registry_shadowed {
                 let files = import_windows_registry_recent_files();
                 if !files.is_empty() {
                     let _ = save_recent_files_to(&path, &files);
@@ -281,14 +289,23 @@ pub struct LicenseRecord {
 }
 
 /// Load the stored license. Missing/corrupt file -> empty record
-/// (unregistered). On Windows a missing `license.json` triggers a
-/// one-time `Email`/`Code` import from the HKCU key, mirroring the
-/// settings/recent-files import.
+/// (unregistered). On Windows a missing OR corrupt `license.json`
+/// triggers a one-time `Email`/`Code` import from the HKCU key,
+/// mirroring the settings/recent-files import (a torn file must not
+/// shadow valid registry credentials forever).
 pub fn load_license() -> LicenseRecord {
     match license_path() {
         Some(path) => {
+            // Same shadowing guard as `load_settings`: a present-but-
+            // CORRUPT license.json would otherwise hide valid HKCU
+            // `Email`/`Code` values forever.
             #[cfg(windows)]
-            if !path.exists() {
+            let registry_shadowed = match fs::read_to_string(&path) {
+                Ok(text) => serde_json::from_str::<LicenseRecord>(&text).is_err(),
+                Err(_) => true,
+            };
+            #[cfg(windows)]
+            if registry_shadowed {
                 if let Some(imported) = import_windows_registry_license() {
                     let _ = save_license_to(&path, &imported);
                     return imported;

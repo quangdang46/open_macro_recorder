@@ -429,7 +429,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     let playback_strip_weak = playback_strip.as_ref().map(|s| s.as_weak());
 
     // ---- shared actions ------------------------------------------------------
-    fn show_window(window: &LauncherWindow, tray: &TraySlot) {
+    fn show_window(window: &LauncherWindow, tray: &TraySlot, pulse_topmost: bool) {
         // `ShowMe`/`showHotkey..._Click`/`notifyIcon1_DoubleClick`:
         // Show() + WindowState.Normal + NotifyIcon.Visible=false.
         let _ = tray; // unused where no tray backend exists
@@ -442,9 +442,12 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // C# lstHotKeys (TabIndex 1) is the default-focused control —
         // arrows/Space/type-ahead work before the first click.
         window.invoke_focus_list();
-        // `ShowMe` pulses `TopMost` + activates so the window comes to
-        // the front — `foreground_window` is the closest equivalent.
-        let _ = strips::foreground_window(window.window());
+        // Only `ShowMe` pulses `TopMost` + activates in C# — the tray
+        // double-click and menu-item paths do a plain Show() and must
+        // not raise the window above other topmost windows.
+        if pulse_topmost {
+            let _ = strips::foreground_window(window.window());
+        }
         #[cfg(any(windows, target_os = "macos"))]
         {
             if let Some(t) = tray.borrow().as_ref() {
@@ -507,7 +510,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         window.on_show_requested(move || {
             guard_ui_action(|| {
                 if let Some(win) = weak.upgrade() {
-                    show_window(&win, &tray);
+                    // Tray-layer restore — C# tray paths do a plain
+                    // Show(), no TopMost pulse.
+                    show_window(&win, &tray, false);
                 }
             });
         });
@@ -726,7 +731,8 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         }
     }
     if !minimized {
-        show_window(&window, &tray);
+        // Initial show — a normal Show(), not a ShowMe pulse.
+        show_window(&window, &tray, false);
     } else {
         window.set_hidden(true);
         let _ = window.hide();
@@ -753,7 +759,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     if let Some(t) = tray.borrow().as_ref() {
                         for event in t.poll_events() {
                             match event {
-                                TrayEvent::ShowWindow => show_window(&win, &tray),
+                                TrayEvent::ShowWindow => show_window(&win, &tray, false),
                                 TrayEvent::Exit => exit_app(&state),
                             }
                         }
@@ -783,7 +789,7 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // Runtime handlers (instance-server ShowMe, request_exit).
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
-                        LauncherCmd::ShowWindow => show_window(&win, &tray),
+                        LauncherCmd::ShowWindow => show_window(&win, &tray, true),
                         LauncherCmd::Exit => exit_app(&state),
                     }
                 }
