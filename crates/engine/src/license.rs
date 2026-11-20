@@ -154,6 +154,9 @@ fn classify(serial: &str) -> SerialKind {
     // `Convert.FromBase64String` ignores every char <= 0x20 — that
     // includes VT (0x0B), which Rust's `is_ascii_whitespace` misses.
     let compact: String = serial.chars().filter(|c| *c as u32 > 0x20).collect();
+    // `.NET Convert.FromBase64String` also tolerates non-zero pad bits
+    // (crafted-serial edge, documented L20e/L44); `STANDARD` rejects
+    // them — accepted divergence.
     let Ok(bytes) = B64.decode(compact.as_bytes()) else {
         return SerialKind::Bad;
     };
@@ -560,10 +563,14 @@ fn mark_dir_hidden(_dir: &Path) {}
 fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
     let file = dir.join(TRIAL_MARKER_NAME);
     if !file.exists() {
+        // C# only sets `Attributes = Hidden | Directory` inside
+        // `if (!Directory.Exists(text))` before CreateDirectory — a
+        // pre-existing trial dir keeps its attributes.
+        let dir_preexisting = dir.exists();
         let _ = fs::create_dir_all(dir);
-        // C# `Directory.CreateDirectory(text).Attributes = Hidden |
-        // Directory` — the trial dir is hidden on Windows.
-        mark_dir_hidden(dir);
+        if !dir_preexisting {
+            mark_dir_hidden(dir);
+        }
         let _ = fs::write(&file, TRIAL_MARKER_CONTENT);
     }
     let file_ct = creation_local(&file);

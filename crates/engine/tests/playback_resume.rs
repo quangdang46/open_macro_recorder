@@ -115,16 +115,18 @@ fn rapid_pause_resume_cycles_do_not_stall_or_double_play() {
     let f = fixture(
         s,
         vec![
-            delay(500),
+            delay(2000),
             key(65),
-            delay(500),
+            delay(2000),
             key(66),
-            delay(500),
+            delay(2000),
             key(67),
         ],
     );
     f.engine.start();
-    // Land inside DELAY 0 (500ms at the default speed coefficient 1.0).
+    // Land inside DELAY 0 (2s at the default speed coefficient 1.0 — wide
+    // enough that worker starvation can't carry the delay past its end
+    // before the pause lands).
     std::thread::sleep(Duration::from_millis(80));
 
     // Cycle 1: pause then resume while the worker is still sleeping in
@@ -137,23 +139,24 @@ fn rapid_pause_resume_cycles_do_not_stall_or_double_play() {
     assert!(f.engine.worker_alive());
 
     // Cycle 2: pause again inside the same delay window; the worker exits
-    // at the next command boundary (~500ms mark). Resume only after the
+    // at the next command boundary (~2s mark). Resume only after the
     // worker is gone so the respawn path is exercised too.
     std::thread::sleep(Duration::from_millis(80));
     f.engine.pause();
     assert!(f.engine.is_paused());
-    assert!(wait_for(|| !f.engine.worker_alive(), 3000));
+    assert!(wait_for(|| !f.engine.worker_alive(), 8000));
     // Drive the hotkey entry point this time (pause_resume -> resume).
     f.engine.pause_resume();
     assert!(!f.engine.is_paused());
 
     // No stall: playback runs to completion and emits Finished once.
+    // ~4s of delay remain after the respawn — generous CI slack.
     assert!(
-        wait_for(|| finished_count(&f.events) == 1, 8000),
+        wait_for(|| finished_count(&f.events) == 1, 20000),
         "playback did not finish after pause/resume cycles"
     );
     assert!(f.engine.is_stopped());
-    assert!(wait_for(|| !f.engine.worker_alive(), 3000));
+    assert!(wait_for(|| !f.engine.worker_alive(), 5000));
     assert_eq!(finished_count(&f.events), 1);
 
     // Each key injected exactly once — a duplicate worker would replay
@@ -254,7 +257,7 @@ fn stop_during_pause_teardown_window_finishes_once() {
         block_input_on_playback: true,
         ..Default::default()
     };
-    let f = fixture(s, vec![delay(400), key(65)]);
+    let f = fixture(s, vec![delay(2000), key(65)]);
     f.engine.start();
     std::thread::sleep(Duration::from_millis(60));
 
@@ -289,14 +292,14 @@ fn stop_after_paused_worker_exited_finishes_once() {
         block_input_on_playback: true,
         ..Default::default()
     };
-    let f = fixture(s, vec![delay(300), key(65)]);
+    let f = fixture(s, vec![delay(2000), key(65)]);
     f.engine.start();
     std::thread::sleep(Duration::from_millis(50));
 
     f.engine.pause();
     // Wait for the worker to observe the pause and exit (the in-flight
     // DELAY completes first — pause_execution only checks is_stopped).
-    assert!(wait_for(|| !f.engine.worker_alive(), 3000));
+    assert!(wait_for(|| !f.engine.worker_alive(), 8000));
     assert!(f.engine.is_paused());
 
     f.engine.stop();
@@ -307,9 +310,18 @@ fn stop_after_paused_worker_exited_finishes_once() {
     assert_eq!(send_key_count(&f.platform, 65, "KeyDown"), 0);
 
     // resume() on a stopped engine is a no-op — no second Finished, no
-    // respawned worker.
+    // respawned worker. Give a wrongly-respawned worker a window to run,
+    // then positively confirm the settled state: still exactly one
+    // Finished and no live worker.
     f.engine.resume();
-    std::thread::sleep(Duration::from_millis(100));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        wait_for(
+            || finished_count(&f.events) == 1 && !f.engine.worker_alive(),
+            3000
+        ),
+        "resume() on a stopped engine must not respawn playback"
+    );
     assert_eq!(finished_count(&f.events), 1);
     assert!(!f.engine.worker_alive());
 }

@@ -9,7 +9,12 @@
 //! install [`MacInputRecorder::set_event_handler`] for per-event delivery
 //! on the tap thread — and map each [`RecordedInputEvent`]:
 //!
-//! - `Key { vk, down }` -> `Recorder::on_key_event(vk, KeyDown|KeyUp, host, settings)`
+//! - `Key { vk, down }` -> `Recorder::on_key_event_macos` (the C#
+//!   `MacInputRecorder` keyup-skip clears `_justResumed`)
+//! - `UnmappedKey { key_up }` -> a just-resumed-clearing `Recorder` call
+//!   that records NOTHING — the reference clears `_justResumed` on unmapped
+//!   keyDown/flagsChanged before the `vk == 0` early return, and inside
+//!   the keyup skip arm (see the variant docs for the exact contract)
 //! - `Modifier { vk, down }` -> same (C# `RecordModifier` emits a plain
 //!   KeyboardCommand; `flagsChanged` inference already done here)
 //! - `MouseMove { x, y }` -> `Recorder::on_mouse_move`
@@ -104,6 +109,40 @@ pub enum RecordedInputEvent {
     /// Only Axis1 is read — horizontal scroll (Axis2) is never
     /// recorded, matching the reference (`delta_x` is always 0).
     Scroll { delta_y: i32, delta_x: i32 },
+    /// Keyboard event whose macOS keycode has no VK mapping
+    /// (`mac_keycode_to_vk` returned `None`, including keycodes outside
+    /// the `u16` range — the C# `(int)` cast simply fails the
+    /// `MacKeyMap` lookup the same way).
+    ///
+    /// The reference `MacInputRecorder.OnEvent` does NOT drop these before
+    /// touching `_justResumed`:
+    /// - case 10 (keyDown): `_justResumed = false` runs BEFORE
+    ///   `RecordKey` early-returns on `vk == 0`;
+    /// - case 12 (flagsChanged): `_justResumed = false` runs BEFORE
+    ///   `RecordModifier` early-returns on `vk == 0`;
+    /// - case 11 (keyUp): the `_justResumed || _commands.Count == 0`
+    ///   skip arm clears `_justResumed` BEFORE `RecordKey`'s `vk == 0`
+    ///   return (when the list is non-empty and not just-resumed the
+    ///   reference records nothing either way).
+    ///
+    /// No command and NO delay (`AddDelay` sits after the `vk == 0`
+    /// return) is ever recorded for an unmapped key — the ONLY
+    /// observable effect is the `just_resumed` bookkeeping, which the
+    /// `Recorder` owns. The consumer MUST therefore route this variant
+    /// to a just-resumed-clearing `Recorder` call behind the same gates
+    /// as `OnEvent` (`recording && !paused && EnableKeyboardRecording`
+    /// — i.e. `Recorder::accepts_events` + `enable_keyboard_recording`)
+    /// rather than to `on_key_event_macos`/`on_macos_modifier_event`,
+    /// both of which would record a phantom `key_code == 0` command.
+    ///
+    /// `key_up` selects the reference's case-11 semantics (clear
+    /// `just_resumed` only when it is set or the command list is
+    /// empty); `false` covers BOTH keyDown and flagsChanged, whose
+    /// `_justResumed = false` effect is identical. Pending consumer
+    /// support: `Inner::feed_recorded_event` needs an arm plus a
+    /// clear-only `Recorder` entry point (e.g.
+    /// `Recorder::on_macos_unmapped_key`).
+    UnmappedKey { key_up: bool },
 }
 
 /// CGEventFlags bit for a modifier VK. Left and right variants share the
@@ -123,24 +162,33 @@ fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEve
     let pos = event.location();
     match etype {
         CGEventType::KeyDown | CGEventType::KeyUp => {
+            let key_up = matches!(etype, CGEventType::KeyUp);
             // `as u16` would alias keycodes >= 65536 onto valid ones —
-            // same guard as the hotkey path in `mod.rs`.
-            let keycode =
+            // same guard as the hotkey path in `mod.rs`. Out-of-range
+            // AND unmapped keycodes both take the reference's `vk == 0`
+            // path: `OnEvent` still clears `_justResumed` first, so
+            // emit `UnmappedKey` instead of dropping the event.
+            let vk =
                 u16::try_from(event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE))
-                    .ok()?;
-            let vk = mac_keycode_to_vk(keycode)?;
-            Some(RecordedInputEvent::Key {
-                vk,
-                down: matches!(etype, CGEventType::KeyDown),
-            })
+                    .ok()
+                    .and_then(mac_keycode_to_vk);
+            match vk {
+                Some(vk) => Some(RecordedInputEvent::Key { vk, down: !key_up }),
+                None => Some(RecordedInputEvent::UnmappedKey { key_up }),
+            }
         }
         CGEventType::FlagsChanged => {
             // flagsChanged carries no down/up; infer from the event's
             // modifier flags (same approach as the C# MacInputRecorder).
-            let keycode =
+            let vk =
                 u16::try_from(event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE))
-                    .ok()?;
-            let vk = mac_keycode_to_vk(keycode)?;
+                    .ok()
+                    .and_then(mac_keycode_to_vk);
+            let Some(vk) = vk else {
+                // Reference case 12 clears `_justResumed` BEFORE
+                // `RecordModifier` returns on `vk == 0`.
+                return Some(RecordedInputEvent::UnmappedKey { key_up: false });
+            };
             // Reference `IsModifierDown` defaults `false` for unmapped
             // keycodes (e.g. Caps Lock) — a `flagsChanged` there records
             // a KeyUp, not a dropped event.

@@ -2809,6 +2809,9 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
                 let _ = reply.send(spec.int_result());
             });
         }
+        // Launcher-only — the recorder's host callback updates its own
+        // strip state directly and never queues this.
+        UiRequest::PlaybackWaitUser { .. } => {}
     }
 }
 
@@ -2844,6 +2847,9 @@ pub fn service_playback_ui_request(req: UiRequest) {
         UiRequest::RunOnUiThread(action) => run_ui_action(action),
         // Recorder-only request — the launcher has no command list.
         UiRequest::ConfirmRecordOverwrite | UiRequest::StepPlayback => {}
+        // The recorder applies WAIT FOR USER strip state inside the host
+        // callback; this variant is launcher-only.
+        UiRequest::PlaybackWaitUser { .. } => {}
         UiRequest::ConfirmYesNo { text, reply } => {
             let _ = reply.send(
                 message_dialog()
@@ -3474,9 +3480,9 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
         }
         // Audit M1: the C# crashes btnOK_Click here (no try/catch around
         // File.WriteAllText); we surface the failure instead of silently
-        // reporting success. `register` already stored the scheduled.json
-        // entry — the reference applies the task then upserts+saves, same
-        // net store state.
+        // reporting success. `register` early-returns on `Failed`
+        // WITHOUT upserting/saving scheduled.json — matching the reference's
+        // throw-before-save, so nothing was persisted.
         ApplyOutcome::Failed(e) => {
             eprintln!("openrecorder: cannot schedule {}: {e}", entry.file);
             message_dialog()
@@ -3484,7 +3490,7 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
                 .set_title("Cannot schedule macro")
                 .set_description(format!(
                     "The scheduled task could not be registered:\n{e}\n\n\
-                     The entry was still saved to scheduled.json."
+                     The entry was NOT saved to scheduled.json."
                 ))
                 .show();
         }

@@ -583,6 +583,57 @@ mod tests {
         assert_eq!(events[1], "cursor:5,5");
     }
 
+    /// Host whose `capture_screen_rgb24` panics — mirrors the
+    /// `CaptureLog` pattern in `tests/if_image_capture.rs`: the cursor is
+    /// parked inside the region, the capture panics, and the parked
+    /// cursor must STILL be restored (the C# `finally`) before the
+    /// panic propagates via `resume_unwind`.
+    struct PanicCapture {
+        cursor: Mutex<Option<(i32, i32)>>,
+        sets: Mutex<Vec<(i32, i32)>>,
+    }
+
+    impl PlatformHost for PanicCapture {
+        fn set_cursor_pos(&self, x: i32, y: i32) {
+            *self.cursor.lock().unwrap() = Some((x, y));
+            self.sets.lock().unwrap().push((x, y));
+        }
+        fn get_cursor_pos(&self) -> Option<(i32, i32)> {
+            *self.cursor.lock().unwrap()
+        }
+        fn screen_width(&self) -> i32 {
+            100
+        }
+        fn screen_height(&self) -> i32 {
+            100
+        }
+        fn capture_screen_rgb24(&self, _rect: Rect) -> Option<ScreenCaptureRgb24> {
+            panic!("injected capture panic");
+        }
+    }
+
+    #[test]
+    fn cursor_park_restores_cursor_and_propagates_capture_panic() {
+        let host = PanicCapture {
+            cursor: Mutex::new(Some((20, 20))),
+            sets: Mutex::new(Vec::new()),
+        };
+        let region = Rect::new(10, 10, 50, 50);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            capture_with_cursor_park(region, &host)
+        }));
+        // The capture panic must propagate out of capture_with_cursor_park.
+        assert!(result.is_err(), "capture panic must propagate");
+        // Cursor was parked (left-100 = -90 <0 -> right+100 = 150,
+        // ny = top = 10), then restored to (20,20) despite the panic.
+        assert_eq!(*host.cursor.lock().unwrap(), Some((20, 20)));
+        assert_eq!(
+            *host.sets.lock().unwrap(),
+            vec![(150, 10), (20, 20)],
+            "park then restore, in order"
+        );
+    }
+
     #[test]
     fn match_center_and_cursor_to_match() {
         // found (10,20)-(14,24) in a region at (100,200):

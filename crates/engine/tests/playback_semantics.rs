@@ -449,7 +449,7 @@ Keyboard : A : KeyDown
 ",
     );
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
     assert_eq!(
         f.rig.send_keys(),
         with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
@@ -470,7 +470,7 @@ Keyboard : B : KeyDown
 ",
     );
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
     assert_eq!(
         f.rig.send_keys(),
         with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
@@ -495,7 +495,7 @@ Keyboard : C : KeyDown
 ",
     );
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
     assert_eq!(
         f.rig.send_keys(),
         with_stop_cleanup(vec![
@@ -520,7 +520,7 @@ ENDREPEAT
 ",
     );
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
     assert_eq!(f.rig.send_keys().len(), 9);
     assert!(f.rig.send_keys()[..6]
         .iter()
@@ -539,7 +539,7 @@ Keyboard : B : KeyDown
 ",
     );
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
     assert_eq!(
         f.rig.send_keys(),
         with_stop_cleanup(vec![
@@ -559,7 +559,7 @@ fn number_of_playbacks_repeats_whole_macro() {
     };
     let f = fixture(s, "Keyboard : A : KeyDown\n");
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
     assert_eq!(f.rig.send_keys().len(), 5);
     assert_eq!(f.engine.playback_count(), 2);
     let iterations = f
@@ -605,7 +605,7 @@ fn play_macro_inlines_child_commands() {
     );
     engine.load_collection(&collection);
     engine.start();
-    assert!(wait_for(|| engine.is_stopped(), 3000));
+    assert!(wait_for(|| engine.is_stopped() && !engine.worker_alive(), 3000));
     // PLAY MACRO itself is a no-op; the inlined child A runs, then B.
     assert_eq!(
         rig.send_keys(),
@@ -637,7 +637,7 @@ fn repeat_count_from_clipboard() {
     );
     engine.load_commands(vec![sc(repeat), key(65), sc(EndRepeatCommand)]);
     engine.start();
-    assert!(wait_for(|| engine.is_stopped(), 3000));
+    assert!(wait_for(|| engine.is_stopped() && !engine.worker_alive(), 3000));
     assert_eq!(rig.send_keys().len(), 6);
 }
 
@@ -655,7 +655,7 @@ fn repeat_count_from_prompt() {
     );
     engine.load_commands(vec![sc(repeat), key(65), sc(EndRepeatCommand)]);
     engine.start();
-    assert!(wait_for(|| engine.is_stopped(), 3000));
+    assert!(wait_for(|| engine.is_stopped() && !engine.worker_alive(), 3000));
     assert_eq!(rig.send_keys().len(), 5);
     assert!(rig.has_call("prompt_int"));
 }
@@ -666,20 +666,23 @@ fn repeat_count_from_prompt() {
 /// becomes a no-op even at max playback speed.
 #[test]
 fn delay_ignored_when_playback_ignore_timeouts() {
-    // playback_speed 9 -> coefficient would be ~2.86
+    // playback_speed 9 -> coefficient would be ~2.86. The DELAY is wide
+    // (1000ms -> ~2856ms scaled) so the no-op bound below can carry real
+    // CI slack while a regression that actually sleeps still fails it.
     let s = Settings {
         playback_speed: 9,
         playback_ignore_timeouts: true,
         ..Default::default()
     };
-    let f = fixture(s, "DELAY : 50\nKeyboard : A : KeyDown\n");
+    let f = fixture(s, "DELAY : 1000\nKeyboard : A : KeyDown\n");
     let start = Instant::now();
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 8000));
     // ignore_timeouts -> coefficient 0.0 -> scaled ms = 0 -> pause_execution
     // returns immediately (ms <= 2). The delay is a strict no-op; this bound
-    // covers only engine-thread spawn + two commands + stop cleanup.
-    assert!(start.elapsed() < Duration::from_millis(80));
+    // covers only engine-thread spawn + two commands + stop cleanup, with
+    // generous scheduler slack (a real ~2856ms scaled delay fails it).
+    assert!(start.elapsed() < Duration::from_millis(2500));
     assert_eq!(
         f.rig.send_keys(),
         with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
@@ -702,7 +705,7 @@ fn delay_scales_with_speed_coefficient() {
     let f = fixture(s, "DELAY : 30\nKeyboard : A : KeyDown\n");
     let start = Instant::now();
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
     let elapsed = start.elapsed();
     assert!(elapsed >= Duration::from_millis(85), "elapsed {elapsed:?}");
     assert!(elapsed < Duration::from_millis(500), "elapsed {elapsed:?}");
@@ -727,7 +730,7 @@ fn short_delay_between_keys_keeps_full_duration() {
     );
     let start = Instant::now();
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
     let bracketed = start.elapsed();
     assert!(
         bracketed >= Duration::from_millis(28),
@@ -746,7 +749,7 @@ fn short_delay_between_keys_keeps_full_duration() {
     let f2 = fixture(s, "DELAY : 29\nKeyboard : A : KeyDown\n");
     let start = Instant::now();
     f2.engine.start();
-    assert!(wait_for(|| f2.engine.is_stopped(), 3000));
+    assert!(wait_for(|| f2.engine.is_stopped() && !f2.engine.worker_alive(), 3000));
     let unbracketed = start.elapsed();
     assert!(
         unbracketed + Duration::from_millis(10) < bracketed,
@@ -766,7 +769,7 @@ fn first_screen_command_pauses_300ms() {
     );
     let start = Instant::now();
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
     // pause_execution(300, 0, None) guarantees >= 300ms of real sleep —
     // the engine's elapsed can only be larger, never smaller.
     let elapsed = start.elapsed();
@@ -782,17 +785,20 @@ fn first_screen_command_pauses_300ms() {
 fn pause_resume_via_hotkey_continues_at_cursor() {
     let f = fixture(
         Settings::default(),
-        "DELAY : 300\nKeyboard : A : KeyDown\nKeyboard : B : KeyDown\n",
+        // 2s DELAY: wide enough that the 60ms pre-pause sleep can't be
+        // starved past the delay's end (which would finish playback
+        // before the hotkey lands).
+        "DELAY : 2000\nKeyboard : A : KeyDown\nKeyboard : B : KeyDown\n",
     );
     f.engine.start();
     std::thread::sleep(Duration::from_millis(60));
     assert!(f.rig.press_hotkey(0x50)); // pause_play_key = P
     assert!(wait_for(|| f.engine.is_paused(), 2000));
     // Worker exits at the next boundary (after the in-flight DELAY).
-    assert!(wait_for(|| !f.engine.worker_alive(), 3000));
+    assert!(wait_for(|| !f.engine.worker_alive(), 8000));
 
     assert!(f.rig.press_hotkey(0x50)); // pause_resume -> resume
-    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
     assert_eq!(
         f.rig.send_keys(),
         with_stop_cleanup(vec![
@@ -826,7 +832,7 @@ fn abort_hotkey_stops_infinite_loop() {
     std::thread::sleep(Duration::from_millis(120));
     assert!(f.engine.worker_alive());
     assert!(f.rig.press_hotkey(0x51)); // abort_play_key = Q
-    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
     assert!(wait_for(|| !f.engine.worker_alive(), 3000));
     assert_eq!(finished_count(&f.events), 1);
 }
@@ -849,7 +855,7 @@ fn breakpoint_stops_playback() {
     let engine2 = engine.clone();
     rig.set_on_stop_playback(move || engine2.stop());
     engine.start();
-    assert!(wait_for(|| engine.is_stopped(), 3000));
+    assert!(wait_for(|| engine.is_stopped() && !engine.worker_alive(), 3000));
     // KeyDowns only — engine.stop() also releases stuck modifiers (KeyUp).
     let downs: Vec<String> = rig
         .send_keys()
@@ -875,7 +881,7 @@ fn wait_for_user_any_input_releases_on_watch() {
     // fixed sleep flakes when the worker thread is starved past 80ms.
     // `fire_watch` returns false (consuming nothing) until a watch exists.
     assert!(wait_for(|| f.rig.fire_watch(), 5000));
-    assert!(wait_for(|| f.engine.is_stopped(), 5000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 5000));
     assert!(f.rig.has_call("pb:pause_play_wait_for_user"));
     assert!(f.rig.has_call("pb:resume_play_wait_for_user"));
     assert!(f.rig.has_call("watch_any_input"));
@@ -904,7 +910,7 @@ fn wait_for_user_hotkey_times_out() {
     });
     let start = Instant::now();
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped(), 8000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 8000));
     ticker.join().unwrap();
     // Timing contract: the wait loop runs `ctx.pause(100, 0)` — a real
     // >=100ms sleep with NO speed-coefficient scaling — at least once
@@ -944,7 +950,7 @@ fn wait_for_window_times_out_and_continues() {
     });
     let start = Instant::now();
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped(), 8000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 8000));
     ticker.join().unwrap();
     // Timing contract: `wait_loop` enters because tick delta starts at 0 <
     // 300 and `window_exists` is false, then `pause_execution(500, ..)`
@@ -973,11 +979,12 @@ fn wait_for_window_condition_already_true() {
     f.rig.window_exists_result.store(true, Ordering::SeqCst);
     let start = Instant::now();
     f.engine.start();
-    assert!(wait_for(|| f.engine.is_stopped(), 3000));
+    assert!(wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 3000));
     // Condition already true -> `wait_loop`'s first check passes and NO
     // 500ms slice is slept; only engine spawn + two commands run. The
-    // bound is intentionally loose for CI scheduler jitter.
-    assert!(start.elapsed() < Duration::from_millis(200));
+    // bound must stay under 500ms to catch a regression that sleeps a
+    // slice, but carries CI scheduler slack above the ~ms real cost.
+    assert!(start.elapsed() < Duration::from_millis(450));
     assert_eq!(
         f.rig.send_keys(),
         with_stop_cleanup(vec!["(vk=65, KeyDown)".to_string()])
@@ -1000,7 +1007,7 @@ fn load_commands_slice_supports_goto() {
         "GOTO : end\nKeyboard : A : KeyDown\nLABEL : end\nKeyboard : B : KeyDown\n",
     ));
     engine.start();
-    assert!(wait_for(|| engine.is_stopped(), 3000));
+    assert!(wait_for(|| engine.is_stopped() && !engine.worker_alive(), 3000));
     assert_eq!(
         rig.send_keys(),
         with_stop_cleanup(vec!["(vk=66, KeyDown)".to_string()])
@@ -1028,7 +1035,7 @@ fn constructed_commands_run() {
         key(66),
     ]);
     engine.start();
-    assert!(wait_for(|| engine.is_stopped(), 3000));
+    assert!(wait_for(|| engine.is_stopped() && !engine.worker_alive(), 3000));
     assert_eq!(
         rig.send_keys(),
         with_stop_cleanup(vec![

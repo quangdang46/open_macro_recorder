@@ -810,7 +810,13 @@ pub fn unescape_text(s: &str) -> String {
 pub fn pause_execution(milliseconds: i32, randomize_ms: i32, playback: Option<&dyn PlaybackHost>) {
     let mut ms = milliseconds;
     if randomize_ms != 0 {
-        ms += rand::rng().random_range(0..randomize_ms);
+        // C# `milliseconds += random.Next(randomizeMilliseconds)` is
+        // unchecked int math — `wrapping_add` matches release-build
+        // wrap instead of a debug-build panic. A negative
+        // `randomize_ms` makes `random_range` panic, which the engine's
+        // `catch_unwind` surfaces as "Error executing command" exactly
+        // like the C# `ArgumentOutOfRangeException`.
+        ms = ms.wrapping_add(rand::rng().random_range(0..randomize_ms));
     }
     if ms <= 2 {
         return;

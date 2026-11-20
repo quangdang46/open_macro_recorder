@@ -226,6 +226,9 @@ impl PlaybackHost for LauncherPlaybackHost {
     fn pause_play_wait_for_user(&mut self) {
         if let Some(inner) = self.inner() {
             inner.engine.stop_mouse_pause_polling();
+            // C# `PlaybackForm.WaitForUser(true)` updates the strip the
+            // launcher displays — queue it for the bin's strip state.
+            self.push(UiRequest::PlaybackWaitUser { waiting: true });
         }
     }
 
@@ -235,6 +238,7 @@ impl PlaybackHost for LauncherPlaybackHost {
         if let Some(inner) = self.inner() {
             inner.engine.register_playback_hotkeys();
             inner.engine.restart_mouse_pause_polling();
+            self.push(UiRequest::PlaybackWaitUser { waiting: false });
         }
     }
 

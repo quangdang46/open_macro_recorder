@@ -495,14 +495,21 @@ fn progress_count(events: &Arc<Mutex<Vec<PlaybackEvent>>>) -> usize {
 }
 
 fn wait_finished(f: &Fixture, timeout_ms: u64) -> bool {
+    wait_until(|| finished_count(&f.events) == 1, timeout_ms)
+}
+
+/// Poll `cond` until it holds or `timeout_ms` elapses. Positive-wait
+/// counterpart to a bare `sleep` + assert: survives worker-thread
+/// starvation instead of flaking when the slept-into window is missed.
+fn wait_until(mut cond: impl FnMut() -> bool, timeout_ms: u64) -> bool {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while Instant::now() < deadline {
-        if finished_count(&f.events) == 1 {
+        if cond() {
             return true;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    finished_count(&f.events) == 1
+    cond()
 }
 
 /// Spawn a driver that keeps releasing WAIT FOR USER waits: fires the
@@ -1308,11 +1315,15 @@ fn field_edge_empty_middle_fixture_releases_on_scripted_input() {
 #[test]
 fn field_edge_numeric_fixture_loops_until_stopped() {
     let f = play_fixture("36-field-edge-numeric.mcr");
-    std::thread::sleep(Duration::from_millis(300));
+    // Positive wait first: the worker must actually be running — a bare
+    // sleep + assert flakes when the worker thread is starved past the
+    // window. The 300ms dwell then gives a wrongly-terminating run time
+    // to emit Finished before the negative count check.
     assert!(
-        f.engine.worker_alive(),
+        wait_until(|| f.engine.worker_alive(), 3000),
         "random-DELAY sleep should still run"
     );
+    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(finished_count(&f.events), 0);
     f.engine.stop();
     assert!(wait_finished(&f, 5000), "stop did not finish playback");
@@ -1772,8 +1783,13 @@ fn vpn_shutdown_fixture_plays_to_completion() {
 #[test]
 fn flow_nest_goto_label_fixture_loops_until_stopped() {
     let f = play_fixture("26-flow-nest-goto-label.mcr");
+    // Positive wait for the live worker, then a dwell window before the
+    // negative Finished count (see field_edge_numeric above).
+    assert!(
+        wait_until(|| f.engine.worker_alive(), 3000),
+        "GOTO loop should still run"
+    );
     std::thread::sleep(Duration::from_millis(300));
-    assert!(f.engine.worker_alive(), "GOTO loop should still run");
     assert_eq!(finished_count(&f.events), 0);
     f.engine.stop();
     assert!(wait_finished(&f, 5000), "stop did not finish playback");
@@ -1790,11 +1806,13 @@ fn flow_nest_goto_label_fixture_loops_until_stopped() {
 #[test]
 fn escapes_raw_fields_fixture_loops_until_stopped() {
     let f = play_fixture("35-escapes-raw-fields.mcr");
-    std::thread::sleep(Duration::from_millis(300));
+    // Positive wait for the live worker, then a dwell window before the
+    // negative Finished count (see field_edge_numeric above).
     assert!(
-        f.engine.worker_alive(),
+        wait_until(|| f.engine.worker_alive(), 3000),
         "LABEL/GOTO self-loop should still run"
     );
+    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(finished_count(&f.events), 0);
     f.engine.stop();
     assert!(wait_finished(&f, 5000), "stop did not finish playback");
@@ -1810,11 +1828,13 @@ fn escapes_raw_fields_fixture_loops_until_stopped() {
 #[test]
 fn delay_prefix_commands_fixture_loops_until_stopped() {
     let f = play_fixture("34-delay-prefix-commands.mcr");
-    std::thread::sleep(Duration::from_millis(300));
+    // Positive wait for the live worker, then a dwell window before the
+    // negative Finished count (see field_edge_numeric above).
     assert!(
-        f.engine.worker_alive(),
+        wait_until(|| f.engine.worker_alive(), 3000),
         "wait-blocked playback should still run"
     );
+    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(finished_count(&f.events), 0);
     f.engine.stop();
     assert!(wait_finished(&f, 5000), "stop did not finish playback");
@@ -1829,8 +1849,13 @@ fn delay_prefix_commands_fixture_loops_until_stopped() {
 #[test]
 fn labels_goto_fixture_loops_until_stopped() {
     let f = play_fixture("10-labels-goto.mcr");
+    // Positive wait for the live worker, then a dwell window before the
+    // negative Finished count (see field_edge_numeric above).
+    assert!(
+        wait_until(|| f.engine.worker_alive(), 3000),
+        "GOTO loop should still run"
+    );
     std::thread::sleep(Duration::from_millis(300));
-    assert!(f.engine.worker_alive(), "GOTO loop should still run");
     assert_eq!(finished_count(&f.events), 0);
     f.engine.stop();
     assert!(wait_finished(&f, 5000), "stop did not finish playback");

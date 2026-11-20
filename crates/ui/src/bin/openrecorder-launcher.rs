@@ -824,6 +824,21 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     // prompts) — service with real dialogs, same as the
                     // recorder's `service_ui_request` but without ShellCtx.
                     for req in st.runtime.drain_ui_requests() {
+                        // WAIT FOR USER strip transition — the launcher
+                        // owns its PlaybackStripState here (the recorder
+                        // applies it inside its host callback instead).
+                        if let openrecorder_ui::record_play::UiRequest::PlaybackWaitUser {
+                            waiting,
+                        } = req
+                        {
+                            if waiting {
+                                st.playback_state.pause_play_wait_for_user();
+                            } else {
+                                let status = st.runtime.play_status();
+                                st.playback_state.resume_play_wait_for_user(&status);
+                            }
+                            continue;
+                        }
                         // Panic inside a Slint callback would abort across
                         // the i-slint trampoline — route to the ExceptionForm.
                         if let Err(e) =
@@ -836,17 +851,14 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                             );
                         }
                     }
-                    for event in st.runtime.drain_playback_events() {
-                        let env = st.runtime.playback_env();
-                        st.playback_state.apply_event(&event, &env);
-                    }
-                    // `AutoCloseAfterPlayback = true` (MacroHotkey.cs:119) —
-                    // `playback_strip_visible` already returns false once
-                    // `playing` flips, so the strip hides on Finished.
-                    let want = st.runtime.playback_strip_visible();
                     // `NotifyStarted` fires once per playback run — on the
                     // `playing` false→true edge, matching the C# form being
-                    // constructed fresh inside `Replay()`.
+                    // constructed fresh inside `Replay()`. It must run
+                    // BEFORE this tick's events are applied: `notify_started`
+                    // resets play_count/progress to the designer defaults,
+                    // and the run's first `IterationChanged` arrives in the
+                    // same drain — applying it first would leave the strip
+                    // stuck at "-" for the whole playback.
                     let playing_now = st.runtime.is_playing();
                     if playing_now && !st.playback_was_playing {
                         // C# `PlaybackForm.NotifyStarted` on `Replay`.
@@ -856,6 +868,14 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                             .notify_started(&play_status, env.hide_play_wnd);
                     }
                     st.playback_was_playing = playing_now;
+                    for event in st.runtime.drain_playback_events() {
+                        let env = st.runtime.playback_env();
+                        st.playback_state.apply_event(&event, &env);
+                    }
+                    // `AutoCloseAfterPlayback = true` (MacroHotkey.cs:119) —
+                    // `playback_strip_visible` already returns false once
+                    // `playing` flips, so the strip hides on Finished.
+                    let want = st.runtime.playback_strip_visible();
                     if want != st.playback_strip_shown {
                         st.playback_strip_shown = want;
                         st.playback_state.visible = want;
@@ -1235,9 +1255,38 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
                 *i -= 1;
             }
         }
+        // `selection`/`anchor` hold ENTRY indices, so they need the
+        // same store-index shift `view_order` just got. C#
+        // `btnDelete_Click` only removes the deleted ListViewItems —
+        // surviving selected items stay selected — so remap instead of
+        // clearing: entries above the removed store index shift down,
+        // the removed index itself drops out. An anchor on a removed
+        // row becomes `None` (no nearest-survivor remap exists in this
+        // code; focus then falls back to the selection via
+        // `key_navigate`/`type_ahead`).
+        st.selection = st
+            .selection
+            .iter()
+            .filter_map(|&i| {
+                if i == pos {
+                    None
+                } else if i > pos {
+                    Some(i - 1)
+                } else {
+                    Some(i)
+                }
+            })
+            .collect();
+        st.anchor = st.anchor.and_then(|a| {
+            if a == pos {
+                None
+            } else if a > pos {
+                Some(a - 1)
+            } else {
+                Some(a)
+            }
+        });
     }
-    st.selection.clear();
-    st.anchor = None;
     st.refresh_rows(window);
 }
 
@@ -1391,6 +1440,10 @@ fn open_edit_dialog(
             eprintln!("openrecorder-launcher: cannot show edit dialog: {e}");
             state.borrow_mut().dialog_open = false;
             state.borrow().runtime.register_all();
+            // Same cleanup the Cancel/X paths run — without it the
+            // `btnNew_Click` placeholder entry would survive as a
+            // stray empty row.
+            cancel_new_entry(&state, index, is_new, &window_weak);
         }
     }
 }

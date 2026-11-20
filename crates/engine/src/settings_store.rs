@@ -458,10 +458,12 @@ pub type LauncherHotkeyRow = (i32, i32, String, bool);
 /// `MacroHotkeyCollection.LoadHotkeysFromRegistry` — reads
 /// `Hotkey{n}key/modifier/path/enabled` under the same HKCU key until
 /// `Hotkey{n}key` is missing or `-1` (the C# `for(;;num++)` break).
-/// `None` off Windows or when the subkey is absent (the C# `key?.`
-/// null-conditional yields an empty collection — callers treat `None`
-/// as "no import" and fall back to the JSON/default store, which is
-/// equivalent for the empty case).
+/// `None` off Windows or when the subkey is absent. The reference
+/// `MacroHotkeyCollection.LoadHotkeysFromRegistry` calls
+/// `OpenSubKey(...).GetValue(...)` UNGUARDED — an absent subkey NREs
+/// there; we return `None` instead (callers treat `None` as "no
+/// import" and fall back to the JSON/default store, equivalent for
+/// the empty case).
 #[cfg(windows)]
 pub fn import_windows_launcher_hotkeys() -> Option<Vec<LauncherHotkeyRow>> {
     let key = registry_key()?;
@@ -474,6 +476,9 @@ pub fn import_windows_launcher_hotkeys() -> Option<Vec<LauncherHotkeyRow>> {
         // C# `GetValue(name, -1)` + `Convert.ToInt32` — missing or
         // non-numeric modifier lands as -1 (all modifier bits set).
         let modifier = reg_i32(&key, &format!("Hotkey{num}modifier"), -1);
+        // Tolerant divergence: C# `GetValue(name)` + `.ToString()` keeps
+        // non-string values (e.g. a DWORD path); `get_value::<String>`
+        // drops them to "" — garbage-in edge only.
         let path = key
             .get_value::<String, _>(&format!("Hotkey{num}path"))
             .unwrap_or_default();
@@ -544,6 +549,8 @@ fn import_windows_registry_recent_files() -> Vec<String> {
     };
     (1..=MAX_RECENT_FILES as u32)
         .filter_map(|i| {
+            // Same tolerant divergence as Hotkey{n}path above: C#
+            // `GetValue(...).ToString()` accepts non-string values.
             key.get_value::<String, _>(&format!("RecentFile{i}"))
                 .ok()
                 .filter(|s| !s.is_empty())

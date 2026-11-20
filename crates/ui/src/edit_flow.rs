@@ -2646,8 +2646,8 @@ impl AppState {
         undo_index: usize,
         undo_payload: String,
         mode: RecordMergeMode,
+        recorded_count: usize,
     ) {
-        let old_len = self.collection.len();
         self.collection.clear();
         for cmd in merged {
             self.collection.add(cmd);
@@ -2661,13 +2661,14 @@ impl AppState {
         // `BulkAddCommands` keeps existing `ListViewItem`s — only
         // Replace wipes selection; InsertAtCursor shifts indices at or
         // past the insert point; Append leaves them untouched.
-        let recorded_len = self.collection.len().saturating_sub(old_len);
+        // `recorded_count` comes from `RecordMergeInfo` — the merged
+        // collection alone can't recover it for Replace mode.
         let sel_mode = if mode == RecordMergeMode::InsertAtCursor && self.selection.is_empty() {
             RecordMergeMode::Replace
         } else {
             mode
         };
-        self.apply_record_selection(sel_mode, undo_index, recorded_len);
+        self.apply_record_selection(sel_mode, undo_index, recorded_count);
         // C# `BulkAddCommands` -> `EnsureVisible(index)` when the insert
         // point isn't the last row (MainForm.cs:790); `undo_index` is the
         // resolved C# `index` for every record mode.
@@ -3810,7 +3811,7 @@ mod tests {
         // Record-adopt: `undo_index` is the resolved C# `index`.
         let mut merged = p.collection().commands().to_vec();
         merged.extend(mcr::parse_multiline("COMMENT : r1\nCOMMENT : r2").unwrap());
-        p.adopt_recording(merged, 1, String::new(), RecordMergeMode::Append);
+        p.adopt_recording(merged, 1, String::new(), RecordMergeMode::Append, 2);
         assert_eq!(p.take_ensure_visible(), Some(1));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3949,6 +3950,7 @@ mod tests {
             2,
             "COMMENT : a\nCOMMENT : b\n".to_string(),
             RecordMergeMode::Append,
+            2,
         );
         assert_eq!(names(&state), vec!["DELAY", "DELAY", "COMMENT", "COMMENT"]);
         assert!(state.dirty());
@@ -4039,7 +4041,7 @@ mod tests {
     #[test]
     fn adopt_recording_empty_still_marks_dirty() {
         let mut state = AppState::new();
-        state.adopt_recording(Vec::new(), 0, String::new(), RecordMergeMode::Replace);
+        state.adopt_recording(Vec::new(), 0, String::new(), RecordMergeMode::Replace, 0);
         assert!(state.dirty());
         assert!(state.collection().is_empty());
     }
@@ -4411,6 +4413,7 @@ mod tests {
             0,
             "DELAY : 9\n".to_string(),
             RecordMergeMode::Replace,
+            1,
         );
         assert_eq!(names(&state), vec!["DELAY"]);
 

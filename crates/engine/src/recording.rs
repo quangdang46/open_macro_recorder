@@ -467,6 +467,34 @@ impl Recorder {
         hook_ms.is_some() || self.accepts_events()
     }
 
+    /// macOS unmapped-keycode path — C# `MacInputRecorder.OnEvent` clears
+    /// `_justResumed` for keyDown/flagsChanged BEFORE `RecordKey`/
+    /// `RecordModifier` early-return on `vk == 0`, and clears it inside
+    /// the keyUp skip arm. No command and no delay is recorded (the
+    /// `AddDelay` sits after the `vk == 0` return) — this call ONLY does
+    /// the `just_resumed` bookkeeping behind the same gates as `OnEvent`.
+    /// `key_up` selects the case-11 semantics: clear only when
+    /// `just_resumed` is set or the command list is empty; `false`
+    /// covers keyDown and flagsChanged, whose clear is unconditional.
+    pub fn on_macos_unmapped_key(
+        &mut self,
+        key_up: bool,
+        host: &dyn PlatformHost,
+        settings: &Settings,
+    ) {
+        let _ = host;
+        if !self.accepts_events() || !settings.enable_keyboard_recording {
+            return;
+        }
+        if key_up {
+            if self.just_resumed || self.commands.is_empty() {
+                self.just_resumed = false;
+            }
+        } else {
+            self.just_resumed = false;
+        }
+    }
+
     /// macOS `flagsChanged` path — C# `OnEvent` case 12 clears
     /// `_justResumed` and calls `RecordModifier` UNCONDITIONALLY: a
     /// modifier press/release is always recorded, even as the first

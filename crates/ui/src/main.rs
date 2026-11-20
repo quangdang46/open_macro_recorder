@@ -1466,8 +1466,20 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 let cutoff_px = win.get_palette_overflow_cutoff().round() as i32;
                 if last_overflow_cutoff != Some(cutoff_px) {
                     last_overflow_cutoff = Some(cutoff_px);
+                    let entries = ui::palette::palette_overflow_slint_entries(cutoff_px);
+                    // The open overflow dropdown's row set just changed
+                    // (window resize) — a highlight past the new end
+                    // would sit on the wrong command; clamp it like a
+                    // rebuilt WinForms dropdown losing its selection.
+                    if win.get_palette_overflow_open() {
+                        let hl = win.get_overflow_hl();
+                        let last = entries.len() as i32 - 1;
+                        if hl > last {
+                            win.set_overflow_hl(last.max(-1));
+                        }
+                    }
                     win.set_palette_overflow_entries(slint::ModelRc::new(slint::VecModel::from(
-                        ui::palette::palette_overflow_slint_entries(cutoff_px),
+                        entries,
                     )));
                     win.set_palette_overflow_height(
                         ui::palette::palette_overflow_height(cutoff_px) as f32,
@@ -1616,6 +1628,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         info.undo_index,
                         info.undo_payload,
                         info.mode,
+                        info.recorded_count,
                     );
                     refresh.set(true);
                 }
@@ -1903,6 +1916,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
 struct RowsSync {
     model: Option<slint::ModelRc<ui::CommandRow>>,
     rows: Vec<ui::CommandRow>,
+    /// Last published recent-files list — a change rebuilds the C#
+    /// `RecentFiles.LoadMenu` dropdown items, so an open recent submenu
+    /// must drop its highlight (the items it pointed at are gone).
+    recent: Vec<String>,
 }
 
 /// Push [`AppState::menu_state`] + the command rows into the Slint shell.
@@ -1936,6 +1953,37 @@ fn refresh_window(window: &ui::MainWindow, state: &AppState, rows_sync: &RefCell
     let mut rows = ui::command_list::rows_from_collection(state.collection());
     ui::command_list::apply_selection(&mut rows, state.selection());
     let mut sync = rows_sync.borrow_mut();
+    if sync.recent != ms.recent_files {
+        sync.recent = ms.recent_files.clone();
+        // C# `RecentFiles.LoadMenu` removes + re-inserts the RECENTFILE
+        // `ToolStripMenuItem`s — when the recent submenu is open its
+        // highlight dies with the old items. Mirror by clearing the
+        // mid-level selection (the recent node has no leaf level).
+        let sub1 = window.get_menu_sub1();
+        if sub1 >= 0 {
+            let open_index = window.get_menu_open_index();
+            let sel_top = window.get_menu_sel_top();
+            let drop_idx = (if open_index >= 0 { open_index } else { sel_top })
+                .max(0)
+                .clamp(0, ui::menu_nav::TITLES as i32 - 1) as usize;
+            let models = [
+                window.get_menu_items_file(),
+                window.get_menu_items_edit(),
+                window.get_menu_items_view(),
+                window.get_menu_items_insert(),
+                window.get_menu_items_actions(),
+                window.get_menu_items_tools(),
+                window.get_menu_items_help(),
+            ];
+            if matches!(
+                models[drop_idx].row_data(sub1 as usize),
+                Some(node) if node.recent
+            ) {
+                window.set_menu_sel_mid(-1);
+                window.set_menu_sel_leaf(-1);
+            }
+        }
+    }
     match &sync.model {
         Some(model) if model.row_count() == rows.len() => {
             for (i, row) in rows.iter().enumerate() {

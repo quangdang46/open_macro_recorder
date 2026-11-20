@@ -2037,7 +2037,7 @@ mod tests {
 
     #[test]
     fn if_file_exists_load_apply_and_test() {
-        let dir = std::env::temp_dir().join("or_edit2_test");
+        let dir = std::env::temp_dir().join(format!("or_edit2_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("probe.tmp");
         std::fs::write(&file, b"x").unwrap();
@@ -2057,13 +2057,12 @@ mod tests {
             fields(&cmd),
             EditDialogFields::FilePath(ref f) if f.filename == path
         ));
-        std::fs::remove_file(&file).ok();
-        std::fs::remove_dir(&dir).ok();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn if_file_exists_test_evaluates_old_on_invalid() {
-        let dir = std::env::temp_dir().join("or_edit2_old");
+        let dir = std::env::temp_dir().join(format!("or_edit2_old_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("old.tmp");
         std::fs::write(&file, b"x").unwrap();
@@ -2080,8 +2079,7 @@ mod tests {
         let host = MockHost::new();
         let hooks = Edit2DialogHooks::default();
         assert_eq!(draft.test(&cmd, &host, &hooks, &NoFocus), Some(true));
-        std::fs::remove_file(&file).ok();
-        std::fs::remove_dir(&dir).ok();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // -- window title dialogs -------------------------------------------------

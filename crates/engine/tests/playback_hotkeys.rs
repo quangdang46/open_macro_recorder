@@ -390,7 +390,7 @@ GOTO : x
     // The restored abort chord stops playback — proof re-registration
     // produced a live, tracked binding (not an orphaned or failed one).
     assert!(rig.press_hotkey(ABORT_VK));
-    assert!(wait_for(|| engine.is_stopped(), 3000));
+    assert!(wait_for(|| engine.is_stopped() && !engine.worker_alive(), 3000));
     assert!(wait_for(
         || events
             .lock()

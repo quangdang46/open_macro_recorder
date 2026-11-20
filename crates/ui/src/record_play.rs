@@ -118,6 +118,12 @@ pub enum UiRequest {
     /// already resolved it inline (menu/toolbar `start_record`) leave a
     /// stale request that must no-op.
     ConfirmRecordOverwrite,
+    /// WAIT FOR USER strip transition — `true` entering the wait
+    /// ("Waiting for user...", pause disabled), `false` leaving it.
+    /// The recorder applies this to its strip state inside the host
+    /// callback; the launcher owns its strip state in the bin, so it
+    /// queues this request instead.
+    PlaybackWaitUser { waiting: bool },
 }
 
 // ---------- public enums ----------
@@ -834,6 +840,14 @@ impl Inner {
                 let _ = self
                     .with_recorder(|rec| rec.on_macos_modifier_event(vk, down, &*host, &settings));
             }
+            RecordedInputEvent::UnmappedKey { key_up } => {
+                // Unmapped macOS keycode — C# clears `_justResumed`
+                // before the `vk == 0` early return; no command/delay.
+                let settings = self.settings();
+                let host = self.host.clone();
+                let _ =
+                    self.with_recorder(|rec| rec.on_macos_unmapped_key(key_up, &*host, &settings));
+            }
             RecordedInputEvent::MouseMove { x, y } => self.record_mouse_move(x, y),
             RecordedInputEvent::MouseButton { button, down, x, y } => {
                 self.record_mouse_button(x, y, button.event_code(down))
@@ -1131,6 +1145,32 @@ impl Inner {
         // `note_input_source_ready` samples at 2 ms resolution.
         self.host.time_begin_period(2);
 
+        // Original RecordForm_Load: `_hkAbort` registers BEFORE `_hkPause`
+        // on RecordKey — a chord collision keeps the ABORT hotkey and
+        // drops pause, the inverse of keeping the idle RECORD binding.
+        // Re-arming RecordToggle after abort also restores the pause
+        // hotkey when RecordKey lost idle registration to PLAY.
+        // `_hkPause` registers silently after `_hkAbort` — a lost
+        // chord race drops pause, never abort (and never warns).
+        //
+        // macOS ordering constraint: the hotkey `CGEventTap` is created
+        // lazily on first registration and `HeadInsertEventTap` makes
+        // the NEWEST tap see events first. Registering the recording
+        // chords BEFORE `start_input_tap` keeps the hotkey tap older
+        // than the recorder tap, so the recorder sees the hotkey's
+        // keyDown/keyUp and records them — `RemoveLastKeyEvent` then
+        // trims its own triggering events like the C# synchronous
+        // hooks. With the tap created second it would swallow the
+        // keyDown first and the trim would delete an unrelated command.
+        self.register_recording_hotkeys();
+        self.register_hotkey_inner(
+            s.record_key,
+            s.record_key_mod,
+            "RECORD",
+            HotkeyAction::RecordToggle,
+            false,
+        );
+
         // Install the platform input tap (CGEventTap on macOS, LL hooks on
         // Windows) that feeds the recorder. A refusal rolls the session
         // back, like the C# `WinInputHook.Start` returning false.
@@ -1146,6 +1186,10 @@ impl Inner {
                     *lock(&self.record_mode) = RecordMergeMode::Replace;
                     *lock(&self.pending_record_at) = None;
                     self.host.time_end_period(2);
+                    // The recording chords registered above must come
+                    // down too — `register_main_hotkeys` only restores
+                    // the three idle hotkeys.
+                    self.unregister_recording_hotkeys();
                     // Restore the idle hotkey set the unregister above
                     // removed (the session never started).
                     self.register_main_hotkeys();
@@ -1168,22 +1212,6 @@ impl Inner {
         if mode == RecordMergeMode::Replace {
             self.with_collection_mut(|c| c.clear());
         }
-
-        // Original RecordForm_Load: `_hkAbort` registers BEFORE `_hkPause`
-        // on RecordKey — a chord collision keeps the ABORT hotkey and
-        // drops pause, the inverse of keeping the idle RECORD binding.
-        // Re-arming RecordToggle after abort also restores the pause
-        // hotkey when RecordKey lost idle registration to PLAY.
-        // `_hkPause` registers silently after `_hkAbort` — a lost
-        // chord race drops pause, never abort (and never warns).
-        self.register_recording_hotkeys();
-        self.register_hotkey_inner(
-            s.record_key,
-            s.record_key_mod,
-            "RECORD",
-            HotkeyAction::RecordToggle,
-            false,
-        );
 
         // C# BeginRecording: main window hides; RecordForm shows unless
         // SpyMode (visibility computed by `record_strip_visible`).

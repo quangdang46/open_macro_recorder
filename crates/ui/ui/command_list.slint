@@ -169,21 +169,31 @@ export component CommandList inherits Rectangle {
     // (WinForms DoDragDrop: Esc cancels, there is no re-drag mid-gesture).
     private property <bool> drag-cancelled: false;
 
-    // Empty-area right-click: the C# `ContextMenuStrip` is assigned to
-    // the whole ListView, so it opens below the last row and on the
-    // header too — not only on rows. Declared before `header`/`flick`
-    // so row TouchAreas still win; only right-button-down is handled.
+    // Empty-area clicks: the C# `ContextMenuStrip` is assigned to the
+    // whole ListView, so it opens below the last row — but NOT on the
+    // header: SysHeader32 is a separate HWND in Win32 and header clicks
+    // are inert to the ListView, so this TouchArea starts BELOW the
+    // header (y = header-h) and leaves the header with no hit area at
+    // all (right-click/double-click there do nothing). Declared before
+    // `header`/`flick` so row TouchAreas still win; only right-button-
+    // down reports the menu. Mouse coords are empty-ta-local, so the
+    // context-menu request adds header-h back to get list-local y.
     empty-ta := TouchArea {
         x: 0px;
-        y: 0px;
+        y: root.header-h;
         width: root.list-w;
-        height: 100%;
+        height: parent.height - root.header-h;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 root.pointer-down();
-                if (ev.button == PointerEventButton.right) {
+                if (ev.button == PointerEventButton.left) {
+                    // Clicking empty client area focuses the ListView
+                    // (WinForms gives it focus on any left-button down).
                     fs.focus();
-                    root.context-menu-request(empty-ta.mouse-x, empty-ta.mouse-y);
+                } else if (ev.button == PointerEventButton.right) {
+                    fs.focus();
+                    root.context-menu-request(empty-ta.mouse-x,
+                                              root.header-h + empty-ta.mouse-y);
                 }
             }
         }
@@ -431,6 +441,9 @@ export component CommandList inherits Rectangle {
                                 && row-ta.mouse-x <= root.width
                                 && ly >= 0px && ly <= root.height) {
                                 root.drag-drop(root.drop-row, root.drop-after);
+                                // A completed drag-drop is still a click
+                                // on the list — WinForms focuses it.
+                                fs.focus();
                             }
                             root.drag-started = false;
                             root.drop-row = -1;

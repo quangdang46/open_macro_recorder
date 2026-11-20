@@ -449,7 +449,9 @@ impl ScheduledMacros {
 
     /// C# `Apply(m)`: skip missing files, then dispatch per-OS.
     pub fn apply(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> ApplyOutcome {
-        // C# `File.Exists` — false for directories, unlike `Path::exists`.
+        // `File.Exists` early-return — inherited from the xplat reference
+        // (`ScheduledMacros.Apply`); false for directories, unlike
+        // `Path::exists`.
         if !Path::new(&m.file).is_file() {
             return ApplyOutcome::SkippedMissingFile;
         }
@@ -752,7 +754,13 @@ fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
         ]),
         Frequency::Hourly => format!(
             "          <key>StartInterval</key><integer>{}</integer>",
-            (m.interval_hours * 3600 + m.interval_minutes * 60).max(60)
+            // Hand-edited scheduled.json can overflow i32; C# int math
+            // wraps unchecked in release — match with wrapping ops so
+            // debug builds don't panic (internal notes AC26).
+            m.interval_hours
+                .wrapping_mul(3600)
+                .wrapping_add(m.interval_minutes.wrapping_mul(60))
+                .max(60)
         ),
         Frequency::Daily => cal(&[("Hour", hh.to_string()), ("Minute", mm.to_string())]),
     }
@@ -862,7 +870,11 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
             "/sc".into(),
             "minute".into(),
             "/mo".into(),
-            (m.interval_hours * 60 + m.interval_minutes)
+            // Same release-wrap semantics as the launchd StartInterval
+            // above (unchecked C# int math; internal notes AC26).
+            m.interval_hours
+                .wrapping_mul(60)
+                .wrapping_add(m.interval_minutes)
                 .max(1)
                 .to_string(),
             "/st".into(),
@@ -882,6 +894,9 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
     // `/it` = InteractiveToken (run only while the user is logged on),
     // the schtasks spelling of the original's
     // `taskDefinition.Principal.LogonType = TaskLogonType.InteractiveToken`.
+    // `/f` force-overwrites an existing task of the same name — a
+    // duplicate schedule for the same file silently replaces it; the
+    // flag is inherited from the xplat reference's `WriteSchtasks`.
     args.extend([
         "/f".to_string(),
         "/rl".to_string(),

@@ -508,14 +508,14 @@ mod tests {
 
     #[test]
     fn headless_file_missing_exits_1() {
-        let dir = std::env::temp_dir().join(format!("or_cli_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("or_cli_test_missing_{}", std::process::id()));
         let missing = dir.join("does-not-exist.mcr");
         assert_eq!(play_file_headless(&missing), 1);
     }
 
     #[test]
     fn headless_file_plays_to_completion() {
-        let dir = std::env::temp_dir().join(format!("or_cli_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("or_cli_test_play_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mcr = dir.join("tiny.mcr");
         std::fs::write(&mcr, "DELAY : 1\nCOMMENT : hi\nDELAY : 1\n").unwrap();
