@@ -133,11 +133,9 @@ fn pe_signed_payload_end(bytes: &[u8]) -> Option<usize> {
         _ => return None,
     };
     // NumberOfRvaAndSizes sits 4 bytes before the directory array;
-    // index 4 requires >= 5 entries.
-    if dd_base < 4 {
-        return None;
-    }
-    let num_dirs = u32::from_le_bytes(bytes[dd_base - 4..dd_base].try_into().ok()?);
+    // index 4 requires >= 5 entries. The optional header may be
+    // truncated before the directory array — bound every read.
+    let num_dirs = u32::from_le_bytes(bytes.get(dd_base - 4..dd_base)?.try_into().ok()?);
     if num_dirs < 5 {
         return None;
     }

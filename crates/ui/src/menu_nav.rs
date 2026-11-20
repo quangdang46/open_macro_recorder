@@ -381,9 +381,13 @@ fn right_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
 fn vertical_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level, dir: i32) {
     match lvl {
         Level::Title => {
-            // Down (and Up) opens the highlighted title's dropdown.
-            let idx = if s.sel_top >= 0 { s.sel_top } else { 0 };
-            open_dropdown(s, ctx, idx);
+            // Only Down opens the highlighted title's dropdown — there
+            // is no row above the title strip, so Up is a no-op (WinForms
+            // MenuStrip behavior).
+            if dir > 0 {
+                let idx = if s.sel_top >= 0 { s.sel_top } else { 0 };
+                open_dropdown(s, ctx, idx);
+            }
         }
         Level::Drop => {
             let rows = drop_rows_at(ctx, s.open_index);

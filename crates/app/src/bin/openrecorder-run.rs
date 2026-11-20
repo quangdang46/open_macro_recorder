@@ -7,8 +7,11 @@
 //!
 //! With no argument the runner extracts the payload appended after
 //! `PAYLOAD_MAGIC` in its own executable image (the compiled-exe layout).
-//! With an argument it plays that file directly: a compiled exe (embedded
-//! payload extracted), a `.mcrpack` payload, or a plain `.mcr`.
+//! A compiled exe ALWAYS plays its embedded payload and ignores argv —
+//! the reference `extp_etl` `Main()` takes no args. The positional file
+//! form is an `openrecorder-run`-template-only extension (that binary
+//! has no embedded payload): it plays a compiled exe's payload, a
+//! `.mcrpack`, or a plain `.mcr`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -19,13 +22,19 @@ use openrecorder_app as app;
 const USAGE: &str = "usage: openrecorder-run [file.mcrpack|file.exe|file.mcr]";
 
 fn payload_arg() -> Result<Option<(String, app::PayloadSource)>> {
-    let mut positional = openrecorder_app::cli::env_args_lossy()
-        .skip(1)
-        .filter(|a| !a.starts_with('-'));
-    let Some(path) = positional.next() else {
+    // `--` ends option scanning so dash-leading filenames work
+    // (`openrecorder-run -- -odd.mcr`); the original runner ignores
+    // argv entirely, so this only widens our file-arg extension.
+    let argv: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
+    let dd = argv.iter().position(|a| a == "--");
+    let positional: Vec<&String> = match dd {
+        Some(i) => argv[i + 1..].iter().collect(),
+        None => argv.iter().filter(|a| !a.starts_with('-')).collect(),
+    };
+    let Some(path) = positional.first() else {
         return Ok(None);
     };
-    if positional.next().is_some() {
+    if positional.len() > 1 {
         anyhow::bail!("{USAGE}");
     }
     app::read_payload_file(&PathBuf::from(path)).map(Some)
@@ -51,20 +60,26 @@ fn run() -> Result<i32> {
         permissions::request_input_monitoring();
         permissions::request_screen_recording();
     }
+    // The reference `extp_etl` runner's `Main()` takes no args and always
+    // plays the embedded payload — so a COMPILED exe ignores argv even
+    // when given a file (`compiled.exe other.mcr` still plays the
+    // embedded macro). The positional file form is an extension for the
+    // bare `openrecorder-run` template only, which has no payload.
+    let self_err = match payload_self() {
+        Ok(payload) => return Ok(app::play_payload(&payload)),
+        Err(e) => e,
+    };
     match payload_arg()? {
         Some((payload, source)) => Ok(app::play_payload_source(&payload, source)),
-        None => match payload_self() {
-            Ok(payload) => Ok(app::play_payload(&payload)),
-            Err(e) => {
-                // Mirror MacroRunner's "No embedded macro found." -> exit 1.
-                if e.to_string() == "No embedded macro found." {
-                    eprintln!("{e}");
-                    Ok(1)
-                } else {
-                    Err(e)
-                }
+        None => {
+            // Mirror MacroRunner's "No embedded macro found." -> exit 1.
+            if self_err.to_string() == "No embedded macro found." {
+                eprintln!("{self_err}");
+                Ok(1)
+            } else {
+                Err(self_err)
             }
-        },
+        }
     }
 }
 

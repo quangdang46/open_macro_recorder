@@ -35,6 +35,12 @@
 //    green fill — close enough at 100x15.
 
 export component PlaybackStrip inherits Window {
+    // C# `FormBorderStyle.None` — the native frame/taskbar entry must not
+    // appear even for the ~1s before `install_strip_chrome` strips it
+    // (and permanently on Linux, where the Win32/AppKit chrome paths
+    // are cfg'd out).
+    no-frame: true;
+    resize-border-width: 0px;
     // C# `StatusText` setter: `this.Width = toolStrip1.Width` on every
     // status update and the ToolStrip AutoSizes to content — the strip
     // GROWS with the status text. Autosize like C# `Width =

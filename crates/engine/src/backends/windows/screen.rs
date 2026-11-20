@@ -20,12 +20,10 @@
 //! already operate in that space, so negative `rect` origins need no
 //! special handling).
 //!
-//! DPI awareness: nothing here calls `SetProcessDpiAwareness*`; capture and
-//! pixel reads use the same per-monitor coordinate space as
-//! `GetCursorPos`/`SetCursorPos` once the host process declares awareness
-//! (the C# app gets it from its manifest). If the Windows host ever runs
-//! DPI-unaware, both capture and cursor APIs scale together, so the engine
-//! stays self-consistent.
+//! DPI awareness: `WindowsHost::new` calls
+//! `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE)` once (matching the
+//! C# manifest's `dpiAware`), so capture and pixel reads share the
+//! per-monitor coordinate space with `GetCursorPos`/`SetCursorPos`.
 
 #[cfg(windows)]
 use crate::host::ScreenCaptureRgb24;

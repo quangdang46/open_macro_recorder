@@ -301,6 +301,13 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// client trickles bytes just under the per-read timeout.
 const TOTAL_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Greeting the server writes on accept BEFORE reading the request.
+/// The client verifies it before sending anything, so a port collision
+/// with a foreign service can never receive `ShowMeRequest` bytes —
+/// the deterministic `port_for_mutex` mapping makes collisions possible
+/// in principle.
+const INSTANCE_GREETING: &[u8] = b"openrecorder-instance-greeting\n";
+
 /// Deterministic loopback port for `kind`, derived from the original
 /// mutex name. Collisions are possible in principle; on bind failure the
 /// server reports the error and forwarding degrades to "second instance
@@ -330,12 +337,23 @@ pub fn instance_addr(kind: InstanceKind) -> SocketAddr {
 /// should then exit 0 regardless of later playback outcome — same as the
 /// C# `return 0` after `PostMessage`.
 pub fn send_request(addr: SocketAddr, request: &ShowMeRequest) -> io::Result<()> {
-    let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     stream.set_nodelay(true)?;
-    let mut writer = stream;
-    writer.write_all(&request.encode())?;
-    writer.shutdown(std::net::Shutdown::Both)?;
+    // Handshake first: only a real instance server sends the greeting.
+    // A foreign service on the collided port gets an empty connection
+    // and no `ShowMeRequest` bytes.
+    let mut greeting = vec![0u8; INSTANCE_GREETING.len()];
+    stream.read_exact(&mut greeting)?;
+    if greeting != INSTANCE_GREETING {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "instance endpoint did not greet",
+        ));
+    }
+    stream.write_all(&request.encode())?;
+    stream.shutdown(std::net::Shutdown::Both)?;
     Ok(())
 }
 
@@ -447,7 +465,11 @@ fn accept_loop(
 
 fn handle_client(mut stream: TcpStream, on_request: &impl Fn(ShowMeRequest)) -> io::Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
     stream.set_nodelay(true)?;
+    // Greeting handshake — see `send_request`. Written before any read
+    // so a client that never sends still gets its proof-of-identity.
+    stream.write_all(INSTANCE_GREETING)?;
     // Read at most MAX_REQUEST_BYTES + 1; the client half-closes after
     // writing so EOF terminates the read. The per-read timeout alone
     // would let a client dribble one byte per <IO_TIMEOUT and stall the

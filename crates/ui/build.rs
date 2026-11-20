@@ -2,6 +2,9 @@ fn main() {
     println!("cargo:rerun-if-changed=src/hotkey_control.slint");
     println!("cargo:rerun-if-changed=src/demo.slint");
     println!("cargo:rerun-if-changed=ui/main_window.slint");
+    println!("cargo:rerun-if-changed=ui/menu_strip.slint");
+    println!("cargo:rerun-if-changed=ui/misc_widgets.slint");
+    println!("cargo:rerun-if-changed=ui/win_datetime_picker.slint");
     println!("cargo:rerun-if-changed=ui/caption_button.slint");
     println!("cargo:rerun-if-changed=ui/menus.slint");
     println!("cargo:rerun-if-changed=ui/palette_rail.slint");

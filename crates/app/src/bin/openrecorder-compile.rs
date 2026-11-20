@@ -64,6 +64,11 @@ fn parse_args() -> Result<Args> {
         settings: eng::CompiledExeSettings::from(&eng::load_settings()),
     };
     let argv: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
+    // `--` ends option scanning (dash-leading input paths).
+    let (argv, tail_positional) = match argv.iter().position(|a| a == "--") {
+        Some(i) => (argv[..i].to_vec(), argv[i + 1..].to_vec()),
+        None => (argv, Vec::new()),
+    };
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
     // Option values must not swallow a following flag (`-o --runner x`
@@ -111,6 +116,7 @@ fn parse_args() -> Result<Args> {
         }
         i += 1;
     }
+    positional.extend(tail_positional);
     if positional.len() != 1 {
         bail!("{USAGE}");
     }

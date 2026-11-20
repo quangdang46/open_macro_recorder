@@ -380,10 +380,16 @@ fn main_inner() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(eng::AcquireError::Io(e)) => {
-            // Degraded mode: the C# `WaitOne` failure path would treat this
-            // as "second instance"; continuing without the guard is more
-            // useful than silently forwarding to nobody.
-            eprintln!("openrecorder: instance lock unavailable ({e}); continuing anyway");
+            // The C# named mutex is kernel-global — an FS-level lock
+            // failure must NOT silently produce a duplicate instance.
+            // Try forwarding like a second instance; only when no
+            // server answers do we run unguarded (degraded mode).
+            eprintln!("openrecorder: instance lock unavailable ({e}); trying forward");
+            if eng::forward_to_instance(eng::InstanceKind::Recorder, &eng::ShowMeRequest::default())
+                .is_ok()
+            {
+                return ExitCode::SUCCESS;
+            }
             None
         }
     };

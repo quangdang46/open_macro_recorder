@@ -1268,13 +1268,14 @@ export component MainWindow inherits Window {
                             // List-local -> body coords: 24px MenuStrip +
                             // palette rail (41px design ~0.68 AutoScale,
                             // 0px when "Show insert toolbar" is off) +
-                            // the 4px/5px Margin inset (Margin is not
-                            // autoscaled) + toolbar 34px. The C#
-                            // ContextMenuStrip opens at the cursor, so
-                            // the rail width must track its visibility.
+                            // toolbar 34px. The list renders flush at the
+                            // rail edge (the C# Margin's left inset is
+                            // invisible), so list-local x maps directly —
+                            // no +4. The C# ContextMenuStrip opens at the
+                            // cursor, so the rail width must track its
+                            // visibility.
                             root.context-menu-x =
-                                (root.insert-toolbar-visible ? 41px : 0px)
-                                + 4px + x;
+                                (root.insert-toolbar-visible ? 41px : 0px) + x;
                             root.context-menu-y =
                                 24px
                                 + (root.standard-toolbar-visible ? 34px : 0px)

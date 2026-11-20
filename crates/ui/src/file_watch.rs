@@ -37,19 +37,84 @@ fn canon(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// How long a self-write suppression entry stays valid — echoes arrive
+/// within milliseconds; anything older is treated as external.
+const SELF_WRITE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Owns the `notify` watcher plus the queues shared with the UI thread.
 pub struct FileWatch {
     /// Keeps the OS watch alive; events flow through `pending`.
     _watcher: notify::RecommendedWatcher,
     /// Canonical paths with unhandled `Changed` events, in order.
     pending: Arc<Mutex<Vec<PathBuf>>>,
-    /// Canonical path -> bytes of our last write; a `Changed` event is
-    /// our own echo while the file still holds exactly those bytes.
-    self_writes: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
+    /// Canonical path -> (bytes of our last write, write time); a
+    /// `Changed` event is our own echo while the file still holds
+    /// exactly those bytes. Entries expire — an external program that
+    /// later writes byte-identical content must still prompt (C# would).
+    self_writes: Arc<Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>>,
     /// `EnableRaisingEvents = false` window — true while our write runs.
     writing: Arc<AtomicBool>,
     /// The file currently being watched (for tests/diagnostics).
     watched: PathBuf,
+}
+
+/// notify watcher body — extracted so `watch` can wrap it in
+/// `catch_unwind` (the callback may run on FSEvents' C-callback
+/// thread). Mirrors C# `MainForm.InitFileSystemWatcher` subscribing
+/// ONLY `Changed`: Created/Deleted/Renamed produce no prompt, so an
+/// atomic delete+recreate or rename-over is silently missed there
+/// too. Within Modify, FSW `Changed` covers data/size/timestamp
+/// writes; notify's `Name` (rename-to/from) and `Metadata`
+/// (chmod/attrib) kinds have no FSW `Changed` counterpart — a
+/// rename-over or attribute touch must not prompt.
+#[allow(clippy::too_many_arguments)]
+fn notify_cb(
+    res: notify::Result<notify::Event>,
+    file_name: &std::ffi::OsStr,
+    pending: &Mutex<Vec<PathBuf>>,
+    self_writes: &Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>,
+    writing: &AtomicBool,
+) {
+    let Ok(event) = res else { return };
+    if !matches!(
+        event.kind,
+        EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Other)
+    ) {
+        return;
+    }
+    // `EnableRaisingEvents = false` around `SaveFile`: events
+    // observed while our write is in flight are dropped.
+    if writing.load(Ordering::Relaxed) {
+        return;
+    }
+    for p in event.paths {
+        // Only react to the watched file itself (the watcher
+        // covers the whole directory, like FSW's Filter).
+        if p.file_name() != Some(file_name) {
+            continue;
+        }
+        // Drop our own save echo: the file's bytes still equal
+        // what we wrote. An external write — even one landing
+        // between our write and this event — changes the bytes
+        // and therefore always prompts.
+        let is_self_write = {
+            let writes = self_writes.lock().unwrap_or_else(|e| e.into_inner());
+            let stored = writes
+                .get(&p)
+                .or_else(|| writes.get(&canon(&p)))
+                .filter(|(_, at)| at.elapsed() < SELF_WRITE_TTL);
+            match stored {
+                Some((bytes, _)) => std::fs::read(&p).map(|cur| cur == *bytes).unwrap_or(false),
+                None => false,
+            }
+        };
+        if is_self_write {
+            continue;
+        }
+        // C# `FileSystemWatcher.Changed` raises one modal
+        // per event with NO debounce — queue every event.
+        pending.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+    }
 }
 
 impl FileWatch {
@@ -65,7 +130,7 @@ impl FileWatch {
         let file_name = path.file_name()?.to_os_string();
 
         let pending: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
-        let self_writes: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>> =
+        let self_writes: Arc<Mutex<HashMap<PathBuf, (Vec<u8>, std::time::Instant)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let writing = Arc::new(AtomicBool::new(false));
 
@@ -73,51 +138,11 @@ impl FileWatch {
         let self_writes_cb = Arc::clone(&self_writes);
         let writing_cb = Arc::clone(&writing);
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            let Ok(event) = res else { return };
-            // C# `MainForm.InitFileSystemWatcher` subscribes ONLY
-            // `Changed` — Created/Deleted/Renamed produce no prompt,
-            // so an atomic delete+recreate or rename-over is silently
-            // missed there too. Match that exactly. Within Modify,
-            // FSW `Changed` covers data/size/timestamp writes; notify's
-            // `Name` (rename-to/from) and `Metadata` (chmod/attrib)
-            // kinds have no FSW `Changed` counterpart — a rename-over
-            // or attribute touch must not prompt.
-            if !matches!(
-                event.kind,
-                EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Other)
-            ) {
-                return;
-            }
-            // `EnableRaisingEvents = false` around `SaveFile`: events
-            // observed while our write is in flight are dropped.
-            if writing_cb.load(Ordering::Relaxed) {
-                return;
-            }
-            for p in event.paths {
-                // Only react to the watched file itself (the watcher
-                // covers the whole directory, like FSW's Filter).
-                if p.file_name() != Some(file_name.as_os_str()) {
-                    continue;
-                }
-                // Drop our own save echo: the file's bytes still equal
-                // what we wrote. An external write — even one landing
-                // between our write and this event — changes the bytes
-                // and therefore always prompts.
-                let is_self_write = {
-                    let writes = self_writes_cb.lock().unwrap_or_else(|e| e.into_inner());
-                    let stored = writes.get(&p).or_else(|| writes.get(&canon(&p)));
-                    match stored {
-                        Some(bytes) => std::fs::read(&p).map(|cur| cur == *bytes).unwrap_or(false),
-                        None => false,
-                    }
-                };
-                if is_self_write {
-                    continue;
-                }
-                // C# `FileSystemWatcher.Changed` raises one modal
-                // per event with NO debounce — queue every event.
-                pending_cb.lock().unwrap_or_else(|e| e.into_inner()).push(p);
-            }
+            // The callback can run on notify's FSEvents backend thread —
+            // a panic must not unwind across that boundary.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                notify_cb(res, &file_name, &pending_cb, &self_writes_cb, &writing_cb)
+            }));
         })
         .ok()?;
         watcher.watch(parent, RecursiveMode::NonRecursive).ok()?;
@@ -139,7 +164,7 @@ impl FileWatch {
         self.self_writes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(canon(path), content.to_vec());
+            .insert(canon(path), (content.to_vec(), std::time::Instant::now()));
         self.writing.store(true, Ordering::Relaxed);
     }
 

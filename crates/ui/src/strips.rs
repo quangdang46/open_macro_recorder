@@ -1410,6 +1410,17 @@ fn record_chrome_owner<T: slint::ComponentHandle + 'static>(weak: &slint::Weak<T
     let Some(key) = weak.upgrade().and_then(|f| appkit_window_key(f.window())) else {
         return;
     };
+    // Only windows that actually entered `DIALOG_CHROME_WINDOWS` get a
+    // probe — strips, the raised overlay and titled dialogs apply chrome
+    // without registering, and probing them would leak an owner entry
+    // per show (no WillClose observer exists for unregistered windows).
+    let registered = DIALOG_CHROME_WINDOWS
+        .lock()
+        .map(|set| set.contains_key(&key))
+        .unwrap_or(false);
+    if !registered {
+        return;
+    }
     let probe_weak = weak.clone();
     if let Ok(mut owners) = DIALOG_CHROME_OWNERS.lock() {
         owners.insert(

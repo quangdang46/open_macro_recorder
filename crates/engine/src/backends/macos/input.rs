@@ -497,6 +497,17 @@ where
     // serialised behind a mutex (the tap delivers events on one thread).
     let on_event = std::sync::Mutex::new(on_event);
     let callback = move |_: CGEventTapProxy, etype: CGEventType, event: &CGEvent| {
+        // `TapDisabledByTimeout`/`ByUserInput` pseudo-events are
+        // delivered regardless of the event mask and can carry an
+        // invalid `CGEventRef` — never hand them to user callbacks
+        // (field getters on them are an FFI hazard). Passing them
+        // through matches the C#, which also ignores them.
+        if matches!(
+            etype,
+            CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+        ) {
+            return CallbackResult::Keep;
+        }
         let keep_going = on_event
             .lock()
             .map(|mut f| {
