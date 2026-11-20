@@ -60,6 +60,22 @@ pub struct CliArgs {
     pub raw: Vec<String>,
 }
 
+impl CliArgs {
+    /// The `.mcr` argument exactly as the command line delivered it —
+    /// the value C# writes to `LastOpenFile` for a second instance
+    /// (`Program.cs`: `SetValue("LastOpenFile", CmdArgsList[1])`).
+    ///
+    /// Unlike [`CliArgs::file`] this is NOT `Replace("\"", "")`-stripped:
+    /// C# applies that strip only at the FIRST-instance `LoadFile` call
+    /// site (`MainForm.cs` ctor), while `ShowMe` loads the forwarded
+    /// value verbatim. `Some` under exactly the same condition as
+    /// [`CliArgs::file`] (first arg ends with `.mcr`, ordinal).
+    pub fn forwarded_file_arg(&self) -> Option<&str> {
+        self.file.as_ref()?;
+        self.raw.first().map(String::as_str)
+    }
+}
+
 /// `std::env::args()` panics on non-UTF-8 argv; C#
 /// `Environment.GetCommandLineArgs()` is lossless UTF-16. Decode via
 /// `args_os` + `to_string_lossy` (unpaired surrogates become U+FFFD —
@@ -346,6 +362,22 @@ mod tests {
         // stripped by the C# Replace at the LoadFile call site.
         let a = parse_cli_args(["my\"macro.mcr"]);
         assert_eq!(a.file.as_deref(), Some("mymacro.mcr"));
+    }
+
+    #[test]
+    fn forwarded_file_arg_is_raw_not_quote_stripped() {
+        // C# `LastOpenFile` gets `CmdArgsList[1]` verbatim — the
+        // `Replace("\"", "")` strip only happens at the first-instance
+        // `LoadFile` call site, so forwarding must NOT use `file`.
+        let a = parse_cli_args(["my\"macro.mcr"]);
+        assert_eq!(a.file.as_deref(), Some("mymacro.mcr"));
+        assert_eq!(a.forwarded_file_arg(), Some("my\"macro.mcr"));
+        // No `.mcr` first arg -> nothing forwarded (C# writes "").
+        let a = parse_cli_args(["/a"]);
+        assert_eq!(a.forwarded_file_arg(), None);
+        // Spaces survive untouched.
+        let a = parse_cli_args(["C:\\my macros\\a b.mcr", "/a"]);
+        assert_eq!(a.forwarded_file_arg(), Some("C:\\my macros\\a b.mcr"));
     }
 
     #[test]

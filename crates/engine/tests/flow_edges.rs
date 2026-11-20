@@ -1,0 +1,663 @@
+//! Integration tests: control-flow edge cases driven end-to-end through
+//! `PlaybackEngine` on the clone-shared `Rig` host (same pattern as
+//! `repeat_edges.rs` / `playback_semantics.rs`), parsing inline `.mcr`
+//! text via `mcr::parse_commands`.
+//!
+//! Covered edges:
+//! - GOTO forward/backward landing on the absolute label index (the
+//!   engine applies `curr = jump` then `curr += 1`, so a returned index
+//!   is the label's own index and execution resumes at label+1).
+//! - GOTO with a missing label: `GotoCommand::process` returns `None`
+//!   (a plain no-op — playback continues, no message).
+//! - `REPEAT : 0` — the C#-faithful count-0 quirk: the body still runs
+//!   EXACTLY ONCE (`RepeatState::iterate` threshold is `0 - 1 == -1`,
+//!   so the first ENDOREPEAT already terminates the loop).
+//! - Nested REPEAT, EXIT LOOP inside a REPEAT (incl. the
+//!   `IF ITERATION EQUALS` guard), IF/ELSE/ENDIF branch selection, an
+//!   IF with no matching ENDIF (the depth-counted skip lands on the LAST
+//!   command index, so everything from the IF onward — including that
+//!   last command — is skipped), and LABELs inside a REPEAT body.
+
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use openrecorder_engine::host::{InputWatch, PlatformHost, PlaybackHost};
+use openrecorder_engine::mcr;
+use openrecorder_engine::playback::{PlaybackEngine, PlaybackEvent};
+use openrecorder_engine::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
+use openrecorder_engine::settings::Settings;
+use openrecorder_engine::RecordedCall;
+use openrecorder_engine::SharedCommand;
+
+// ---------- Rig: clone-shared recording host (repeat_edges pattern) ----------
+
+type HotkeyHandlers = Arc<Mutex<Vec<(i32, HotkeyModifiers, Box<dyn FnMut() + Send>)>>>;
+type WatchHandlers = Arc<Mutex<Vec<Box<dyn FnMut() + Send>>>>;
+
+#[derive(Clone)]
+struct Rig {
+    log: Arc<Mutex<Vec<RecordedCall>>>,
+    started: Arc<Instant>,
+    cursor: Arc<Mutex<Option<(i32, i32)>>>,
+    clipboard: Arc<Mutex<Option<String>>>,
+    stopped: Arc<AtomicBool>,
+    tick: Arc<AtomicI64>,
+    fg_rect: Arc<Mutex<Option<Rect>>>,
+    fg_special: Arc<AtomicBool>,
+    window_exists_result: Arc<AtomicBool>,
+    process_exists_result: Arc<AtomicBool>,
+    wait_cursor: Arc<AtomicBool>,
+    buttons_swapped: Arc<AtomicBool>,
+    confirm: Arc<AtomicBool>,
+    prompt_int: Arc<Mutex<Option<i32>>>,
+    hotkeys: HotkeyHandlers,
+    hotkey_epoch: Arc<AtomicI64>,
+    watches: WatchHandlers,
+    messages: Arc<Mutex<Vec<String>>>,
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self {
+            log: Arc::new(Mutex::new(Vec::new())),
+            started: Arc::new(Instant::now()),
+            cursor: Arc::new(Mutex::new(None)),
+            clipboard: Arc::new(Mutex::new(None)),
+            stopped: Arc::new(AtomicBool::new(false)),
+            tick: Arc::new(AtomicI64::new(0)),
+            fg_rect: Arc::new(Mutex::new(None)),
+            fg_special: Arc::new(AtomicBool::new(false)),
+            window_exists_result: Arc::new(AtomicBool::new(false)),
+            process_exists_result: Arc::new(AtomicBool::new(false)),
+            wait_cursor: Arc::new(AtomicBool::new(false)),
+            buttons_swapped: Arc::new(AtomicBool::new(false)),
+            confirm: Arc::new(AtomicBool::new(false)),
+            prompt_int: Arc::new(Mutex::new(None)),
+            hotkeys: Arc::new(Mutex::new(Vec::new())),
+            hotkey_epoch: Arc::new(AtomicI64::new(0)),
+            watches: Arc::new(Mutex::new(Vec::new())),
+            messages: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn rec(&self, name: &'static str, args: String) {
+        let at_ms = self.started.elapsed().as_millis() as u64;
+        self.log
+            .lock()
+            .unwrap()
+            .push(RecordedCall { name, args, at_ms });
+    }
+
+    fn call_count(&self, name: &str) -> usize {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.name == name)
+            .count()
+    }
+
+    /// Some recorded call has `name` and its args contain `needle`.
+    fn log_contains(&self, name: &str, needle: &str) -> bool {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.name == name && c.args.contains(needle))
+    }
+
+    fn set_clipboard(&self, text: &str) {
+        *self.clipboard.lock().unwrap() = Some(text.to_string());
+    }
+
+    /// `send_key` calls as `"(vk=.., ..)"` args in order.
+    fn send_keys(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.name == "send_key")
+            .map(|c| c.args.clone())
+            .collect()
+    }
+
+    /// Recorded `show_message` texts.
+    fn messages(&self) -> Vec<String> {
+        self.messages.lock().unwrap().clone()
+    }
+}
+
+/// `PlaybackForm.StopPlayback` releases LCONTROL/LSHIFT/LMENU on EVERY
+/// completion path (normal finish included) — append to expected
+/// `send_keys()` lists.
+fn with_stop_cleanup(mut v: Vec<String>) -> Vec<String> {
+    v.extend(["(vk=162, KeyUp)", "(vk=160, KeyUp)", "(vk=164, KeyUp)"].map(str::to_string));
+    v
+}
+
+impl PlatformHost for Rig {
+    fn set_cursor_pos(&self, x: i32, y: i32) {
+        self.rec("set_cursor_pos", format!("({x}, {y})"));
+        *self.cursor.lock().unwrap() = Some((x, y));
+    }
+    fn get_cursor_pos(&self) -> Option<(i32, i32)> {
+        self.rec("get_cursor_pos", "()".into());
+        *self.cursor.lock().unwrap()
+    }
+    fn send_mouse_button(&self, code: MouseEventCodes, delta: i32) {
+        self.rec("send_mouse_button", format!("({code:?}, delta={delta})"));
+    }
+    fn mouse_buttons_swapped(&self) -> bool {
+        self.buttons_swapped.load(Ordering::SeqCst)
+    }
+    fn send_key(&self, vk: i32, event: KeyboardEventType) {
+        self.rec("send_key", format!("(vk={vk}, {event:?})"));
+    }
+    fn try_register_hotkey(
+        &self,
+        vk: i32,
+        mods: HotkeyModifiers,
+        on_press: Box<dyn FnMut() + Send>,
+    ) -> bool {
+        self.rec("try_register_hotkey", format!("(vk={vk}, mods={mods:?})"));
+        self.hotkeys.lock().unwrap().push((vk, mods, on_press));
+        true
+    }
+    fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
+        self.hotkey_epoch.fetch_add(1, Ordering::SeqCst);
+        self.rec("unregister_hotkey", format!("(vk={vk}, mods={mods:?})"));
+        self.hotkeys
+            .lock()
+            .unwrap()
+            .retain(|(k, m, _)| !(*k == vk && *m == mods));
+    }
+    fn unregister_hotkeys(&self) {
+        self.hotkey_epoch.fetch_add(1, Ordering::SeqCst);
+        self.rec("unregister_hotkeys", "()".into());
+        self.hotkeys.lock().unwrap().clear();
+    }
+    fn watch_any_input(&self, on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
+        self.rec("watch_any_input", "<callback>".into());
+        self.watches.lock().unwrap().push(on_input);
+        Some(Box::new(()))
+    }
+    fn clipboard_get_text(&self) -> Option<String> {
+        self.rec("clipboard_get_text", "()".into());
+        self.clipboard.lock().unwrap().clone()
+    }
+    fn clipboard_set_text(&self, text: &str) {
+        self.rec("clipboard_set_text", format!("({text:?})"));
+        *self.clipboard.lock().unwrap() = Some(text.to_string());
+    }
+    fn clipboard_clear(&self) {
+        self.rec("clipboard_clear", "()".into());
+        *self.clipboard.lock().unwrap() = None;
+    }
+    fn get_foreground_window_rect(&self) -> Option<Rect> {
+        self.rec("get_foreground_window_rect", "()".into());
+        *self.fg_rect.lock().unwrap()
+    }
+    fn is_foreground_window_special(&self) -> bool {
+        self.fg_special.load(Ordering::SeqCst)
+    }
+    fn window_exists(&self, title: &str, treat_as_regex: bool) -> bool {
+        self.rec(
+            "window_exists",
+            format!("({title:?}, regex={treat_as_regex})"),
+        );
+        self.window_exists_result.load(Ordering::SeqCst)
+    }
+    fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
+        self.rec(
+            "process_exists",
+            format!("({name:?}, regex={treat_as_regex})"),
+        );
+        self.process_exists_result.load(Ordering::SeqCst)
+    }
+    fn is_wait_cursor(&self) -> bool {
+        self.wait_cursor.load(Ordering::SeqCst)
+    }
+    fn tick_count(&self) -> i64 {
+        self.tick.load(Ordering::SeqCst)
+    }
+    fn time_begin_period(&self, ms: u32) {
+        self.rec("time_begin_period", format!("({ms})"));
+    }
+    fn time_end_period(&self, ms: u32) {
+        self.rec("time_end_period", format!("({ms})"));
+    }
+    fn block_input(&self, block: bool) -> bool {
+        self.rec("block_input", format!("(block={block})"));
+        true
+    }
+    fn last_injected_input_ms(&self) -> i64 {
+        0
+    }
+    fn open_url(&self, url: &str) {
+        self.rec("open_url", format!("({url:?})"));
+    }
+    fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
+        self.rec(
+            "open_file",
+            format!("({path:?}, args={arguments:?}, admin={run_as_admin})"),
+        );
+    }
+    fn shutdown_system(&self, code: i32) {
+        self.rec("shutdown_system", format!("(code={code})"));
+    }
+    fn connect_vpn(&self, name: &str) {
+        self.rec("connect_vpn", format!("({name:?})"));
+    }
+}
+
+impl PlaybackHost for Rig {
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+    fn pause_playback(&mut self) {
+        self.rec("pb:pause_playback", "()".into());
+    }
+    fn resume_playback(&mut self) {
+        self.rec("pb:resume_playback", "()".into());
+    }
+    fn stop_playback(&mut self) {
+        self.rec("pb:stop_playback", "()".into());
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+    fn pause_play_wait_for_user(&mut self) {
+        self.rec("pb:pause_play_wait_for_user", "()".into());
+    }
+    fn resume_play_wait_for_user(&mut self) {
+        self.rec("pb:resume_play_wait_for_user", "()".into());
+    }
+    fn show_message(&self, text: &str) {
+        self.rec("show_message", format!("({text:?})"));
+        self.messages.lock().unwrap().push(text.to_string());
+    }
+    fn confirm_yes_no(&self, text: &str) -> bool {
+        self.rec("confirm_yes_no", format!("({text:?})"));
+        self.confirm.load(Ordering::SeqCst)
+    }
+    fn prompt_string(&self, text: &str, multiline: bool) -> String {
+        self.rec(
+            "prompt_string",
+            format!("({text:?}, multiline={multiline})"),
+        );
+        String::new()
+    }
+    fn prompt_int(&self, text: &str, default_value: i32) -> i32 {
+        self.rec("prompt_int", format!("({text:?}, default={default_value})"));
+        self.prompt_int.lock().unwrap().unwrap_or(default_value)
+    }
+    fn run_on_ui_thread(&self, action: Box<dyn FnOnce() + Send>) {
+        self.rec("run_on_ui_thread", "<callback>".into());
+        action();
+    }
+}
+
+// ---------- helpers ----------
+
+fn parse(text: &str) -> Vec<SharedCommand> {
+    openrecorder_engine::register_command_parsers();
+    mcr::parse_commands(text).unwrap()
+}
+
+struct Fixture {
+    engine: PlaybackEngine,
+    rig: Rig,
+    events: Arc<Mutex<Vec<PlaybackEvent>>>,
+}
+
+fn fixture(mcr_text: &str) -> Fixture {
+    let rig = Rig::new();
+    let engine = PlaybackEngine::new(
+        Box::new(rig.clone()),
+        Box::new(rig.clone()),
+        Settings::default(),
+    );
+    engine.load_commands(parse(mcr_text));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events2 = events.clone();
+    engine.add_event_handler(move |e| events2.lock().unwrap().push(e));
+    Fixture {
+        engine,
+        rig,
+        events,
+    }
+}
+
+fn wait_for(mut cond: impl FnMut() -> bool, timeout_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cond()
+}
+
+fn finished_count(events: &Arc<Mutex<Vec<PlaybackEvent>>>) -> usize {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, PlaybackEvent::Finished { .. }))
+        .count()
+}
+
+fn start_and_wait(f: &Fixture) {
+    f.engine.start();
+    assert!(
+        wait_for(|| finished_count(&f.events) == 1, 5000),
+        "playback did not finish"
+    );
+}
+
+fn key(vk: i32) -> String {
+    format!("(vk={vk}, KeyDown)")
+}
+
+// VK codes used below: Z=90, A=65, B=66, C=67.
+
+// ---------- GOTO ----------
+
+/// Forward GOTO: `GOTO : end` returns the LABEL's absolute index; the
+/// engine's `curr = jump; curr += 1` resumes at the command AFTER the
+/// label, so B is skipped and A, C run.
+#[test]
+fn goto_forward_skips_to_command_after_label() {
+    let f = fixture(
+        "\
+Keyboard : A : KeyDown
+GOTO : end
+Keyboard : B : KeyDown
+LABEL : end
+Keyboard : C : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(67)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// Backward GOTO with a clipboard-driven exit: `INCREMENT CLIPBOARD`
+/// counts 1..=3; `IF CLIPBOARD EQUALS : 3` + ELSE routes iterations 1-2
+/// back through `GOTO : top` and iteration 3 forward through
+/// `GOTO : done`. Proves the backward jump lands on the label's absolute
+/// index (execution resumes at label+1 = INCREMENT, not on the LABEL
+/// itself — a LABEL re-run would be invisible anyway — and not off by
+/// one onto a skipped command) and that the +1 protocol holds in both
+/// directions.
+#[test]
+fn goto_backward_loops_until_state_exit() {
+    let f = fixture(
+        "\
+LABEL : top
+INCREMENT CLIPBOARD : 1
+IF CLIPBOARD EQUALS : 3 : 0 : 0
+GOTO : done
+ELSE
+GOTO : top
+ENDIF
+LABEL : done
+Keyboard : Z : KeyDown
+",
+    );
+    f.rig.set_clipboard("0");
+    start_and_wait(&f);
+    // Exactly three loop-backs (clipboard "1","2","3" written back) then Z.
+    assert_eq!(f.rig.call_count("clipboard_set_text"), 3);
+    assert!(f.rig.log_contains("clipboard_set_text", "\"3\""));
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(90)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// `GotoCommand::process` returns `None` when the label is absent from
+/// `label_commands` — a silent no-op: playback continues at the NEXT
+/// command, finishes normally and shows no error.
+#[test]
+fn goto_missing_label_is_a_noop() {
+    let f = fixture(
+        "\
+Keyboard : A : KeyDown
+GOTO : nowhere
+Keyboard : B : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(66)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// GOTO inside a REPEAT to a label OUTSIDE the repeat body pops the
+/// repeater (counter reset) before jumping — the loop does not resume.
+/// Here the repeat would otherwise run the body twice; the GOTO exits
+/// on the first pass.
+#[test]
+fn goto_out_of_repeat_pops_repeater() {
+    let f = fixture(
+        "\
+REPEAT : 5 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+GOTO : out
+ENDREPEAT
+LABEL : out
+Keyboard : B : KeyDown
+",
+    );
+    start_and_wait(&f);
+    // A once (not 5x — the repeater was popped), then B.
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(66)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+// ---------- REPEAT ----------
+
+/// `REPEAT : 0` does NOT skip the body — verified quirk: `RepeatState`
+/// is pushed with count 0 and the body's commands run once; the first
+/// ENDOREPEAT's `Iterate()` (`iteration 1 > count-1 == -1`) terminates
+/// immediately. Matches the C# `RepeatersStack` push-before-count
+/// semantics documented in `repeat_edges.rs`.
+#[test]
+fn repeat_zero_count_runs_body_once() {
+    let f = fixture(
+        "\
+REPEAT : 0 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+ENDREPEAT
+Keyboard : B : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(66)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// Nested REPEAT: outer 2 x inner 3 -> A,B,B,B per outer pass.
+#[test]
+fn nested_repeat_multiplies_iterations() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+REPEAT : 3 : 0 : 0 :  : 0 : 0
+Keyboard : B : KeyDown
+ENDREPEAT
+ENDREPEAT
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![
+            key(65),
+            key(66),
+            key(66),
+            key(66),
+            key(65),
+            key(66),
+            key(66),
+            key(66),
+        ])
+    );
+    assert!(f.rig.messages().is_empty());
+}
+
+/// EXIT LOOP guarded by `IF ITERATION EQUALS : 2`: iteration 1 completes
+/// normally — A, then the false IF skips to ENDIF and B (still inside
+/// the loop body) runs — iteration 2 runs A then EXIT LOOP pops the
+/// repeater and jumps past the matching ENDOREPEAT, so B and further
+/// iterations never run again; C after the loop does.
+#[test]
+fn exit_loop_inside_repeat_breaks_early() {
+    let f = fixture(
+        "\
+REPEAT : 5 : 0 : 0 :  : 0 : 0
+Keyboard : A : KeyDown
+IF ITERATION EQUALS : 2 : 0
+EXIT LOOP
+ENDIF
+Keyboard : B : KeyDown
+ENDREPEAT
+Keyboard : C : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![key(65), key(66), key(65), key(67)])
+    );
+    assert!(f.rig.messages().is_empty());
+}
+
+// ---------- IF / ELSE / ENDIF ----------
+
+/// IF false -> ELSE branch: `IF PROCESS EXISTS` reports false (host
+/// default), the IF's depth-counted skip lands ON the ELSE index and the
+/// engine's +1 resumes inside the else-branch (B), then ENDIF is a
+/// no-op and C runs. A (the true-branch body) is skipped.
+#[test]
+fn if_false_takes_else_branch() {
+    let f = fixture(
+        "\
+IF PROCESS EXISTS : no_such_process_xyz
+Keyboard : A : KeyDown
+ELSE
+Keyboard : B : KeyDown
+ENDIF
+Keyboard : C : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert!(f.rig.log_contains("process_exists", "no_such_process_xyz"));
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(66), key(67)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// IF true -> true-branch body runs; the ELSE command then skips to the
+/// matching ENDIF (depth-counted), so B is skipped and C runs.
+#[test]
+fn if_true_skips_else_branch() {
+    let f = fixture(
+        "\
+IF PROCESS EXISTS : some_process
+Keyboard : A : KeyDown
+ELSE
+Keyboard : B : KeyDown
+ENDIF
+Keyboard : C : KeyDown
+",
+    );
+    f.rig.process_exists_result.store(true, Ordering::SeqCst);
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(67)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// Malformed IF with NO ENDIF and a false condition:
+/// `skip_to_else_or_endif` finds no depth-0 ELSE/ENDIF, so it returns the
+/// LAST command index; the engine's +1 exits the command loop — every
+/// command from the IF onward (including the last one) is skipped. Only
+/// the pre-IF key runs. No error is shown.
+#[test]
+fn if_false_without_endif_skips_to_end() {
+    let f = fixture(
+        "\
+Keyboard : Z : KeyDown
+IF PROCESS EXISTS : no_such_process_xyz
+Keyboard : A : KeyDown
+Keyboard : B : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(90)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// Same malformed shape but the condition is TRUE: no jump happens, so
+/// the body runs normally to the end of the list — a missing ENDIF only
+/// matters on the false path.
+#[test]
+fn if_true_without_endif_runs_body_to_end() {
+    let f = fixture(
+        "\
+IF PROCESS EXISTS : some_process
+Keyboard : A : KeyDown
+Keyboard : B : KeyDown
+",
+    );
+    f.rig.process_exists_result.store(true, Ordering::SeqCst);
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(65), key(66)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+/// IF false with an ELSE but still no ENDIF: the IF's skip lands ON the
+/// ELSE index and +1 enters the else-body; since the ELSE command itself
+/// is never processed, its own `skip_to_endif` never runs — the else
+/// body simply executes to the end of the list.
+#[test]
+fn if_false_else_without_endif_runs_else_body() {
+    let f = fixture(
+        "\
+IF PROCESS EXISTS : no_such_process_xyz
+Keyboard : A : KeyDown
+ELSE
+Keyboard : B : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(f.rig.send_keys(), with_stop_cleanup(vec![key(66)]));
+    assert!(f.rig.messages().is_empty());
+}
+
+// ---------- LABEL inside REPEAT ----------
+
+/// A LABEL inside a REPEAT body resolves through the load-time label
+/// map on every pass, and a GOTO whose target stays inside the repeat
+/// boundaries does NOT pop the repeater — the loop keeps iterating.
+/// Per pass: LABEL (no-op), A, GOTO : skip -> ENDOREPEAT; B is skipped.
+/// Two passes -> A,A then C after the loop.
+#[test]
+fn label_inside_repeat_and_goto_within_bounds() {
+    let f = fixture(
+        "\
+REPEAT : 2 : 0 : 0 :  : 0 : 0
+LABEL : top
+Keyboard : A : KeyDown
+GOTO : skip
+Keyboard : B : KeyDown
+LABEL : skip
+ENDREPEAT
+Keyboard : C : KeyDown
+",
+    );
+    start_and_wait(&f);
+    assert_eq!(
+        f.rig.send_keys(),
+        with_stop_cleanup(vec![key(65), key(65), key(67)])
+    );
+    assert!(f.rig.messages().is_empty());
+}

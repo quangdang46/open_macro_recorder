@@ -79,12 +79,16 @@ impl WindowsHost {
     /// `KEYEVENTF_UNICODE` key events. The C# original always pasted via
     /// clipboard; exposed for future direct-text needs.
     pub fn send_text(&self, text: &str) {
-        input::send_text(text);
+        // Stamp BEFORE SendInput: a pause-on-mouse poll observing the
+        // injected move in the gap between SendInput returning and the
+        // stamp landing would count it as user input.
         self.touch_injected();
+        input::send_text(text);
     }
 
-    /// `Host.LastInjectedInputMs = Environment.TickCount` — stamped after
-    /// every input event WE inject.
+    /// `Host.LastInjectedInputMs = Environment.TickCount` — stamped before
+    /// every input event WE inject (see `send_text` for why the order
+    /// matters).
     fn touch_injected(&self) {
         self.last_injected_ms.store(tick_count(), Ordering::Relaxed);
     }
@@ -246,15 +250,17 @@ impl PlatformHost for WindowsHost {
     // ---- cursor / mouse ----
 
     fn set_cursor_pos(&self, x: i32, y: i32) {
-        input::set_cursor_pos(x, y);
+        // Stamp before SendInput — see `send_text`.
         self.touch_injected();
+        input::set_cursor_pos(x, y);
     }
     fn get_cursor_pos(&self) -> Option<(i32, i32)> {
         input::cursor_pos()
     }
     fn send_mouse_button(&self, code: MouseEventCodes, delta: i32) {
-        input::send_mouse_button(code, delta);
+        // Stamp before SendInput — see `send_text`.
         self.touch_injected();
+        input::send_mouse_button(code, delta);
     }
     /// `GetSystemMetrics(SM_SWAPBUTTON) != 0`.
     fn mouse_buttons_swapped(&self) -> bool {
@@ -265,8 +271,9 @@ impl PlatformHost for WindowsHost {
     // ---- keyboard ----
 
     fn send_key(&self, vk: i32, event: KeyboardEventType) {
-        input::send_key(vk, event);
+        // Stamp before SendInput — see `send_text`.
         self.touch_injected();
+        input::send_key(vk, event);
     }
     fn try_register_hotkey(
         &self,
@@ -458,9 +465,6 @@ impl PlatformHost for WindowsHost {
     }
     fn last_injected_input_ms(&self) -> i64 {
         self.last_injected_ms.load(Ordering::Relaxed)
-    }
-    fn set_last_injected_input_ms(&self, ms: i64) {
-        self.last_injected_ms.store(ms, Ordering::Relaxed);
     }
     /// `RASHelper.RASDialConnection` — the interactive `RasDialDlg`
     /// dial dialog from rasdlg.dll (the C# P/Invoked `RasDialDlg`

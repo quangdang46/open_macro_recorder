@@ -437,7 +437,15 @@ impl InputTap {
             unsafe { CFRunLoopWakeUp(rl.as_concrete_TypeRef()) };
         }
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            // `JoinHandle::join` on the tap's own runloop thread
+            // deadlocks forever. Reachable when `unregister_hotkeys`/
+            // recorder `stop`/watch drop runs inside a tap callback —
+            // C# `MacEventTap.Dispose` never joins, it just disables
+            // and lets the thread exit asynchronously. Skip the join in
+            // that case; the runloop is already stopped+woken above.
+            if h.thread().id() != std::thread::current().id() {
+                let _ = h.join();
+            }
         }
     }
 }

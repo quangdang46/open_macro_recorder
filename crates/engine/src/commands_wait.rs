@@ -109,9 +109,12 @@ impl MacroCommand for RepeatCommand {
             // C# `new Random().Next(0, upper + 1)` throws
             // ArgumentOutOfRangeException when `upper + 1` (unchecked
             // int — i32::MAX wraps to i32::MIN) is not > 0, i.e. for
-            // upper < -1 AND for upper == i32::MAX.
+            // upper < -1 AND for upper == i32::MAX. Values above
+            // i32::MAX can't exist in C# (`int.Parse` overflows at parse
+            // time); treat them as the same error rather than letting
+            // the i64 field wrap into a multi-billion-iteration range.
             let upper = self.random_repeats_upper_limit;
-            if upper < -1 || (upper as i32).wrapping_add(1) < 0 {
+            if upper < -1 || upper >= i32::MAX as i64 {
                 ctx.repeaters.push(state);
                 ctx.playback.show_message(&format!(
                     "Error executing command '{}':\nparsing \"REPEAT\": random upper limit must be greater than or equal to -1",

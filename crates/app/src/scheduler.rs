@@ -15,10 +15,10 @@
 //!   (`StartCalendarInterval` for Daily/Weekly/Monthly/OneTime,
 //!   `StartInterval` seconds for Hourly), then `launchctl unload; load`.
 //! - **Windows**: `schtasks /create /tn "<file> - Macro" /tr ... /f
-//!   /rl HIGHEST` — the xplat argument strings (lowercase `/sc`,
-//!   `/sd yyyy/MM/dd`) plus `/rl HIGHEST`, matching the original WinForms
-//!   `RunLevel.Highest` (xplat itself drops elevation; we follow the
-//!   original reference).
+//!   /rl HIGHEST /it` — the xplat argument strings (lowercase `/sc`,
+//!   `/sd yyyy/MM/dd`) plus `/rl HIGHEST` and `/it`, matching the
+//!   original WinForms `RunLevel.Highest` + `LogonType.InteractiveToken`
+//!   (xplat itself drops both; we follow the original reference).
 //! - **other platforms**: [`ApplyOutcome::UnsupportedPlatform`]; the C#
 //!   `OperatingSystem.IsMacOS()/IsWindows()` chain silently no-ops there,
 //!   we surface the outcome so callers can report it.
@@ -45,7 +45,10 @@
 //!   — the C# passes that whole string to `ProcessStartInfo.Arguments`
 //!   where no shell interprets it; our [`CommandRunner`] runs it through
 //!   `sh -c`/`cmd /c`, which is what the C# author clearly intended (the
-//!   redirect and `;` only make sense under a shell).
+//!   redirect and `;` only make sense under a shell). The plist path is
+//!   single-quote escaped ([`sh_single_quote`]) so a `~/Library` path
+//!   containing spaces/`$`/backticks/quotes cannot break or inject —
+//!   the C#'s bare `"..."` would already misbehave under a real shell.
 //! - No `RunAtLoad`/`KeepAlive` keys in the plist (absent = false), and no
 //!   unschedule UI exists in the original — [`ScheduledMacros::remove`]
 //!   ports the C# `Remove` for completeness.
@@ -54,7 +57,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use openrecorder_engine as eng;
@@ -500,30 +503,32 @@ impl ScheduledMacros {
         let plist = launchd_plist(m, &env.exe, hh, mm);
         let path = Self::plist_path(m, dir);
         fs::write(&path, plist)?;
-        let p = path.to_string_lossy().into_owned();
-        env.runner.run(
-            "launchctl",
-            &format!("unload \"{p}\" 2>/dev/null; load \"{p}\""),
-        );
+        let p = sh_single_quote(&path.to_string_lossy());
+        env.runner
+            .run("launchctl", &format!("unload {p} 2>/dev/null; load {p}"));
         Ok(())
     }
 
     /// C# `RemoveLaunchd`.
     fn remove_launchd(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
         let p = Self::plist_path(m, &env.launchd_dir);
-        let p = p.to_string_lossy().into_owned();
+        let quoted = sh_single_quote(&p.to_string_lossy());
         env.runner
-            .run("launchctl", &format!("unload \"{p}\" 2>/dev/null"));
+            .run("launchctl", &format!("unload {quoted} 2>/dev/null"));
         let _ = fs::remove_file(&p);
     }
 
     // ---------------- Windows: schtasks ----------------
 
     /// C# `WriteSchtasks`: `/create /tn "<name>" /tr "<exe>" "<file>" /a /c
-    /// <freq args> /f /rl HIGHEST` — argv form via [`CommandRunner::run_argv`]
-    /// like C# `ProcessStartInfo(file, args)` (no shell re-parsing of the
-    /// `.mcr` path). The original `ScheduleForm` used TaskService COM with
-    /// `RunLevel.Highest`; `/rl HIGHEST` is the schtasks equivalent.
+    /// <freq args> /f /rl HIGHEST /it` — argv form via
+    /// [`CommandRunner::run_argv`] like C# `ProcessStartInfo(file, args)`
+    /// (no shell re-parsing of the `.mcr` path). The original
+    /// `ScheduleForm` used TaskService COM with
+    /// `Principal.LogonType = InteractiveToken` + `RunLevel.Highest`;
+    /// `/it` + `/rl HIGHEST` are the schtasks equivalents (xplat drops
+    /// both; we follow the original reference like `/rl HIGHEST` already
+    /// does). `hh`/`mm` come from [`parse_time`].
     fn write_schtasks(&self, m: &ScheduledMacro, hh: i32, mm: i32, env: &SchedulerEnv) {
         let args = schtasks_create_argv(m, &env.exe, hh, mm);
         env.runner.run_argv("schtasks", &args);
@@ -536,6 +541,14 @@ impl ScheduledMacros {
 pub fn task_name(m: &ScheduledMacro) -> String {
     let file_name = m.file.rsplit(['/', '\\']).next().unwrap_or(m.file.as_str());
     format!("{file_name} - Macro")
+}
+
+/// POSIX single-quote escaping for `sh -c` command strings: wrap in
+/// `'...'` and turn each embedded `'` into `'\''`. Used for the launchctl
+/// plist path — a `~/Library` path containing spaces, `$`, backticks or
+/// quotes would break out of the C#'s bare `"..."` under a real shell.
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// C# `ParseTime` — split `"HH:mm"`, default 9:00 on garbage, clamp
@@ -559,30 +572,94 @@ pub fn parse_time(t: &str) -> (i32, i32) {
 /// C# `FirstRunDate(m)` — parse `FirstRun` (ISO), falling back to
 /// `DateTime.Now.AddMinutes(5)`.
 fn first_run_date(m: &ScheduledMacro) -> NaiveDateTime {
-    // C# `DateTime.TryParse` also accepts seconds-less ISO forms
-    // (`2025-06-10T09:15`, `2025-06-10 09:15`) — without them a
-    // hand-edited store silently degrades to now+5min.
+    // .NET `DateTime.TryParse` honours ISO-8601 zone offsets and `Z`,
+    // converting them to local time — xplat persists `FirstRun` via
+    // `picked.ToString("o")`, which round-trips e.g.
+    // `2025-06-10T09:15:00.0000000+07:00`. chrono's RFC3339 parser
+    // covers the `T`-separated `±HH:MM`/`Z` forms; the suffix parser
+    // below adds the compact `±HHMM`/`±HH`/`Z` and space-separated
+    // variants .NET also accepts.
+    if let Ok(dt) = DateTime::parse_from_rfc3339(m.first_run.trim()) {
+        return dt.with_timezone(&Local).naive_local();
+    }
+    if let Some(dt) = parse_offset_datetime(&m.first_run) {
+        return dt;
+    }
+    if let Some(dt) = parse_naive_first_run(&m.first_run) {
+        return dt;
+    }
+    // `DateTime.Now.AddMinutes(5)` truncated to seconds (chrono has no
+    // sub-second need here — the C# `ToString("o")` round-trips anyway).
+    let now = Local::now().naive_local();
+    now + Duration::minutes(5)
+}
+
+/// Naive `FirstRun` forms — C# `DateTime.TryParse` also accepts
+/// seconds-less ISO forms (`2025-06-10T09:15`, `2025-06-10 09:15`) and
+/// date-only (midnight); without them a hand-edited store silently
+/// degrades to now+5min.
+fn parse_naive_first_run(s: &str) -> Option<NaiveDateTime> {
     for fmt in [
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%dT%H:%M",
         "%Y-%m-%d %H:%M",
     ] {
-        if let Ok(dt) = NaiveDateTime::parse_from_str(&m.first_run, fmt) {
-            return dt;
+        if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(dt);
         }
     }
-    // Date-only `FirstRun` — C# `DateTime.TryParse` accepts it as
-    // midnight; `NaiveDateTime` needs the time fields spelled out.
-    if let Ok(d) = NaiveDate::parse_from_str(&m.first_run, "%Y-%m-%d") {
-        if let Some(dt) = d.and_hms_opt(0, 0, 0) {
-            return dt;
-        }
+    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .ok()?
+        .and_hms_opt(0, 0, 0)
+}
+
+/// ISO-8601 zone-offset suffixes `.NET DateTime.TryParse` accepts but
+/// chrono's RFC3339 parser misses: `±HHMM`, `±HH`, and a trailing
+/// `Z`/`z` or offset on a space-separated body
+/// (`2025-06-10 09:15:00+07:00`). Returns the equivalent *local* naive
+/// datetime — `TryParse` converts offset forms to local time, matching
+/// the naive fallback's `Local::now()` convention.
+fn parse_offset_datetime(s: &str) -> Option<NaiveDateTime> {
+    let t = s.trim();
+    let b = t.as_bytes();
+    // The zone marker is the LAST '+'/'-'/Z/z; earlier '-' are date
+    // separators. Require it past the date part (index >= 10).
+    let pos = b
+        .iter()
+        .rposition(|&c| c == b'+' || c == b'-' || c == b'Z' || c == b'z')?;
+    if pos < 10 {
+        return None;
     }
-    // `DateTime.Now.AddMinutes(5)` truncated to seconds (chrono has no
-    // sub-second need here — the C# `ToString("o")` round-trips anyway).
-    let now = Local::now().naive_local();
-    now + Duration::minutes(5)
+    let (body, offset_secs) = match b[pos] {
+        b'Z' | b'z' if pos == b.len() - 1 => (&t[..pos], 0i64),
+        b'+' | b'-' => {
+            let zone = &t[pos + 1..];
+            // Exactly `±HH`, `±HHMM` or `±HH:MM` at end of string.
+            let digits: String = zone.chars().filter(|c| c.is_ascii_digit()).collect();
+            let (hh, mm) = match (zone.len(), digits.len()) {
+                (2, 2) => (&digits[..2], "00"),
+                (4, 4) => (&digits[..2], &digits[2..]),
+                (5, 4) if zone.as_bytes()[2] == b':' => (&digits[..2], &digits[2..]),
+                _ => return None,
+            };
+            let (hh, mm): (i64, i64) = (hh.parse().ok()?, mm.parse().ok()?);
+            if hh > 23 || mm > 59 {
+                return None;
+            }
+            let secs = hh * 3600 + mm * 60;
+            (&t[..pos], if b[pos] == b'-' { -secs } else { secs })
+        }
+        _ => return None,
+    };
+    let naive = parse_naive_first_run(body.trim_end())?;
+    // Wall time at `offset_secs` -> UTC instant -> local wall time.
+    let utc_naive = naive - Duration::seconds(offset_secs);
+    Some(
+        DateTime::<Utc>::from_naive_utc_and_offset(utc_naive, Utc)
+            .with_timezone(&Local)
+            .naive_local(),
+    )
 }
 
 /// C# `DayName(d)` — 0 (and anything unexpected) -> Sunday.
@@ -684,8 +761,9 @@ pub fn launchd_plist(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String 
 /// C# `WriteSchtasks` argument tokens (everything after `schtasks`),
 /// argv form for [`CommandRunner::run_argv`]. Same schedule dialect as
 /// [`schtasks_create_args`] — lowercase `/sc`, `/d SUN|MON|...`,
-/// `/sd yyyy/MM/dd`, `/f`, plus `/rl HIGHEST` for the original's
-/// `RunLevel.Highest`. `hh`/`mm` come from [`parse_time`].
+/// `/sd yyyy/MM/dd`, `/f`, plus `/rl HIGHEST` + `/it` for the original's
+/// `RunLevel.Highest` + `LogonType.InteractiveToken`. `hh`/`mm` come
+/// from [`parse_time`].
 pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> Vec<String> {
     // The `/tr` VALUE keeps the inner quotes verbatim — C# `tr` is
     // `"exe" "file" /a /c` and schtasks re-parses it as the action line.
@@ -774,7 +852,15 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
             sd,
         ]),
     }
-    args.extend(["/f".to_string(), "/rl".to_string(), "HIGHEST".to_string()]);
+    // `/it` = InteractiveToken (run only while the user is logged on),
+    // the schtasks spelling of the original's
+    // `taskDefinition.Principal.LogonType = TaskLogonType.InteractiveToken`.
+    args.extend([
+        "/f".to_string(),
+        "/rl".to_string(),
+        "HIGHEST".to_string(),
+        "/it".to_string(),
+    ]);
     args
 }
 
@@ -783,7 +869,7 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
 /// for tests and any shell-based caller. `/tn`/`/tr` values are wrapped
 /// in quotes verbatim exactly like the C# interpolated string (inner
 /// quotes are NOT escaped — `/tr ""exe" "file" /a /c"`). `/rl HIGHEST`
-/// matches the original `RunLevel.Highest`.
+/// + `/it` match the original `RunLevel.Highest` + `InteractiveToken`.
 pub fn schtasks_create_args(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String {
     let argv = schtasks_create_argv(m, exe, hh, mm);
     let mut out = String::new();
@@ -1022,6 +1108,85 @@ mod tests {
         );
     }
 
+    #[test]
+    fn first_run_parses_iso_offsets_as_local_instants() {
+        use chrono::TimeZone;
+        // .NET `DateTime.TryParse` converts zone-offset forms to local
+        // time; verify the *instant* is preserved regardless of the
+        // machine's timezone by mapping the result back through Local.
+        let instant_utc = |first_run: &str| {
+            let mut m = entry(Frequency::OneTime);
+            m.first_run = first_run.into();
+            let local = first_run_date(&m);
+            Local
+                .from_local_datetime(&local)
+                .single()
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        // xplat `picked.ToString("o")` round-trip form (audit: this
+        // previously fell through to now+5min).
+        assert_eq!(
+            instant_utc("2025-06-10T09:15:00.0000000+07:00").to_rfc3339(),
+            "2025-06-10T02:15:00+00:00"
+        );
+        // `Z`, compact `±HHMM`, bare `±HH`, space-separated body.
+        assert_eq!(
+            instant_utc("2025-06-10T09:15:00Z").to_rfc3339(),
+            "2025-06-10T09:15:00+00:00"
+        );
+        assert_eq!(
+            instant_utc("2025-06-10T09:15:00+0700").to_rfc3339(),
+            "2025-06-10T02:15:00+00:00"
+        );
+        assert_eq!(
+            instant_utc("2025-06-10T09:15:00-05").to_rfc3339(),
+            "2025-06-10T14:15:00+00:00"
+        );
+        assert_eq!(
+            instant_utc("2025-06-10 09:15:00+07:00").to_rfc3339(),
+            "2025-06-10T02:15:00+00:00"
+        );
+    }
+
+    #[test]
+    fn first_run_rejects_bad_offsets() {
+        // Out-of-range/garbage zones fall through to the now+5min
+        // fallback — assert the parser itself declines them.
+        assert!(parse_offset_datetime("2025-06-10T09:15:00+99:99").is_none());
+        assert!(parse_offset_datetime("2025-06-10T09:15:00+07:60").is_none());
+        assert!(parse_offset_datetime("2025-06-10").is_none());
+        assert!(parse_offset_datetime("garbage").is_none());
+        // Naive forms still parse as before (no zone -> no conversion).
+        assert_eq!(
+            parse_naive_first_run("2025-06-10T09:15:00")
+                .unwrap()
+                .to_string(),
+            "2025-06-10 09:15:00"
+        );
+        assert!(parse_naive_first_run("2025-06-10").is_some());
+    }
+
+    #[test]
+    fn sh_single_quote_produces_valid_sh_quoting() {
+        assert_eq!(sh_single_quote("/a/b"), "'/a/b'");
+        assert_eq!(sh_single_quote("/a b/c"), "'/a b/c'");
+        // `$`, backticks, `"` are literal inside single quotes.
+        assert_eq!(sh_single_quote("/a$HOME`id`\"x\""), "'/a$HOME`id`\"x\"'");
+        // Embedded `'` becomes `'\''`.
+        assert_eq!(sh_single_quote("/it's"), "'/it'\\''s'");
+        #[cfg(unix)]
+        {
+            // Round-trip through a real shell.
+            let tricky = "a'b$c`d` e\"f";
+            let out = std::process::Command::new("sh")
+                .args(["-c", &format!("printf %s {}", sh_single_quote(tricky))])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), tricky);
+        }
+    }
+
     // ---------- launchd plist ----------
 
     #[test]
@@ -1114,7 +1279,7 @@ mod tests {
         assert_eq!(
             schtasks_create_args(&m, "/opt/openrecorder", 14, 30),
             "/create /tn \"test.mcr - Macro\" /tr \"\"/opt/openrecorder\" \"/tmp/macros/test.mcr\" /a /c\" \
-             /sc daily /st 14:30 /sd 2025/06/10 /f /rl HIGHEST"
+             /sc daily /st 14:30 /sd 2025/06/10 /f /rl HIGHEST /it"
         );
 
         let m = entry(Frequency::Weekly); // Wednesday -> WED
@@ -1157,6 +1322,10 @@ mod tests {
             args.contains("/sc minute /mo 1 /st 14:30 /sd 2025/06/10 /f"),
             "{args}"
         );
+
+        // `/it` (InteractiveToken) + `/rl HIGHEST` — the original's
+        // Principal.LogonType/RunLevel, appended to every create.
+        assert!(args.ends_with("/f /rl HIGHEST /it"), "{args}");
     }
 
     #[test]
@@ -1194,16 +1363,16 @@ mod tests {
         let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
 
-        // launchctl unload;load compound command, one call.
+        // launchctl unload;load compound command, one call — plist path
+        // single-quote escaped for `sh -c`.
         let calls = rec.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "launchctl");
         let plist_path = launchd.join("test.mcr - Macro.plist");
-        assert!(calls[0].1.contains(&format!(
-            "unload \"{}\" 2>/dev/null; load \"{}\"",
-            plist_path.display(),
-            plist_path.display()
-        )));
+        let p = plist_path.to_string_lossy();
+        assert!(calls[0]
+            .1
+            .contains(&format!("unload '{p}' 2>/dev/null; load '{p}'")));
 
         // Plist written with real ProgramArguments pointing at the exe.
         let plist = fs::read_to_string(&plist_path).unwrap();

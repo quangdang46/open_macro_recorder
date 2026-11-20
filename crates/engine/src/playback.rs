@@ -1011,13 +1011,14 @@ fn worker_main_inner(this: Arc<Shared>) {
             };
 
             match outcome {
-                // C# `ProcessCommand` applies the jump only when
-                // `!IsStopped` — a stop landing mid-command discards it
-                // (the `_currCmdNumber++` below still runs).
+                // C# `ProcessCommand` evaluates `!IsStopped` BEFORE
+                // `evt.ProcessCommand()` — an abort landing mid-command
+                // still applies the returned jump (`_currCmdNumber =
+                // num.Value` is inside the already-passed check), then
+                // `_currCmdNumber++` runs. The boundary check above
+                // already gated entry, so apply unconditionally.
                 Ok(Some(jump)) => {
-                    if !this.is_stopped.load(Ordering::SeqCst) {
-                        curr = jump;
-                    }
+                    curr = jump;
                 }
                 Ok(None) => {}
                 Err(message) => {
@@ -1533,9 +1534,6 @@ mod tests {
         }
         fn last_injected_input_ms(&self) -> i64 {
             self.injected.load(Ordering::SeqCst)
-        }
-        fn set_last_injected_input_ms(&self, ms: i64) {
-            self.injected.store(ms, Ordering::SeqCst);
         }
     }
 

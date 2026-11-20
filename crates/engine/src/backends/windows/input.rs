@@ -217,8 +217,21 @@ impl HotkeyManager {
                 true
             }
             Err(_) => {
-                // Thread is stuck before signalling; leave `thread_id` 0 so
-                // the next call retries with a fresh pump.
+                // Timed out before the pump signalled. The pump stores its
+                // thread id first thing, so if it got that far we can ask
+                // it to exit: WM_QUIT makes its GetMessageW return <= 0 and
+                // the thread terminates on its own (a still-queued WM_QUIT
+                // is honoured whenever the loop starts). Don't join — the
+                // thread may be wedged before its message loop — and don't
+                // publish `thread_id`, so a retry spawns a fresh pump.
+                let tid = thread_id.load(Ordering::Acquire);
+                if tid != 0 {
+                    // SAFETY: PostThreadMessageW with a valid thread id (or
+                    // a harmless failure if the thread already exited).
+                    unsafe {
+                        let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                    }
+                }
                 false
             }
         }
@@ -496,11 +509,16 @@ impl InputHook {
         let (events_tx, events_rx) = std::sync::mpsc::channel::<RecordedInput>();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
         let (dispatcher_quit_tx, dispatcher_quit_rx) = channel::<()>();
+        // Shared so the start-timeout path can PostThreadMessageW(WM_QUIT)
+        // to a pump that never got to report via `ready_tx`.
+        let pump_tid = Arc::new(AtomicU32::new(0));
+        let pump_tid_for_thread = Arc::clone(&pump_tid);
 
         let pump = std::thread::Builder::new()
             .name("WinInputHook".into())
             .spawn(move || {
                 let tid = unsafe { GetCurrentThreadId() };
+                pump_tid_for_thread.store(tid, Ordering::Release);
                 // Publish the event channel BEFORE installing the hooks so no
                 // early event can be lost.
                 *RECORDER_TX.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -533,11 +551,39 @@ impl InputHook {
 
         let tid = match ready_rx.recv_timeout(Duration::from_secs(3)) {
             Ok(Ok(tid)) => tid,
-            _ => {
-                // Pump thread is wedged before signalling; nothing to join
-                // safely, but try anyway.
+            Ok(Err(_)) => {
+                // Pump reported a hook-install failure and has already
+                // exited (it cleared RECORDER_TX itself); joining is safe
+                // and instant here.
                 let _ = pump.join();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "input hook thread failed to start",
+                ));
+            }
+            Err(_) => {
+                // Timed out: the pump never reported. Ask it to leave —
+                // WM_QUIT ends its GetMessageW loop, which unhooks anything
+                // it installed and clears RECORDER_TX. If it is wedged
+                // before the loop the message stays queued and is honoured
+                // whenever it gets there; either way we must NOT join
+                // (could block forever). RECORDER_TX is cleared here too so
+                // a late-succeeding pump can't resurrect a half-wired
+                // recorder — its procs find `None` and pass events through.
+                let ptid = pump_tid.load(Ordering::Acquire);
+                if ptid != 0 {
+                    // SAFETY: PostThreadMessageW with a valid thread id (or
+                    // a harmless failure if the thread already exited).
+                    unsafe {
+                        let _ = PostThreadMessageW(ptid, WM_QUIT, WPARAM(0), LPARAM(0));
+                    }
+                }
                 *RECORDER_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                // `pump` is dropped here → detached; the WM_QUIT above lets
+                // it exit on its own. Residual: a pump wedged inside
+                // SetWindowsHookEx before reaching its message loop leaks
+                // the thread — unavoidable without redesigning the start
+                // handshake.
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Other,
                     "input hook thread failed to start",

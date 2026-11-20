@@ -51,7 +51,7 @@
 //!   `#ext<N>` suffixes and the label map of untouched commands are not
 //!   churned on every stop.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -173,6 +173,11 @@ pub struct RecordMergeInfo {
 /// plus one extra step in `Current` mode).
 #[derive(Debug, Clone, Copy)]
 pub struct PlaybackResult {
+    /// Monotonic per-`start_playback` id — distinguishes two identical
+    /// fast playbacks that finish inside one UI tick (same
+    /// `last_cmd_played`/`start_index`/`mode` tuple would dedup the
+    /// second finish away and strand the hidden main window).
+    pub generation: u64,
     /// `PlaybackEngine.LastCmdPlayed` (already minus imported commands).
     pub last_cmd_played: isize,
     /// `_playbackStartIndex` — first index of the played slice.
@@ -429,6 +434,13 @@ pub(crate) struct Inner {
     pending_playback_finish: AtomicBool,
     last_record_merge: Mutex<Option<RecordMergeInfo>>,
     last_playback_result: Mutex<Option<PlaybackResult>>,
+    /// Bumped on every `start_playback`; the Finished event handler
+    /// captures the value so each result carries a unique id.
+    playback_generation: AtomicU64,
+    /// Generation of the finish currently being processed — latched by
+    /// `playback_finished` so the deferred `FormClosed` tail
+    /// (`run_pending_playback_finish`) reports the same id.
+    playback_result_generation: AtomicU64,
     /// Last hotkey-registration failure (`RegisterHotkeyWarn`).
     hotkey_warning: Mutex<Option<String>>,
     /// C# `Hotkey.Registered` flags — one entry per armed action. A
@@ -935,6 +947,14 @@ impl Inner {
         mode: RecordMergeMode,
         at_index: Option<usize>,
     ) -> RecordStartOutcome {
+        // `record_start_pub` guards this, but `confirm_record_start`
+        // reaches here directly — a stale overwrite confirmation must
+        // not start a second session over a live one (C#'s modal
+        // MessageBox made the race unreachable).
+        if self.is_recording() {
+            lock(&self.pending_record_confirm).take();
+            return RecordStartOutcome::AlreadyRecording;
+        }
         let mut recorder = Recorder::new();
         // `CommandsChanged` — the C# `RefreshRecording` live-count hook;
         // here it just wakes the UI (the grid refreshes on stop anyway).
@@ -1282,6 +1302,12 @@ impl Inner {
         commands: Vec<SharedCommand>,
         start_index: usize,
     ) {
+        // C# unregisters every hotkey for the RecordForm session, so no
+        // play path is reachable mid-recording; queued UiRequests could
+        // still land here — gate at the single funnel.
+        if self.is_recording() {
+            return;
+        }
         if commands.is_empty() {
             return;
         }
@@ -1322,6 +1348,14 @@ impl Inner {
         }
         engine.load_collection(&playback);
 
+        // Unique id for this run — the shell's finish dedup keys on it
+        // so two identical fast playbacks finishing inside one tick are
+        // both handled (autoplay chaining depends on it).
+        let generation = self
+            .playback_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+
         // Event handler — fires on the engine worker thread. Captures a
         // Weak<PlaybackEngine> so a replaced engine's stale events are
         // dropped and no Arc cycle forms (engine -> handler -> engine).
@@ -1331,7 +1365,7 @@ impl Inner {
             let (Some(engine), Some(inner)) = (weak_engine.upgrade(), weak_inner.upgrade()) else {
                 return;
             };
-            inner.on_playback_event(&engine, event);
+            inner.on_playback_event(&engine, event, generation);
         });
 
         *lock(&self.engine) = Some(Arc::clone(&engine));
@@ -1384,8 +1418,9 @@ impl Inner {
     }
 
     /// Engine event entry point — called by the `add_event_handler`
-    /// closure on the worker thread.
-    fn on_playback_event(&self, engine: &PlaybackEngine, event: PlaybackEvent) {
+    /// closure on the worker thread. `generation` is the
+    /// `start_playback`-unique id captured by that closure.
+    fn on_playback_event(&self, engine: &PlaybackEngine, event: PlaybackEvent, generation: u64) {
         let settings = engine.settings();
         let env = StripEnv {
             number_of_playbacks: settings.number_of_playbacks,
@@ -1398,7 +1433,7 @@ impl Inner {
         let finished = matches!(event, PlaybackEvent::Finished { .. });
         self.notify();
         if finished {
-            self.playback_finished(engine);
+            self.playback_finished(engine, generation);
         }
     }
 
@@ -1408,7 +1443,11 @@ impl Inner {
     /// or the shell-autoclose check fires `Close()`; only `FormClosed`
     /// (`playback_strip_close` / the autoclose paths) runs the
     /// `frmPlay_PlaybackFinished` tail.
-    fn playback_finished(&self, engine: &PlaybackEngine) {
+    fn playback_finished(&self, engine: &PlaybackEngine, generation: u64) {
+        // Latch the run id BEFORE either finish path so the deferred
+        // FormClosed tail reports the same `PlaybackResult.generation`.
+        self.playback_result_generation
+            .store(generation, Ordering::SeqCst);
         let settings = self.settings();
         let mode = *lock(&self.play_mode);
         // `Replay()` arms AutoCloseAfterPlayback for Current / HidePlayWnd /
@@ -1452,6 +1491,12 @@ impl Inner {
     /// hotkey restore, `NumberOfPlaybacks` restore, play-then-record chain,
     /// window re-show and the last-played snapshot.
     fn finish_playback(&self, engine: &PlaybackEngine) {
+        // `PlaybackForm_FormClosing` tail safety: engine `finish()`
+        // already stops the PauseOnMouse poll and releases
+        // `BlockInput`, but a WAIT FOR USER tail or a deferred
+        // FormClosed path must never leave the poll suspended — the
+        // public stop is idempotent.
+        engine.stop_mouse_pause_polling();
         // Restore Settings.NumberOfPlaybacks (saved in start_playback).
         if let Some(plays) = lock(&self.plays_before_playback).take() {
             lock(&self.settings).number_of_playbacks = plays;
@@ -1503,6 +1548,7 @@ impl Inner {
         let last_cmd_played = engine.last_cmd_played();
         let start_index = *lock(&self.playback_start_index);
         *lock(&self.last_playback_result) = Some(PlaybackResult {
+            generation: self.playback_result_generation.load(Ordering::SeqCst),
             last_cmd_played,
             start_index,
             mode,
@@ -1619,6 +1665,8 @@ impl RecorderApp {
             pending_playback_finish: AtomicBool::new(false),
             last_record_merge: Mutex::new(None),
             last_playback_result: Mutex::new(None),
+            playback_generation: AtomicU64::new(0),
+            playback_result_generation: AtomicU64::new(0),
             hotkey_warning: Mutex::new(None),
             armed_hotkeys: Mutex::new(Vec::new()),
             state_listener: Mutex::new(None),
@@ -1650,9 +1698,15 @@ impl RecorderApp {
             engine.set_settings(self.inner.settings());
         }
         // C# `MainForm.cs:1407-1408,1433-1443`: settings changes are
-        // applied as UnregisterHotKeys() + RegisterHotKeys().
-        self.inner.clear_armed_hotkeys();
-        self.inner.register_main_hotkeys();
+        // applied as UnregisterHotKeys() + RegisterHotKeys(). During
+        // recording the armed set is the record chords (abort/pause) —
+        // cycling mains here would unregister them; C# keeps every
+        // hotkey dead for the whole RecordForm session and re-arms on
+        // stop, which `finish_recording` already does.
+        if !self.inner.is_recording() {
+            self.inner.clear_armed_hotkeys();
+            self.inner.register_main_hotkeys();
+        }
         self.inner.notify();
     }
 

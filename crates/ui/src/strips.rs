@@ -1466,6 +1466,14 @@ fn foreground_appkit(ns_view: *mut core::ffi::c_void) -> bool {
     unsafe {
         let view = &*(ns_view as *const NSView);
         if let Some(window) = view.window() {
+            // `makeKeyAndOrderFront:` does not restore a miniaturized
+            // (Dock-hidden) window — `deminiaturize:` first. winit does
+            // not report miniaturize on macOS, so probe
+            // `NSWindow.isMiniaturized` directly, the same check
+            // `native_window_minimized` / `handle_show_me` use.
+            if window.isMiniaturized() {
+                window.deminiaturize(None);
+            }
             window.makeKeyAndOrderFront(None);
         }
         // `activate` (the modern `activateIgnoringOtherApps: YES`
@@ -1506,6 +1514,35 @@ fn native_window_minimized_handle(handle: &slint::WindowHandle) -> bool {
 #[cfg(not(target_os = "macos"))]
 fn native_window_minimized_handle(_handle: &slint::WindowHandle) -> bool {
     false
+}
+
+/// rfd dialog-parent fallback for macOS: the recorder hides its main
+/// window during recording/playback, and an `NSAlert` sheet parented
+/// to a hidden `NSWindow` never appears (rfd's `runModal` then blocks
+/// the UI thread). Returns the `NSView*` of the first *visible*
+/// `NSWindow` this app owns — in practice the record/playback strip —
+/// for [`crate::dialog_shell::message_dialog`] to hand to rfd's
+/// `set_parent`. `None` off macOS or when no window is visible.
+///
+/// The pointer is borrowed, not retained: the owning `NSWindow` keeps
+/// its `contentView` alive, and the strip stays up for as long as the
+/// dialog can appear.
+#[cfg(target_os = "macos")]
+pub fn visible_appkit_dialog_parent_view() -> Option<*mut core::ffi::c_void> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSView};
+    let mtm = MainThreadMarker::new()?;
+    let windows = NSApplication::sharedApplication(mtm).windows();
+    for i in 0..windows.count() {
+        let window = windows.objectAtIndex(i);
+        if !window.isVisible() {
+            continue;
+        }
+        if let Some(view) = window.contentView() {
+            return Some(&*view as *const NSView as *mut core::ffi::c_void);
+        }
+    }
+    None
 }
 
 /// Emulated Windows non-client frame (logical px) that C#

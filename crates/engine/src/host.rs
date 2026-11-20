@@ -215,7 +215,6 @@ pub trait PlatformHost: Send + Sync {
     fn last_injected_input_ms(&self) -> i64 {
         0
     }
-    fn set_last_injected_input_ms(&self, _ms: i64) {}
     /// Connect a dial-up/VPN entry by name (RASConnect command).
     fn connect_vpn(&self, _name: &str) {}
 }

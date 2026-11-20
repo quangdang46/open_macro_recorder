@@ -11,20 +11,26 @@
 //!   file (`LoadFile(_strCurrentFile)`) — after `New` that is
 //!   `"Untitled"`, which `File.Exists` rejects, so the reload silently
 //!   no-ops while the prompt still appeared.
-//! - C# sets `EnableRaisingEvents = false` around `SaveFile`; the port
-//!   records the post-write mtime and drops events whose file still
-//!   carries it, so our own `std::fs::write` echo never prompts while a
-//!   genuinely external edit (different mtime) always does.
+//! - C# sets `EnableRaisingEvents = false` around the `SaveFile` write;
+//!   the port mirrors that with two mechanisms:
+//!   [`FileWatch::begin_self_write`] sets a `writing` flag for the
+//!   duration of the write (events in flight are dropped, like FSW
+//!   events raised while events are disabled) and records the exact
+//!   bytes being written. The post-write echo — which `notify` can
+//!   deliver after the write returns — is recognised because the file
+//!   still holds precisely those bytes. An external write landing
+//!   between our write and its echo changes the content, so its event
+//!   always fires; timestamp collisions cannot suppress it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use notify::event::ModifyKind;
 use notify::{EventKind, RecursiveMode, Watcher};
 
-/// Canonicalize so watcher event paths, `note_self_write` keys and the
+/// Canonicalize so watcher event paths, `begin_self_write` keys and the
 /// `watched_path` comparison all agree — macOS `/tmp`, `/var` are
 /// symlinks and `notify` reports resolved paths.
 fn canon(path: &Path) -> PathBuf {
@@ -37,8 +43,11 @@ pub struct FileWatch {
     _watcher: notify::RecommendedWatcher,
     /// Canonical paths with unhandled `Changed` events, in order.
     pending: Arc<Mutex<Vec<PathBuf>>>,
-    /// path -> mtime of our last write; events matching it are echoes.
-    self_writes: Arc<Mutex<HashMap<PathBuf, SystemTime>>>,
+    /// Canonical path -> bytes of our last write; a `Changed` event is
+    /// our own echo while the file still holds exactly those bytes.
+    self_writes: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
+    /// `EnableRaisingEvents = false` window — true while our write runs.
+    writing: Arc<AtomicBool>,
     /// The file currently being watched (for tests/diagnostics).
     watched: PathBuf,
 }
@@ -56,11 +65,13 @@ impl FileWatch {
         let file_name = path.file_name()?.to_os_string();
 
         let pending: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
-        let self_writes: Arc<Mutex<HashMap<PathBuf, SystemTime>>> =
+        let self_writes: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let writing = Arc::new(AtomicBool::new(false));
 
         let pending_cb = Arc::clone(&pending);
         let self_writes_cb = Arc::clone(&self_writes);
+        let writing_cb = Arc::clone(&writing);
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             let Ok(event) = res else { return };
             // C# `MainForm.InitFileSystemWatcher` subscribes ONLY
@@ -77,19 +88,27 @@ impl FileWatch {
             ) {
                 return;
             }
+            // `EnableRaisingEvents = false` around `SaveFile`: events
+            // observed while our write is in flight are dropped.
+            if writing_cb.load(Ordering::Relaxed) {
+                return;
+            }
             for p in event.paths {
                 // Only react to the watched file itself (the watcher
                 // covers the whole directory, like FSW's Filter).
                 if p.file_name() != Some(file_name.as_os_str()) {
                     continue;
                 }
-                // Drop our own save echo: the file's mtime still
-                // equals the one recorded after our write.
+                // Drop our own save echo: the file's bytes still equal
+                // what we wrote. An external write — even one landing
+                // between our write and this event — changes the bytes
+                // and therefore always prompts.
                 let is_self_write = {
                     let writes = self_writes_cb.lock().unwrap_or_else(|e| e.into_inner());
-                    match (writes.get(&p), std::fs::metadata(&p)) {
-                        (Some(&mtime), Ok(meta)) => meta.modified().ok() == Some(mtime),
-                        _ => false,
+                    let stored = writes.get(&p).or_else(|| writes.get(&canon(&p)));
+                    match stored {
+                        Some(bytes) => std::fs::read(&p).map(|cur| cur == *bytes).unwrap_or(false),
+                        None => false,
                     }
                 };
                 if is_self_write {
@@ -106,22 +125,27 @@ impl FileWatch {
             _watcher: watcher,
             pending,
             self_writes,
+            writing,
             watched: path.to_path_buf(),
         })
     }
 
-    /// Record `path`'s post-write mtime — call AFTER `std::fs::write`
-    /// succeeds. Events arriving while the file still carries that
-    /// mtime are our own echo (`EnableRaisingEvents = false` analogue).
-    pub fn note_self_write(&self, path: &Path) {
-        let abs = canon(path);
-        let Ok(mtime) = std::fs::metadata(&abs).and_then(|m| m.modified()) else {
-            return;
-        };
+    /// Arm self-write suppression — call BEFORE writing `path` with
+    /// `content`, and pair with [`FileWatch::end_self_write`] after the
+    /// write attempt (success or failure). Events during the write are
+    /// dropped (`EnableRaisingEvents = false`); the post-write echo is
+    /// dropped while the file still holds exactly `content`.
+    pub fn begin_self_write(&self, path: &Path, content: &[u8]) {
         self.self_writes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(abs, mtime);
+            .insert(canon(path), content.to_vec());
+        self.writing.store(true, Ordering::Relaxed);
+    }
+
+    /// Re-arm event delivery after [`FileWatch::begin_self_write`].
+    pub fn end_self_write(&self) {
+        self.writing.store(false, Ordering::Relaxed);
     }
 
     /// Drain queued change events (called from the shell tick).
@@ -147,15 +171,16 @@ mod tests {
         std::fs::write(&file, "DELAY : 1\n").unwrap();
 
         let w = FileWatch::watch(&file).expect("watcher");
-        // Our own write: note the post-write mtime, echo must not queue.
+        // Our own write: arm suppression, echo must not queue.
+        w.begin_self_write(&file, b"DELAY : 2\n");
         std::fs::write(&file, "DELAY : 2\n").unwrap();
-        w.note_self_write(&file);
+        w.end_self_write();
         std::thread::sleep(Duration::from_millis(500));
         assert!(w.take_pending().is_empty(), "self write echoed");
 
-        // External write changes the mtime -> queues (C# raises one
-        // Changed event per notification with no debounce, so a single
-        // write can legitimately produce several prompts).
+        // External write -> queues (C# raises one Changed event per
+        // notification with no debounce, so a single write can
+        // legitimately produce several prompts).
         std::fs::write(&file, "DELAY : 3\n").unwrap();
         std::thread::sleep(Duration::from_millis(700));
         let pending = w.take_pending();
@@ -163,6 +188,26 @@ mod tests {
         assert!(pending
             .iter()
             .all(|p| p == &std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone())));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_write_echo_does_not_swallow_external_overwrite() {
+        let dir = std::env::temp_dir().join(format!("orw3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("race.mcr");
+        std::fs::write(&file, "DELAY : 1\n").unwrap();
+
+        let w = FileWatch::watch(&file).expect("watcher");
+        // Our write, then an external overwrite before the echo is
+        // processed — the content compare must still fire.
+        w.begin_self_write(&file, b"DELAY : 2\n");
+        std::fs::write(&file, "DELAY : 2\n").unwrap();
+        w.end_self_write();
+        std::fs::write(&file, "DELAY : 9\n").unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!w.take_pending().is_empty(), "external overwrite missed");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

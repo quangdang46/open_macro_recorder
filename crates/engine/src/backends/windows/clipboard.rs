@@ -65,16 +65,17 @@ pub fn clipboard_get_text() -> Option<String> {
         if ptr.is_null() {
             return None;
         }
-        // Read UTF-16 code units up to the NUL terminator.
+        // Read UTF-16 code units up to the NUL terminator, bounded by the
+        // HGLOBAL size so a non-NUL-terminated CF_UNICODETEXT can't read
+        // past the allocation (compatibility guard; well-formed data always has
+        // the terminator inside `GlobalSize`).
+        let max_units = (unsafe { GlobalSize(hglobal) } / 2).min(1_000_000);
         let mut len = 0usize;
-        // SAFETY: GlobalLock'ed clipboard data is NUL-terminated UTF-16
-        // for CF_UNICODETEXT.
+        // SAFETY: `len < max_units` keeps the read inside the GlobalLock'ed
+        // HGLOBAL (GlobalSize bytes = GlobalSize/2 UTF-16 units).
         let wide = ptr as *const u16;
-        while unsafe { *wide.add(len) } != 0 {
+        while len < max_units && unsafe { *wide.add(len) } != 0 {
             len += 1;
-            if len > 1_000_000 {
-                break; // paranoia bound
-            }
         }
         let units = unsafe { std::slice::from_raw_parts(ptr as *const u16, len) };
         let text = String::from_utf16_lossy(units);

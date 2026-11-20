@@ -339,7 +339,10 @@ fn main_inner() -> ExitCode {
         Ok(g) => Some(g),
         Err(eng::AcquireError::AlreadyRunning) => {
             let request = eng::ShowMeRequest {
-                path: cli.file.clone(),
+                // C# `LastOpenFile` = raw `CmdArgsList[1]` — NOT the
+                // quote-stripped `file` (that strip is first-instance
+                // `LoadFile`-only); `ShowMe` opens it verbatim.
+                path: cli.forwarded_file_arg().map(str::to_string),
                 autoplay: cli.autoplay_flag,
                 autoclose: cli.autoclose_flag,
                 scheduler: cli.scheduler_flag,
@@ -1174,12 +1177,29 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh);
         let weak = window.as_weak();
-        window.on_command_navigate_request(move |key, mods, page| {
+        window.on_command_navigate_request(move |key, mods, page, top| {
             let Some(_win) = weak.upgrade() else { return };
             let mut s = state.borrow_mut();
-            s.navigate_key(key, mods, page);
+            s.navigate_key(key, mods, page, top);
             // Native ListView keeps the focused row visible on arrow/Page/
             // Home/End navigation (implicit EnsureVisible).
+            if let Some(i) = s.current_index() {
+                s.request_ensure_visible(i);
+            }
+            refresh.set(true);
+        });
+    }
+    // `command-space-request` — ListView VK_SPACE selection toggle on
+    // the focused row (comctl32 LISTVIEW_KeySelection).
+    {
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh);
+        let weak = window.as_weak();
+        window.on_command_space_request(move |mods| {
+            let Some(_win) = weak.upgrade() else { return };
+            let mut s = state.borrow_mut();
+            s.space_key(mods);
+            // comctl32 calls EnsureVisible after the key selection.
             if let Some(i) = s.current_index() {
                 s.request_ensure_visible(i);
             }
@@ -1279,7 +1299,16 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         // `_bAutoPlayAlreadyLaunched` is one-shot: `frmPlay_PlaybackFinished`
         // resets it, so only the FIRST finished playback can autoclose.
         let autoplay_pending = Cell::new(autoplay_launched);
-        let mut last_handled_result: Option<(isize, usize, ui::record_play::PlayMode)> = None;
+        // `generation` distinguishes back-to-back identical playbacks
+        // finishing inside one tick; without it the second finish would
+        // dedup away and leave the main window hidden / autoplay broken.
+        let mut last_handled_result: Option<(u64, isize, usize, ui::record_play::PlayMode)> = None;
+        // Reentrancy guard: `on_playback_finished` can run a modal
+        // dialog (dirty-save prompt, autoclose WM_CLOSE) whose nested
+        // event loop may fire this tick again while a SECOND playback
+        // has already latched a new result. A nested pass defers —
+        // `last_handled_result` stays unset so the next tick retries.
+        let finish_in_progress = Cell::new(false);
         let mut window_visible: Option<bool> = None;
         let mut hide_ticks = 0u32;
         let mut strip_hide_ticks = 0u32;
@@ -1371,7 +1400,23 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 if reload {
                     let current = ctx.state.borrow().file_path().map(str::to_string);
                     if let Some(path) = current {
-                        let _ = ctx.state.borrow_mut().open_file(&path);
+                        // C# `LoadFile` -> `ReadCommandsFromFile` throws
+                        // out of the FSW handler into the unhandled-
+                        // exception path; surface it like every other
+                        // open path instead of dropping it silently.
+                        match ctx.state.borrow_mut().open_file(&path) {
+                            FileOutcome::Loaded { .. } => {
+                                dialog_shell::sync_recorder_collection(&ctx.state, &ctx.recorder);
+                            }
+                            FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
+                                eprintln!("openrecorder: cannot reload {path}: {e}");
+                                dialog_shell::message_dialog()
+                                    .set_level(rfd::MessageLevel::Error)
+                                    .set_description(format!("Cannot load {path}:\n{e}"))
+                                    .show();
+                            }
+                            FileOutcome::NotFound => {}
+                        }
                     }
                 }
                 refresh.set(true);
@@ -1393,16 +1438,19 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
 
             // Playback-finished edge: `last_playback_result` latches until
             // the next `start_playback` clears it, so polling cannot miss
-            // a fast macro — compare against the last handled snapshot.
+            // a fast macro — compare against the last handled snapshot
+            // (generation included so identical back-to-back runs still
+            // count as distinct finishes).
             let result = recorder.last_playback_result();
-            let result_key = result.map(|r| (r.last_cmd_played, r.start_index, r.mode));
+            let result_key =
+                result.map(|r| (r.generation, r.last_cmd_played, r.start_index, r.mode));
             if result.is_none() {
                 last_handled_result = None;
             }
             let playing = recorder.is_playing();
             let finished_unhandled =
                 !playing && result_key.is_some() && result_key != last_handled_result;
-            if finished_unhandled {
+            if finished_unhandled && !finish_in_progress.replace(true) {
                 last_handled_result = result_key;
                 if let Some(r) = result {
                     dialog_shell::on_playback_finished(
@@ -1415,6 +1463,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         &win,
                     );
                 }
+                finish_in_progress.set(false);
                 refresh.set(true);
             }
 
@@ -1682,13 +1731,18 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     // Fires once the run loop (and NSApplication) exists.
     slint::Timer::single_shot(Duration::ZERO, ui::strips::force_light_appearance);
 
-    match window.run() {
+    let code = match window.run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("openrecorder: {e}");
             ExitCode::FAILURE
         }
-    }
+    };
+    // `MainForm_FormClosing` equivalent — release engine resources on
+    // EVERY quit path (red button, Cmd+Q, Alt+F4, autoclose WM_CLOSE):
+    // stop playback, tear down a live input tap, unregister all hotkeys.
+    recorder.shutdown();
+    code
 }
 
 // ---------------------------------------------------------------------------

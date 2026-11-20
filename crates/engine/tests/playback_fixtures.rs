@@ -353,7 +353,6 @@ impl PlatformHost for Rig {
     fn last_injected_input_ms(&self) -> i64 {
         0
     }
-    fn set_last_injected_input_ms(&self, _ms: i64) {}
     fn open_url(&self, url: &str) {
         self.rec("open_url", format!("({url:?})"));
     }

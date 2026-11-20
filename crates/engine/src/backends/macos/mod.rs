@@ -321,11 +321,15 @@ impl PlatformHost for MacosHost {
         if rect.width() <= 0 || rect.height() <= 0 {
             return None;
         }
-        // Intersect with the union of all monitor bounds.
+        // Intersect with the union of all monitor bounds. A single
+        // flaky monitor must not fail the whole capture — skip it.
         let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
         for m in Monitor::all().ok()? {
-            let (mx, my) = (m.x().ok()? as i64, m.y().ok()? as i64);
-            let (mw, mh) = (m.width().ok()? as i64, m.height().ok()? as i64);
+            let (Ok(mx), Ok(my), Ok(mw), Ok(mh)) = (m.x(), m.y(), m.width(), m.height()) else {
+                continue;
+            };
+            let (mx, my) = (mx as i64, my as i64);
+            let (mw, mh) = (mw as i64, mh as i64);
             x0 = x0.min(mx);
             y0 = y0.min(my);
             x1 = x1.max(mx + mw);
@@ -546,9 +550,9 @@ impl PlatformHost for MacosHost {
         // itself, honouring double quotes — `split_whitespace` would break
         // arguments containing spaces.
         cmd.args(crate::backends::split_arguments(arguments));
-        // C# `Process.Start` is fire-and-forget — spawn and detach rather
-        // than `output()`, which would block the caller until `open` exits.
-        let _ = cmd.spawn();
+        // xplat `Run` does `WaitForExit(5000)` — a bare `spawn()` drop
+        // leaves `open` unreaped (zombie) and skips the bounded wait.
+        let _ = output_with_timeout(cmd, Duration::from_secs(5));
     }
 
     /// Port of MacOSBackend.Shutdown: 2 -> restart, 0 -> log out, else shut down.
@@ -583,10 +587,6 @@ impl PlatformHost for MacosHost {
 
     fn last_injected_input_ms(&self) -> i64 {
         self.last_injected_input_ms.load(Ordering::Relaxed)
-    }
-
-    fn set_last_injected_input_ms(&self, ms: i64) {
-        self.last_injected_input_ms.store(ms, Ordering::Relaxed);
     }
 }
 

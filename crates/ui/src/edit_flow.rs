@@ -537,6 +537,7 @@ pub enum MenuOutcome {
     ShowEditDialog {
         index: usize,
         kind: DialogKind,
+        dialog_id: u64,
     },
     /// `edit.find` — show the find prompt, then call `find(text)`.
     PromptFind,
@@ -600,13 +601,14 @@ enum PendingDialog {
     /// InsertCommand flow: the row was inserted with default values; OK
     /// selects + undo-logs, Cancel removes the row and restores dirty.
     Insert {
+        id: u64,
         index: usize,
         command: SharedCommand,
         was_dirty: bool,
     },
     /// EditSelected/EditCommandAt flow: OK marks dirty + selects; Cancel
     /// is a no-op (the command is only mutated by the dialog on OK).
-    Edit { index: usize },
+    Edit { id: u64, index: usize },
 }
 
 /// Orchestration state for the recorder main window — the Rust counterpart
@@ -663,6 +665,7 @@ pub struct AppState {
     pub license_title_suffix: String,
     // ---- deferred-flow state ----------------------------------------------
     pending_dialog: Option<PendingDialog>,
+    next_dialog_id: u64,
     pending_record_mode: Option<RecordMergeMode>,
     /// WinForms `EnsureVisible` target — bulk ops (paste / import /
     /// open / record-adopt) clear the selection, so the row to scroll
@@ -730,6 +733,7 @@ impl AppState {
             is_licensed: false,
             license_title_suffix: " (UNLICENSED)".to_string(),
             pending_dialog: None,
+            next_dialog_id: 1,
             pending_record_mode: None,
             pending_ensure_visible: None,
             x_times_restore: None,
@@ -820,15 +824,23 @@ impl AppState {
     /// view): Up/Down/PageUp/PageDown/Home/End move the focused item.
     /// `key` codes match `command_list.slint` (0=Up 1=Down 2=PageUp
     /// 3=PageDown 4=Home 5=End), `mods` bits 1=Ctrl 2=Shift, `page` is
-    /// the visible row count. Plain arrows collapse the selection to the
-    /// target (WinForms moves focus and selection follows), Ctrl moves
-    /// focus only, Shift extends the range from `selection_anchor`.
-    pub fn navigate_key(&mut self, key: i32, mods: i32, page: f32) {
+    /// the visible row count, `top` the first visible row index.
+    /// Plain arrows collapse the selection to the target (WinForms
+    /// moves focus and selection follows), Ctrl moves focus only,
+    /// Shift extends the range from `selection_anchor`.
+    ///
+    /// PageUp/PageDown follow Wine comctl32 `LISTVIEW_KeySelection`:
+    /// they anchor on the topmost *visible* row (`topidx`), not the
+    /// focused one — PageUp jumps to `topidx` (or one page above it
+    /// when already there), PageDown to `topidx + cnt - 1` (or one
+    /// more page when the focus sits on that last visible row).
+    pub fn navigate_key(&mut self, key: i32, mods: i32, page: f32, top: i32) {
         let len = self.collection.len();
         if len == 0 {
             return;
         }
         let page = (page.max(1.0)) as i64;
+        let top = (top.max(0)) as i64;
         // Nothing focused yet: WinForms picks an edge item — Down-ish
         // keys land on the first row, Up-ish on the last.
         let cur = match self.current.or_else(|| self.selection.first().copied()) {
@@ -839,10 +851,24 @@ impl AppState {
             },
         };
         let target = match key {
-            0 => cur - 1,        // Up
-            1 => cur + 1,        // Down
-            2 => cur - page,     // PageUp
-            3 => cur + page,     // PageDown
+            0 => cur - 1, // Up
+            1 => cur + 1, // Down
+            2 => {
+                // PageUp (comctl32 LISTVIEW_KeySelection)
+                if cur == top {
+                    top - page + 1
+                } else {
+                    top
+                }
+            }
+            3 => {
+                // PageDown
+                if cur == top + page - 1 {
+                    cur + page - 1
+                } else {
+                    top + page - 1
+                }
+            }
             4 => 0,              // Home
             _ => len as i64 - 1, // End
         }
@@ -863,6 +889,45 @@ impl AppState {
         self.selection = vec![target];
         self.selection_anchor = Some(target);
         self.current = Some(target);
+    }
+
+    /// `listCommands` VK_SPACE — Wine comctl32 `LISTVIEW_KeySelection`
+    /// with `nItem` = the focused row. No modifiers collapse the
+    /// selection to it (anchor follows); Ctrl+Space toggles the row in
+    /// the selection (anchor follows only when it becomes selected);
+    /// Shift+Space range-selects `anchor..=focused` — Shift wins over
+    /// Ctrl, matching comctl32. No-op when nothing is focused.
+    /// `mods` bits match `navigate_key` (1=Ctrl 2=Shift).
+    pub fn space_key(&mut self, mods: i32) {
+        let len = self.collection.len();
+        let Some(cur) = self.current else {
+            return;
+        };
+        if cur >= len {
+            return;
+        }
+        if mods & 2 != 0 {
+            // Shift+Space: extend the range from the anchor through
+            // the focused row (same semantics as Shift+arrow).
+            let anchor = self.selection_anchor.unwrap_or(cur) as i64;
+            let (lo, hi) = (anchor.min(cur as i64), anchor.max(cur as i64));
+            self.selection = (lo..=hi).map(|i| i as usize).collect();
+            return;
+        }
+        if mods & 1 != 0 {
+            // Ctrl+Space: toggle the focused row in the selection.
+            if self.selection.contains(&cur) {
+                self.selection.retain(|&i| i != cur);
+            } else {
+                self.selection.push(cur);
+                self.selection.sort_unstable();
+                self.selection_anchor = Some(cur);
+            }
+            return;
+        }
+        // Plain Space: collapse the selection to the focused row.
+        self.selection = vec![cur];
+        self.selection_anchor = Some(cur);
     }
 
     /// `listCommands` ListView incremental search (type-ahead): printable
@@ -1218,6 +1283,13 @@ impl AppState {
     /// the same OK path immediately (C# `CommandEdit.Show` returns the
     /// command for `NonEditable` types).
     fn insert_with_dialog(&mut self, command: SharedCommand) -> MenuOutcome {
+        // C# `ShowDialog` is modal — a second edit/insert can't open
+        // while one is pending. The Slint dialogs are modeless, so
+        // guard here; without it the first dialog's OK/Cancel consumes
+        // the second dialog's `PendingDialog` state.
+        if self.pending_dialog.is_some() {
+            return MenuOutcome::Unhandled;
+        }
         let was_dirty = self.dirty;
         let at = self
             .current
@@ -1238,12 +1310,19 @@ impl AppState {
                 MenuOutcome::Handled
             }
             Some(kind) => {
+                let dialog_id = self.next_dialog_id;
+                self.next_dialog_id += 1;
                 self.pending_dialog = Some(PendingDialog::Insert {
+                    id: dialog_id,
                     index: at,
                     command,
                     was_dirty,
                 });
-                MenuOutcome::ShowEditDialog { index: at, kind }
+                MenuOutcome::ShowEditDialog {
+                    index: at,
+                    kind,
+                    dialog_id,
+                }
             }
         }
     }
@@ -1257,15 +1336,13 @@ impl AppState {
         self.selection_anchor = Some(index);
         self.current = Some(index);
         self.dirty = true;
-        // C# logs `macroCommand.ToString()` AFTER the edit dialog ran —
-        // batch-3 dialogs `replace_command` the collection slot, so the
-        // `PendingDialog` Arc can be stale; serialize the LIVE row so
-        // redo restores the edited command, not the dialog default.
-        let payload = self
-            .collection
-            .get(index)
-            .map(|live| Self::serialize_commands(std::slice::from_ref(live)))
-            .unwrap_or_else(|| Self::serialize_commands(std::slice::from_ref(command)));
+        // C# logs `macroCommand.ToString()` — the (possibly dialog-edited)
+        // inserted command itself. `PendingDialog::Insert.command` is the
+        // live Arc for batches 1/2/4 (commit mutates in place) and is
+        // synced to the replacement by `replace_command` for batch-3, so
+        // serializing it is correct even if the row already left the
+        // collection (record-Replace, file load).
+        let payload = Self::serialize_commands(std::slice::from_ref(command));
         self.undo.log(UndoActionKind::AddCommands, at, payload);
     }
 
@@ -1274,7 +1351,7 @@ impl AppState {
     /// see [`AppState::edit_selected`]). Non-editable commands get the
     /// C# `edited != null` treatment: select the row, no dialog, no undo.
     pub fn edit_command(&mut self, index: usize) -> MenuOutcome {
-        if index >= self.collection.len() {
+        if index >= self.collection.len() || self.pending_dialog.is_some() {
             return MenuOutcome::Unhandled;
         }
         let Some(command) = self.collection.get(index).cloned() else {
@@ -1296,8 +1373,17 @@ impl AppState {
                 MenuOutcome::Handled
             }
             Some(kind) => {
-                self.pending_dialog = Some(PendingDialog::Edit { index });
-                MenuOutcome::ShowEditDialog { index, kind }
+                let dialog_id = self.next_dialog_id;
+                self.next_dialog_id += 1;
+                self.pending_dialog = Some(PendingDialog::Edit {
+                    id: dialog_id,
+                    index,
+                });
+                MenuOutcome::ShowEditDialog {
+                    index,
+                    kind,
+                    dialog_id,
+                }
             }
         }
     }
@@ -1331,6 +1417,18 @@ impl AppState {
         matches!(self.pending_dialog, Some(PendingDialog::Edit { .. }))
     }
 
+    /// Generation id of the pending dialog — stale `on_closed`
+    /// callbacks from an already-superseded window must not consume a
+    /// newer dialog's pending state.
+    pub fn pending_dialog_id(&self) -> Option<u64> {
+        match &self.pending_dialog {
+            Some(PendingDialog::Insert { id, .. }) | Some(PendingDialog::Edit { id, .. }) => {
+                Some(*id)
+            }
+            None => None,
+        }
+    }
+
     /// Dialog OK — InsertCommand logs undo + selects; EditCommandAt marks
     /// dirty + selects (edits never log undo in the C#).
     pub fn confirm_dialog(&mut self) -> MenuOutcome {
@@ -1341,7 +1439,7 @@ impl AppState {
             PendingDialog::Insert { index, command, .. } => {
                 self.finish_insert(index, &command);
             }
-            PendingDialog::Edit { index } => {
+            PendingDialog::Edit { index, .. } => {
                 // C# `EditCommandAt` marks dirty on OK, then
                 // RefreshGrid + `Items[idx].Selected = true;
                 // Focused = true` — collapsing any multi-selection to
@@ -1364,9 +1462,7 @@ impl AppState {
             return MenuOutcome::Unhandled;
         };
         if let PendingDialog::Insert {
-            index: _,
-            command,
-            was_dirty,
+            command, was_dirty, ..
         } = pending
         {
             if let Some(pos) = self.index_of_command(&command) {
@@ -1398,7 +1494,21 @@ impl AppState {
             // No replace API on the collection — remove+insert_at keeps
             // label indices consistent for everything after `index`.
             self.collection.remove_at(index);
-            self.collection.insert_at(index, command);
+            self.collection.insert_at(index, command.clone());
+            // Batch-3 dialogs swap the collection slot with a fresh
+            // command — keep a pending Insert's stored command in sync
+            // so `finish_insert` serializes the edited command (C#
+            // logs `macroCommand.ToString()` of the post-edit object).
+            if let Some(PendingDialog::Insert {
+                index: pending_index,
+                command: pending_command,
+                ..
+            }) = &mut self.pending_dialog
+            {
+                if *pending_index == index {
+                    *pending_command = command;
+                }
+            }
         }
     }
 
@@ -2010,15 +2120,21 @@ impl AppState {
         // `File.CreateText` is UTF-8 without BOM — `fs::write` too.
         let newline = if cfg!(windows) { "\r\n" } else { "\n" };
         let text = self.collection.to_lines().replace('\n', newline);
-        std::fs::write(path, text)?;
+        // C# `SaveAS` calls `InitFileSystemWatcher` BEFORE `SaveFile`
+        // (MainForm.cs:1257-1258), and `SaveFile` wraps the write in
+        // `EnableRaisingEvents = false` (MainForm.cs:1233-1242) — arm
+        // the watcher first so its suppression covers this write.
+        self.sync_file_watch(path);
+        if let Some(w) = &self.file_watch {
+            w.begin_self_write(std::path::Path::new(path), text.as_bytes());
+        }
+        let written = std::fs::write(path, text);
+        if let Some(w) = &self.file_watch {
+            w.end_self_write();
+        }
+        written?;
         self.file_path = Some(path.to_string());
         self.title_set = true;
-        self.sync_file_watch(path);
-        // `EnableRaisingEvents = false` around the C# write — record the
-        // post-write mtime so the watcher drops its own save echo.
-        if let Some(w) = &self.file_watch {
-            w.note_self_write(std::path::Path::new(path));
-        }
         self.dirty = false;
         Ok(())
     }
@@ -2304,6 +2420,11 @@ impl AppState {
             self.collection.clear();
             self.dirty = true;
         }
+        // Recording mutates the collection under any open modeless edit
+        // dialog — drop the pending state so its OK/Cancel can't touch
+        // rows of the new document (C# modal made this unreachable
+        // through the UI; global hotkeys could still fire there too).
+        self.pending_dialog = None;
         self.pending_record_mode = Some(mode);
         MenuOutcome::Record(mode)
     }
@@ -2351,6 +2472,7 @@ impl AppState {
         self.undo
             .log(UndoActionKind::AddCommands, outcome.undo_index, payload);
         self.dirty = true;
+        self.pending_dialog = None;
         let sel_mode = if effective_replace {
             RecordMergeMode::Replace
         } else {
@@ -2403,6 +2525,7 @@ impl AppState {
         self.undo
             .log(UndoActionKind::AddCommands, undo_index, undo_payload);
         self.dirty = true;
+        self.pending_dialog = None;
         self.pending_record_mode = None;
         // `BulkAddCommands` keeps existing `ListViewItem`s — only
         // Replace wipes selection; InsertAtCursor shifts indices at or
@@ -2867,6 +2990,11 @@ mod tests {
                         !matches!(outcome, MenuOutcome::Unhandled),
                         "action_id {id} unresolved"
                     );
+                    // C# dialogs are modal — only one pending at a time;
+                    // close it before the next palette entry.
+                    if matches!(outcome, MenuOutcome::ShowEditDialog { .. }) {
+                        state.cancel_dialog();
+                    }
                 }
                 walk(e.children, state);
             }
@@ -2967,7 +3095,8 @@ mod tests {
             state.edit_selected(),
             MenuOutcome::ShowEditDialog {
                 kind: DialogKind::EditDelay,
-                index: 1
+                index: 1,
+                ..
             }
         ));
         // Confirm marks dirty + selects; no undo entry (edits aren't undoable).
@@ -3802,35 +3931,123 @@ mod tests {
             "DELAY : 5",
         ]);
         // Plain Down from nothing -> first row, selection collapses.
-        state.navigate_key(1, 0, 3.0);
+        state.navigate_key(1, 0, 3.0, 0);
         assert_eq!(state.current_index(), Some(0));
         assert_eq!(state.selection(), &[0]);
         // Plain Down again -> next row only.
-        state.navigate_key(1, 0, 3.0);
+        state.navigate_key(1, 0, 3.0, 0);
         assert_eq!(state.current_index(), Some(1));
         assert_eq!(state.selection(), &[1]);
-        // PageDown jumps a page and clamps at the last row.
-        state.navigate_key(3, 0, 3.0);
+        // PageDown jumps to the last visible row (top + page - 1).
+        state.navigate_key(3, 0, 3.0, 0);
+        assert_eq!(state.current_index(), Some(2));
+        // Already on the last visible row -> one more page down.
+        state.navigate_key(3, 0, 3.0, 0);
         assert_eq!(state.current_index(), Some(4));
         // Up clamps at 0.
-        state.navigate_key(0, 0, 3.0);
+        state.navigate_key(0, 0, 3.0, 0);
         assert_eq!(state.current_index(), Some(3));
         // Ctrl+Home moves focus only — selection stays.
-        state.navigate_key(4, 1, 3.0);
+        state.navigate_key(4, 1, 3.0, 0);
         assert_eq!(state.current_index(), Some(0));
         assert_eq!(state.selection(), &[3]);
         // Shift+End extends the range from the anchor (row 3) to the end.
-        state.navigate_key(5, 2, 3.0);
+        state.navigate_key(5, 2, 3.0, 0);
         assert_eq!(state.current_index(), Some(4));
         assert_eq!(state.selection(), &[3, 4]);
         // Shift+Home shrinks back to anchor..0.
-        state.navigate_key(4, 2, 3.0);
+        state.navigate_key(4, 2, 3.0, 0);
         assert_eq!(state.current_index(), Some(0));
         assert_eq!(state.selection(), &[0, 1, 2, 3]);
         // Empty list is a no-op.
         let mut empty = AppState::new();
-        empty.navigate_key(1, 0, 3.0);
+        empty.navigate_key(1, 0, 3.0, 0);
         assert_eq!(empty.current_index(), None);
+    }
+
+    #[test]
+    fn navigate_key_pageup_pagedown_anchor_on_top_visible_row() {
+        // Wine comctl32 LISTVIEW_KeySelection: PageUp/PageDown anchor
+        // on `topidx` (first visible row), not the focused row.
+        // 10 rows, page = 3 visible rows, scrolled so rows 4..=6 show.
+        let mut state = state_with_commands(&[
+            "DELAY : 1",
+            "DELAY : 2",
+            "DELAY : 3",
+            "DELAY : 4",
+            "DELAY : 5",
+            "DELAY : 6",
+            "DELAY : 7",
+            "DELAY : 8",
+            "DELAY : 9",
+            "DELAY : 10",
+        ]);
+        state.set_current_index(Some(5));
+        state.set_selection(&[5]);
+        // PageUp with focus inside the page -> jump to topidx (4).
+        state.navigate_key(2, 0, 3.0, 4);
+        assert_eq!(state.current_index(), Some(4));
+        // Focus == topidx -> one page above it: 4 - 3 + 1 = 2.
+        state.navigate_key(2, 0, 3.0, 4);
+        assert_eq!(state.current_index(), Some(2));
+        // PageDown -> topidx + cnt - 1 = 6.
+        state.navigate_key(3, 0, 3.0, 4);
+        assert_eq!(state.current_index(), Some(6));
+        // Focus on the last visible row -> one more page: 6 + 3 - 1 = 8.
+        state.navigate_key(3, 0, 3.0, 4);
+        assert_eq!(state.current_index(), Some(8));
+        // EnsureVisible scrolled the list: rows 6..=8 are now visible,
+        // so topidx=6 and the focus sits on the last visible row ->
+        // 8 + 3 - 1 = 10, clamped to the last row.
+        state.navigate_key(3, 0, 3.0, 6);
+        assert_eq!(state.current_index(), Some(9));
+    }
+
+    #[test]
+    fn space_key_matches_listview_selection_semantics() {
+        let mut state = state_with_commands(&[
+            "DELAY : 1",
+            "DELAY : 2",
+            "DELAY : 3",
+            "DELAY : 4",
+            "DELAY : 5",
+        ]);
+        // Nothing focused -> no-op.
+        state.space_key(0);
+        assert!(state.selection().is_empty());
+        assert_eq!(state.current_index(), None);
+
+        // Focus row 2 with a wide selection, then plain Space collapses.
+        state.set_current_index(Some(2));
+        state.set_selection(&[0, 1, 3]);
+        state.space_key(0);
+        assert_eq!(state.selection(), &[2]);
+
+        // Ctrl+Space on an unselected focused row adds it (sorted) and
+        // moves the anchor; again deselects it.
+        state.set_current_index(Some(4));
+        state.set_selection(&[0, 2]);
+        state.space_key(1);
+        assert_eq!(state.selection(), &[0, 2, 4]);
+        state.space_key(1);
+        assert_eq!(state.selection(), &[0, 2]);
+
+        // Ctrl+Space on an already-selected focused row removes it.
+        state.set_current_index(Some(0));
+        state.space_key(1);
+        assert_eq!(state.selection(), &[2]);
+
+        // Shift+Space range-selects anchor..=focused; Shift wins over
+        // Ctrl (mods=3 behaves like Shift).
+        state.set_current_index(Some(3));
+        state.set_selection(&[1]);
+        state.selection_anchor = Some(1);
+        state.space_key(2);
+        assert_eq!(state.selection(), &[1, 2, 3]);
+        // Anchor stays 1: Shift+Ctrl+Space back to row 0 gives 0..=1.
+        state.set_current_index(Some(0));
+        state.space_key(3);
+        assert_eq!(state.selection(), &[0, 1]);
     }
 
     #[test]

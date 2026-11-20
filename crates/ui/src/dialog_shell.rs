@@ -271,20 +271,88 @@ pub fn welcome_dialog_open() -> bool {
 /// can wait forever for a response (observed: RECORD-special confirm
 /// froze the whole UI); a real parent makes it a modal `NSAlert`,
 /// matching the C# `MessageBox` semantics.
+///
+/// The parent must be *visible*: the recorder `hide()`s its main
+/// window during recording/playback, and an `NSAlert` sheet attached
+/// to a hidden `NSWindow` never appears while rfd's `runModal` blocks
+/// the UI thread. When the registered parent is hidden, macOS
+/// reparents to the first visible app window (the record/playback
+/// strip) via [`crate::strips::visible_appkit_dialog_parent_view`].
 pub fn message_dialog() -> rfd::MessageDialog {
     let dialog = rfd::MessageDialog::new();
     let parent = PARENT_WINDOW.with(|p| {
         let guard = p.borrow();
         match guard.as_ref() {
-            Some(DialogParent::Main(w)) => w.upgrade().map(|c| c.window().window_handle()),
-            Some(DialogParent::Launcher(w)) => w.upgrade().map(|c| c.window().window_handle()),
+            Some(DialogParent::Main(w)) => w.upgrade().map(|c| {
+                let win = c.window();
+                (win.is_visible(), win.window_handle())
+            }),
+            Some(DialogParent::Launcher(w)) => w.upgrade().map(|c| {
+                let win = c.window();
+                (win.is_visible(), win.window_handle())
+            }),
             None => None,
         }
     });
     match parent {
-        Some(handle) => dialog.set_parent(&handle),
+        Some((true, handle)) => dialog.set_parent(&handle),
+        Some((false, handle)) => match hidden_parent_fallback() {
+            Some(fallback) => dialog.set_parent(&fallback),
+            // No visible window to reparent to — keep the hidden
+            // parent rather than rfd's parentless CFUserNotification
+            // path (the freeze this function exists to avoid).
+            None => dialog.set_parent(&handle),
+        },
         None => dialog,
     }
+}
+
+/// rfd parent substitute for the hidden-main-window case (macOS
+/// only): wraps the `NSView*` resolved by
+/// [`crate::strips::visible_appkit_dialog_parent_view`] so it
+/// satisfies rfd's `set_parent` bounds (`HasWindowHandle` +
+/// `HasDisplayHandle`). The display handle is unsupported — rfd only
+/// consults it on portal/X11 paths.
+#[cfg(target_os = "macos")]
+struct AppKitDialogParent {
+    ns_view: *mut core::ffi::c_void,
+}
+
+#[cfg(target_os = "macos")]
+impl raw_window_handle::HasWindowHandle for AppKitDialogParent {
+    fn window_handle(
+        &self,
+    ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        let ns_view = std::ptr::NonNull::new(self.ns_view)
+            .ok_or(raw_window_handle::HandleError::Unavailable)?;
+        // SAFETY: `ns_view` points at the live `contentView` of a
+        // visible `NSWindow` owned by this app; rfd only reads the
+        // pointer to recover the `NSWindow` (`-[NSView window]`).
+        Ok(unsafe {
+            raw_window_handle::WindowHandle::borrow_raw(raw_window_handle::RawWindowHandle::AppKit(
+                raw_window_handle::AppKitWindowHandle::new(ns_view),
+            ))
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl raw_window_handle::HasDisplayHandle for AppKitDialogParent {
+    fn display_handle(
+        &self,
+    ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError> {
+        Err(raw_window_handle::HandleError::NotSupported)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn hidden_parent_fallback() -> Option<AppKitDialogParent> {
+    crate::strips::visible_appkit_dialog_parent_view().map(|ns_view| AppKitDialogParent { ns_view })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn hidden_parent_fallback() -> Option<slint::WindowHandle> {
+    None
 }
 
 fn set_welcome_open(open: bool) {
@@ -454,6 +522,14 @@ fn center_dialog_screen_retry<T: ComponentHandle + 'static>(weak: slint::Weak<T>
     let Some((wx, wy, ww, wh)) = crate::strips::primary_working_area() else {
         return;
     };
+    // The working area is in points on macOS and physical px on Windows;
+    // `child_size`/`set_position` are always physical px.
+    let (wx, wy) = crate::strips::strip_position_pixels(wx, wy, child.scale_factor());
+    let sf = child.scale_factor();
+    #[cfg(windows)]
+    let (ww, wh) = (ww, wh);
+    #[cfg(not(windows))]
+    let (ww, wh) = ((ww as f32 * sf) as i32, (wh as f32 * sf) as i32);
     let x = wx + (ww - child_size.width as i32) / 2;
     let y = wy + (wh - child_size.height as i32) / 2;
     child.set_position(slint::PhysicalPosition::new(x, y));
@@ -606,7 +682,11 @@ fn dirty_mark(ctx: &ShellCtx) -> Rc<dyn Fn()> {
 /// `confirm_dialog`, `Cancel` runs `cancel_dialog` (insert-cancel
 /// removes the pending row, edit-cancel is a no-op — all inside
 /// `AppState`).
-fn finish_edit(ctx: &ShellCtx, outcome: DialogOutcome) {
+fn finish_edit(ctx: &ShellCtx, dialog_id: u64, outcome: DialogOutcome) {
+    // Stale callback from a superseded dialog window — drop it.
+    if ctx.state.borrow().pending_dialog_id() != Some(dialog_id) {
+        return;
+    }
     // C# `OpenSelectedItemForEditing` re-registers hotkeys after the
     // edit form closes (insert dialogs never suspended them).
     let cycle_hotkeys = ctx.state.borrow().pending_dialog_is_edit();
@@ -632,10 +712,17 @@ fn finish_edit(ctx: &ShellCtx, outcome: DialogOutcome) {
 /// trait object), then runs the same confirm/cancel bookkeeping.
 fn finish_edit3(
     ctx: &ShellCtx,
+    dialog_id: u64,
     index: usize,
     outcome: DialogOutcome,
     replacement: Option<SharedCommand>,
 ) {
+    // Stale callback from a superseded dialog window — drop it so a
+    // late OK can't `replace_command` at a stale index or consume a
+    // newer dialog's pending state.
+    if ctx.state.borrow().pending_dialog_id() != Some(dialog_id) {
+        return;
+    }
     let cycle_hotkeys = ctx.state.borrow().pending_dialog_is_edit();
     {
         let mut state = ctx.state.borrow_mut();
@@ -658,9 +745,9 @@ fn finish_edit3(
 }
 
 /// `Rc<dyn Fn(DialogOutcome)>` shared by the batch-2 chrome wiring.
-fn closed_cb(ctx: &ShellCtx) -> Rc<dyn Fn(DialogOutcome)> {
+fn closed_cb(ctx: &ShellCtx, dialog_id: u64) -> Rc<dyn Fn(DialogOutcome)> {
     let ctx = ctx.clone();
-    Rc::new(move |outcome| finish_edit(&ctx, outcome))
+    Rc::new(move |outcome| finish_edit(&ctx, dialog_id, outcome))
 }
 
 /// Callback-registration surface the batch-2 `.slint` forwarders
@@ -829,7 +916,7 @@ fn attach_if_chrome<C>(
 /// Open the edit dialog for `DialogKind` at `index`. Every kind is
 /// dispatched; an unknown/missing command reports through the same
 /// `Cancelled` path the openers use for non-editable commands.
-fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
+fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u64) {
     // C# `OpenSelectedItemForEditing` wraps the edit form in
     // `UnregisterHotKeys()`/`RegisterHotKeys()` — insert dialogs
     // (`AddNewCommandToList`) never suspend them.
@@ -843,7 +930,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
     let host = ctx.recorder.host().clone();
     let hooks1 = edit1_hooks(ctx);
     let hooks2 = edit2_hooks(ctx, &host);
-    let closed = closed_cb(ctx);
+    let closed = closed_cb(ctx, dialog_id);
     let notify = hooks2.notify.clone();
 
     // Batch-3 on_closed carries the replacement command.
@@ -851,7 +938,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
         ($open:expr) => {{
             let ctx2 = ctx.clone();
             let result = $open(move |outcome, replacement| {
-                finish_edit3(&ctx2, index, outcome, replacement);
+                finish_edit3(&ctx2, dialog_id, index, outcome, replacement);
             });
             if let Err(e) = result {
                 eprintln!("openrecorder: cannot open edit dialog: {e}");
@@ -863,7 +950,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
     macro_rules! edit14 {
         ($open:expr) => {{
             let ctx2 = ctx.clone();
-            let result = $open(move |outcome| finish_edit(&ctx2, outcome));
+            let result = $open(move |outcome| finish_edit(&ctx2, dialog_id, outcome));
             if let Err(e) = result {
                 eprintln!("openrecorder: cannot open edit dialog: {e}");
             }
@@ -885,7 +972,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
                         move |f| commit(f, &cmd2),
                     );
                 }
-                Ok(None) => finish_edit(ctx, DialogOutcome::Cancelled),
+                Ok(None) => finish_edit(ctx, dialog_id, DialogOutcome::Cancelled),
                 Err(e) => eprintln!("openrecorder: cannot open edit dialog: {e}"),
             }
         }};
@@ -950,7 +1037,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
                         IfFileExistsDraft::from_form(f).test(&cmd3, &*host2, &hooks3, f)
                     });
                 }
-                Ok(None) => finish_edit(ctx, DialogOutcome::Cancelled),
+                Ok(None) => finish_edit(ctx, dialog_id, DialogOutcome::Cancelled),
                 Err(e) => eprintln!("openrecorder: cannot open edit dialog: {e}"),
             }
         }
@@ -992,7 +1079,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
                             .test_if_window_exists(&cmd3, &*host2, &hooks3, f)
                     });
                 }
-                Ok(None) => finish_edit(ctx, DialogOutcome::Cancelled),
+                Ok(None) => finish_edit(ctx, dialog_id, DialogOutcome::Cancelled),
                 Err(e) => eprintln!("openrecorder: cannot open edit dialog: {e}"),
             }
         }
@@ -1016,7 +1103,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
                             .test_if_wnd_in_focus(&cmd3, &*host2, &hooks3, f)
                     });
                 }
-                Ok(None) => finish_edit(ctx, DialogOutcome::Cancelled),
+                Ok(None) => finish_edit(ctx, dialog_id, DialogOutcome::Cancelled),
                 Err(e) => eprintln!("openrecorder: cannot open edit dialog: {e}"),
             }
         }
@@ -1039,7 +1126,7 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind) {
                         IfProcessDraft::from_form(f).test(&cmd3, &*host2, &hooks3, f)
                     });
                 }
-                Ok(None) => finish_edit(ctx, DialogOutcome::Cancelled),
+                Ok(None) => finish_edit(ctx, dialog_id, DialogOutcome::Cancelled),
                 Err(e) => eprintln!("openrecorder: cannot open edit dialog: {e}"),
             }
         }
@@ -2690,8 +2777,12 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
                 }
             }
         }
-        MenuOutcome::ShowEditDialog { index, kind } => {
-            open_edit_dialog(ctx, index, kind);
+        MenuOutcome::ShowEditDialog {
+            index,
+            kind,
+            dialog_id,
+        } => {
+            open_edit_dialog(ctx, index, kind, dialog_id);
         }
         MenuOutcome::PromptFind => open_find_prompt(ctx),
         MenuOutcome::ShowBulkTimeouts => open_bulk_timeouts_dialog(ctx),

@@ -96,46 +96,58 @@ pub(crate) fn process_names() -> Vec<String> {
     // sysctl MIB: CTL_KERN / KERN_PROC / KERN_PROC_ALL / 0 (all pids).
     let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL, 0];
 
-    // First call with oldp=NULL reports the required buffer size.
-    let mut size = 0 as libc::size_t;
-    // SAFETY: mib is a valid 4-element CTL array; NULL oldp is the
-    // documented size query. No pointers are formed from `size`.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            std::ptr::null_mut(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 || size == 0 {
-        return Vec::new();
+    // The process table can grow between the size query and the fetch —
+    // more than one spawn makes sysctl fail with ENOMEM and a single
+    // retry with a fresh size query is cheap insurance (bounded at 3).
+    let mut buf = Vec::new();
+    let mut size = 0usize;
+    for _ in 0..3 {
+        // First call with oldp=NULL reports the required buffer size.
+        let mut qsize = 0 as libc::size_t;
+        // SAFETY: mib is a valid 4-element CTL array; NULL oldp is the
+        // documented size query. No pointers are formed from `qsize`.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                std::ptr::null_mut(),
+                &mut qsize,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || qsize == 0 {
+            return Vec::new();
+        }
+        // Round up to a whole record so the fetch has room (sysctl
+        // truncates rather than failing when the buffer is short — a
+        // partial tail record is dropped by chunks_exact below).
+        let mut attempt = vec![0u8; qsize + KINFO_PROC_SIZE];
+        // sysctl treats `oldlenp`'s incoming value as buffer CAPACITY,
+        // not the required size — passing the stale query `qsize` would
+        // cap the write at `qsize` bytes and truncate the tail record
+        // the `+ KINFO_PROC_SIZE` slack exists for.
+        let mut written = attempt.len() as libc::size_t;
+        // SAFETY: `attempt` is writable for `attempt.len()` bytes;
+        // sysctl writes at most `written` bytes and updates it to what
+        // it wrote.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                attempt.as_mut_ptr().cast::<libc::c_void>(),
+                &mut written,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            buf = attempt;
+            size = written;
+            break;
+        }
     }
-    // The process table can grow between the two calls; round up to a
-    // whole record so the second call has room (sysctl truncates rather
-    // than failing when the buffer is short — a partial tail record is
-    // dropped by chunks_exact below).
-    let mut buf = vec![0u8; size + KINFO_PROC_SIZE];
-    // sysctl treats `oldlenp`'s incoming value as buffer CAPACITY, not
-    // the required size — passing the stale first-call `size` would cap
-    // the write at `size` bytes and truncate the tail record the
-    // `+ KINFO_PROC_SIZE` slack exists for.
-    size = buf.len() as libc::size_t;
-    // SAFETY: `buf` is writable for `buf.len()` bytes; sysctl writes at
-    // most `size` bytes and updates `size` to what it wrote.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            buf.as_mut_ptr().cast::<libc::c_void>(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 {
+    if buf.is_empty() {
         return Vec::new();
     }
 

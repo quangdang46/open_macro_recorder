@@ -411,11 +411,6 @@ impl PlatformHost for MockHost {
         self.last_injected_ms.load(Ordering::Relaxed)
     }
 
-    fn set_last_injected_input_ms(&self, ms: i64) {
-        self.record("set_last_injected_input_ms", format!("({ms})"));
-        self.last_injected_ms.store(ms, Ordering::Relaxed);
-    }
-
     fn connect_vpn(&self, name: &str) {
         self.record("connect_vpn", format!("({name:?})"));
     }
