@@ -132,6 +132,15 @@ fn pe_signed_payload_end(bytes: &[u8]) -> Option<usize> {
         0x20B => opt_off + 112,
         _ => return None,
     };
+    // NumberOfRvaAndSizes sits 4 bytes before the directory array;
+    // index 4 requires >= 5 entries.
+    if dd_base < 4 {
+        return None;
+    }
+    let num_dirs = u32::from_le_bytes(bytes[dd_base - 4..dd_base].try_into().ok()?);
+    if num_dirs < 5 {
+        return None;
+    }
     let sec = dd_base.checked_add(4 * 8)?;
     if sec + 8 > bytes.len() {
         return None;
@@ -306,7 +315,9 @@ pub fn compile_commands(
             || template.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
             || template.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
             || template.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
-            || template.starts_with(&[0xbe, 0xba, 0xfe, 0xca]));
+            || template.starts_with(&[0xbe, 0xba, 0xfe, 0xca])
+            || template.starts_with(&[0xca, 0xfe, 0xba, 0xbf])
+            || template.starts_with(&[0xbf, 0xba, 0xfe, 0xca]));
     if !magic_ok {
         bail!(
             "runner template {} is not a runnable executable",

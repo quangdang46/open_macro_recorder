@@ -85,6 +85,10 @@ pub struct MacosHost {
     /// The active `CGEventTap` created lazily by the first hotkey
     /// registration (`MacHotkeyManager._tap`).
     hotkey_tap: Mutex<Option<input::InputTap>>,
+    /// Serializes the `ensure_hotkey_tap` check+spawn — the C#
+    /// `MacHotkeyManager.TryRegister` holds `_lock` across `EnsureTap`,
+    /// so concurrent registrations can't spawn duplicate taps.
+    hotkey_tap_init: Mutex<()>,
     /// Registered hotkeys, in registration order — C# `List<Hotkey>`;
     /// first match wins on keyDown.
     hotkeys: Arc<Mutex<Vec<HotkeyEntry>>>,
@@ -95,8 +99,32 @@ impl MacosHost {
         Self {
             last_injected_input_ms: AtomicI64::new(0),
             hotkey_tap: Mutex::new(None),
+            hotkey_tap_init: Mutex::new(()),
             hotkeys: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// C6 improvement: union of ALL active displays, not just the main
+    /// one — `ScreenWidth`/`ScreenHeight` feed screen-relative commands
+    /// (`FIND PIXEL` full-screen default, `IF PIXEL` clamps) which must
+    /// cover secondary monitors. Returns the union's absolute right /
+    /// bottom edge: equal to width/height whenever the union origin is
+    /// (0,0) — the common case — and the correct clamp bound
+    /// (`region.right.min(screen_width)`) otherwise. Negative-origin
+    /// monitors still aren't reachable through the 0-origin default
+    /// rect; that needs rect-with-origin support, out of scope. Falls
+    /// back to the main display when enumeration fails.
+    fn screen_union_edges(&self) -> Option<(i64, i64)> {
+        let mut x1 = i64::MIN;
+        let mut y1 = i64::MIN;
+        for m in Monitor::all().ok()? {
+            let (Ok(mx), Ok(my), Ok(mw), Ok(mh)) = (m.x(), m.y(), m.width(), m.height()) else {
+                continue;
+            };
+            x1 = x1.max(mx as i64 + mw as i64);
+            y1 = y1.max(my as i64 + mh as i64);
+        }
+        (x1 > i64::MIN && y1 > i64::MIN).then_some((x1, y1))
     }
 
     fn stamp_injected(&self) {
@@ -107,6 +135,13 @@ impl MacosHost {
     /// `MacHotkeyManager.EnsureTap` — create the active keyDown tap once.
     /// On failure the C# clears `_hotkeys` and reports false.
     fn ensure_hotkey_tap(&self) -> bool {
+        // C# holds `MacHotkeyManager._lock` across `EnsureTap` — the
+        // spawn can block ~5 s on tap failure, so the init mutex (not
+        // `hotkey_tap`) carries the serialization.
+        let _init = self
+            .hotkey_tap_init
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self
             .hotkey_tap
             .lock()
@@ -299,11 +334,15 @@ impl PlatformHost for MacosHost {
     // ---- screen ----
 
     fn screen_width(&self) -> i32 {
-        CGDisplay::main().bounds().size.width as i32
+        self.screen_union_edges()
+            .map(|(x1, _)| x1 as i32)
+            .unwrap_or_else(|| CGDisplay::main().bounds().size.width as i32)
     }
 
     fn screen_height(&self) -> i32 {
-        CGDisplay::main().bounds().size.height as i32
+        self.screen_union_edges()
+            .map(|(_, y1)| y1 as i32)
+            .unwrap_or_else(|| CGDisplay::main().bounds().size.height as i32)
     }
 
     /// Capture `rect` (global points, exclusive right/bottom) to RGB24 —

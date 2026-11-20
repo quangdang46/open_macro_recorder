@@ -706,20 +706,24 @@ fn schedule_chrome_attempt<T: slint::ComponentHandle + 'static>(
     attempts: std::rc::Rc<std::cell::Cell<u8>>,
 ) {
     slint::Timer::single_shot(CHROME_RETRY_DELAY, move || {
-        // Re-fetch `window().window_handle()` on every attempt: a
-        // `WindowHandle` captured before the OS window exists resolves
-        // to `HandleError::Unavailable` forever (the winit backend only
-        // exposes the raw handle through the `HandleByRcRWH` fast path,
-        // which is sampled once at `Window::window_handle()` time).
-        let applied = weak.upgrade().is_some_and(|form| apply(form.window()));
-        if applied {
-            return;
-        }
-        let n = attempts.get() + 1;
-        attempts.set(n);
-        if n < CHROME_MAX_ATTEMPTS {
-            schedule_chrome_attempt(weak, apply, attempts);
-        }
+        // Unguarded Slint timer bodies unwind through the i-slint
+        // trampoline — same panic boundary as the dialog `on_*` guards.
+        crate::dialog_shell::guard_dialog_action(move || {
+            // Re-fetch `window().window_handle()` on every attempt: a
+            // `WindowHandle` captured before the OS window exists resolves
+            // to `HandleError::Unavailable` forever (the winit backend only
+            // exposes the raw handle through the `HandleByRcRWH` fast path,
+            // which is sampled once at `Window::window_handle()` time).
+            let applied = weak.upgrade().is_some_and(|form| apply(form.window()));
+            if applied {
+                return;
+            }
+            let n = attempts.get() + 1;
+            attempts.set(n);
+            if n < CHROME_MAX_ATTEMPTS {
+                schedule_chrome_attempt(weak, apply, attempts);
+            }
+        });
     });
 }
 
@@ -894,15 +898,17 @@ fn schedule_alpha_attempt<T: slint::ComponentHandle + 'static>(
     attempts: std::rc::Rc<std::cell::Cell<u8>>,
 ) {
     slint::Timer::single_shot(CHROME_RETRY_DELAY, move || {
-        let applied = weak.upgrade().is_some_and(|form| apply(form.window()));
-        if applied {
-            return;
-        }
-        let n = attempts.get() + 1;
-        attempts.set(n);
-        if n < CHROME_MAX_ATTEMPTS {
-            schedule_alpha_attempt(weak, apply, attempts);
-        }
+        crate::dialog_shell::guard_dialog_action(move || {
+            let applied = weak.upgrade().is_some_and(|form| apply(form.window()));
+            if applied {
+                return;
+            }
+            let n = attempts.get() + 1;
+            attempts.set(n);
+            if n < CHROME_MAX_ATTEMPTS {
+                schedule_alpha_attempt(weak, apply, attempts);
+            }
+        });
     });
 }
 
@@ -1377,6 +1383,14 @@ fn register_chrome_window(
         // recycled by AppKit for an unrelated window. The entry is
         // removed on NSWindowWillClose below so the retained window
         // (and its view tree) doesn't leak for the process lifetime.
+        //
+        // `hide()` maps to `orderOut`, which does NOT post
+        // NSWindowWillClose — a closed-but-never-`close`d dialog would
+        // keep its entry (and retained window) forever. Every
+        // registered no-frame dialog is built fresh per open and only
+        // ever hides on close, so sweeping invisible entries here is
+        // safe and bounds the leak to "until the next dialog opens".
+        set.retain(|_, e| e.0.isVisible());
         set.insert(key, ChromeWindowEntry(window.clone(), chrome));
     }
     // Drop the map entry when THIS window closes; afterwards the
@@ -1399,9 +1413,12 @@ fn register_chrome_window(
             if !ours {
                 return;
             }
-            if let Ok(mut set) = DIALOG_CHROME_WINDOWS.lock() {
-                set.remove(&key);
-            }
+            // ObjC callback — a panic would unwind across the boundary.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Ok(mut set) = DIALOG_CHROME_WINDOWS.lock() {
+                    set.remove(&key);
+                }
+            }));
         },
     );
     unsafe {

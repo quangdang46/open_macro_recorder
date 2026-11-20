@@ -28,8 +28,11 @@ const GMEM_FLAGS: u32 = 0x2002;
 /// enumerates ALL formats, but for these the "data" is a GDI handle, not
 /// an HGLOBAL, so its `GlobalSize`/`GlobalLock`/`Marshal.Copy` produces
 /// unusable bytes anyway; skipping is the practical equivalent.
-/// (`CF_BITMAP`=2, `CF_METAFILEPICT`=3, `CF_PALETTE`=9, `CF_ENHMETAFILE`=14).
-const SKIPPED_FORMATS: [u32; 4] = [2, 3, 9, 14];
+/// (`CF_BITMAP`=2, `CF_PALETTE`=9, `CF_ENHMETAFILE`=14).
+/// `CF_METAFILEPICT` (3) is NOT skipped: its clipboard payload is an
+/// HGLOBAL `METAFILEPICT` struct, which copies/restores cleanly — the
+/// reference original round-trips it.
+const SKIPPED_FORMATS: [u32; 3] = [2, 9, 14];
 
 /// `OpenClipboardSafe` — retry for ~100 ms like the C# (another process may
 /// hold the clipboard briefly).
@@ -68,8 +71,9 @@ pub fn clipboard_get_text() -> Option<String> {
         // Read UTF-16 code units up to the NUL terminator, bounded by the
         // HGLOBAL size so a non-NUL-terminated CF_UNICODETEXT can't read
         // past the allocation (compatibility guard; well-formed data always has
-        // the terminator inside `GlobalSize`).
-        let max_units = (unsafe { GlobalSize(hglobal) } / 2).min(1_000_000);
+        // the terminator inside `GlobalSize`). No artificial cap — the
+        // original marshals the full buffer.
+        let max_units = unsafe { GlobalSize(hglobal) } / 2;
         let mut len = 0usize;
         // SAFETY: `len < max_units` keeps the read inside the GlobalLock'ed
         // HGLOBAL (GlobalSize bytes = GlobalSize/2 UTF-16 units).

@@ -1482,8 +1482,16 @@ impl Inner {
         // playback) but queued `UiRequest`s can. Replacing the engine
         // slot would orphan the live worker — it keeps injecting input
         // and its `Finished` would run the tail against the NEW run's
-        // settings. Drop the request instead.
-        if self.engine().is_some_and(|e| !e.is_stopped()) {
+        // settings. Drop the request instead. `worker_alive()` also
+        // covers the stopped-but-still-finishing window (`stop()` sets
+        // `is_stopped` synchronously while `finish()` runs on the
+        // worker): `finished()` can't be used here because an engine
+        // whose collection inlined to empty never starts and would
+        // block the slot forever.
+        if self
+            .engine()
+            .is_some_and(|e| !e.is_stopped() || e.worker_alive())
+        {
             return;
         }
         if commands.is_empty() {
@@ -1660,6 +1668,13 @@ impl Inner {
         // `StopPlayback`; `PauseResumePlayback` restarts via
         // `StartPlayback`). The finished tail defers to FormClosed.
         self.pending_playback_finish.store(true, Ordering::SeqCst);
+        // A strip close landing between the `dismissed` check above and
+        // this store already ran `run_pending_playback_finish` with
+        // `pending` still false — drain now so the tail can't strand
+        // (single-shot via `playback_tail_done` either way).
+        if self.playback_strip_dismissed.load(Ordering::SeqCst) {
+            self.run_pending_playback_finish();
+        }
         engine.register_playback_hotkeys();
     }
 
@@ -1739,11 +1754,9 @@ impl Inner {
         self.register_main_hotkeys();
         self.set_status("Playback finished");
 
-        // `_bAutoPlayAlreadyLaunched` -> `AutoCloseAfterPlayback`: the
-        // strip closes itself when the startup autoplay finishes.
-        if self.autoplay_playback_armed.swap(false, Ordering::SeqCst) {
-            self.close_playback_strip.store(true, Ordering::SeqCst);
-        }
+        // `_bAutoPlayAlreadyLaunched` was already consumed by
+        // `playback_finished`'s autoclose computation before either tail
+        // path can run — the strip-close for autoplay is armed there.
 
         // C# `Replay()` arms `AutoCloseAfterPlayback` for
         // `Settings.HidePlayWnd` too — the strip closes itself on finish
@@ -1756,10 +1769,6 @@ impl Inner {
             self.close_playback_strip.store(true, Ordering::SeqCst);
         }
 
-        // `if (!IsVisible) Show();` — unconditional; `Activate()` only when
-        // !HidePlayWnd (activation is a no-op for our flag).
-        self.main_window_visible.store(true, Ordering::SeqCst);
-
         let last_cmd_played = engine.last_cmd_played();
         let start_index = *lock(&self.playback_start_index);
         *lock(&self.last_playback_result) = Some(PlaybackResult {
@@ -1769,6 +1778,11 @@ impl Inner {
             mode,
             close_playback_strip: mode == PlayMode::Current,
         });
+        // `if (!IsVisible) Show();` — unconditional; `Activate()` only when
+        // !HidePlayWnd (activation is a no-op for our flag). Stored AFTER
+        // `last_playback_result` so a tick can't observe visible=true with
+        // a stale/absent result and flash the window for `/c` plays.
+        self.main_window_visible.store(true, Ordering::SeqCst);
         if mode == PlayMode::Current {
             // AutoCloseAfterPlayback — PlaybackForm closes itself.
             self.close_playback_strip.store(true, Ordering::SeqCst);

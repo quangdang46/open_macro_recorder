@@ -524,6 +524,17 @@ fn center_dialog_screen_retry<T: ComponentHandle + 'static>(weak: slint::Weak<T>
         return;
     }
     let Some((wx, wy, ww, wh)) = crate::strips::primary_working_area() else {
+        // Transient failure (Linux NSScreen empty, early startup) —
+        // keep retrying like the zero-size path above instead of
+        // abandoning CenterScreen permanently.
+        if attempt < MAX_ATTEMPTS {
+            let weak = weak.clone();
+            slint::Timer::single_shot(RETRY, move || {
+                crate::dialog_shell::guard_dialog_action(|| {
+                    center_dialog_screen_retry(weak, attempt + 1);
+                })
+            });
+        }
         return;
     };
     // The working area is in points on macOS and physical px on Windows;
@@ -1947,8 +1958,18 @@ pub fn run_update_check(ctx: &ShellCtx, show_latest_ver_msg: bool) {
                 // TopMost=false, modeless .Show() — CenterScreen +
                 // taskbar-kept chrome with NO topmost raise.
                 let _ = show_placed(&form, true, DialogChromePick::TaskbarPlain);
-                std::thread::sleep(std::time::Duration::from_millis(1200));
-                let _ = form.hide();
+                // The C# progress form stays up ~1.2 s while the
+                // (stubbed) download runs — a blocking sleep here would
+                // freeze the whole shell tick, so defer the hide like
+                // the UpdateFailForm 4 s path does.
+                let weak = form.as_weak();
+                slint::Timer::single_shot(std::time::Duration::from_millis(1200), move || {
+                    crate::dialog_shell::guard_dialog_action(|| {
+                        if let Some(f) = weak.upgrade() {
+                            let _ = f.hide();
+                        }
+                    });
+                });
             } else {
                 state.persist_settings_now();
             }

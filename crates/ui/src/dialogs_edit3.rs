@@ -1431,7 +1431,21 @@ fn open_color_picker(
     if let Some(set) = &set_dialog_hidden {
         set(true);
     }
-    let picker = ColorPickerForm::new()?;
+    let picker = match ColorPickerForm::new() {
+        Ok(p) => p,
+        Err(e) => {
+            // Construction failed after the parents were hidden —
+            // restore them before propagating (C# never hides first,
+            // so there's no reference ordering to preserve).
+            if let Some(set) = &set_main_hidden {
+                set(false);
+            }
+            if let Some(set) = &set_dialog_hidden {
+                set(false);
+            }
+            return Err(e);
+        }
+    };
     picker.set_chrome_dark(crate::strips::chrome_dark());
     // `SelectorUtils.ShowColorPickerForm` / `EditIfPixelForm.
     // btnCaptureColor_Click` return `RgbColor` (plus X/Y on the IF form)
@@ -1645,7 +1659,18 @@ fn open_region_overlay(
     if let Some(set) = &set_dialog_hidden {
         set(true);
     }
-    let overlay = ImageOverlayForm::new()?;
+    let overlay = match ImageOverlayForm::new() {
+        Ok(o) => o,
+        Err(e) => {
+            if let Some(set) = &set_main_hidden {
+                set(false);
+            }
+            if let Some(set) = &set_dialog_hidden {
+                set(false);
+            }
+            return Err(e);
+        }
+    };
     overlay_set_screen(&overlay, &**host);
     let on_region: Rc<dyn Fn(Rect)> = Rc::new(on_region);
     {
@@ -1689,6 +1714,19 @@ fn open_region_overlay(
                     set_main_hidden.clone(),
                     set_dialog_hidden.clone(),
                 );
+            })
+        });
+    }
+    {
+        // Native window close (traffic-light X / WM_CLOSE / Cmd+W) —
+        // same cancel tail as Escape so the hidden parents restore.
+        let weak = overlay.as_weak();
+        overlay.window().on_close_requested(move || {
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if let Some(f) = weak.upgrade() {
+                    f.invoke_cancelled();
+                }
+                slint::CloseRequestResponse::HideWindow
             })
         });
     }

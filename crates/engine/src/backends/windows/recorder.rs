@@ -211,24 +211,54 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput, event_ms: i64) {
             mouse_data,
         } => match msg {
             WM_MOUSEMOVE => rec.on_mouse_move_at(x, y, event_ms, host, &settings),
-            WM_LBUTTONDOWN => {
-                rec.on_mouse_button_at(x, y, MouseEventCodes::LeftButtonDown, event_ms, host, &settings)
-            }
-            WM_LBUTTONUP => {
-                rec.on_mouse_button_at(x, y, MouseEventCodes::LeftButtonUp, event_ms, host, &settings)
-            }
-            WM_RBUTTONDOWN => {
-                rec.on_mouse_button_at(x, y, MouseEventCodes::RightButtonDown, event_ms, host, &settings)
-            }
-            WM_RBUTTONUP => {
-                rec.on_mouse_button_at(x, y, MouseEventCodes::RightButtonUp, event_ms, host, &settings)
-            }
-            WM_MBUTTONDOWN => {
-                rec.on_mouse_button_at(x, y, MouseEventCodes::MiddleButtonDown, event_ms, host, &settings)
-            }
-            WM_MBUTTONUP => {
-                rec.on_mouse_button_at(x, y, MouseEventCodes::MiddleButtonUp, event_ms, host, &settings)
-            }
+            WM_LBUTTONDOWN => rec.on_mouse_button_at(
+                x,
+                y,
+                MouseEventCodes::LeftButtonDown,
+                event_ms,
+                host,
+                &settings,
+            ),
+            WM_LBUTTONUP => rec.on_mouse_button_at(
+                x,
+                y,
+                MouseEventCodes::LeftButtonUp,
+                event_ms,
+                host,
+                &settings,
+            ),
+            WM_RBUTTONDOWN => rec.on_mouse_button_at(
+                x,
+                y,
+                MouseEventCodes::RightButtonDown,
+                event_ms,
+                host,
+                &settings,
+            ),
+            WM_RBUTTONUP => rec.on_mouse_button_at(
+                x,
+                y,
+                MouseEventCodes::RightButtonUp,
+                event_ms,
+                host,
+                &settings,
+            ),
+            WM_MBUTTONDOWN => rec.on_mouse_button_at(
+                x,
+                y,
+                MouseEventCodes::MiddleButtonDown,
+                event_ms,
+                host,
+                &settings,
+            ),
+            WM_MBUTTONUP => rec.on_mouse_button_at(
+                x,
+                y,
+                MouseEventCodes::MiddleButtonUp,
+                event_ms,
+                host,
+                &settings,
+            ),
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 // Signed high word of mouseData — `(short)(mouseData >> 16)`.
                 // C# records the command even when the delta is zero.
@@ -254,9 +284,14 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput, event_ms: i64) {
             // C# `SysHook_MouseEvent` records EVERY message verbatim —
             // `(MouseEventCodes)mouseEventCode` preserves unknown ids
             // (XBUTTON 523-525, etc.) with WheelDelta = 0.
-            other => {
-                rec.on_mouse_button_at(x, y, MouseEventCodes::Other(other as i32), event_ms, host, &settings)
-            }
+            other => rec.on_mouse_button_at(
+                x,
+                y,
+                MouseEventCodes::Other(other as i32),
+                event_ms,
+                host,
+                &settings,
+            ),
         },
     }
 }

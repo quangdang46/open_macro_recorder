@@ -311,8 +311,12 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             let _ = slint::invoke_from_event_loop(move || {
                 // In-loop variant — the nested `run_event_loop` inside
                 // `show_exception_dialog` would panic on the already
-                // running loop.
-                openrecorder_ui::dialog_shell::show_exception_dialog_in_loop(&text);
+                // running loop. The dialog builder is itself
+                // panic-capable, so this is the last unguarded
+                // event-loop closure — wrap it like every other site.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    openrecorder_ui::dialog_shell::show_exception_dialog_in_loop(&text);
+                }));
             });
         });
     }

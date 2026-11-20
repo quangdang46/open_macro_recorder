@@ -8,7 +8,9 @@ license.workspace = true
 slint = { version = "1.18", default-features = false, features = ["std", "backend-winit", "renderer-skia", "compat-1-2"] }
 enigo = "0.6"
 xcap = "0.8"
-core-graphics = "0.25"
 arboard = "3.7"
 rfd = "0.17"
 anyhow = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.25"

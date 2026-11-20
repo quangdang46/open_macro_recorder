@@ -152,7 +152,10 @@ impl ScheduledMacro {
             day_of_month: day as i32,
             interval_hours,
             interval_minutes,
-            first_run: format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:00"),
+            // .NET `DateTime.ToString("o")` always emits 7 fractional
+            // digits — the picker has minute precision so seconds and
+            // fraction are zero, but the format must round-trip.
+            first_run: format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:00.0000000"),
         }
     }
 }
@@ -539,7 +542,13 @@ impl ScheduledMacros {
 
 /// C# `TaskName(m)` — `Path.GetFileName(m.File) + " - Macro"`.
 pub fn task_name(m: &ScheduledMacro) -> String {
-    let file_name = m.file.rsplit(['/', '\\']).next().unwrap_or(m.file.as_str());
+    // C# `Path.GetFileName` — platform separators only ('/' on
+    // unix, '/'+'\\' on Windows); a backslash is a legal filename
+    // char on unix and must NOT split there.
+    let file_name = std::path::Path::new(m.file.as_str())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(m.file.as_str());
     format!("{file_name} - Macro")
 }
 
@@ -747,8 +756,8 @@ pub fn launchd_plist(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String 
          \x20   <string>/a</string>\n\
          \x20   <string>/c</string>\n\
          \x20 </array>\n\
-         {keys}\n\
-         </dict></plist>\n",
+         \x20 {keys}\n\
+         </dict></plist>",
         label = task_name(m),
         exe = exe,
         file = m.file,
@@ -1064,7 +1073,12 @@ mod tests {
         m.file = "/a/b/my macro.mcr".into();
         assert_eq!(task_name(&m), "my macro.mcr - Macro");
         m.file = "C:\\x\\y.mcr".into();
+        // C# `Path.GetFileName` is platform-aware: on unix a backslash
+        // is a legal filename char, not a separator.
+        #[cfg(windows)]
         assert_eq!(task_name(&m), "y.mcr - Macro");
+        #[cfg(not(windows))]
+        assert_eq!(task_name(&m), "C:\\x\\y.mcr - Macro");
     }
 
     #[test]

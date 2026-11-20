@@ -76,6 +76,31 @@ pub fn register_segoe_ui() -> usize {
     registered
 }
 
+/// Whether a genuine `Microsoft Sans Serif`/`micross` face exists on
+/// disk — checked by filename in the system font dirs (fontique family
+/// queries can't run before registration completes).
+fn real_ms_sans_serif_present() -> bool {
+    const NAMES: &[&str] = &["microsoft sans serif.ttf", "micross.ttf", "microssbd.ttf"];
+    for dir in [
+        "/System/Library/Fonts/Supplemental",
+        "/Library/Fonts",
+        "/System/Library/Fonts",
+    ] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(|n| n.to_ascii_lowercase()) else {
+                continue;
+            };
+            if NAMES.contains(&name.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Register `tahoma*.ttf` faces under the family name "Microsoft Sans
 /// Serif". WinForms dialogs and the command list request MS Sans Serif;
 /// macOS has no such face so Slint was falling back to an unrelated
@@ -83,9 +108,18 @@ pub fn register_segoe_ui() -> usize {
 /// metrics), so presenting Tahoma under the requested family name makes
 /// our rasterization track the reference's. `tahomabd` carries the bold
 /// weight so fontique matches it for bold runs automatically.
+///
+/// Skipped entirely when the REAL `Microsoft Sans Serif` face is
+/// present (macOS ships `MSSansSerif.ttf` under
+/// `/System/Library/Fonts/Supplemental`): registering Tahoma under the
+/// same family name would give fontique two claimants and could
+/// silently re-break the round-24 font fix.
 /// Returns the number of font files registered.
 pub fn register_ms_sans_serif() -> usize {
     use slint::fontique_011::fontique::{self, FontInfoOverride};
+    if real_ms_sans_serif_present() {
+        return 0;
+    }
     let mut registered = 0;
     for dir in candidate_dirs() {
         let Ok(entries) = std::fs::read_dir(&dir) else {

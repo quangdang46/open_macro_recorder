@@ -155,6 +155,7 @@ fn run_xcap_tests(log: &Log) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn run_cursor_poll_test(log: &Log) {
     use core_graphics::event::CGEvent;
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
@@ -193,6 +194,11 @@ fn run_cursor_poll_test(log: &Log) {
             last.y
         ),
     );
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_cursor_poll_test(log: &Log) {
+    push(log, "[cursor] core-graphics is macOS-only — skipped");
 }
 
 fn run_clipboard_test(log: &Log) {
