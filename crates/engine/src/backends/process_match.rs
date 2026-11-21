@@ -40,7 +40,10 @@ pub(crate) fn process_name_matches(
     // the full `GetProcesses()` scan where the empty regex / empty
     // `Ext.Like` pattern matches EVERY process name -> true. `""` and
     // a bare `".exe"` therefore report the process as existing.
-    if names.iter().any(|n| n.eq_ignore_ascii_case(stripped)) {
+    // .NET `GetProcessesByName` uses `OrdinalIgnoreCase` — full
+    // case folding, not ASCII-only (`Café` == `CAFÉ`).
+    let folded = stripped.to_lowercase();
+    if names.iter().any(|n| n.to_lowercase() == folded) {
         return true;
     }
     if treat_as_regex {
@@ -71,7 +74,8 @@ pub(crate) fn process_name_matches_checked(
     treat_as_regex: bool,
 ) -> Option<bool> {
     let stripped = strip_exe_suffix(process_name);
-    if names.iter().any(|n| n.eq_ignore_ascii_case(stripped)) {
+    let folded = stripped.to_lowercase();
+    if names.iter().any(|n| n.to_lowercase() == folded) {
         return Some(true);
     }
     if treat_as_regex {

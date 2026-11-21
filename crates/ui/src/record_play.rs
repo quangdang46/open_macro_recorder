@@ -473,6 +473,16 @@ pub(crate) struct Inner {
     /// already held (by us or another app) fails `RegisterHotKey`, so
     /// duplicate chords resolve first-wins like the original.
     armed_hotkeys: Mutex<Vec<(HotkeyAction, i32, HotkeyModifiers)>>,
+    /// Modal-dialog suspend DEPTH for the main hotkeys — C#
+    /// `UnregisterHotKeys()`/`RegisterHotKeys()` pairs around
+    /// `SettingsForm.ShowDialog` and `OpenSelectedItemForEditing`.
+    /// A counter (not a bool) so NESTED suspends — e.g. an edit dialog
+    /// opened while SettingsForm is up — only re-arm when the LAST
+    /// modal closes. [`Inner::register_main_hotkeys`] refuses while
+    /// depth > 0, so the unconditional re-arms on the
+    /// playback/recording finish paths can't resurrect the chords
+    /// mid-dialog (the C# owner is disabled for the whole `ShowDialog`).
+    main_hotkey_suspend: AtomicU64,
     /// Invoked after every state mutation — the Slint glue hooks this to a
     /// timer/`invoke_from_event_loop` refresh. Replaces `Dispatcher.Post`.
     state_listener: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -635,6 +645,13 @@ impl Inner {
 
     /// `RegisterMainHotkeys` — PLAY / RECORD / STEP PLAYBACK.
     fn register_main_hotkeys(&self) {
+        // A modal suspend (SettingsForm / edit dialog) owns the chord
+        // slots until its LAST `resume_main_hotkeys` — the playback and
+        // recording finish paths call this unconditionally and must not
+        // re-arm early while a `ShowDialog` still holds the owner.
+        if self.main_hotkeys_suspended() {
+            return;
+        }
         let s = self.settings();
         self.register_hotkey(
             s.pause_play_key,
@@ -654,6 +671,47 @@ impl Inner {
             "STEP PLAYBACK",
             HotkeyAction::StepPlayback,
         );
+    }
+
+    /// `UnregisterHotKeys()` for a modal suspend — depth-counted so
+    /// nested dialogs each need their own [`Inner::resume_main_hotkeys`]
+    /// before the mains come back.
+    fn suspend_main_hotkeys(&self) {
+        self.main_hotkey_suspend.fetch_add(1, Ordering::SeqCst);
+        self.clear_armed_hotkeys();
+    }
+
+    /// `RegisterHotKeys()` counterpart — decrements the suspend depth
+    /// and re-arms the mains only when the LAST suspend resolves.
+    /// Returns `true` when a suspend was outstanding (safe no-op on
+    /// paths that never suspended, e.g. insert dialogs).
+    fn resume_main_hotkeys(&self) -> bool {
+        let prev =
+            match self
+                .main_hotkey_suspend
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |depth| {
+                    depth.checked_sub(1)
+                }) {
+                Ok(prev) => prev,
+                Err(_) => return false,
+            };
+        if prev == 1 {
+            self.register_main_hotkeys();
+        }
+        true
+    }
+
+    /// Startup-gate force reset — `MainForm_Load` arms the mains once
+    /// the trial/welcome gate resolves; no live dialog can hold a
+    /// suspend at that point, so any stale depth is dropped.
+    fn reset_main_hotkey_suspend(&self) {
+        self.main_hotkey_suspend.store(0, Ordering::SeqCst);
+        self.register_main_hotkeys();
+    }
+
+    /// `true` while a modal suspend holds the main hotkeys down.
+    fn main_hotkeys_suspended(&self) -> bool {
+        self.main_hotkey_suspend.load(Ordering::SeqCst) > 0
     }
 
     /// `RegisterRecordingHotkeys` — AbortRecKey only; RecordKey stays
@@ -1972,6 +2030,7 @@ impl RecorderApp {
             playback_result_generation: AtomicU64::new(0),
             hotkey_warning: Mutex::new(None),
             armed_hotkeys: Mutex::new(Vec::new()),
+            main_hotkey_suspend: AtomicU64::new(0),
             state_listener: Mutex::new(None),
         });
         *lock(&inner.me) = Arc::downgrade(&inner);
@@ -2089,8 +2148,10 @@ impl RecorderApp {
     }
 
     /// `UnregisterHotKeys()` — drops every registered hotkey. Public for
-    /// the modal suspend the C# performs around `OpenSelectedItemForEditing`
-    /// and `SettingsForm` (`MainForm.cs:1407,1433`).
+    /// the modal suspend the C# performs around
+    /// `OpenSelectedItemForEditing` and `SettingsForm`
+    /// (`MainForm.cs:1407,1433`). Prefer the depth-counted
+    /// [`RecorderApp::suspend_main_hotkeys_pub`] for dialog pairing.
     pub fn unregister_all_hotkeys(&self) {
         self.inner.clear_armed_hotkeys();
     }
@@ -2099,6 +2160,34 @@ impl RecorderApp {
     /// suspend (recording hotkeys re-arm via `finish_recording` like the C#).
     pub fn register_main_hotkeys_pub(&self) {
         self.inner.register_main_hotkeys();
+    }
+
+    /// Depth-counted `UnregisterHotKeys()` for modal dialogs — pair
+    /// with [`RecorderApp::resume_main_hotkeys_pub`] on EVERY close
+    /// path. While the depth is >0 [`Inner::register_main_hotkeys`]
+    /// refuses to re-arm, so playback/recording finish paths stay dead
+    /// like the C# `ShowDialog` window.
+    pub fn suspend_main_hotkeys_pub(&self) {
+        self.inner.suspend_main_hotkeys();
+    }
+
+    /// `RegisterHotKeys()` counterpart — re-arms only when the last
+    /// suspend resolves. Safe on paths that never suspended.
+    pub fn resume_main_hotkeys_pub(&self) -> bool {
+        self.inner.resume_main_hotkeys()
+    }
+
+    /// Force the suspend depth to 0 and arm the mains — the startup
+    /// gate (`release_main_window`) runs before any dialog exists.
+    pub fn reset_main_hotkey_suspend_pub(&self) {
+        self.inner.reset_main_hotkey_suspend();
+    }
+
+    /// `true` while a modal suspend holds the main hotkeys down —
+    /// `sync_settings` consults this to skip the
+    /// unregister/register cycle mid-dialog.
+    pub fn main_hotkeys_suspended_pub(&self) -> bool {
+        self.inner.main_hotkeys_suspended()
     }
 
     /// Arm `AutoCloseAfterPlayback` for the startup autoplay
@@ -2469,6 +2558,40 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         false
+    }
+
+    #[test]
+    fn modal_suspend_depth_counts_and_blocks_rearm() {
+        let (app, host) = test_app();
+        // PLAY hotkey = Ctrl+P (vk 0x50) — armed by `with_host`.
+        let play_vk = Settings::default().pause_play_key;
+        assert!(host.press_registered_hotkey(play_vk));
+
+        // Nested suspends (SettingsForm over an edit dialog) stack —
+        // the mains must stay dead until the LAST resume.
+        app.suspend_main_hotkeys_pub();
+        app.suspend_main_hotkeys_pub();
+        assert!(app.main_hotkeys_suspended_pub());
+        // The unconditional re-arm sites (playback/recording finish,
+        // `register_main_hotkeys_pub`) must not resurrect mid-dialog.
+        app.register_main_hotkeys_pub();
+        assert!(!host.press_registered_hotkey(play_vk));
+
+        assert!(app.resume_main_hotkeys_pub());
+        assert!(app.main_hotkeys_suspended_pub());
+        assert!(!host.press_registered_hotkey(play_vk));
+
+        assert!(app.resume_main_hotkeys_pub());
+        assert!(!app.main_hotkeys_suspended_pub());
+        assert!(host.press_registered_hotkey(play_vk));
+
+        // A stray resume at depth 0 is a no-op — it can't steal a
+        // suspend belonging to a still-open dialog.
+        assert!(!app.resume_main_hotkeys_pub());
+        assert!(!app.main_hotkeys_suspended_pub());
+        app.suspend_main_hotkeys_pub();
+        assert!(app.resume_main_hotkeys_pub());
+        assert!(!app.main_hotkeys_suspended_pub());
     }
 
     #[test]
@@ -3011,9 +3134,12 @@ mod tests {
         // PLAY re-register + RECORD's failed probe.
         assert_eq!(attempts, 2);
         assert!(app.take_hotkey_warning().is_some());
-        // Exactly one live registration holds the chord (first-wins).
+        // Exactly one live registration holds the chord (first-wins):
+        // the mock is level-triggered like a real OS hotkey, so every
+        // press re-fires PLAY's callback — RECORD's failed probe never
+        // armed a second entry (the mock dedupes (vk, mods) anyway).
         assert!(host.press_registered_hotkey(chord_vk));
-        assert!(!host.press_registered_hotkey(chord_vk));
+        assert!(host.press_registered_hotkey(chord_vk));
     }
 
     #[test]

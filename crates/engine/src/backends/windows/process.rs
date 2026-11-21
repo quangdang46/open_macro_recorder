@@ -30,12 +30,13 @@ pub(crate) fn process_names() -> Vec<String> {
     let mut names = Vec::new();
     // SAFETY: snapshot handle is closed on all paths below.
     unsafe {
-        let snap = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            Ok(h) => h,
-            Err(_) => return names,
-        };
+        // C# `Process.GetProcesses()` has no try/catch in
+        // `FindProcessByName` — a snapshot failure propagates as a
+        // command error, not a silent "no processes".
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            .unwrap_or_else(|e| panic!("CreateToolhelp32Snapshot failed: {e:?}"));
         if snap.is_invalid() {
-            return names;
+            panic!("CreateToolhelp32Snapshot returned an invalid handle.");
         }
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,

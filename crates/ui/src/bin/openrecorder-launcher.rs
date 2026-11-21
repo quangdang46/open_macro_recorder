@@ -575,6 +575,17 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     win.set_hidden(false);
                     return;
                 }
+                #[cfg(any(windows, target_os = "macos"))]
+                let have_tray = tray.borrow().as_ref().is_some();
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let have_tray = false;
+                if !have_tray {
+                    // No tray icon to restore from (creation failed or
+                    // no tray backend) — hiding would strand the window.
+                    // Undo the .slint-side `hidden = true`.
+                    win.set_hidden(false);
+                    return;
+                }
                 let _ = win.hide();
                 #[cfg(any(windows, target_os = "macos"))]
                 {
@@ -1757,94 +1768,110 @@ fn edit_dialog_modal(
         form.on_ok(move || {
             guard_ui_action(|| {
                 let Some(form) = weak.upgrade() else { return };
-                let draft = launcher_dialogs::HotkeyDraft::from_form(&form);
                 let runtime = state.borrow().runtime.clone();
-                // Ghost row: `commit_edit` writes the store — a ghost
-                // has no store slot, so commit onto the snapshot like
-                // C#'s `EditedMacroHotkey` field writes + `FormatListItem`.
-                let committed = match ghost_slot {
-                    Some(slot) => {
-                        // `MacroHotkey.KeyCode`/`Modifiers` setters call
-                        // `Hotkey.Reregister` — the runtime ghost drops
-                        // the old OS registration and arms the new one,
-                        // keyed by the ghost ROW id (the snapshot slot's
-                        // `ListViewItem.Tag` identity — updating only the
-                        // snapshot would leave dispatch stale, and chord
-                        // fields can alias between ghost rows).
-                        let mut st = state.borrow_mut();
-                        let res = match st.ghosts.get_mut(slot) {
-                            Some(entry) => draft.commit(entry),
-                            None => Ok(()),
-                        };
-                        if res.is_ok() {
-                            if let Some(entry) = st.ghosts.get(slot) {
-                                runtime.ghost_update(index, entry);
-                            }
-                        }
-                        res
-                    }
-                    None => commit_edit(&runtime, index, &draft),
-                };
-                match committed {
-                    Ok(()) => {
-                        // Clear `dialog_open` BEFORE `hide()`: a panic in
-                        // hide would otherwise latch the owner-modal flag
-                        // and wedge every owner handler.
-                        state.borrow_mut().dialog_open = false;
-                        let _ = form.hide();
-                        runtime.register_all();
-                        // `MacroHotkey.OpenForEditing` OK path calls
-                        // `FormatListItem(item)` unconditionally — the row
-                        // refreshes for edits too, not just `btnNew_Click`.
-                        // Only the New path also does
-                        // `SelectedItems.Clear()` + `val.Selected = true` +
-                        // `FocusedItem = val`.
-                        let mut st = state.borrow_mut();
-                        if is_new {
-                            st.selection.clear();
-                            st.selection.insert(index);
-                            st.anchor = Some(index);
-                        }
-                        if let Some(win) = window_weak.upgrade() {
-                            st.refresh_rows(&win);
-                        }
-                    }
-                    Err(message) => {
-                        // `btnOK_Click` assigns the fields BEFORE the
-                        // preventClosing check cancels the close — the
-                        // invalid values stick on the entry (no re-register;
-                        // hotkeys stay down until the dialog closes). For a
-                        // ghost row the mutation sticks on the snapshot.
-                        match ghost_slot {
-                            Some(slot) => {
-                                // The failed-OK field writes fire the
-                                // same `Hotkey.Reregister` setters —
-                                // rebind the runtime ghost too, not
-                                // just the display snapshot.
-                                let mut st = state.borrow_mut();
-                                if let Some(entry) = st.ghosts.get_mut(slot) {
-                                    draft.apply_unchecked(entry);
+                // A panic in the commit/close tail must not leave
+                // `dialog_open` latched (every owner handler
+                // early-returns and the close veto wedges the window)
+                // nor the hotkeys `unregister_all` dropped — the
+                // recovery below unlatches, re-arms and hides before
+                // the outer guard surfaces the ExceptionForm.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let draft = launcher_dialogs::HotkeyDraft::from_form(&form);
+                    // Ghost row: `commit_edit` writes the store — a ghost
+                    // has no store slot, so commit onto the snapshot like
+                    // C#'s `EditedMacroHotkey` field writes + `FormatListItem`.
+                    let committed = match ghost_slot {
+                        Some(slot) => {
+                            // `MacroHotkey.KeyCode`/`Modifiers` setters call
+                            // `Hotkey.Reregister` — the runtime ghost drops
+                            // the old OS registration and arms the new one,
+                            // keyed by the ghost ROW id (the snapshot slot's
+                            // `ListViewItem.Tag` identity — updating only the
+                            // snapshot would leave dispatch stale, and chord
+                            // fields can alias between ghost rows).
+                            let mut st = state.borrow_mut();
+                            let res = match st.ghosts.get_mut(slot) {
+                                Some(entry) => draft.commit(entry),
+                                None => Ok(()),
+                            };
+                            if res.is_ok() {
+                                if let Some(entry) = st.ghosts.get(slot) {
                                     runtime.ghost_update(index, entry);
                                 }
                             }
-                            None => {
-                                let mut mutated =
-                                    runtime.entries().get(index).cloned().unwrap_or_default();
-                                draft.apply_unchecked(&mut mutated);
-                                runtime.store_entry(index, mutated);
+                            res
+                        }
+                        None => commit_edit(&runtime, index, &draft),
+                    };
+                    match committed {
+                        Ok(()) => {
+                            // Clear `dialog_open` BEFORE `hide()`: a panic in
+                            // hide would otherwise latch the owner-modal flag
+                            // and wedge every owner handler.
+                            state.borrow_mut().dialog_open = false;
+                            let _ = form.hide();
+                            runtime.register_all();
+                            // `MacroHotkey.OpenForEditing` OK path calls
+                            // `FormatListItem(item)` unconditionally — the row
+                            // refreshes for edits too, not just `btnNew_Click`.
+                            // Only the New path also does
+                            // `SelectedItems.Clear()` + `val.Selected = true` +
+                            // `FocusedItem = val`.
+                            let mut st = state.borrow_mut();
+                            if is_new {
+                                st.selection.clear();
+                                st.selection.insert(index);
+                                st.anchor = Some(index);
+                            }
+                            if let Some(win) = window_weak.upgrade() {
+                                st.refresh_rows(&win);
                             }
                         }
-                        // `MessageBox.Show("Please enter a valid path.")` —
-                        // the single-arg overload: empty caption, no icon,
-                        // OK only. rfd has no icon-less level, so Warning is
-                        // the closest available (internal notes.md).
-                        openrecorder_ui::dialog_shell::message_dialog()
-                            .set_title("")
-                            .set_description(message)
-                            .set_level(rfd::MessageLevel::Warning)
-                            .show();
-                        form.invoke_focus_path();
+                        Err(message) => {
+                            // `btnOK_Click` assigns the fields BEFORE the
+                            // preventClosing check cancels the close — the
+                            // invalid values stick on the entry (no re-register;
+                            // hotkeys stay down until the dialog closes). For a
+                            // ghost row the mutation sticks on the snapshot.
+                            match ghost_slot {
+                                Some(slot) => {
+                                    // The failed-OK field writes fire the
+                                    // same `Hotkey.Reregister` setters —
+                                    // rebind the runtime ghost too, not
+                                    // just the display snapshot.
+                                    let mut st = state.borrow_mut();
+                                    if let Some(entry) = st.ghosts.get_mut(slot) {
+                                        draft.apply_unchecked(entry);
+                                        runtime.ghost_update(index, entry);
+                                    }
+                                }
+                                None => {
+                                    let mut mutated =
+                                        runtime.entries().get(index).cloned().unwrap_or_default();
+                                    draft.apply_unchecked(&mut mutated);
+                                    runtime.store_entry(index, mutated);
+                                }
+                            }
+                            // `MessageBox.Show("Please enter a valid path.")` —
+                            // the single-arg overload: empty caption, no icon,
+                            // OK only. rfd has no icon-less level, so Warning is
+                            // the closest available (internal notes.md).
+                            openrecorder_ui::dialog_shell::message_dialog()
+                                .set_title("")
+                                .set_description(message)
+                                .set_level(rfd::MessageLevel::Warning)
+                                .show();
+                            form.invoke_focus_path();
+                        }
                     }
+                }));
+                if let Err(payload) = result {
+                    state.borrow_mut().dialog_open = false;
+                    runtime.register_all();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = form.hide();
+                    }));
+                    std::panic::resume_unwind(payload);
                 }
             });
         });
@@ -1979,13 +2006,24 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
         form.on_ok(move || {
             guard_ui_action(|| {
                 let Some(form) = weak.upgrade() else { return };
-                let draft = settings_draft_from_form(&form);
-                let runtime = state.borrow().runtime.clone();
-                if let Err(e) = commit_settings(&runtime, &draft) {
-                    eprintln!("openrecorder-launcher: cannot save settings: {e}");
+                // Same latch guard as the edit dialog: a panic in
+                // `commit_settings` must not leave `dialog_open` set.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let draft = settings_draft_from_form(&form);
+                    let runtime = state.borrow().runtime.clone();
+                    if let Err(e) = commit_settings(&runtime, &draft) {
+                        eprintln!("openrecorder-launcher: cannot save settings: {e}");
+                    }
+                    state.borrow_mut().dialog_open = false;
+                    let _ = form.hide();
+                }));
+                if let Err(payload) = result {
+                    state.borrow_mut().dialog_open = false;
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = form.hide();
+                    }));
+                    std::panic::resume_unwind(payload);
                 }
-                state.borrow_mut().dialog_open = false;
-                let _ = form.hide();
             });
         });
     }

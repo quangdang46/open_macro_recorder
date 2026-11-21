@@ -421,6 +421,24 @@ pub fn play_payload_source(payload: &str, source: PayloadSource) -> i32 {
     play_payload_with(payload, source, eng::backends::create_host())
 }
 
+/// Parse-only preflight mirroring [`play_payload_with`]'s source-dependent
+/// parse — `openrecorder-run` calls this BEFORE requesting macOS
+/// permissions so a malformed `.mcr`/`.mcrpack` argument fails without
+/// firing one-shot TCC prompts it can never revoke. `CompiledExe`'s
+/// tolerant parse cannot fail, so it always returns `Ok`.
+pub fn payload_parses(payload: &str, source: PayloadSource) -> Result<(), String> {
+    let macro_text = match source {
+        PayloadSource::RawMcr => payload.to_string(),
+        _ => eng::extract_compiled_exe_trailer(payload).0,
+    };
+    match source {
+        PayloadSource::CompiledExe => Ok(()),
+        PayloadSource::RawMcrPack | PayloadSource::RawMcr => eng::mcr::parse_commands(&macro_text)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+    }
+}
+
 fn play_payload_with(
     payload: &str,
     source: PayloadSource,

@@ -588,6 +588,60 @@ export component MainWindow inherits Window {
     // Ctrl/Alt/Shift/Meta modifier flags.
     callback chord-action(string, bool, bool, bool, bool) -> string;
 
+    // ---- ToolStripManager: exactly ONE open dropdown at a time -------
+    // WinForms ToolStripManager keeps a single open ToolStripDropDown:
+    // opening a MenuStrip dropdown closes any caret/palette/overflow
+    // popup, and opening one of those closes the MenuStrip dropdown.
+    // `changed` handlers cover every open path — mouse clicks inside
+    // the child components AND keyboard opens driven by Rust `menu_nav`
+    // / `popup_nav` property writes.
+    changed menu-open-index => {
+        if (root.menu-open-index >= 0) {
+            root.open-menu = -1;
+            root.caret-hl = -1;
+            root.palette-open-index = -1;
+            root.palette-hl = -1;
+            root.palette-popup-from-overflow = false;
+            root.palette-overflow-open = false;
+            root.overflow-hl = -1;
+        }
+    }
+    changed open-menu => {
+        if (root.open-menu >= 0) {
+            root.close-menu-strip-popup();
+        }
+    }
+    changed palette-open-index => {
+        if (root.palette-open-index >= 0) {
+            root.close-menu-strip-popup();
+        }
+    }
+    changed palette-overflow-open => {
+        if (root.palette-overflow-open) {
+            root.close-menu-strip-popup();
+        }
+    }
+
+    // Hiding a toolbar closes its open popups — C# `toolStrip*.Visible
+    // = false` closes any dropdown that strip owns (PalettePopup /
+    // PaletteOverflowPopup for the insert rail, caret DropDownMenus
+    // for the standard toolbar).
+    changed insert-toolbar-visible => {
+        if (!root.insert-toolbar-visible) {
+            root.palette-open-index = -1;
+            root.palette-hl = -1;
+            root.palette-popup-from-overflow = false;
+            root.palette-overflow-open = false;
+            root.overflow-hl = -1;
+        }
+    }
+    changed standard-toolbar-visible => {
+        if (!root.standard-toolbar-visible) {
+            root.open-menu = -1;
+            root.caret-hl = -1;
+        }
+    }
+
     // ProcessCmdKey suppression for the designer `.ShortcutKeys` below:
     // dead while any menu/dropdown owns the keyboard (`menu-owns-keys`).
     public function menu-shortcut(key: string) {
@@ -940,6 +994,11 @@ export component MainWindow inherits Window {
                     caption-dblclick := TouchArea {
                         width: 100%;
                         height: 100%;
+                        clicked => {
+                            // The caption is outside the MenuStrip —
+                            // any press there ends keyboard menu mode.
+                            root.reset-menu-mode();
+                        }
                         double-clicked => { root.caption-double-click(); }
                         // WindowMoveArea's own drag threshold never fires
                         // under winit on macOS; hand the drag to AppKit on
@@ -976,19 +1035,28 @@ export component MainWindow inherits Window {
                         height: parent.height;
                         kind: 0;
                         dark: root.dark-chrome;
-                        clicked => { root.caption-minimize(); }
+                        clicked => {
+                            root.caption-minimize();
+                            root.reset-menu-mode();
+                        }
                     }
                     CaptionButton {
                         height: parent.height;
                         kind: root.window-maximized ? 2 : 1;
                         dark: root.dark-chrome;
-                        clicked => { root.caption-maximize-toggle(); }
+                        clicked => {
+                            root.caption-maximize-toggle();
+                            root.reset-menu-mode();
+                        }
                     }
                     CaptionButton {
                         height: parent.height;
                         kind: 3;
                         dark: root.dark-chrome;
-                        clicked => { root.caption-close(); }
+                        clicked => {
+                            root.caption-close();
+                            root.reset-menu-mode();
+                        }
                     }
                 }
             }
@@ -1082,7 +1150,12 @@ export component MainWindow inherits Window {
                     rec-touch := TouchArea {
                         width: 100%;
                         height: 100%;
-                        clicked => { root.toolbar-action("record"); }
+                        clicked => {
+                            root.toolbar-action("record");
+                            // ToolStripManager: any click outside the
+                            // MenuStrip ends keyboard menu mode.
+                            root.reset-menu-mode();
+                        }
                     }
                 }
                 // recordSpecialToolStripDropDownButton: 18x36 arrow-only
@@ -1172,7 +1245,12 @@ export component MainWindow inherits Window {
                         width: 100%;
                         height: 100%;
                         enabled: root.has-commands;
-                        clicked => { root.toolbar-action("play"); }
+                        clicked => {
+                            root.toolbar-action("play");
+                            // ToolStripManager: any click outside the
+                            // MenuStrip ends keyboard menu mode.
+                            root.reset-menu-mode();
+                        }
                     }
                 }
                 // playPartialToolStripDropDownButton2: 18x36 arrow-only item.
@@ -1255,7 +1333,12 @@ export component MainWindow inherits Window {
                     settings-touch := TouchArea {
                         width: 100%;
                         height: 100%;
-                        clicked => { root.toolbar-action("settings"); }
+                        clicked => {
+                            root.toolbar-action("settings");
+                            // ToolStripManager: any click outside the
+                            // MenuStrip ends keyboard menu mode.
+                            root.reset-menu-mode();
+                        }
                     }
                 }
 
@@ -1540,11 +1623,13 @@ export component MainWindow inherits Window {
             // Clamp like PalettePopup's popup-y: the "»" button sits at the
             // rail bottom, so an unclamped dropdown would run off the window
             // bottom — pull it up so its bottom edge stays inside `body`.
-            rail-y: min(
+            // `max(0px, …)` mirrors popup-y's lower clamp for very short
+            // windows (min() alone can go negative).
+            rail-y: max(0px, min(
                 56px
                     + (root.standard-toolbar-visible ? 34px : 0px)
                     + palette.overflow-y,
-                body.height - root.palette-overflow-height - 4px);
+                body.height - root.palette-overflow-height - 4px));
             highlight <=> root.overflow-hl;
             insert-command(cmd) => { root.insert-command(cmd); }
             // An overflowed submenu opens the SAME PalettePopup a visible
@@ -1669,6 +1754,16 @@ export component MainWindow inherits Window {
         KeyBinding { keys: @keys(Control + Shift + F5); activated => { root.menu-shortcut("actions.play.x-times"); } }
         KeyBinding { keys: @keys(Control + F5); activated => { root.menu-shortcut("actions.play.selection"); } }
         KeyBinding { keys: @keys(Shift + F5); activated => { root.menu-shortcut("actions.play.from-cursor"); } }
+    }
+
+    /// MenuStrip-dropdown counterpart of the caret/palette/overflow
+    /// open paths (which already call `reset-menu-mode`): close the
+    /// dropdown AND leave keyboard menu mode — ToolStripManager allows
+    /// only one open dropdown, so a palette/caret/overflow open must
+    /// dismiss the MenuStrip popup too.
+    function close-menu-strip-popup() {
+        root.menu-open-index = -1;
+        root.reset-menu-mode();
     }
 
     /// Any pointer-driven popup open/close or context-menu open ends

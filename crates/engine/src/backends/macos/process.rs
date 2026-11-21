@@ -116,8 +116,10 @@ pub(crate) fn process_names() -> Vec<String> {
                 0,
             )
         };
+        // C# `Process.GetProcesses()` throws on sysctl failure — the
+        // command-error path, not a silent "no processes".
         if rc != 0 || qsize == 0 {
-            return Vec::new();
+            panic!("sysctl KERN_PROC_ALL size query failed (rc={rc})");
         }
         // Round up to a whole record so the fetch has room (sysctl
         // truncates rather than failing when the buffer is short — a
@@ -148,7 +150,7 @@ pub(crate) fn process_names() -> Vec<String> {
         }
     }
     if buf.is_empty() {
-        return Vec::new();
+        panic!("sysctl KERN_PROC_ALL fetch failed after retries");
     }
 
     let mut names = Vec::new();

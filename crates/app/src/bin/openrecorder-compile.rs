@@ -214,7 +214,10 @@ fn run() -> Result<()> {
     let requested = args.output.clone().expect("checked in parse_args");
     // `saveFileDialog1.DefaultExt = "exe"` — the UI path appends `.exe`
     // to an extension-less name; the CLI matches it.
-    let output = if requested.extension().is_none() {
+    // `Path::extension` returns `Some("")` for a trailing-dot name
+    // ("foo.") — WinForms `DefaultExt` appends whenever no real
+    // extension is present, so treat empty as missing.
+    let output = if requested.extension().map_or(true, |e| e.is_empty()) {
         let mut name = requested
             .file_name()
             .unwrap_or_else(|| std::ffi::OsStr::new(""))

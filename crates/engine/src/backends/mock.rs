@@ -4,7 +4,7 @@
 //! differential test harness (`eng-tests`).
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -36,6 +36,12 @@ type MockHotkeyCallback = Box<dyn FnMut() + Send>;
 /// behind `Mutex`/atomics so `&self` trait methods can record and update —
 /// `PlatformHost` requires `Send + Sync` (shared via `Arc` between the
 /// playback worker and the mouse-poll thread).
+///
+/// `tick_count` is FROZEN at `tick_ms` (default 0): tests driving timed
+/// waits — WAIT FOR / WAIT FOR PROCESS loops poll `tick_count()` — must
+/// move the clock themselves, either by assigning `tick_ms` (needs
+/// `&mut`/ownership) or [`advance_tick_ms`](Self::advance_tick_ms) (works
+/// through a shared `Arc<MockHost>`).
 pub struct MockHost {
     calls: Mutex<Vec<RecordedCall>>,
     started: Instant,
@@ -58,6 +64,10 @@ pub struct MockHost {
     pub wait_cursor: bool,
     pub buttons_swapped: bool,
     pub tick_ms: i64,
+    /// Accumulated by [`advance_tick_ms`](Self::advance_tick_ms) and added
+    /// to `tick_ms` in `tick_count` — the `&self` way to move the frozen
+    /// clock through a shared `Arc<MockHost>`.
+    tick_offset: AtomicI64,
     pub block_input_result: bool,
     last_injected_ms: AtomicI64,
     pub hotkey_registration_ok: bool,
@@ -71,6 +81,10 @@ pub struct MockHost {
 
     // Callbacks handed to us, kept so tests can fire them.
     hotkeys: Mutex<Vec<(i32, HotkeyModifiers, MockHotkeyCallback)>>,
+    /// Bumped by `unregister_hotkey(s)` so `press_registered_hotkey` can
+    /// tell "the callback unregistered itself mid-press" (drop the entry)
+    /// from "the press changed nothing" (reinsert — level-triggered).
+    hotkey_epoch: AtomicU64,
     input_watches: Mutex<Vec<Box<dyn FnMut() + Send>>>,
 }
 
@@ -100,6 +114,7 @@ impl MockHost {
             wait_cursor: false,
             buttons_swapped: false,
             tick_ms: 0,
+            tick_offset: AtomicI64::new(0),
             block_input_result: false,
             last_injected_ms: AtomicI64::new(0),
             hotkey_registration_ok: false,
@@ -109,6 +124,7 @@ impl MockHost {
             prompt_string_result: String::new(),
             prompt_int_result: None,
             hotkeys: Mutex::new(Vec::new()),
+            hotkey_epoch: AtomicU64::new(0),
             input_watches: Mutex::new(Vec::new()),
         }
     }
@@ -150,19 +166,50 @@ impl MockHost {
         self.is_stopped.store(stopped, Ordering::SeqCst);
     }
 
+    /// Advance the fake tick clock by `delta` ms — the `&self` counterpart
+    /// of assigning `tick_ms`, for tests driving timed waits
+    /// (WAIT FOR / WAIT FOR PROCESS loops read `tick_count()`) through a
+    /// shared `Arc<MockHost>`. `tick_ms` itself is unchanged; the offset
+    /// accumulates on top of it.
+    pub fn advance_tick_ms(&self, delta: i64) {
+        self.tick_offset.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    /// Set the tick count `last_injected_input_ms` reports — drives the
+    /// playback pause-on-mouse poller's `INJECTED_MOVE_GRACE_MS` branch
+    /// (cursor moves within 100ms of "injected" input are ignored).
+    pub fn set_last_injected_input_ms(&self, ms: i64) {
+        self.last_injected_ms.store(ms, Ordering::SeqCst);
+    }
+
     /// Fire the `on_press` callback of the most recent successful
     /// `try_register_hotkey` for `vk`, if any. Returns whether one ran.
+    ///
+    /// Hotkeys are LEVEL-TRIGGERED like the OS backends: the registration
+    /// survives the press, so a second press of the same chord fires the
+    /// callback again (previously the entry was consumed one-shot). The
+    /// entry is dropped only when the callback itself unregisters during
+    /// dispatch (the `hotkey_epoch` bump), e.g. an abort chord whose
+    /// callback stops playback and unregisters.
     pub fn press_registered_hotkey(&self, vk: i32) -> bool {
-        let mut hotkeys = self.hotkeys.lock().unwrap();
-        if let Some(pos) = hotkeys.iter().rposition(|(k, _, _)| *k == vk) {
-            let (_, _, cb) = hotkeys.remove(pos);
-            drop(hotkeys);
-            let mut cb = cb;
-            cb();
-            true
-        } else {
-            false
+        let epoch = self.hotkey_epoch.load(Ordering::SeqCst);
+        let (pos, mods, mut cb) = {
+            let mut hotkeys = self.hotkeys.lock().unwrap();
+            match hotkeys.iter().rposition(|(k, _, _)| *k == vk) {
+                Some(pos) => {
+                    let (_, m, c) = hotkeys.remove(pos);
+                    (pos, m, c)
+                }
+                None => return false,
+            }
+        };
+        cb();
+        if self.hotkey_epoch.load(Ordering::SeqCst) == epoch {
+            let mut hotkeys = self.hotkeys.lock().unwrap();
+            let ins = pos.min(hotkeys.len());
+            hotkeys.insert(ins, (vk, mods, cb));
         }
+        true
     }
 
     /// Fire the callback passed to `watch_any_input`, simulating user input.
@@ -231,6 +278,7 @@ impl PlatformHost for MockHost {
 
     fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
         self.record("unregister_hotkey", format!("(vk={vk}, mods={mods:?})"));
+        self.hotkey_epoch.fetch_add(1, Ordering::SeqCst);
         self.hotkeys
             .lock()
             .unwrap()
@@ -239,6 +287,7 @@ impl PlatformHost for MockHost {
 
     fn unregister_hotkeys(&self) {
         self.record("unregister_hotkeys", "()".into());
+        self.hotkey_epoch.fetch_add(1, Ordering::SeqCst);
         self.hotkeys.lock().unwrap().clear();
     }
 
@@ -395,6 +444,7 @@ impl PlatformHost for MockHost {
     fn tick_count(&self) -> i64 {
         self.record("tick_count", "()".into());
         self.tick_ms
+            .wrapping_add(self.tick_offset.load(Ordering::Relaxed))
     }
 
     fn time_begin_period(&self, ms: u32) {
@@ -568,7 +618,11 @@ mod tests {
         assert!(!fired.load(Ordering::SeqCst));
         assert!(host.press_registered_hotkey(0x41));
         assert!(fired.load(Ordering::SeqCst));
-        // Callback is one-shot: pressing again finds nothing.
+        // Level-triggered like the OS backends: the registration
+        // survives the press, so a second press fires again.
+        assert!(host.press_registered_hotkey(0x41));
+        // Unregistering removes it for good.
+        host.unregister_hotkey(0x41, HotkeyModifiers::default());
         assert!(!host.press_registered_hotkey(0x41));
     }
 

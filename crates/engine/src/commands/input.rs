@@ -579,6 +579,12 @@ impl MacroCommand for MouseCommand {
                 if n == i32::MIN {
                     x = x.wrapping_add(i32::MIN);
                     y = y.wrapping_add(i32::MIN);
+                } else if n >= (1i32 << 30) {
+                    // C# `r.Next(n * 2)`: for n >= 2^30 the unchecked
+                    // `n*2` wraps negative -> `ArgumentOutOfRangeException`
+                    // -> command error. (`n < 0` already panics on the
+                    // inverted `random_range` below, matching `Next`.)
+                    panic!("RandomizeCoordinatesBy value is out of range.");
                 } else {
                     let mut rng = rand::rng();
                     x = x.wrapping_add(rng.random_range(-n..n));
@@ -1140,7 +1146,7 @@ pub struct IncrementClipboardCommand {
 
 impl MacroCommand for IncrementClipboardCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        // Shared port parses i64 (C# `int.TryParse`); `Value` stays i32 like
+        // Shared port parses i32-range-checked (C# `int.TryParse`); `Value` stays i32 like
         // the original `int.Parse` on load.
         increment_clipboard(self.value, ctx.host);
         None

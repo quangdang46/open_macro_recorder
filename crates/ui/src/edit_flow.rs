@@ -704,6 +704,15 @@ pub struct AppState {
     /// C# owner window is hidden and its hotkeys unregistered, so menu
     /// edits are unreachable; this guards the programmatic path too.
     transport_live: bool,
+    /// Live modal-dialog count — C# `ShowDialog(owner)` disables the
+    /// owner for the dialog's whole lifetime, so while ANY modal sheet
+    /// (Settings, Schedule, About, Register, HotkeyBind, bulk-timeouts,
+    /// prompts, …) is up NO menu/toolbar/list action may run. The
+    /// Slint dialogs are modeless; the shell increments on show and
+    /// decrements on every close path, and
+    /// [`AppState::pending_dialog_blocks`] folds this into the single
+    /// dispatch guard alongside `pending_dialog`.
+    modal_dialogs_open: u32,
 }
 
 impl Default for AppState {
@@ -769,6 +778,7 @@ impl AppState {
             type_buf: String::new(),
             type_at: std::time::Instant::now() - std::time::Duration::from_secs(60),
             transport_live: false,
+            modal_dialogs_open: 0,
         }
     }
 
@@ -1521,7 +1531,20 @@ impl AppState {
         {
             let _ = self.cancel_dialog();
         }
-        self.pending_dialog.is_some()
+        self.pending_dialog.is_some() || self.modal_dialogs_open > 0
+    }
+
+    /// A modal dialog became visible — C# `ShowDialog(owner)` disables
+    /// the owner until it closes. Paired with
+    /// [`AppState::modal_dialog_closed`] on EVERY close path.
+    pub fn modal_dialog_opened(&mut self) {
+        self.modal_dialogs_open += 1;
+    }
+
+    /// Modal-dialog close — saturating so a stray extra close can't
+    /// underflow into a phantom "open" count.
+    pub fn modal_dialog_closed(&mut self) {
+        self.modal_dialogs_open = self.modal_dialogs_open.saturating_sub(1);
     }
 
     /// Dialog OK — InsertCommand logs undo + selects; EditCommandAt marks
@@ -1789,7 +1812,7 @@ impl AppState {
         if self.pending_dialog_blocks() || self.transport_live {
             return MenuOutcome::Unhandled;
         }
-        if self.selection.is_empty() {
+        if self.selection.is_empty() || delta == 0 {
             return MenuOutcome::Handled;
         }
         let sel = self.selection.clone();
@@ -2209,7 +2232,13 @@ impl AppState {
         }
         let text = match mcr::read_text_csharp(&resolved) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // `File.Exists("file.txt/x.mcr")` is false in C# → silent
+            // no-op; `ENOTDIR`/`EISDIR` map to the same outcome.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.kind() == std::io::ErrorKind::NotADirectory
+                    || e.kind() == std::io::ErrorKind::IsADirectory =>
+            {
                 return FileOutcome::NotFound;
             }
             Err(e) => {
@@ -2883,7 +2912,13 @@ impl AppState {
         if self.pending_dialog_blocks() {
             return MenuOutcome::Unhandled;
         }
-        if self.transport_live {
+        // `tools.schedule` is exempt: C# `MainForm_Shown` invokes
+        // `shedulerToolStripMenuItem_Click` PROGRAMMATICALLY, which the
+        // owner-disabled state can't gate — `/sched` must still open
+        // (or show the WasChanged error) while autoplay transport runs.
+        // No real menu path can reach it during transport anyway (the
+        // window is hidden), so the exemption can't be abused.
+        if self.transport_live && action != "tools.schedule" {
             // C# `Replay()`/`Record()` Hide()+disable the owner for the
             // WHOLE transport, so no menu/context-menu action is
             // reachable — not just undo/redo. The Slint window hides a
@@ -3156,6 +3191,33 @@ mod tests {
     }
 
     // ---------- dispatch coverage ----------
+
+    #[test]
+    fn modal_dialog_blocks_dispatch_until_last_close() {
+        let mut state = AppState::new();
+        assert!(!state.pending_dialog_blocks());
+        // C# `ShowDialog(owner)` disables the owner — a MiscDialog that
+        // never sets `pending_dialog` must still refuse dispatch, and
+        // NESTED modals only unblock when the LAST one closes.
+        state.modal_dialog_opened();
+        state.modal_dialog_opened();
+        assert!(state.pending_dialog_blocks());
+        assert!(matches!(
+            state.menu_action("file.new"),
+            MenuOutcome::Unhandled
+        ));
+        assert!(matches!(
+            state.toolbar_action("play"),
+            MenuOutcome::Unhandled
+        ));
+        state.modal_dialog_closed();
+        assert!(state.pending_dialog_blocks());
+        state.modal_dialog_closed();
+        assert!(!state.pending_dialog_blocks());
+        // Saturating close — a stray extra close can't underflow.
+        state.modal_dialog_closed();
+        assert!(!state.pending_dialog_blocks());
+    }
 
     #[test]
     fn every_menu_id_dispatches_without_unhandled_for_known_ids() {

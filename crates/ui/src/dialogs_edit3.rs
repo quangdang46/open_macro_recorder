@@ -926,7 +926,9 @@ impl ImageRegionFields {
             p[2].parse().ok()?,
             p[3].parse().ok()?,
         );
-        Some(Rect::new(l, t, l + w, t + h))
+        // C# `new Rectangle(l, t, l + w, t + h)` — unchecked int math;
+        // `wrapping_add` keeps hostile `L;T;W;H` text from panicking.
+        Some(Rect::new(l, t, l.wrapping_add(w), t.wrapping_add(h)))
     }
 
     /// `L;T;W;H` serialization for `to_line`-style fields.

@@ -1157,18 +1157,17 @@ pub fn modifiers_display(modifier: i32) -> String {
 }
 
 /// Build the `HotkeyBindRow` model: file verbatim, hotkey =
-/// [`key_name`] (`"None"` when vk <= 0 like `Hotkey.Empty`), modifiers =
-/// [`modifiers_display`].
+/// [`key_name`] (vk clamped to 0 → `"x00"` like the reference's
+/// `KeyName(0)`+`Substring(1)` quirk), modifiers = [`modifiers_display`].
 pub fn hotkey_bind_rows(entries: &[HotkeyBindEntry]) -> Vec<HotkeyBindRow> {
     entries
         .iter()
         .map(|e| HotkeyBindRow {
             file: e.file.as_str().into(),
-            hotkey: if e.vk <= 0 {
-                "None".into()
-            } else {
-                key_name(e.vk).into()
-            },
+            // Reference `MakeItem` renders `ModsString + KeyName` verbatim —
+            // an unbound row (vk 0) shows `"x00"` via the `Substring(1)`
+            // quirk, not a friendly "None".
+            hotkey: key_name(e.vk.max(0)).into(),
             modifiers: modifiers_display(e.modifier).into(),
         })
         .collect()
@@ -1614,7 +1613,9 @@ mod tests {
         assert_eq!(rows[0].file.as_str(), "/a/b.mcr");
         assert_eq!(rows[0].hotkey.as_str(), "X");
         assert_eq!(rows[0].modifiers.as_str(), "Ctrl+Alt");
-        assert_eq!(rows[1].hotkey.as_str(), "None");
+        // Reference `KeyName(0)` + `Substring(1)` renders "x00" for an
+        // unbound row, not a friendly name.
+        assert_eq!(rows[1].hotkey.as_str(), "x00");
         assert_eq!(rows[1].modifiers.as_str(), "None");
         assert_eq!(modifiers_display(MOD_SHIFT | MOD_WIN), "Shift+Windows");
     }

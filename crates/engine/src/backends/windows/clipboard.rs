@@ -99,21 +99,22 @@ pub fn clipboard_get_text() -> Option<String> {
 }
 
 /// `ClipboardHelper.SetClipboardValue`'s contention gate — poll
-/// `GetOpenClipboardWindow()` and bail after ~1 s (20 × 50 ms) like the
-/// C# `while … Thread.Sleep(50); num > 20 → return`. Without it a
-/// clipboard held >100 ms makes the set silently fail and TYPE TEXT
-/// pastes stale/empty content.
-fn wait_for_clipboard_free() {
+/// `GetOpenClipboardWindow()` and give up after ~1 s (20 × 50 ms)
+/// like the C# `while … Thread.Sleep(50); num > 20 → return` — which
+/// returns WITHOUT writing. Returns `false` when the clipboard stayed
+/// contended so the caller skips the write entirely.
+fn wait_for_clipboard_free() -> bool {
     for _ in 0..20 {
         // SAFETY: plain user32 query, no state. Error → treat as free.
         let free = unsafe { GetOpenClipboardWindow() }
             .map(|h| h.0.is_null())
             .unwrap_or(true);
         if free {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    false
 }
 
 /// `ClipboardSet` — EmptyClipboard once, then SetClipboardData for both
@@ -121,7 +122,12 @@ fn wait_for_clipboard_free() {
 /// terminated ANSI/CP_ACP bytes) — the two formats .NET's
 /// `Clipboard.SetDataObject(string)` publishes.
 pub fn clipboard_set_text(text: &str) {
-    wait_for_clipboard_free();
+    // C# `SetClipboardValue` returns without writing when the
+    // clipboard stays contended past the ~1 s poll — under sustained
+    // contention the original leaves the clipboard untouched.
+    if !wait_for_clipboard_free() {
+        return;
+    }
     if !open_clipboard() {
         return;
     }
@@ -142,9 +148,11 @@ pub fn clipboard_set_text(text: &str) {
         if !ptr.is_null() {
             std::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, ptr as *mut u8, bytes);
             let _ = GlobalUnlock(hmem);
-            // SetClipboardData takes ownership of the handle on success;
-            // it wants Option<HANDLE>.
-            let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0)));
+            // SetClipboardData takes ownership of the handle on success
+            // only — free it ourselves on failure or it leaks.
+            if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_err() {
+                let _ = GlobalFree(Some(hmem));
+            }
         } else {
             let _ = GlobalUnlock(hmem);
             let _ = GlobalFree(Some(hmem));
@@ -159,7 +167,9 @@ pub fn clipboard_set_text(text: &str) {
                 if !ptr.is_null() {
                     std::ptr::copy_nonoverlapping(ansi.as_ptr(), ptr as *mut u8, bytes);
                     let _ = GlobalUnlock(hmem_ansi);
-                    let _ = SetClipboardData(CF_TEXT, Some(HANDLE(hmem_ansi.0)));
+                    if SetClipboardData(CF_TEXT, Some(HANDLE(hmem_ansi.0))).is_err() {
+                        let _ = GlobalFree(Some(hmem_ansi));
+                    }
                 } else {
                     let _ = GlobalUnlock(hmem_ansi);
                     let _ = GlobalFree(Some(hmem_ansi));
@@ -247,7 +257,9 @@ pub fn clipboard_restore_formats(snapshot: ClipboardSnapshot) {
                     let _ = GlobalUnlock(hmem);
                 }
             }
-            let _ = SetClipboardData(format, Some(HANDLE(hmem.0)));
+            if SetClipboardData(format, Some(HANDLE(hmem.0))).is_err() {
+                let _ = GlobalFree(Some(hmem));
+            }
         }
     }
     close_clipboard();

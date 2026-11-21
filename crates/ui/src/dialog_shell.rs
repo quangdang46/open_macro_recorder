@@ -104,12 +104,14 @@ pub struct ShellCtx {
     /// strictly AFTER the trial gate resolves. Set by `run_ui`,
     /// consumed once by [`launch_pending_autoplay`].
     pub pending_autoplay: Rc<Cell<bool>>,
-    /// `UnregisterHotKeys()` suspend tracking for modal dialogs —
-    /// `true` while the main hotkeys are dropped for an edit form or
-    /// `SettingsForm`. Panic recovery consults this instead of
-    /// `pending_dialog_is_edit`, which can't see MiscDialogs (Settings
-    /// never sets `pending_dialog`).
-    hotkeys_suspended: Rc<Cell<bool>>,
+    // `UnregisterHotKeys()` suspend tracking lives in `RecorderApp`
+    // (`Inner::main_hotkey_suspend`) — a depth counter so nested modal
+    // suspends only re-arm when the LAST dialog closes, and so the
+    // unconditional re-arms on the playback/recording finish paths
+    // can't fire mid-dialog. Panic recovery consults it via
+    // `RecorderApp::main_hotkeys_suspended_pub` instead of
+    // `pending_dialog_is_edit`, which can't see MiscDialogs (Schedule
+    // never sets `pending_dialog`).
 }
 
 impl ShellCtx {
@@ -133,7 +135,6 @@ impl ShellCtx {
             window: window.as_weak(),
             playback: Arc::new(ShellPlaybackHost),
             pending_autoplay: Rc::new(Cell::new(false)),
-            hotkeys_suspended: Rc::new(Cell::new(false)),
             autoclose,
         }
     }
@@ -232,7 +233,7 @@ fn sync_settings(ctx: &ShellCtx) {
     // global hotkeys C# keeps dead for the whole ShowDialog. Push the
     // snapshot without the hotkey cycle; `resume_main_hotkeys` re-arms
     // with the committed settings on close.
-    if ctx.hotkeys_suspended.get() {
+    if ctx.recorder.main_hotkeys_suspended_pub() {
         ctx.recorder.push_settings_no_hotkeys(settings);
     } else {
         ctx.recorder.set_settings(settings);
@@ -250,23 +251,40 @@ fn post_dialog(ctx: &ShellCtx) {
     ctx.refresh.set(true);
 }
 
-/// `UnregisterHotKeys()` for a modal suspend — records the suspend so
-/// [`resume_main_hotkeys`]/panic recovery can tell "mains dropped for
-/// a dialog" apart from "never armed".
+/// `UnregisterHotKeys()` for a modal suspend — depth-counted inside
+/// [`RecorderApp`] so [`resume_main_hotkeys`]/panic recovery can tell
+/// "mains dropped for a dialog" apart from "never armed", and nested
+/// suspends stack instead of clearing early.
 fn suspend_main_hotkeys(ctx: &ShellCtx) {
-    ctx.hotkeys_suspended.set(true);
-    ctx.recorder.unregister_all_hotkeys();
+    ctx.recorder.suspend_main_hotkeys_pub();
 }
 
-/// `RegisterHotKeys()` counterpart — re-arms the mains only when a
-/// suspend is outstanding, then clears the flag. Safe on every
-/// dialog-close path: insert dialogs never suspended (flag stays
-/// false), and `register_main_hotkeys` itself skips already-armed
-/// actions so a stray extra call can't double-register.
+/// `RegisterHotKeys()` counterpart — decrements the suspend depth and
+/// re-arms the mains only when the LAST suspend resolves. Safe on
+/// every dialog-close path: insert dialogs never suspended (depth
+/// stays 0 → no-op), and `register_main_hotkeys` itself skips
+/// already-armed actions so a stray extra call can't double-register.
 fn resume_main_hotkeys(ctx: &ShellCtx) {
-    if ctx.hotkeys_suspended.replace(false) {
-        ctx.recorder.register_main_hotkeys_pub();
-    }
+    ctx.recorder.resume_main_hotkeys_pub();
+}
+
+/// C# `ShowDialog(owner)` disables the owner for the dialog's whole
+/// lifetime — while ANY modal sheet is up no menu/toolbar/list action
+/// may run. The Slint dialogs are modeless, so the shell counts them
+/// on `AppState` (`pending_dialog_blocks` is the single dispatch
+/// guard) for the MiscDialogs that never set `pending_dialog`.
+/// Call AFTER `show_placed`/`show` succeeds and pair with
+/// [`modal_dialog_close`] on EVERY close path (OK/Cancel/X/native
+/// close/panic) — a missed decrement leaves the UI permanently
+/// blocked.
+fn modal_dialog_open(ctx: &ShellCtx) {
+    ctx.state.borrow_mut().modal_dialog_opened();
+}
+
+/// [`modal_dialog_open`] counterpart — call BEFORE `hide()` on every
+/// close path so a `hide` panic can't latch the count.
+fn modal_dialog_close(ctx: &ShellCtx) {
+    ctx.state.borrow_mut().modal_dialog_closed();
 }
 
 /// `CenterParent` anchor for dialog placement — the recorder's
@@ -754,6 +772,14 @@ fn finish_edit(ctx: &ShellCtx, dialog_id: u64, outcome: DialogOutcome) {
     if ctx.state.borrow().pending_dialog_id() != Some(dialog_id) {
         return;
     }
+    // C# `OpenSelectedItemForEditing` re-registers hotkeys after the
+    // edit form closes (insert dialogs never suspended them) — the
+    // `hotkeys_suspended` flag knows which case this was. Resume
+    // BEFORE the state ops: `guard_dialog_action` only shows the
+    // ExceptionForm on panic — it does NOT resume, so a fault inside
+    // `confirm_dialog`/`cancel_dialog` would latch the flag and leave
+    // mains dead forever.
+    resume_main_hotkeys(ctx);
     {
         let mut state = ctx.state.borrow_mut();
         match outcome {
@@ -765,10 +791,6 @@ fn finish_edit(ctx: &ShellCtx, dialog_id: u64, outcome: DialogOutcome) {
             }
         }
     }
-    // C# `OpenSelectedItemForEditing` re-registers hotkeys after the
-    // edit form closes (insert dialogs never suspended them) — the
-    // `hotkeys_suspended` flag knows which case this was.
-    resume_main_hotkeys(ctx);
     post_dialog(ctx);
 }
 
@@ -788,6 +810,9 @@ fn finish_edit3(
     if ctx.state.borrow().pending_dialog_id() != Some(dialog_id) {
         return;
     }
+    // Same hotkey-resume rule as `finish_edit` — resume BEFORE the
+    // state ops so a panic can't latch `hotkeys_suspended`.
+    resume_main_hotkeys(ctx);
     {
         let mut state = ctx.state.borrow_mut();
         match outcome {
@@ -802,8 +827,6 @@ fn finish_edit3(
             }
         }
     }
-    // Same hotkey-resume rule as `finish_edit`.
-    resume_main_hotkeys(ctx);
     post_dialog(ctx);
 }
 
@@ -1424,21 +1447,40 @@ fn open_settings_dialog(ctx: &ShellCtx) {
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
-                let result = {
-                    let mut state = ctx2.state.borrow_mut();
-                    dialogs_misc::save_settings_form(&f, state.settings_mut())
-                };
-                match result {
-                    Ok(()) => {
-                        let _ = f.hide();
-                        sync_settings(&ctx2);
-                        ctx2.recorder.save_settings();
+                // `hide`/`sync_settings`/`save_settings` can panic —
+                // `resume_main_hotkeys` must still run or the suspend
+                // flag latches and mains stay dead forever. The
+                // conflict arm keeps the dialog open → still suspended.
+                let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let result = {
+                        let mut state = ctx2.state.borrow_mut();
+                        dialogs_misc::save_settings_form(&f, state.settings_mut())
+                    };
+                    match result {
+                        Ok(()) => {
+                            let _ = f.hide();
+                            sync_settings(&ctx2);
+                            ctx2.recorder.save_settings();
+                            true
+                        }
+                        Err(conflict) => {
+                            // C# shows conflict.message and keeps the dialog open.
+                            notify_user_titled(conflict.message, "Error");
+                            false
+                        }
+                    }
+                }));
+                match committed {
+                    Ok(true) => {
+                        modal_dialog_close(&ctx2);
                         resume_main_hotkeys(&ctx2);
                         ctx2.refresh.set(true);
                     }
-                    Err(conflict) => {
-                        // C# shows conflict.message and keeps the dialog open.
-                        notify_user_titled(conflict.message, "Error");
+                    Ok(false) => {}
+                    Err(payload) => {
+                        modal_dialog_close(&ctx2);
+                        resume_main_hotkeys(&ctx2);
+                        std::panic::resume_unwind(payload);
                     }
                 }
             })
@@ -1450,8 +1492,11 @@ fn open_settings_dialog(ctx: &ShellCtx) {
         form.on_cancel(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
-                    let _ = f.hide();
+                    // Close modal + resume BEFORE hide: a `hide` panic
+                    // must not latch `hotkeys_suspended`/the modal count.
+                    modal_dialog_close(&ctx3);
                     resume_main_hotkeys(&ctx3);
+                    let _ = f.hide();
                 }
             })
         });
@@ -1470,8 +1515,10 @@ fn open_settings_dialog(ctx: &ShellCtx) {
         eprintln!("openrecorder: cannot show settings dialog: {e}");
         resume_main_hotkeys(ctx);
     } else {
-        // `ActiveControl` = btnOK.
+        // `ActiveControl` = btnOK. `modal_dialog_open` runs LAST —
+        // nothing after it in this opener can panic and leak the count.
         form.invoke_focus_primary();
+        modal_dialog_open(ctx);
     }
 }
 
@@ -1509,6 +1556,7 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
 
     {
         let weak = form.as_weak();
+        let ctx2 = ctx.clone();
         form.on_ok(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 let Some(form) = weak.upgrade() else { return };
@@ -1518,6 +1566,9 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                 match draft.to_spec() {
                     Ok(spec) => {
                         create_scheduled_task(&spec, form.get_macro_file_path().as_ref());
+                        // Modal close BEFORE hide (C# `ShowDialog` owner
+                        // re-enabled when the form closes).
+                        modal_dialog_close(&ctx2);
                         let _ = form.hide();
                     }
                     Err(e) => {
@@ -1545,11 +1596,25 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
     }
     {
         let weak = form.as_weak();
+        let ctx3 = ctx.clone();
         form.on_cancel(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(form) = weak.upgrade() {
+                    modal_dialog_close(&ctx3);
                     let _ = form.hide();
                 }
+            })
+        });
+    }
+    {
+        // Native caption close (traffic lights / Alt+F4) bypasses the
+        // drawn-X `cancel` callback — route it through the same close
+        // so the modal count can't leak.
+        let ctx4 = ctx.clone();
+        form.window().on_close_requested(move || {
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                modal_dialog_close(&ctx4);
+                slint::CloseRequestResponse::HideWindow
             })
         });
     }
@@ -1617,8 +1682,10 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
     if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show schedule dialog: {e}");
     } else {
-        // `ActiveControl` = btnOK.
+        // `ActiveControl` = btnOK. `modal_dialog_open` runs LAST so a
+        // panic in the opener can't leak the count.
         form.invoke_focus_primary();
+        modal_dialog_open(ctx);
     }
 }
 
@@ -1664,8 +1731,10 @@ fn compile_to_exe(ctx: &ShellCtx) {
         return; // Cancel — C# `fileName == ""` returns silently.
     };
     // `saveFileDialog1.DefaultExt = "exe"` — WinForms appends it when the
-    // typed name has no extension; rfd does not.
-    let output = if output.extension().is_none() {
+    // typed name has no extension; rfd does not. `Path::extension`
+    // returns `Some("")` for a trailing-dot name — treat it as missing
+    // like WinForms `DefaultExt` does.
+    let output = if output.extension().map_or(true, |e| e.is_empty()) {
         let mut name = output
             .file_name()
             .unwrap_or_else(|| std::ffi::OsStr::new(""))
@@ -1749,11 +1818,24 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
     dialogs_misc::apply_hotkey_bind_rows(&form, &entries);
     {
         let weak = form.as_weak();
+        let ctx2 = ctx.clone();
         form.on_closed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
+                    modal_dialog_close(&ctx2);
                     let _ = f.hide();
                 }
+            })
+        });
+    }
+    {
+        // Native caption close bypasses the drawn-X `closed` callback —
+        // same close semantics (C# AcceptButton=Close just dismisses).
+        let ctx3 = ctx.clone();
+        form.window().on_close_requested(move || {
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                modal_dialog_close(&ctx3);
+                slint::CloseRequestResponse::HideWindow
             })
         });
     }
@@ -1785,7 +1867,9 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
     }
     center_dialog(&form);
     crate::strips::install_dialog_chrome(&form);
-    let _ = ctx;
+    // C# `HotkeyBindDialog.Show(owner)` is `ShowDialog` — the owner is
+    // disabled while it's up. `modal_dialog_open` runs LAST.
+    modal_dialog_open(ctx);
 }
 
 /// `Register()` result -> the C# side effects: `OK` shows the
@@ -1840,7 +1924,10 @@ fn apply_register_result(
 }
 
 /// `help.about` — `AboutForm` + `load_about_form` (real license text).
-fn open_about_dialog() {
+/// C# `new AboutForm().ShowDialog()` resolves its owner to the ACTIVE
+/// window (MainForm), so the owner is disabled while it's up — modal
+/// count but NO hotkey suspend (no `UnregisterHotKeys` in `ShowAbout`).
+fn open_about_dialog(ctx: &ShellCtx) {
     let form = match AboutForm::new() {
         Ok(f) => f,
         Err(e) => {
@@ -1853,19 +1940,32 @@ fn open_about_dialog() {
     dialogs_misc::load_about_form(&form, license.registered_user());
     {
         let weak = form.as_weak();
+        let ctx2 = ctx.clone();
         form.on_ok(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
+                    modal_dialog_close(&ctx2);
                     let _ = f.hide();
                 }
+            })
+        });
+    }
+    {
+        // Native caption close bypasses the drawn-X `ok` callback.
+        let ctx3 = ctx.clone();
+        form.window().on_close_requested(move || {
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                modal_dialog_close(&ctx3);
+                slint::CloseRequestResponse::HideWindow
             })
         });
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show about dialog: {e}");
     } else {
-        // `ActiveControl` = btnOK.
+        // `ActiveControl` = btnOK. `modal_dialog_open` runs LAST.
         form.invoke_focus_primary();
+        modal_dialog_open(ctx);
     }
 }
 
@@ -1906,12 +2006,19 @@ fn open_register_dialog(ctx: &ShellCtx) {
                 let draft = dialogs_misc::trial_draft_from_form(&f);
                 let result =
                     crate::licensing::LicenseState::load().register(&draft.username, &draft.serial);
+                // `Ok` exits the app via `close_app` — release the modal
+                // count first or `pending_dialog_blocks` would refuse
+                // the quit. `Invalid`/`Expired` keep the form open.
+                if result == dialogs_misc::LicenseVerify::Ok {
+                    modal_dialog_close(&ctx2);
+                }
                 apply_register_result(&ctx2, result, true);
             })
         });
     }
     {
         let weak = form.as_weak();
+        let ctx3 = ctx.clone();
         form.on_evaluate(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 // C# `btnEvaluate.DialogResult = OK` closes the form.
@@ -1919,6 +2026,7 @@ fn open_register_dialog(ctx: &ShellCtx) {
                 // kept wired so a future license backend gets the close
                 // semantics for free.
                 if let Some(f) = weak.upgrade() {
+                    modal_dialog_close(&ctx3);
                     let _ = f.hide();
                 }
             })
@@ -1928,15 +2036,19 @@ fn open_register_dialog(ctx: &ShellCtx) {
         // Drawn caption X + native close — C# TrialForm's X just closes
         // the form (DialogResult.Cancel); no state is applied.
         let weak = form.as_weak();
+        let ctx4 = ctx.clone();
         form.on_closed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
+                    modal_dialog_close(&ctx4);
                     let _ = f.hide();
                 }
             })
         });
+        let ctx5 = ctx.clone();
         form.window().on_close_requested(move || {
             crate::dialog_shell::guard_dialog_action_close(|| {
+                modal_dialog_close(&ctx5);
                 slint::CloseRequestResponse::HideWindow
             })
         });
@@ -1944,8 +2056,9 @@ fn open_register_dialog(ctx: &ShellCtx) {
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show register dialog: {e}");
     } else {
-        // `ActiveControl` = btnEvaluate.
+        // `ActiveControl` = btnEvaluate. `modal_dialog_open` runs LAST.
         form.invoke_focus_primary();
+        modal_dialog_open(ctx);
     }
 }
 
@@ -2054,12 +2167,22 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
     };
     form.set_chrome_dark(crate::strips::chrome_dark());
     dialogs_misc::apply_update_fail_to_form(&form, UpdateFailChoice::CheckPricing, "", "");
+    // The CheckPricing arm closes through a 4s deferred timer while the
+    // window stays clickable — a dismiss during the sleep plus the
+    // timer's own hide would double-decrement the modal count. The
+    // once-flag makes every close path idempotent.
+    let modal_closed = Rc::new(Cell::new(false));
     {
         // Caption X — C# `Updater` ignores `ShowDialog()`'s result, so
         // dismissing must not apply `choice` (no CancelButton either).
         let weak = form.as_weak();
+        let ctx2 = ctx.clone();
+        let modal_closed = modal_closed.clone();
         form.on_dismissed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if !modal_closed.replace(true) {
+                    modal_dialog_close(&ctx2);
+                }
                 if let Some(f) = weak.upgrade() {
                     let _ = f.hide();
                 }
@@ -2068,7 +2191,8 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
     }
     {
         let weak = form.as_weak();
-        let ctx2 = ctx.clone();
+        let ctx3 = ctx.clone();
+        let modal_closed = modal_closed.clone();
         form.on_ok(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 let Some(f) = weak.upgrade() else {
@@ -2076,7 +2200,7 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
                 };
                 let (choice, username, serial) = dialogs_misc::update_fail_draft_from_form(&f);
                 {
-                    let mut state = ctx2.state.borrow_mut();
+                    let mut state = ctx3.state.borrow_mut();
                     dialogs_misc::update_fail_apply_choice(choice, state.settings_mut());
                     state.persist_settings_now();
                 }
@@ -2085,22 +2209,30 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
                         // `btnOK_Click`: `Process.Start(url)` then
                         // `Thread.Sleep(4000)` — the dialog stays open
                         // (frozen) for 4s before `AcceptButton` closes it.
-                        ctx2.recorder
+                        ctx3.recorder
                             .host()
                             .open_url(dialogs_misc::TRIAL_PURCHASE_URL);
                         let weak2 = f.as_weak();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_secs(4));
-                            let _ = slint::invoke_from_event_loop(move || {
-                                crate::dialog_shell::guard_dialog_action(|| {
-                                    if let Some(f) = weak2.upgrade() {
-                                        let _ = f.hide();
-                                    }
-                                });
+                        let ctx4 = ctx3.clone();
+                        let modal_closed = modal_closed.clone();
+                        // `Timer::single_shot` runs on the UI thread —
+                        // unlike `invoke_from_event_loop` its closure
+                        // needn't be `Send`, so `ShellCtx` captures fine.
+                        slint::Timer::single_shot(std::time::Duration::from_secs(4), move || {
+                            crate::dialog_shell::guard_dialog_action(|| {
+                                if !modal_closed.replace(true) {
+                                    modal_dialog_close(&ctx4);
+                                }
+                                if let Some(f) = weak2.upgrade() {
+                                    let _ = f.hide();
+                                }
                             });
                         });
                     }
                     _ => {
+                        if !modal_closed.replace(true) {
+                            modal_dialog_close(&ctx3);
+                        }
                         let _ = f.hide();
                         // C# `btnOK_Click` calls `LicenseChecker.Register(username,
                         // serial)` inline and discards the RESULT — but
@@ -2108,21 +2240,37 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
                         // + exit on OK, invalid box on Wrong; NO upgrade
                         // prompt — that's TrialForm-only).
                         if choice == UpdateFailChoice::EnterSerial {
+                            // `Ok` exits via `close_app` — the modal count
+                            // is already released above.
                             let result =
                                 crate::licensing::LicenseState::load().register(&username, &serial);
-                            apply_register_result(&ctx2, result, false);
+                            apply_register_result(&ctx3, result, false);
                         }
                     }
                 }
-                ctx2.refresh.set(true);
+                ctx3.refresh.set(true);
+            })
+        });
+    }
+    {
+        // Native caption close bypasses the drawn-X `dismissed` callback.
+        let ctx5 = ctx.clone();
+        let modal_closed = modal_closed.clone();
+        form.window().on_close_requested(move || {
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                if !modal_closed.replace(true) {
+                    modal_dialog_close(&ctx5);
+                }
+                slint::CloseRequestResponse::HideWindow
             })
         });
     }
     if let Err(e) = show_placed(&form, true, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show update dialog: {e}");
     } else {
-        // `ActiveControl` = rbCheckPricing.
+        // `ActiveControl` = rbCheckPricing. `modal_dialog_open` runs LAST.
         form.invoke_focus_primary();
+        modal_dialog_open(ctx);
     }
 }
 
@@ -2132,8 +2280,10 @@ fn release_main_window(ctx: &ShellCtx) {
     // C# `MainForm_Load` -> `RegisterHotKeys`: the main hotkeys only arm
     // once the startup gate has resolved and MainForm is shown. This is
     // the initial arming (not a dialog resume), so it registers
-    // unconditionally — `register_main_hotkeys` dedupes anyway.
-    ctx.hotkeys_suspended.set(false);
+    // unconditionally — `register_main_hotkeys` dedupes anyway. The
+    // suspend depth is force-reset first: no live dialog can hold a
+    // suspend at the startup gate.
+    ctx.recorder.reset_main_hotkey_suspend_pub();
     ctx.recorder.register_main_hotkeys_pub();
     ctx.recorder.set_main_window_visible(true);
     ctx.refresh.set(true);
@@ -2158,6 +2308,10 @@ pub fn maybe_show_startup_gate(ctx: &ShellCtx) {
 /// `WelcomeForm_FormClosed` tail shared by the Close button, Esc and the
 /// window chrome: persist `DisableStartupScreen`, hide, sync, refresh.
 fn finish_welcome(ctx: &ShellCtx, form: &WelcomeForm) {
+    // Clear the open-flag FIRST: a panic in the commit/hide tail must
+    // not leave `WELCOME_OPEN` latched — the `/sched` auto-open timer
+    // waits on it forever.
+    set_welcome_open(false);
     release_welcome_modality(ctx, form);
     let draft = dialogs_misc::welcome_draft_from_form(form);
     {
@@ -2165,7 +2319,6 @@ fn finish_welcome(ctx: &ShellCtx, form: &WelcomeForm) {
         draft.commit_disable_startup(state.settings_mut());
     }
     let _ = form.hide();
-    set_welcome_open(false);
     sync_settings(ctx);
     ctx.recorder.save_settings();
     ctx.refresh.set(true);
@@ -2449,10 +2602,16 @@ fn set_main_window_enabled(ctx: &ShellCtx, enabled: bool) {
 /// the control values after ANY close — the worker must never be left
 /// waiting, so those callers reply on window-close too. UI callers keep
 /// the `DialogResult.OK`-only semantics (close discards).
+/// `modal_ctx`: `Some` for menu-initiated prompts (Find / bulk X-Y /
+/// Play-X-times) — C# `PromptForm.ShowDialog(this)` disables the owner,
+/// so the shell counts them on `AppState` for the duration. Playback
+/// prompts pass `None`: their owner is the already-hidden PlaybackForm
+/// and `transport_live` already blocks the main window's dispatch.
 fn show_prompt_form(
     spec: &dialogs_misc::PromptSpec,
     respond_on_close: bool,
     center_screen: bool,
+    modal_ctx: Option<ShellCtx>,
     on_result: impl Fn(dialogs_misc::PromptSpec, bool) + 'static,
 ) {
     let form = match PromptForm::new() {
@@ -2469,14 +2628,23 @@ fn show_prompt_form(
     form.set_chrome_dark(crate::strips::chrome_dark());
     dialogs_misc::apply_prompt_spec_to_form(spec, &form);
     let on_result = std::sync::Arc::new(on_result);
+    // Once-guard: the three close paths (native X / drawn X / OK) all
+    // hide the window — a queued second event must not double-decrement
+    // the modal count into a concurrently-open dialog's slot.
+    let modal_once = Rc::new(Cell::new(false));
     {
         // Caption X — C# PromptForm has AcceptButton=btnOK and NO
         // CancelButton: X yields DialogResult.Cancel. Playback callers
         // still read the values afterwards; UI callers discard.
         let weak = form.as_weak();
         let on_result = on_result.clone();
+        let modal_ctx = modal_ctx.clone();
+        let modal_once = modal_once.clone();
         form.window().on_close_requested(move || {
             crate::dialog_shell::guard_dialog_action_close(|| {
+                if let (Some(mc), false) = (&modal_ctx, modal_once.replace(true)) {
+                    modal_dialog_close(mc);
+                }
                 let Some(f) = weak.upgrade() else {
                     return slint::CloseRequestResponse::HideWindow;
                 };
@@ -2492,8 +2660,13 @@ fn show_prompt_form(
     {
         let weak = form.as_weak();
         let on_result = on_result.clone();
+        let modal_ctx = modal_ctx.clone();
+        let modal_once = modal_once.clone();
         form.on_ok(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if let (Some(mc), false) = (&modal_ctx, modal_once.replace(true)) {
+                    modal_dialog_close(mc);
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2509,8 +2682,13 @@ fn show_prompt_form(
         // yields the form values to playback callers.
         let weak = form.as_weak();
         let on_result = on_result.clone();
+        let modal_ctx = modal_ctx.clone();
+        let modal_once = modal_once.clone();
         form.on_dismissed(move || {
             crate::dialog_shell::guard_dialog_action(|| {
+                if let (Some(mc), false) = (&modal_ctx, modal_once.replace(true)) {
+                    modal_dialog_close(mc);
+                }
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
@@ -2535,16 +2713,23 @@ fn show_prompt_form(
     } else {
         // `ActiveControl` = numericUpDown1 (Integer) / textBox1 (String*).
         form.invoke_focus_primary();
+        // `modal_dialog_open` runs LAST — `modal_ctx` is `None` for the
+        // playback prompts whose owner is the hidden PlaybackForm.
+        if let Some(mc) = &modal_ctx {
+            modal_dialog_open(mc);
+        }
     }
 }
 
 /// `edit.find` — `FindCommand` string prompt -> `AppState::find`.
 fn open_find_prompt(ctx: &ShellCtx) {
     let ctx = ctx.clone();
+    let modal_ctx = Some(ctx.clone());
     show_prompt_form(
         &dialogs_misc::PromptSpec::for_find(),
         false,
         false,
+        modal_ctx,
         move |spec, ok| {
             if ok {
                 let found = ctx.state.borrow_mut().find(&spec.string_result());
@@ -2585,6 +2770,7 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
                 };
                 let draft = dialogs_misc::bulk_draft_from_form(&f);
                 let (mode, value) = draft.to_result();
+                modal_dialog_close(&ctx2);
                 let _ = f.hide();
                 ctx2.state.borrow_mut().bulk_set_delays(mode, value);
                 post_dialog(&ctx2);
@@ -2593,19 +2779,32 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
     }
     {
         let weak = form.as_weak();
+        let ctx3 = ctx.clone();
         form.on_cancel(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
+                    modal_dialog_close(&ctx3);
                     let _ = f.hide();
                 }
+            })
+        });
+    }
+    {
+        // Native caption close bypasses the drawn-X `cancel` callback.
+        let ctx4 = ctx.clone();
+        form.window().on_close_requested(move || {
+            crate::dialog_shell::guard_dialog_action_close(|| {
+                modal_dialog_close(&ctx4);
+                slint::CloseRequestResponse::HideWindow
             })
         });
     }
     if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show bulk-timeouts dialog: {e}");
     } else {
-        // `ActiveControl` = ntbMilliseconds.
+        // `ActiveControl` = ntbMilliseconds. `modal_dialog_open` LAST.
         form.invoke_focus_primary();
+        modal_dialog_open(ctx);
     }
 }
 
@@ -2615,7 +2814,8 @@ fn open_integer_prompt(ctx: &ShellCtx, prompt: IntegerPrompt) {
         IntegerPrompt::BulkCoordDelta { is_x } => {
             let spec = dialogs_misc::PromptSpec::for_bulk_coord_delta(is_x);
             let ctx = ctx.clone();
-            show_prompt_form(&spec, false, true, move |spec, ok| {
+            let modal_ctx = Some(ctx.clone());
+            show_prompt_form(&spec, false, true, modal_ctx, move |spec, ok| {
                 if ok {
                     ctx.state
                         .borrow_mut()
@@ -2631,7 +2831,8 @@ fn open_integer_prompt(ctx: &ShellCtx, prompt: IntegerPrompt) {
             // + the new count).
             let spec = dialogs_misc::PromptSpec::for_play_count();
             let ctx2 = ctx.clone();
-            show_prompt_form(&spec, true, true, move |spec, ok| {
+            let modal_ctx = Some(ctx.clone());
+            show_prompt_form(&spec, true, true, modal_ctx, move |spec, ok| {
                 let outcome = if ok {
                     ctx2.state.borrow_mut().play_x_times(spec.int_result())
                 } else {
@@ -2906,6 +3107,10 @@ fn guarded_reply_prompt<T: Clone + 'static>(
             spec,
             true,
             true,
+            // Playback prompts are owned by the hidden PlaybackForm —
+            // `transport_live` already blocks the main window's
+            // dispatch, so no modal count.
+            None,
             move |spec, _ok| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 result(spec)
             })) {
@@ -3189,7 +3394,7 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             MiscDialog::Settings => open_settings_dialog(ctx),
             MiscDialog::Schedule => open_schedule_dialog(ctx),
             MiscDialog::HotkeyBind => open_hotkey_bind_dialog(ctx),
-            MiscDialog::About => open_about_dialog(),
+            MiscDialog::About => open_about_dialog(ctx),
             MiscDialog::Register => open_register_dialog(ctx),
             MiscDialog::CheckUpdates => open_check_updates_dialog(ctx),
         },

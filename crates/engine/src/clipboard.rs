@@ -4,7 +4,10 @@
 //! `IfClipboardCommand`). All OS calls go through `PlatformHost`; the UI-thread
 //! marshalling the C# does via `IPlaybackHost.RunOnUiThread` is the host
 //! implementation's concern (the trait has no way to lend `&host` into a
-//! `Send` closure).
+//! `Send` closure — `run_on_ui_thread`'s `Box<dyn FnOnce() + Send>` is
+//! `'static`, so even `type_text_via_clipboard`, which does hold
+//! `&mut dyn PlaybackHost`, cannot capture the borrowed `&dyn PlatformHost`
+//! into a marshal closure).
 
 use std::any::Any;
 use std::time::{Duration, Instant};

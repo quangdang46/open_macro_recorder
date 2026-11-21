@@ -89,6 +89,17 @@ export component PaletteRail inherits Rectangle {
     // Whether the overflow dropdown is open (owned by main_window).
     in-out property <bool> overflow-open: false;
 
+    // A window grow can flip `need-overflow` false while the "»"
+    // dropdown is open — without this the flag would stay latched
+    // (`menu-owns-keys`/`toolstrip-popup-open` stuck, phantom Surface::
+    // Overflow keyboard nav). Force-close it; main_window's
+    // `overflow-shown` conjunct hides the popup in the meantime.
+    changed need-overflow => {
+        if (!root.need-overflow) {
+            root.overflow-open = false;
+        }
+    }
+
     callback insert-command(string);
     // Fired whenever `open-index`/`overflow-open` is (re)assigned inside
     // the rail — the parent uses it to reset the keyboard highlight

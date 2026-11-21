@@ -94,16 +94,22 @@ export component DropDownMenu inherits Rectangle {
         touch := TouchArea {
             width: 100%;
             height: 100%;
-            enabled: row.enabled;
+            // No `enabled: row.enabled` — a DISABLED row must still
+            // consume the click as a no-op (WinForms keeps the dropdown
+            // open; an unconsumed press would hit the outside-catcher
+            // and dismiss the whole menu — same swallow as separators).
             clicked => {
-                root.item-activated(row.action);
-                root.dismissed();
+                if (row.enabled) {
+                    root.item-activated(row.action);
+                    root.dismissed();
+                }
             }
             // WinForms selects the item under the mouse — feed the
             // hovered row into the shared highlight so Enter can't act
             // on a stale keyboard row (and hover+Enter activates it).
+            // Disabled rows are never selected.
             changed has-hover => {
-                if (touch.has-hover) {
+                if (touch.has-hover && row.enabled) {
                     root.highlight = i;
                 }
             }

@@ -1694,7 +1694,14 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         dialog_shell::service_ui_request(&ctx, req)
                     })) {
-                        dialog_shell::show_exception_dialog_in_loop(&dialog_shell::panic_text(&*e));
+                        // The ExceptionForm path is itself panic-capable —
+                        // a second fault must not abort the remaining
+                        // requests in this drain.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            dialog_shell::show_exception_dialog_in_loop(&dialog_shell::panic_text(
+                                &*e,
+                            ));
+                        }));
                     }
                 }
 
@@ -1739,9 +1746,16 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                                         );
                                     }))
                                 {
-                                    dialog_shell::show_exception_dialog_in_loop(
-                                        &dialog_shell::panic_text(&*e),
-                                    );
+                                    // ExceptionForm is panic-capable —
+                                    // a second fault must not drop the
+                                    // remaining finishes in this batch.
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || {
+                                            dialog_shell::show_exception_dialog_in_loop(
+                                                &dialog_shell::panic_text(&*e),
+                                            );
+                                        },
+                                    ));
                                 }
                             }
                         });

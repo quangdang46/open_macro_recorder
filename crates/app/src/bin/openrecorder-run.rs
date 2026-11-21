@@ -102,6 +102,13 @@ fn run() -> Result<i32> {
     };
     match payload_arg()? {
         Some((payload, source)) => {
+            // Parse-dry-run BEFORE the permission prompts: a malformed
+            // payload must exit 1 without firing one-shot TCC dialogs.
+            // (`play_payload_source` re-parses — .mcr files are small.)
+            if let Err(e) = app::payload_parses(&payload, source) {
+                eprintln!("openrecorder-run: {e}");
+                return Ok(1);
+            }
             request_permissions();
             Ok(app::play_payload_source(&payload, source))
         }

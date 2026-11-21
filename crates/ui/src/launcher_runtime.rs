@@ -1342,19 +1342,31 @@ impl Inner {
         self.unregister_all_registered();
         match self.load_collection(&entry.path) {
             Ok(collection) => {
-                self.engine.load_collection(&collection);
-                // An empty `.mcr` still goes through `engine.start()`:
-                // C# `StartPlayback` has no empty guard — the worker
-                // finishes instantly, `Finished` fires and
-                // `playback_finished` re-arms the hotkeys, exactly like
-                // `PlaybackForm_FormClosing` -> `RegisterAllHotkeys`.
-                self.playing_index.store(index as i64, Ordering::SeqCst);
-                self.last_replay_index.store(index as i64, Ordering::SeqCst);
-                // New `PlaybackForm` in C# — bump BEFORE `engine.start()`
-                // so the strip tick can never observe `playing` without
-                // the matching run id.
-                self.playback_run.fetch_add(1, Ordering::SeqCst);
-                self.engine.start();
+                // A panic in `load_collection`/`start` (contained by the
+                // backend's `catch_unwind` on the hotkey thread) must not
+                // leave `playing` latched and every hotkey unregistered —
+                // mirror the parse-error arm's recovery.
+                let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.engine.load_collection(&collection);
+                    // An empty `.mcr` still goes through `engine.start()`:
+                    // C# `StartPlayback` has no empty guard — the worker
+                    // finishes instantly, `Finished` fires and
+                    // `playback_finished` re-arms the hotkeys, exactly
+                    // like `PlaybackForm_FormClosing` ->
+                    // `RegisterAllHotkeys`.
+                    self.playing_index.store(index as i64, Ordering::SeqCst);
+                    self.last_replay_index.store(index as i64, Ordering::SeqCst);
+                    // New `PlaybackForm` in C# — bump BEFORE
+                    // `engine.start()` so the strip tick can never
+                    // observe `playing` without the matching run id.
+                    self.playback_run.fetch_add(1, Ordering::SeqCst);
+                    self.engine.start();
+                }));
+                if let Err(e) = started {
+                    self.playing.store(false, Ordering::SeqCst);
+                    self.emit_fatal(crate::dialog_shell::panic_text(&*e));
+                    return false;
+                }
                 true
             }
             Err(message) => {

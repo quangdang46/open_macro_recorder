@@ -787,7 +787,11 @@ pub fn parse_numeric(s: &str) -> Option<f64> {
         return None;
     }
     let cleaned: String = t.chars().filter(|&c| c != ',').collect();
-    cleaned.parse::<f64>().ok()
+    // .NET Framework `double.TryParse` returns FALSE on overflow
+    // ("1e999") — only .NET Core 3.0+ yields Infinity. Rust's parse
+    // produces `inf`, so reject non-finite results; the literal
+    // NaN/Infinity spellings already returned early above.
+    cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// Escape a text payload for `to_line()` — the exact C# chain used by

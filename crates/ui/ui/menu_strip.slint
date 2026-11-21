@@ -238,17 +238,22 @@ export component MenuLeafPanel inherits Rectangle {
                 ta := TouchArea {
                     width: 100%;
                     height: 100%;
-                    enabled: item.enabled;
+                    // No `enabled: item.enabled` — a DISABLED row must
+                    // still consume the click as a no-op (WinForms keeps
+                    // the dropdown open; an unconsumed press would hit
+                    // the outside-catcher and dismiss the whole menu —
+                    // same swallow as separators).
                     clicked => {
-                        if (item.action != "") {
+                        if (item.enabled && item.action != "") {
                             root.item-activated(item.action, item.kind);
                         }
                     }
                     // WinForms selects the item under the mouse — feed
                     // the hovered row into the shared sel state so
                     // Enter/Right can't act on a stale keyboard row.
+                    // Disabled rows are never selected.
                     changed has-hover => {
-                        if (ta.has-hover) {
+                        if (ta.has-hover && item.enabled) {
                             root.key-sel = i;
                         }
                     }
@@ -390,16 +395,22 @@ export component MenuMidPanel inherits Rectangle {
                 ta := TouchArea {
                     width: 100%;
                     height: 100%;
-                    enabled: item.enabled;
+                    // No `enabled: item.enabled` — a DISABLED row must
+                    // still consume the click as a no-op (WinForms keeps
+                    // the dropdown open; an unconsumed press would hit
+                    // the outside-catcher and dismiss the whole menu —
+                    // same swallow as separators).
                     clicked => {
-                        if (has-popup) {
-                            let was = root.open-sub;
-                            root.open-sub = root.open-sub == i ? -1 : i;
-                            if (root.open-sub != was) {
-                                root.sel-leaf = -1;
+                        if (item.enabled) {
+                            if (has-popup) {
+                                let was = root.open-sub;
+                                root.open-sub = root.open-sub == i ? -1 : i;
+                                if (root.open-sub != was) {
+                                    root.sel-leaf = -1;
+                                }
+                            } else if (item.action != "") {
+                                root.item-activated(item.action, item.kind);
                             }
-                        } else if (item.action != "") {
-                            root.item-activated(item.action, item.kind);
                         }
                     }
                     // WinForms opens submenus on hover AND selects the
@@ -411,8 +422,9 @@ export component MenuMidPanel inherits Rectangle {
                     // the (re)opened leaf dropdown has no selection yet
                     // (mouse-open convention, same as the
                     // `popup-state-changed` resets in main_window).
+                    // Disabled rows are never selected.
                     changed has-hover => {
-                        if (ta.has-hover) {
+                        if (ta.has-hover && item.enabled) {
                             let was = root.open-sub;
                             root.open-sub = has-popup ? i : -1;
                             root.key-sel = i;
@@ -717,17 +729,23 @@ export component MenuDropPanel inherits Rectangle {
                 ta := TouchArea {
                     width: 100%;
                     height: 100%;
-                    enabled: item.enabled;
+                    // No `enabled: item.enabled` — a DISABLED row must
+                    // still consume the click as a no-op (WinForms keeps
+                    // the dropdown open; an unconsumed press would hit
+                    // the outside-catcher and dismiss the whole menu —
+                    // same swallow as separators).
                     clicked => {
-                        if (has-popup) {
-                            let was = root.open-sub;
-                            root.open-sub = root.open-sub == i ? -1 : i;
-                            if (root.open-sub != was) {
-                                root.sel-mid = -1;
-                                root.sel-leaf = -1;
+                        if (item.enabled) {
+                            if (has-popup) {
+                                let was = root.open-sub;
+                                root.open-sub = root.open-sub == i ? -1 : i;
+                                if (root.open-sub != was) {
+                                    root.sel-mid = -1;
+                                    root.sel-leaf = -1;
+                                }
+                            } else if (item.action != "") {
+                                root.item-activated(item.action, item.kind);
                             }
-                        } else if (item.action != "") {
-                            root.item-activated(item.action, item.kind);
                         }
                     }
                     // WinForms opens submenus on hover AND selects the
@@ -740,9 +758,10 @@ export component MenuDropPanel inherits Rectangle {
                     // popup actually switched — the (re)opened sub1
                     // dropdown has no selection yet (mouse-open
                     // convention, same as the `popup-state-changed`
-                    // resets in main_window).
+                    // resets in main_window). Disabled rows are never
+                    // selected.
                     changed has-hover => {
-                        if (ta.has-hover) {
+                        if (ta.has-hover && item.enabled) {
                             let was = root.open-sub;
                             root.open-sub = has-popup ? i : -1;
                             root.key-sel = i;

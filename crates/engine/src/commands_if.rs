@@ -1069,10 +1069,11 @@ impl IfProcessExistsCommand {
     }
 
     /// `btnTest_Click`-facing variant: `None` where the C#
-    /// `FindProcessByName` throws (empty name →
-    /// `GetProcessesByName("")` ArgumentException; invalid pattern →
-    /// `new Regex` ArgumentException) — `BaseEditIfForm.btnTest_Click`'s
+    /// `FindProcessByName` throws (invalid pattern → `new Regex`
+    /// ArgumentException) — `BaseEditIfForm.btnTest_Click`'s
     /// catch-all shows "Error. Could not test the IF command." for it.
+    /// An empty name does NOT throw — .NET's full-scan fallback
+    /// matches every process.
     pub fn eval_condition_checked(&self, host: &dyn crate::host::PlatformHost) -> Option<bool> {
         host.process_exists_checked(&self.process_name, self.treat_as_regex)
     }

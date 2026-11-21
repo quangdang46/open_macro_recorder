@@ -124,9 +124,14 @@ pub struct FileOpenCommand {
 
 impl MacroCommand for FileOpenCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        // C# wraps the host call in try/catch; the trait is non-throwing.
-        ctx.host
-            .open_file(&self.filename, &self.arguments, self.run_as_administrator);
+        // C# `try { Host.OpenFile?.Invoke(...) } catch { }` — a throwing
+        // backend is swallowed silently and the command still counts as
+        // executed (returns null; no "Error executing command" message).
+        let host = ctx.host;
+        let (path, args, admin) = (&self.filename, &self.arguments, self.run_as_administrator);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            host.open_file(path, args, admin);
+        }));
         None
     }
     fn command_name(&self) -> &'static str {
