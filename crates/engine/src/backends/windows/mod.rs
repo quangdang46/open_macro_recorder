@@ -289,6 +289,12 @@ impl PlatformHost for WindowsHost {
         self.touch_injected();
         input::send_key(vk, event);
     }
+    /// `keybd_event` semantics for `MacroCommand.SendControlV`: forced
+    /// EXTENDEDKEY on both Ctrl and 'V', `wScan = 0`.
+    fn send_keybd_event(&self, vk: i32, event: KeyboardEventType) {
+        self.touch_injected();
+        input::send_keybd_event(vk, event);
+    }
     fn try_register_hotkey(
         &self,
         vk: i32,

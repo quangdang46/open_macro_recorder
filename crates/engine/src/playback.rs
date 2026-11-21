@@ -411,6 +411,16 @@ impl Shared {
         if !this.worker_done.load(Ordering::SeqCst) && this.worker_alive() {
             return;
         }
+        // Claim the start slot BEFORE any mutation: two concurrent
+        // `start()`s could otherwise both pass the liveness guard,
+        // race `register_playback_hotkeys` (first-wins backend → one
+        // loser's slot bookkeeping is overwritten), and only then
+        // serialize on the spawn claim — leaving an orphaned OS
+        // registration nothing will unregister. C# serializes all of
+        // this on the UI thread (`PlaybackForm_Shown` → `StartPlayback`).
+        if this.starting.swap(true, Ordering::SeqCst) {
+            return;
+        }
 
         // C# `StartPlayback` calls `ResetInternalCounter()` on every
         // RepeatCommand — the Rust equivalent resets `iteration` on every
@@ -442,21 +452,28 @@ impl Shared {
         this.emit(PlaybackEvent::StatusChanged(status));
 
         // C# `PlaybackForm_Load`: BlockInput BEFORE the worker thread
-        // starts, so the first commands cannot inject in the gap.
-        if this.block_input_enabled() {
-            this.host.block_input(true);
-        }
+        // starts, so the first commands cannot inject in the gap. The
+        // original passes `Settings.BlockInputOnPlayback` UNCONDITIONALLY
+        // — `BlockInput(false)` actively unblocks, clearing a stale block
+        // left by a crashed/killed run when the setting is off.
+        this.host.block_input(this.block_input_enabled());
         // C# registers the playback hotkeys in `PlaybackForm_Shown`,
         // BEFORE `StartPlayback` spawns the worker — an instant
         // (degenerate) finish must not outrun the registration and
         // leave armed chords nothing will unregister.
         this.register_playback_hotkeys();
-        spawn_worker(this);
+        // C# `StartPlayback` resets `IsStopped`/`_bPause` AFTER the
+        // Shown-time registration — a chord pressed in the
+        // register→spawn gap is discarded by the reset, not honored.
+        this.is_paused.store(false, Ordering::SeqCst);
+        this.is_stopped.store(false, Ordering::SeqCst);
+        spawn_worker_claimed(this);
         this.has_started.store(true, Ordering::SeqCst);
         if this.settings_lock().pause_on_mouse {
             this.mouse_poll_stop.store(false, Ordering::SeqCst);
             spawn_mouse_poll(this);
         }
+        this.starting.store(false, Ordering::SeqCst);
     }
 
     /// Port of `PlaybackEngine.Stop`.
@@ -478,7 +495,6 @@ impl Shared {
             .settings_lock()
             .dont_restore_mouse_position_after_playback
             || self.dont_restore_mouse_position.load(Ordering::SeqCst);
-        let block_input = self.block_input_enabled();
         let orig = *self
             .orig_mouse_pos
             .lock()
@@ -498,11 +514,10 @@ impl Shared {
         // C# order: BlockInput(false) BEFORE the modifier KeyUps —
         // `PlaybackForm.StopPlayback` releases the input block first so
         // the KeyUp events are not swallowed by the block itself.
-        if block_input {
-            self.quiet(|| {
-                self.host.block_input(false);
-            });
-        }
+        // Unconditional like C# — also clears a stale block.
+        self.quiet(|| {
+            self.host.block_input(false);
+        });
         // Release any stuck modifiers.
         self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
         self.quiet(|| self.host.send_key(0xA0, KeyboardEventType::KeyUp)); // LSHIFT
@@ -536,12 +551,11 @@ impl Shared {
     /// a fresh worker continuing at `curr_cmd_number`.
     fn pause(&self) {
         self.is_paused.store(true, Ordering::SeqCst);
-        // Original PausePlayback releases the input block while paused.
-        if self.block_input_enabled() {
-            self.quiet(|| {
-                self.host.block_input(false);
-            });
-        }
+        // Original PausePlayback releases the input block while paused —
+        // `BlockInput(false)` unconditionally, like `StopPlayback`.
+        self.quiet(|| {
+            self.host.block_input(false);
+        });
         let status = self.pause_status();
         self.emit(PlaybackEvent::StatusChanged(status));
     }
@@ -565,12 +579,12 @@ impl Shared {
         // Original `ResumePlayback` order: `BlockInput` FIRST, then
         // `_bPause = false`, then the thread spawn — a still-dying
         // worker must not observe unpaused state while input is still
-        // unblocked.
-        if this.block_input_enabled() {
-            this.quiet(|| {
-                this.host.block_input(true);
-            });
-        }
+        // unblocked. Unconditional `BlockInput(Settings.BlockInputOnPlayback)`
+        // like C# — `false` actively unblocks when the setting is off.
+        let block_input = this.block_input_enabled();
+        this.quiet(|| {
+            this.host.block_input(block_input);
+        });
         // Claim the resume atomically after the re-block: a concurrent
         // resume that already cleared the flag must not double-spawn.
         if !this.is_paused.swap(false, Ordering::SeqCst) {
@@ -801,11 +815,10 @@ impl Shared {
         }
         // C# order: BlockInput(false) BEFORE the modifier KeyUps (same
         // as `stop()` — the KeyUps must not be swallowed by the block).
-        if self.block_input_enabled() {
-            self.quiet(|| {
-                self.host.block_input(false);
-            });
-        }
+        // Unconditional like C# `StopPlayback`.
+        self.quiet(|| {
+            self.host.block_input(false);
+        });
         self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
         self.quiet(|| self.host.send_key(0xA0, KeyboardEventType::KeyUp)); // LSHIFT
         self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
@@ -828,10 +841,18 @@ fn spawn_worker(this: &Arc<Shared>) {
     // before this call, so two callers can both observe "no worker" and
     // reach here. Only the claim winner spawns; the loser returns —
     // its flag mutations (`is_paused = false`, fresh counters) are
-    // compatible with the winner's worker.
+    // compatible with the winner's worker. `Shared::start` claims
+    // `starting` itself (it must cover the hotkey registration too)
+    // and calls [`spawn_worker_claimed`] directly.
     if this.starting.swap(true, Ordering::SeqCst) {
         return;
     }
+    spawn_worker_claimed(this);
+    this.starting.store(false, Ordering::SeqCst);
+}
+
+/// Spawn the worker with `starting` already claimed by the caller.
+fn spawn_worker_claimed(this: &Arc<Shared>) {
     // Clear `worker_done` BEFORE spawning: a pause hotkey landing in
     // the gap could otherwise let the new worker's pause-exit path
     // store `true` and have this `store(false)` clobber it, leaving
@@ -852,7 +873,8 @@ fn spawn_worker(this: &Arc<Shared>) {
             this.finish();
         }
     }
-    this.starting.store(false, Ordering::SeqCst);
+    // `starting` stays claimed until the CALLER releases it —
+    // `Shared::start` holds it across the whole start sequence.
 }
 
 fn spawn_mouse_poll(this: &Arc<Shared>) {
@@ -897,9 +919,14 @@ fn worker_main(this: Arc<Shared>) {
             // `finish()` itself can panic on a host failure — a second
             // fault must not kill the worker before `Finished` is
             // emitted, or headless `rx.recv()` waits wedge forever.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 this.finish();
-            }));
+            })) {
+                eprintln!(
+                    "playback worker: finish() panicked in recovery path: {:?}",
+                    e
+                );
+            }
         }
         Ok(()) => {
             // Pause-exit that raced `stop()`: the worker saw `is_paused`,
@@ -910,9 +937,14 @@ fn worker_main(this: Arc<Shared>) {
             // completion already called `finish()` inside the loop, so
             // `finished` gates this to exactly the missed case.
             if this.is_stopped.load(Ordering::SeqCst) && !this.finished.load(Ordering::SeqCst) {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     this.finish();
-                }));
+                })) {
+                    eprintln!(
+                        "playback worker: finish() panicked in stop-race path: {:?}",
+                        e
+                    );
+                }
             }
         }
     }

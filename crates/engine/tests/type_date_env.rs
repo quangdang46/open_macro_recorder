@@ -40,6 +40,15 @@ impl EnvVar {
         std::env::set_var(name, value);
         EnvVar(name, prev)
     }
+
+    /// Defensive counterpart to `set`: removes `name` for the guard's
+    /// lifetime (restoring any prior value on drop) so the test doesn't
+    /// depend on the var being absent from the ambient environment.
+    fn unset(name: &'static str) -> Self {
+        let prev = std::env::var(name).ok();
+        std::env::remove_var(name);
+        EnvVar(name, prev)
+    }
 }
 
 impl Drop for EnvVar {
@@ -166,6 +175,10 @@ fn type_environment_unset_var_types_general_date() {
     // Runner mode `?? ""` -> ToString("") -> "G" = short date + long
     // time ("M/d/yyyy h:mm:ss tt"), e.g. "11/11/2026 3:04:05 PM".
     // In app mode an unset var types the empty string instead.
+    // `unset` (not just "hope it's absent"): a leaked
+    // OPENREC_ITEST_DEFINITELY_MISSING in the environment would flip
+    // the runner branch to date-format parsing of its value.
+    let _missing = EnvVar::unset("OPENREC_ITEST_DEFINITELY_MISSING");
     let mut cmd = TypeEnvironmentCommand {
         var_name: "OPENREC_ITEST_DEFINITELY_MISSING".to_string(),
     };

@@ -653,18 +653,21 @@ pub struct UrlDialogFields {
 /// Port of `MacroCommand.SendControlV` — shortcut-modifier+V with the
 /// original 100ms gaps, used by PASTE and the TYPE * commands. The
 /// modifier VK comes from `host.shortcut_modifier_vk()` (VK_LCONTROL on
-/// Windows, VK_LWIN/Command on macOS).
+/// Windows, VK_LWIN/Command on macOS). Each event goes through
+/// `host.send_keybd_event` — the `keybd_event` port with forced
+/// EXTENDEDKEY and scan 0 — not the generic `send_key` path.
 pub fn send_control_v(ctx: &mut CommandContext) {
     let mod_vk = ctx.host.shortcut_modifier_vk();
-    ctx.host.send_key(mod_vk, KeyboardEventType::KeyDown);
+    ctx.host
+        .send_keybd_event(mod_vk, KeyboardEventType::KeyDown);
     // C# `MacroCommand.SendControlV` uses the form-less `PauseExecution(100)`
     // — no stop check, the gaps always run to completion.
     pause_execution(100, 0, None);
-    ctx.host.send_key(0x56, KeyboardEventType::KeyDown); // 'V'
+    ctx.host.send_keybd_event(0x56, KeyboardEventType::KeyDown); // 'V'
     pause_execution(100, 0, None);
-    ctx.host.send_key(0x56, KeyboardEventType::KeyUp);
+    ctx.host.send_keybd_event(0x56, KeyboardEventType::KeyUp);
     pause_execution(100, 0, None);
-    ctx.host.send_key(mod_vk, KeyboardEventType::KeyUp);
+    ctx.host.send_keybd_event(mod_vk, KeyboardEventType::KeyUp);
 }
 
 /// Port of `Hotkey.ToString()`/`GetStringRepresentation`: `"(none)"` when

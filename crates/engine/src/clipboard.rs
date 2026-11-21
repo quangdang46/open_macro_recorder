@@ -84,18 +84,20 @@ pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) {
 /// Port of `MacroCommand.SendControlV` for callers that don't have a
 /// `CommandContext` — same modifier/'V' sequence with 100ms gaps. The
 /// modifier VK comes from `host.shortcut_modifier_vk()` (VK_LCONTROL on
-/// Windows, VK_LWIN/Command on macOS).
+/// Windows, VK_LWIN/Command on macOS). Events go through
+/// `host.send_keybd_event` — the `keybd_event` port (forced EXTENDEDKEY,
+/// scan 0) — matching the original's `WinApi.keybd_event` calls.
 fn send_control_v(host: &dyn PlatformHost, _playback: &mut dyn PlaybackHost) {
     let mod_vk = host.shortcut_modifier_vk();
-    host.send_key(mod_vk, KeyboardEventType::KeyDown);
+    host.send_keybd_event(mod_vk, KeyboardEventType::KeyDown);
     // C# `MacroCommand.SendControlV` calls the form-less `PauseExecution(100)`
     // overload — no stop check, the gaps always run to completion.
     pause_execution(100, 0, None);
-    host.send_key(0x56, KeyboardEventType::KeyDown); // 'V'
+    host.send_keybd_event(0x56, KeyboardEventType::KeyDown); // 'V'
     pause_execution(100, 0, None);
-    host.send_key(0x56, KeyboardEventType::KeyUp);
+    host.send_keybd_event(0x56, KeyboardEventType::KeyUp);
     pause_execution(100, 0, None);
-    host.send_key(mod_vk, KeyboardEventType::KeyUp);
+    host.send_keybd_event(mod_vk, KeyboardEventType::KeyUp);
 }
 
 /// The exact clipboard dance shared by TYPE TEXT / TYPE DATE / TYPE
@@ -291,6 +293,12 @@ mod tests {
                 .unwrap()
                 .push(format!("key({vk},{event:?})"));
         }
+        fn send_keybd_event(&self, vk: i32, event: KeyboardEventType) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("keybd_event({vk},{event:?})"));
+        }
     }
 
     struct MockPlayback {
@@ -317,11 +325,13 @@ mod tests {
     }
 
     fn ctrl_v_keys() -> Vec<String> {
+        // SendControlV must route through `send_keybd_event` (the
+        // keybd_event port), NOT the generic `send_key` path.
         vec![
-            "key(162,KeyDown)".to_string(),
-            "key(86,KeyDown)".to_string(),
-            "key(86,KeyUp)".to_string(),
-            "key(162,KeyUp)".to_string(),
+            "keybd_event(162,KeyDown)".to_string(),
+            "keybd_event(86,KeyDown)".to_string(),
+            "keybd_event(86,KeyUp)".to_string(),
+            "keybd_event(162,KeyUp)".to_string(),
         ]
     }
 
@@ -352,7 +362,7 @@ mod tests {
         // clipboard-side skeleton.
         let entries = host.entries();
         let clipboard_calls: Vec<&String> =
-            entries.iter().filter(|e| !e.starts_with("key(")).collect();
+            entries.iter().filter(|e| !e.starts_with("key")).collect();
         assert_eq!(clipboard_calls, expected.iter().collect::<Vec<_>>());
 
         // Ctrl+V sits between set_text and restore_formats.

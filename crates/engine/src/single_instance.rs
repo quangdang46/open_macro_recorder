@@ -195,11 +195,11 @@ impl ShowMeRequest {
     ///   terminator and may itself contain newlines.
     ///
     /// Version tolerance: [`ShowMeRequest::decode`] accepts BOTH layouts,
-    /// so a new server still serves old second instances. The reverse
-    /// (new client -> old server) only stays compatible because ordinary
-    /// paths keep the legacy layout; a newline-bearing path degrades to
-    /// the old server seeing the marker as the path — unfixable without a
-    /// handshake, and such paths essentially do not occur.
+    /// so a NEW server still serves OLD second instances. The reverse
+    /// direction is unreachable in practice: `send_request` requires the
+    /// greeting first and pre-greeting servers never send one, so a new
+    /// client can never complete a handshake with an old server
+    /// regardless of wire layout.
     fn encode(&self) -> Vec<u8> {
         let path = self.path.as_deref().unwrap_or("");
         let mut flags = Vec::new();

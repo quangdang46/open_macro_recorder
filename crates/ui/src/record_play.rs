@@ -299,7 +299,9 @@ impl PlaybackHost for AppPlaybackHost {
         if let Some(inner) = self.upgrade() {
             if let Some(engine) = inner.engine() {
                 engine.register_playback_hotkeys();
-                engine.restart_mouse_pause_polling();
+                // `PlaybackProxy::resume_play_wait_for_user` already
+                // restarts the mouse poll engine-side — a second call
+                // here would spawn a duplicate poll generation.
                 let status = engine.play_status();
                 lock(&inner.playback_state).resume_play_wait_for_user(&status);
             }
@@ -1838,6 +1840,13 @@ impl Inner {
 
         let last_cmd_played = engine.last_cmd_played();
         let start_index = *lock(&self.playback_start_index);
+        // `if (!IsVisible) Show();` — unconditional; `Activate()` only when
+        // !HidePlayWnd (activation is a no-op for our flag). Stored BEFORE
+        // `last_playback_result`: for autoclose finishes the tick's
+        // `on_playback_finished` hides the window again, and a LATER
+        // `store(true)` here would resurrect it — flag and result must
+        // become visible to the tick atomically, flag first.
+        self.main_window_visible.store(true, Ordering::SeqCst);
         lock(&self.last_playback_result).push(PlaybackResult {
             generation: self.playback_result_generation.load(Ordering::SeqCst),
             last_cmd_played,
@@ -1845,11 +1854,6 @@ impl Inner {
             mode,
             close_playback_strip: mode == PlayMode::Current,
         });
-        // `if (!IsVisible) Show();` — unconditional; `Activate()` only when
-        // !HidePlayWnd (activation is a no-op for our flag). Stored AFTER
-        // `last_playback_result` so a tick can't observe visible=true with
-        // a stale/absent result and flash the window for `/c` plays.
-        self.main_window_visible.store(true, Ordering::SeqCst);
         if mode == PlayMode::Current {
             // AutoCloseAfterPlayback — PlaybackForm closes itself.
             self.close_playback_strip.store(true, Ordering::SeqCst);

@@ -14,7 +14,33 @@ use openrecorder_engine::settings_store::{
 };
 use openrecorder_engine::HotkeyModifiers;
 
-fn temp_file(name: &str) -> PathBuf {
+/// Temp-dir guard: removes the whole per-test directory on drop so the
+/// suite doesn't leak `openrecorder-settings-test-*` dirs into $TMPDIR.
+struct TempFile {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl std::ops::Deref for TempFile {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.path
+    }
+}
+
+impl AsRef<std::path::Path> for TempFile {
+    fn as_ref(&self) -> &std::path::Path {
+        self.path.as_path()
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn temp_file(name: &str) -> TempFile {
     // Unique dir per test so parallel tests never share files.
     let dir = std::env::temp_dir().join(format!(
         "openrecorder-settings-test-{}-{}",
@@ -23,7 +49,8 @@ fn temp_file(name: &str) -> PathBuf {
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    dir.join("data.json")
+    let path = dir.join("data.json");
+    TempFile { dir, path }
 }
 
 fn as_json(s: &Settings) -> serde_json::Value {

@@ -1416,9 +1416,10 @@ fn type_ahead(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, text:
 fn toggle_row_enabled(st: &mut LauncherState, idx: usize, enabled: bool) {
     if is_ghost_row(idx) {
         let slot = idx - GHOST_ROW_ID_BASE;
-        if let Some(snap) = st.ghosts.get(slot).cloned() {
-            st.runtime
-                .set_ghost_enabled(snap.vk, snap.modifier, enabled);
+        // The runtime ghost is keyed by the row id (`ListViewItem.Tag`
+        // identity) — chord fields can alias between ghost rows.
+        if st.ghosts.get(slot).is_some() {
+            st.runtime.set_ghost_enabled(idx, enabled);
             if let Some(g) = st.ghosts.get_mut(slot) {
                 g.enabled = enabled;
             }
@@ -1455,13 +1456,23 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
     // nested run loop on macOS — mark the owner modal so a second
     // Delete keypress can't stack another confirm.
     state.borrow_mut().dialog_open = true;
-    let confirmed = openrecorder_ui::dialog_shell::message_dialog()
-        .set_title("Confirm")
-        .set_description("Are you sure?")
-        .set_level(rfd::MessageLevel::Warning)
-        .set_buttons(rfd::MessageButtons::YesNo)
-        .show();
+    // rfd's modal loop is panic-capable: an unwind must not latch
+    // `dialog_open` (every owner handler early-returns on it) — reset
+    // before resuming so `guard_ui_action`'s ExceptionForm still leaves
+    // a usable window.
+    let confirmed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        openrecorder_ui::dialog_shell::message_dialog()
+            .set_title("Confirm")
+            .set_description("Are you sure?")
+            .set_level(rfd::MessageLevel::Warning)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+    }));
     state.borrow_mut().dialog_open = false;
+    let confirmed = match confirmed {
+        Ok(v) => v,
+        Err(payload) => std::panic::resume_unwind(payload),
+    };
     if confirmed != rfd::MessageDialogResult::Yes {
         return;
     }
@@ -1479,6 +1490,12 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
         anchor,
         ..
     } = &mut *st;
+    // C# `HotkeyCollection.RemoveAt(val.Index)` throws
+    // ArgumentOutOfRangeException on the FIRST out-of-range view
+    // position (ghost rows can push `view_order` past the store
+    // length) — unhandled, it surfaces through the exception path and
+    // the REMAINING selected items are NOT deleted that click.
+    let mut remove_out_of_range = false;
     for &pos in &positions {
         // `HotkeyCollection.RemoveAt(val.Index)`: `val.Index` is the
         // ListView ROW index, used directly as a HotkeyCollection index
@@ -1490,11 +1507,11 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
         // `Tag` of whichever ListViewItem survives as a ghost row.
         let deleted = runtime.entries().get(pos).cloned();
         let Some(deleted) = deleted else {
-            // `RemoveAt(pos)` out of range — C# throws; the port keeps
-            // its graceful no-op, but must skip BEFORE
-            // `apply_delete_remap` mutates the view (previously the
-            // view shifted while the store didn't -> desync).
-            continue;
+            // Abort the whole delete like the C# throw — entries
+            // already removed above stay removed (the C# partial
+            // progress too); the rest of `positions` is skipped.
+            remove_out_of_range = true;
+            break;
         };
         let after = store_len.saturating_sub(1);
         // View-side remap runs FIRST: it decides whether a ghost row is
@@ -1514,6 +1531,16 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
         store_len = after;
     }
     st.refresh_rows(window);
+    if remove_out_of_range {
+        // Surface the C# `ArgumentOutOfRangeException` through the same
+        // ExceptionForm path as the other fatal errors — its close
+        // quits the event loop, matching the C# process exit after an
+        // unhandled `btnDelete_Click` exception.
+        openrecorder_ui::dialog_shell::show_exception_dialog_in_loop(
+            "System.ArgumentOutOfRangeException: Index was out of range. \
+             Must be non-negative and less than the size of the collection.",
+        );
+    }
 }
 
 /// One `btnDelete_Click` iteration's index bookkeeping
@@ -1521,9 +1548,9 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
 /// factored out for unit tests. Runs BEFORE the store removal so the
 /// ghost-row id it allocates can be handed to
 /// [`LauncherRuntime::remove_entry_remap`]; `deleted` is the store
-/// entry `RemoveAt(pos)` is about to drop (`None` when `pos` is out of
-/// range — C# `RemoveAt` would throw; the port keeps its graceful
-/// no-op).
+/// entry `RemoveAt(pos)` is about to drop (`None` only in tests — the
+/// caller aborts the whole delete on an out-of-range `pos` like the
+/// C# `RemoveAt` throw, so `apply_delete_remap` never sees it).
 ///
 /// `pos` is BOTH the store index removed from the collection (the C#
 /// `val.Index` bug — a view position used as a collection index) AND
@@ -1686,8 +1713,31 @@ fn open_edit_dialog(
     // `ShowDialog`, `RegisterAllHotkeys()` after — hotkeys must not fire
     // while the edit dialog is open.
     state.borrow_mut().dialog_open = true;
-    state.borrow().runtime.unregister_all();
+    // `dialog_open` must not latch if the unregister/dialog
+    // wiring/`show()` panics (rfd/Slint fault) — reset it before the
+    // payload reaches `guard_ui_action`'s ExceptionForm so the owner
+    // window stays usable.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.borrow().runtime.unregister_all();
+        edit_dialog_modal(state, &form, index, is_new, ghost_slot, &window_weak)
+    }));
+    if let Err(payload) = result {
+        state.borrow_mut().dialog_open = false;
+        std::panic::resume_unwind(payload);
+    }
+}
 
+/// The `ShowDialog` body of [`open_edit_dialog`] — callback wiring +
+/// `form.show()`, split out so the caller can `catch_unwind` it and
+/// unlatch `dialog_open` on panic.
+fn edit_dialog_modal(
+    state: &Rc<RefCell<LauncherState>>,
+    form: &LauncherEditHotkeyForm,
+    index: usize,
+    is_new: bool,
+    ghost_slot: Option<usize>,
+    window_weak: &slint::Weak<LauncherWindow>,
+) {
     {
         let weak = form.as_weak();
         let state = Rc::clone(state);
@@ -1703,19 +1753,20 @@ fn open_edit_dialog(
                 let committed = match ghost_slot {
                     Some(slot) => {
                         // `MacroHotkey.KeyCode`/`Modifiers` setters call
-                        // `Hotkey.Reregister` — capture the pre-commit
-                        // chord so the runtime ghost drops the old OS
-                        // registration and arms the new one (updating
-                        // only the snapshot would leave dispatch stale).
-                        let old = state.borrow().ghosts.get(slot).cloned();
+                        // `Hotkey.Reregister` — the runtime ghost drops
+                        // the old OS registration and arms the new one,
+                        // keyed by the ghost ROW id (the snapshot slot's
+                        // `ListViewItem.Tag` identity — updating only the
+                        // snapshot would leave dispatch stale, and chord
+                        // fields can alias between ghost rows).
                         let mut st = state.borrow_mut();
                         let res = match st.ghosts.get_mut(slot) {
                             Some(entry) => draft.commit(entry),
                             None => Ok(()),
                         };
                         if res.is_ok() {
-                            if let (Some(old), Some(entry)) = (old, st.ghosts.get(slot)) {
-                                runtime.ghost_update(old.vk, old.modifier, entry);
+                            if let Some(entry) = st.ghosts.get(slot) {
+                                runtime.ghost_update(index, entry);
                             }
                         }
                         res
@@ -1757,9 +1808,8 @@ fn open_edit_dialog(
                                 // just the display snapshot.
                                 let mut st = state.borrow_mut();
                                 if let Some(entry) = st.ghosts.get_mut(slot) {
-                                    let old = entry.clone();
                                     draft.apply_unchecked(entry);
-                                    runtime.ghost_update(old.vk, old.modifier, entry);
+                                    runtime.ghost_update(index, entry);
                                 }
                             }
                             None => {
@@ -1837,8 +1887,8 @@ fn open_edit_dialog(
         Ok(()) => {
             // `ShowDialog` + `StartPosition.CenterParent` compatibility —
             // centre on the launcher window and raise to modal level.
-            openrecorder_ui::dialog_shell::center_dialog(&form);
-            strips::install_fixed_dialog_chrome(&form);
+            openrecorder_ui::dialog_shell::center_dialog(form);
+            strips::install_fixed_dialog_chrome(form);
             // WinForms focuses the first tabbable control on open —
             // `tbPath` (TabIndex 1; label1 is non-focusable).
             form.invoke_focus_path();
@@ -1850,7 +1900,7 @@ fn open_edit_dialog(
             // Same cleanup the Cancel/X paths run — without it the
             // `btnNew_Click` placeholder entry would survive as a
             // stray empty row.
-            cancel_new_entry(&state, index, is_new, &window_weak);
+            cancel_new_entry(&state, index, is_new, window_weak);
         }
     }
 }
@@ -1879,6 +1929,23 @@ fn cancel_new_entry(
 /// `toolStripButton1_Click` -> `SettingsForm.ShowDialog`.
 fn open_settings_dialog(state: &Rc<RefCell<LauncherState>>) {
     state.borrow_mut().dialog_open = true;
+    // `dialog_open` must not latch if the draft load/`show()` panics —
+    // reset it before the payload reaches `guard_ui_action`'s
+    // ExceptionForm so the owner window stays usable (same guard as
+    // `open_edit_dialog`).
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        settings_dialog_modal(state)
+    }));
+    if let Err(payload) = result {
+        state.borrow_mut().dialog_open = false;
+        std::panic::resume_unwind(payload);
+    }
+}
+
+/// The `ShowDialog` body of [`open_settings_dialog`] — form build +
+/// callback wiring + `form.show()`, split out so the caller can
+/// `catch_unwind` it and unlatch `dialog_open` on panic.
+fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
     let form = match LauncherSettingsForm::new() {
         Ok(f) => f,
         Err(e) => {

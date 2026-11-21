@@ -129,6 +129,18 @@ pub fn send_key(vk: i32, event: KeyboardEventType) {
     send_inputs(&[keyboard_input(num as u16, scan, flags)]);
 }
 
+/// `keybd_event` port for the `MacroCommand.SendControlV` path —
+/// `WinApi.keybd_event(vk, 0, flags, 0)` with `flags` 1 (down) / 3 (up).
+/// `KEYEVENTF_EXTENDEDKEY` is forced on every event (even 'V', which is
+/// not an extended VK) and `wScan` is 0, matching `bScan = 0`. The vk is
+/// passed through verbatim — `keybd_event` applies no SendKey quirk and
+/// no `MapVirtualKey` (unlike [`send_key`]); with no
+/// `KEYEVENTF_SCANCODE` the system derives the scan itself.
+pub fn send_keybd_event(vk: i32, event: KeyboardEventType) {
+    let flags = pure::keybd_event_flags(event == KeyboardEventType::KeyUp);
+    send_inputs(&[keyboard_input(vk as u16, 0, flags)]);
+}
+
 /// Extra surface (not in `PlatformHost`): type `text` as UTF-16
 /// `KEYEVENTF_UNICODE` key events — the C# original has no equivalent (it
 /// always pastes via clipboard), provided for future use. NOTE: emits one

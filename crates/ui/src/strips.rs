@@ -79,7 +79,9 @@ pub const PLAYBACK_STRIP_HEIGHT: i32 = 31;
 /// (`FormBorderStyle.None`) so `Width == ClientSize.Width == 547`, and
 /// `Left = WorkingArea.Width - Width` uses that stale 547 — the strip's
 /// right edge lands `547 - toolStrip.Width` px LEFT of the working-area
-/// edge for short statuses (quirk kept).
+/// edge for short statuses (quirk kept). The 547 is logical px — on
+/// Windows it is DPI-scaled by [`designer_width_px`] before the
+/// subtraction (C# `AutoScaleMode.Font`).
 pub const PLAYBACK_STRIP_DESIGNER_WIDTH: i32 = 547;
 /// RecordForm: `ClientSize 268x30`, then `Width = toolStrip1.Width` (~249 —
 /// reference_recordform.png measures the autosized strip at 249px) and
@@ -91,8 +93,37 @@ pub const RECORD_STRIP_HEIGHT: i32 = 31;
 /// RecordForm ctor runs BEFORE Load: `Left = Bounds.Width - Width` still
 /// sees the designer `Width` (268), then Load resizes the form to the
 /// ~249px toolStrip width — the strip's right edge lands ~19px LEFT of
-/// `Bounds.Width` (quirk kept).
+/// `Bounds.Width` (quirk kept). The 268 is logical px — on Windows it
+/// is DPI-scaled by [`designer_width_px`] before the subtraction.
 pub const RECORD_STRIP_DESIGNER_WIDTH: i32 = 268;
+
+/// The designer `ClientSize.Width` constants are LOGICAL px (96-DPI
+/// units). On Windows the working-area metrics `strip_origin` receives
+/// are PHYSICAL px (PER_MONITOR_AWARE_V2 `SPI_GETWORKAREA` /
+/// `GetSystemMetrics`), while C#'s `AutoScaleMode.Font` expands the
+/// form width by the system DPI before `Left = wa.Width - Width` —
+/// subtracting the raw designer width would park the strip's right edge
+/// `width * (dpi/96 - 1)` px too far right at >100% scaling. Scale the
+/// designer width by the system DPI here so both sides of the
+/// subtraction share units. No-op off Windows: macOS working-area
+/// values are already points (== the designer's logical px).
+#[cfg(windows)]
+fn designer_width_px(width: i32) -> i32 {
+    // `GetDpiForSystem` needs the `Win32_UI_HiDpi` windows-sys feature
+    // this crate doesn't enable — declare the user32 import directly.
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDpiForSystem() -> u32;
+    }
+    // SAFETY: parameterless user32 getter; cannot fail.
+    let dpi = unsafe { GetDpiForSystem() };
+    (width as f32 * dpi as f32 / 96.0) as i32
+}
+
+#[cfg(not(windows))]
+fn designer_width_px(width: i32) -> i32 {
+    width
+}
 
 // ---------- PlaybackForm progress / count math ----------
 
@@ -106,6 +137,10 @@ pub fn playback_progress_value(current: usize, total: usize) -> Option<i32> {
     let num = if total > 0 {
         current as u128 * PLAYBACK_PROGRESS_MAX as u128 / total as u128 + 1
     } else {
+        // C# `curr * 50 / total` throws DivideByZeroException inside the
+        // BeginInvoke progress delegate — only reachable with an empty
+        // cmdCollection. Returning 0 (bar sits empty) is an accepted
+        // divergence; no engine path produces total == 0.
         0
     };
     (num <= PLAYBACK_PROGRESS_MAX as u128).then_some(num as i32)
@@ -266,7 +301,7 @@ pub fn playback_strip_origin(
         wa_top,
         wa_left,
         wa_width,
-        PLAYBACK_STRIP_DESIGNER_WIDTH,
+        designer_width_px(PLAYBACK_STRIP_DESIGNER_WIDTH),
         on_the_right,
     )
 }
@@ -361,7 +396,7 @@ pub fn record_strip_origin(
         wa_left,
         screen_bounds_width,
         // The ctor reads `Width` before Load resizes the form to ~249.
-        RECORD_STRIP_DESIGNER_WIDTH,
+        designer_width_px(RECORD_STRIP_DESIGNER_WIDTH),
         on_the_right,
     )
 }

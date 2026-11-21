@@ -324,7 +324,17 @@ impl PlatformHost for MacosHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        *self.hotkey_tap.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Take-then-drop: `InputTap::drop` joins the tap thread, which
+        // must NOT run while `hotkey_tap` is held — the tap's own
+        // callbacks reach `hotkey_tap` (`ensure_hotkey_tap`'s is_some
+        // check, chord re-registration), so holding the mutex across
+        // `join()` deadlocks joiner↔tap-thread.
+        let old = self
+            .hotkey_tap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(old);
     }
 
     /// Watch for any user input; fires once on the first event. Backed by

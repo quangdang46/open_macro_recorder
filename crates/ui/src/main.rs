@@ -905,6 +905,16 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         });
     }
 
+    // Type-ahead buffers shared with the shell tick below: WinForms
+    // resets each dropdown's incremental-search buffer when it closes,
+    // but the close paths that matter most (body click-away, popup
+    // close buttons) reset the `menu-*`/`context-*`/palette open-state
+    // properties Slint-side with no Rust callback — the tick watches
+    // the open->closed edges and clears the matching buffer.
+    let menu_type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
+    let context_type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
+    let popup_type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
+
     // MenuStrip keyboard navigation (MainForm.cs `menuStrip1`): Alt/F10
     // toggles menu mode, arrows move the highlight skipping
     // sep/invisible/disabled rows, Enter dispatches the selected item
@@ -945,8 +955,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         // Incremental-search buffer: (text, last-keystroke). Resets after
         // a 1s pause; a repeated final char restarts the buffer so
-        // "sss" cycles S-items like WinForms.
-        let type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
+        // "sss" cycles S-items like WinForms. Menu-close reset happens
+        // in the shell tick (see `menu_type_buf` above).
+        let type_buf = Rc::clone(&menu_type_buf);
         window.on_menu_nav_char(move |text| {
             guard_ui_callback(|| {
                 let Some(win) = weak.upgrade() else {
@@ -1044,8 +1055,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         // Incremental-search buffer: (text, last-keystroke). Resets after
         // a 1s pause; a repeated final char restarts the buffer so
-        // "sss" cycles S-items like WinForms.
-        let type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
+        // "sss" cycles S-items like WinForms. Menu-close reset happens
+        // in the shell tick (see `context_type_buf` above).
+        let type_buf = Rc::clone(&context_type_buf);
         window.on_context_nav_char(move |text| {
             guard_ui_callback(|| {
                 let Some(win) = weak.upgrade() else {
@@ -1181,8 +1193,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         // Incremental-search buffer: (text, last-keystroke). Resets after
         // a 1s pause; a repeated final char restarts the buffer so
-        // "sss" cycles S-items like WinForms.
-        let type_buf = Rc::new(RefCell::new((String::new(), std::time::Instant::now())));
+        // "sss" cycles S-items like WinForms. Popup-close reset happens
+        // in the shell tick (see `popup_type_buf` above).
+        let type_buf = Rc::clone(&popup_type_buf);
         window.on_popup_nav_char(move |text| {
             guard_ui_callback(|| {
                 let Some(win) = weak.upgrade() else {
@@ -1430,6 +1443,11 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let weak = window.as_weak();
         let ctx = ctx.clone();
         let autoclose = launch.autoclose;
+        // Type-ahead buffers for the open->closed edge reset (see the
+        // `*_type_buf` declarations above the nav callbacks).
+        let menu_type_buf = Rc::clone(&menu_type_buf);
+        let context_type_buf = Rc::clone(&context_type_buf);
+        let popup_type_buf = Rc::clone(&popup_type_buf);
         // `_bAutoPlayAlreadyLaunched` is one-shot: `frmPlay_PlaybackFinished`
         // resets it, so only the FIRST finished playback can autoclose.
         let autoplay_pending = Cell::new(autoplay_launched);
@@ -1444,6 +1462,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let mut strip_hide_ticks = 0u32;
         let mut playback_hide_ticks = 0u32;
         let mut was_recording = false;
+        // Previous-tick open states for the type-ahead close reset.
+        let mut menu_open_was = false;
+        let mut context_open_was = false;
+        let mut popup_open_was = false;
         let mut strip_shown = false;
         let mut strip_paused: Option<bool> = None;
         let mut playback_strip_shown = false;
@@ -1474,7 +1496,36 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         tick.start(slint::TimerMode::Repeated, SHELL_TICK, move || {
             guard_ui_action(|| {
                 let Some(win) = weak.upgrade() else { return };
-                let cutoff_px = win.get_palette_overflow_cutoff().round() as i32;
+                // WinForms resets each dropdown's incremental-search
+                // buffer when it closes. Esc/activation close through
+                // the nav callbacks, but click-away and popup close
+                // buttons reset the open-state properties Slint-side —
+                // no Rust callback fires — so watch the edges here. The
+                // predicates mirror the `key-pressed` gates in
+                // `main_window.slint` that forward the `*-nav-char` keys.
+                let menu_open = win.get_menu_open_index() >= 0 || win.get_menu_kb();
+                if menu_open_was && !menu_open {
+                    menu_type_buf.borrow_mut().0.clear();
+                }
+                menu_open_was = menu_open;
+                let context_open = win.get_context_menu_visible();
+                if context_open_was && !context_open {
+                    context_type_buf.borrow_mut().0.clear();
+                }
+                context_open_was = context_open;
+                let popup_open = win.get_open_menu() >= 0
+                    || win.get_palette_open_index() >= 0
+                    || win.get_palette_overflow_open();
+                if popup_open_was && !popup_open {
+                    popup_type_buf.borrow_mut().0.clear();
+                }
+                popup_open_was = popup_open;
+                // `item-avail` is a float px length; the rail hides a row
+                // when `bottom > item-avail`, so floor the cutoff — for
+                // integer row bottoms `bottom > floor(x)` is exactly
+                // `bottom > x`. round() could leave a row hidden in the
+                // rail yet absent from the overflow popup.
+                let cutoff_px = win.get_palette_overflow_cutoff().floor() as i32;
                 if last_overflow_cutoff != Some(cutoff_px) {
                     last_overflow_cutoff = Some(cutoff_px);
                     let entries = ui::palette::palette_overflow_slint_entries(cutoff_px);
@@ -1607,23 +1658,35 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         // must not leave `finish_in_progress` latched — every
                         // later finish would then dedup away silently.
                         guard_ui_action(|| {
-                            let last = results.len() - 1;
                             for (i, r) in results.into_iter().enumerate() {
-                                dialog_shell::on_playback_finished(
-                                    &ctx,
-                                    // The autoplay flag belongs to the newest
-                                    // finish in the batch.
-                                    if i == last {
-                                        autoplay_pending.replace(false)
-                                    } else {
-                                        false
-                                    },
-                                    autoclose,
-                                    r.last_cmd_played,
-                                    r.start_index,
-                                    r.mode,
-                                    &win,
-                                );
+                                // `_bAutoPlayAlreadyLaunched` is consumed
+                                // by the FIRST `PlaybackFinished` in C# —
+                                // the earliest queued finish owns it.
+                                let autoplay = if i == 0 {
+                                    autoplay_pending.replace(false)
+                                } else {
+                                    false
+                                };
+                                // Per-result guard: a panic mid-batch must
+                                // not drop the remaining finishes' tails
+                                // (selection restore, window show/hide).
+                                if let Err(e) =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        dialog_shell::on_playback_finished(
+                                            &ctx,
+                                            autoplay,
+                                            autoclose,
+                                            r.last_cmd_played,
+                                            r.start_index,
+                                            r.mode,
+                                            &win,
+                                        );
+                                    }))
+                                {
+                                    dialog_shell::show_exception_dialog_in_loop(
+                                        &dialog_shell::panic_text(&*e),
+                                    );
+                                }
                             }
                         });
                         finish_in_progress.set(false);
@@ -2122,15 +2185,19 @@ fn apply_startup_geometry(
         .unwrap_or((screen_w, screen_h));
     let top = csharp_window_origin(settings.window_top, screen_h, wa.1, 700);
     let left = csharp_window_origin(settings.window_left, screen_w, wa.0, 900);
-    let w = if settings.window_width > 0 {
-        settings.window_width
-    } else {
+    // `-1` is the port's unset sentinel (C# `GetValue` defaults are
+    // 900/700); any other stored value — including hand-edited
+    // 0/negative — passes through raw like the C# `Width`/`Height`
+    // setters, which WinForms clamps to its own minimum.
+    let w = if settings.window_width == -1 {
         900
-    };
-    let h = if settings.window_height > 0 {
-        settings.window_height
     } else {
+        settings.window_width
+    };
+    let h = if settings.window_height == -1 {
         700
+    } else {
+        settings.window_height
     };
     // C# `Width`/`Height` are OUTER dims including the Windows
     // non-client frame (~4px side borders each, ~31px caption + ~3px

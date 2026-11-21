@@ -124,13 +124,18 @@ pub fn if_test_result_text(ok: bool) -> &'static str {
 // ---------------------------------------------------------------------------
 
 /// `Convert.ToUInt32(text, 16)`: trims surrounding whitespace, accepts
-/// mixed-case hex, rejects empty, signs, `0x` prefixes and >u32 values.
+/// mixed-case hex AND an optional `0x`/`0X` prefix, rejects empty,
+/// signs and >u32 values.
 pub fn parse_color_hex(text: &str) -> Option<u32> {
     let t = text.trim();
-    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let digits = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    u32::from_str_radix(t, 16).ok()
+    u32::from_str_radix(digits, 16).ok()
 }
 
 /// `color.ToString("X6")` — the dialog's hex text format.
@@ -1440,7 +1445,7 @@ fn notify_test_eval<T>(
 /// `command.lock().to_line()` — the batch-3 loaders read the serialized
 /// line because the trait object can't be downcast (see module docs).
 fn command_line(cmd: &SharedCommand) -> Option<String> {
-    cmd.lock().ok().map(|c| c.to_line())
+    Some(cmd.lock().unwrap_or_else(|e| e.into_inner()).to_line())
 }
 
 /// `PixelSearchDraft` loader gated on the expected command name —
@@ -2700,7 +2705,8 @@ mod tests {
         assert_eq!(parse_color_hex(""), None);
         assert_eq!(parse_color_hex("   "), None);
         assert_eq!(parse_color_hex("GGGGGG"), None);
-        assert_eq!(parse_color_hex("0xFF8000"), None);
+        assert_eq!(parse_color_hex("0xFF8000"), Some(0xFF8000)); // Convert.ToUInt32(_,16) accepts 0x
+        assert_eq!(parse_color_hex("0x"), None);
         assert_eq!(parse_color_hex("-FF8000"), None);
         assert_eq!(parse_color_hex("100000000"), None); // > u32
         assert_eq!(format_color_hex(0xFF8000), "FF8000");

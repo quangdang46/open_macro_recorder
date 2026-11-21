@@ -451,6 +451,14 @@ fn play_payload_with(
         ..Default::default()
     };
     if let Some(line) = &trailer_line {
+        // `extp_etl` `Settings` static ctor + `ReadSettings` start from
+        // `(Keys)0`/`None` and set all six fields unconditionally — a
+        // partial trailer must not inherit the recorder's Q+Ctrl/P+Ctrl
+        // defaults `Settings::default()` carries.
+        settings.abort_play_key = 0;
+        settings.pause_play_key = 0;
+        settings.abort_play_key_mod = eng::HotkeyModifiers(0);
+        settings.pause_play_key_mod = eng::HotkeyModifiers(0);
         eng::apply_compiled_exe_trailer(&mut settings, line);
     } else {
         // `extp_etl` `Settings` static ctor sets AbortPlayKey/PausePlayKey

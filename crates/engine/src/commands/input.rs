@@ -1254,6 +1254,14 @@ mod tests {
                 .unwrap()
                 .push(format!("key:{vk}:{:?}", event));
         }
+        fn send_keybd_event(&self, vk: i32, event: KeyboardEventType) {
+            // Distinct tag so tests can prove SendControlV routes through
+            // the keybd_event port, not the generic send_key path.
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("keybd:{vk}:{:?}", event));
+        }
         fn clipboard_get_text(&self) -> Option<String> {
             // &self — reads aren't logged; writers are.
             self.clipboard.lock().unwrap().clone()
@@ -1791,10 +1799,10 @@ mod tests {
         assert_eq!(
             *host.events.lock().unwrap(),
             vec![
-                "key:162:KeyDown",
-                "key:86:KeyDown",
-                "key:86:KeyUp",
-                "key:162:KeyUp",
+                "keybd:162:KeyDown",
+                "keybd:86:KeyDown",
+                "keybd:86:KeyUp",
+                "keybd:162:KeyUp",
             ]
         );
     }
@@ -1817,10 +1825,10 @@ mod tests {
             vec![
                 "clip:clear",
                 "clip:set:hi",
-                "key:162:KeyDown",
-                "key:86:KeyDown",
-                "key:86:KeyUp",
-                "key:162:KeyUp",
+                "keybd:162:KeyDown",
+                "keybd:86:KeyDown",
+                "keybd:86:KeyUp",
+                "keybd:162:KeyUp",
                 "clip:set:old",
             ]
         );

@@ -204,6 +204,10 @@ impl PlatformHost for MockHost {
         self.record("send_key", format!("(vk={vk}, {event:?})"));
     }
 
+    fn send_keybd_event(&self, vk: i32, event: KeyboardEventType) {
+        self.record("send_keybd_event", format!("(vk={vk}, {event:?})"));
+    }
+
     fn try_register_hotkey(
         &self,
         vk: i32,

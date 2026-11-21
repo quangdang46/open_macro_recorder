@@ -3603,9 +3603,15 @@ pub fn on_playback_finished(
         return;
     }
     // `Show()` then `if (!HidePlayWnd) BringToFront + SetForegroundWindow`.
-    let _ = window.show();
-    if !ctx.state.borrow().settings().hide_play_wnd {
-        crate::strips::foreground_window(window.window());
+    // Skip the OS-level show while a capture picker has the main window
+    // hidden (`HideMacroRecorder`) — C#'s form is only transparent there,
+    // never `Hide()`n, so its `Show()` is a no-op; ours would flash the
+    // window until the next tick's hide phase re-hides it.
+    if ctx.recorder.main_window_visible() {
+        let _ = window.show();
+        if !ctx.state.borrow().settings().hide_play_wnd {
+            crate::strips::foreground_window(window.window());
+        }
     }
 }
 
@@ -3652,5 +3658,49 @@ pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
     match location {
         Some(loc) => format!("panic: {msg}\nat {loc}"),
         None => format!("panic: {msg}"),
+    }
+}
+
+// ---------- tests ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wedge guard's happy path: `show()`'s answer is forwarded on the
+    /// reply channel unchanged (the playback worker's `rx.recv()`).
+    #[test]
+    fn guarded_reply_rfd_delivers_show_result() {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        guarded_reply_rfd(tx, "fallback".to_string(), || "real answer".to_string());
+        assert_eq!(rx.recv().unwrap(), "real answer");
+    }
+
+    /// A panicking `show()` must still deliver `fallback` — otherwise the
+    /// dropped `Sender` leaves `rx.recv()` blocked forever and `playing`
+    /// wedges with the hotkeys never re-armed.
+    #[test]
+    fn guarded_reply_rfd_panic_delivers_unit_fallback() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        guarded_reply_rfd(tx, (), || panic!("dialog construction blew up"));
+        assert_eq!(rx.recv().unwrap(), ());
+    }
+
+    /// Same wedge guard for a value-typed reply (the Yes/No `bool` case):
+    /// panic -> the dismissed-dialog answer (`false`), not a lost reply.
+    #[test]
+    fn guarded_reply_rfd_panic_delivers_bool_fallback() {
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        guarded_reply_rfd(tx, false, || -> bool { panic!("rfd show panicked") });
+        assert!(!rx.recv().unwrap());
+    }
+
+    /// The fallback is a distinct value from any real answer, proving the
+    /// panic path (not a lucky `Ok`) produced it.
+    #[test]
+    fn guarded_reply_rfd_fallback_is_not_the_show_answer() {
+        let (tx, rx) = std::sync::mpsc::channel::<i32>();
+        guarded_reply_rfd(tx, -1, || -> i32 { panic!("boom") });
+        assert_eq!(rx.recv().unwrap(), -1);
     }
 }

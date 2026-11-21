@@ -3345,7 +3345,7 @@ mod tests {
 
     #[test]
     fn dialog_kind_coverage_matches_edit_form_registry() {
-        // All 41 editable command names map; the 9 NonEditable don't.
+        // All 39 editable command names map; the 9 NonEditable don't.
         for name in [
             "MOUSE",
             "KEYBOARD",

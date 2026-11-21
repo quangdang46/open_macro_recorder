@@ -757,3 +757,122 @@ mod tests {
         );
     }
 }
+
+// ---------- poisoned-mutex recovery ----------
+//
+// Every serializer locks each `SharedCommand` with
+// `unwrap_or_else(|e| e.into_inner())`: a command whose `process()` (or any
+// other holder) panicked mid-lock leaves a poisoned mutex, and the writer
+// must still emit that command's line rather than skipping it (a skipped
+// line would silently drop the command from a saved .mcr). These tests
+// poison the guard on purpose and assert the line survives.
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+    use crate::command::MacroCommand;
+    use crate::commands::flow::{CommentCommand, LabelCommand};
+    use crate::commands::input::{DelayCommand, KeyboardCommand};
+    use crate::primitives::KeyboardEventType;
+    use std::sync::{Arc, Mutex};
+
+    fn cmd(c: impl MacroCommand + 'static) -> SharedCommand {
+        Arc::new(Mutex::new(c))
+    }
+
+    fn delay(ms: i32) -> SharedCommand {
+        cmd(DelayCommand {
+            pause_in_milliseconds: ms,
+            randomize: false,
+            randomize_milliseconds: 0,
+        })
+    }
+
+    fn label(name: &str) -> SharedCommand {
+        cmd(LabelCommand {
+            label_name: name.to_string(),
+        })
+    }
+
+    fn key(vk: i32) -> SharedCommand {
+        cmd(KeyboardCommand {
+            key_code: vk,
+            key_event_type: KeyboardEventType::KeyDown,
+        })
+    }
+
+    fn comment(text: &str) -> SharedCommand {
+        cmd(CommentCommand {
+            text: text.to_string(),
+        })
+    }
+
+    /// Poison `shared`'s mutex: panic while holding the guard so the next
+    /// `lock()` returns `Err(PoisonError)`.
+    fn poison(shared: &SharedCommand) {
+        let inner = shared.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = inner.lock().unwrap();
+            panic!("intentional mutex poison");
+        }));
+        // Sanity: the mutex really is poisoned now.
+        assert!(shared.lock().is_err());
+    }
+
+    #[test]
+    fn serialize_commands_recovers_poisoned_command() {
+        let poisoned_label = label("a");
+        poison(&poisoned_label);
+        let commands = vec![poisoned_label, key(65)];
+        assert_eq!(
+            serialize_commands(&commands),
+            "LABEL : a\nKeyboard : A : KeyDown\n"
+        );
+    }
+
+    #[test]
+    fn serialize_commands_with_delay_prefixes_recovers_both_locks() {
+        // The delay-prefix path locks the command TWICE per iteration: once
+        // for `delay_prefix_ms()` and once for `to_line()` — plus a lock on
+        // the NEXT command for the folded line. Poison every participant.
+        let poisoned_delay = delay(500);
+        let poisoned_next = key(66);
+        poison(&poisoned_delay);
+        poison(&poisoned_next);
+        let commands = vec![poisoned_delay, poisoned_next];
+        assert_eq!(
+            serialize_commands_with_delay_prefixes(&commands),
+            "500 : Keyboard : B : KeyDown\n"
+        );
+    }
+
+    #[test]
+    fn serialize_commands_with_delay_prefixes_recovers_plain_branch() {
+        // A poisoned non-delay command takes the else-branch single lock.
+        let poisoned_comment = comment("still here");
+        poison(&poisoned_comment);
+        let commands = vec![poisoned_comment];
+        assert_eq!(
+            serialize_commands_with_delay_prefixes(&commands),
+            "COMMENT : still here\n"
+        );
+    }
+
+    #[test]
+    fn write_commands_to_file_recovers_poisoned_command() {
+        let path =
+            std::env::temp_dir().join(format!("mcr_write_poison_{}.mcr", std::process::id()));
+        let poisoned = label("keepme");
+        poison(&poisoned);
+        let commands = vec![poisoned, delay(0)];
+        write_commands_to_file(&path, &commands).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!(
+                "LABEL : keepme\nDELAY : 0{}",
+                if cfg!(windows) { "\r\n" } else { "\n" }
+            )
+        );
+        std::fs::remove_file(&path).ok();
+    }
+}

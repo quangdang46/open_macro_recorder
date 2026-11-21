@@ -1,6 +1,7 @@
 //! E2E permission probe — reports macOS TCC preflight status and runs
 //! functional checks for each gated capability. Run:
 //!   cargo run -p openrecorder-engine --example e2e_perm_probe
+#![cfg(target_os = "macos")]
 
 use openrecorder_engine::backends::macos::{permissions, MacInputRecorder, MacosHost};
 use openrecorder_engine::host::PlatformHost;

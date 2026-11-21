@@ -138,10 +138,18 @@ struct Inner {
 /// A deleted entry's orphaned `MacroHotkey` — see [`Inner::ghosts`].
 #[derive(Clone)]
 struct GhostHotkey {
-    /// The entry snapshot: the fields the ghost ROW displays and the
-    /// chord `set_ghost_enabled`/`ghost_update` are keyed by. `vk`/
-    /// `modifier` can diverge from `armed` after a hotkey edit — see
-    /// `armed`.
+    /// The bin's ghost ROW id (`GHOST_ROW_ID_BASE` + snapshot slot) —
+    /// the `ListViewItem.Tag` identity [`Inner::set_ghost_enabled`] /
+    /// [`Inner::ghost_update`] key on. NOT the chord: two deleted
+    /// entries can share a display chord (one armed, one not) and C#'s
+    /// per-row `Tag` never aliases. `None` for registered-squat ghosts
+    /// whose `ListViewItem` did NOT survive the delete — no row means
+    /// no checkbox/edit path; only `chord_held`/`hotkey_pressed` see it.
+    ghost_row: Option<usize>,
+    /// The entry snapshot: the fields the ghost ROW displays, kept in
+    /// sync with the bin's `ghosts` slot by [`Inner::ghost_update`].
+    /// `vk`/`modifier` can diverge from `armed` after a hotkey edit —
+    /// see `armed`.
     entry: crate::launcher::HotkeyEntry,
     /// The chord actually armed at the OS — the `RegisterHotKey`
     /// arguments — while `entry.registered` is set; `None` while C#'s
@@ -281,12 +289,14 @@ impl PlaybackHost for LauncherPlaybackHost {
         }
     }
 
-    /// `ResumePlayWaitForUser`: `_engine.RegisterPlaybackHotkeys()` +
-    /// restart the mouse poll.
+    /// `ResumePlayWaitForUser`: `_engine.RegisterPlaybackHotkeys()`.
+    /// The mouse-poll restart is engine-side — `PlaybackProxy::
+    /// resume_play_wait_for_user` calls `Shared::restart_mouse_pause_polling`
+    /// right after this host callback, so a host-side call here would
+    /// spawn a second mouse-poll generation.
     fn resume_play_wait_for_user(&mut self) {
         if let Some(inner) = self.inner() {
             inner.engine.register_playback_hotkeys();
-            inner.engine.restart_mouse_pause_polling();
             self.push(UiRequest::PlaybackWaitUser { waiting: false });
         }
     }
@@ -501,6 +511,7 @@ impl LauncherRuntime {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(GhostHotkey {
+                    ghost_row,
                     entry: entry.clone(),
                     armed,
                 });
@@ -542,21 +553,45 @@ impl LauncherRuntime {
     /// does that), so this only writes the entry — `registered` resets
     /// and the surrounding `register_all` re-arms it.
     pub fn update_entry(&self, index: usize, entry: crate::launcher::HotkeyEntry) {
-        let mut store = self.inner.store_lock();
-        if let Some(slot) = store.entries.get_mut(index) {
-            *slot = entry;
-        }
+        self.write_entry(index, entry);
     }
 
-    /// Store-only write — no hotkey (un)registration. Used by the
-    /// `EditHotkeyForm` failed-OK path: C# `btnOK_Click` assigns
-    /// `Macropath`/`KeyCode`/`Modifiers` even when the path is invalid
-    /// (the close is cancelled but the mutation sticks), and hotkeys
-    /// only re-register when the dialog finally closes.
+    /// Store-only write — no hotkey (un)registration of the NEW chord.
+    /// Used by the `EditHotkeyForm` failed-OK path: C# `btnOK_Click`
+    /// assigns `Macropath`/`KeyCode`/`Modifiers` even when the path is
+    /// invalid (the close is cancelled but the mutation sticks), and
+    /// hotkeys only re-register when the dialog finally closes.
     pub fn store_entry(&self, index: usize, entry: crate::launcher::HotkeyEntry) {
-        let mut store = self.inner.store_lock();
-        if let Some(slot) = store.entries.get_mut(index) {
-            *slot = entry;
+        self.write_entry(index, entry);
+    }
+
+    /// Shared body of [`Self::update_entry`]/[`Self::store_entry`].
+    /// `OpenForEditing`'s UnregisterAll/RegisterAll contract already
+    /// cleared every `registered` flag before the dialog opened, but
+    /// the flag is forced off on the incoming entry anyway — a stale
+    /// clone must not resurrect a chord claim the OS no longer honours
+    /// — and a slot that still claims registration (contract violated)
+    /// gets its OS chord dropped like `unregister_entry_at` would.
+    fn write_entry(&self, index: usize, entry: crate::launcher::HotkeyEntry) {
+        let mut entry = entry;
+        entry.registered = false;
+        let stale = {
+            let mut store = self.inner.store_lock();
+            match store.entries.get_mut(index) {
+                Some(slot) => {
+                    let stale = if slot.registered {
+                        Some((slot.vk, slot.modifier & 0x0F))
+                    } else {
+                        None
+                    };
+                    *slot = entry;
+                    stale
+                }
+                None => return,
+            }
+        };
+        if let Some((vk, mods)) = stale {
+            self.inner.host.unregister_hotkey(vk, HotkeyModifiers(mods));
         }
     }
 
@@ -581,24 +616,18 @@ impl LauncherRuntime {
     }
 
     /// Ghost-row checkbox (`lstHotKeys_ItemChecked` on an orphan row)
-    /// — [`Inner::set_ghost_enabled`]. `vk`/`modifier` identify the
-    /// runtime ghost by its chord; the caller passes its ghost-row
-    /// snapshot's fields.
-    pub fn set_ghost_enabled(&self, vk: i32, modifier: i32, enabled: bool) {
-        self.inner.set_ghost_enabled(vk, modifier, enabled);
+    /// — [`Inner::set_ghost_enabled`]. `ghost_row` is the row id
+    /// (`GHOST_ROW_ID_BASE` + snapshot slot) — the `ListViewItem.Tag`
+    /// identity, so ghosts sharing a display chord don't alias.
+    pub fn set_ghost_enabled(&self, ghost_row: usize, enabled: bool) {
+        self.inner.set_ghost_enabled(ghost_row, enabled);
     }
 
     /// Ghost-row hotkey-field commit — [`Inner::ghost_update`], the
-    /// `Hotkey.Reregister` equivalent for orphan entries. `old_vk`/
-    /// `old_modifier` are the ghost's chord BEFORE the edit; `entry`
-    /// is the committed snapshot.
-    pub fn ghost_update(
-        &self,
-        old_vk: i32,
-        old_modifier: i32,
-        entry: &crate::launcher::HotkeyEntry,
-    ) {
-        self.inner.ghost_update(old_vk, old_modifier, entry);
+    /// `Hotkey.Reregister` equivalent for orphan entries. `ghost_row`
+    /// is the row id; `entry` is the committed snapshot.
+    pub fn ghost_update(&self, ghost_row: usize, entry: &crate::launcher::HotkeyEntry) {
+        self.inner.ghost_update(ghost_row, entry);
     }
 
     /// `MainForm_FormClosing` -> `SaveHotkeysToRegistry`.
@@ -1041,15 +1070,16 @@ impl Inner {
     /// `_hotkey_Pressed` -> `Replay`), enabling registers it again
     /// (`Hotkey.Register` fails silently on 1409 like a taken chord).
     ///
-    /// `vk`/`mods` identify the runtime ghost by its DISPLAY chord —
-    /// the bin passes its ghost-row snapshot's fields, kept in sync
-    /// with `GhostHotkey::entry` by [`Self::ghost_update`]. Every
-    /// deleted entry that produced a ghost row has a runtime ghost,
-    /// registered or not: C#'s orphaned `MacroHotkey` object stays
-    /// alive either way, so checking the box on a never-registered
-    /// orphan really does `RegisterHotkey` (and unchecking an
-    /// already-unregistered one is the `_hotkey.Registered` guard
-    /// no-op).
+    /// `ghost_row` identifies the runtime ghost by its ROW id — the
+    /// bin's `GHOST_ROW_ID_BASE` + snapshot slot, i.e. the
+    /// `ListViewItem.Tag` identity. Keying on the display chord instead
+    /// would alias two deleted entries that share one (one armed, one
+    /// not); C#'s per-item `Tag` never does. Every deleted entry that
+    /// produced a ghost row has a runtime ghost, registered or not:
+    /// C#'s orphaned `MacroHotkey` object stays alive either way, so
+    /// checking the box on a never-registered orphan really does
+    /// `RegisterHotkey` (and unchecking an already-unregistered one is
+    /// the `_hotkey.Registered` guard no-op).
     ///
     /// FIDELITY NOTE: C# hotkeys are per-`MacroHotkey`; ours are
     /// chord-keyed with ONE OS registration + dispatch callback per
@@ -1059,14 +1089,10 @@ impl Inner {
     /// `enabled` is also honoured inside `hotkey_pressed`/`chord_held`
     /// as a guard, so a disabled ghost can never replay even if a
     /// stale callback fires.
-    fn set_ghost_enabled(&self, vk: i32, mods: i32, enabled: bool) {
-        let mods = mods & 0x0F;
-        let armed = {
+    fn set_ghost_enabled(&self, ghost_row: usize, enabled: bool) {
+        let (vk, mods, armed) = {
             let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(g) = ghosts
-                .iter_mut()
-                .find(|g| g.entry.vk == vk && (g.entry.modifier & 0x0F) == mods)
-            else {
+            let Some(g) = ghosts.iter_mut().find(|g| g.ghost_row == Some(ghost_row)) else {
                 return;
             };
             if g.entry.enabled == enabled {
@@ -1076,7 +1102,11 @@ impl Inner {
             // The chord is released on disable; on enable `armed` is
             // re-earned by the `try_register_hotkey` below.
             g.entry.registered = false;
-            g.armed.take()
+            // The display chord comes from the ghost's own snapshot —
+            // identical to what the bin's ghost row shows.
+            let vk = g.entry.vk;
+            let mods = g.entry.modifier & 0x0F;
+            (vk, mods, g.armed.take())
         };
         if !enabled {
             // `UnregisterHotkey` frees the ARMED chord (`_id`-keyed in
@@ -1115,7 +1145,7 @@ impl Inner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter_mut()
-                .find(|g| g.entry.vk == vk && (g.entry.modifier & 0x0F) == mods)
+                .find(|g| g.ghost_row == Some(ghost_row))
             {
                 g.armed = Some((vk, mods));
                 g.entry.registered = true;
@@ -1127,37 +1157,39 @@ impl Inner {
     /// for a ghost (orphan) entry: C# unregisters the old chord and
     /// registers the new one IMMEDIATELY — the setters fire even on
     /// `EditHotkeyForm.btnOK_Click`'s failed-OK path, which writes the
-    /// fields before cancelling the close. `old_vk`/`old_mods`
-    /// identify the runtime ghost by its DISPLAY chord before the
-    /// edit; `entry` is the committed snapshot (path/vk/modifier/
-    /// enabled — the same object the bin's ghost row displays).
+    /// fields before cancelling the close. `ghost_row` identifies the
+    /// runtime ghost by its ROW id (the `ListViewItem.Tag` identity —
+    /// chord fields can alias between ghosts); `entry` is the committed
+    /// snapshot (path/vk/modifier/enabled — the same object the bin's
+    /// ghost row displays).
     ///
     /// BUG-FOR-BUG (EditHotkeyForm.cs `btnOK_Click` field order +
     /// Hotkey.cs): `KeyCode` is assigned BEFORE `Modifiers`, and only
     /// the `KeyCode` setter calls `Reregister` — `Modifiers` is an
     /// auto-property that never re-registers. So the OS hotkey ends up
     /// bound to (NEW vk, OLD modifiers) while the row displays
-    /// (NEW vk, NEW modifiers). `old_mods` — the pre-edit `Modifiers`
-    /// value — is therefore the modifier set the re-registration uses.
-    fn ghost_update(&self, old_vk: i32, old_mods: i32, entry: &crate::launcher::HotkeyEntry) {
-        let old_mods = old_mods & 0x0F;
-        let (pos, armed) = {
+    /// (NEW vk, NEW modifiers). The pre-edit `Modifiers` value — read
+    /// off the ghost's own snapshot before it is overwritten, kept in
+    /// sync with the bin's ghost row — is therefore the modifier set
+    /// the re-registration uses.
+    fn ghost_update(&self, ghost_row: usize, entry: &crate::launcher::HotkeyEntry) {
+        let (pos, armed, old_mods) = {
             let mut ghosts = self.ghosts.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(pos) = ghosts
-                .iter()
-                .position(|g| g.entry.vk == old_vk && (g.entry.modifier & 0x0F) == old_mods)
-            else {
+            let Some(pos) = ghosts.iter().position(|g| g.ghost_row == Some(ghost_row)) else {
                 return;
             };
             // `_hotkey.Registered` -> `Reregister` only acts when armed.
             let armed = ghosts[pos].armed.take();
+            // Pre-edit `Modifiers` — the value `KeyCode`'s `Reregister`
+            // still sees (see the doc comment above).
+            let old_mods = ghosts[pos].entry.modifier & 0x0F;
             let g = &mut ghosts[pos];
             g.entry.vk = entry.vk;
             g.entry.modifier = entry.modifier;
             g.entry.path = entry.path.clone();
             g.entry.enabled = entry.enabled;
             g.entry.registered = false;
-            (pos, armed)
+            (pos, armed, old_mods)
         };
         let Some((avk, amods)) = armed else {
             // Never armed (`_registered` false) — `Reregister` is a
@@ -1166,7 +1198,7 @@ impl Inner {
         };
         // `Hotkey.Reregister` order: unregister the old chord first —
         // the ARMED chord, which can differ from the pre-edit display
-        // chord `(old_vk, old_mods)` after an earlier quirky edit —
+        // chord after an earlier quirky edit —
         // including when the chord is unchanged (path-only edit),
         // which then re-registers below. Same `chord_held` guard as
         // `set_ghost_enabled`'s disable path: never tear down an OS
@@ -1177,6 +1209,12 @@ impl Inner {
         // `Register` runs while `Modifiers` still holds the PRE-edit
         // value: the OS chord becomes (new vk, OLD mods) even though
         // the stored/displayed snapshot keeps (new vk, new mods).
+        // DIVERGENCE: committing "None" (vk=0) makes C# `Hotkey.Register`
+        // throw NotSupportedException("You cannot register an empty
+        // hotkey") out of the `KeyCode` setter -> unhandled -> the
+        // exception dialog; the port silently leaves the ghost unarmed
+        // (the old chord was already unregistered above — same end
+        // state minus the dialog).
         if entry.is_empty() || self.chord_held(entry.vk, old_mods) {
             return;
         }
@@ -1952,10 +1990,12 @@ mod tests {
 
         let (rt, host) = runtime_with(vec![entry(0x58, 0, &path, true)]);
         rt.register_all();
-        assert!(rt.remove_entry(0).is_some()); // registered -> runtime ghost
+        // Registered entry deleted under a surviving ghost row -> the
+        // runtime ghost is keyed by the row id (`ListViewItem.Tag`).
+        assert!(rt.remove_entry_remap(0, Some(GHOST_ROW_ID_BASE)).is_some());
         assert!(host.calls_named("unregister_hotkey").is_empty());
 
-        rt.set_ghost_enabled(0x58, 0, false);
+        rt.set_ghost_enabled(GHOST_ROW_ID_BASE, false);
         assert_eq!(host.calls_named("unregister_hotkey").len(), 1);
         // The chord is gone from the backend — nothing can fire it.
         assert!(!host.press_registered_hotkey(0x58));
@@ -1970,7 +2010,7 @@ mod tests {
 
         // Re-enabling the ghost while the chord is taken fails silently
         // like C#'s 1409 — and the live entry keeps dispatching.
-        rt.set_ghost_enabled(0x58, 0, true);
+        rt.set_ghost_enabled(GHOST_ROW_ID_BASE, true);
         assert!(host.press_registered_hotkey(0x58));
         assert!(rt.is_playing());
         wait_until_stopped(&rt);
@@ -1990,11 +2030,12 @@ mod tests {
 
         let (rt, host) = runtime_with(vec![entry(0x58, 0, &path, true)]);
         rt.register_all();
-        assert!(rt.remove_entry(0).is_some());
+        assert!(rt.remove_entry_remap(0, Some(GHOST_ROW_ID_BASE)).is_some());
 
-        // Commit a new hotkey on the ghost (vk 0x58 -> 0x59).
+        // Commit a new hotkey on the ghost (vk 0x58 -> 0x59), keyed by
+        // the ghost row id like C#'s per-item `Tag`.
         let new_snapshot = entry(0x59, 0, &path, true);
-        rt.ghost_update(0x58, 0, &new_snapshot);
+        rt.ghost_update(GHOST_ROW_ID_BASE, &new_snapshot);
 
         // Old chord dead, new chord armed and replaying the ghost's
         // stored path (playing_index stays -1 like any ghost replay).
@@ -2005,7 +2046,7 @@ mod tests {
 
         // Path-only edit re-registers the SAME chord (Reregister
         // unregisters first, then registers) — still one live chord.
-        rt.ghost_update(0x59, 0, &entry(0x59, 0, &path, true));
+        rt.ghost_update(GHOST_ROW_ID_BASE, &entry(0x59, 0, &path, true));
         assert!(host.press_registered_hotkey(0x59));
         assert!(rt.is_playing());
         wait_until_stopped(&rt);
@@ -2035,7 +2076,7 @@ mod tests {
         // Edit commits vk 0x58->0x59 AND Alt->Ctrl: the snapshot keeps
         // both new values, but the OS re-registration must use the
         // PRE-edit modifiers (Alt).
-        rt.ghost_update(0x58, 1, &entry(0x59, 2, &path, true));
+        rt.ghost_update(GHOST_ROW_ID_BASE, &entry(0x59, 2, &path, true));
 
         // Old armed chord (0x58, Alt) freed; new OS chord is
         // (0x59, Alt) — NOT the displayed (0x59, Ctrl).
@@ -2095,7 +2136,7 @@ mod tests {
 
         // Checking the ghost row's box registers the chord like C#'s
         // `IsEnabled = true` -> `RegisterHotkey` on the orphan.
-        rt.set_ghost_enabled(0x58, 0, true);
+        rt.set_ghost_enabled(GHOST_ROW_ID_BASE, true);
         assert_eq!(host.calls_named("try_register_hotkey").len(), 1);
         assert!(host.press_registered_hotkey(0x58));
         assert!(rt.is_playing());
@@ -2103,7 +2144,7 @@ mod tests {
 
         // Unchecking unregisters the armed chord again (the playback
         // engine's own chords share this host — filter to vk=88).
-        rt.set_ghost_enabled(0x58, 0, false);
+        rt.set_ghost_enabled(GHOST_ROW_ID_BASE, false);
         assert_eq!(
             host.calls_named("unregister_hotkey")
                 .iter()

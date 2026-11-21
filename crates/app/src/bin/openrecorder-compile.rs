@@ -124,7 +124,7 @@ fn parse_args() -> Result<Args> {
     let output = args
         .output
         .clone()
-        .context("missing -o <output.exe>\n{USAGE}")?;
+        .context(format!("missing -o <output.exe>\n{USAGE}"))?;
     args.output = Some(output);
     Ok(args)
 }

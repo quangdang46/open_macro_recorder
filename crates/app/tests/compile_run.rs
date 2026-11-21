@@ -127,6 +127,13 @@ fn compile_then_run_compiled_exe() {
 /// runner template — so with a >30-command macro and a missing
 /// `--runner`, stderr must contain the reminder BEFORE the runner
 /// error (openrecorder-compile.rs orders eprintln! calls that way).
+///
+/// Non-Windows only: on Windows `config_dir()` resolves via the Known
+/// Folder API (ignores `APPDATA`) and `load_license` falls back to a
+/// real HKCU registry import when `license.json` is absent, so a
+/// licensed dev machine/CI image would suppress the reminder and make
+/// this test non-hermetic.
+#[cfg(not(windows))]
 #[test]
 fn trial_reminder_precedes_runner_error() {
     let dir = target_dir();

@@ -119,10 +119,11 @@ impl_focus_field!(
 // Shared helpers
 // ===========================================================================
 
-/// Lock a `SharedCommand` for dialog load/apply — `None` on a poisoned
-/// mutex (treated like `DialogReject::WrongCommand` by callers).
+/// Lock a `SharedCommand` for dialog load/apply — recovers a poisoned
+/// mutex via `into_inner()` like the batch-1 dialogs and the engine
+/// (a panicked guard must not permanently break every edit dialog).
 pub fn lock_command(cmd: &SharedCommand) -> Option<MutexGuard<'_, dyn MacroCommand + 'static>> {
-    cmd.lock().ok()
+    Some(cmd.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// `SaveCommand`'s `PreventFormClose = true` on the `btnTest`/

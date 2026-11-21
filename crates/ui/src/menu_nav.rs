@@ -861,6 +861,12 @@ pub fn leaf_rows(items: &ModelRc<MenuLeafItem>) -> Vec<NavRow> {
 mod tests {
     use super::*;
 
+    // The `menu-kb` reset on a body click lives Slint-side — the
+    // `main_window.slint` body click-catcher clears `menu-kb` /
+    // `menu-sel-*` / `menu-sub*` directly without a Rust callback — so
+    // that transition is not headless-testable here (the shell tick in
+    // `main.rs` watches the resulting property edges instead).
+
     fn row(selectable: bool, popup: bool, sub_first: i32, action: &str) -> NavRow {
         NavRow {
             selectable,

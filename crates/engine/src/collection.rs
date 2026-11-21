@@ -841,3 +841,67 @@ mod tests {
             .is_empty());
     }
 }
+
+// ---------- poisoned-mutex recovery ----------
+//
+// `add_inner` reads `label_name()`/`play_macro_path()` and `to_lines`
+// reads `to_line()` — all through `lock().unwrap_or_else(|e| e.into_inner())`.
+// A command whose mutex was poisoned by an earlier panicking holder must
+// still index its LABEL and still serialize, not silently vanish.
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+    use crate::commands::flow::{CommentCommand, LabelCommand};
+    use std::sync::Mutex;
+
+    fn label(name: &str) -> SharedCommand {
+        Arc::new(Mutex::new(LabelCommand {
+            label_name: name.to_string(),
+        }))
+    }
+
+    fn comment(text: &str) -> SharedCommand {
+        Arc::new(Mutex::new(CommentCommand {
+            text: text.to_string(),
+        }))
+    }
+
+    /// Poison `shared`'s mutex: panic while holding the guard so the next
+    /// `lock()` returns `Err(PoisonError)`.
+    fn poison(shared: &SharedCommand) {
+        let inner = shared.clone();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = inner.lock().unwrap();
+            panic!("intentional mutex poison");
+        }));
+        assert!(shared.lock().is_err());
+    }
+
+    /// `add_inner`'s read path (`label_name()` for the label index) recovers
+    /// a poisoned mutex — the LABEL is still registered — and `to_lines`
+    /// still emits the command's line.
+    #[test]
+    fn add_and_to_lines_recover_poisoned_command() {
+        let poisoned = label("kept");
+        poison(&poisoned);
+        let mut c = MacroCommandsCollection::new();
+        c.add(poisoned);
+        c.add(comment("after"));
+        assert_eq!(c.len(), 2);
+        // The poisoned label still landed in the index (read-path recovery).
+        assert_eq!(c.label_index("kept"), Some(0));
+        assert_eq!(c.to_lines(), "LABEL : kept\nCOMMENT : after\n");
+    }
+
+    /// A poisoned non-label command has no label/play_macro reads to do in
+    /// `add_inner`, but `to_lines` must still emit it.
+    #[test]
+    fn to_lines_recovers_poisoned_plain_command() {
+        let poisoned = comment("payload");
+        poison(&poisoned);
+        let mut c = MacroCommandsCollection::new();
+        c.add(poisoned);
+        assert_eq!(c.to_lines(), "COMMENT : payload\n");
+    }
+}

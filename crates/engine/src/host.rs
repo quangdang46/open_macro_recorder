@@ -44,6 +44,24 @@ pub trait PlatformHost: Send + Sync {
     // ---- keyboard ----
     /// Inject a key event; `vk` is a Windows virtual-key code.
     fn send_key(&self, _vk: i32, _event: KeyboardEventType) {}
+    /// Port of the Win32 `keybd_event` calls in `MacroCommand.SendControlV`
+    /// (`WinApi.keybd_event(vk, 0, flags, 0)`): `KEYEVENTF_EXTENDEDKEY`
+    /// (flags bit 0) is forced on EVERY event — including 'V' (0x56),
+    /// which is NOT in the normal extended-VK ranges that
+    /// [`send_key`](Self::send_key) uses — and the scan code argument is
+    /// always 0 (`bScan=0`). `keybd_event` itself lowers to `SendInput`
+    /// with `wScan = bScan` and no `KEYEVENTF_SCANCODE`, so the scan code
+    /// is ignored by the system either way; 0 matches the original
+    /// argument exactly.
+    ///
+    /// The default forwards to [`send_key`](Self::send_key): backends
+    /// without a `keybd_event` distinction (macOS CGEvent posting already
+    /// emits the equivalent modifier+key chord, headless, mock) keep
+    /// working unchanged. The Windows backend overrides this to emit the
+    /// forced-extended/zero-scan `KEYBDINPUT`s faithfully.
+    fn send_keybd_event(&self, vk: i32, event: KeyboardEventType) {
+        self.send_key(vk, event);
+    }
     /// VK code of the "primary" shortcut modifier used by the clipboard
     /// chords (`SendControlV`: the C# original hardcodes VK_LCONTROL).
     /// Defaults to VK_LCONTROL; macOS overrides to VK_LWIN so the chord

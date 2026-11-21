@@ -79,6 +79,19 @@ pub fn keyboard_event_flags(vk: i32, key_up: bool) -> u32 {
     flags
 }
 
+/// `dwFlags` for one `keybd_event`-style injected key event — the
+/// `MacroCommand.SendControlV` path. Unlike [`keyboard_event_flags`]
+/// this FORCES `KEYEVENTF_EXTENDEDKEY` on every VK (the original passes
+/// flags `1`/`3` unconditionally, so even 'V' goes out extended) and is
+/// always paired with `wScan = 0` (`bScan = 0`).
+pub fn keybd_event_flags(key_up: bool) -> u32 {
+    let mut flags = KEYBD_EVENT_FLAG_EXTENDED;
+    if key_up {
+        flags |= KEYBD_EVENT_FLAG_KEYUP;
+    }
+    flags
+}
+
 /// Normalize a pixel coordinate into SendInput absolute space (0..=65535)
 /// over a rect with the given `origin`/`extent`. `extent <= 1` yields 0.
 pub fn abs_coord_65535(pos: i32, origin: i32, extent: i32) -> u32 {
@@ -163,6 +176,20 @@ mod tests {
         );
         // VK_RETURN (13) is NOT in the extended ranges.
         assert_eq!(keyboard_event_flags(13, false), 0);
+    }
+
+    #[test]
+    fn keybd_event_flags_always_extended() {
+        // SendControlV passes flags 1 (down) / 3 (up) to keybd_event for
+        // BOTH VK_LCONTROL and 'V' — extended is forced even for VKs
+        // outside `is_extended_vk` ranges.
+        assert_eq!(keybd_event_flags(false), KEYBD_EVENT_FLAG_EXTENDED);
+        assert_eq!(
+            keybd_event_flags(true),
+            KEYBD_EVENT_FLAG_EXTENDED | KEYBD_EVENT_FLAG_KEYUP
+        );
+        // Down has no KEYUP bit.
+        assert_eq!(keybd_event_flags(false) & KEYBD_EVENT_FLAG_KEYUP, 0);
     }
 
     #[test]
