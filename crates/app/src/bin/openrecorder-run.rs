@@ -54,11 +54,17 @@ fn payload_arg() -> Result<Option<(String, app::PayloadSource)>> {
     app::read_payload_file(&PathBuf::from(path)).map(Some)
 }
 
-fn payload_self() -> Result<String> {
+/// Read this process's own executable image ONCE — both the `-h`
+/// pre-check in `main` and [`run`] consume the same bytes (a compiled
+/// exe is tens of MB; re-reading and re-scanning it per call site is
+/// wasted I/O).
+fn read_self_bytes() -> Result<Vec<u8>> {
     let exe = std::env::current_exe().context("cannot locate own executable")?;
-    let bytes = std::fs::read(&exe)
-        .with_context(|| format!("cannot read own executable {}", exe.display()))?;
-    match app::extract_embedded_payload(&bytes) {
+    std::fs::read(&exe).with_context(|| format!("cannot read own executable {}", exe.display()))
+}
+
+fn payload_from_self(bytes: &[u8]) -> Result<String> {
+    match app::extract_embedded_payload(bytes) {
         Some(payload) => Ok(openrecorder_engine::mcr::decode_csharp_bytes(payload)),
         None => anyhow::bail!("No embedded macro found."),
     }
@@ -87,13 +93,13 @@ fn request_permissions() {
     }
 }
 
-fn run() -> Result<i32> {
+fn run(self_bytes: Result<Vec<u8>>) -> Result<i32> {
     // The reference `extp_etl` runner's `Main()` takes no args and always
     // plays the embedded payload — so a COMPILED exe ignores argv even
     // when given a file (`compiled.exe other.mcr` still plays the
     // embedded macro). The positional file form is an extension for the
     // bare `openrecorder-run` template only, which has no payload.
-    let self_err = match payload_self() {
+    let self_err = match self_bytes.and_then(|b| payload_from_self(&b)) {
         Ok(payload) => {
             request_permissions();
             return Ok(app::play_payload(&payload));
@@ -139,22 +145,26 @@ fn main() -> ExitCode {
     };
     let help = help_region.iter().any(|a| a == "-h" || a == "--help");
     let has_positional = !positional_args(&args).is_empty();
+    // Read the own-exe image once up front — `run` needs it either way,
+    // and the help-check below reuses the same bytes instead of a
+    // second read+scan of a potentially tens-of-MB compiled exe.
+    let self_bytes = read_self_bytes();
     // Honour `-h` only when there is genuinely nothing to play: no
-    // positional payload AND no embedded one. Any other self-read
-    // failure falls through to run(), which reports the real error.
-    if help
-        && !has_positional
-        && matches!(
-            payload_self(),
-            Err(ref e) if e.to_string() == "No embedded macro found."
-        )
-    {
+    // positional payload AND no embedded one. `extract_embedded_payload`
+    // returning `None` is exactly the "No embedded macro found." case an
+    // unreadable own-exe falls through to run(), which reports the real
+    // error (same as the old `payload_self()` error-string match).
+    let no_embedded = matches!(
+        self_bytes.as_deref(),
+        Ok(b) if app::extract_embedded_payload(b).is_none()
+    );
+    if help && !has_positional && no_embedded {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
     // Panic net: a backend/engine panic must not unwind out of `main`
     // with a bare abort — report it like the other binaries' catch-all.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self_bytes))) {
         Ok(Ok(code)) => ExitCode::from(code as u8),
         Ok(Err(e)) => {
             eprintln!("openrecorder-run: {e:#}");

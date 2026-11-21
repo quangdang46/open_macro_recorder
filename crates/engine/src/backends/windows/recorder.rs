@@ -27,7 +27,9 @@ use crate::backends::windows::WindowsHost;
 use crate::command::SharedCommand;
 use crate::host::PlatformHost;
 use crate::primitives::MouseEventCodes;
-use crate::recording::{InputRecorder, Recorder, WheelScroll, WINDOWS_WHEEL_DELTA};
+use crate::recording::{
+    windows_wheel_field_delta, InputRecorder, Recorder, WheelScroll, WINDOWS_WHEEL_DELTA,
+};
 use crate::settings::Settings;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -267,9 +269,13 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput, event_ms: i64) {
                 &settings,
             ),
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                // Signed high word of mouseData — `(short)(mouseData >> 16)`.
+                // `(int)mouseData / 65536` — signed division of the WHOLE
+                // DWORD per reference SystemHook.cs:147, so the low MK_*
+                // word stays in (the xplat's clean-high-word read diverges
+                // for negative deltas with modifier flags held). The
+                // `/ 120` notch step happens in `on_mouse_wheel_inner`.
                 // C# records the command even when the delta is zero.
-                let raw = (mouse_data >> 16) as u16 as i16 as i32;
+                let raw = windows_wheel_field_delta(mouse_data);
                 rec.on_mouse_wheel_at(
                     x,
                     y,

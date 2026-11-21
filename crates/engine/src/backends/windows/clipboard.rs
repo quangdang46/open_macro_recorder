@@ -250,12 +250,17 @@ pub fn clipboard_restore_formats(snapshot: ClipboardSnapshot) {
             let Ok(hmem) = GlobalAlloc(GLOBAL_ALLOC_FLAGS(GMEM_FLAGS), bytes.max(1)) else {
                 continue;
             };
+            // GlobalLock failure leaves the HGLOBAL unwritten — free and
+            // skip rather than publishing garbage bytes (same guard as
+            // clipboard_set_text; reference C# would throw here).
             if bytes > 0 {
                 let ptr = GlobalLock(hmem);
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, bytes);
-                    let _ = GlobalUnlock(hmem);
+                if ptr.is_null() {
+                    let _ = GlobalFree(Some(hmem));
+                    continue;
                 }
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, bytes);
+                let _ = GlobalUnlock(hmem);
             }
             if SetClipboardData(format, Some(HANDLE(hmem.0))).is_err() {
                 let _ = GlobalFree(Some(hmem));

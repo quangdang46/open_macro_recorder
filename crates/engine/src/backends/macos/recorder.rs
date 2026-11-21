@@ -388,6 +388,38 @@ mod tests {
         assert!(rec.drain_events().is_empty());
     }
 
+    /// `start()` is idempotent: a second call while the tap is installed
+    /// must early-return WITHOUT clearing the buffered event list or
+    /// spawning a second tap (the buffer-clear exists only for the
+    /// first real start).
+    #[test]
+    fn double_start_preserves_buffered_events() {
+        let mut rec = MacInputRecorder::new();
+        if !rec.start() {
+            // No Accessibility/Input Monitoring permission on this host —
+            // `spawn_event_tap` failed so `tap` is still `None` and the
+            // early-return path is unreachable; nothing to assert.
+            return;
+        }
+        // Seed the drain buffer the way tap delivery would leave it.
+        rec.events
+            .lock()
+            .unwrap()
+            .push(RecordedInputEvent::MouseMove { x: 7, y: 9 });
+        // Second start returns true immediately and must not wipe it.
+        assert!(rec.start());
+        assert_eq!(
+            rec.drain_events(),
+            vec![RecordedInputEvent::MouseMove { x: 7, y: 9 }]
+        );
+        rec.stop();
+        // After stop() the tap is gone, so a fresh start() takes the
+        // real spawn path again (and re-clears the buffer) — assert it
+        // doesn't panic and reports the spawn result honestly.
+        let _ = rec.start();
+        rec.stop();
+    }
+
     #[test]
     fn extra_button_maps_to_xbutton_message_ids() {
         assert_eq!(

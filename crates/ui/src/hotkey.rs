@@ -141,6 +141,43 @@ pub fn key_name(vk_code: i32) -> String {
     }
 }
 
+/// `event.text` for special keys carries the key CHAR, not the `Key`
+/// variant name: editing keys arrive as control codes, the rest as PUA
+/// chars (i-slint-common `key_codes.rs`). Maps those chars to VK;
+/// `None` for printable/unknown chars (handled by the ASCII table).
+fn slint_key_char_vk(c: char) -> Option<i32> {
+    let vk = match c {
+        '\u{0008}' => 8,                              // Backspace
+        '\u{0009}' | '\u{0019}' => 9,                 // Tab / Backtab
+        '\u{000a}' => 13,                             // Return
+        '\u{001b}' => 27,                             // Escape
+        '\u{007f}' => 46,                             // Delete
+        '\u{0010}' | '\u{0015}' => 16,                // Shift / ShiftR -> ShiftKey
+        '\u{0011}' | '\u{0016}' => 17,                // Control / ControlR -> ControlKey
+        '\u{0012}' => 18,                             // Alt -> Menu
+        '\u{0013}' => 165,                            // AltGr -> RMenu
+        '\u{0014}' => 20,                             // CapsLock
+        '\u{0020}' => 32,                             // Space
+        '\u{f700}' => 38,                             // UpArrow
+        '\u{f701}' => 40,                             // DownArrow
+        '\u{f702}' => 37,                             // LeftArrow
+        '\u{f703}' => 39,                             // RightArrow
+        '\u{f704}'..='\u{f71b}' => c as i32 - 0xF694, // F1..F24 -> 112..135
+        '\u{f727}' => 45,                             // Insert
+        '\u{f729}' => 36,                             // Home
+        '\u{f72b}' => 35,                             // End
+        '\u{f72c}' => 33,                             // PageUp
+        '\u{f72d}' => 34,                             // PageDown
+        '\u{f72f}' => 145,                            // ScrollLock
+        '\u{f730}' => 19,                             // Pause
+        '\u{f731}' => 44,                             // SysReq / PrintScreen
+        '\u{f735}' => 93,                             // Menu / Apps
+        '\u{f748}' => 166,                            // BrowserBack
+        _ => return None,
+    };
+    Some(vk)
+}
+
 /// `event.text` (a Slint `Key` name or printable char) -> Windows VK.
 /// Mirrors `vk-for-text` in `hotkey_control.slint` — the two must stay in
 /// sync; -1 means unmapped (IME, media keys, ...).
@@ -203,6 +240,16 @@ pub fn vk_for_text(t: &str) -> i32 {
         "Menu" => 93,   // Apps / ContextMenu
         "Back" => 166,  // BrowserBack
         _ => {
+            // Production `event.text` delivers the key CHAR for special
+            // keys (control codes / PUA), not the `Key` variant name
+            // matched above — without this every non-printable chord
+            // (F-keys, arrows, Tab, Enter, ...) returns -1.
+            let mut it = t.chars();
+            if let (Some(c), None) = (it.next(), it.next()) {
+                if let Some(vk) = slint_key_char_vk(c) {
+                    return vk;
+                }
+            }
             // Printable keys -> VK (US layout, shifted variants too).
             let b = t.as_bytes();
             if b.len() == 1 {
@@ -444,6 +491,34 @@ fn push_keys_converter_name(out: &mut String, key_only: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // `event.text` delivers the key CHAR for special keys — control
+    // codes for editing keys, PUA chars for the rest (i-slint-common
+    // key_codes.rs). Regression: the name-only match left every
+    // non-printable chord unmapped (-1) in production.
+    #[test]
+    fn vk_for_text_maps_slint_key_chars() {
+        assert_eq!(vk_for_text("\u{0008}"), 8); // Backspace
+        assert_eq!(vk_for_text("\u{0009}"), 9); // Tab
+        assert_eq!(vk_for_text("\u{000a}"), 13); // Return
+        assert_eq!(vk_for_text("\u{001b}"), 27); // Escape
+        assert_eq!(vk_for_text("\u{007f}"), 46); // Delete
+        assert_eq!(vk_for_text(" "), 32); // Space (was -1 before)
+        assert_eq!(vk_for_text("\u{f700}"), 38); // UpArrow
+        assert_eq!(vk_for_text("\u{f703}"), 39); // RightArrow
+        assert_eq!(vk_for_text("\u{f704}"), 112); // F1
+        assert_eq!(vk_for_text("\u{f70d}"), 121); // F10
+        assert_eq!(vk_for_text("\u{f71b}"), 135); // F24
+        assert_eq!(vk_for_text("\u{f72c}"), 33); // PageUp
+        assert_eq!(vk_for_text("\u{f72d}"), 34); // PageDown
+        assert_eq!(vk_for_text("\u{f729}"), 36); // Home
+        assert_eq!(vk_for_text("\u{f72b}"), 35); // End
+        assert_eq!(vk_for_text("\u{f727}"), 45); // Insert
+        assert_eq!(vk_for_text("a"), 65);
+        assert_eq!(vk_for_text("F10"), 121); // Key-name form still works
+        assert_eq!(vk_for_text(""), -1);
+        assert_eq!(vk_for_text("ab"), -1); // multi-char -> unmapped
+    }
 
     // menu_label mirrors KeysConverter.ConvertToString, probed from the
     // reference's .NET Framework 4.x System.Windows.Forms.dll.

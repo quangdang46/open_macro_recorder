@@ -185,6 +185,12 @@ impl MockHost {
     /// Fire the `on_press` callback of the most recent successful
     /// `try_register_hotkey` for `vk`, if any. Returns whether one ran.
     ///
+    /// Matches on the VK code alone — kept for callers that only know
+    /// the key. Two chords can share a vk with different modifiers
+    /// (e.g. `F5` vs `Ctrl+F5`); prefer
+    /// [`press_registered_hotkey_chord`](Self::press_registered_hotkey_chord),
+    /// which mirrors real OS dispatch keyed on the full `(vk, mods)` pair.
+    ///
     /// Hotkeys are LEVEL-TRIGGERED like the OS backends: the registration
     /// survives the press, so a second press of the same chord fires the
     /// callback again (previously the entry was consumed one-shot). The
@@ -192,10 +198,26 @@ impl MockHost {
     /// dispatch (the `hotkey_epoch` bump), e.g. an abort chord whose
     /// callback stops playback and unregisters.
     pub fn press_registered_hotkey(&self, vk: i32) -> bool {
+        self.press_hotkey_inner(vk, None)
+    }
+
+    /// [`press_registered_hotkey`](Self::press_registered_hotkey) keyed on
+    /// the full `(vk, mods)` chord — the pair the OS backends dispatch on
+    /// (Win32 `RegisterHotKey` requires the exact modifier set; the macOS
+    /// tap uses subset matching `(current & mods) == mods`, so this
+    /// helper's exact match is the stricter of the two).
+    pub fn press_registered_hotkey_chord(&self, vk: i32, mods: HotkeyModifiers) -> bool {
+        self.press_hotkey_inner(vk, Some(mods))
+    }
+
+    fn press_hotkey_inner(&self, vk: i32, mods: Option<HotkeyModifiers>) -> bool {
         let epoch = self.hotkey_epoch.load(Ordering::SeqCst);
         let (pos, mods, mut cb) = {
             let mut hotkeys = self.hotkeys.lock().unwrap();
-            match hotkeys.iter().rposition(|(k, _, _)| *k == vk) {
+            match hotkeys
+                .iter()
+                .rposition(|(k, m, _)| *k == vk && mods.map_or(true, |want| *m == want))
+            {
                 Some(pos) => {
                     let (_, m, c) = hotkeys.remove(pos);
                     (pos, m, c)
@@ -624,6 +646,36 @@ mod tests {
         // Unregistering removes it for good.
         host.unregister_hotkey(0x41, HotkeyModifiers::default());
         assert!(!host.press_registered_hotkey(0x41));
+    }
+
+    #[test]
+    fn chord_press_matches_vk_and_modifiers() {
+        let mut host = MockHost::new();
+        host.hotkey_registration_ok = true;
+        let plain = Arc::new(AtomicBool::new(false));
+        let ctrl = Arc::new(AtomicBool::new(false));
+        let (p, c) = (plain.clone(), ctrl.clone());
+        // Two chords sharing vk 0x70 (F1) with different modifiers —
+        // like the OS backends, dispatch must pick by the full pair.
+        assert!(host.try_register_hotkey(
+            0x70,
+            HotkeyModifiers::NONE,
+            Box::new(move || p.store(true, Ordering::SeqCst)),
+        ));
+        assert!(host.try_register_hotkey(
+            0x70,
+            HotkeyModifiers::CONTROL,
+            Box::new(move || c.store(true, Ordering::SeqCst)),
+        ));
+        assert!(host.press_registered_hotkey_chord(0x70, HotkeyModifiers::CONTROL));
+        assert!(ctrl.load(Ordering::SeqCst));
+        assert!(!plain.load(Ordering::SeqCst));
+        // Wrong modifiers -> no press.
+        assert!(!host.press_registered_hotkey_chord(0x70, HotkeyModifiers::SHIFT));
+        // vk-only helper still fires the most recent registration for
+        // the key (legacy behaviour for callers without a chord).
+        assert!(host.press_registered_hotkey(0x70));
+        assert!(plain.load(Ordering::SeqCst) || ctrl.load(Ordering::SeqCst));
     }
 
     #[test]

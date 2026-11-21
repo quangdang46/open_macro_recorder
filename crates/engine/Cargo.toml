@@ -20,8 +20,10 @@ directories.workspace = true
 # single_instance.rs on every platform.
 fd-lock = "4"
 
-# Windows backend (backends/windows). Version matches the `windows` crate
-# already resolved in Cargo.lock via slint/accesskit.
+# Windows backend (backends/windows). Engine pins `windows` 0.62 — the
+# same major version slint/accesskit/fontique resolve to 0.62.2. The
+# 0.61.3 copy in Cargo.lock comes from `enigo` (input injection, pulled in
+# by the spike-screen crate), an unrelated dependency line.
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
 windows = { version = "0.62", features = [

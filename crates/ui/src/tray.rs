@@ -12,7 +12,10 @@
 //! - `notifyIcon1_DoubleClick` and the Show item both restore the window
 //!   (`Show()` + `WindowState = Normal`); `Exit` -> `Application.Exit`,
 //!   surfaced as [`TrayEvent::Exit`] for the host to map onto
-//!   `LauncherRuntime::request_exit`.
+//!   `LauncherRuntime::request_exit`. On macOS `tray-icon` never emits
+//!   `TrayIconEvent::DoubleClick` (Windows-only per its docs), so
+//!   [`LauncherTray::poll_events`] pairs left-button `Click`
+//!   `Down`/`Up` events into the same [`TrayEvent::ShowWindow`].
 //! - `MainForm_Resize`: minimise hides the form and sets
 //!   `_notifyIcon1.Visible = true`; any restore hides the icon. The host
 //!   maps that onto [`LauncherTray::set_visible`].
@@ -109,9 +112,39 @@ pub fn icon_rgba(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
 #[cfg(any(windows, target_os = "macos"))]
 mod imp {
     use super::{default_icon_path, icon_rgba, TrayEvent, TrayMenuItem, TRAY_TOOLTIP};
+    #[cfg(target_os = "macos")]
+    use std::cell::Cell;
     use std::path::Path;
+    #[cfg(target_os = "macos")]
+    use std::time::{Duration, Instant};
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    #[cfg(target_os = "macos")]
+    use tray_icon::{MouseButton, MouseButtonState};
+
+    /// macOS-only double-click window. `tray-icon` exposes no
+    /// `DoubleClick` event on macOS (the backend maps
+    /// `NSEvent` mouse down/up pairs straight to
+    /// `TrayIconEvent::Click`), so `poll_events` pairs two
+    /// left-button `Click { button_state: Down }` events that
+    /// arrive within this interval. 500ms matches the default
+    /// `NSEvent.doubleClickInterval`.
+    #[cfg(target_os = "macos")]
+    const MACOS_DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+
+    /// macOS-only pairing check: `now` is a left-button down edge and
+    /// `last` is the previous left-button down edge's instant. Returns
+    /// `true` when the two clicks fall inside
+    /// [`MACOS_DOUBLE_CLICK_INTERVAL`].
+    #[cfg(target_os = "macos")]
+    fn is_double_click(last: Option<Instant>, now: Instant) -> bool {
+        last.is_some_and(|t| {
+            // `saturating_duration_since` alone would treat a
+            // backwards "now" as zero elapsed; require `now >= t`
+            // so a skewed clock can't fake a double-click.
+            now >= t && now.duration_since(t) <= MACOS_DOUBLE_CLICK_INTERVAL
+        })
+    }
 
     /// Live `NotifyIcon` equivalent. `!Send` — create, poll and drop it
     /// on the UI thread only.
@@ -119,6 +152,12 @@ mod imp {
         icon: TrayIcon,
         show_item: MenuItem,
         exit_item: MenuItem,
+        /// macOS-only: instant of the last left-button `Click` down
+        /// edge, for pairing into `TrayEvent::ShowWindow` (see
+        /// `is_double_click`). `Cell` because `poll_events` takes
+        /// `&self`.
+        #[cfg(target_os = "macos")]
+        last_left_click: Cell<Option<Instant>>,
     }
 
     impl LauncherTray {
@@ -180,6 +219,8 @@ mod imp {
                 icon,
                 show_item,
                 exit_item,
+                #[cfg(target_os = "macos")]
+                last_left_click: Cell::new(None),
             })
         }
 
@@ -202,6 +243,39 @@ mod imp {
                 if matches!(event, TrayIconEvent::DoubleClick { .. }) {
                     events.push(TrayEvent::ShowWindow);
                 }
+                // macOS: `tray-icon` never emits `DoubleClick` (the
+                // backend reports every `NSEvent` mouse down/up as a
+                // `Click`). Pair two left-button `Down` edges within
+                // `MACOS_DOUBLE_CLICK_INTERVAL` into the same
+                // `ShowWindow` the Windows `DoubleClick` path yields.
+                // `Up` edges and right/middle clicks don't count; a
+                // right/middle `Down` breaks the pairing so a stray
+                // right-click can't glue two left clicks together.
+                #[cfg(target_os = "macos")]
+                if let TrayIconEvent::Click {
+                    button,
+                    button_state,
+                    ..
+                } = event
+                {
+                    match (button, button_state) {
+                        (MouseButton::Left, MouseButtonState::Down) => {
+                            let now = Instant::now();
+                            if is_double_click(self.last_left_click.get(), now) {
+                                // Consume the pair so a third click
+                                // can't chain off the second.
+                                self.last_left_click.set(None);
+                                events.push(TrayEvent::ShowWindow);
+                            } else {
+                                self.last_left_click.set(Some(now));
+                            }
+                        }
+                        (_, MouseButtonState::Down) => {
+                            self.last_left_click.set(None);
+                        }
+                        _ => {}
+                    }
+                }
             }
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == *self.show_item.id() {
@@ -211,6 +285,46 @@ mod imp {
                 }
             }
             events
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    mod tests {
+        use super::{is_double_click, MACOS_DOUBLE_CLICK_INTERVAL};
+        use std::time::{Duration, Instant};
+
+        #[test]
+        fn single_click_is_not_double() {
+            let now = Instant::now();
+            assert!(!is_double_click(None, now));
+        }
+
+        #[test]
+        fn paired_clicks_within_interval_are_double() {
+            let first = Instant::now();
+            let second = first + Duration::from_millis(100);
+            assert!(is_double_click(Some(first), second));
+        }
+
+        #[test]
+        fn clicks_at_interval_boundary_count() {
+            let first = Instant::now();
+            let second = first + MACOS_DOUBLE_CLICK_INTERVAL;
+            assert!(is_double_click(Some(first), second));
+        }
+
+        #[test]
+        fn clicks_beyond_interval_are_not_double() {
+            let first = Instant::now();
+            let second = first + MACOS_DOUBLE_CLICK_INTERVAL + Duration::from_millis(1);
+            assert!(!is_double_click(Some(first), second));
+        }
+
+        #[test]
+        fn clock_going_backwards_is_not_double() {
+            let first = Instant::now();
+            let second = first - Duration::from_secs(1);
+            assert!(!is_double_click(Some(first), second));
         }
     }
 }

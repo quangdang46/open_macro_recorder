@@ -770,7 +770,16 @@ impl LauncherRuntime {
                 Ordering::SeqCst,
             );
         }
-        self.inner.engine.pause_resume();
+        // `pause_resume` -> `Shared::start` can panic; the pre-armed
+        // flags must not latch — unlatch like `replay`'s panic arm.
+        let resumed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.inner.engine.pause_resume();
+        }));
+        if let Err(e) = resumed {
+            self.inner.playing.store(false, Ordering::SeqCst);
+            self.inner.playing_index.store(-1, Ordering::SeqCst);
+            self.inner.emit_fatal(crate::dialog_shell::panic_text(&*e));
+        }
         if was_stopped && self.inner.engine.is_stopped() {
             // `Shared::start` early-returned (never-loaded collection or
             // a still-live worker veto) — no worker, no `Finished` event.
@@ -1111,6 +1120,14 @@ impl Inner {
         }
     }
 
+    /// Best-effort hotkey re-arm after a contained panic — the backend
+    /// calls inside `register_all` can panic too, so it gets its own
+    /// `catch_unwind`; a second panic must not propagate into the
+    /// hotkey/UI thread swallow and latch state.
+    fn rearm_hotkeys(&self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.register_all()));
+    }
+
     /// `MacroHotkey.IsEnabled` setter on an orphan (ghost) entry — the
     /// deleted object's checkbox still flips its `Hotkey`: disabling
     /// unregisters the still-live OS hotkey (stopping
@@ -1165,7 +1182,25 @@ impl Inner {
             // the other owner).
             if let Some((avk, amods)) = armed {
                 if !self.chord_held(avk, amods) {
-                    self.host.unregister_hotkey(avk, HotkeyModifiers(amods));
+                    // `armed` was already taken above; a panic here
+                    // would drop the record while the OS registration
+                    // is likely still live — restore it and surface
+                    // the fatal instead of latching a dead chord.
+                    let unreg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.host.unregister_hotkey(avk, HotkeyModifiers(amods));
+                    }));
+                    if let Err(e) = unreg {
+                        self.emit_fatal(crate::dialog_shell::panic_text(&*e));
+                        if let Some(g) = self
+                            .ghosts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter_mut()
+                            .find(|g| g.ghost_row == Some(ghost_row))
+                        {
+                            g.armed = Some((avk, amods));
+                        }
+                    }
                 }
             }
             return;
@@ -1178,15 +1213,24 @@ impl Inner {
             return;
         }
         let weak = self.weak();
-        let ok = self.host.try_register_hotkey(
-            vk,
-            HotkeyModifiers(mods),
-            Box::new(move || {
-                if let Some(inner) = weak.upgrade() {
-                    inner.hotkey_pressed(vk, mods);
-                }
-            }),
-        );
+        let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.host.try_register_hotkey(
+                vk,
+                HotkeyModifiers(mods),
+                Box::new(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.hotkey_pressed(vk, mods);
+                    }
+                }),
+            )
+        }));
+        let ok = match registered {
+            Ok(ok) => ok,
+            Err(e) => {
+                self.emit_fatal(crate::dialog_shell::panic_text(&*e));
+                false
+            }
+        };
         if ok {
             if let Some(g) = self
                 .ghosts
@@ -1250,7 +1294,25 @@ impl Inner {
         // `set_ghost_enabled`'s disable path: never tear down an OS
         // registration another entry still claims.
         if !self.chord_held(avk, amods) {
-            self.host.unregister_hotkey(avk, HotkeyModifiers(amods));
+            // `armed` was already taken above; a panic here would drop
+            // the record while the OS registration is likely still
+            // live — restore it, surface the fatal, and skip the
+            // re-register (the old chord's state is now uncertain).
+            let unreg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.host.unregister_hotkey(avk, HotkeyModifiers(amods));
+            }));
+            if let Err(e) = unreg {
+                self.emit_fatal(crate::dialog_shell::panic_text(&*e));
+                if let Some(g) = self
+                    .ghosts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(pos)
+                {
+                    g.armed = Some((avk, amods));
+                }
+                return;
+            }
         }
         // `Register` runs while `Modifiers` still holds the PRE-edit
         // value: the OS chord becomes (new vk, OLD mods) even though
@@ -1266,15 +1328,26 @@ impl Inner {
         }
         let weak = self.weak();
         let (vk, mods) = (entry.vk, old_mods);
-        let ok = self.host.try_register_hotkey(
-            vk,
-            HotkeyModifiers(mods),
-            Box::new(move || {
-                if let Some(inner) = weak.upgrade() {
-                    inner.hotkey_pressed(vk, mods);
-                }
-            }),
-        );
+        let registered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.host.try_register_hotkey(
+                vk,
+                HotkeyModifiers(mods),
+                Box::new(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.hotkey_pressed(vk, mods);
+                    }
+                }),
+            )
+        }));
+        let ok = match registered {
+            Ok(ok) => ok,
+            Err(e) => {
+                // Old chord was already unregistered above; `armed`
+                // stays `None` (taken) — the truthful state.
+                self.emit_fatal(crate::dialog_shell::panic_text(&*e));
+                false
+            }
+        };
         if ok {
             if let Some(g) = self
                 .ghosts
@@ -1339,37 +1412,24 @@ impl Inner {
         if self.playing.swap(true, Ordering::SeqCst) {
             return false; // re-entrancy guard (see `playing` field docs)
         }
-        self.unregister_all_registered();
-        match self.load_collection(&entry.path) {
-            Ok(collection) => {
-                // A panic in `load_collection`/`start` (contained by the
-                // backend's `catch_unwind` on the hotkey thread) must not
-                // leave `playing` latched and every hotkey unregistered —
-                // mirror the parse-error arm's recovery.
-                let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.engine.load_collection(&collection);
-                    // An empty `.mcr` still goes through `engine.start()`:
-                    // C# `StartPlayback` has no empty guard — the worker
-                    // finishes instantly, `Finished` fires and
-                    // `playback_finished` re-arms the hotkeys, exactly
-                    // like `PlaybackForm_FormClosing` ->
-                    // `RegisterAllHotkeys`.
-                    self.playing_index.store(index as i64, Ordering::SeqCst);
-                    self.last_replay_index.store(index as i64, Ordering::SeqCst);
-                    // New `PlaybackForm` in C# — bump BEFORE
-                    // `engine.start()` so the strip tick can never
-                    // observe `playing` without the matching run id.
-                    self.playback_run.fetch_add(1, Ordering::SeqCst);
-                    self.engine.start();
-                }));
-                if let Err(e) = started {
-                    self.playing.store(false, Ordering::SeqCst);
-                    self.emit_fatal(crate::dialog_shell::panic_text(&*e));
-                    return false;
-                }
-                true
+        // `UnregisterAllHotkeys` + `ReadCommandsFromFile` run INSIDE the
+        // catch_unwind: a panic in a backend `unregister_hotkey` or the
+        // `.mcr` read must not leave `playing` latched (every later
+        // replay would early-return and `Finished` — the only
+        // `RegisterAllHotkeys` trigger — never fires). The Err arm
+        // unlatches and re-arms best-effort.
+        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.unregister_all_registered();
+            self.load_collection(&entry.path)
+        }));
+        let collection = match loaded {
+            Err(e) => {
+                self.playing.store(false, Ordering::SeqCst);
+                self.emit_fatal(crate::dialog_shell::panic_text(&*e));
+                self.rearm_hotkeys();
+                return false;
             }
-            Err(message) => {
+            Ok(Err(message)) => {
                 // C# `ReadCommandsFromFile` throws out of `Replay` into
                 // `Program.Main`'s catch -> modal `ExceptionForm` ->
                 // process exit. Hotkeys stay unregistered (the C#
@@ -1377,9 +1437,38 @@ impl Inner {
                 // `PlaybackFinished`, which never fires).
                 self.playing.store(false, Ordering::SeqCst);
                 self.emit_fatal(format!("System.Exception: {message}"));
-                false
+                return false;
             }
+            Ok(Ok(collection)) => collection,
+        };
+        // A panic in `engine.load_collection`/`start` (contained by the
+        // backend's `catch_unwind` on the hotkey thread) must not
+        // leave `playing` latched and every hotkey unregistered —
+        // mirror the parse-error arm's recovery, plus a best-effort
+        // re-arm since no `Finished` event may ever fire.
+        let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.engine.load_collection(&collection);
+            // An empty `.mcr` still goes through `engine.start()`:
+            // C# `StartPlayback` has no empty guard — the worker
+            // finishes instantly, `Finished` fires and
+            // `playback_finished` re-arms the hotkeys, exactly
+            // like `PlaybackForm_FormClosing` ->
+            // `RegisterAllHotkeys`.
+            self.playing_index.store(index as i64, Ordering::SeqCst);
+            self.last_replay_index.store(index as i64, Ordering::SeqCst);
+            // New `PlaybackForm` in C# — bump BEFORE
+            // `engine.start()` so the strip tick can never
+            // observe `playing` without the matching run id.
+            self.playback_run.fetch_add(1, Ordering::SeqCst);
+            self.engine.start();
+        }));
+        if let Err(e) = started {
+            self.playing.store(false, Ordering::SeqCst);
+            self.emit_fatal(crate::dialog_shell::panic_text(&*e));
+            self.rearm_hotkeys();
+            return false;
         }
+        true
     }
 
     /// `MacroHotkey.LoadFromFile` -> `ReadCommandsFromFile` +
@@ -1421,8 +1510,18 @@ impl Inner {
     fn playback_finished(&self) {
         self.playing.store(false, Ordering::SeqCst);
         self.playing_index.store(-1, Ordering::SeqCst);
-        self.engine.unregister_playback_hotkeys();
-        self.register_all();
+        // Runs inside the engine's event-dispatch swallow: a panic in
+        // `unregister_playback_hotkeys` or `register_all` (backend
+        // hotkey calls) would be silently dropped, leaving launcher
+        // hotkeys partially unregistered with no fatal surfaced.
+        // Contain it, report it, and still attempt the re-arm.
+        if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.engine.unregister_playback_hotkeys();
+            self.register_all();
+        })) {
+            self.emit_fatal(crate::dialog_shell::panic_text(&*e));
+            self.rearm_hotkeys();
+        }
     }
 }
 

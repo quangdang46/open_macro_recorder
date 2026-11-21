@@ -7,7 +7,7 @@
 //! .szExeFile` minus the ".exe" suffix) — the Windows equivalent of
 //! `Process.ProcessName`.
 
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -42,24 +42,33 @@ pub(crate) fn process_names() -> Vec<String> {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        if Process32FirstW(snap, &mut entry).is_ok() {
-            loop {
-                // szExeFile is NUL-terminated UTF-16.
-                let len = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                // `Process.ProcessName` strips the last extension of any
-                // kind, not just ".exe".
-                let base = strip_process_name_extension(&exe);
-                if !base.is_empty() {
-                    names.push(base.to_string());
+        // C# `Process.GetProcesses()` throws on ANY enumeration failure
+        // (including Process32First) — only ERROR_NO_MORE_FILES ends the
+        // scan cleanly. A transient snapshot error must surface as a
+        // command error, not a silent partial/empty process list.
+        if let Err(e) = Process32FirstW(snap, &mut entry) {
+            panic!("Process32FirstW failed: {e:?}");
+        }
+        loop {
+            // szExeFile is NUL-terminated UTF-16.
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            // `Process.ProcessName` strips the last extension of any
+            // kind, not just ".exe".
+            let base = strip_process_name_extension(&exe);
+            if !base.is_empty() {
+                names.push(base.to_string());
+            }
+            match Process32NextW(snap, &mut entry) {
+                Ok(()) => {}
+                Err(e) if e.code() == windows::core::HRESULT::from_win32(ERROR_NO_MORE_FILES.0) => {
+                    break
                 }
-                if Process32NextW(snap, &mut entry).is_err() {
-                    break;
-                }
+                Err(e) => panic!("Process32NextW failed: {e:?}"),
             }
         }
         let _ = CloseHandle(snap);

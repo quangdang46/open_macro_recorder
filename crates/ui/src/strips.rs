@@ -370,7 +370,39 @@ pub fn strip_position_pixels(x: i32, y: i32, _scale_factor: f32) -> (i32, i32) {
 }
 
 /// See the Windows variant — non-Windows origins are logical units.
-#[cfg(not(windows))]
+/// On macOS the primary screen's OWN `backingScaleFactor` does the
+/// logical->physical conversion (matching the C# reference's
+/// `Screen.PrimaryScreen` coordinates, which are fixed to the primary
+/// display). The strip's `window().scale_factor()` cannot be used here:
+/// before the strip lands on the primary display — or when the window
+/// sits on a differently-scaled secondary — it reports the wrong scale,
+/// and the origin is re-applied every tick so the error would persist.
+#[cfg(target_os = "macos")]
+pub fn strip_position_pixels(x: i32, y: i32, _scale_factor: f32) -> (i32, i32) {
+    let scale = primary_screen_backing_scale();
+    ((x as f32 * scale) as i32, (y as f32 * scale) as i32)
+}
+
+/// `screens[0]`'s `backingScaleFactor` — the primary display's scale.
+/// Same main-thread-only NSScreen access pattern as
+/// `primary_working_area()`; callers run on the UI thread.
+#[cfg(target_os = "macos")]
+fn primary_screen_backing_scale() -> f32 {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSScreen;
+    let Some(mtm) = MainThreadMarker::new() else {
+        return 1.0;
+    };
+    NSScreen::screens(mtm)
+        .firstObject()
+        .map(|s| s.backingScaleFactor() as f32)
+        .unwrap_or(1.0)
+}
+
+/// See the Windows variant — non-macOS non-Windows origins are logical
+/// units; keep using the window's scale factor (no per-screen
+/// primary-scale reference equivalent).
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn strip_position_pixels(x: i32, y: i32, scale_factor: f32) -> (i32, i32) {
     (
         (x as f32 * scale_factor) as i32,

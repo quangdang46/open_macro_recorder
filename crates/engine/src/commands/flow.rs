@@ -175,7 +175,18 @@ impl MacroCommand for GotoCommand {
             if last_end_repeat != 0
                 && (command_index < repeat.command_index || command_index > last_end_repeat)
             {
-                ctx.repeaters.pop();
+                // C# `RepeatersStack.Pop()` then
+                // `repeatCommand.ResetInternalCounter()` — the counter
+                // lives on the shared command object, so the reset hits
+                // every REMAINING entry pushed for the same REPEAT
+                // (emulated per-entry; see `RepeatCommand::process`).
+                if let Some(popped) = ctx.repeaters.pop() {
+                    for r in ctx.repeaters.iter_mut() {
+                        if r.command_index == popped.command_index {
+                            r.iteration = 0;
+                        }
+                    }
+                }
             }
         }
         Some(command_index)
@@ -246,8 +257,16 @@ impl MacroCommand for ExitLoopCommand {
                     panic!("Stack empty.");
                 }
                 // C# pops the repeater and resets its counter on success;
-                // dropping it here is observably identical.
-                ctx.repeaters.pop();
+                // dropping it here is observably identical — EXCEPT the
+                // counter is shared per command in the C#, so remaining
+                // entries for the same REPEAT must see the reset.
+                if let Some(popped) = ctx.repeaters.pop() {
+                    for r in ctx.repeaters.iter_mut() {
+                        if r.command_index == popped.command_index {
+                            r.iteration = 0;
+                        }
+                    }
+                }
                 Some(i)
             }
             None => Some(ctx.commands.len() - 1),
@@ -306,10 +325,26 @@ pub struct EndRepeatCommand;
 
 impl MacroCommand for EndRepeatCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        let state = ctx.repeaters.last_mut()?;
-        if state.iterate() {
-            return Some(state.command_index);
+        let pos = ctx.repeaters.len().checked_sub(1)?;
+        let (jump, command_index, iteration) = {
+            let state = &mut ctx.repeaters[pos];
+            let again = state.iterate();
+            (again, state.command_index, state.iteration)
+        };
+        // C# `Iterate()` mutates `mInternalLoopCounter` on the shared
+        // RepeatCommand object — every live stack entry for the same
+        // REPEAT observes it (a GOTO-re-entered REPEAT has multiple
+        // entries for one command). Propagate to same-command siblings.
+        for r in ctx.repeaters.iter_mut() {
+            if r.command_index == command_index {
+                r.iteration = iteration;
+            }
         }
+        if jump {
+            return Some(command_index);
+        }
+        // C# `RepeatersStack.Pop()` with NO `ResetInternalCounter` —
+        // `Iterate()` already zeroed the (shared) counter.
         ctx.repeaters.pop();
         None
     }
@@ -747,6 +782,147 @@ mod tests {
         );
         assert_eq!(c.process(&mut cx), None);
         assert!(repeaters.is_empty());
+    }
+
+    #[test]
+    fn endrepeat_iterate_propagates_to_same_command_siblings() {
+        // Two live entries for the SAME REPEAT (a GOTO back-edge
+        // re-executed it): the C# `Iterate()` mutates the shared
+        // command counter, so BOTH entries must advance.
+        let commands = vec![
+            cmd(CommandKind::Repeat),
+            cmd(CommandKind::Other),
+            cmd(CommandKind::EndRepeat),
+        ];
+        let labels = HashMap::new();
+        let mut repeaters = vec![
+            RepeatState {
+                command_index: 0,
+                repeat_count: 3,
+                iteration: 0,
+            },
+            RepeatState {
+                command_index: 0,
+                repeat_count: 3,
+                iteration: 0,
+            },
+        ];
+        let host = MockHost;
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
+        let settings = Settings::default();
+        let mut c = EndRepeatCommand;
+        let mut cx = ctx(
+            2,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(c.process(&mut cx), Some(0));
+        assert_eq!(repeaters[0].iteration, 1);
+        assert_eq!(repeaters[1].iteration, 1);
+    }
+
+    #[test]
+    fn goto_pop_reset_hits_same_command_siblings() {
+        // REPEAT@0 .. ENDOREPEAT@3 ; label "out"@5 outside -> pop. A
+        // second live entry for the same REPEAT keeps its slot but its
+        // counter must reset (C# `ResetInternalCounter` hits the shared
+        // command object).
+        let commands = vec![
+            cmd(CommandKind::Repeat),
+            cmd(CommandKind::Other),
+            cmd(CommandKind::Other),
+            cmd(CommandKind::EndRepeat),
+            cmd(CommandKind::Other),
+            cmd(CommandKind::Label),
+        ];
+        let labels = HashMap::from([("out".to_string(), 5usize)]);
+        let mut repeaters = vec![
+            RepeatState {
+                command_index: 0,
+                repeat_count: 3,
+                iteration: 4,
+            },
+            RepeatState {
+                command_index: 0,
+                repeat_count: 3,
+                iteration: 4,
+            },
+        ];
+        let host = MockHost;
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
+        let settings = Settings::default();
+        let mut c = GotoCommand {
+            label_name: "out".into(),
+        };
+        let mut cx = ctx(
+            1,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(c.process(&mut cx), Some(5));
+        assert_eq!(repeaters.len(), 1);
+        assert_eq!(repeaters[0].iteration, 0);
+    }
+
+    #[test]
+    fn exit_loop_pop_reset_hits_same_command_siblings() {
+        // EXIT LOOP@0 scans: REPEAT@1 -> depth 1, ENDOREPEAT@3 ->
+        // depth 0, ENDOREPEAT@4 -> match. Pops the top entry and resets
+        // the shared counter; the remaining same-command entry must see
+        // iteration 0.
+        let commands = vec![
+            cmd(CommandKind::Other),
+            cmd(CommandKind::Repeat),
+            cmd(CommandKind::Other),
+            cmd(CommandKind::EndRepeat),
+            cmd(CommandKind::EndRepeat),
+        ];
+        let labels = HashMap::new();
+        let mut repeaters = vec![
+            RepeatState {
+                command_index: 1,
+                repeat_count: 3,
+                iteration: 4,
+            },
+            RepeatState {
+                command_index: 1,
+                repeat_count: 3,
+                iteration: 4,
+            },
+        ];
+        let host = MockHost;
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+        };
+        let settings = Settings::default();
+        let mut c = ExitLoopCommand;
+        let mut cx = ctx(
+            0,
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(c.process(&mut cx), Some(4));
+        assert_eq!(repeaters.len(), 1);
+        assert_eq!(repeaters[0].iteration, 0);
     }
 
     #[test]

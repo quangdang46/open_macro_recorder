@@ -249,7 +249,19 @@ fn run() -> Result<()> {
     }
 
     let runner = match &args.runner {
-        Some(p) => p.clone(),
+        Some(p) => {
+            // Any executable-magic file passes `compile_commands`'s
+            // runner check (compatibility: the original's
+            // `AssemblyDefinition.ReadAssembly` accepts any .NET
+            // assembly the same way), but only the `openrecorder-run`
+            // binary knows how to play the appended payload — warn on
+            // explicit overrides.
+            eprintln!(
+                "warning: --runner {} — the template must be the `openrecorder-run` binary",
+                p.display()
+            );
+            p.clone()
+        }
         None => app::default_runner_template().context(
             "cannot find `openrecorder-run` next to this executable — \
              pass --runner <path> or build the workspace",

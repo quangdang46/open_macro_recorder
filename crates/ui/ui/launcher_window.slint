@@ -94,6 +94,10 @@ export struct LauncherRow {
 }
 
 export component LauncherWindow inherits DialogWindow {
+    // C# launcher MainForm keeps the default FormBorderStyle.Sizable —
+    // the borderless window needs an explicit resize edge (only
+    // MainWindow set this before).
+    resize-border-width: 8px;
     in property <bool> chrome-dark: false;
     dark-chrome: chrome-dark;
     preferred-width: 417px;

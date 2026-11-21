@@ -1112,10 +1112,10 @@ impl PlaybackHost for MacOsPlaybackHost {
             .store(false, Ordering::SeqCst);
     }
 
-    /// stderr + optional UI message handler (native dialogs need the UI
-    /// crate; stderr keeps `--play` runs debuggable).
+    /// stdout (`Console.WriteLine` compatibility with HeadlessHost) + optional
+    /// UI message handler (native dialogs need the UI crate).
     fn show_message(&self, text: &str) {
-        eprintln!("{text}");
+        println!("{text}");
         // Clone the handler out BEFORE invoking — the mutex must not be
         // held across a user callback (a callback that reenters
         // `show_message`/`confirm_*` on this host would deadlock on a

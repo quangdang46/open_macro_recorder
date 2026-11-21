@@ -688,7 +688,9 @@ fn pick_save_file() -> Option<PathBuf> {
         .save_file()?;
     // C# `saveMacroDialog.DefaultExt = "mcr"` appends the extension when
     // the typed name has none (same emulation as compile_to_exe/.exe).
-    if path.extension().is_none() {
+    // `Path::extension` returns `Some("")` for a trailing-dot name —
+    // treat it as missing like WinForms `DefaultExt` does.
+    if path.extension().map_or(true, |e| e.is_empty()) {
         let mut s = path.into_os_string();
         s.push(".mcr");
         Some(PathBuf::from(s))
@@ -948,8 +950,14 @@ fn attach_ok_cancel<C>(
                     if take_prevent_close(&prevent_ok) {
                         return;
                     }
-                    let _ = f.hide();
+                    // Close callback (hotkey resume + pending-dialog
+                    // heal via `finish_edit`) BEFORE `hide()`: a `hide`
+                    // panic must not skip `resume_main_hotkeys` — that
+                    // would latch `hotkeys_suspended` and leave every
+                    // edit/menu action dead. Same ordering as the misc
+                    // dialogs' modal-close+resume-then-hide path.
                     closed_ok(DialogOutcome::Confirmed);
+                    let _ = f.hide();
                 }
                 Err(reject) => {
                     // A rejected OK is still a close attempt in C# —
@@ -970,8 +978,9 @@ fn attach_ok_cancel<C>(
                 if take_prevent_close(&prevent_cancel) {
                     return;
                 }
-                let _ = f.hide();
+                // Same resume-before-hide ordering as the OK path.
                 closed_cancel(DialogOutcome::Cancelled);
+                let _ = f.hide();
             }
         })
     });
@@ -3251,6 +3260,11 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
         // collection (still playable via the PLAY hotkey).
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = ctx.state.borrow_mut().cancel_dialog();
+            // A panic inside a counted dialog's open/close path can
+            // leave `modal_dialogs_open` latched — zero it so menu/
+            // toolbar actions aren't blocked forever (a dialog that
+            // closes later saturates at 0 harmlessly).
+            ctx.state.borrow_mut().modal_dialogs_reset();
             ctx.recorder.cancel_record_start();
             resume_main_hotkeys(ctx);
             post_dialog(ctx);
@@ -3368,15 +3382,22 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
         MenuOutcome::PromptFind => open_find_prompt(ctx),
         MenuOutcome::ShowBulkTimeouts => open_bulk_timeouts_dialog(ctx),
         MenuOutcome::PromptInteger(prompt) => open_integer_prompt(ctx, prompt),
-        MenuOutcome::Play(request) => dispatch_play(ctx, &request),
+        MenuOutcome::Play(request) => {
+            dispatch_play(ctx, &request);
+            sync_transport_live(ctx);
+        }
         // Same path as `UiRequest::StepPlayback` — C# `ReplayCurrent`
         // uses `SelectedItems[0]`; `play_at_cursor` takes the first
         // (lowest) selected index and plays that one command.
         MenuOutcome::PlayStep => {
             let sel = ctx.state.borrow().selection().to_vec();
             ctx.recorder.play_at_cursor(&sel);
+            sync_transport_live(ctx);
         }
-        MenuOutcome::Record(mode) => start_record(ctx, mode),
+        MenuOutcome::Record(mode) => {
+            start_record(ctx, mode);
+            sync_transport_live(ctx);
+        }
         MenuOutcome::ConfirmRecordOverwrite(mode) => {
             // C# "recording will overwrite your existing macro!" —
             // Yes -> `begin_record_confirmed`, No -> stay idle (the C#
@@ -3575,6 +3596,17 @@ pub fn close_app(ctx: &ShellCtx, window: &slint::Window, autoclose: bool) -> boo
     }
     let _ = slint::quit_event_loop();
     true
+}
+
+/// Synchronously refresh `AppState::transport_live` after a transport
+/// outcome — the 50ms app tick (`main.rs`) would otherwise leave a
+/// window where menu mutations stay reachable while playback/recording
+/// owns the document. Uses the same formula as the tick.
+fn sync_transport_live(ctx: &ShellCtx) {
+    let live = ctx.recorder.is_playing()
+        || ctx.recorder.is_recording()
+        || !ctx.recorder.main_window_visible();
+    ctx.state.borrow_mut().set_transport_live(live);
 }
 
 /// `MenuOutcome::Play` -> the matching `RecorderApp::play_*` entry.

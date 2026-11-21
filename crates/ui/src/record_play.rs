@@ -1008,9 +1008,11 @@ impl Inner {
                     self.record_mouse_button_hook(x, y, MouseEventCodes::MiddleButtonUp, event_ms)
                 }
                 WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                    // Signed high word of mouseData — `(short)(mouseData >> 16)`.
+                    // `SystemHook.cs:147` `(int)mouseData / 65536` — whole-DWORD
+                    // signed division keeps the low MK_* word, so buttons
+                    // pressed during the wheel poll contaminate the delta.
                     // C# records the command even when the delta is zero.
-                    let raw = (mouse_data >> 16) as u16 as i16 as i32;
+                    let raw = openrecorder_engine::recording::windows_wheel_field_delta(mouse_data);
                     self.record_mouse_wheel_hook(
                         x,
                         y,

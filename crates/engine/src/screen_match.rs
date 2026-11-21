@@ -318,6 +318,10 @@ pub fn capture_with_cursor_park(
     // Original restores unconditionally after the capture. The restore
     // itself is best-effort: a panicking host `set_cursor_pos` must not
     // mask the capture result or the capture panic about to be resumed.
+    // Deliberate divergence: when `get_cursor_pos` fails we skip the
+    // restore — the C# `Cursor.Position` round-trip can't express that
+    // failure and its unconditional `SetCursorPos` would warp the cursor
+    // to (0,0); the path is effectively unreachable.
     if let Some((cx, cy)) = cursor {
         let _ =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.set_cursor_pos(cx, cy)));

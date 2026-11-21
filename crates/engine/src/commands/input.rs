@@ -394,9 +394,12 @@ fn chrono_specifier(c: char, n: usize) -> String {
                 sentinel(&format!("F{n}"))
             }
         }
-        // .NET 't' = "A"/"P", 'tt'+ = "AM"/"PM".
+        // .NET 't' = "A"/"P", 'tt' = "AM"/"PM"; a run of 3+ 't' throws
+        // FormatException in DateTime.ToString.
         't' => {
-            if n == 1 {
+            if n > 2 {
+                dotnet_format_exception()
+            } else if n == 1 {
                 sentinel("t1")
             } else {
                 "%p".to_string()
@@ -413,7 +416,9 @@ fn chrono_specifier(c: char, n: usize) -> String {
             3 => "%:z".to_string(),
             // .NET 'zzzz' = full timezone display name; chrono only has
             // the abbreviation — closest available (documented residual).
-            _ => "%Z".to_string(),
+            // A run of 5+ 'z' throws FormatException in .NET.
+            4 => "%Z".to_string(),
+            _ => dotnet_format_exception(),
         },
         'g' | 'G' => String::new(),
         // Any other letter is not a .NET custom-format specifier —
@@ -570,26 +575,32 @@ impl MacroCommand for MouseCommand {
         if !self.use_current_position_ignore_xy {
             let (mut x, mut y) = (self.mouse_x, self.mouse_y);
             if self.randomize_coordinates_by != 0 {
-                // C# `r.Next(n*2) - n` -> uniform in [-n, n-1]; the adds
-                // are unchecked, so extremes wrap. `n == i32::MIN` makes
-                // `n*2` wrap to 0 -> `Next(0)` returns 0 and `0 - n`
-                // wraps to `i32::MIN` — replicate that instead of
-                // panicking on the negation/range.
+                // C# `random.Next(n * 2) - n` per axis with unchecked int
+                // math: `n*2` wraps, `Next` throws only when the wrapped
+                // span is negative, and the subtract/adds wrap. That
+                // makes extreme negatives (n <= -2^30-1, excluding
+                // i32::MIN) SUCCEED with a wrapped span where a naive
+                // `-n..n` range would panic — replicate exactly.
                 let n = self.randomize_coordinates_by;
-                if n == i32::MIN {
-                    x = x.wrapping_add(i32::MIN);
-                    y = y.wrapping_add(i32::MIN);
-                } else if n >= (1i32 << 30) {
-                    // C# `r.Next(n * 2)`: for n >= 2^30 the unchecked
-                    // `n*2` wraps negative -> `ArgumentOutOfRangeException`
-                    // -> command error. (`n < 0` already panics on the
-                    // inverted `random_range` below, matching `Next`.)
+                let span = n.wrapping_mul(2);
+                if span < 0 {
                     panic!("RandomizeCoordinatesBy value is out of range.");
-                } else {
-                    let mut rng = rand::rng();
-                    x = x.wrapping_add(rng.random_range(-n..n));
-                    y = y.wrapping_add(rng.random_range(-n..n));
                 }
+                let mut rng = rand::rng();
+                // Next(0) returns 0; Next(span>0) -> [0, span); the
+                // `- n` subtract and the coord adds are unchecked wraps.
+                let rx = if span == 0 {
+                    0
+                } else {
+                    rng.random_range(0..span)
+                };
+                let ry = if span == 0 {
+                    0
+                } else {
+                    rng.random_range(0..span)
+                };
+                x = x.wrapping_add(rx.wrapping_sub(n));
+                y = y.wrapping_add(ry.wrapping_sub(n));
             }
             match self.coordinates_mode {
                 CoordinatesMode::RelativeToForegroundWnd => {
@@ -2053,5 +2064,92 @@ mod tests {
         assert_eq!(d5.chars().count(), 1);
         // Unknown letters ('e', 'w', 'q'…) are FormatException in .NET.
         assert!(std::panic::catch_unwind(|| format_local_now("HH e")).is_err());
+    }
+
+    // ---------- RandomizeCoordinatesBy extremes ----------
+
+    fn mouse_at(x: i32, y: i32, randomize: i32) -> MouseCommand {
+        MouseCommand {
+            mouse_x: x,
+            mouse_y: y,
+            mouse_event_code: MouseEventCodes::Move,
+            use_current_position_ignore_xy: false,
+            coordinates_mode: CoordinatesMode::Absolute,
+            randomize_coordinates_by: randomize,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn randomize_coordinates_by_i32_min_wraps_without_panic() {
+        // C# `r.Next(n*2) - n` with n = int.MinValue: `n*2` wraps to 0,
+        // `Next(0)` returns 0, and `0 - n` wraps to int.MinValue — the
+        // port replicates the wrap instead of panicking on the
+        // negation/range.
+        let commands = Vec::new();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut m = mouse_at(10, -20, i32::MIN);
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        assert_eq!(
+            *host.cursor.lock().unwrap(),
+            Some((
+                10i32.wrapping_add(i32::MIN),
+                (-20i32).wrapping_add(i32::MIN)
+            ))
+        );
+    }
+
+    #[test]
+    fn randomize_coordinates_by_huge_panics_like_csharp() {
+        // C# `r.Next(n * 2)`: for n >= 2^30 the unchecked `n*2` wraps
+        // negative -> ArgumentOutOfRangeException -> command error. The
+        // port panics; playback's catch_unwind shows the error dialog.
+        let commands = Vec::new();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut m = mouse_at(0, 0, 1i32 << 30);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        }));
+        let err = result.expect_err("n = 2^30 must panic like C# Next(n*2)");
+        let msg = err
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| err.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(msg.contains("out of range"), "panic message: {msg}");
+        // No cursor move happened before the panic.
+        assert_eq!(*host.cursor.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn randomize_coordinates_by_normal_range() {
+        // n in [1, 2^30): `r.Next(n*2) - n` is uniform in [-n, n-1];
+        // base coords stay within that window of the result.
+        let commands = Vec::new();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let (bx, by, n) = (1000i32, -500i32, 50i32);
+        for _ in 0..20 {
+            let mut m = mouse_at(bx, by, n);
+            run(&mut m, 0, &commands, &host, &mut playback, &settings);
+            let (x, y) = host.cursor.lock().unwrap().unwrap();
+            assert!(
+                (bx - n..bx + n).contains(&x),
+                "x={x} outside [{}, {})",
+                bx - n,
+                bx + n
+            );
+            assert!(
+                (by - n..by + n).contains(&y),
+                "y={y} outside [{}, {})",
+                by - n,
+                by + n
+            );
+        }
     }
 }

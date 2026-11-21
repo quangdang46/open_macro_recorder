@@ -185,11 +185,14 @@ impl FileWatch {
     /// dropped (`EnableRaisingEvents = false`); the post-write echo is
     /// dropped while the file still holds exactly `content`.
     pub fn begin_self_write(&self, path: &Path, content: &[u8]) {
+        // `writing` first: a notify event landing between the two stores
+        // must see the drop flag, not a self_writes entry whose bytes
+        // don't match the not-yet-written file (spurious reload prompt).
+        self.writing.store(true, Ordering::Relaxed);
         self.self_writes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(canon(path), (content.to_vec(), std::time::Instant::now()));
-        self.writing.store(true, Ordering::Relaxed);
     }
 
     /// Re-arm event delivery after [`FileWatch::begin_self_write`].

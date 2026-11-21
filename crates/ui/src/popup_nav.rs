@@ -239,7 +239,9 @@ pub fn nav_key(nav: &PopupNav, key: NavKey) -> PopupResult {
             // Enter on a highlighted row does exactly what its click
             // does; no highlight -> nothing (dropdown stays open).
             if let Some(row) = get(rows, nav.highlight) {
-                if row.submenu {
+                // WinForms: a disabled ToolStripMenuItem never expands
+                // its dropdown — `submenu` rows still require selectable.
+                if row.selectable && row.submenu {
                     // Overflow kind-2 row: open its PalettePopup (same
                     // as Right/click). Palette children never carry
                     // `submenu` (child_row emits only 0/1).
@@ -261,7 +263,7 @@ pub fn nav_key(nav: &PopupNav, key: NavKey) -> PopupResult {
             // no-op there (WinForms: no parent/child to move to).
             if nav.surface == Surface::Overflow {
                 if let Some(row) = get(rows, nav.highlight) {
-                    if row.submenu {
+                    if row.selectable && row.submenu {
                         res.open_submenu = Some(row.spec_index);
                     }
                 }
@@ -556,5 +558,35 @@ mod tests {
         let c = caret();
         let res = nav_key(&nav(Surface::Caret, &c, 0, false), NavKey::Down);
         assert_eq!(res.highlight, 2);
+    }
+
+    #[test]
+    fn disabled_submenu_row_never_opens() {
+        // WinForms: a disabled ToolStripMenuItem does not expand on
+        // Enter/Right even when it carries children — `submenu` rows
+        // still require `selectable`.
+        let rows = vec![
+            row(true, false, -1, "o0", "First"),
+            row(false, true, 9, "", "DisabledGroup"), // kind-2, disabled
+            row(true, true, 7, "", "Group"),
+        ];
+        // Enter on the disabled submenu row: nothing opens.
+        let res = nav_key(&nav(Surface::Overflow, &rows, 1, false), NavKey::Enter);
+        assert!(res.open_submenu.is_none());
+        assert!(res.activate.is_none());
+        assert!(!res.close);
+        // Right on the disabled submenu row: nothing opens either.
+        let res = nav_key(&nav(Surface::Overflow, &rows, 1, false), NavKey::Right);
+        assert!(res.open_submenu.is_none());
+        // The enabled submenu row right after still opens normally.
+        let res = nav_key(&nav(Surface::Overflow, &rows, 2, false), NavKey::Enter);
+        assert_eq!(res.open_submenu, Some(7));
+        let res = nav_key(&nav(Surface::Overflow, &rows, 2, false), NavKey::Right);
+        assert_eq!(res.open_submenu, Some(7));
+        // Type-ahead also skips the disabled row: "g" matches "Group"
+        // at index 2 (the disabled "DisabledGroup" is not selectable);
+        // "d" only matches the disabled row, so the highlight stays.
+        assert_eq!(type_ahead(&nav(Surface::Overflow, &rows, 0, false), "g"), 2);
+        assert_eq!(type_ahead(&nav(Surface::Overflow, &rows, 0, false), "d"), 0);
     }
 }

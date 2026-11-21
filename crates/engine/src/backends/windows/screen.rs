@@ -249,7 +249,11 @@ pub fn capture_screen_rgb24(rect: Rect) -> Option<ScreenCaptureRgb24> {
                 &mut info,
                 win::DIB_RGB_COLORS,
             );
-            if lines == 0 {
+            // GetDIBits returns the number of scan lines written. A short
+            // read (0 < lines < h) would leave the zeroed tail of `dib` as
+            // black pixels — false FIND PIXEL 000000 hits — so require the
+            // full frame, not just "not a total failure".
+            if lines != h {
                 return None;
             }
             let rgb24 = bgr24_dib_to_rgb24(&dib, w, h)?;

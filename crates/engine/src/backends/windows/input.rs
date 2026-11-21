@@ -867,10 +867,11 @@ pub struct InputHook {
     dispatcher: Option<JoinHandle<()>>,
 }
 
-/// Internal channel payload. `Event` carries the proc-side tick
-/// (`GetTickCount64` — same clock domain as `PlatformHost::tick_count`)
-/// so `Recorder` DELAYs measure event-to-event time like the C#
-/// synchronous hook callbacks, not channel-drain time. `Flush` is a
+/// Internal channel payload. `Event` carries the send-side tick
+/// (`GetTickCount64` sampled under the slot lock after the gate check —
+/// same clock domain as `PlatformHost::tick_count`) so `Recorder` DELAYs
+/// measure event-to-event time like the C# synchronous hook callbacks,
+/// not channel-drain time. `Flush` is a
 /// FIFO barrier used by [`InputHook::flush`] for the
 /// drain-before-trim ordering (see `Inner::record_pause_toggle`).
 enum TapMsg {
@@ -1282,10 +1283,6 @@ unsafe extern "system" fn kbd_hook_proc(n_code: i32, w_param: WPARAM, l_param: L
                 up: flags & pure::LLKHF_UP != 0,
                 sys: matches!(w_param.0 as u32, WM_SYSKEYDOWN | WM_SYSKEYUP),
             };
-            // Proc-side event tick — `GetTickCount64`, the same clock domain
-            // as `PlatformHost::tick_count`, so `Recorder::add_delay` can
-            // measure event-to-event time like the C# synchronous callback.
-            let time_ms = super::tick_count();
             if let Some(slot) = RECORDER_TX
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1296,6 +1293,15 @@ unsafe extern "system" fn kbd_hook_proc(n_code: i32, w_param: WPARAM, l_param: L
                 // The slot lock is held across gate-check + send — `flush`
                 // relies on that to quiesce in-flight procs.
                 if slot.gate.load(Ordering::Acquire) {
+                    // Event tick (`GetTickCount64`, same clock domain as
+                    // `PlatformHost::tick_count`) sampled HERE — under the
+                    // slot lock, after the gate check. Stamping before the
+                    // lock let a proc descheduled across a pause/resume
+                    // enqueue a pre-resume timestamp (negative DELAY delta
+                    // + `last_event_ms` rewind); the C# uninstalls its
+                    // hooks while paused so no such event exists there.
+                    // Stamp order now matches enqueue order.
+                    let time_ms = super::tick_count();
                     let _ = slot.tx.send(TapMsg::Event { ev, time_ms });
                 }
             }
@@ -1324,14 +1330,17 @@ unsafe extern "system" fn mouse_hook_proc(
                 y: s.pt.y,
                 mouse_data: s.mouseData,
             };
-            // Same proc-side tick as the keyboard proc — see above.
-            let time_ms = super::tick_count();
             if let Some(slot) = RECORDER_TX
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
             {
                 if slot.gate.load(Ordering::Acquire) {
+                    // Same send-side tick as `kbd_hook_proc` — stamped under
+                    // the slot lock after the gate check so a proc
+                    // descheduled across pause/resume can't enqueue a
+                    // pre-resume timestamp.
+                    let time_ms = super::tick_count();
                     let _ = slot.tx.send(TapMsg::Event { ev, time_ms });
                 }
             }

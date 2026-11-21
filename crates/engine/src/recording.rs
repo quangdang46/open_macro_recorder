@@ -149,6 +149,21 @@ pub fn wheel_delta_units(raw_delta: i32, units_per_notch: i32) -> i32 {
     raw_delta / units_per_notch
 }
 
+/// Windows `MSLLHOOKSTRUCT.mouseData` → the value the reference
+/// `SystemHook.MouseCallback` feeds its `wheelDelta` chain
+/// (SystemHook.cs:147): `(int)mouseData / 65536` — a signed division of the
+/// WHOLE DWORD, so the low word (MK_* modifier flags) stays in and the
+/// division truncates toward zero. Feed the result as
+/// `WheelScroll::raw_delta` with `units_per_notch = WINDOWS_WHEEL_DELTA`;
+/// [`wheel_delta_units`] then performs the second `/ 120` step, reproducing
+/// `(int)mouseData / 65536 / 120` exactly. Do NOT substitute the xplat's
+/// clean high word `(mouse_data >> 16) as u16 as i16` — for a negative
+/// delta with a nonzero low word the original truncates one notch closer
+/// to zero (e.g. delta -120 + MK_CONTROL records `WheelDelta = 0`).
+pub fn windows_wheel_field_delta(mouse_data: u32) -> i32 {
+    (mouse_data as i32) / 65_536
+}
+
 // ---------- RecordingTrimmer (RecordingTrimmer.cs) ----------
 
 /// VK range treated as modifiers by `RemoveLastKeyEvent`
@@ -246,8 +261,10 @@ pub fn remove_last_mouse_clicks(
 pub struct WheelScroll {
     /// `MouseEventCodes::Wheel` or `HorizontalWheel`.
     pub code: MouseEventCodes,
-    /// Platform raw scroll amount (e.g. `mouseData >> 16` on Windows,
-    /// `kCGScrollWheelEventDeltaAxis1` on macOS).
+    /// Platform raw scroll amount — on Windows the
+    /// [`windows_wheel_field_delta`] result (`(int)mouseData / 65536`,
+    /// low MK_* word included per SystemHook.cs:147); the macOS
+    /// `kCGScrollWheelEventDeltaAxis1` value otherwise.
     pub raw_delta: i32,
     /// Normalizes `raw_delta` to WHEEL_DELTA units — [`WINDOWS_WHEEL_DELTA`]
     /// (120) on Windows; macOS uses its own scale (see `MacInputRecorder`).
@@ -1065,6 +1082,49 @@ mod tests {
         assert_eq!(wheel_delta_units(240, WINDOWS_WHEEL_DELTA), 2);
         assert_eq!(wheel_delta_units(-130, WINDOWS_WHEEL_DELTA), -1);
         assert_eq!(wheel_delta_units(0, WINDOWS_WHEEL_DELTA), 0);
+    }
+
+    #[test]
+    fn windows_wheel_field_delta_keeps_low_word_like_systemhook() {
+        // SystemHook.cs:147 `(int)mouseData / 65536 / 120` divides the WHOLE
+        // DWORD — the low MK_* word contaminates negative deltas.
+        // delta -120 + MK_CONTROL(0x08): 0xFF880008 -> -7864312 -> -119 -> 0.
+        // The xplat's clean-high-word formula would record -1 here.
+        let raw = windows_wheel_field_delta(0xFF88_0008);
+        assert_eq!(wheel_delta_units(raw, WINDOWS_WHEEL_DELTA), 0);
+        // Same delta with a clear low word still gives -1.
+        assert_eq!(
+            wheel_delta_units(windows_wheel_field_delta(0xFF88_0000), WINDOWS_WHEEL_DELTA),
+            -1
+        );
+        // Positive deltas ignore the low word: 240 + MK_SHIFT(0x04) -> 2.
+        assert_eq!(
+            wheel_delta_units(windows_wheel_field_delta(0x00F0_0004), WINDOWS_WHEEL_DELTA),
+            2
+        );
+    }
+
+    #[test]
+    fn windows_wheel_low_word_contamination_records_zero_delta() {
+        // End-to-end through `on_mouse_wheel`: mouseData =
+        // (delta -120 << 16) | MK_CONTROL(0x08) must record WheelDelta 0,
+        // matching the reference original (not the xplat's -1).
+        let (mut rec, mut host, settings) = started_recorder(0);
+        host.tick_ms = 5;
+        rec.on_mouse_wheel(
+            1,
+            2,
+            WheelScroll {
+                code: MouseEventCodes::Wheel,
+                raw_delta: windows_wheel_field_delta(0xFF88_0008),
+                units_per_notch: WINDOWS_WHEEL_DELTA,
+                use_current_position: false,
+            },
+            &host,
+            &settings,
+        );
+        let m = rec.commands()[1].lock().unwrap();
+        assert_eq!(m.describe()[2], "Wheel: 0");
     }
 
     // ---- Recorder state machine ----

@@ -992,4 +992,57 @@ mod tests {
         );
         server.join().unwrap();
     }
+
+    /// Regression for the wave-38 per-connection-thread fix: a client
+    /// that connects and never sends parks its own handler thread for up
+    /// to `TOTAL_IO_TIMEOUT`, but the accept loop must keep serving —
+    /// a normal `send_request` roundtrip right behind it completes in
+    /// milliseconds. Before the fix the serial accept loop would block
+    /// the roundtrip for ~TOTAL_IO_TIMEOUT (10s).
+    #[test]
+    fn stalled_client_does_not_block_later_roundtrip() {
+        let (tx, rx) = mpsc::channel();
+        let server = InstanceServer::bind_at(SocketAddr::from(([127, 0, 0, 1], 0)), move |req| {
+            tx.send(req).unwrap();
+        })
+        .unwrap();
+
+        // Connect and send NOTHING — the server writes the greeting then
+        // blocks in `read` until TOTAL_IO_TIMEOUT. Keep the socket open
+        // for the whole roundtrip below.
+        let mut stalled = TcpStream::connect(server.addr()).unwrap();
+        stalled
+            .set_read_timeout(Some(StdDuration::from_secs(10)))
+            .unwrap();
+        // Consume the greeting like a real client would (optional — the
+        // point is only that the connection stays open and silent).
+        let mut greeting = vec![0u8; INSTANCE_GREETING.len()];
+        stalled.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, INSTANCE_GREETING);
+
+        let start = std::time::Instant::now();
+        send_request(
+            server.addr(),
+            &ShowMeRequest {
+                path: Some("/tmp/behind-stalled.mcr".into()),
+                autoplay: false,
+                autoclose: false,
+                scheduler: false,
+            },
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        // Well under TOTAL_IO_TIMEOUT: a serial accept loop would stall
+        // this for ~10s while the silent client held the loop.
+        assert!(
+            elapsed < StdDuration::from_secs(5),
+            "roundtrip took {elapsed:?} behind a stalled client"
+        );
+
+        let got = rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
+        assert_eq!(got.path.as_deref(), Some("/tmp/behind-stalled.mcr"));
+
+        drop(stalled);
+        server.shutdown();
+    }
 }

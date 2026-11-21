@@ -481,7 +481,12 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
     let playback_strip_weak = playback_strip.as_ref().map(|s| s.as_weak());
 
     // ---- shared actions ------------------------------------------------------
-    fn show_window(window: &LauncherWindow, tray: &TraySlot, pulse_topmost: bool) {
+    fn show_window(
+        window: &LauncherWindow,
+        tray: &TraySlot,
+        pulse_topmost: bool,
+        dialog_open: bool,
+    ) {
         // `ShowMe`/`showHotkey..._Click`/`notifyIcon1_DoubleClick`:
         // Show() + WindowState.Normal + NotifyIcon.Visible=false.
         let _ = tray; // unused where no tray backend exists
@@ -490,10 +495,18 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
         // unconditionally — clear any minimized state a ShowMe/tray
         // event could land in during the OS-minimize tick gap.
         window.window().set_minimized(false);
-        let _ = window.show();
-        // C# lstHotKeys (TabIndex 1) is the default-focused control —
-        // arrows/Space/type-ahead work before the first click.
-        window.invoke_focus_list();
+        // C# `Show()` on the ShowDialog-disabled owner is a no-op
+        // while a modal launcher dialog is up — but the property sets
+        // (`WindowState.Normal`, the `TopMost` pulse, tray-icon
+        // visibility) still execute. Only the activating parts —
+        // `Show()` itself and the `lstHotKeys` default-focus steal —
+        // are gated on `dialog_open`.
+        if !dialog_open {
+            let _ = window.show();
+            // C# lstHotKeys (TabIndex 1) is the default-focused control —
+            // arrows/Space/type-ahead work before the first click.
+            window.invoke_focus_list();
+        }
         // Only `ShowMe` pulses `TopMost` in C# (`TopMost = true` then
         // restore — a z-order flicker that never activates or steals
         // key status) — the tray double-click and menu-item paths do a
@@ -610,8 +623,9 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 }
                 if let Some(win) = weak.upgrade() {
                     // Tray-layer restore — C# tray paths do a plain
-                    // Show(), no TopMost pulse.
-                    show_window(&win, &tray, false);
+                    // Show(), no TopMost pulse. This callback already
+                    // returned early on `dialog_open`, so pass `false`.
+                    show_window(&win, &tray, false, false);
                 }
             });
         });
@@ -867,9 +881,15 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
             t.set_visible(minimized);
         }
     }
-    if !minimized {
+    // `StartMinimized` starts hidden ONLY when a tray icon exists to
+    // restore from — with no tray (creation failed, or no tray
+    // backend at all, e.g. Linux where the tick tray-poll is cfg'd
+    // out) hiding at boot would strand the window forever. Same
+    // guard as the minimize-to-tray toolbar button.
+    let have_tray = tray.borrow().as_ref().is_some();
+    if !minimized || !have_tray {
         // Initial show — a normal Show(), not a ShowMe pulse.
-        show_window(&window, &tray, false);
+        show_window(&window, &tray, false, false);
     } else {
         window.set_hidden(true);
         let _ = window.hide();
@@ -896,14 +916,14 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                     if let Some(t) = tray.borrow().as_ref() {
                         for event in t.poll_events() {
                             match event {
-                                // Unreachable while a dialog is modal
-                                // (the tray icon is hidden with the
-                                // window), but gate anyway — `show_window`
-                                // would steal focus from the dialog.
+                                // C# `ShowMe`-style restore runs its
+                                // property sets even while a modal
+                                // dialog disables the owner — only the
+                                // activating parts are gated inside
+                                // `show_window`.
                                 TrayEvent::ShowWindow => {
-                                    if !state.borrow().dialog_open {
-                                        show_window(&win, &tray, false);
-                                    }
+                                    let dialog_open = state.borrow().dialog_open;
+                                    show_window(&win, &tray, false, dialog_open);
                                 }
                                 // C# `Application.Exit` is NOT blocked by
                                 // a modal dialog — the tray Exit path
@@ -920,10 +940,15 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 // tick; unminimize first so `hide()` leaves a clean state
                 // (same end state as the C# `Hide()` — not iconic).
                 // Windows/macOS only: without a tray backend (Linux) hiding
-                // the window would leave no restore path.
+                // the window would leave no restore path. Same strand guard
+                // as the minimize-to-tray toolbar button: if `LauncherTray::new`
+                // failed there is no tray icon to restore from, so leave the
+                // window iconic (taskbar/Dock restore still works) instead of
+                // hiding it.
                 #[cfg(any(windows, target_os = "macos"))]
                 if !state.borrow().dialog_open
                     && !win.get_hidden()
+                    && tray.borrow().as_ref().is_some()
                     && (win.window().is_minimized()
                         || strips::native_window_minimized(win.window()))
                 {
@@ -939,12 +964,13 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     match cmd {
                         // C# `ShowMe` -> Show() on the disabled owner is
-                        // inert while a dialog is modal; skipping also
-                        // keeps `invoke_focus_list` from stealing focus.
+                        // inert while a dialog is modal, but the
+                        // property sets (WindowState.Normal, TopMost
+                        // pulse) still execute — `show_window` gates
+                        // only the activating parts on `dialog_open`.
                         LauncherCmd::ShowWindow => {
-                            if !state.borrow().dialog_open {
-                                show_window(&win, &tray, true);
-                            }
+                            let dialog_open = state.borrow().dialog_open;
+                            show_window(&win, &tray, true, dialog_open);
                         }
                         LauncherCmd::Exit => exit_app(&state),
                     }

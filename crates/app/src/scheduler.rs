@@ -1524,4 +1524,84 @@ mod tests {
         assert!(rec.calls().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    // ---------- crafted scheduled.json clamps (audit r7) ----------
+
+    /// Hand-edited `scheduled.json` can carry out-of-range integers; the
+    /// OS-task outputs must clamp them into the documented domains like
+    /// the C# consumers do (launchd `<integer>` / schtasks `/d`, `/mo`).
+    #[test]
+    fn crafted_json_values_clamp_in_launchd_plist() {
+        let entries: Vec<ScheduledMacro> = serde_json::from_str(
+            r#"[
+                {"File":"/tmp/w.mcr","Frequency":"Weekly","DayOfWeek":9,"Time":"09:00"},
+                {"File":"/tmp/m0.mcr","Frequency":"Monthly","DayOfMonth":0,"Time":"09:00"},
+                {"File":"/tmp/m40.mcr","Frequency":"Monthly","DayOfMonth":40,"Time":"09:00"},
+                {"File":"/tmp/h.mcr","Frequency":"Hourly","IntervalHours":0,"IntervalMinutes":-30,"Time":"09:00"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 4);
+
+        // Weekly day_of_week=9 -> launchd Weekday clamps 0..=6 -> 6.
+        let plist = launchd_plist(&entries[0], "exe", 9, 5);
+        assert!(
+            plist.contains("<key>Weekday</key><integer>6</integer>"),
+            "{plist}"
+        );
+
+        // Monthly day_of_month=0 -> Day 1; =40 -> Day 31.
+        let plist = launchd_plist(&entries[1], "exe", 9, 5);
+        assert!(
+            plist.contains("<key>Day</key><integer>1</integer>"),
+            "{plist}"
+        );
+        let plist = launchd_plist(&entries[2], "exe", 9, 5);
+        assert!(
+            plist.contains("<key>Day</key><integer>31</integer>"),
+            "{plist}"
+        );
+
+        // Hourly interval_minutes=-30 (hours=0) -> operands clamp at 0,
+        // then the 60s floor applies -> non-negative StartInterval.
+        let plist = launchd_plist(&entries[3], "exe", 9, 5);
+        assert!(
+            plist.contains("<key>StartInterval</key><integer>60</integer>"),
+            "{plist}"
+        );
+    }
+
+    #[test]
+    fn crafted_json_values_clamp_in_schtasks_argv() {
+        // schtasks Monthly `/d` clamps day_of_month into 1..=31.
+        let mut m = entry(Frequency::Monthly);
+        m.day_of_month = 0;
+        let args = schtasks_create_argv(&m, "exe", 14, 30);
+        let d = args.iter().position(|a| a == "/d").unwrap();
+        assert_eq!(args[d + 1], "1", "{args:?}");
+        m.day_of_month = 40;
+        let args = schtasks_create_argv(&m, "exe", 14, 30);
+        let d = args.iter().position(|a| a == "/d").unwrap();
+        assert_eq!(args[d + 1], "31", "{args:?}");
+
+        // Negative Hourly intervals clamp at 0 before the /mo math —
+        // never a negative `/mo` value.
+        let mut m = entry(Frequency::Hourly);
+        m.interval_hours = -3;
+        m.interval_minutes = -30;
+        let args = schtasks_create_argv(&m, "exe", 14, 30);
+        let mo = args.iter().position(|a| a == "/mo").unwrap();
+        let value: i64 = args[mo + 1].parse().unwrap();
+        assert!(value >= 0, "/mo went negative: {args:?}");
+        assert_eq!(value, 1, "0h0m floors to /mo 1: {args:?}");
+
+        // Mixed sign: minutes=-30 clamps to 0, so hours=2 takes the
+        // `/sc hourly /mo <hours>` arm — still non-negative.
+        m.interval_hours = 2;
+        let args = schtasks_create_argv(&m, "exe", 14, 30);
+        let mo = args.iter().position(|a| a == "/mo").unwrap();
+        assert_eq!(args[mo + 1], "2", "{args:?}");
+        let sc = args.iter().position(|a| a == "/sc").unwrap();
+        assert_eq!(args[sc + 1], "hourly", "{args:?}");
+    }
 }

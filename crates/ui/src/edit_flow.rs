@@ -1421,7 +1421,13 @@ impl AppState {
     /// see [`AppState::edit_selected`]). Non-editable commands get the
     /// C# `edited != null` treatment: select the row, no dialog, no undo.
     pub fn edit_command(&mut self, index: usize) -> MenuOutcome {
-        if index >= self.collection.len() || self.pending_dialog_blocks() {
+        // `command-activate` (Enter/double-click) bypasses menu dispatch,
+        // so the owner-disabled guards must live here too — C# hides +
+        // disables the owner for the whole record/play transport, making
+        // this unreachable there. Pending-dialog resolution
+        // (`finish_insert`/`cancel_dialog`) does NOT route through here,
+        // so transport can't wedge an open edit/insert dialog.
+        if index >= self.collection.len() || self.pending_dialog_blocks() || self.transport_live {
             return MenuOutcome::Unhandled;
         }
         let Some(command) = self.collection.get(index).cloned() else {
@@ -1545,6 +1551,14 @@ impl AppState {
     /// underflow into a phantom "open" count.
     pub fn modal_dialog_closed(&mut self) {
         self.modal_dialogs_open = self.modal_dialogs_open.saturating_sub(1);
+    }
+
+    /// Panic recovery only: zero the modal count outright — looping
+    /// `modal_dialog_closed` would under-count dialogs still legitimately
+    /// open (a counted dialog whose `closed` callback panicked keeps its
+    /// count; the recovery path must not guess per-dialog).
+    pub fn modal_dialogs_reset(&mut self) {
+        self.modal_dialogs_open = 0;
     }
 
     /// Dialog OK — InsertCommand logs undo + selects; EditCommandAt marks
@@ -1840,6 +1854,16 @@ impl AppState {
         // C# re-selects the moved block at its new position; the swapped
         // neighbour stays unselected. Focus/anchor ride along with their
         // row (the C# ListViewItems keep their state).
+        //
+        // UNVERIFIED vs C# `MoveSelected` (MainForm.cs:1084-1105): the C#
+        // calls `RefreshGrid()` — `Items.Clear()` + rebuild — so
+        // `FocusedItem` is NULL afterwards and only the `Selected` flags
+        // in `[nf, nl]` are re-applied. Consequence: a following
+        // `InsertCommand`/`AddNewCommandToList` sees `FocusedItem ==
+        // null` and appends at END, while this port preserves `current`
+        // (mapped below) so the insert lands after the shifted focused
+        // row instead. Behavior kept as-is pending confirmation of the
+        // intended 1:1 semantics — flagged for docs/internal notes review.
         let nf = if delta < 0 { first - 1 } else { first + 1 };
         let nl = nf + (last - first);
         self.selection = (nf..=nl).collect();
@@ -2192,9 +2216,18 @@ impl AppState {
     /// are already absolute).
     pub fn open_file(&mut self, path: &str) -> FileOutcome {
         // The file-watch "Reload?" and second-instance `ShowMe` paths
-        // call this directly, bypassing menu dispatch — same
-        // owner-disabled guard as `menu_action`/`import_file` (a reload
-        // would also orphan the pending dialog's row references).
+        // call this directly, bypassing menu dispatch — same modal
+        // (`pending_dialog_blocks`) guard as `menu_action`/`import_file`
+        // (a reload would orphan the pending dialog's row references).
+        //
+        // DELIBERATE difference: unlike `menu_action`/`dispatch` (which
+        // refuse every action while `transport_live`), this does NOT
+        // check `transport_live`. That is C#-faithful — the file-watch
+        // reload prompt and `ShowMe -> OpenFile -> LoadFile` are not
+        // owner-disabled-gated in the original either; `LoadFile`
+        // during playback mutates `_commands` there too (the hidden
+        // owner only blocks user input, not these programmatic
+        // callers).
         if self.pending_dialog_blocks() {
             return FileOutcome::NotFound;
         }
@@ -2225,22 +2258,20 @@ impl AppState {
 
     fn load_file(&mut self, path: &str, insert: bool) -> FileOutcome {
         let resolved = resolve_path(path);
-        // C# `File.Exists(dir)` is false -> the open is a silent no-op,
-        // same outcome as a missing file.
-        if std::path::Path::new(&resolved).is_dir() {
-            return FileOutcome::NotFound;
+        // C# `File.Exists` returns false on ANY error — missing file,
+        // EACCES, ENAMETOOLONG, ELOOP, AND directories — so the open is
+        // a silent no-op (`FileOutcome::NotFound`). Probe existence
+        // separately from the read: any probe error maps to NotFound
+        // (C# compatibility), while an error during the actual read of a file
+        // that passed the probe is a real IO failure -> ReadError (the
+        // "Cannot load" dialog; C# `File.ReadAllText` throws there).
+        match std::fs::metadata(&resolved) {
+            Ok(md) if md.is_dir() => return FileOutcome::NotFound,
+            Ok(_) => {}
+            Err(_) => return FileOutcome::NotFound,
         }
         let text = match mcr::read_text_csharp(&resolved) {
             Ok(text) => text,
-            // `File.Exists("file.txt/x.mcr")` is false in C# → silent
-            // no-op; `ENOTDIR`/`EISDIR` map to the same outcome.
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    || e.kind() == std::io::ErrorKind::NotADirectory
-                    || e.kind() == std::io::ErrorKind::IsADirectory =>
-            {
-                return FileOutcome::NotFound;
-            }
             Err(e) => {
                 // C# `AddRecent` runs before the read attempt — an IO
                 // failure on an existing file still lands in Recent.
@@ -2506,10 +2537,16 @@ impl AppState {
 
     // ---------- play specials -----------------------------------------------------
 
-    fn play_all_request(&self) -> MenuOutcome {
+    fn play_all_request(&mut self) -> MenuOutcome {
         if self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
+        // Latch `transport_live` synchronously — the shell tick only
+        // re-derives it every 50 ms, leaving a sub-tick window where the
+        // (still visible) list accepts mutations mid-transport-start.
+        // The tick overwrites the flag from live engine state, so a
+        // request the shell later drops self-heals within one tick.
+        self.transport_live = true;
         MenuOutcome::Play(PlayRequest {
             commands: self.collection.commands().to_vec(),
             start_index: 0,
@@ -2520,7 +2557,10 @@ impl AppState {
 
     /// `OnPlayClick` — play the whole list.
     pub fn play_all(&mut self) -> MenuOutcome {
-        if self.pending_dialog_blocks() {
+        // `transport_live` too: the PlayCount prompt's Cancel path calls
+        // this directly (dialog_shell), bypassing menu dispatch — C#'s
+        // hidden+disabled owner makes Replay unreachable mid-transport.
+        if self.pending_dialog_blocks() || self.transport_live {
             return MenuOutcome::Handled;
         }
         self.play_all_request()
@@ -2528,11 +2568,12 @@ impl AppState {
 
     /// `PlaySelection`.
     pub fn play_selection(&mut self) -> MenuOutcome {
-        if self.pending_dialog_blocks() || self.collection.is_empty() {
+        if self.pending_dialog_blocks() || self.transport_live || self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
         let commands = self.collection.select(&self.selection);
         let start_index = self.selection.first().copied().unwrap_or(0);
+        self.transport_live = true;
         MenuOutcome::Play(PlayRequest {
             commands,
             start_index,
@@ -2543,10 +2584,11 @@ impl AppState {
 
     /// `PlayFromCursor` — `Skip(start)`, start = first selected or 1.
     pub fn play_from_cursor(&mut self) -> MenuOutcome {
-        if self.pending_dialog_blocks() || self.collection.is_empty() {
+        if self.pending_dialog_blocks() || self.transport_live || self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
         let start = self.selection.first().copied().unwrap_or(1);
+        self.transport_live = true;
         MenuOutcome::Play(PlayRequest {
             commands: self.collection.skip(start),
             start_index: start,
@@ -2557,7 +2599,7 @@ impl AppState {
 
     /// `PlayToCursor` — `Take(end + 1)`, end = first selected or last row.
     pub fn play_to_cursor(&mut self) -> MenuOutcome {
-        if self.pending_dialog_blocks() || self.collection.is_empty() {
+        if self.pending_dialog_blocks() || self.transport_live || self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
         let end = self
@@ -2565,6 +2607,7 @@ impl AppState {
             .first()
             .copied()
             .unwrap_or(self.collection.len() - 1);
+        self.transport_live = true;
         MenuOutcome::Play(PlayRequest {
             commands: self.collection.take(end),
             start_index: 0,
@@ -2579,9 +2622,10 @@ impl AppState {
     /// selection plays nothing — routed via `PlayStep` to share the
     /// hotkey path (`play_at_cursor` -> "No cursor position").
     pub fn play_step(&mut self) -> MenuOutcome {
-        if self.pending_dialog_blocks() || self.collection.is_empty() {
+        if self.pending_dialog_blocks() || self.transport_live || self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
+        self.transport_live = true;
         MenuOutcome::PlayStep
     }
 
@@ -2589,7 +2633,12 @@ impl AppState {
     /// previous `NumberOfPlaybacks` for [`AppState::playback_finished`]
     /// to restore (C# `_tmpXTimesPlayback`).
     pub fn play_x_times(&mut self, times: i32) -> MenuOutcome {
-        if self.pending_dialog_blocks() {
+        // Guard BEFORE latching `x_times_restore`/persisting
+        // `number_of_playbacks`: the modeless PlayCount prompt can
+        // resolve while transport is live, and a dropped Play outcome
+        // would leave a stale restore that clobbers a later legit
+        // NumberOfPlaybacks at `playback_finished`.
+        if self.pending_dialog_blocks() || self.transport_live {
             return MenuOutcome::Handled;
         }
         self.x_times_restore = Some(self.settings.number_of_playbacks);
@@ -2603,7 +2652,7 @@ impl AppState {
     /// `AutoCloseAfterPlayback` + `Record(count)` in
     /// `frmPlay_PlaybackFinished`).
     pub fn play_then_record(&mut self) -> MenuOutcome {
-        if self.pending_dialog_blocks() {
+        if self.pending_dialog_blocks() || self.transport_live {
             return MenuOutcome::Handled;
         }
         match self.play_all_request() {
@@ -2628,6 +2677,13 @@ impl AppState {
         start_index: usize,
         is_current: bool,
     ) -> PlaybackFinished {
+        // Transport ended (this is the `OnPlaybackBarClosed` tail —
+        // deferred finishes only run on strip Close): release the
+        // synchronous `transport_live` latch early instead of waiting
+        // for the next 50 ms tick. The tick re-derives the flag from
+        // live engine state anyway, so a still-running chained
+        // transport (PlayThenRecord never reaches here) is unaffected.
+        self.transport_live = false;
         if let Some(restore) = self.x_times_restore.take() {
             self.settings.number_of_playbacks = restore;
             self.persist_settings_now();
@@ -2653,6 +2709,13 @@ impl AppState {
     /// `RecordAt` early return). `Replace` over a non-empty list asks the
     /// overwrite confirmation unless `HideRecordingConfirmation`.
     pub fn begin_record(&mut self, mode: RecordMergeMode) -> MenuOutcome {
+        // All current callers are already owner-disabled-gated, but a
+        // pending overwrite confirm must not even appear mid-transport
+        // (C# hides+disables the owner for the whole record/play
+        // transport, so RecordAt is unreachable there).
+        if self.pending_dialog_blocks() || self.transport_live {
+            return MenuOutcome::Handled;
+        }
         let mode = if mode == RecordMergeMode::InsertAtCursor && self.selection.is_empty() {
             RecordMergeMode::Replace
         } else {
@@ -2670,6 +2733,15 @@ impl AppState {
     /// `BeginRecording` after the overwrite confirm (or for modes that
     /// never confirm). C# clears the list up-front for `Replace`.
     pub fn begin_record_confirmed(&mut self, mode: RecordMergeMode) -> MenuOutcome {
+        // Direct callers (the overwrite-confirm Yes path in
+        // dialog_shell) bypass `begin_record`'s guard — re-check
+        // `transport_live` here BEFORE the Replace clear, or the
+        // document is wiped while playback is live (the recorder's
+        // engine-live gate then drops the record start, leaving an
+        // empty document).
+        if self.transport_live {
+            return MenuOutcome::Handled;
+        }
         let mode = if mode == RecordMergeMode::InsertAtCursor && self.selection.is_empty() {
             RecordMergeMode::Replace
         } else {
@@ -2700,6 +2772,10 @@ impl AppState {
             RecordMergeMode::InsertAtCursor => self.selection.first().copied(),
             _ => None,
         };
+        // Latch `transport_live` synchronously — same sub-tick gap as
+        // the play paths (the 50 ms shell tick re-derives the flag; a
+        // record start the shell drops self-heals within one tick).
+        self.transport_live = true;
         MenuOutcome::Record(mode)
     }
 
@@ -2712,6 +2788,9 @@ impl AppState {
             .pending_record_mode
             .take()
             .unwrap_or(RecordMergeMode::Replace);
+        // Recording transport ended — release the synchronous
+        // `transport_live` latch (see `playback_finished`).
+        self.transport_live = false;
         let existing: Vec<SharedCommand> = self.collection.commands().to_vec();
         // C# `RecordAt`/`_pendingRecordAt`: InsertAtCursor anchors at
         // the first selected index captured when recording STARTED —
@@ -2801,6 +2880,9 @@ impl AppState {
         mode: RecordMergeMode,
         recorded_count: usize,
     ) {
+        // Recording transport ended — release the synchronous
+        // `transport_live` latch (see `playback_finished`).
+        self.transport_live = false;
         self.collection.clear();
         for cmd in merged {
             self.collection.add(cmd);
@@ -2861,8 +2943,13 @@ impl AppState {
 
     /// `toolbar-action` — "record"/"play"/"settings" buttons.
     pub fn toolbar_action(&mut self, action: &str) -> MenuOutcome {
-        // Same owner-disabled guard as `menu_action` (C# `ShowDialog`).
-        if self.pending_dialog_blocks() {
+        // Same owner-disabled guards as `menu_action`/`dispatch` (C#
+        // `ShowDialog` + hidden owner during record/play transport).
+        // Without `transport_live` here, "record" reached
+        // `begin_record_confirmed` which clears the document BEFORE the
+        // recorder's engine-live gate drops the start — wiping the list
+        // mid-playback.
+        if self.pending_dialog_blocks() || self.transport_live {
             return MenuOutcome::Unhandled;
         }
         match action {
@@ -2876,8 +2963,11 @@ impl AppState {
     /// `toolbar-menu-action` — caret dropdown ids (`record.*`/`play.*`),
     /// sharing the Actions-menu handlers.
     pub fn toolbar_menu_action(&mut self, action: &str) -> MenuOutcome {
-        // Same owner-disabled guard as `menu_action` (C# `ShowDialog`).
-        if self.pending_dialog_blocks() {
+        // Same owner-disabled guards as `menu_action`/`dispatch` (C#
+        // `ShowDialog` + hidden owner during record/play transport) —
+        // the caret menu is part of the hidden owner, so every id is
+        // unreachable mid-transport.
+        if self.pending_dialog_blocks() || self.transport_live {
             return MenuOutcome::Unhandled;
         }
         match action {
@@ -3275,6 +3365,11 @@ mod tests {
             "help.check-updates",
         ];
         for id in ids {
+            // Transport-starting ids (actions.record/play*) latch
+            // `transport_live` synchronously; the 50 ms shell tick
+            // re-derives it — simulate that here so each id is tested
+            // from a non-transport state like a real user session.
+            state.set_transport_live(false);
             let outcome = state.menu_action(id);
             assert!(
                 !matches!(outcome, MenuOutcome::Unhandled),
@@ -3283,6 +3378,7 @@ mod tests {
         }
         // Toolbar ids.
         for id in ["record", "play", "settings"] {
+            state.set_transport_live(false);
             assert!(!matches!(state.toolbar_action(id), MenuOutcome::Unhandled));
         }
         for id in [
@@ -3296,6 +3392,7 @@ mod tests {
             "play.step",
             "play.play-then-record",
         ] {
+            state.set_transport_live(false);
             assert!(!matches!(
                 state.toolbar_menu_action(id),
                 MenuOutcome::Unhandled
@@ -4035,10 +4132,15 @@ mod tests {
         let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3", "DELAY : 4"]);
         state.set_selection(&[1, 2]);
 
+        // Each Play/PlayStep outcome latches `transport_live`
+        // synchronously (the shell tick re-derives it); reset between
+        // calls to simulate that tick.
+        state.set_transport_live(false);
         match state.play_selection() {
             MenuOutcome::Play(req) => assert_eq!(req.commands.len(), 2),
             _ => panic!("expected Play"),
         }
+        state.set_transport_live(false);
         match state.play_from_cursor() {
             MenuOutcome::Play(req) => {
                 assert_eq!(req.commands.len(), 3); // skip(1)
@@ -4046,16 +4148,19 @@ mod tests {
             }
             _ => panic!("expected Play"),
         }
+        state.set_transport_live(false);
         match state.play_to_cursor() {
             MenuOutcome::Play(req) => {
                 assert_eq!(req.commands.len(), 2); // take(1 + 1)
             }
             _ => panic!("expected Play"),
         }
+        state.set_transport_live(false);
         match state.play_step() {
             MenuOutcome::PlayStep => {}
             _ => panic!("expected PlayStep"),
         }
+        state.set_transport_live(false);
         match state.play_all() {
             MenuOutcome::Play(req) => assert_eq!(req.commands.len(), 4),
             _ => panic!("expected Play"),

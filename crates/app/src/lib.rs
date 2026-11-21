@@ -301,6 +301,20 @@ pub fn compile_commands(
         commands
     };
 
+    // `-o` naming the runner template would overwrite it with
+    // template+payload, corrupting every future compile (and making a
+    // bare `openrecorder-run` self-play that macro). The CLI checks
+    // this too, but the UI `file.compile-exe` path reaches here
+    // directly.
+    // `paths_same` also normalizes `.`/`..` spellings, so a not-yet-
+    // existing `-o subdir/../openrecorder-run` can't slip past the
+    // canonicalize-only compare and overwrite the template. Checked
+    // BEFORE reading the template so a same-path call reports the
+    // overwrite error even when the template is unreadable.
+    if paths_same(output, runner_template) {
+        bail!("output path is the runner template: {}", output.display());
+    }
+
     let payload = eng::serialize_with_trailer(compiled, settings);
     let template = std::fs::read(runner_template).with_context(|| {
         format!(
@@ -309,17 +323,6 @@ pub fn compile_commands(
             runner_template.display()
         )
     })?;
-    // `-o` naming the runner template would overwrite it with
-    // template+payload, corrupting every future compile (and making a
-    // bare `openrecorder-run` self-play that macro). The CLI checks
-    // this too, but the UI `file.compile-exe` path reaches here
-    // directly.
-    // `paths_same` also normalizes `.`/`..` spellings, so a not-yet-
-    // existing `-o subdir/../openrecorder-run` can't slip past the
-    // canonicalize-only compare and overwrite the template.
-    if paths_same(output, runner_template) {
-        bail!("output path is the runner template: {}", output.display());
-    }
 
     // The template must be a runnable executable — the C#
     // `AssemblyDefinition.ReadAssembly` throws on non-assemblies; the

@@ -61,7 +61,7 @@ struct ExternProc {
     p_usrpri: u8,
     p_nice: i8, // char
     /// `char p_comm[MAXCOMLEN + 1]` — NUL-terminated, kernel-truncated to
-    /// 15 chars + NUL, same cap as `ps -o comm`.
+    /// MAXCOMLEN (16) chars + NUL.
     p_comm: [libc::c_char; 17],
     p_pgrp: *mut libc::c_void,
     p_addr: *mut libc::c_void,

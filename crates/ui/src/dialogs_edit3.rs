@@ -1354,16 +1354,22 @@ fn finish_dialog<C: ComponentHandle>(
     if session.borrow().prevent_form_close.replace(false) {
         return false;
     }
+    let cb = {
+        let mut s = session.borrow_mut();
+        if s.finished {
+            return true;
+        }
+        s.finished = true;
+        s.on_closed.take()
+    };
+    // Same ordering rule as `dialogs_edit1::finish_dialog`: the close
+    // callback (hotkey resume + pending-dialog heal) runs BEFORE
+    // `hide()` so a `hide` panic can't latch `hotkeys_suspended`.
+    if let Some(cb) = cb {
+        cb(outcome, replacement);
+    }
     if let Some(f) = weak.upgrade() {
         let _ = f.hide();
-    }
-    let mut s = session.borrow_mut();
-    if s.finished {
-        return true;
-    }
-    s.finished = true;
-    if let Some(cb) = s.on_closed.take() {
-        cb(outcome, replacement);
     }
     true
 }
@@ -2711,6 +2717,13 @@ mod tests {
         assert_eq!(parse_color_hex("0x"), None);
         assert_eq!(parse_color_hex("-FF8000"), None);
         assert_eq!(parse_color_hex("100000000"), None); // > u32
+                                                        // Convert.ToUInt32(_,16) accepts ANY 1-8 hex digits — "FFF" is
+                                                        // 0x00000FFF, not a format error (only the swatch's len==6
+                                                        // TextChanged gate is stricter).
+        assert_eq!(parse_color_hex("FFF"), Some(0xFFF));
+        assert_eq!(parse_color_hex("1"), Some(1));
+        assert_eq!(parse_color_hex("FFFFFFFF"), Some(u32::MAX));
+        assert_eq!(parse_color_hex("1FF800000"), None); // 9 digits > u32
         assert_eq!(format_color_hex(0xFF8000), "FF8000");
         assert_eq!(format_color_hex(0), "000000");
         assert_eq!(format_color_hex(0xABC), "000ABC");

@@ -207,16 +207,22 @@ fn finish_dialog<C: ComponentHandle>(
     if session.borrow().prevent_form_close.replace(false) {
         return false;
     }
+    let cb = {
+        let mut s = session.borrow_mut();
+        if s.finished {
+            return true;
+        }
+        s.finished = true;
+        s.on_closed.take()
+    };
+    // Same ordering rule as `dialogs_edit1::finish_dialog`: the close
+    // callback (hotkey resume + pending-dialog heal) runs BEFORE
+    // `hide()` so a `hide` panic can't latch `hotkeys_suspended`.
+    if let Some(cb) = cb {
+        cb(outcome);
+    }
     if let Some(f) = weak.upgrade() {
         let _ = f.hide();
-    }
-    let mut s = session.borrow_mut();
-    if s.finished {
-        return true;
-    }
-    s.finished = true;
-    if let Some(cb) = s.on_closed.take() {
-        cb(outcome);
     }
     true
 }

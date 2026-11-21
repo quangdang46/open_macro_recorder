@@ -187,6 +187,24 @@ mod tests {
     }
 
     #[test]
+    fn exact_match_folds_non_ascii_like_dotnet_ordinal_ignore_case() {
+        // .NET `GetProcessesByName` uses OrdinalIgnoreCase — FULL case
+        // folding, not ASCII-only: "CAFÉ" == "café". `to_ascii_lowercase`
+        // would leave 'É'/'é' distinct and miss this match.
+        let cafe = vec!["café".to_string()];
+        assert!(process_name_matches(&cafe, "CAFÉ.EXE", false));
+        assert!(process_name_matches(&cafe, "Café", false));
+        // Same guarantee on the checked (btnTest) variant.
+        assert_eq!(
+            process_name_matches_checked(&cafe, "CAFÉ", false),
+            Some(true)
+        );
+        // And the negative: a different non-ASCII name still misses.
+        let names = vec!["CAFÉ".to_string()];
+        assert!(!process_name_matches(&names, "cafe.exe", false));
+    }
+
+    #[test]
     fn checked_matches_mirror_unchecked() {
         assert_eq!(
             process_name_matches_checked(&names(), "Notepad", false),

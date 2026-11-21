@@ -62,6 +62,10 @@ impl PlatformHost for HeadlessHost {
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
         crate::backends::macos::process::process_exists_checked(name, treat_as_regex)
     }
+    // The `#[cfg(target_os = "linux")]` impls below are Linux-only: the
+    // `/proc` scan and `xdg-open` helpers don't exist on other unixes, so
+    // FreeBSD & co. fall through to the trait's safe no-op defaults (the
+    // same "no real backend" situation as before these helpers existed).
     // Linux has no real backend either, but `/proc` still exposes live
     // process names — `IF PROCESS EXISTS`/`WAIT FOR PROCESS` get the
     // same real scan the xplat null-delegate fallback provided.
@@ -79,24 +83,30 @@ impl PlatformHost for HeadlessHost {
     }
     // Linux `OPEN WEBSITE`/`OPEN FILE`: .NET `Process.Start` on Unix —
     // `xdg-open` for URLs, direct exec for files (args split
-    // quote-aware like .NET's `ParseArgumentsIntoList`).
+    // quote-aware like .NET's `ParseArgumentsIntoList`). Bounded wait
+    // like the macOS backend's `Run` (`WaitForExit(5000)`): a dropped
+    // `Child` leaves a zombie and an unbounded `wait()` can hang the
+    // playback thread on a wedged helper.
     #[cfg(target_os = "linux")]
     fn open_url(&self, url: &str) {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let _ = run_bounded(
+            std::process::Command::new("xdg-open").arg(url),
+            std::time::Duration::from_secs(5),
+        );
     }
     #[cfg(target_os = "linux")]
     fn open_url_checked(&self, url: &str) -> Result<(), String> {
-        std::process::Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        run_bounded(
+            std::process::Command::new("xdg-open").arg(url),
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(|e| e.to_string())
     }
     #[cfg(target_os = "linux")]
     fn open_file(&self, path: &str, arguments: &str, _run_as_admin: bool) {
         let mut cmd = std::process::Command::new(path);
         cmd.args(crate::backends::split_arguments(arguments));
-        let _ = cmd.spawn();
+        let _ = run_bounded(cmd, std::time::Duration::from_secs(5));
     }
     #[cfg(target_os = "linux")]
     fn process_exists_checked(&self, name: &str, treat_as_regex: bool) -> Option<bool> {
@@ -105,6 +115,34 @@ impl PlatformHost for HeadlessHost {
             name,
             treat_as_regex,
         )
+    }
+}
+
+/// Spawn `cmd` and wait up to `timeout` for it to exit — the Linux
+/// analogue of the macOS backend's `output_with_timeout` /
+/// xplat `WaitForExit(5000)`. `Err` only when the spawn itself (or the
+/// wait) fails; a child killed at the deadline still counts as `Ok`
+/// since the launch succeeded. No `wait-timeout` dep: poll `try_wait`
+/// like the macOS helper.
+#[cfg(target_os = "linux")]
+fn run_bounded(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<(), std::io::Error> {
+    let mut child = cmd.spawn()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(_) => return Ok(()),
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(());
+            }
+        }
     }
 }
 

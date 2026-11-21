@@ -209,9 +209,11 @@ impl PlaybackHost for PlaybackProxy<'_> {
         // `engine.register_playback_hotkeys()`; doing it engine-side too
         // keeps headless/UI-less hosts (compiled runner, `--play`,
         // scheduler) armed — idempotent, so the UI host's own re-arm is
-        // a no-op. Same for the PauseOnMouse poll C#
+        // a no-op. `resume_play_wait_for_user_hotkeys` also performs the
+        // WAIT FOR USER command's deferred chord unregisters inside the
+        // same `hotkey_ops` section. Same for the PauseOnMouse poll C#
         // `ResumePlayWaitForUser` restarts via `RestartMousePausePolling`.
-        self.shared.register_playback_hotkeys();
+        self.shared.resume_play_wait_for_user_hotkeys();
         Shared::restart_mouse_pause_polling(self.shared);
     }
     fn show_message(&self, text: &str) {
@@ -305,11 +307,25 @@ struct Shared {
     /// USER) can interleave between a chord's read→unregister→register
     /// steps and orphan a fresh registration the slot no longer tracks.
     hotkey_ops: Mutex<()>,
+    /// Serializes `Shared::start`'s run-state reset section (worker_gen
+    /// bump + `is_stopped`/`finished`/`is_paused` stores) against the
+    /// pause-teardown worker epilogue's `finish_if_current_gen` claim —
+    /// without it a stale worker can load `is_stopped==true` before the
+    /// reset and `finished==false` after it, then run `finish()` over
+    /// the successor's fresh run.
+    lifecycle: Mutex<()>,
+    /// `true` from `spawn_worker_claimed`'s spawn attempt until the
+    /// `JoinHandle` is stored (or the spawn fails). `worker_alive()`
+    /// reports it so `stop()` in the spawn→store gap can't mistake the
+    /// just-spawned worker for dead and run `finish()` under it.
+    worker_spawning: AtomicBool,
 
     worker: Mutex<Option<JoinHandle<()>>>,
-    /// Current spawn generation for the worker — bumped on every
-    /// `spawn_worker_claimed`. Pairs with `worker_completed` to derive
-    /// the done flag atomically (see `worker_done()`).
+    /// Current spawn generation for the worker — bumped by `start()`
+    /// (inside the `lifecycle` reset section, BEFORE the flag resets) and
+    /// by `resume()` before `spawn_worker_claimed`. Pairs with
+    /// `worker_completed` to derive the done flag atomically (see
+    /// `worker_done()`).
     worker_gen: AtomicU64,
     /// Highest worker generation known complete, published via
     /// `fetch_max` in `mark_worker_done`. A separate done bool +
@@ -318,7 +334,8 @@ struct Shared {
     /// `fetch_max` can only ever raise this to the publisher's OWN
     /// (older-or-equal) generation, so it can't clobber a successor.
     worker_completed: AtomicU64,
-    /// Claimed for the duration of `spawn_worker` so a `start()` racing
+    /// Claimed for the duration of `start()`/`resume()`'s whole
+    /// flag-mutation→spawn sequence so a `start()` racing
     /// a `resume()` (or two `start()`s on different threads) can't both
     /// pass the liveness guard and spawn two workers — C# serializes
     /// this on the UI thread; the port needs the claim.
@@ -416,6 +433,12 @@ impl Shared {
     }
 
     fn worker_alive(&self) -> bool {
+        // The spawn→handle-store gap: the worker exists but its
+        // JoinHandle isn't visible yet — report alive so `stop()` can't
+        // run `finish()` under it.
+        if self.worker_spawning.load(Ordering::SeqCst) {
+            return true;
+        }
         self.worker_lock()
             .as_ref()
             .is_some_and(|h| !h.is_finished())
@@ -465,10 +488,9 @@ impl Shared {
         let _starting_guard = StartingGuard {
             flag: &this.starting,
         };
-        // Re-check liveness under the claim, mirroring `spawn_worker`:
-        // a `resume()`→`spawn_worker` can win the claim, spawn, and
-        // release `starting` inside the guard→claim gap above, leaving
-        // a live worker this `start()` never saw.
+        // Re-check liveness under the claim: a `resume()` can win the
+        // claim, spawn, and release `starting` inside the guard→claim
+        // gap above, leaving a live worker this `start()` never saw.
         if !this.worker_done() && this.worker_alive() {
             return;
         }
@@ -479,13 +501,26 @@ impl Shared {
         // an abort mid-REPEAT leaves no stale entries for the next
         // play. Our `repeaters` lives on the long-lived `Shared`, so
         // `start()` must clear it outright (not just reset counters).
-        this.repeaters_lock().clear();
-        this.curr_cmd_number.store(0, Ordering::SeqCst);
-        this.count_playbacks.store(0, Ordering::SeqCst);
-        this.is_paused.store(false, Ordering::SeqCst);
-        this.is_stopped.store(false, Ordering::SeqCst);
-        this.finished.store(false, Ordering::SeqCst);
-        this.last_cmd_played.store(0, Ordering::SeqCst);
+        //
+        // The whole reset section runs under `lifecycle`: the
+        // pause-teardown worker epilogue (`finish_if_current_gen`)
+        // re-validates `worker_gen`/`is_stopped`/`finished` under the
+        // same mutex before claiming `finished`, so its two loads can
+        // never straddle this reset. The generation bump happens FIRST,
+        // inside the section, so a stale worker that observes the
+        // pre-reset `is_stopped==true` also sees the new generation.
+        let worker_gen = {
+            let _lc = this.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            let gen = this.worker_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            this.repeaters_lock().clear();
+            this.curr_cmd_number.store(0, Ordering::SeqCst);
+            this.count_playbacks.store(0, Ordering::SeqCst);
+            this.is_paused.store(false, Ordering::SeqCst);
+            this.is_stopped.store(false, Ordering::SeqCst);
+            this.finished.store(false, Ordering::SeqCst);
+            this.last_cmd_played.store(0, Ordering::SeqCst);
+            gen
+        };
 
         // _origMousePos = Host.GetCursorPos?.Invoke()
         let orig = this.host.get_cursor_pos();
@@ -504,7 +539,7 @@ impl Shared {
         // `finish()` the spawn-error path uses, then resume the unwind:
         // the C# propagates the exception too.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            start_after_time_begin(this);
+            start_after_time_begin(this, worker_gen);
         }));
         if let Err(payload) = result {
             this.finish();
@@ -623,6 +658,19 @@ impl Shared {
         if this.is_stopped.load(Ordering::SeqCst) {
             return;
         }
+        // Claim the start slot BEFORE mutating flags/block-input: the
+        // claim used to happen inside `spawn_worker` at the END of this
+        // function, so a concurrent `start()` could win `starting` and
+        // reset run state while this resume was mid-`block_input`/flag
+        // flip (transient status/block-input interleave). Claiming
+        // first serializes the two — the loser returns before touching
+        // anything, matching the C#'s UI-thread serialization.
+        if this.starting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _starting_guard = StartingGuard {
+            flag: &this.starting,
+        };
         // Original `ResumePlayback` order: `BlockInput` FIRST, then
         // `_bPause = false`, then the thread spawn — a still-dying
         // worker must not observe unpaused state while input is still
@@ -665,8 +713,16 @@ impl Shared {
         // continue — spawning a second worker would double-play.
         // `worker_done` covers the pause-exit teardown window where
         // `is_finished()` hasn't flipped yet but the loop already left.
+        // `starting` is already claimed (held since before
+        // `block_input`), so no `start()`/`resume()` can interleave
+        // between this check and the spawn.
         if this.worker_done() || !this.worker_alive() {
-            spawn_worker(this);
+            // Bump the generation for the successor worker — the pause
+            // -exit worker already published its own completion, so
+            // `worker_done()` stays false for the new generation until
+            // it exits.
+            let gen = this.worker_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            spawn_worker_claimed(this, gen);
         }
     }
 
@@ -683,6 +739,15 @@ impl Shared {
     /// `StartPlayback`'s flag reset would discard.
     fn register_playback_hotkeys(&self) -> bool {
         let _ops = self.hotkey_ops.lock().unwrap_or_else(|e| e.into_inner());
+        self.register_playback_hotkeys_locked()
+    }
+
+    /// `register_playback_hotkeys` body with `hotkey_ops` ALREADY held —
+    /// `resume_play_wait_for_user_hotkeys` runs the WAIT FOR USER chord
+    /// unregisters and this re-arm inside ONE critical section so a
+    /// concurrent `register_playback_hotkeys`/`unregister_playback_hotkeys`
+    /// can't interleave between them.
+    fn register_playback_hotkeys_locked(&self) -> bool {
         let (abort_vk, abort_mods, pause_vk, pause_mods) = {
             let s = self.settings_lock();
             (
@@ -772,6 +837,33 @@ impl Shared {
         slot.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Engine side of `ResumePlayWaitForUser`'s hotkey work, serialized
+    /// under ONE `hotkey_ops` hold: first the WAIT FOR USER command's own
+    /// chord unregisters (deferred by the command — it can't reach this
+    /// mutex through `CommandContext`), then the playback-chord re-arm.
+    /// Doing both inside the same critical section closes the race where
+    /// the command's raw `unregister_hotkey` landed AFTER a concurrent
+    /// `register_playback_hotkeys` re-armed the same chord (the WAIT FOR
+    /// USER abort chord IS `Settings.AbortPlayKey`), leaving the OS
+    /// binding removed while the tracked slot still claimed it armed.
+    fn resume_play_wait_for_user_hotkeys(&self) {
+        let _ops = self.hotkey_ops.lock().unwrap_or_else(|e| e.into_inner());
+        for (vk, mods) in crate::command::take_wait_user_pending_unregisters() {
+            // If a tracked playback slot claims this chord, the
+            // unregister below removes OUR registration as well — drop
+            // the slot so the re-arm re-registers instead of skipping a
+            // now-dead chord.
+            for slot in [&self.playback_abort_chord, &self.playback_pause_chord] {
+                let mut guard = self.playback_lock_chord(slot);
+                if *guard == Some((vk, mods)) {
+                    *guard = None;
+                }
+            }
+            self.host.unregister_hotkey(vk, mods);
+        }
+        self.register_playback_hotkeys_locked();
+    }
+
     /// Guarded unregister of the tracked playback chords — the
     /// `PlaybackForm_FormClosing` `_hkAbort`/`_hkPause` `Registered`-flag
     /// cleanup. `None` slots (failed registration or already-unregistered
@@ -843,7 +935,47 @@ impl Shared {
         // `if (IsStopped) return` guard).
         self.is_stopped.store(true, Ordering::SeqCst);
         self.mouse_poll_stop.store(true, Ordering::SeqCst);
+        self.finish_tail();
+    }
 
+    /// `finish()` for WORKER EPILOGUES only. The pause-teardown worker
+    /// publishes `worker_completed` BEFORE returning, which lets
+    /// `start()` begin a NEW run while this thread is still exiting —
+    /// and `start()` resets `is_stopped`/`finished` for that run.
+    /// Claiming `finished` here must therefore be atomic with respect
+    /// to `start()`'s reset section: both sides take `lifecycle`, and
+    /// `start()` bumps `worker_gen` FIRST inside it, so the epilogue's
+    /// `worker_gen == gen` re-check under the lock observes a
+    /// consistent pre- or post-reset state (the old two independent
+    /// atomic loads could straddle the reset: `is_stopped==true` read
+    /// before it, `finished==false` after it → `finish()` swapped
+    /// `finished`/`is_stopped` back to true and killed the new
+    /// worker).
+    fn finish_if_current_gen(&self, gen: u64) {
+        let proceed = {
+            let _lc = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            if self.worker_gen.load(Ordering::SeqCst) != gen
+                || !self.is_stopped.load(Ordering::SeqCst)
+            {
+                false
+            } else if self.finished.swap(true, Ordering::SeqCst) {
+                // A concurrent unguarded `finish()` (stop(), worker
+                // inner loop) already claimed — don't run the tail twice.
+                false
+            } else {
+                self.is_stopped.store(true, Ordering::SeqCst);
+                self.mouse_poll_stop.store(true, Ordering::SeqCst);
+                true
+            }
+        };
+        if proceed {
+            self.finish_tail();
+        }
+    }
+
+    /// The post-claim half of `finish()` — `finished` (and
+    /// `is_stopped`/`mouse_poll_stop`) is already stored by the caller.
+    fn finish_tail(&self) {
         // lastCmdPlayed = _currCmdNumber - ImportedCommandsCounter.
         // (C# int math can go negative when playback ends inside an
         // inlined PLAY MACRO region before its imported count.)
@@ -904,7 +1036,7 @@ impl Shared {
 /// The `Shared::start` tail after `time_begin_period` — everything that
 /// can panic on a host fault, kept separate so `start()` can run the
 /// `finish()` cleanup on unwind without duplicating the sequence.
-fn start_after_time_begin(this: &Arc<Shared>) {
+fn start_after_time_begin(this: &Arc<Shared>, worker_gen: u64) {
     // Ui.RunOnUiThread(() => { }) — kept for compatibility; hosts may marshal.
     this.playback_lock().run_on_ui_thread(Box::new(|| {}));
     let status = this.play_status();
@@ -937,7 +1069,7 @@ fn start_after_time_begin(this: &Arc<Shared>) {
         this.is_paused.store(false, Ordering::SeqCst);
         this.is_stopped.store(false, Ordering::SeqCst);
     }
-    spawn_worker_claimed(this);
+    spawn_worker_claimed(this, worker_gen);
     this.has_started.store(true, Ordering::SeqCst);
     if this.settings_lock().pause_on_mouse {
         this.mouse_poll_stop.store(false, Ordering::SeqCst);
@@ -945,28 +1077,60 @@ fn start_after_time_begin(this: &Arc<Shared>) {
     }
 }
 
-fn spawn_worker(this: &Arc<Shared>) {
-    // Serialize the spawn: `start()`'s liveness guard runs ~40 lines
-    // before this call, so two callers can both observe "no worker" and
-    // reach here. Only the claim winner spawns; the loser returns —
-    // its flag mutations (`is_paused = false`, fresh counters) are
-    // compatible with the winner's worker. `Shared::start` claims
-    // `starting` itself (it must cover the hotkey registration too)
-    // and calls [`spawn_worker_claimed`] directly.
-    if this.starting.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let _starting_guard = StartingGuard {
-        flag: &this.starting,
+/// Spawn the worker with `starting` already claimed by the caller and
+/// `gen` already bumped by the caller (`start()` bumps inside its
+/// `lifecycle` reset section; `resume()` bumps right before calling —
+/// see `worker_gen`).
+fn spawn_worker_claimed(this: &Arc<Shared>, gen: u64) {
+    // `worker_alive()` must report the worker as alive from the moment
+    // the spawn is attempted — not only once the `JoinHandle` is
+    // stored. `stop()` landing in that gap would otherwise see
+    // `worker_done()==false && !worker_alive()` and run `finish()`
+    // while the new worker is already live.
+    this.worker_spawning.store(true, Ordering::SeqCst);
+    // Drop guard covers a `thread::spawn` panic: without it
+    // `worker_spawning` would wedge `worker_alive()` true forever.
+    let _spawning_guard = SpawningGuard {
+        flag: &this.worker_spawning,
     };
-    // The caller checked `worker_done`/`worker_alive` BEFORE winning
-    // this claim — a `start()` can complete and release `starting` in
-    // that gap, leaving a live worker behind. Re-check under the claim
-    // so `resume()` can't spawn a second overlapping worker.
-    if !this.worker_done() && this.worker_alive() {
-        return;
+    let spawned = std::thread::Builder::new()
+        .name("openrecorder-playback".into())
+        .spawn({
+            let this = this.clone();
+            move || worker_main(this, gen)
+        });
+    match spawned {
+        Ok(handle) => {
+            *this.worker_lock() = Some(handle);
+        }
+        Err(_) => {
+            // Couldn't spawn — don't leave the engine pretending to play.
+            // Clear `worker_spawning` BEFORE `finish()`: a `Finished`
+            // handler that restarts via `start()` must not be vetoed by
+            // a phantom live worker.
+            this.worker_spawning.store(false, Ordering::SeqCst);
+            this.finish();
+            // No worker with this generation exists to publish its
+            // completion — mark it here or `worker_done()` stays
+            // false forever (harmless for the liveness guards, which
+            // also require `worker_alive`, but untruthful).
+            this.worker_completed.fetch_max(gen, Ordering::SeqCst);
+        }
     }
-    spawn_worker_claimed(this);
+    // `starting` stays claimed until the CALLER releases it —
+    // `Shared::start`/`resume` hold it across their whole sequences.
+}
+
+/// Releases `worker_spawning` on drop — including a panic inside
+/// `thread::Builder::spawn`.
+struct SpawningGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl Drop for SpawningGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Releases the `starting` claim on drop — including panic paths, so a
@@ -980,38 +1144,6 @@ impl Drop for StartingGuard<'_> {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::SeqCst);
     }
-}
-
-/// Spawn the worker with `starting` already claimed by the caller.
-fn spawn_worker_claimed(this: &Arc<Shared>) {
-    // Bump the generation BEFORE spawning: `worker_done()` derives
-    // done-ness as `worker_completed >= worker_gen`, and a stale
-    // worker's late `fetch_max` can only reach its OWN older
-    // generation — never this one — so no explicit done-clear is
-    // needed (and none is possible to get wrong).
-    let gen = this.worker_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    let spawned = std::thread::Builder::new()
-        .name("openrecorder-playback".into())
-        .spawn({
-            let this = this.clone();
-            move || worker_main(this, gen)
-        });
-    match spawned {
-        Ok(handle) => {
-            *this.worker_lock() = Some(handle);
-        }
-        Err(_) => {
-            // Couldn't spawn — don't leave the engine pretending to play.
-            this.finish();
-            // No worker with this generation exists to publish its
-            // completion — mark it here or `worker_done()` stays
-            // false forever (harmless for the liveness guards, which
-            // also require `worker_alive`, but untruthful).
-            this.worker_completed.fetch_max(gen, Ordering::SeqCst);
-        }
-    }
-    // `starting` stays claimed until the CALLER releases it —
-    // `Shared::start` holds it across the whole start sequence.
 }
 
 fn spawn_mouse_poll(this: &Arc<Shared>) {
@@ -1073,15 +1205,19 @@ fn worker_main(this: Arc<Shared>, gen: u64) {
             // stuck "Paused.", hotkeys never re-armed). A normal
             // completion already called `finish()` inside the loop, so
             // `finished` gates this to exactly the missed case.
-            if this.is_stopped.load(Ordering::SeqCst) && !this.finished.load(Ordering::SeqCst) {
-                if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    this.finish();
-                })) {
-                    eprintln!(
-                        "playback worker: finish() panicked in stop-race path: {:?}",
-                        e
-                    );
-                }
+            // `finish_if_current_gen` adds the generation guard: this
+            // worker already published `worker_completed`, so a
+            // `start()` may have begun a NEW run (resetting
+            // `is_stopped`/`finished`) while this thread was still
+            // exiting — an ungated `finish()` would then kill the
+            // successor.
+            if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                this.finish_if_current_gen(gen);
+            })) {
+                eprintln!(
+                    "playback worker: finish() panicked in stop-race path: {:?}",
+                    e
+                );
             }
         }
     }
@@ -1426,6 +1562,8 @@ impl PlaybackEngine {
             playback_abort_chord: Mutex::new(None),
             playback_pause_chord: Mutex::new(None),
             hotkey_ops: Mutex::new(()),
+            lifecycle: Mutex::new(()),
+            worker_spawning: AtomicBool::new(false),
             worker: Mutex::new(None),
             worker_gen: AtomicU64::new(0),
             worker_completed: AtomicU64::new(0),
@@ -2746,6 +2884,117 @@ mod tests {
         assert!(f.host.has_call("send_key:65:KeyDown"));
         assert_eq!(f.host.calls("time_end_period:").len(), 2);
         assert_eq!(finished_events(&f.events).len(), 2);
+    }
+
+    /// Regression for the stale-worker epilogue race: a pause-teardown
+    /// worker publishes `worker_completed` before returning, so
+    /// `start()` can begin a NEW run (bumping `worker_gen`, resetting
+    /// `is_stopped`/`finished`) while the old thread is still exiting.
+    /// `finish_if_current_gen` must refuse the claim for a stale
+    /// generation and for a not-stopped run.
+    #[test]
+    fn finish_if_current_gen_requires_current_gen_and_stopped() {
+        let f = fixture(settings(), vec![kb(65)]);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        let s = &f.engine.shared;
+        let gen = s.worker_gen.load(Ordering::SeqCst);
+        s.is_stopped.store(true, Ordering::SeqCst);
+        s.finished.store(false, Ordering::SeqCst);
+        // Stale generation -> refused even though is_stopped && !finished
+        // (this is the interleaving that used to kill the new worker).
+        s.finish_if_current_gen(gen.wrapping_sub(1));
+        assert!(!s.finished.load(Ordering::SeqCst));
+        // Current generation but not stopped -> refused.
+        s.is_stopped.store(false, Ordering::SeqCst);
+        s.finish_if_current_gen(gen);
+        assert!(!s.finished.load(Ordering::SeqCst));
+        // Current generation + stopped -> claims and runs the tail.
+        s.is_stopped.store(true, Ordering::SeqCst);
+        s.finish_if_current_gen(gen);
+        assert!(s.finished.load(Ordering::SeqCst));
+        assert!(s.is_stopped.load(Ordering::SeqCst));
+    }
+
+    /// `worker_alive()` must report true during the spawn→handle-store
+    /// gap (`worker_spawning`) — `stop()` landing there used to see a
+    /// dead worker and run `finish()` under the live one.
+    #[test]
+    fn worker_alive_covers_spawn_gap() {
+        let f = fixture(settings(), vec![kb(65)]);
+        // Never started: no handle, but the spawning flag alone must
+        // read as alive.
+        f.engine
+            .shared
+            .worker_spawning
+            .store(true, Ordering::SeqCst);
+        assert!(f.engine.worker_alive());
+        f.engine
+            .shared
+            .worker_spawning
+            .store(false, Ordering::SeqCst);
+        assert!(!f.engine.worker_alive());
+    }
+
+    /// WAIT FOR USER's own hotkey unregisters are deferred and drained
+    /// inside `resume_play_wait_for_user` under `hotkey_ops` — they must
+    /// land AFTER `pb:resume_play_wait_for_user` in the host log, not
+    /// before the C#'s `PauseExecution(100)` tail like the old raw
+    /// `ctx.host.unregister_hotkey` calls did.
+    #[test]
+    fn wait_for_user_hotkey_unregisters_are_serialized() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(
+            s,
+            vec![sc(WaitForUserCommand {
+                wait_for_anything: false,
+                key: 88,
+                modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
+                pause_in_milliseconds: 0,
+            })],
+        );
+        f.engine.start();
+        // Press the resume chord once the command registers it.
+        let host2 = f.host.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if host2.press_hotkey(88) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let ok = wait_for(|| f.engine.is_stopped() && !f.engine.worker_alive(), 5000);
+        if !ok {
+            f.engine.stop();
+        }
+        assert!(ok);
+        let log = f.host.log.lock().unwrap().clone();
+        let resume_pos = log
+            .iter()
+            .position(|e| e == "pb:resume_play_wait_for_user")
+            .expect("resume_play_wait_for_user ran");
+        // The deferred unregisters (resume chord vk 88, abort chord =
+        // settings.abort_play_key = 0x51) must appear after the resume
+        // call — i.e. inside the serialized engine-side section.
+        let late_unregister = |vk: i32| {
+            log.iter()
+                .enumerate()
+                .any(|(i, e)| i > resume_pos && e.starts_with(&format!("unregister_hotkey:{vk}:")))
+        };
+        assert!(
+            late_unregister(88),
+            "resume chord unregister not deferred: {log:?}"
+        );
+        assert!(
+            late_unregister(0x51),
+            "abort chord unregister not deferred: {log:?}"
+        );
     }
 
     // Silence unused-import warnings for Rect if a future test needs it.

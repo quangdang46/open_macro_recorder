@@ -288,7 +288,8 @@ fn open_sub1(s: &mut MenuNavState, ctx: &NavCtx) {
     let Some(row) = get(drop_rows_at(ctx, s.open_index), s.sel_drop) else {
         return;
     };
-    if !row.popup || row.sub_first < 0 {
+    // WinForms: a disabled ToolStripMenuItem never expands its dropdown.
+    if !row.selectable || !row.popup || row.sub_first < 0 {
         return;
     }
     s.sub1 = s.sel_drop;
@@ -302,7 +303,7 @@ fn open_sub2(s: &mut MenuNavState, ctx: &NavCtx) {
     let Some(row) = get(ctx.mid, s.sel_mid) else {
         return;
     };
-    if !row.popup || row.sub_first < 0 {
+    if !row.selectable || !row.popup || row.sub_first < 0 {
         return;
     }
     s.sub2 = s.sel_mid;
@@ -321,7 +322,7 @@ fn enter_row(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) -> Option<(String, 
         Level::Drop => {
             let row = get(drop_rows_at(ctx, s.open_index), s.sel_drop);
             match row {
-                Some(r) if r.popup && r.sub_first >= 0 => {
+                Some(r) if r.selectable && r.popup && r.sub_first >= 0 => {
                     open_sub1(s, ctx);
                     None
                 }
@@ -336,7 +337,7 @@ fn enter_row(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) -> Option<(String, 
         Level::Sub1 => {
             let row = get(ctx.mid, s.sel_mid);
             match row {
-                Some(r) if r.popup && r.sub_first >= 0 => {
+                Some(r) if r.selectable && r.popup && r.sub_first >= 0 => {
                     open_sub2(s, ctx);
                     None
                 }
@@ -409,8 +410,13 @@ fn close_innermost(s: &mut MenuNavState) {
     }
 }
 
-/// Left arrow: close the innermost popup, or at the top dropdown level
-/// move to the parent level — the highlighted menu-bar title.
+/// Left arrow: close the innermost popup, or at the top-level dropdown
+/// move to the PREVIOUS top-level menu (WinForms `MenuStrip` dropdown
+/// Left/Right traverse the menu bar — `ToolStripDropDown` delegates
+/// unhandled Left/Right to the parent `MenuStrip`, which selects the
+/// adjacent title and opens its dropdown). Only `Level::Drop` is a
+/// top-level dropdown; `Sub1`/`Leaf` Left pops back to the parent
+/// dropdown (`close_innermost`). Wraps around like `cycle_menu`.
 fn left_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
     match lvl {
         Level::Title => {
@@ -425,17 +431,20 @@ fn left_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
             open_dropdown(s, ctx, next);
         }
         Level::Drop => {
-            // Parent level = the menu bar: keyboard-opened menus keep
-            // the title highlighted in menu mode; mouse-opened ones
-            // dismiss entirely (WinForms distinguishes the two).
-            collapse_drop_to_title(s);
+            // Top-level dropdown: Left moves to the previous menu title
+            // and opens its dropdown (stock MenuStrip is right-handed —
+            // `RightAlignedMenus` is unset — so Left = previous).
+            cycle_menu(s, ctx, -1);
         }
         Level::Sub1 | Level::Leaf => close_innermost(s),
     }
 }
 
 /// Right arrow: open the highlighted row's popup; on a leaf row cycle
-/// to the next top-level menu (WinForms behaviour).
+/// to the next top-level menu (WinForms behaviour). At the top-level
+/// dropdown (`Level::Drop`) an unhandled Right likewise moves to the
+/// NEXT top-level menu; inside submenus it pops/cycles the same way —
+/// a submenu's Right on a leaf row still cycles the whole menu bar.
 fn right_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
     match lvl {
         Level::Title => {
@@ -451,7 +460,7 @@ fn right_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
         Level::Drop => {
             let row = get(drop_rows_at(ctx, s.open_index), s.sel_drop);
             match row {
-                Some(r) if r.popup && r.sub_first >= 0 => open_sub1(s, ctx),
+                Some(r) if r.selectable && r.popup && r.sub_first >= 0 => open_sub1(s, ctx),
                 Some(r) if r.popup => {}
                 _ => cycle_menu(s, ctx, 1),
             }
@@ -459,7 +468,7 @@ fn right_key(s: &mut MenuNavState, ctx: &NavCtx, lvl: Level) {
         Level::Sub1 => {
             let row = get(ctx.mid, s.sel_mid);
             match row {
-                Some(r) if r.popup && r.sub_first >= 0 => open_sub2(s, ctx),
+                Some(r) if r.selectable && r.popup && r.sub_first >= 0 => open_sub2(s, ctx),
                 Some(r) if r.popup => {}
                 _ => cycle_menu(s, ctx, 1),
             }
@@ -1242,7 +1251,10 @@ mod tests {
     }
 
     #[test]
-    fn left_at_drop_returns_to_title_mode() {
+    fn left_at_top_dropdown_cycles_to_previous_menu() {
+        // WinForms MenuStrip: Left inside a TOP-LEVEL dropdown moves to
+        // the previous menu title and opens its dropdown (arrow-only
+        // menu-bar traversal) — it does NOT collapse to the title.
         let st = MenuNavState {
             menu_kb: true,
             open_index: 2,
@@ -1253,9 +1265,141 @@ mod tests {
         let m = vec![];
         let l = vec![];
         let res = nav_key(&st, NavKey::Left, &ctx(&menus, &m, &l));
-        assert_eq!(res.state.open_index, -1);
-        assert_eq!(res.state.sel_top, 2);
+        assert_eq!(res.state.open_index, 1);
+        assert_eq!(res.state.sel_top, 1);
+        assert_eq!(res.state.sel_drop, 0);
         assert!(res.state.menu_kb);
+        // Left wraps: File's dropdown Left -> Help's dropdown.
+        let st_file = MenuNavState {
+            menu_kb: true,
+            open_index: 0,
+            sel_drop: 0,
+            ..Default::default()
+        };
+        let res = nav_key(&st_file, NavKey::Left, &ctx(&menus, &m, &l));
+        assert_eq!(res.state.open_index, TITLES as i32 - 1);
+        assert_eq!(res.state.sel_top, TITLES as i32 - 1);
+        // A mouse-opened dropdown (menu_kb == false) traverses the same
+        // way — the arrow key itself puts the menu into keyboard mode.
+        let st_mouse = MenuNavState {
+            open_index: 3,
+            sel_drop: 0,
+            ..Default::default()
+        };
+        let res = nav_key(&st_mouse, NavKey::Left, &ctx(&menus, &m, &l));
+        assert_eq!(res.state.open_index, 2);
+        assert!(res.state.menu_kb);
+    }
+
+    #[test]
+    fn left_inside_submenus_still_pops_innermost() {
+        // Only the TOP-LEVEL dropdown traverses the menu bar on Left;
+        // submenu levels close the innermost popup back to the parent.
+        let menus = seven_menus();
+        let mv = mid();
+        let lv = leaf();
+        let c = ctx(&menus, &mv, &lv);
+        // Drop -> sub1 open; Left at Sub1 closes sub1 only.
+        let st = MenuNavState {
+            menu_kb: true,
+            open_index: 0,
+            sel_drop: 3,
+            sub1: 3,
+            sel_mid: 0,
+            ..Default::default()
+        };
+        let res = nav_key(&st, NavKey::Left, &c);
+        assert_eq!(res.state.sub1, -1);
+        assert_eq!(res.state.sel_mid, -1);
+        assert_eq!(res.state.open_index, 0);
+        assert_eq!(res.state.sel_drop, 3);
+        // Leaf level: Left closes sub2, keeping sub1 open.
+        let st2 = MenuNavState {
+            open_index: 0,
+            sel_drop: 3,
+            sub1: 3,
+            sel_mid: 2,
+            sub2: 2,
+            sel_leaf: 0,
+            ..Default::default()
+        };
+        let res = nav_key(&st2, NavKey::Left, &c);
+        assert_eq!(res.state.sub2, -1);
+        assert_eq!(res.state.sel_leaf, -1);
+        assert_eq!(res.state.sub1, 3);
+        assert_eq!(res.state.open_index, 0);
+    }
+
+    #[test]
+    fn right_at_top_dropdown_leaf_row_cycles_to_next_menu() {
+        // WinForms: Right on a leaf row of the top-level dropdown moves
+        // to the NEXT menu title and opens its dropdown.
+        let st = MenuNavState {
+            menu_kb: true,
+            open_index: 0,
+            sel_drop: 0, // leaf row "a"
+            ..Default::default()
+        };
+        let menus = seven_menus();
+        let m = vec![];
+        let l = vec![];
+        let res = nav_key(&st, NavKey::Right, &ctx(&menus, &m, &l));
+        assert_eq!(res.state.open_index, 1);
+        assert_eq!(res.state.sel_top, 1);
+        assert_eq!(res.state.sel_drop, 0);
+        assert!(res.state.menu_kb);
+        // Right wraps past Help back to File.
+        let st_help = MenuNavState {
+            menu_kb: true,
+            open_index: TITLES as i32 - 1,
+            sel_drop: 4,
+            ..Default::default()
+        };
+        let res = nav_key(&st_help, NavKey::Right, &ctx(&menus, &m, &l));
+        assert_eq!(res.state.open_index, 0);
+    }
+
+    #[test]
+    fn disabled_popup_row_never_opens_submenu() {
+        // WinForms: a disabled ToolStripMenuItem (enabled=false) does
+        // not expand on Enter/Right even when it carries children.
+        let mut menus = seven_menus();
+        menus[0] = vec![
+            row(true, false, -1, "a"),
+            row(false, true, 0, ""), // disabled "Recent"-style popup row
+            row(true, false, -1, "c"),
+        ];
+        let mv = mid();
+        let lv = leaf();
+        let c = ctx(&menus, &mv, &lv);
+        let st = MenuNavState {
+            menu_kb: true,
+            open_index: 0,
+            sel_drop: 1,
+            ..Default::default()
+        };
+        // Enter: no activation, no submenu.
+        let res = nav_key(&st, NavKey::Enter, &c);
+        assert!(res.activate.is_none());
+        assert_eq!(res.state.sub1, -1);
+        assert_eq!(res.state.open_index, 0);
+        // Right: still no submenu (popup arm swallows it — disabled
+        // rows can never be highlighted by the vertical scan anyway).
+        let res = nav_key(&st, NavKey::Right, &c);
+        assert_eq!(res.state.sub1, -1);
+        assert_eq!(res.state.open_index, 0);
+        // Same guard one level down: disabled mid popup row.
+        let st2 = MenuNavState {
+            open_index: 0,
+            sel_drop: 3,
+            sub1: 3,
+            sel_mid: 1, // mid()[1] is a separator (selectable=false)
+            ..Default::default()
+        };
+        let res = nav_key(&st2, NavKey::Enter, &c);
+        assert_eq!(res.state.sub2, -1);
+        let res = nav_key(&st2, NavKey::Right, &c);
+        assert_eq!(res.state.sub2, -1);
     }
 
     #[test]

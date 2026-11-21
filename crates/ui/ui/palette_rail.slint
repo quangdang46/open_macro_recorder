@@ -201,7 +201,9 @@ export component PaletteRail inherits Rectangle {
                                 // popup are mutually exclusive
                                 // (WinForms: one ToolStripDropDown at a
                                 // time) — opening one closes the other.
-                                root.open-index = i;
+                                // Clicking the already-open owner toggles
+                                // its dropdown closed (ToolStripDropDownButton).
+                                root.open-index = root.open-index == i ? -1 : i;
                                 root.overflow-open = false;
                                 // +5px: col is inset 5px below the rail
                                 // top, so the row's rail-local y includes it.
@@ -267,36 +269,25 @@ export component PaletteRail inherits Rectangle {
         background: #a4a4a4;
     }
 
-    // Click-catcher to dismiss an open dropdown (clicking elsewhere in the
-    // strip closes the WinForms dropdown without activating the button).
-    if root.open-index >= 0 : TouchArea {
-        width: 100%;
-        height: 100%;
-        clicked => {
-            root.open-index = -1;
-            // The two rail popups are mutually exclusive — dismissing
-            // one must not leave the other open.
-            root.overflow-open = false;
-            root.popup-state-changed();
-        }
-    }
-    if root.overflow-open : TouchArea {
-        width: 100%;
-        height: 100%;
-        clicked => {
-            root.overflow-open = false;
-            root.open-index = -1;
-            root.popup-state-changed();
-        }
-    }
+    // Rail-item clicks while a popup is open are handled one level up:
+    // main_window's below-`col` catcher dismisses on non-interactive
+    // chrome, and rail entries stay clickable so a second affordance
+    // switches popups on the same click (WinForms ToolStripManager).
 
     // Popup geometry for the hoisted `PalettePopup` in main_window.slint.
     // The box itself cannot live here: PaletteRail is only 60px wide and
     // the sibling CommandList (declared after it) would paint over a
     // rail-local popup. The parent places the popup at body level instead.
+    // Clamp like the overflow popup's `rail-y`: keep the bottom edge
+    // inside the rail (whose bottom is the window bottom) with the same
+    // 4px inset so the 3px drop-shadow is not clipped. Index is bounded
+    // on both ends — an out-of-range spec index would otherwise yield a
+    // 0-height popup while keyboard nav stays latched.
     out property <length> popup-y: max(0px, min(
         root.open-y,
-        root.height - root.entries[max(0, root.open-index)].menu-height * 1px));
+        root.height - root.entries[
+            max(0, min(root.open-index, root.entries.length - 1))
+        ].menu-height * 1px - 4px));
 }
 
 // Dropdown popup — children of the open rail submenu, anchored to the
@@ -351,6 +342,12 @@ export component PalettePopup inherits Rectangle {
                 width: parent.width - 36px;
                 height: 1px;
                 background: #a0a0a0;
+            }
+            // Swallow clicks on separators — WinForms does nothing there
+            // and keeps the dropdown open (same as menu_strip.slint).
+            if child.kind == 1 : TouchArea {
+                width: 100%;
+                height: 100%;
             }
 
             if child.kind != 1 : menu-btn := Rectangle {
@@ -455,6 +452,12 @@ export component PaletteOverflowPopup inherits Rectangle {
                 width: parent.width - 36px;
                 height: 1px;
                 background: #a0a0a0;
+            }
+            // Swallow clicks on separators — WinForms does nothing there
+            // and keeps the dropdown open (same as menu_strip.slint).
+            if e.kind == 1 : TouchArea {
+                width: 100%;
+                height: 100%;
             }
 
             if e.kind != 1 : menu-btn := Rectangle {

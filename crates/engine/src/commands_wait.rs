@@ -94,8 +94,27 @@ impl MacroCommand for RepeatCommand {
         // state — a throw in resolution leaves the phantom entry like
         // the C# (the stack holds the command, count still at its
         // setter-written value).
-        ctx.repeaters
-            .push(RepeatState::new(ctx.index, self.repeat_count));
+        //
+        // The C# stack holds the COMMAND OBJECT itself, so every entry
+        // pushed for the same REPEAT shares `mInternalLoopCounter` and
+        // `RepeatCount`. A GOTO back-edge can re-execute REPEAT while an
+        // entry is still live (reachable when the repeat has no
+        // ENDOREPEAT, so `GotoCommand`'s `num != 0` pop guard doesn't
+        // fire) — the new entry must INHERIT the live counter, not
+        // start at 0. `EndRepeatCommand`/`GotoCommand`/`ExitLoopCommand`
+        // propagate mutations back to same-`command_index` siblings to
+        // emulate the sharing.
+        let iteration = ctx
+            .repeaters
+            .iter()
+            .find(|r| r.command_index == ctx.index)
+            .map(|r| r.iteration)
+            .unwrap_or(0);
+        ctx.repeaters.push(RepeatState {
+            command_index: ctx.index,
+            repeat_count: self.repeat_count,
+            iteration,
+        });
         // Resolved once per REPEAT execution — mirrors the C# assigning
         // RepeatCount inside ProcessCommand.
         if self.prompt_number_repeats {
@@ -127,8 +146,16 @@ impl MacroCommand for RepeatCommand {
             }
             self.repeat_count = rand::rng().random_range(0..=upper.max(0));
         }
-        if let Some(top) = ctx.repeaters.last_mut() {
-            top.repeat_count = self.repeat_count;
+        // `RepeatCount` lives on the shared C# command object — the
+        // resolved count is visible to EVERY live stack entry pushed for
+        // this REPEAT, so mirror it across all of them (not just the
+        // top, which may not even be this command's entry after a
+        // nested push... it always is here, but the C# semantics are
+        // per-command, not per-entry).
+        for r in ctx.repeaters.iter_mut() {
+            if r.command_index == ctx.index {
+                r.repeat_count = self.repeat_count;
+            }
         }
         None
     }
@@ -227,6 +254,9 @@ impl MacroCommand for WaitForUserCommand {
         let abort_macro = Arc::new(AtomicBool::new(false));
 
         ctx.playback.pause_play_wait_for_user();
+        // Drop stale deferred unregisters from a panicked previous wait
+        // on this worker thread — they must not fire under a new owner.
+        crate::command::clear_wait_user_pending_unregisters();
 
         let mut watch = None;
         // `(resume_registered, abort_registered)` for the
@@ -302,15 +332,25 @@ impl MacroCommand for WaitForUserCommand {
         if !self.wait_for_anything {
             if let Some((resume_ok, abort_ok)) = registered {
                 // C# unregisters the ABORT chord first, then the resume
-                // chord (`WaitForUserCommand.cs:87-94`).
+                // chord (`WaitForUserCommand.cs:87-94`). The actual
+                // unregister is DEFERRED: this command can't reach the
+                // engine's `hotkey_ops` mutex through `CommandContext`,
+                // so the chords are recorded and `resume_play_wait_for_user`
+                // below drains them inside `hotkey_ops` together with
+                // the playback-chord re-arm — a raw unregister here could
+                // remove a concurrently re-registered engine chord while
+                // its slot still claims it armed. (Timing note: the
+                // chords therefore stay live through the C#'s
+                // `PauseExecution(100)` — a press in that window now
+                // also sets the flag, a benign superset of the C#.)
                 if abort_ok {
-                    ctx.host.unregister_hotkey(
+                    crate::command::defer_wait_user_unregister(
                         ctx.settings.abort_play_key,
                         ctx.settings.abort_play_key_mod,
                     );
                 }
                 if resume_ok {
-                    ctx.host.unregister_hotkey(self.key, self.modifiers);
+                    crate::command::defer_wait_user_unregister(self.key, self.modifiers);
                 }
             }
         }
@@ -803,6 +843,32 @@ mod tests {
     }
 
     #[test]
+    fn repeat_repush_shares_counter_and_count_with_live_entry() {
+        // C# `RepeatersStack.Push(this)` pushes the command OBJECT — a
+        // GOTO back-edge re-executing REPEAT while an entry is live
+        // (reachable when the repeat has no ENDOREPEAT, so GotoCommand's
+        // pop guard doesn't fire) shares `mInternalLoopCounter`/
+        // `RepeatCount` across BOTH stack entries.
+        let mut f = Fixture::new();
+        // Live entry for the SAME command (ctx index == 2).
+        f.repeaters.push(RepeatState {
+            command_index: 2,
+            repeat_count: 3,
+            iteration: 5,
+        });
+        let mut cmd = RepeatCommand::new();
+        cmd.repeat_count = 7;
+        cmd.process(&mut f.ctx());
+        assert_eq!(f.repeaters.len(), 2);
+        // The new entry inherits the shared counter (5), and the
+        // resolved RepeatCount is written into BOTH entries.
+        assert_eq!(f.repeaters[0].iteration, 5);
+        assert_eq!(f.repeaters[1].iteration, 5);
+        assert_eq!(f.repeaters[0].repeat_count, 7);
+        assert_eq!(f.repeaters[1].repeat_count, 7);
+    }
+
+    #[test]
     fn repeat_mode_setters_zero_repeat_count() {
         let mut cmd = RepeatCommand::new();
         cmd.repeat_count = 5;
@@ -911,16 +977,21 @@ mod tests {
         );
         drop(registered);
 
-        let unregistered = f.host.unregistered.lock().unwrap();
-        assert_eq!(unregistered.len(), 2);
+        // The tail unregisters are DEFERRED — the command can't reach
+        // the engine's `hotkey_ops` mutex, so it records the chords and
+        // `resume_play_wait_for_user` drains them serialized (the mock
+        // playback here never drains, so assert the pending list).
+        assert!(f.host.unregistered.lock().unwrap().is_empty());
+        let pending = crate::command::take_wait_user_pending_unregisters();
+        assert_eq!(pending.len(), 2);
         // C# `WaitForUserCommand.cs:87-94` unregisters the abort chord
         // first, then the resume chord.
         assert_eq!(
-            unregistered[0],
+            pending[0],
             (f.settings.abort_play_key, f.settings.abort_play_key_mod)
         );
         assert_eq!(
-            unregistered[1],
+            pending[1],
             (88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL)
         );
         assert_eq!(f.host.watch_any_input_calls.load(Ordering::SeqCst), 0);
@@ -969,11 +1040,12 @@ mod tests {
         drop(registered);
 
         // Tail unregister only touches the resume chord (abort never
-        // registered -> `abort_ok` false -> no unregister call).
-        let unregistered = f.host.unregistered.lock().unwrap();
-        assert_eq!(unregistered.len(), 1);
+        // registered -> `abort_ok` false -> nothing deferred for it).
+        assert!(f.host.unregistered.lock().unwrap().is_empty());
+        let pending = crate::command::take_wait_user_pending_unregisters();
+        assert_eq!(pending.len(), 1);
         assert_eq!(
-            unregistered[0],
+            pending[0],
             (88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL)
         );
         assert_eq!(f.playback.resume_wait_calls.get(), 1);

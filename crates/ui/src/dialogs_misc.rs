@@ -1125,7 +1125,9 @@ pub fn apply_exception_to_form(form: &ExceptionForm, text: &str) {
 pub struct HotkeyBindEntry {
     /// `.mcr` path ("Macro file" column).
     pub file: String,
-    /// Windows VK code ("Hotkey" column; <=0 renders "None").
+    /// Windows VK code ("Hotkey" column; <=0 renders `"x00"` via the
+    /// reference's `KeyName(0)`+`Substring(1)` quirk — see
+    /// [`hotkey_bind_rows`]).
     pub vk: i32,
     /// Modifier flags Alt=1 Ctrl=2 Shift=4 Win=8 ("Modifiers" column).
     pub modifier: i32,
@@ -1166,7 +1168,10 @@ pub fn hotkey_bind_rows(entries: &[HotkeyBindEntry]) -> Vec<HotkeyBindRow> {
             file: e.file.as_str().into(),
             // Reference `MakeItem` renders `ModsString + KeyName` verbatim —
             // an unbound row (vk 0) shows `"x00"` via the `Substring(1)`
-            // quirk, not a friendly "None".
+            // quirk, not a friendly "None". The `max(0)` clamp diverges
+            // from the reference for NEGATIVE vk (`KeyName(-1)` ->
+            // `"0xFFFFFFFB"` -> `"xFFFFFFFB"`), but a negative code is
+            // only reachable through a corrupt `hotkeys.json`.
             hotkey: key_name(e.vk.max(0)).into(),
             modifiers: modifiers_display(e.modifier).into(),
         })

@@ -288,16 +288,24 @@ fn finish_dialog<C: ComponentHandle>(
     session: &Rc<RefCell<DialogSession>>,
     outcome: DialogOutcome,
 ) {
+    let cb = {
+        let mut s = session.borrow_mut();
+        if s.finished {
+            return;
+        }
+        s.finished = true;
+        s.on_closed.take()
+    };
+    // Run the close callback (hotkey resume + pending-dialog heal)
+    // BEFORE `hide()`: a `hide` panic must not skip `finish_edit`'s
+    // `resume_main_hotkeys`, which would latch `hotkeys_suspended` and
+    // leave every edit/menu action dead. The callback only mutates
+    // state — it never reads the window.
+    if let Some(cb) = cb {
+        cb(outcome);
+    }
     if let Some(f) = weak.upgrade() {
         let _ = f.hide();
-    }
-    let mut s = session.borrow_mut();
-    if s.finished {
-        return;
-    }
-    s.finished = true;
-    if let Some(cb) = s.on_closed.take() {
-        cb(outcome);
     }
 }
 
@@ -627,19 +635,10 @@ pub struct KeyboardDraft {
     pub keycode_text: String,
 }
 
-/// `KeyboardCommand.GetCodeByKey`: names containing `"KeyCode"` parse the
-/// digits after index 7; anything else goes through the name table.
-/// Unparseable `KeyCode` text yields 0 where the C# `int.Parse` would
-/// throw — the dialog can't produce it through normal use.
-fn key_code_by_name(key: &str) -> i32 {
-    if key.contains("KeyCode") {
-        return key
-            .get(7..)
-            .and_then(|s| s.parse::<i32>().ok())
-            .unwrap_or(0);
-    }
-    vk_by_key_name(key)
-}
+/// `KeyboardCommand.GetCodeByKey` is the engine's [`vk_by_key_name`]
+/// (the `"KeyCode<n>"` escape + name table) — call it directly rather
+/// than re-implementing: the engine version trims the tail like C#
+/// `int.Parse` and handles the UTF-16 `Substring(7)` offset correctly.
 
 impl KeyboardDraft {
     /// `EditKeyboardForm_Load`: `GetKeyByCode` names containing
@@ -698,7 +697,7 @@ impl KeyboardDraft {
             self.key_text.clone()
         };
         let fields = KeyboardDialogFields {
-            key_code: key_code_by_name(&key),
+            key_code: vk_by_key_name(&key),
             key_event_type: KeyboardEventType::from_event_name(&self.event_text),
         };
         cmd.apply_edit_dialog_fields(&EditDialogFields::Keyboard(fields));

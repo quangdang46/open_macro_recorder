@@ -619,6 +619,11 @@ export component MainWindow inherits Window {
     changed palette-overflow-open => {
         if (root.palette-overflow-open) {
             root.close-menu-strip-popup();
+        } else {
+            // Clear the keyboard highlight on every close — including
+            // the rail's need-overflow force-close which never runs a
+            // popup dismiss path.
+            root.overflow-hl = -1;
         }
     }
 
@@ -924,28 +929,18 @@ export component MainWindow inherits Window {
     body := Rectangle {
         background: #f0f0f0;
 
-        // Click-catcher to dismiss an open caret dropdown (declared first so
-        // it sits below every interactive element).
+        // Click-catcher below `col` (declared first so it sits under
+        // every interactive element): clicks that land on NON-interactive
+        // chrome — caption drag, menu-strip/toolbar/rail empty space —
+        // fall through the col children and dismiss any open
+        // caret/palette/overflow popup here. Interactive chrome stays
+        // clickable so a second dropdown affordance switches popups on
+        // the SAME click (WinForms ToolStripManager); the list region is
+        // covered by the separate catcher after `col`.
         TouchArea {
             width: 100%;
             height: 100%;
-            clicked => {
-                root.open-menu = -1;
-                root.caret-hl = -1;
-                // ToolStripManager: a click anywhere outside the MenuStrip
-                // (palette rail, toolbar, body background, list header —
-                // anything that reaches this catcher) ends keyboard menu
-                // mode. Same reset as `command-list.pointer-down`.
-                if (root.menu-kb) {
-                    root.menu-kb = false;
-                    root.menu-sel-top = -1;
-                    root.menu-sel-drop = -1;
-                    root.menu-sel-mid = -1;
-                    root.menu-sel-leaf = -1;
-                    root.menu-sub1 = -1;
-                    root.menu-sub2 = -1;
-                }
-            }
+            clicked => { root.dismiss-popup-chrome(); }
         }
 
         col := VerticalLayout {
@@ -1487,28 +1482,29 @@ export component MainWindow inherits Window {
             }
         }
 
+        // Command-list-region click-catcher while ANY toolstrip popup is
+        // open: the press is consumed for dismissal only (WinForms
+        // light-dismiss eats the activating click on non-chrome
+        // surfaces). Restricted to the list area — x starts at the rail's
+        // right edge — so rail items, toolbar buttons and menu titles
+        // above `col` remain clickable and switch popups in one click.
+        // Declared before the popups so popup items still receive input.
+        if root.open-menu >= 0
+            || root.palette-open-index >= 0
+            || root.palette-overflow-open : TouchArea {
+            x: palette.width;
+            y: 56px + (root.standard-toolbar-visible ? 34px : 0px);
+            width: parent.width - palette.width;
+            height: parent.height - 56px
+                - (root.standard-toolbar-visible ? 34px : 0px);
+            clicked => { root.dismiss-popup-chrome(); }
+        }
+
         // Toolbar caret dropdowns (RECORD/PLAY specials): hoisted to body
         // level like PalettePopup — as toolbar children they extended into
         // the mid row but were painted over by the CommandList sibling.
         // x tracks the caret buttons; y = caption + menu strip + toolbar
         // height (56px = 32 caption + 24 strip, body coords).
-        if root.open-menu >= 0 : TouchArea {
-            width: 100%;
-            height: 100%;
-            clicked => {
-                root.open-menu = -1;
-                root.caret-hl = -1;
-                if (root.menu-kb) {
-                    root.menu-kb = false;
-                    root.menu-sel-top = -1;
-                    root.menu-sel-drop = -1;
-                    root.menu-sel-mid = -1;
-                    root.menu-sel-leaf = -1;
-                    root.menu-sub1 = -1;
-                    root.menu-sub2 = -1;
-                }
-            }
-        }
         if root.open-menu == 0 : DropDownMenu {
             popup-width: 627px; // recordSpecial dropdown designer width
             x: rec-caret.x;
@@ -1542,28 +1538,6 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Click-catcher while a rail dropdown is open: any press outside
-        // the popup dismisses it (the press is consumed, like WinForms).
-        // Declared before PalettePopup so popup items still receive input.
-        if root.palette-open-index >= 0 : TouchArea {
-            width: 100%;
-            height: 100%;
-            clicked => {
-                root.palette-open-index = -1;
-                root.palette-hl = -1;
-                root.palette-popup-from-overflow = false;
-                if (root.menu-kb) {
-                    root.menu-kb = false;
-                    root.menu-sel-top = -1;
-                    root.menu-sel-drop = -1;
-                    root.menu-sel-mid = -1;
-                    root.menu-sel-leaf = -1;
-                    root.menu-sub1 = -1;
-                    root.menu-sub2 = -1;
-                }
-            }
-        }
-
         // Palette rail dropdown popup: hoisted to body level (declared
         // after `col`) so it paints above the CommandList — a rail-local
         // child would be covered by the list sibling. x=60 is handled
@@ -1581,32 +1555,6 @@ export component MainWindow inherits Window {
                 root.palette-hl = -1;
                 root.palette-popup-from-overflow = false;
                 root.reset-menu-mode();
-            }
-        }
-
-        // Outside press dismisses the overflow dropdown — declared BEFORE
-        // the popup so the popup's items still receive input (later
-        // elements paint on top). Gated on `palette.overflow-shown` too:
-        // a window grow can remove the "»" button (need-overflow false)
-        // while the flag is still set — without this the catcher would
-        // eat clicks with no visible popup to dismiss.
-        if root.palette-overflow-open && palette.overflow-shown : TouchArea {
-            width: 100%;
-            height: 100%;
-            clicked => {
-                root.palette-overflow-open = false;
-                root.overflow-hl = -1;
-                // Same menu-mode reset as the sibling click-catchers —
-                // an outside press ends keyboard menu mode too.
-                if (root.menu-kb) {
-                    root.menu-kb = false;
-                    root.menu-sel-top = -1;
-                    root.menu-sel-drop = -1;
-                    root.menu-sel-mid = -1;
-                    root.menu-sel-leaf = -1;
-                    root.menu-sub1 = -1;
-                    root.menu-sub2 = -1;
-                }
             }
         }
 
@@ -1763,6 +1711,24 @@ export component MainWindow inherits Window {
     /// dismiss the MenuStrip popup too.
     function close-menu-strip-popup() {
         root.menu-open-index = -1;
+        root.reset-menu-mode();
+    }
+
+    /// Dismiss every toolstrip popup (caret DropDownMenu, rail
+    /// PalettePopup, rail PaletteOverflowPopup) and leave keyboard menu
+    /// mode — the shared outside-press path for both click-catchers.
+    /// Interactive chrome stays clickable above the below-`col` catcher
+    /// so a second dropdown affordance switches popups on the same click
+    /// (WinForms ToolStripManager); only the command-list region gets a
+    /// consume-without-activate catcher.
+    function dismiss-popup-chrome() {
+        root.open-menu = -1;
+        root.caret-hl = -1;
+        root.palette-open-index = -1;
+        root.palette-hl = -1;
+        root.palette-popup-from-overflow = false;
+        root.palette-overflow-open = false;
+        root.overflow-hl = -1;
         root.reset-menu-mode();
     }
 

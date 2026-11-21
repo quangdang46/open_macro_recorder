@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -62,6 +63,45 @@ pub(crate) fn probe(
     }
 }
 
+thread_local! {
+    /// Hotkey chords `WAIT FOR USER` registered for itself, pending a
+    /// SERIALIZED unregister. The command only sees `&dyn PlatformHost`
+    /// / `&mut dyn PlaybackHost` through `CommandContext` — it cannot
+    /// reach the engine's `hotkey_ops` mutex — so it records the chords
+    /// here instead of calling `unregister_hotkey` directly. The
+    /// playback worker drains them inside
+    /// `PlaybackProxy::resume_play_wait_for_user` →
+    /// `Shared::resume_play_wait_for_user_hotkeys`, which holds
+    /// `hotkey_ops` across BOTH the unregisters and the playback-chord
+    /// re-arm. Without this serialization a raw unregister could land
+    /// after a concurrent `register_playback_hotkeys` re-armed the same
+    /// chord (the WAIT FOR USER abort chord IS `Settings.AbortPlayKey`),
+    /// leaving the OS binding removed while the engine's slot still
+    /// claims it armed — a permanently dead abort chord.
+    static WAIT_USER_PENDING_UNREGISTERS: RefCell<Vec<(i32, HotkeyModifiers)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Record a WAIT FOR USER chord for serialized unregister — see
+/// [`WAIT_USER_PENDING_UNREGISTERS`]. Called on the playback worker
+/// thread; drained by `resume_play_wait_for_user_hotkeys` on the same
+/// thread inside `resume_play_wait_for_user`.
+pub(crate) fn defer_wait_user_unregister(vk: i32, mods: HotkeyModifiers) {
+    WAIT_USER_PENDING_UNREGISTERS.with(|v| v.borrow_mut().push((vk, mods)));
+}
+
+/// Drain the pending WAIT FOR USER unregisters (worker thread only).
+pub(crate) fn take_wait_user_pending_unregisters() -> Vec<(i32, HotkeyModifiers)> {
+    WAIT_USER_PENDING_UNREGISTERS.with(|v| std::mem::take(&mut *v.borrow_mut()))
+}
+
+/// Drop pending entries WITHOUT unregistering — called when a new WAIT
+/// FOR USER begins so chords orphaned by a panicked previous wait
+/// can't be unregistered from under a new owner at the next resume.
+pub(crate) fn clear_wait_user_pending_unregisters() {
+    WAIT_USER_PENDING_UNREGISTERS.with(|v| v.borrow_mut().clear());
+}
+
 /// Shared command slot. Commands live behind `Arc<Mutex<..>>` so the
 /// collection can be shared between the UI thread (editing, Describe) and
 /// the playback worker thread, and so `CommandContext` can hold read access
@@ -72,6 +112,15 @@ pub type SharedCommand = Arc<Mutex<dyn MacroCommand>>;
 /// fields the C# port keeps on `RepeatCommand` itself
 /// (`_internalLoopCounter`, `RepeatCount`, `CommandIndex`) — stored here
 /// because trait objects can't be kept on a stack alongside the list.
+///
+/// C# `RepeatersStack` holds the command OBJECT, so entries pushed for
+/// the same REPEAT share one counter/count. `command_index` identifies
+/// the command slot, so entries with equal `command_index` emulate that
+/// sharing: `RepeatCommand::process` makes a re-push inherit the live
+/// `iteration` and writes the resolved `repeat_count` into ALL of them,
+/// `EndRepeatCommand` propagates `iterate()` to siblings, and
+/// `GotoCommand`/`ExitLoopCommand` zero `iteration` on remaining
+/// same-command entries after their pop-reset.
 #[derive(Debug, Clone)]
 pub struct RepeatState {
     /// Index of the REPEAT command — the jump-back target for ENDOREPEAT.
