@@ -104,6 +104,12 @@ pub struct ShellCtx {
     /// strictly AFTER the trial gate resolves. Set by `run_ui`,
     /// consumed once by [`launch_pending_autoplay`].
     pub pending_autoplay: Rc<Cell<bool>>,
+    /// `UnregisterHotKeys()` suspend tracking for modal dialogs —
+    /// `true` while the main hotkeys are dropped for an edit form or
+    /// `SettingsForm`. Panic recovery consults this instead of
+    /// `pending_dialog_is_edit`, which can't see MiscDialogs (Settings
+    /// never sets `pending_dialog`).
+    hotkeys_suspended: Rc<Cell<bool>>,
 }
 
 impl ShellCtx {
@@ -116,6 +122,10 @@ impl ShellCtx {
     ) -> Self {
         // Register the `CenterParent` anchor — idempotent.
         set_main_dialog_parent(window);
+        // Arm the stale-pending-dialog self-heal — production always
+        // drives edit/insert dialogs through this shell; `AppState`
+        // tests keep the raw modal-guard semantics without it.
+        state.borrow_mut().enable_pending_dialog_heal();
         Self {
             state,
             recorder,
@@ -123,6 +133,7 @@ impl ShellCtx {
             window: window.as_weak(),
             playback: Arc::new(ShellPlaybackHost),
             pending_autoplay: Rc::new(Cell::new(false)),
+            hotkeys_suspended: Rc::new(Cell::new(false)),
             autoclose,
         }
     }
@@ -226,6 +237,25 @@ fn post_dialog(ctx: &ShellCtx) {
     sync_recorder_collection(&ctx.state, &ctx.recorder);
     sync_settings(ctx);
     ctx.refresh.set(true);
+}
+
+/// `UnregisterHotKeys()` for a modal suspend — records the suspend so
+/// [`resume_main_hotkeys`]/panic recovery can tell "mains dropped for
+/// a dialog" apart from "never armed".
+fn suspend_main_hotkeys(ctx: &ShellCtx) {
+    ctx.hotkeys_suspended.set(true);
+    ctx.recorder.unregister_all_hotkeys();
+}
+
+/// `RegisterHotKeys()` counterpart — re-arms the mains only when a
+/// suspend is outstanding, then clears the flag. Safe on every
+/// dialog-close path: insert dialogs never suspended (flag stays
+/// false), and `register_main_hotkeys` itself skips already-armed
+/// actions so a stray extra call can't double-register.
+fn resume_main_hotkeys(ctx: &ShellCtx) {
+    if ctx.hotkeys_suspended.replace(false) {
+        ctx.recorder.register_main_hotkeys_pub();
+    }
 }
 
 /// `CenterParent` anchor for dialog placement — the recorder's
@@ -713,9 +743,6 @@ fn finish_edit(ctx: &ShellCtx, dialog_id: u64, outcome: DialogOutcome) {
     if ctx.state.borrow().pending_dialog_id() != Some(dialog_id) {
         return;
     }
-    // C# `OpenSelectedItemForEditing` re-registers hotkeys after the
-    // edit form closes (insert dialogs never suspended them).
-    let cycle_hotkeys = ctx.state.borrow().pending_dialog_is_edit();
     {
         let mut state = ctx.state.borrow_mut();
         match outcome {
@@ -727,9 +754,10 @@ fn finish_edit(ctx: &ShellCtx, dialog_id: u64, outcome: DialogOutcome) {
             }
         }
     }
-    if cycle_hotkeys {
-        ctx.recorder.register_main_hotkeys_pub();
-    }
+    // C# `OpenSelectedItemForEditing` re-registers hotkeys after the
+    // edit form closes (insert dialogs never suspended them) — the
+    // `hotkeys_suspended` flag knows which case this was.
+    resume_main_hotkeys(ctx);
     post_dialog(ctx);
 }
 
@@ -749,7 +777,6 @@ fn finish_edit3(
     if ctx.state.borrow().pending_dialog_id() != Some(dialog_id) {
         return;
     }
-    let cycle_hotkeys = ctx.state.borrow().pending_dialog_is_edit();
     {
         let mut state = ctx.state.borrow_mut();
         match outcome {
@@ -764,9 +791,8 @@ fn finish_edit3(
             }
         }
     }
-    if cycle_hotkeys {
-        ctx.recorder.register_main_hotkeys_pub();
-    }
+    // Same hotkey-resume rule as `finish_edit`.
+    resume_main_hotkeys(ctx);
     post_dialog(ctx);
 }
 
@@ -987,8 +1013,14 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
     // `UnregisterHotKeys()`/`RegisterHotKeys()` — insert dialogs
     // (`AddNewCommandToList`) never suspend them.
     if ctx.state.borrow().pending_dialog_is_edit() {
-        ctx.recorder.unregister_all_hotkeys();
+        suspend_main_hotkeys(ctx);
     }
+    // Mark the pending dialog as presented — until the shell reaches
+    // this point a panic leaves `pending_dialog` stale (the
+    // `pending_dialog_blocks` self-heal in `AppState` covers it).
+    ctx.state
+        .borrow_mut()
+        .note_pending_dialog_presented(dialog_id);
     let Some(cmd) = command_at(ctx, index) else {
         // Opener can't run — consume the pending state through the
         // Cancel path or every later edit/insert stays refused.
@@ -1350,12 +1382,12 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
 fn open_settings_dialog(ctx: &ShellCtx) {
     // C# `settingsToolStripMenuItem_Click` wraps `SettingsForm.ShowDialog`
     // in `UnregisterHotKeys()`/`RegisterHotKeys()` too.
-    ctx.recorder.unregister_all_hotkeys();
+    suspend_main_hotkeys(ctx);
     let form = match SettingsForm::new() {
         Ok(f) => f,
         Err(e) => {
             eprintln!("openrecorder: cannot create settings dialog: {e}");
-            ctx.recorder.register_main_hotkeys_pub();
+            resume_main_hotkeys(ctx);
             return;
         }
     };
@@ -1390,7 +1422,7 @@ fn open_settings_dialog(ctx: &ShellCtx) {
                         let _ = f.hide();
                         sync_settings(&ctx2);
                         ctx2.recorder.save_settings();
-                        ctx2.recorder.register_main_hotkeys_pub();
+                        resume_main_hotkeys(&ctx2);
                         ctx2.refresh.set(true);
                     }
                     Err(conflict) => {
@@ -1408,7 +1440,7 @@ fn open_settings_dialog(ctx: &ShellCtx) {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
                     let _ = f.hide();
-                    ctx3.recorder.register_main_hotkeys_pub();
+                    resume_main_hotkeys(&ctx3);
                 }
             })
         });
@@ -1425,7 +1457,7 @@ fn open_settings_dialog(ctx: &ShellCtx) {
     }
     if let Err(e) = show_placed(&form, false, DialogChromePick::Taskbar) {
         eprintln!("openrecorder: cannot show settings dialog: {e}");
-        ctx.recorder.register_main_hotkeys_pub();
+        resume_main_hotkeys(ctx);
     } else {
         // `ActiveControl` = btnOK.
         form.invoke_focus_primary();
@@ -2087,7 +2119,10 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
 /// the main window stays hidden until the gate resolves.
 fn release_main_window(ctx: &ShellCtx) {
     // C# `MainForm_Load` -> `RegisterHotKeys`: the main hotkeys only arm
-    // once the startup gate has resolved and MainForm is shown.
+    // once the startup gate has resolved and MainForm is shown. This is
+    // the initial arming (not a dialog resume), so it registers
+    // unconditionally — `register_main_hotkeys` dedupes anyway.
+    ctx.hotkeys_suspended.set(false);
     ctx.recorder.register_main_hotkeys_pub();
     ctx.recorder.set_main_window_visible(true);
     ctx.refresh.set(true);
@@ -2763,10 +2798,25 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
         // inline before this queued request drained.
         UiRequest::ConfirmRecordOverwrite => {
             if ctx.recorder.has_pending_record_confirm() {
-                if confirm_yes_no_titled(RECORD_OVERWRITE_MESSAGE, "Confirmation") {
-                    ctx.recorder.confirm_record_start();
-                } else {
-                    ctx.recorder.cancel_record_start();
+                // A panic in the rfd prompt must not leave
+                // `pending_record_confirm` latched — the outer drain
+                // catch (main.rs) only shows the ExceptionForm, so the
+                // stale confirm would swallow the next record attempt.
+                // Cancel is the safe answer for a faulted prompt.
+                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    confirm_yes_no_titled(RECORD_OVERWRITE_MESSAGE, "Confirmation")
+                }));
+                match answer {
+                    Ok(true) => {
+                        ctx.recorder.confirm_record_start();
+                    }
+                    Ok(false) => {
+                        ctx.recorder.cancel_record_start();
+                    }
+                    Err(e) => {
+                        ctx.recorder.cancel_record_start();
+                        report_dialog_panic(&*e);
+                    }
                 }
             }
         }
@@ -2823,17 +2873,40 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
 /// `catch_unwind` would otherwise drop `reply` unanswered and wedge
 /// `playing` with the hotkeys never re-armed). `fallback` is the same
 /// answer a never-shown prompt yields — empty string / the int default.
-fn guarded_reply_prompt<T: 'static>(
+fn guarded_reply_prompt<T: Clone + 'static>(
     spec: &dialogs_misc::PromptSpec,
     reply: std::sync::mpsc::Sender<T>,
     fallback: T,
     result: impl Fn(dialogs_misc::PromptSpec) -> T + 'static,
 ) {
     let fallback_reply = reply.clone();
+    // The `on_result` send must survive a panic inside `result(spec)`
+    // too — `show_prompt_form` hides the window BEFORE invoking
+    // `on_result`, so a fault there would skip the send and wedge the
+    // playback worker on `rx.recv()` forever. `int_result`/
+    // `string_result` can't realistically panic, but the guard costs
+    // nothing (the `fallback` is `Clone` — String / i32 callers).
+    // `on_result` is `Fn` (callable on every close path), so the
+    // fallback travels in an `Arc` and is cloned per send.
+    let inner_fallback = std::sync::Arc::new(fallback.clone());
+    let inner_fallback_reply = reply.clone();
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        show_prompt_form(spec, true, true, move |spec, _ok| {
-            let _ = reply.send(result(spec));
-        });
+        show_prompt_form(
+            spec,
+            true,
+            true,
+            move |spec, _ok| match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                result(spec)
+            })) {
+                Ok(answer) => {
+                    let _ = reply.send(answer);
+                }
+                Err(e) => {
+                    report_dialog_panic(&*e);
+                    let _ = inner_fallback_reply.send((*inner_fallback).clone());
+                }
+            },
+        );
     }));
     if let Err(e) = panicked {
         report_dialog_panic(&*e);
@@ -2940,7 +3013,7 @@ pub fn service_playback_ui_request(req: UiRequest) {
 pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) {
     // A panic mid-outcome (e.g. inside dialog construction after
     // `pending_dialog` was set and the main hotkeys were dropped for
-    // an Edit pending) would otherwise leave every later edit/insert
+    // a modal suspend) would otherwise leave every later edit/insert
     // refused and the hotkeys dead until restart — `guard_ui_action`
     // only shows the ExceptionForm. Recover the pending dialog through
     // the Cancel path and restore the mains, then re-panic so the
@@ -2949,11 +3022,23 @@ pub fn handle_menu_outcome(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str) 
         handle_menu_outcome_inner(ctx, outcome, _action);
     }));
     if let Err(payload) = result {
-        let was_edit = ctx.state.borrow().pending_dialog_is_edit();
-        let _ = ctx.state.borrow_mut().cancel_dialog();
-        if was_edit {
-            ctx.recorder.register_main_hotkeys_pub();
-        }
+        // Recovery itself must not panic — a second fault would mask
+        // the original payload. `cancel_dialog` drops any pending
+        // edit/insert through the real Cancel path; `cancel_record_start`
+        // clears a latched record-overwrite confirm whose prompt never
+        // answered; `resume_main_hotkeys` re-arms mains dropped by ANY
+        // modal suspend — `pending_dialog_is_edit` alone misses the
+        // Settings dialog, a MiscDialog that never sets
+        // `pending_dialog`. `post_dialog` then runs the same
+        // collection sync + refresh a normal dialog close does, so a
+        // cancelled Insert's phantom row can't linger in the recorder
+        // collection (still playable via the PLAY hotkey).
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ctx.state.borrow_mut().cancel_dialog();
+            ctx.recorder.cancel_record_start();
+            resume_main_hotkeys(ctx);
+            post_dialog(ctx);
+        }));
         std::panic::resume_unwind(payload);
     }
 }
@@ -3678,12 +3763,20 @@ mod tests {
 
     /// A panicking `show()` must still deliver `fallback` — otherwise the
     /// dropped `Sender` leaves `rx.recv()` blocked forever and `playing`
-    /// wedges with the hotkeys never re-armed.
+    /// wedges with the hotkeys never re-armed. `recv_timeout` fails the
+    /// test instead of hanging if the fallback send is ever dropped;
+    /// the second recv proves exactly one reply arrived.
     #[test]
     fn guarded_reply_rfd_panic_delivers_unit_fallback() {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         guarded_reply_rfd(tx, (), || panic!("dialog construction blew up"));
-        assert_eq!(rx.recv().unwrap(), ());
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            ()
+        );
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err());
     }
 
     /// Same wedge guard for a value-typed reply (the Yes/No `bool` case):

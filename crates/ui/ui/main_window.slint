@@ -1416,7 +1416,7 @@ export component MainWindow inherits Window {
             x: rec-caret.x;
             y: 56px + (root.standard-toolbar-visible ? 34px : 0px);
             items: root.caret-rec-items;
-            highlight: root.caret-hl;
+            highlight <=> root.caret-hl;
             item-activated(a) => { root.toolbar-menu-action(a); }
             dismissed => {
                 root.open-menu = -1;
@@ -1428,7 +1428,7 @@ export component MainWindow inherits Window {
             x: play-caret.x;
             y: 56px + (root.standard-toolbar-visible ? 34px : 0px);
             items: root.caret-play-items;
-            highlight: root.caret-hl;
+            highlight <=> root.caret-hl;
             item-activated(a) => { root.toolbar-menu-action(a); }
             dismissed => {
                 root.open-menu = -1;
@@ -1468,7 +1468,7 @@ export component MainWindow inherits Window {
             rail-y: 56px
                 + (root.standard-toolbar-visible ? 34px : 0px)
                 + palette.popup-y;
-            highlight: root.palette-hl;
+            highlight <=> root.palette-hl;
             insert-command(cmd) => { root.insert-command(cmd); }
             dismiss => {
                 root.palette-open-index = -1;
@@ -1486,6 +1486,17 @@ export component MainWindow inherits Window {
             clicked => {
                 root.palette-overflow-open = false;
                 root.overflow-hl = -1;
+                // Same menu-mode reset as the sibling click-catchers —
+                // an outside press ends keyboard menu mode too.
+                if (root.menu-kb) {
+                    root.menu-kb = false;
+                    root.menu-sel-top = -1;
+                    root.menu-sel-drop = -1;
+                    root.menu-sel-mid = -1;
+                    root.menu-sel-leaf = -1;
+                    root.menu-sub1 = -1;
+                    root.menu-sub2 = -1;
+                }
             }
         }
 
@@ -1505,7 +1516,7 @@ export component MainWindow inherits Window {
                     + (root.standard-toolbar-visible ? 34px : 0px)
                     + palette.overflow-y,
                 body.height - root.palette-overflow-height - 4px);
-            highlight: root.overflow-hl;
+            highlight <=> root.overflow-hl;
             insert-command(cmd) => { root.insert-command(cmd); }
             // An overflowed submenu opens the SAME PalettePopup a visible
             // rail dropdown would, anchored at the "»" button's y.
@@ -1549,9 +1560,9 @@ export component MainWindow inherits Window {
             items-help: root.menu-items-help;
             open-sub <=> root.menu-sub1;
             open-sub2 <=> root.menu-sub2;
-            sel-drop: root.menu-sel-drop;
-            sel-mid: root.menu-sel-mid;
-            sel-leaf: root.menu-sel-leaf;
+            sel-drop <=> root.menu-sel-drop;
+            sel-mid <=> root.menu-sel-mid;
+            sel-leaf <=> root.menu-sel-leaf;
             menu-action(a) => { root.menu-action(a); }
             insert-command(a) => { root.insert-command(a); }
             // Outside press / item activation closed the menu — leave

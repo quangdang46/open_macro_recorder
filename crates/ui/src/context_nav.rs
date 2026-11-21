@@ -393,6 +393,10 @@ fn type_match(rows: &[NavRow], needle: &str, from: i32) -> i32 {
     if n == 0 {
         return -1;
     }
+    // `from` can be stale when the row set shrank under an open menu —
+    // an out-of-range index would make `rem_euclid` start the search at
+    // an arbitrary row. Same guard as `step`: search from the top.
+    let from = if from < -1 || from >= n { -1 } else { from };
     for off in 1..=n {
         let i = (from + off).rem_euclid(n);
         let r = &rows[i as usize];

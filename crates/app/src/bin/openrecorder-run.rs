@@ -67,12 +67,20 @@ fn payload_self() -> Result<String> {
 fn run() -> Result<i32> {
     // Compiled macros inject input — macOS needs the same TCC grants as
     // the recorder (platform addition; prompts are async one-shots).
+    // `OPENRECORDER_RUN_SKIP_PERMISSIONS` suppresses the prompts for
+    // headless/test invocations — the e2e test in
+    // crates/app/tests/compile_run.rs sets it so `cargo test` never
+    // fires Accessibility/Input Monitoring/Screen Recording dialogs.
+    // A normal launch (compiled exe or bare runner) still requests the
+    // grants; hotkey taps simply fail closed without them.
     #[cfg(target_os = "macos")]
     {
         use openrecorder_engine::backends::macos::permissions;
-        permissions::request_accessibility();
-        permissions::request_input_monitoring();
-        permissions::request_screen_recording();
+        if std::env::var_os("OPENRECORDER_RUN_SKIP_PERMISSIONS").is_none() {
+            permissions::request_accessibility();
+            permissions::request_input_monitoring();
+            permissions::request_screen_recording();
+        }
     }
     // The reference `extp_etl` runner's `Main()` takes no args and always
     // plays the embedded payload — so a COMPILED exe ignores argv even

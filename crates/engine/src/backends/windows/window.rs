@@ -194,19 +194,33 @@ fn find_window_handle(class: &str, name: Option<&str>) -> HWND {
     }
 }
 
-/// Run `EnumWindows` with `ctx`. On a false return the C#
-/// `WinApi.GetDesktopWindowsTitles` throws
-/// `Exception("EnumDesktopWindows failed with code N.")` — panic AFTER
-/// the call returns (the callback already ran) so it reaches the
-/// playback engine's `catch_unwind`, same pattern as the invalid-regex
-/// panic in `find_window_by_title`.
-fn enum_windows(ctx: &mut EnumCtx) {
+/// Run `EnumWindows` with `ctx`, returning the raw success flag.
+///
+/// C# compatibility split (reference `WinApi.cs`):
+/// - `GetHWndByCaption` (WinApi.cs:253) DISCARDS `EnumDesktopWindows`'s
+///   return — CLOSE/SWITCH/MOVE WINDOW silently no-op on enum failure.
+///   `find_window_by_title` therefore ignores this `Result`.
+/// - `GetDesktopWindowsTitles` (WinApi.cs:355-360) THROWS
+///   `Exception("EnumDesktopWindows failed with code N.")` — the
+///   titles/`WindowExists` callers go through [`enum_windows_or_panic`].
+fn enum_windows(ctx: &mut EnumCtx) -> Result<(), u32> {
     let ptr = ctx as *mut EnumCtx;
     // SAFETY: ctx outlives the call; the callback only touches it.
     let ok = unsafe { EnumWindows(Some(enum_windows_proc), LPARAM(ptr as isize)) };
     if ok.is_err() {
         // SAFETY: plain Win32 error query.
         let code = unsafe { GetLastError() }.0;
+        return Err(code);
+    }
+    Ok(())
+}
+
+/// `WinApi.GetDesktopWindowsTitles`'s throw path: panic AFTER the call
+/// returns (the callback already ran) so it reaches the playback
+/// engine's `catch_unwind`, same pattern as the invalid-regex panic in
+/// `find_window_by_title`.
+fn enum_windows_or_panic(ctx: &mut EnumCtx) {
+    if let Err(code) = enum_windows(ctx) {
         panic!("EnumDesktopWindows failed with code {code}.");
     }
 }
@@ -220,7 +234,7 @@ pub fn window_titles() -> Vec<String> {
         found: HWND::default(),
         invalid_regex_hit: false,
     };
-    enum_windows(&mut ctx);
+    enum_windows_or_panic(&mut ctx);
     ctx.titles
 }
 
@@ -304,7 +318,7 @@ pub fn window_exists(title: &str, treat_as_regex: bool) -> bool {
         found: HWND::default(),
         invalid_regex_hit: false,
     };
-    enum_windows(&mut ctx);
+    enum_windows_or_panic(&mut ctx);
     ctx.titles
         .iter()
         .any(|item| crate::command::window_exists_item_match(item, title, regex.as_ref()))
@@ -318,7 +332,10 @@ pub fn find_window_by_title(title: &str, treat_as_regex: bool) -> Option<HWND> {
         found: HWND::default(),
         invalid_regex_hit: false,
     };
-    enum_windows(&mut ctx);
+    // C# `GetHWndByCaption` discards the `EnumDesktopWindows` return —
+    // on enum failure `_foundHwd` stays 0 and the command silently
+    // no-ops (WinApi.cs:253). Only the titles path throws.
+    let _ = enum_windows(&mut ctx);
     // C# `Regex.IsMatch` throws `ArgumentException` on the first
     // non-empty titled window — surface it here (outside the FFI
     // callback) so it reaches the playback engine's `catch_unwind`.

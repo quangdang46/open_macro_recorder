@@ -33,8 +33,8 @@ pub use collection::{
 };
 pub use command::{
     escape_text, hotkey_string, is_integer, is_numeric, like, parse_integer, parse_numeric,
-    pause_execution, send_control_v, unescape_text, CommandContext, CommandKind, ItemColor,
-    MacroCommand, RepeatState, SharedCommand,
+    pause_execution, unescape_text, CommandContext, CommandKind, ItemColor, MacroCommand,
+    RepeatState, SharedCommand,
 };
 pub use host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
 pub use license::{

@@ -891,10 +891,11 @@ impl Inner {
         }
     }
 
-    /// Windows tap reports ready — re-arm the delay clock like
+    /// Platform tap reports ready (Windows LL hooks installed / macOS
+    /// `CGEventTap` live) — re-arm the delay clock like
     /// `RecordForm_Load`'s post-`InstallHooks` `_timeHolder` stamp so
-    /// hook-install latency isn't absorbed into the first DELAY.
-    #[cfg(windows)]
+    /// hook/tap-install latency isn't absorbed into the first DELAY.
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn note_input_source_ready(&self) {
         let host = self.host.clone();
         let _ = self.with_recorder(|rec| rec.input_source_ready(&*host));

@@ -30,7 +30,7 @@ use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use openrecorder_engine::single_instance::AcquireError;
-use openrecorder_ui::launcher::{next_sort, HotkeyEntry, MAX_HOTKEYS};
+use openrecorder_ui::launcher::{next_sort, HotkeyEntry};
 use openrecorder_ui::launcher_dialogs::{
     self, commit_edit, commit_settings, settings_draft_from_form,
 };
@@ -630,23 +630,17 @@ fn run_launcher(runtime: LauncherRuntime, args: Vec<String>) -> ExitCode {
                 if state.borrow().dialog_open {
                     return;
                 }
+                // btnNew_Click -> MacroHotkeyCollection.Add + OpenForEditing.
+                // `Add` is uncapped — `add_entry` always succeeds.
                 let index = {
                     let st = state.borrow_mut();
-                    // btnNew_Click -> MacroHotkeyCollection.Add + OpenForEditing.
                     st.runtime.add_entry(HotkeyEntry::default())
                 };
-                match index {
-                    Some(index) => {
-                        state.borrow_mut().refresh_rows(&win);
-                        // `btnNew_Click`: a non-OK `OpenForEditing` removes the
-                        // just-added entry — `open_edit_dialog` handles it via
-                        // `is_new`.
-                        open_edit_dialog(&state, index, true, win.as_weak());
-                    }
-                    None => {
-                        eprintln!("openrecorder-launcher: hotkey limit ({MAX_HOTKEYS}) reached")
-                    }
-                }
+                state.borrow_mut().refresh_rows(&win);
+                // `btnNew_Click`: a non-OK `OpenForEditing` removes the
+                // just-added entry — `open_edit_dialog` handles it via
+                // `is_new`.
+                open_edit_dialog(&state, index, true, win.as_weak());
             });
         });
     }
@@ -1341,8 +1335,10 @@ fn key_toggle(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) {
 
 /// C# `ListView` incremental search (type-ahead): printable chars build a
 /// prefix buffer that resets after a pause, and each keystroke selects the
-/// next row (wrapping, starting after the current item) whose Hotkey or
-/// Macro column text starts with the buffer, case-insensitively.
+/// next row (wrapping, starting after the current item) whose Hotkey
+/// column text (column 0 — the item text WinForms matches on) starts
+/// with the buffer, case-insensitively. The Macro column is NOT
+/// searched — matching the WinForms incremental-search behaviour.
 /// Returns true when the key text was printable and consumed — Slint
 /// only accepts the key event on true, so arrows/Space/Enter (which
 /// arrive as PUA/control text) still reach the KeyBindings.

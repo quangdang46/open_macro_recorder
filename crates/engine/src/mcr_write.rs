@@ -862,6 +862,14 @@ mod poison_tests {
     fn write_commands_to_file_recovers_poisoned_command() {
         let path =
             std::env::temp_dir().join(format!("mcr_write_poison_{}.mcr", std::process::id()));
+        // Remove the temp file even when an assertion below panics.
+        struct TempFile(std::path::PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                std::fs::remove_file(&self.0).ok();
+            }
+        }
+        let _cleanup = TempFile(path.clone());
         let poisoned = label("keepme");
         poison(&poisoned);
         let commands = vec![poisoned, delay(0)];
@@ -873,6 +881,5 @@ mod poison_tests {
                 if cfg!(windows) { "\r\n" } else { "\n" }
             )
         );
-        std::fs::remove_file(&path).ok();
     }
 }

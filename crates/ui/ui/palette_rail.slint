@@ -285,7 +285,9 @@ export component PalettePopup inherits Rectangle {
     in property <length> rail-y;
     // Keyboard highlight (WinForms ToolStripDropDown selection): child
     // row index, -1 = none. Owned by main_window's `popup-nav-*`.
-    in property <int> highlight: -1;
+    // `in-out` because WinForms `ToolStripItem` SELECTS on mouse-enter —
+    // row hover writes the index back so Enter activates the hovered row.
+    in-out property <int> highlight: -1;
 
     callback insert-command(string);
     callback dismiss();
@@ -361,6 +363,13 @@ export component PalettePopup inherits Rectangle {
                         root.insert-command(child.action);
                         root.dismiss();
                     }
+                    // WinForms selects the item under the mouse — feed
+                    // the hovered row into the shared highlight.
+                    changed has-hover => {
+                        if (menu-touch.has-hover) {
+                            root.highlight = i;
+                        }
+                    }
                 }
             }
         }
@@ -385,7 +394,9 @@ export component PaletteOverflowPopup inherits Rectangle {
     in property <length> popup-x: 41px;
     // Keyboard highlight (WinForms ToolStripDropDown selection): entry
     // row index, -1 = none. Owned by main_window's `popup-nav-*`.
-    in property <int> highlight: -1;
+    // `in-out` so row hover selects the item under the pointer like
+    // every other WinForms dropdown (Enter then activates it).
+    in-out property <int> highlight: -1;
 
     callback insert-command(string);
     // spec-index of an overflowed submenu -> main_window opens PalettePopup.
@@ -462,6 +473,13 @@ export component PaletteOverflowPopup inherits Rectangle {
                         } else {
                             root.insert-command(e.action);
                             root.dismiss();
+                        }
+                    }
+                    // WinForms selects the item under the mouse — feed
+                    // the hovered row into the shared highlight.
+                    changed has-hover => {
+                        if (ov-touch.has-hover) {
+                            root.highlight = i;
                         }
                     }
                 }

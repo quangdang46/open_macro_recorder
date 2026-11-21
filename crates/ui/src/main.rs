@@ -1132,11 +1132,22 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 push_popup_hl(&win, surface, res.highlight);
                 if res.close {
                     close_popup(&win, surface);
-                    // Closing resets the whole popup nav state.
+                    // Closing resets the whole popup nav state — and,
+                    // like the slint click-catchers, ends keyboard menu
+                    // mode (`menu-kb`/`menu-sel-*`/`menu-sub*`).
                     win.set_caret_hl(-1);
                     win.set_palette_hl(-1);
                     win.set_overflow_hl(-1);
                     win.set_palette_popup_from_overflow(false);
+                    if win.get_menu_kb() {
+                        win.set_menu_kb(false);
+                        win.set_menu_sel_top(-1);
+                        win.set_menu_sel_drop(-1);
+                        win.set_menu_sel_mid(-1);
+                        win.set_menu_sel_leaf(-1);
+                        win.set_menu_sub1(-1);
+                        win.set_menu_sub2(-1);
+                    }
                 }
                 if res.restore_overflow {
                     // Left inside an overflow-opened PalettePopup: reopen the
@@ -1466,6 +1477,15 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let mut menu_open_was = false;
         let mut context_open_was = false;
         let mut popup_open_was = false;
+        // Previous-tick dropdown identities for the type-ahead buffer
+        // resets — WinForms keeps an incremental-search buffer PER
+        // dropdown, so the shared per-surface buffer must also reset
+        // when the dropdown identity changes while still open (menu
+        // title cycling, menu-sub*/context-nav-sub* switches, caret/
+        // palette/overflow transitions), not only on close.
+        let mut menu_nav_id: Option<(i32, i32, i32)> = None;
+        let mut context_nav_id: Option<(i32, i32)> = None;
+        let mut popup_nav_id: Option<(i32, i32, bool)> = None;
         let mut strip_shown = false;
         let mut strip_paused: Option<bool> = None;
         let mut playback_strip_shown = false;
@@ -1520,6 +1540,38 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     popup_type_buf.borrow_mut().0.clear();
                 }
                 popup_open_was = popup_open;
+                // Type-ahead identity resets: WinForms keeps the
+                // incremental-search buffer per dropdown — switching the
+                // open dropdown or submenu (menu title cycle via
+                // Left/Right/type-ahead, menu-sub1/sub2 popup switches,
+                // context submenu switches, caret 0<->1, palette entry
+                // changes, overflow<->PalettePopup transitions) starts a
+                // fresh search even though nothing closed. Typing within
+                // the SAME dropdown keeps accumulating — the identity
+                // tuple only moves on level/dropdown changes.
+                let menu_id = (
+                    win.get_menu_open_index(),
+                    win.get_menu_sub1(),
+                    win.get_menu_sub2(),
+                );
+                if menu_nav_id != Some(menu_id) {
+                    menu_nav_id = Some(menu_id);
+                    menu_type_buf.borrow_mut().0.clear();
+                }
+                let context_id = (win.get_context_nav_sub1(), win.get_context_nav_sub2());
+                if context_nav_id != Some(context_id) {
+                    context_nav_id = Some(context_id);
+                    context_type_buf.borrow_mut().0.clear();
+                }
+                let popup_id = (
+                    win.get_open_menu(),
+                    win.get_palette_open_index(),
+                    win.get_palette_overflow_open(),
+                );
+                if popup_nav_id != Some(popup_id) {
+                    popup_nav_id = Some(popup_id);
+                    popup_type_buf.borrow_mut().0.clear();
+                }
                 // `item-avail` is a float px length; the rail hides a row
                 // when `bottom > item-avail`, so floor the cutoff — for
                 // integer row bottoms `bottom > floor(x)` is exactly
@@ -1530,15 +1582,14 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     last_overflow_cutoff = Some(cutoff_px);
                     let entries = ui::palette::palette_overflow_slint_entries(cutoff_px);
                     // The open overflow dropdown's row set just changed
-                    // (window resize) — a highlight past the new end
-                    // would sit on the wrong command; clamp it like a
-                    // rebuilt WinForms dropdown losing its selection.
+                    // (window resize). The hidden set is a SUFFIX of the
+                    // rail spec, so a cutoff change shifts every row
+                    // index — a kept highlight would silently point at
+                    // a DIFFERENT command. Reset like a fresh
+                    // mouse-open dropdown (WinForms rebuilds the
+                    // dropdown and drops the selection).
                     if win.get_palette_overflow_open() {
-                        let hl = win.get_overflow_hl();
-                        let last = entries.len() as i32 - 1;
-                        if hl > last {
-                            win.set_overflow_hl(last.max(-1));
-                        }
+                        win.set_overflow_hl(-1);
                     }
                     win.set_palette_overflow_entries(slint::ModelRc::new(slint::VecModel::from(
                         entries,

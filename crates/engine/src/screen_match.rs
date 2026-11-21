@@ -4,7 +4,14 @@
 //! `SearchBitmap` plus the cursor-to-match formula shared by FIND IMAGE and
 //! IF IMAGE. All coordinates are global screen pixels, top-left origin.
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{
+    alphabet,
+    engine::general_purpose::STANDARD as BASE64,
+    engine::{
+        general_purpose::{GeneralPurpose, GeneralPurposeConfig},
+        Engine as _,
+    },
+};
 use image::{DynamicImage, ImageFormat};
 
 use crate::command::pause_execution;
@@ -111,6 +118,16 @@ pub fn decode_base64_image(base64_image: &str) -> Option<Rgb24Image> {
     decode_to_rgb24(&bytes)
 }
 
+/// `.NET Convert.FromBase64String` silently ignores non-canonical
+/// trailing bits in the final quantum (forgiving-base64 style), while
+/// the strict `STANDARD` engine rejects them with
+/// `InvalidLastSymbol`. Decode with this engine so foreign/crafted
+/// .mcr payloads that the original accepts don't fail the whole parse.
+const DOTNET_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+);
+
 /// `Convert.FromBase64String` semantics for the FIND IMAGE / IF IMAGE
 /// payload: it ignores exactly `' '`, `'\t'`, `'\r'`, `'\n'` — NOT the
 /// other C0 controls (`\x0b`, `\x0c`, NUL … make the original throw
@@ -121,7 +138,7 @@ pub(crate) fn decode_base64_payload(base64_image: &str) -> Option<Vec<u8>> {
         .chars()
         .filter(|c| !matches!(c, ' ' | '\t' | '\r' | '\n'))
         .collect();
-    BASE64.decode(cleaned).ok()
+    DOTNET_BASE64.decode(cleaned).ok()
 }
 
 /// Port of `FindPixelCommand.GetPixelColor`: 0xRRGGBB of one pixel via
@@ -298,9 +315,12 @@ pub fn capture_with_cursor_park(
     let cap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         host.capture_screen_rgb24(region)
     }));
-    // Original restores unconditionally after the capture.
+    // Original restores unconditionally after the capture. The restore
+    // itself is best-effort: a panicking host `set_cursor_pos` must not
+    // mask the capture result or the capture panic about to be resumed.
     if let Some((cx, cy)) = cursor {
-        host.set_cursor_pos(cx, cy);
+        let _ =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.set_cursor_pos(cx, cy)));
     }
     match cap {
         Ok(c) => c,
@@ -859,5 +879,21 @@ mod tests {
         // U+00A0 is not in the four-char set either — rejected.
         let nbsp = format!("{payload}\u{a0}{payload}");
         assert!(decode_base64_payload(&nbsp).is_none());
+    }
+
+    #[test]
+    fn base64_payload_allows_noncanonical_trailing_bits() {
+        // "QR==" decodes to b"A" but 'R' has non-zero bits in the 4
+        // unused low bits of the last quantum — .NET
+        // `Convert.FromBase64String` ignores them; strict STANDARD
+        // base64 rejects the payload entirely.
+        assert_eq!(
+            BASE64.decode("QR=="),
+            Err(base64::DecodeError::InvalidLastSymbol(1, b'R'))
+        );
+        assert_eq!(decode_base64_payload("QR=="), Some(b"A".to_vec()));
+        // Two-byte tail: "QUJ=" decodes to b"AB" — canonical is "QUI=";
+        // the stray low bit in 'J' is likewise ignored.
+        assert_eq!(decode_base64_payload("QUJ="), Some(b"AB".to_vec()));
     }
 }

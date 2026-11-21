@@ -32,8 +32,10 @@ export component DropDownMenu inherits Rectangle {
     in property <length> popup-width: 400px;
     // Keyboard highlight (WinForms ToolStripDropDown selection): row
     // index, -1 = none. Mouse-opened dropdowns start unhighlighted;
-    // main_window.slint's `popup-nav-*` callbacks move it.
-    in property <int> highlight: -1;
+    // main_window.slint's `popup-nav-*` callbacks move it. `in-out`
+    // because WinForms `ToolStripItem` SELECTS on mouse-enter — row
+    // hover writes the index back so Enter activates the hovered row.
+    in-out property <int> highlight: -1;
     width: popup-width;
     background: white;
     border-width: 1px;
@@ -93,6 +95,14 @@ export component DropDownMenu inherits Rectangle {
             clicked => {
                 root.item-activated(row.action);
                 root.dismissed();
+            }
+            // WinForms selects the item under the mouse — feed the
+            // hovered row into the shared highlight so Enter can't act
+            // on a stale keyboard row (and hover+Enter activates it).
+            changed has-hover => {
+                if (touch.has-hover) {
+                    root.highlight = i;
+                }
             }
         }
     }

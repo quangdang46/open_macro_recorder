@@ -16,15 +16,6 @@
 
 use openrecorder_engine::{hotkey_string, PlaybackEvent, Settings};
 
-/// Caption maximize state for the borderless main window. Maximizing
-/// is implemented manually (work-area frame + saved restore rect)
-/// because winit's macOS `zoom:` computes a wrong frame for borderless
-/// windows and `isZoomed` constrains later `setFrame:` calls — so the
-/// OS-level maximized flag is never set and this static +
-/// `MainWindow.caption-max` carry the state instead.
-pub static CAPTION_MAXIMIZED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 /// Snapshot of the OS dark-mode flag, taken at startup BEFORE
 /// `force_light_appearance` pins the app to Aqua. The custom caption
 /// chrome follows the SYSTEM appearance — the Wine reference's titlebar
@@ -93,20 +84,25 @@ pub const RECORD_STRIP_HEIGHT: i32 = 31;
 /// RecordForm ctor runs BEFORE Load: `Left = Bounds.Width - Width` still
 /// sees the designer `Width` (268), then Load resizes the form to the
 /// ~249px toolStrip width — the strip's right edge lands ~19px LEFT of
-/// `Bounds.Width` (quirk kept). The 268 is logical px — on Windows it
-/// is DPI-scaled by [`designer_width_px`] before the subtraction.
+/// `Bounds.Width` (quirk kept). Unlike PlaybackForm, RecordForm sets
+/// `AutoScaleMode.None` (RecordForm.cs:479) so WinForms NEVER
+/// DPI-scales `Width` — the 268 is already device px and is subtracted
+/// RAW (see [`record_strip_origin`]).
 pub const RECORD_STRIP_DESIGNER_WIDTH: i32 = 268;
 
 /// The designer `ClientSize.Width` constants are LOGICAL px (96-DPI
-/// units). On Windows the working-area metrics `strip_origin` receives
-/// are PHYSICAL px (PER_MONITOR_AWARE_V2 `SPI_GETWORKAREA` /
-/// `GetSystemMetrics`), while C#'s `AutoScaleMode.Font` expands the
-/// form width by the system DPI before `Left = wa.Width - Width` —
-/// subtracting the raw designer width would park the strip's right edge
-/// `width * (dpi/96 - 1)` px too far right at >100% scaling. Scale the
-/// designer width by the system DPI here so both sides of the
-/// subtraction share units. No-op off Windows: macOS working-area
-/// values are already points (== the designer's logical px).
+/// units) for forms with `AutoScaleMode.Font` — WinForms expands them
+/// by the system DPI before `Left = wa.Width - Width`. On Windows the
+/// working-area metrics `strip_origin` receives are PHYSICAL px
+/// (PER_MONITOR_AWARE_V2 `SPI_GETWORKAREA` / `GetSystemMetrics`), so
+/// the designer width must be scaled to share units — subtracting the
+/// raw designer width would park the strip's right edge
+/// `width * (dpi/96 - 1)` px too far right at >100% scaling. Only the
+/// PLAYBACK strip uses this: RecordForm's `AutoScaleMode.None`
+/// (RecordForm.cs:479) leaves `Width` unscaled, so its 268 is
+/// subtracted raw in [`record_strip_origin`]. No-op off Windows:
+/// macOS working-area values are already points (== the designer's
+/// logical px).
 #[cfg(windows)]
 fn designer_width_px(width: i32) -> i32 {
     // `GetDpiForSystem` needs the `Win32_UI_HiDpi` windows-sys feature
@@ -396,7 +392,17 @@ pub fn record_strip_origin(
         wa_left,
         screen_bounds_width,
         // The ctor reads `Width` before Load resizes the form to ~249.
-        designer_width_px(RECORD_STRIP_DESIGNER_WIDTH),
+        // RAW 268 — RecordForm's `AutoScaleMode.None` (RecordForm.cs:479)
+        // means WinForms never DPI-scales `Width`, so C# subtracts 268
+        // device px even at >100% system DPI. `screen_bounds_width` is
+        // already physical px on Windows (PER_MONITOR_AWARE_V2
+        // `SM_CXSCREEN`), matching the unscaled device-px `Width`.
+        // Residual divergence: the Slint strip still renders 249 logical
+        // px * scale_factor physically, wider than C#'s fixed 249 device
+        // px at >100% DPI, so its right edge overshoots where C#'s lands
+        // ~19px left of `Bounds.Width` — same class of gap as the
+        // playback strip's scaled width.
+        RECORD_STRIP_DESIGNER_WIDTH,
         on_the_right,
     )
 }
@@ -705,9 +711,11 @@ const CHROME_MAX_ATTEMPTS: u8 = 10;
 /// unavailable (window not yet realised, unsupported platform/backend).
 ///
 /// - Windows: clears `WS_CAPTION|WS_THICKFRAME|WS_MINIMIZEBOX|
-///   WS_MAXIMIZEBOX|WS_SYSMENU` from `GWL_STYLE`, adds
-///   `WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TOPMOST` to
-///   `GWL_EXSTYLE`, then `SetWindowPos(..., SWP_FRAMECHANGED)`.
+///   WS_MAXIMIZEBOX|WS_SYSMENU` from `GWL_STYLE`, then `GWL_EXSTYLE`
+///   gains `WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TOPMOST` and loses
+///   `WS_EX_APPWINDOW`, followed by `SetWindowPos(HWND_TOPMOST,
+///   SWP_FRAMECHANGED)` — the `TopMost = true` equivalent (the exstyle
+///   bit alone does not raise the window into the topmost band).
 ///   `WS_EX_TOOLWINDOW` is the `ShowInTaskbar=false` equivalent and
 ///   `WS_EX_NOACTIVATE` keeps the strip from stealing focus
 ///   (PlaybackForm/RecordForm never take activation).
@@ -858,8 +866,8 @@ fn apply_strip_chrome_handle(handle: &slint::WindowHandle) -> bool {
 fn chrome_win32(hwnd: *mut core::ffi::c_void) -> bool {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
-        SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_EX_NOACTIVATE,
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST,
+        SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
     };
     let hwnd = hwnd as HWND;
@@ -871,20 +879,27 @@ fn chrome_win32(hwnd: *mut core::ffi::c_void) -> bool {
         let new_style =
             style & !(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
         SetWindowLongPtrW(hwnd, GWL_STYLE, new_style as isize);
-        // TopMost + no-taskbar + no-activate.
+        // TopMost + no-taskbar + no-activate. `TopMost = true` in C#
+        // issues `SetWindowPos(HWND_TOPMOST)` — merely setting the
+        // `WS_EX_TOPMOST` exstyle bit does NOT move the window into the
+        // topmost band, so the z-order raise below is required. Clear
+        // `WS_EX_APPWINDOW` too: winit sets it on normal windows, and a
+        // tool-window strip must not appear in the taskbar/Alt-Tab.
         let exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let new_exstyle = exstyle | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        let new_exstyle =
+            (exstyle | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST) & !WS_EX_APPWINDOW;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_exstyle as isize);
-        // SWP_FRAMECHANGED applies the new style/exstyle; NOZORDER keeps
-        // the current z-order (WS_EX_TOPMOST alone raises it).
+        // Single SetWindowPos does both jobs: HWND_TOPMOST raises into
+        // the topmost band (no SWP_NOZORDER) and SWP_FRAMECHANGED applies
+        // the new style/exstyle.
         SetWindowPos(
             hwnd,
-            core::ptr::null_mut(),
+            HWND_TOPMOST as HWND,
             0,
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
         );
     }
     true

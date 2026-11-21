@@ -3,7 +3,7 @@
 //! Uses only headless-safe commands (DELAY/COMMENT) so the run finishes
 //! in milliseconds on any platform.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,23 @@ fn run_with_timeout(cmd: &mut Command, secs: u64) -> std::process::Output {
     }
 }
 
+/// Isolate a spawned `openrecorder-*` process from the developer's real
+/// config/license store: `load_settings`/`load_license` resolve
+/// `config_dir()` from HOME/XDG_CONFIG_HOME (APPDATA on Windows), and a
+/// real `settings.json` could otherwise flip `hideplaybox`/hotkeys and
+/// change the compiled trailer this test asserts on. On macOS the
+/// runner additionally fires TCC permission prompts on startup —
+/// `OPENRECORDER_RUN_SKIP_PERMISSIONS` suppresses them so `cargo test`
+/// never shows Accessibility/Input Monitoring/Screen Recording dialogs
+/// (the compiled exe is a copy of `openrecorder-run`, so it honours the
+/// same variable).
+fn hermetic_env<'a>(cmd: &'a mut Command, tmp: &Path) -> &'a mut Command {
+    cmd.env("HOME", tmp)
+        .env("XDG_CONFIG_HOME", tmp.join("xdg"))
+        .env("APPDATA", tmp)
+        .env("OPENRECORDER_RUN_SKIP_PERMISSIONS", "1")
+}
+
 #[test]
 fn compile_then_run_compiled_exe() {
     let dir = target_dir();
@@ -61,21 +78,24 @@ fn compile_then_run_compiled_exe() {
 
     // Compile with explicit trailer settings.
     let out = run_with_timeout(
-        Command::new(&compile)
-            .arg(&mcr)
-            .arg("-o")
-            .arg(&exe)
-            .arg("--runner")
-            .arg(&runner)
-            .arg("--abortkey")
-            .arg("81")
-            .arg("--abortkeymod")
-            .arg("2")
-            .arg("--pausekey")
-            .arg("80")
-            .arg("--pausekeymod")
-            .arg("2")
-            .arg("--blockinput"),
+        hermetic_env(
+            Command::new(&compile)
+                .arg(&mcr)
+                .arg("-o")
+                .arg(&exe)
+                .arg("--runner")
+                .arg(&runner)
+                .arg("--abortkey")
+                .arg("81")
+                .arg("--abortkeymod")
+                .arg("2")
+                .arg("--pausekey")
+                .arg("80")
+                .arg("--pausekeymod")
+                .arg("2")
+                .arg("--blockinput"),
+            &tmp,
+        ),
         30,
     );
     assert!(
@@ -97,7 +117,7 @@ fn compile_then_run_compiled_exe() {
     assert!(tail.contains("DELAY : 20"));
 
     // Run the compiled exe with NO arguments — self-extract mode.
-    let out = run_with_timeout(&mut Command::new(&exe), 30);
+    let out = run_with_timeout(hermetic_env(&mut Command::new(&exe), &tmp), 30);
     assert!(
         out.status.success(),
         "compiled exe failed: {}",
@@ -105,18 +125,18 @@ fn compile_then_run_compiled_exe() {
     );
 
     // `openrecorder-run <file>` also accepts the compiled exe directly.
-    let out = run_with_timeout(Command::new(&runner).arg(&exe), 30);
+    let out = run_with_timeout(hermetic_env(Command::new(&runner).arg(&exe), &tmp), 30);
     assert!(out.status.success());
 
     // And a bare .mcrpack payload (trailer text only).
     let pack = tmp.join("macro.mcrpack");
     let payload = "DELAY : 10\nabortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
     std::fs::write(&pack, payload).unwrap();
-    let out = run_with_timeout(Command::new(&runner).arg(&pack), 30);
+    let out = run_with_timeout(hermetic_env(Command::new(&runner).arg(&pack), &tmp), 30);
     assert!(out.status.success());
 
     // Runner with no embedded macro exits 1 like MacroRunner.
-    let out = run_with_timeout(&mut Command::new(&runner), 30);
+    let out = run_with_timeout(hermetic_env(&mut Command::new(&runner), &tmp), 30);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("No embedded macro"));
 
@@ -156,18 +176,21 @@ fn trial_reminder_precedes_runner_error() {
     std::fs::write(&mcr, &text).unwrap();
 
     let out = run_with_timeout(
-        Command::new(&compile)
-            .arg(&mcr)
-            .arg("-o")
-            .arg(&exe)
-            .arg("--runner")
-            .arg("/nonexistent/path/to/openrecorder-run")
-            // `load_license` reads the REAL config dir — redirect the
-            // child's home/config env so a licensed dev machine or CI
-            // image can't suppress the trial reminder this test needs.
-            .env("HOME", &tmp)
-            .env("XDG_CONFIG_HOME", tmp.join("xdg"))
-            .env("APPDATA", &tmp),
+        hermetic_env(
+            Command::new(&compile)
+                .arg(&mcr)
+                .arg("-o")
+                .arg(&exe)
+                .arg("--runner")
+                .arg("/nonexistent/path/to/openrecorder-run")
+                // `load_license` reads the REAL config dir — redirect the
+                // child's home/config env so a licensed dev machine or CI
+                // image can't suppress the trial reminder this test needs.
+                .env("HOME", &tmp)
+                .env("XDG_CONFIG_HOME", tmp.join("xdg"))
+                .env("APPDATA", &tmp),
+            &tmp,
+        ),
         30,
     );
     assert!(!out.status.success());
@@ -210,12 +233,15 @@ fn output_equal_to_runner_is_rejected() {
     // fires before the template is read).
     let runner_fake = tmp.join("openrecorder-run.exe");
     let out = run_with_timeout(
-        Command::new(&compile)
-            .arg(&mcr)
-            .arg("-o")
-            .arg(&runner_fake)
-            .arg("--runner")
-            .arg(&runner_fake),
+        hermetic_env(
+            Command::new(&compile)
+                .arg(&mcr)
+                .arg("-o")
+                .arg(&runner_fake)
+                .arg("--runner")
+                .arg(&runner_fake),
+            &tmp,
+        ),
         30,
     );
     assert!(!out.status.success());

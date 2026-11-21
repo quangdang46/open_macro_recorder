@@ -59,8 +59,11 @@ use openrecorder_engine::single_instance::{
     SingleInstanceGuard,
 };
 
-use crate::launcher::{rows_from_entries, LauncherStore};
+#[cfg(test)]
+use crate::launcher::rows_from_entries;
+use crate::launcher::LauncherStore;
 use crate::record_play::UiRequest;
+#[cfg(test)]
 use crate::LauncherRow;
 
 /// Row-id space shared with the launcher bin (`openrecorder-launcher.rs`).
@@ -149,12 +152,15 @@ struct GhostHotkey {
     /// The entry snapshot: the fields the ghost ROW displays, kept in
     /// sync with the bin's `ghosts` slot by [`Inner::ghost_update`].
     /// `vk`/`modifier` can diverge from `armed` after a hotkey edit —
-    /// see `armed`.
+    /// see `armed`. NOTE: the snapshot's `registered` field is
+    /// vestigial — `HotkeyEntry.registered` models the LIVE store
+    /// entries' `Hotkey.Registered` flag; for ghosts `armed` is the
+    /// source of truth and nothing reads `entry.registered`.
     entry: crate::launcher::HotkeyEntry,
     /// The chord actually armed at the OS — the `RegisterHotKey`
-    /// arguments — while `entry.registered` is set; `None` while C#'s
-    /// `_hotkey.Registered` is false (never registered, disabled, or a
-    /// failed `GetCanRegister` probe). Differs from
+    /// arguments — `Some` while the ghost holds an OS registration;
+    /// `None` while C#'s `_hotkey.Registered` is false (never
+    /// registered, disabled, or a failed `GetCanRegister` probe). Differs from
     /// `(entry.vk, entry.modifier & 0x0F)` in the window
     /// `EditHotkeyForm.btnOK_Click` creates by assigning `KeyCode`
     /// FIRST — firing `Hotkey.Reregister` while `Modifiers` still holds
@@ -449,21 +455,29 @@ impl LauncherRuntime {
     }
 
     /// [`LauncherRow`] model for `LauncherWindow.rows` (`playing` marks
-    /// the row whose macro is currently replaying).
+    /// the row whose macro is currently replaying). Test-only: the
+    /// launcher binary builds its row model itself in
+    /// `refresh_rows` (it must interleave ghost rows), so nothing in
+    /// production calls this.
+    #[cfg(test)]
     pub fn rows(&self) -> Vec<LauncherRow> {
         let playing = self.playing_index();
         rows_from_entries(&self.entries(), playing)
     }
 
     /// `btnNew_Click` + `MacroHotkeyCollection.Add` — appends a blank
-    /// entry (`Hotkey.Empty`, enabled, empty path). Uncapped, like C#.
-    pub fn add_entry(&self, entry: crate::launcher::HotkeyEntry) -> Option<usize> {
-        let mut store = self.inner.store_lock();
-        store.entries.push(entry);
-        let index = store.entries.len() - 1;
-        drop(store);
+    /// entry (`Hotkey.Empty`, enabled, empty path). Uncapped, like C# —
+    /// always succeeds, so the index is returned directly (the C#
+    /// `Add` has no failure path; the old `Option`'s `None` arm was
+    /// unreachable).
+    pub fn add_entry(&self, entry: crate::launcher::HotkeyEntry) -> usize {
+        let index = {
+            let mut store = self.inner.store_lock();
+            store.entries.push(entry);
+            store.entries.len() - 1
+        };
         self.inner.register_entry_at(index);
-        Some(index)
+        index
     }
 
     /// `btnDelete_Click` — removes the entry. C#
@@ -633,6 +647,17 @@ impl LauncherRuntime {
     /// `MainForm_FormClosing` -> `SaveHotkeysToRegistry`.
     pub fn save(&self) -> io::Result<()> {
         self.inner.store_lock().save()
+    }
+
+    /// `commit_settings` persistence — the JSON store plus the
+    /// `StartLauncherMinimized` export, WITHOUT the HKCU `Hotkey{n}*`
+    /// export. C# `SettingsForm.btnOk_Click` writes
+    /// `StartLauncherMinimized` immediately but `SaveHotkeysToRegistry`
+    /// (the only `Hotkey{n}*` writer) runs on `MainForm_FormClosing`, so
+    /// the hotkey export is deferred to [`Self::save`] on the close
+    /// path — see `LauncherStore::save_store`.
+    pub fn save_store(&self) -> io::Result<()> {
+        self.inner.store_lock().save_store()
     }
 
     /// `Settings.StartMinimized && !_noMinimize` — see
@@ -1012,14 +1037,36 @@ impl Inner {
             .host
             .try_register_hotkey(vk, HotkeyModifiers(mods), Box::new(on_press))
         {
-            if let Some(slot) = self.store_lock().entries.get_mut(index) {
-                slot.registered = true;
+            // TOCTOU guard: `write_entry`/`remove_entry` run on the UI
+            // thread while `register_all` runs on the playback worker —
+            // the slot may have been rewritten between the clone above
+            // and this flag store. Only claim `registered` when the
+            // slot still describes the chord we just armed; otherwise
+            // drop the OS registration so the stale chord doesn't squat
+            // forever (unregister_all would key on the NEW entry's
+            // chord and never free it).
+            let mut store = self.store_lock();
+            let still_same = store.entries.get(index).is_some_and(|slot| {
+                !slot.is_empty() && slot.enabled && slot.vk == vk && (slot.modifier & 0x0F) == mods
+            });
+            if still_same {
+                if let Some(slot) = store.entries.get_mut(index) {
+                    slot.registered = true;
+                }
+            } else {
+                drop(store);
+                self.host.unregister_hotkey(vk, HotkeyModifiers(mods));
             }
         }
     }
 
     /// `Hotkey.Unregister` guarded by `Hotkey.Registered` — clears the
     /// flag and unregisters the OS hotkey only when it was registered.
+    /// Unlike `register_entry_at` there is no clone-then-act window:
+    /// the flag clear AND the chord capture happen under one store
+    /// lock, so the `(vk, mods)` unregistered below is always the chord
+    /// that was actually armed — a concurrent `write_entry` can only
+    /// observe `registered == false` and leave the OS unregister to us.
     fn unregister_entry_at(&self, index: usize) {
         let (vk, mods) = {
             let mut store = self.store_lock();
@@ -1100,8 +1147,9 @@ impl Inner {
             }
             g.entry.enabled = enabled;
             // The chord is released on disable; on enable `armed` is
-            // re-earned by the `try_register_hotkey` below.
-            g.entry.registered = false;
+            // re-earned by the `try_register_hotkey` below. (`entry.
+            // registered` is deliberately untouched — `armed` is the
+            // ghost's registration state; see `GhostHotkey::entry`.)
             // The display chord comes from the ghost's own snapshot —
             // identical to what the bin's ghost row shows.
             let vk = g.entry.vk;
@@ -1148,7 +1196,6 @@ impl Inner {
                 .find(|g| g.ghost_row == Some(ghost_row))
             {
                 g.armed = Some((vk, mods));
-                g.entry.registered = true;
             }
         }
     }
@@ -1188,7 +1235,6 @@ impl Inner {
             g.entry.modifier = entry.modifier;
             g.entry.path = entry.path.clone();
             g.entry.enabled = entry.enabled;
-            g.entry.registered = false;
             (pos, armed, old_mods)
         };
         let Some((avk, amods)) = armed else {
@@ -1237,7 +1283,6 @@ impl Inner {
                 .get_mut(pos)
             {
                 g.armed = Some((vk, mods));
-                g.entry.registered = true;
             }
         }
     }
@@ -1438,7 +1483,7 @@ mod tests {
     fn add_remove_update_roundtrip() {
         let (rt, _host) = runtime_with(Vec::new());
         let i = rt.add_entry(entry(0x58, 2, "", true));
-        assert_eq!(i, Some(0));
+        assert_eq!(i, 0);
         assert_eq!(rt.entries().len(), 1);
 
         rt.update_entry(0, entry(0x59, 0, "x.mcr", false));

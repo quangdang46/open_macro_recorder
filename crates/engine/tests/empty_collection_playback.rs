@@ -89,6 +89,11 @@ fn empty_collection_emits_iteration_changed_per_playback() {
             .find(|e| matches!(e, PlaybackEvent::Finished { .. })),
         Some(PlaybackEvent::Finished { last_cmd_played: 0 })
     ));
+    // `Finished` is the terminal event — nothing may be emitted after it.
+    assert!(
+        matches!(events.last(), Some(PlaybackEvent::Finished { .. })),
+        "Finished must be the last event, got {events:?}"
+    );
     assert_eq!(engine.playback_count(), 3);
 }
 
@@ -118,4 +123,24 @@ fn empty_collection_single_playback_emits_one_iteration() {
         .filter(|e| matches!(e, PlaybackEvent::IterationChanged { .. }))
         .count();
     assert_eq!(iterations, 1);
+    // One playback pass -> exactly one Finished, and it reports
+    // `last_cmd_played: 0` for the empty list (C# `PlaybackFinished(0)`).
+    let finished: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, PlaybackEvent::Finished { .. }))
+        .collect();
+    assert_eq!(
+        finished.len(),
+        1,
+        "expected exactly one Finished, got {events:?}"
+    );
+    assert!(matches!(
+        finished[0],
+        PlaybackEvent::Finished { last_cmd_played: 0 }
+    ));
+    assert!(
+        matches!(events.last(), Some(PlaybackEvent::Finished { .. })),
+        "Finished must be the last event, got {events:?}"
+    );
+    assert_eq!(engine.playback_count(), 1);
 }

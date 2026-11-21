@@ -1142,7 +1142,7 @@ impl MacroCommand for IncrementClipboardCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         // Shared port parses i64 (C# `int.TryParse`); `Value` stays i32 like
         // the original `int.Parse` on load.
-        increment_clipboard(self.value as i64, ctx.host);
+        increment_clipboard(self.value, ctx.host);
         None
     }
 

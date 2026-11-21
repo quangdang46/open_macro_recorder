@@ -39,6 +39,14 @@ use notify::{EventKind, RecursiveMode, Watcher};
 /// `pub(crate)` so `AppState::sync_file_watch` resolves candidate paths
 /// with the exact same rules before comparing against `watched_path`.
 pub(crate) fn canon(path: &Path) -> PathBuf {
+    // Absolutize FIRST: `notify` reports absolute paths, so a bare
+    // relative input must not slip through the raw-path fallback arms
+    // below as a relative key — self-write suppression lookups and the
+    // `watched_path` comparison would silently miss. `absolute` only
+    // prepends the cwd (no `.`/`..`/symlink resolution); the
+    // canonicalize calls below handle that. All current callers pass
+    // absolute paths, so this only hardens the latent gap.
+    let path = &std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if let Ok(c) = std::fs::canonicalize(path) {
         return c;
     }

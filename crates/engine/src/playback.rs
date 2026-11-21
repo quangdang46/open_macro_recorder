@@ -421,6 +421,9 @@ impl Shared {
         if this.starting.swap(true, Ordering::SeqCst) {
             return;
         }
+        let _starting_guard = StartingGuard {
+            flag: &this.starting,
+        };
 
         // C# `StartPlayback` calls `ResetInternalCounter()` on every
         // RepeatCommand — the Rust equivalent resets `iteration` on every
@@ -461,19 +464,29 @@ impl Shared {
         // BEFORE `StartPlayback` spawns the worker — an instant
         // (degenerate) finish must not outrun the registration and
         // leave armed chords nothing will unregister.
-        this.register_playback_hotkeys();
+        let chords_just_armed = this.register_playback_hotkeys();
         // C# `StartPlayback` resets `IsStopped`/`_bPause` AFTER the
         // Shown-time registration — a chord pressed in the
         // register→spawn gap is discarded by the reset, not honored.
-        this.is_paused.store(false, Ordering::SeqCst);
-        this.is_stopped.store(false, Ordering::SeqCst);
+        // That gap exists ONLY when this call armed chords (first
+        // show, or a chord re-armed after WAIT FOR USER / a settings
+        // change). On a restart the chords were already armed — C#'s
+        // `PlaybackForm_Shown` runs once per form and never
+        // re-registers, and its UI-thread hotkey filter cannot
+        // interleave inside synchronous `StartPlayback` — so a press
+        // landing mid-start must be honored, not erased: skipping
+        // this reset keeps `pause()`'s `is_paused`/`block_input(false)`
+        // and `stop()`→`finish()`'s `finished` side effects intact.
+        if chords_just_armed {
+            this.is_paused.store(false, Ordering::SeqCst);
+            this.is_stopped.store(false, Ordering::SeqCst);
+        }
         spawn_worker_claimed(this);
         this.has_started.store(true, Ordering::SeqCst);
         if this.settings_lock().pause_on_mouse {
             this.mouse_poll_stop.store(false, Ordering::SeqCst);
             spawn_mouse_poll(this);
         }
-        this.starting.store(false, Ordering::SeqCst);
     }
 
     /// Port of `PlaybackEngine.Stop`.
@@ -626,7 +639,15 @@ impl Shared {
     /// Port of `PlaybackEngine.RegisterPlaybackHotkeys` — public so the UI
     /// host can restore them after WAIT FOR USER unregisters them.
     /// Callbacks fire on the host's input thread.
-    fn register_playback_hotkeys(&self) {
+    ///
+    /// Returns `true` when this call actually armed at least one chord
+    /// (first show, or a chord whose settings changed / was unregistered
+    /// by WAIT FOR USER). `false` means every chord was already armed
+    /// identically — the restart path, where C#'s `PlaybackForm_Shown`
+    /// does NOT re-register (`_shownFirstTime` gates it to once per
+    /// form), so there is no register→spawn gap whose chord presses
+    /// `StartPlayback`'s flag reset would discard.
+    fn register_playback_hotkeys(&self) -> bool {
         let (abort_vk, abort_mods, pause_vk, pause_mods) = {
             let s = self.settings_lock();
             (
@@ -646,15 +667,16 @@ impl Shared {
         // WAIT FOR USER's own abort chord could never take the key.
         // Skip chords still tracked as armed; unregister only a stale
         // tracked chord that differs from the desired one.
-        self.rearm_playback_chord(&self.playback_abort_chord, abort_vk, abort_mods, {
-            let weak = weak.clone();
-            Box::new(move || {
-                if let Some(shared) = weak.upgrade() {
-                    shared.stop();
-                }
-            })
-        });
-        self.rearm_playback_chord(
+        let abort_registered =
+            self.rearm_playback_chord(&self.playback_abort_chord, abort_vk, abort_mods, {
+                let weak = weak.clone();
+                Box::new(move || {
+                    if let Some(shared) = weak.upgrade() {
+                        shared.stop();
+                    }
+                })
+            });
+        let pause_registered = self.rearm_playback_chord(
             &self.playback_pause_chord,
             pause_vk,
             pause_mods,
@@ -664,6 +686,7 @@ impl Shared {
                 }
             }),
         );
+        abort_registered || pause_registered
     }
 
     /// One chord of [`register_playback_hotkeys`](Self::register_playback_hotkeys):
@@ -680,25 +703,31 @@ impl Shared {
     /// `_hkAbort`/`_hkPause` KeyCodes freeze at PlaybackForm load, and
     /// Settings is modal), and `<= 0` also avoids registering dead
     /// entries on the macOS backend which accepts any VK.
+    ///
+    /// Returns `true` only when this call performed a registration —
+    /// `false` for the `vk <= 0` skip and the already-armed-identical
+    /// early return, so callers can tell "chords just (re)armed" apart
+    /// from "chords were already live".
     fn rearm_playback_chord(
         &self,
         slot: &Mutex<Option<(i32, HotkeyModifiers)>>,
         vk: i32,
         mods: HotkeyModifiers,
         callback: Box<dyn Fn() + Send>,
-    ) {
+    ) -> bool {
         if vk <= 0 {
-            return;
+            return false;
         }
         let current = *self.playback_lock_chord(slot);
         if current == Some((vk, mods)) {
-            return;
+            return false;
         }
         if let Some((ovk, omods)) = current {
             self.host.unregister_hotkey(ovk, omods);
         }
         let ok = self.host.try_register_hotkey(vk, mods, callback);
         *self.playback_lock_chord(slot) = if ok { Some((vk, mods)) } else { None };
+        ok
     }
 
     fn playback_lock_chord<'a>(
@@ -847,8 +876,30 @@ fn spawn_worker(this: &Arc<Shared>) {
     if this.starting.swap(true, Ordering::SeqCst) {
         return;
     }
+    let _starting_guard = StartingGuard {
+        flag: &this.starting,
+    };
+    // The caller checked `worker_done`/`worker_alive` BEFORE winning
+    // this claim — a `start()` can complete and release `starting` in
+    // that gap, leaving a live worker behind. Re-check under the claim
+    // so `resume()` can't spawn a second overlapping worker.
+    if !this.worker_done.load(Ordering::SeqCst) && this.worker_alive() {
+        return;
+    }
     spawn_worker_claimed(this);
-    this.starting.store(false, Ordering::SeqCst);
+}
+
+/// Releases the `starting` claim on drop — including panic paths, so a
+/// fault mid-start (host call, event handler, hotkey registration)
+/// can't wedge the engine with `starting == true` forever.
+struct StartingGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl Drop for StartingGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Spawn the worker with `starting` already claimed by the caller.
@@ -1505,6 +1556,10 @@ mod tests {
         hotkey_epoch: Arc<AtomicU64>,
         watches: WatchHandlers,
         messages: Arc<Mutex<Vec<String>>>,
+        /// One-shot hook run at the end of the next `run_on_ui_thread`
+        /// call — lets a test land a hotkey press inside `start()`'s
+        /// register→spawn window deterministically.
+        ui_hook: Arc<Mutex<Option<Box<dyn FnMut() + Send>>>>,
     }
 
     impl TestHost {
@@ -1522,6 +1577,7 @@ mod tests {
                 hotkey_epoch: Arc::new(AtomicU64::new(0)),
                 watches: Arc::new(Mutex::new(Vec::new())),
                 messages: Arc::new(Mutex::new(Vec::new())),
+                ui_hook: Arc::new(Mutex::new(None)),
             }
         }
 
@@ -1687,6 +1743,10 @@ mod tests {
         fn run_on_ui_thread(&self, action: Box<dyn FnOnce() + Send>) {
             self.rec("run_on_ui_thread".into());
             action();
+            let hook = self.ui_hook.lock().unwrap().take();
+            if let Some(mut hook) = hook {
+                hook();
+            }
         }
     }
 
@@ -2455,6 +2515,50 @@ mod tests {
                 "send_key:164:KeyUp"
             ]
         );
+    }
+
+    /// F1 regression: on a RESTART the playback chords are already armed
+    /// (`finish()` keeps them; C#'s `PlaybackForm_Shown` registers once
+    /// per form and never re-registers), so `start()` must NOT re-apply
+    /// the Shown→StartPlayback flag reset — a pause chord landing
+    /// between the early flag reset and the worker spawn has to be
+    /// honored, not erased (the old unconditional second reset cleared
+    /// `is_paused`, leaving input unblocked and the pause lost).
+    #[test]
+    fn restart_preserves_hotkey_press_landing_mid_start() {
+        let f = fixture(settings(), vec![kb(65)]);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(finished_events(&f.events).len(), 1);
+        // First start armed both chords exactly once.
+        let registrations = f.host.calls("try_register_hotkey:").len();
+        assert_eq!(registrations, 2);
+
+        // Land a PAUSE-hotkey press inside the restart's `start()`:
+        // `run_on_ui_thread` runs after the early flag reset but before
+        // `register_playback_hotkeys`/`spawn_worker_claimed`.
+        let host2 = f.host.clone();
+        *f.host.ui_hook.lock().unwrap() = Some(Box::new(move || {
+            host2.press_hotkey(0x50);
+        }));
+        f.engine.pause_resume(); // IsStopped -> Start() again.
+
+        // `pause()` ran synchronously inside `start()` — `is_paused`
+        // must survive (previously the unconditional second reset
+        // erased it).
+        assert!(f.engine.is_paused());
+        // The spawned worker sees `is_paused` at its first boundary and
+        // exits WITHOUT finishing — still paused, not stopped, and no
+        // second `Finished` event.
+        assert!(wait_for(|| !f.engine.worker_alive(), 3000));
+        assert!(f.engine.is_paused());
+        assert!(!f.engine.is_stopped());
+        assert_eq!(finished_events(&f.events).len(), 1);
+        // The restart did not re-register the already-armed chords.
+        assert_eq!(f.host.calls("try_register_hotkey:").len(), registrations);
     }
 
     #[test]

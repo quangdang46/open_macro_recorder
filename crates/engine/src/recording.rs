@@ -711,10 +711,13 @@ impl Recorder {
     /// C# `RecordForm_Load` arms `_timeHolder = TimeGetTime()` only AFTER
     /// `SystemHook.InstallHooks` + `TimeBeginPeriod(2)` succeed; our
     /// `InputRecorder::start` runs before the platform hooks exist, so
-    /// Windows callers re-arm the clock here once the tap reports ready —
-    /// otherwise hook-install latency lands inside the first DELAY.
-    /// No-op when not recording. macOS deliberately does NOT call this:
-    /// xplat's `MacInputRecorder.Start` also stamps the clock pre-tap.
+    /// callers re-arm the clock here once the input source reports
+    /// ready — otherwise hook/tap-install latency lands inside the
+    /// first DELAY. Windows calls this when `InputHook` installs; the
+    /// macOS `CGEventTap` path calls it on the ready handshake (the
+    /// original's `MacInputRecorder.Start` stamped the clock pre-tap,
+    /// so this is a deliberate divergence that matches Windows
+    /// semantics). No-op when not recording.
     pub fn input_source_ready(&mut self, host: &dyn PlatformHost) {
         if self.recording {
             self.last_event_ms = host.tick_count();

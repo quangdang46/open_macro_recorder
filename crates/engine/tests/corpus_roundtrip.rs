@@ -23,12 +23,34 @@ fn signature(cmds: &[SharedCommand]) -> Vec<(String, Vec<String>, String)> {
         .collect()
 }
 
+/// Fixtures whose parse aborts at the first bad line — covered by the
+/// malformed/edge-errors abort tests, skipped by the whole-corpus sweeps.
+const ABORT_FIXTURES: &[&str] = &["16-malformed-edge.mcr", "21-edge-errors.mcr"];
+
+/// `.mcr` paths relative to `FIXTURE_DIR` (`/`-separated), recursing into
+/// subdirectories so a fixture dropped into a subdir still round-trips.
 fn fixture_names() -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(FIXTURE_DIR)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
-        .filter(|n| n.ends_with(".mcr"))
-        .collect();
+    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, root, out);
+            } else if path.extension().is_some_and(|e| e == "mcr") {
+                out.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+            }
+        }
+    }
+    let mut names = Vec::new();
+    walk(
+        std::path::Path::new(FIXTURE_DIR),
+        std::path::Path::new(FIXTURE_DIR),
+        &mut names,
+    );
     names.sort();
     names
 }
@@ -90,7 +112,7 @@ fn every_fixture_round_trips_through_both_serializers() {
     openrecorder_engine::register_command_parsers();
     let mut checked = 0;
     for name in fixture_names() {
-        if name == "16-malformed-edge.mcr" || name == "21-edge-errors.mcr" {
+        if ABORT_FIXTURES.contains(&name.as_str()) {
             continue; // covered by the malformed/edge-errors abort tests
         }
         let cmds = parse_fixture(&name);
@@ -430,7 +452,7 @@ fn every_fixture_command_count_is_pinned() {
     // list so a newly added .mcr fails here until pinned.
     let pinned: std::collections::HashSet<&str> = EXPECTED.iter().map(|(n, _)| *n).collect();
     for name in fixture_names() {
-        if name == "16-malformed-edge.mcr" || name == "21-edge-errors.mcr" {
+        if ABORT_FIXTURES.contains(&name.as_str()) {
             continue; // abort-at-first-bad-line fixtures, covered above
         }
         assert!(

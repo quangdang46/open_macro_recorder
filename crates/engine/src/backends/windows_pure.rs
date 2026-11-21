@@ -110,6 +110,18 @@ pub fn hotkey_fs_modifiers(mods: HotkeyModifiers) -> u32 {
     mods.0 as u32
 }
 
+/// RegisterHotKey id wrap-around for the hotkey pump's shared counter:
+/// ids must stay in `0x0000..=0xBFFF`; reaching [`HOTKEY_ID_MAX`] wraps
+/// back to 1 (id 0 is never issued). Pure so the wrap is testable
+/// off-Windows; consumed by `backends/windows/input.rs`.
+pub fn hotkey_next_id(next_id: i32) -> i32 {
+    if next_id >= HOTKEY_ID_MAX {
+        1
+    } else {
+        next_id + 1
+    }
+}
+
 /// `Process.ProcessName` semantics for ENUMERATED names: .NET strips the
 /// LAST extension whatever it is (`foo.com` -> `foo`), unlike the
 /// query-side `.exe`-only strip in `process_match`. Only used by
@@ -205,6 +217,14 @@ mod tests {
         assert_eq!(abs_coord_65535(-5000, 0, 100), 0);
         assert_eq!(abs_coord_65535(99999, 0, 100), 65535);
         assert_eq!(abs_coord_65535(10, 0, 1), 0);
+    }
+
+    #[test]
+    fn hotkey_id_wrap() {
+        assert_eq!(hotkey_next_id(1), 2);
+        assert_eq!(hotkey_next_id(HOTKEY_ID_MAX - 1), HOTKEY_ID_MAX);
+        assert_eq!(hotkey_next_id(HOTKEY_ID_MAX), 1);
+        assert_eq!(hotkey_next_id(HOTKEY_ID_MAX + 5), 1);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::path::Path;
 
 use regex::Regex;
 
-use crate::command::{escape_text, like, parse_numeric, CommandContext, CommandKind, MacroCommand};
+use crate::command::{escape_text, like, CommandContext, CommandKind, MacroCommand};
 use crate::commands::flow::skip_to_else_or_endif;
 use crate::primitives::{ClipboardCompareType, Rect};
 use crate::screen_match::{
@@ -229,22 +229,9 @@ pub struct IfClipboardCommand {
 
 impl MacroCommand for IfClipboardCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        let text = ctx.host.clipboard_get_text().unwrap_or_default();
-        let flag = match self.compare_type {
-            ClipboardCompareType::Empty => text.is_empty(),
-            _ if text.is_empty() => false,
-            ClipboardCompareType::Equals => text == self.compared_text,
-            ClipboardCompareType::Contains => text.contains(&self.compared_text),
-            ClipboardCompareType::GreaterThan => {
-                // `text.IsNumeric() && ComparedText.IsNumeric()` then
-                // `double.Parse` compare — same normalization both sides.
-                match (parse_numeric(&text), parse_numeric(&self.compared_text)) {
-                    (Some(a), Some(b)) => a > b,
-                    _ => false,
-                }
-            }
-        };
-        let ok = if self.not_equals { !flag } else { flag };
+        // Same condition as `eval_condition` (the edit-dialog `btnTest`
+        // path) — both reduce to `flag != NOTEquals`.
+        let ok = self.eval_condition(ctx.host);
         if_process(ok, ctx)
     }
     fn command_name(&self) -> &'static str {

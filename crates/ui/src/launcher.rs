@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use openrecorder_engine::settings_store::config_dir;
 
+#[cfg(test)]
 use crate::LauncherRow;
 use openrecorder_engine::{keys_representation, HotkeyModifiers};
 
@@ -214,20 +215,37 @@ impl LauncherStore {
     /// Write to the platform path, creating the config dir. Returns the
     /// I/O error (the C# `SaveHotkeysToRegistry` swallows registry errors;
     /// surfacing them matches `settings_store::save_settings`).
+    ///
+    /// This is the `MainForm_FormClosing` write: JSON +
+    /// `StartLauncherMinimized` export (via [`Self::save_store`]) PLUS
+    /// the HKCU `Hotkey{n}*` sync — C# `SaveHotkeysToRegistry` is the
+    /// only writer of those values and runs only on close, so
+    /// `commit_settings` uses [`Self::save_store`] instead.
     pub fn save(&self) -> io::Result<()> {
+        self.save_store()?;
+        // C# `SaveHotkeysToRegistry` runs on every exit — keep the HKCU
+        // `Hotkey{n}*` values in sync so the original launcher sees the
+        // same bindings (no-op off Windows).
+        openrecorder_engine::settings_store::export_windows_launcher_hotkeys(
+            &self
+                .entries
+                .iter()
+                .map(|e| (e.vk, e.modifier, e.path.clone(), e.enabled))
+                .collect::<Vec<_>>(),
+        );
+        Ok(())
+    }
+
+    /// JSON store + `StartLauncherMinimized` export only — the
+    /// SettingsForm OK path. The C# `Settings` setter writes
+    /// `StartLauncherMinimized` (same HKCU key) immediately, but
+    /// `Hotkey{n}*` values are only written by `SaveHotkeysToRegistry`
+    /// on `FormClosing`, so the hotkey export is deferred to
+    /// [`Self::save`] (no-op off Windows either way).
+    pub fn save_store(&self) -> io::Result<()> {
         match launcher_path() {
             Some(path) => {
                 self.save_to(&path)?;
-                // C# `SaveHotkeysToRegistry` runs on every exit — keep
-                // the HKCU `Hotkey{n}*` values in sync so the original
-                // launcher sees the same bindings (no-op off Windows).
-                openrecorder_engine::settings_store::export_windows_launcher_hotkeys(
-                    &self
-                        .entries
-                        .iter()
-                        .map(|e| (e.vk, e.modifier, e.path.clone(), e.enabled))
-                        .collect::<Vec<_>>(),
-                );
                 // Same HKCU key also carries `StartLauncherMinimized` —
                 // the original writes it on settings confirm; we persist
                 // on every save like the hotkeys (no-op off Windows).
@@ -271,7 +289,10 @@ pub fn nominimize_arg(args: &[String]) -> bool {
 /// `AddHotkeyToListView` (`item.Text = TextRepresentation`,
 /// `SubItems.Add(Macropath)`, `Checked = IsEnabled`). `selected` starts
 /// false and `playing` marks the row whose macro is currently replaying
-/// (extension; C# has no such indicator).
+/// (extension; C# has no such indicator). Test-only: the launcher
+/// binary's `refresh_rows` builds the same model inline because it must
+/// interleave ghost rows.
+#[cfg(test)]
 pub fn rows_from_entries(entries: &[HotkeyEntry], playing: Option<usize>) -> Vec<LauncherRow> {
     entries
         .iter()
@@ -289,6 +310,7 @@ pub fn rows_from_entries(entries: &[HotkeyEntry], playing: Option<usize>) -> Vec
 /// `ListViewSorter.Compare` — case-insensitive text compare on the
 /// clicked column (`SubItems[column].Text`; column 0 is `item.Text`).
 /// Returns negative/0/positive like `IComparer.Compare`.
+#[cfg(test)]
 fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
     a.to_lowercase().cmp(&b.to_lowercase())
 }
@@ -309,6 +331,9 @@ pub fn next_sort(column: i32, ascending: bool, clicked: i32) -> (i32, bool) {
 /// display text of `column` (0 = hotkey, 1 = macro path), case-insensitive.
 /// NOTE: sorting reorders the VIEW only; the underlying entry order (and
 /// therefore `Hotkey{n}` numbering on save) is unchanged, matching C#.
+/// Test-only — production sorting lives in the launcher binary's
+/// `sorted_row_order` (it must order ghost rows too).
+#[cfg(test)]
 pub fn sort_rows(rows: &mut [LauncherRow], column: i32, ascending: bool) {
     let col = if column == 1 { 1 } else { 0 };
     rows.sort_by(|a, b| {
@@ -328,10 +353,13 @@ pub fn sort_rows(rows: &mut [LauncherRow], column: i32, ascending: bool) {
 
 /// Map a sorted/display row index back to the entry index — needed
 /// because `sort_rows` reorders rows while entries keep registry order.
-/// Rows carry no identity in the .slint model, so the UI glue keeps a
-/// parallel `row_to_entry: Vec<usize>` permutation instead; this helper
-/// builds it for a given sort state (stable sort of entry indices by the
-/// same keys `rows_from_entries`+`sort_rows` produce).
+/// Rows carry no identity in the .slint model, so callers keep a
+/// parallel permutation (`view_order` in the launcher binary); this
+/// helper builds it for a given sort state (stable sort of entry
+/// indices by the same keys `rows_from_entries`+`sort_rows` produce).
+/// Test-only — the launcher binary sorts row IDS via
+/// `sorted_row_order` instead.
+#[cfg(test)]
 pub fn entry_order_for_sort(entries: &[HotkeyEntry], column: i32, ascending: bool) -> Vec<usize> {
     let mut order: Vec<usize> = (0..entries.len()).collect();
     let col = if column == 1 { 1 } else { 0 };

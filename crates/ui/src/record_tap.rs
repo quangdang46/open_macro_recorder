@@ -95,6 +95,9 @@ pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, Stri
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    // Kept for the post-handshake re-stamp — `inner` itself moves into
+    // the tap thread's event handler.
+    let note_inner = inner.clone();
     // `MacInputRecorder` owns a `CFRunLoop`-holding `InputTap` and is not
     // `Send`; it must live on its own thread for its whole lifetime.
     let join = std::thread::Builder::new()
@@ -120,10 +123,20 @@ pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, Stri
         .map_err(|e| format!("cannot spawn input tap thread: {e}"))?;
 
     match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(true) => Ok(InputTapHandle {
-            stop_tx,
-            join: Some(join),
-        }),
+        Ok(true) => {
+            // The CGEventTap is installed and its runloop is live —
+            // re-arm the recorder's delay clock like the Windows
+            // `InputHook` path (`RecordForm_Load` stamps `_timeHolder`
+            // only after the hooks exist) so tap-setup latency isn't
+            // absorbed into the first recorded DELAY.
+            if let Some(inner) = note_inner.upgrade() {
+                inner.note_input_source_ready();
+            }
+            Ok(InputTapHandle {
+                stop_tx,
+                join: Some(join),
+            })
+        }
         Ok(false) => {
             let _ = join.join();
             Err("CGEventTap could not be created — grant Accessibility and \

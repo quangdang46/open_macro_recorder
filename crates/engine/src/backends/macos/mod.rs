@@ -32,7 +32,7 @@ pub use recorder::{
 };
 
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -85,10 +85,20 @@ pub struct MacosHost {
     /// The active `CGEventTap` created lazily by the first hotkey
     /// registration (`MacHotkeyManager._tap`).
     hotkey_tap: Mutex<Option<input::InputTap>>,
-    /// Serializes the `ensure_hotkey_tap` check+spawn — the C#
-    /// `MacHotkeyManager.TryRegister` holds `_lock` across `EnsureTap`,
-    /// so concurrent registrations can't spawn duplicate taps.
+    /// Serializes the hotkey tap's check+spawn AND `unregister_hotkeys`'
+    /// clear+take+re-ensure phases — the C# `MacHotkeyManager` holds
+    /// `_lock` across `TryRegister`/`UnregisterAll`, so concurrent
+    /// registrations can't spawn duplicate taps or race a tap teardown.
+    /// NEVER held across `InputTap::drop`'s `join()`: a hotkey callback
+    /// running on the tap thread can reach `try_register_hotkey` ->
+    /// this mutex, so joiner<->tap-thread would deadlock.
     hotkey_tap_init: Mutex<()>,
+    /// Generation of the live hotkey tap — bumped on every spawn and on
+    /// `unregister_hotkeys`. A tap whose captured generation no longer
+    /// matches is mid-teardown (its `InputTap` is being joined off the
+    /// mutex) and must neither fire nor swallow events; the replacement
+    /// tap owns the chords. Shared with the tap callbacks.
+    hotkey_tap_gen: Arc<AtomicU64>,
     /// Registered hotkeys, in registration order — C# `List<Hotkey>`;
     /// first match wins on keyDown.
     hotkeys: Arc<Mutex<Vec<HotkeyEntry>>>,
@@ -100,6 +110,7 @@ impl MacosHost {
             last_injected_input_ms: AtomicI64::new(0),
             hotkey_tap: Mutex::new(None),
             hotkey_tap_init: Mutex::new(()),
+            hotkey_tap_gen: Arc::new(AtomicU64::new(0)),
             hotkeys: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -146,14 +157,12 @@ impl MacosHost {
 
     /// `MacHotkeyManager.EnsureTap` — create the active keyDown tap once.
     /// On failure the C# clears `_hotkeys` and reports false.
+    ///
+    /// The caller MUST hold `hotkey_tap_init` — both call sites
+    /// (`try_register_hotkey`, `unregister_hotkeys` phase 2) hold it
+    /// across the whole check+spawn so the tap slot can't be taken or
+    /// re-ensured mid-spawn.
     fn ensure_hotkey_tap(&self) -> bool {
-        // C# holds `MacHotkeyManager._lock` across `EnsureTap` — the
-        // spawn can block ~5 s on tap failure, so the init mutex (not
-        // `hotkey_tap`) carries the serialization.
-        let _init = self
-            .hotkey_tap_init
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         if self
             .hotkey_tap
             .lock()
@@ -163,7 +172,13 @@ impl MacosHost {
             return true;
         }
         let entries = Arc::clone(&self.hotkeys);
-        let tap = input::spawn_hotkey_tap(move |event| Self::hotkey_tap_event(&entries, event));
+        let gen_counter = Arc::clone(&self.hotkey_tap_gen);
+        // Fresh generation per tap: a predecessor still draining its
+        // `join()` sees a stale gen in `hotkey_tap_event` and goes inert.
+        let gen = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let tap = input::spawn_hotkey_tap(move |event| {
+            Self::hotkey_tap_event(&entries, &gen_counter, gen, event)
+        });
         match tap {
             Ok(t) => {
                 *self.hotkey_tap.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
@@ -185,8 +200,18 @@ impl MacosHost {
     /// Returns true when the event was consumed.
     fn hotkey_tap_event(
         entries: &Arc<Mutex<Vec<HotkeyEntry>>>,
+        gen_counter: &AtomicU64,
+        gen: u64,
         event: &core_graphics::event::CGEvent,
     ) -> bool {
+        // Stale tap: `unregister_hotkeys` already took this `InputTap`
+        // and bumped the generation, but the listener thread can still
+        // be inside a callback while `join()` drains. It must neither
+        // fire a (possibly re-registered) chord nor swallow the event —
+        // the replacement tap owns hotkey dispatch now.
+        if gen_counter.load(Ordering::SeqCst) != gen {
+            return false;
+        }
         let keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
         // `as u16` would alias keycodes >= 65536 onto valid ones; real
         // HID keycodes are small but reject out-of-range explicitly.
@@ -279,6 +304,17 @@ impl PlatformHost for MacosHost {
         mods: HotkeyModifiers,
         on_press: Box<dyn FnMut() + Send>,
     ) -> bool {
+        // Hold `hotkey_tap_init` across the WHOLE check+ensure+push —
+        // C# `TryRegister` holds `_lock` for the same span, and it is
+        // what makes the "hotkeys non-empty => live tap" invariant
+        // atomic against `unregister_hotkeys`' two phases (a push can
+        // never slip between its take and its post-join re-ensure
+        // unobserved). The spawn inside can block ~5 s on tap failure;
+        // the init mutex (not `hotkey_tap`) carries the serialization.
+        let _init = self
+            .hotkey_tap_init
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         {
             let list = self.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
             if list.iter().any(|h| h.vk == vk && h.mods == mods) {
@@ -320,21 +356,55 @@ impl PlatformHost for MacosHost {
     /// `MacHotkeyManager.UnregisterAll` — clear the list AND dispose the
     /// tap (`_tap?.Dispose(); _tap = null`).
     fn unregister_hotkeys(&self) {
-        self.hotkeys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        // Take-then-drop: `InputTap::drop` joins the tap thread, which
-        // must NOT run while `hotkey_tap` is held — the tap's own
-        // callbacks reach `hotkey_tap` (`ensure_hotkey_tap`'s is_some
-        // check, chord re-registration), so holding the mutex across
-        // `join()` deadlocks joiner↔tap-thread.
-        let old = self
-            .hotkey_tap
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let old = {
+            // Phase 1 — serialized against `try_register_hotkey`'s
+            // check+ensure+push via `hotkey_tap_init`: bump the tap
+            // generation (the outgoing tap goes inert immediately even
+            // while its thread is still inside a callback), clear the
+            // chord list and take the tap slot. The init guard is
+            // deliberately NOT held across `drop(old)` below:
+            // `InputTap::drop` joins the listener thread, and a hotkey
+            // callback running ON that thread can reach
+            // `try_register_hotkey` -> `hotkey_tap_init`, so holding it
+            // across `join()` would deadlock joiner<->tap-thread.
+            let _init = self
+                .hotkey_tap_init
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.hotkey_tap_gen.fetch_add(1, Ordering::SeqCst);
+            self.hotkeys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.hotkey_tap
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        };
+        // Take-then-drop OUTSIDE every mutex: `InputTap::drop` joins the
+        // tap thread, whose callbacks reach `hotkeys` (and transitively
+        // `hotkey_tap_init` via chord re-registration) — holding either
+        // across `join()` deadlocks.
         drop(old);
+        // Phase 2 — a `try_register_hotkey` that observed the old tap as
+        // live may have pushed onto `hotkeys` during the join window.
+        // Restore the invariant "hotkeys non-empty => a live tap
+        // exists": re-check under `hotkey_tap_init`, which also
+        // serializes against the push inside `try_register_hotkey`, so
+        // the is_empty check and the spawn can't be split by a
+        // registration.
+        let _init = self
+            .hotkey_tap_init
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !self
+            .hotkeys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            self.ensure_hotkey_tap();
+        }
     }
 
     /// Watch for any user input; fires once on the first event. Backed by
@@ -915,10 +985,14 @@ pub mod permissions {
 // --------------------------------------------------------- playback ------
 
 type UiDispatcher = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
-type MessageHandler = Box<dyn Fn(&str) + Send>;
-type ConfirmHandler = Box<dyn Fn(&str) -> bool + Send>;
-type PromptHandler = Box<dyn Fn(&str, bool) -> String + Send>;
-type PromptIntHandler = Box<dyn Fn(&str, i32) -> i32 + Send>;
+// `Arc` (not `Box`) so the invoke sites can clone the handler out of
+// the mutex BEFORE calling it — a `Box` can't leave the lock, and
+// holding the guard across a user callback deadlocks on same-method
+// reentry (the callback may itself reach `show_message`/`confirm_*`).
+type MessageHandler = Arc<dyn Fn(&str) + Send + Sync>;
+type ConfirmHandler = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+type PromptHandler = Arc<dyn Fn(&str, bool) -> String + Send + Sync>;
+type PromptIntHandler = Arc<dyn Fn(&str, i32) -> i32 + Send + Sync>;
 
 /// `PlaybackHost` for macOS app runs. The UI shell normally supplies its
 /// own implementation; this is the default wired into
@@ -960,33 +1034,35 @@ impl MacOsPlaybackHost {
         &self,
         dispatcher: impl Fn(Box<dyn FnOnce() + Send>) + Send + Sync + 'static,
     ) {
-        if let Ok(mut slot) = self.ui_dispatcher.lock() {
-            *slot = Some(Arc::new(dispatcher));
-        }
+        *self.ui_dispatcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(dispatcher));
     }
 
-    pub fn set_message_handler(&self, f: impl Fn(&str) + Send + 'static) {
-        if let Ok(mut slot) = self.message_handler.lock() {
-            *slot = Some(Box::new(f));
-        }
+    pub fn set_message_handler(&self, f: impl Fn(&str) + Send + Sync + 'static) {
+        *self
+            .message_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
     }
 
-    pub fn set_confirm_handler(&self, f: impl Fn(&str) -> bool + Send + 'static) {
-        if let Ok(mut slot) = self.confirm_handler.lock() {
-            *slot = Some(Box::new(f));
-        }
+    pub fn set_confirm_handler(&self, f: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        *self
+            .confirm_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
     }
 
-    pub fn set_prompt_handler(&self, f: impl Fn(&str, bool) -> String + Send + 'static) {
-        if let Ok(mut slot) = self.prompt_handler.lock() {
-            *slot = Some(Box::new(f));
-        }
+    pub fn set_prompt_handler(&self, f: impl Fn(&str, bool) -> String + Send + Sync + 'static) {
+        *self
+            .prompt_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
     }
 
-    pub fn set_prompt_int_handler(&self, f: impl Fn(&str, i32) -> i32 + Send + 'static) {
-        if let Ok(mut slot) = self.prompt_int_handler.lock() {
-            *slot = Some(Box::new(f));
-        }
+    pub fn set_prompt_int_handler(&self, f: impl Fn(&str, i32) -> i32 + Send + Sync + 'static) {
+        *self
+            .prompt_int_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
     }
 
     /// External stop request (runner/UI stop button).
@@ -1040,34 +1116,44 @@ impl PlaybackHost for MacOsPlaybackHost {
     /// crate; stderr keeps `--play` runs debuggable).
     fn show_message(&self, text: &str) {
         eprintln!("{text}");
-        if let Ok(slot) = self.message_handler.lock() {
-            if let Some(f) = slot.as_ref() {
-                f(text);
-            }
+        // Clone the handler out BEFORE invoking — the mutex must not be
+        // held across a user callback (a callback that reenters
+        // `show_message`/`confirm_*` on this host would deadlock on a
+        // non-reentrant Mutex). Same pattern as `run_on_ui_thread`.
+        let handler = self
+            .message_handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = handler {
+            f(text);
         }
     }
 
     fn confirm_yes_no(&self, text: &str) -> bool {
         self.confirm_handler
             .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|f| f(text)))
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(|f| f(text))
             .unwrap_or(false)
     }
 
     fn prompt_string(&self, text: &str, multiline: bool) -> String {
         self.prompt_handler
             .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|f| f(text, multiline)))
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(|f| f(text, multiline))
             .unwrap_or_default()
     }
 
     fn prompt_int(&self, text: &str, default_value: i32) -> i32 {
         self.prompt_int_handler
             .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|f| f(text, default_value)))
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(|f| f(text, default_value))
             .unwrap_or(default_value)
     }
 
@@ -1078,7 +1164,11 @@ impl PlaybackHost for MacOsPlaybackHost {
     /// onto the same thread would deadlock if the caller blocks on the
     /// result; our actions are `FnOnce` fire-and-forget so this is safe.
     fn run_on_ui_thread(&self, action: Box<dyn FnOnce() + Send>) {
-        let dispatcher = self.ui_dispatcher.lock().ok().and_then(|slot| slot.clone());
+        let dispatcher = self
+            .ui_dispatcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         match dispatcher {
             Some(d) => d(action),
             None => action(),

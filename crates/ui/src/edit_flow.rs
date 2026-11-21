@@ -669,6 +669,18 @@ pub struct AppState {
     pub license_title_suffix: String,
     // ---- deferred-flow state ----------------------------------------------
     pending_dialog: Option<PendingDialog>,
+    /// `ShowEditDialog` reached the shell — stays `false` for a pending
+    /// set whose dispatch never ran (a panic in the `menu_action` ->
+    /// `handle_menu_outcome` window, caught only by `guard_ui_action`).
+    /// [`AppState::pending_dialog_blocks`] treats such a stale pending
+    /// as absent so the modality guards self-heal.
+    pending_dialog_presented: bool,
+    /// Shell-armed stale-pending self-heal — enabled once by
+    /// `ShellCtx::new`. Off by default so tests driving
+    /// `insert_command`/`confirm_dialog` directly keep the raw
+    /// modal-guard semantics (a pending with no shell is NOT stale
+    /// there).
+    pending_heal_enabled: bool,
     next_dialog_id: u64,
     pending_record_mode: Option<RecordMergeMode>,
     /// `_pendingRecordAt` — the first selected index captured when
@@ -747,6 +759,8 @@ impl AppState {
             is_licensed: false,
             license_title_suffix: " (UNLICENSED)".to_string(),
             pending_dialog: None,
+            pending_dialog_presented: false,
+            pending_heal_enabled: false,
             next_dialog_id: 1,
             pending_record_mode: None,
             pending_record_at: None,
@@ -1303,7 +1317,7 @@ impl AppState {
         // C# `ShowDialog` is modal — no collection mutation (including
         // the import picker) may start while an edit/insert dialog is
         // pending; the Slint dialogs are modeless so guard here.
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return MenuOutcome::Unhandled;
         }
         if action_id == "ImportMacro" {
@@ -1325,7 +1339,7 @@ impl AppState {
         // while one is pending. The Slint dialogs are modeless, so
         // guard here; without it the first dialog's OK/Cancel consumes
         // the second dialog's `PendingDialog` state.
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return MenuOutcome::Unhandled;
         }
         let was_dirty = self.dirty;
@@ -1356,6 +1370,7 @@ impl AppState {
                     command,
                     was_dirty,
                 });
+                self.pending_dialog_presented = false;
                 MenuOutcome::ShowEditDialog {
                     index: at,
                     kind,
@@ -1394,7 +1409,7 @@ impl AppState {
     /// see [`AppState::edit_selected`]). Non-editable commands get the
     /// C# `edited != null` treatment: select the row, no dialog, no undo.
     pub fn edit_command(&mut self, index: usize) -> MenuOutcome {
-        if index >= self.collection.len() || self.pending_dialog.is_some() {
+        if index >= self.collection.len() || self.pending_dialog_blocks() {
             return MenuOutcome::Unhandled;
         }
         let Some(command) = self.collection.get(index).cloned() else {
@@ -1423,6 +1438,7 @@ impl AppState {
                     index,
                     command: command.clone(),
                 });
+                self.pending_dialog_presented = false;
                 MenuOutcome::ShowEditDialog {
                     index,
                     kind,
@@ -1471,6 +1487,39 @@ impl AppState {
             }
             None => None,
         }
+    }
+
+    /// Arm the stale-pending self-heal — called once by the app shell
+    /// (`ShellCtx::new`). See [`AppState::pending_dialog_blocks`].
+    pub fn enable_pending_dialog_heal(&mut self) {
+        self.pending_heal_enabled = true;
+    }
+
+    /// The shell calls this when it dispatches `ShowEditDialog` — marks
+    /// the pending dialog as presented so the modality guards don't
+    /// mistake a live modeless dialog for the stale-pending wedge.
+    pub fn note_pending_dialog_presented(&mut self, dialog_id: u64) {
+        if self.pending_dialog_id() == Some(dialog_id) {
+            self.pending_dialog_presented = true;
+        }
+    }
+
+    /// `pending_dialog.is_some()` modality guard with stale-pending
+    /// self-heal. A panic between `menu_action` setting `pending_dialog`
+    /// and the shell's `ShowEditDialog` dispatch (caught only by
+    /// `guard_ui_action`) would otherwise leave the pending set forever
+    /// — every later action refused. When armed, an unpresented pending
+    /// is dropped through the real Cancel path (an Insert's phantom row
+    /// is removed exactly like a dialog cancel) before the guard reads,
+    /// so the triggering action proceeds normally.
+    fn pending_dialog_blocks(&mut self) -> bool {
+        if self.pending_heal_enabled
+            && self.pending_dialog.is_some()
+            && !self.pending_dialog_presented
+        {
+            let _ = self.cancel_dialog();
+        }
+        self.pending_dialog.is_some()
     }
 
     /// Dialog OK — InsertCommand logs undo + selects; EditCommandAt marks
@@ -1699,7 +1748,7 @@ impl AppState {
         // Reachable via the Delete key (`command-delete-request`), which
         // bypasses menu dispatch — same owner-disabled guard as
         // `menu_action` (C# `ShowDialog`).
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return;
         }
         if self.selection.is_empty() {
@@ -1792,7 +1841,7 @@ impl AppState {
     pub fn reorder_drag(&mut self, row: i32, after: bool) {
         // Drag-drop bypasses menu dispatch — same owner-disabled guard
         // as `menu_action` (C# `ShowDialog`).
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return;
         }
         if self.selection.is_empty() {
@@ -1974,7 +2023,7 @@ impl AppState {
     /// shift-select anchor survive unchanged. Returns the selected index
     /// (app should EnsureVisible).
     pub fn find(&mut self, text: &str) -> Option<usize> {
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return None;
         }
         let all = self.collection.to_lines();
@@ -2015,7 +2064,7 @@ impl AppState {
     pub fn bulk_set_delays(&mut self, mode: DelayResetMode, value: i32) {
         // The apply callback bypasses menu dispatch (the prompt opened
         // earlier) — same owner-disabled guard as `menu_action`.
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return;
         }
         let sel = self.selection.clone();
@@ -2043,7 +2092,7 @@ impl AppState {
     /// [`Self::bulk_set_delays`]: no `WasChanged`, selection retained.
     pub fn bulk_shift_coords(&mut self, is_x: bool, delta: i32) {
         // Same owner-disabled guard as `bulk_set_delays`.
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return;
         }
         let sel = self.selection.clone();
@@ -2087,6 +2136,7 @@ impl AppState {
         self.undo.reset();
         self.clear_list_view_state();
         self.pending_dialog = None;
+        self.pending_dialog_presented = false;
         self.pending_record_mode = None;
         self.pending_record_at = None;
         self.x_times_restore = None;
@@ -2102,7 +2152,7 @@ impl AppState {
         // call this directly, bypassing menu dispatch — same
         // owner-disabled guard as `menu_action`/`import_file` (a reload
         // would also orphan the pending dialog's row references).
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return FileOutcome::NotFound;
         }
         self.load_file(path, false)
@@ -2114,7 +2164,7 @@ impl AppState {
     pub fn import_file(&mut self, path: &str) -> FileOutcome {
         // Same modal guard as `insert_command` — a pending edit/insert
         // dialog must not see its rows shift under it.
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return FileOutcome::NotFound;
         }
         self.load_file(path, true)
@@ -2182,6 +2232,7 @@ impl AppState {
             self.undo.reset();
             self.clear_list_view_state();
             self.pending_dialog = None;
+            self.pending_dialog_presented = false;
             self.pending_record_mode = None;
             self.pending_record_at = None;
             self.x_times_restore = None;
@@ -2420,7 +2471,7 @@ impl AppState {
 
     /// `OnPlayClick` — play the whole list.
     pub fn play_all(&mut self) -> MenuOutcome {
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return MenuOutcome::Handled;
         }
         self.play_all_request()
@@ -2428,7 +2479,7 @@ impl AppState {
 
     /// `PlaySelection`.
     pub fn play_selection(&mut self) -> MenuOutcome {
-        if self.pending_dialog.is_some() || self.collection.is_empty() {
+        if self.pending_dialog_blocks() || self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
         let commands = self.collection.select(&self.selection);
@@ -2443,7 +2494,7 @@ impl AppState {
 
     /// `PlayFromCursor` — `Skip(start)`, start = first selected or 1.
     pub fn play_from_cursor(&mut self) -> MenuOutcome {
-        if self.pending_dialog.is_some() || self.collection.is_empty() {
+        if self.pending_dialog_blocks() || self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
         let start = self.selection.first().copied().unwrap_or(1);
@@ -2457,7 +2508,7 @@ impl AppState {
 
     /// `PlayToCursor` — `Take(end + 1)`, end = first selected or last row.
     pub fn play_to_cursor(&mut self) -> MenuOutcome {
-        if self.pending_dialog.is_some() || self.collection.is_empty() {
+        if self.pending_dialog_blocks() || self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
         let end = self
@@ -2479,7 +2530,7 @@ impl AppState {
     /// selection plays nothing — routed via `PlayStep` to share the
     /// hotkey path (`play_at_cursor` -> "No cursor position").
     pub fn play_step(&mut self) -> MenuOutcome {
-        if self.pending_dialog.is_some() || self.collection.is_empty() {
+        if self.pending_dialog_blocks() || self.collection.is_empty() {
             return MenuOutcome::Handled;
         }
         MenuOutcome::PlayStep
@@ -2489,7 +2540,7 @@ impl AppState {
     /// previous `NumberOfPlaybacks` for [`AppState::playback_finished`]
     /// to restore (C# `_tmpXTimesPlayback`).
     pub fn play_x_times(&mut self, times: i32) -> MenuOutcome {
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return MenuOutcome::Handled;
         }
         self.x_times_restore = Some(self.settings.number_of_playbacks);
@@ -2503,7 +2554,7 @@ impl AppState {
     /// `AutoCloseAfterPlayback` + `Record(count)` in
     /// `frmPlay_PlaybackFinished`).
     pub fn play_then_record(&mut self) -> MenuOutcome {
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return MenuOutcome::Handled;
         }
         match self.play_all_request() {
@@ -2740,7 +2791,7 @@ impl AppState {
         // precede the dirty gate so no "Changes are not saved!" prompt
         // can preempt the block). Global hotkeys are unaffected — they
         // live in record_play.rs, not this dispatch.
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return MenuOutcome::Unhandled;
         }
         if self.dirty && requires_discard_confirm(action) {
@@ -2758,7 +2809,7 @@ impl AppState {
     /// `toolbar-action` — "record"/"play"/"settings" buttons.
     pub fn toolbar_action(&mut self, action: &str) -> MenuOutcome {
         // Same owner-disabled guard as `menu_action` (C# `ShowDialog`).
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return MenuOutcome::Unhandled;
         }
         match action {
@@ -2773,7 +2824,7 @@ impl AppState {
     /// sharing the Actions-menu handlers.
     pub fn toolbar_menu_action(&mut self, action: &str) -> MenuOutcome {
         // Same owner-disabled guard as `menu_action` (C# `ShowDialog`).
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return MenuOutcome::Unhandled;
         }
         match action {
@@ -2805,7 +2856,7 @@ impl AppState {
         // without passing `menu_action`'s own check. C# `ShowDialog`
         // disables the owner, so every menu/context-menu action is a
         // no-op while an edit/insert dialog is pending.
-        if self.pending_dialog.is_some() {
+        if self.pending_dialog_blocks() {
             return MenuOutcome::Unhandled;
         }
         if self.transport_live && matches!(action, "edit.undo" | "edit.redo") {

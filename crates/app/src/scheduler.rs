@@ -144,18 +144,31 @@ impl ScheduledMacro {
         let day_of_week = date
             .map(|d| d.weekday().num_days_from_sunday() as i32)
             .unwrap_or(0);
+        // The picker only yields valid components, but the signature is
+        // `pub` — hand-built callers can pass absurd values. Clamp into
+        // the documented domains: `day as i32` alone would WRAP negative
+        // for day > i32::MAX, and `day_of_month` is documented 1..=31.
+        // `hour`/`minute` clamp like `parse_time` does for `Time`.
+        // `first_run` is emitted only when the date actually parses —
+        // an unparseable string just falls back to now+5min at apply
+        // time anyway, so leaving it empty states that explicitly.
+        let (hh, mm) = (hour.clamp(0, 23), minute.clamp(0, 59));
         Self {
             file: file.to_string(),
-            time: format!("{hour:02}:{minute:02}"),
+            time: format!("{hh:02}:{mm:02}"),
             frequency,
             day_of_week,
-            day_of_month: day as i32,
+            day_of_month: day.clamp(1, 31) as i32,
             interval_hours,
             interval_minutes,
             // .NET `DateTime.ToString("o")` always emits 7 fractional
             // digits — the picker has minute precision so seconds and
             // fraction are zero, but the format must round-trip.
-            first_run: format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:00.0000000"),
+            first_run: if date.is_some() {
+                format!("{year:04}-{month:02}-{day:02}T{hh:02}:{mm:02}:00.0000000")
+            } else {
+                String::new()
+            },
         }
     }
 }
@@ -736,12 +749,15 @@ fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
     };
     match m.frequency {
         Frequency::Weekly => cal(&[
-            ("Weekday", m.day_of_week.to_string()),
+            // Hand-edited scheduled.json can carry out-of-range values;
+            // clamp to the launchd domains (Weekday 0-6, Day 1-31) so a
+            // garbage integer can't produce an invalid plist.
+            ("Weekday", m.day_of_week.clamp(0, 6).to_string()),
             ("Hour", hh.to_string()),
             ("Minute", mm.to_string()),
         ]),
         Frequency::Monthly => cal(&[
-            ("Day", m.day_of_month.to_string()),
+            ("Day", m.day_of_month.clamp(1, 31).to_string()),
             ("Hour", hh.to_string()),
             ("Minute", mm.to_string()),
         ]),
@@ -754,12 +770,15 @@ fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
         ]),
         Frequency::Hourly => format!(
             "          <key>StartInterval</key><integer>{}</integer>",
-            // Hand-edited scheduled.json can overflow i32; C# int math
-            // wraps unchecked in release — match with wrapping ops so
-            // debug builds don't panic (internal notes AC26).
+            // Hand-edited scheduled.json can carry negative intervals;
+            // clamp each operand at 0 first so a negative can never
+            // produce a garbage StartInterval. Huge positives still
+            // wrap like the C# unchecked int math — debug builds must
+            // not panic (internal notes AC26).
             m.interval_hours
+                .max(0)
                 .wrapping_mul(3600)
-                .wrapping_add(m.interval_minutes.wrapping_mul(60))
+                .wrapping_add(m.interval_minutes.max(0).wrapping_mul(60))
                 .max(60)
         ),
         Frequency::Daily => cal(&[("Hour", hh.to_string()), ("Minute", mm.to_string())]),
@@ -811,6 +830,11 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
         first.day()
     );
     let st = format!("{hh:02}:{mm:02}");
+    // Hand-edited scheduled.json can carry negative intervals — clamp
+    // at 0 so `/mo` and the hourly-vs-minute arm choice stay sane
+    // (same clamp as the launchd StartInterval in `schedule_keys`).
+    let interval_hours = m.interval_hours.max(0);
+    let interval_minutes = m.interval_minutes.max(0);
     let mut args = vec![
         "/create".to_string(),
         "/tn".to_string(),
@@ -833,7 +857,7 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
             "/sc".into(),
             "monthly".into(),
             "/d".into(),
-            m.day_of_month.to_string(),
+            m.day_of_month.clamp(1, 31).to_string(),
             "/st".into(),
             st,
             "/sd".into(),
@@ -856,11 +880,11 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
         // TimeTrigger — so `/st`/`/sd` here restore that first-run
         // boundary (xplat approximation corrected toward the original;
         // see docs/internal notes.md E4/I22(e)).
-        Frequency::Hourly if m.interval_hours > 0 && m.interval_minutes == 0 => args.extend([
+        Frequency::Hourly if interval_hours > 0 && interval_minutes == 0 => args.extend([
             "/sc".into(),
             "hourly".into(),
             "/mo".into(),
-            m.interval_hours.to_string(),
+            interval_hours.to_string(),
             "/st".into(),
             st,
             "/sd".into(),
@@ -871,10 +895,11 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
             "minute".into(),
             "/mo".into(),
             // Same release-wrap semantics as the launchd StartInterval
-            // above (unchecked C# int math; internal notes AC26).
-            m.interval_hours
+            // above (unchecked C# int math; internal notes AC26) — on the
+            // already-clamped non-negative operands.
+            interval_hours
                 .wrapping_mul(60)
-                .wrapping_add(m.interval_minutes)
+                .wrapping_add(interval_minutes)
                 .max(1)
                 .to_string(),
             "/st".into(),

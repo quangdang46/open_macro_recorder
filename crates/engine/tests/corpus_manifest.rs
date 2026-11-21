@@ -31,11 +31,24 @@ const SRC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 const UNREFERENCED_FIXTURES: &[&str] = &[];
 
 fn fixture_names() -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(FIXTURE_DIR)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
-        .filter(|n| n.ends_with(".mcr"))
-        .collect();
+    // Recurse: a `.mcr` dropped into a subdirectory of the fixture dir
+    // must still be accounted for. Names are basenames — test sources
+    // reference fixtures by filename literal (`"foo.mcr"`).
+    fn walk(dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(".mcr"))
+            {
+                out.push(path.file_name().unwrap().to_string_lossy().to_string());
+            }
+        }
+    }
+    let mut names = Vec::new();
+    walk(Path::new(FIXTURE_DIR), &mut names);
     names.sort();
     names
 }
@@ -72,7 +85,10 @@ fn every_fixture_is_referenced_or_allowlisted() {
         if UNREFERENCED_FIXTURES.contains(&name.as_str()) {
             continue;
         }
-        if !corpus.contains(&name) {
+        // A "named reference" is the filename as a quoted string literal
+        // (`"01-delays.mcr"`) — a bare substring match would let
+        // `x01-delays.mcr` satisfy `01-delays.mcr`.
+        if !corpus.contains(&format!("\"{name}\"")) {
             unaccounted.push(name);
         }
     }
@@ -91,7 +107,7 @@ fn every_fixture_is_referenced_or_allowlisted() {
             "stale allowlist entry {name}"
         );
         assert!(
-            !corpus.contains(name),
+            !corpus.contains(&format!("\"{name}\"")),
             "{name} is now referenced by name — remove it from UNREFERENCED_FIXTURES"
         );
     }

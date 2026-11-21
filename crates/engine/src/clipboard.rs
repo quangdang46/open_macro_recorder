@@ -153,14 +153,14 @@ pub fn empty_clipboard(host: &dyn PlatformHost) {
 ///
 /// The C# uses `int.TryParse` + unchecked `int` addition, so the parse is
 /// i32-scoped and the sum wraps.
-pub fn increment_clipboard(value: i64, host: &dyn PlatformHost) -> bool {
+pub fn increment_clipboard(value: i32, host: &dyn PlatformHost) -> bool {
     let Some(text) = host.clipboard_get_text() else {
         return false;
     };
     let Some(result) = parse_integer(&text) else {
         return false;
     };
-    let result = (result as i32).wrapping_add(value as i32);
+    let result = (result as i32).wrapping_add(value);
     set_clipboard_value(&result.to_string(), host);
     true
 }

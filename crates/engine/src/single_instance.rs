@@ -34,7 +34,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -144,13 +144,35 @@ impl SingleInstanceGuard {
         // Leaked so the write guard can be 'static inside the returned
         // handle; the process holds at most one guard per kind.
         let lock: &'static mut RwLock<std::fs::File> = Box::leak(Box::new(RwLock::new(file)));
+        // Raw pointer for the failure path: `try_write` mutably borrows
+        // `*lock` for the whole match (the Ok guard is 'static), so the
+        // reclaim below cannot reborrow `lock` — a raw pointer carries
+        // no borrow.
+        let raw = lock as *mut RwLock<std::fs::File>;
         match lock.try_write() {
             Ok(guard) => Ok(SingleInstanceGuard {
                 _lock: guard,
                 path: path.to_path_buf(),
             }),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(AcquireError::AlreadyRunning),
-            Err(e) => Err(AcquireError::Io(e)),
+            Err(e) => {
+                // The flock was never acquired, so the leak can be
+                // reclaimed: `raw` is the unique 'static allocation
+                // `Box::leak` produced — reconstructing the Box and
+                // dropping it releases the RwLock and closes the fd.
+                // (Leaving it leaked would pin one fd per failed
+                // `AlreadyRunning`/`Io` probe.)
+                // SAFETY: `raw` came from `Box::leak` above, no other
+                // reference to the allocation is used afterwards, and
+                // `try_write` returned `Err` so no guard exists.
+                unsafe {
+                    drop(Box::from_raw(raw));
+                }
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    Err(AcquireError::AlreadyRunning)
+                } else {
+                    Err(AcquireError::Io(e))
+                }
+            }
         }
     }
 
@@ -195,11 +217,17 @@ impl ShowMeRequest {
     ///   terminator and may itself contain newlines.
     ///
     /// Version tolerance: [`ShowMeRequest::decode`] accepts BOTH layouts,
-    /// so a NEW server still serves OLD second instances. The reverse
-    /// direction is unreachable in practice: `send_request` requires the
-    /// greeting first and pre-greeting servers never send one, so a new
-    /// client can never complete a handshake with an old server
-    /// regardless of wire layout.
+    /// so request *parsing* is backward compatible — a new server still
+    /// understands what an old second instance sends. The greeting
+    /// handshake is NOT fully tolerant, though: a pre-greeting client
+    /// writes its request and closes without ever reading the greeting,
+    /// leaving unread inbound data on its socket — its kernel then sends
+    /// RST on close, which can reset the server's read before the request
+    /// bytes are consumed and the request is silently dropped. Serving
+    /// such clients is therefore best-effort in the mixed-version window
+    /// only. The reverse direction stays unreachable regardless of wire
+    /// layout: `send_request` requires the greeting first and
+    /// pre-greeting servers never send one.
     fn encode(&self) -> Vec<u8> {
         let path = self.path.as_deref().unwrap_or("");
         let mut flags = Vec::new();
@@ -440,9 +468,11 @@ impl InstanceServer {
         self.addr
     }
 
-    /// Stop the accept loop and join the thread. Idempotent; also runs on
-    /// drop, though [`InstanceServer::shutdown`] is preferred so join
-    /// errors surface during tests.
+    /// Stop the accept loop and join it. Per-connection handler threads
+    /// are detached and bounded by the I/O deadlines, so this returns
+    /// promptly even with stalled clients still in flight. Idempotent;
+    /// also runs on drop, though [`InstanceServer::shutdown`] is
+    /// preferred so join errors surface during tests.
     pub fn shutdown(mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         // Nudge the loop: connect and immediately close so a blocking-free
@@ -467,8 +497,13 @@ impl Drop for InstanceServer {
 fn accept_loop(
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
-    on_request: impl Fn(ShowMeRequest),
+    on_request: impl Fn(ShowMeRequest) + Send + 'static,
 ) {
+    // `Mutex` rather than a bare `Arc<F>`: `Arc<F>` is only `Send` when
+    // `F: Sync`, but the public `bind` bound is `Send + 'static` — the
+    // mutex keeps callbacks serialized across handler threads without
+    // tightening that bound.
+    let on_request = Arc::new(Mutex::new(on_request));
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _peer)) => {
@@ -478,10 +513,32 @@ fn accept_loop(
                 // socket (RST), and the sender's shutdown would fail
                 // with ENOTCONN. Clear it so read_to_end blocks.
                 let _ = stream.set_nonblocking(false);
-                if let Err(e) = handle_client(stream, &on_request) {
-                    // A malformed or truncated request is dropped; the
-                    // original broadcast has no error channel either.
-                    let _ = e;
+                // One thread per connection: `handle_client` can park
+                // for up to TOTAL_IO_TIMEOUT on a client that connects
+                // and never writes, and the port is a deterministic
+                // function of the public mutex name — any local process
+                // could otherwise starve the accept loop and make real
+                // second instances miss their greeting deadline. The
+                // handle is detached on purpose: handler threads always
+                // self-terminate at the I/O deadlines, so `shutdown`
+                // joins only this loop and never blocks on them.
+                let on_request = Arc::clone(&on_request);
+                if std::thread::Builder::new()
+                    .name("instance-client".into())
+                    .spawn(move || {
+                        let dispatch = |req: ShowMeRequest| {
+                            let guard = on_request.lock().unwrap_or_else(|e| e.into_inner());
+                            guard(req);
+                        };
+                        // A malformed or truncated request is dropped;
+                        // the original broadcast has no error channel
+                        // either.
+                        let _ = handle_client(stream, &dispatch);
+                    })
+                    .is_err()
+                {
+                    // Spawn failed — the closure (and `stream`) is
+                    // dropped with the error, closing the connection.
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -508,7 +565,16 @@ fn handle_client(mut stream: TcpStream, on_request: &impl Fn(ShowMeRequest)) -> 
     let mut chunk = [0u8; 8192];
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || buf.len() as u64 > MAX_REQUEST_BYTES {
+        // Oversize is rejected on size alone (InvalidData) — the test
+        // `oversized_request_rejected_without_waiting_for_eof` relies on
+        // this firing before any EOF/deadline wait.
+        if buf.len() as u64 > MAX_REQUEST_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request too large",
+            ));
+        }
+        if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "request transfer deadline exceeded",
@@ -525,12 +591,6 @@ fn handle_client(mut stream: TcpStream, on_request: &impl Fn(ShowMeRequest)) -> 
             }
             Err(e) => return Err(e),
         }
-    }
-    if buf.len() as u64 > MAX_REQUEST_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "request too large",
-        ));
     }
     // Decode on the raw bytes — the v2 length prefix counts bytes, so a
     // lossy UTF-8 pass here could shift offsets before parsing.

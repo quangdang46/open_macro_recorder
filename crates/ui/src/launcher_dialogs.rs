@@ -302,6 +302,11 @@ pub fn apply_settings_draft(
 /// The engine trio is also pushed into the running
 /// [`LauncherRuntime`]'s playback engine — the C# `Settings` setters are
 /// read live by `PlaybackForm`, so no restart is needed.
+///
+/// `runtime.save_store()` (not `save()`): C# writes `Hotkey{n}*`
+/// registry values only in `SaveHotkeysToRegistry` on `FormClosing`,
+/// so the HKCU hotkey export is deferred to the close path — the JSON
+/// store and `StartLauncherMinimized` still persist immediately.
 pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft) -> io::Result<()> {
     // `Settings.AutoStart` setter — the C# writes/deletes the Run key
     // value immediately, independent of the JSON store.
@@ -310,7 +315,7 @@ pub fn commit_settings(runtime: &LauncherRuntime, draft: &LauncherSettingsDraft)
         auto_start: draft.auto_start,
     })?;
     runtime.set_start_minimized(draft.start_minimized);
-    runtime.save()?;
+    runtime.save_store()?;
     let mut settings = settings_store::load_settings();
     settings.abort_play_key = draft.abort_play_key;
     settings.abort_play_key_mod = HotkeyModifiers(draft.abort_play_key_mod & LAUNCHER_MOD_MASK);

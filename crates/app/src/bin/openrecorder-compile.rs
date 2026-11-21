@@ -10,8 +10,13 @@
 //! ```
 //!
 //! Key arguments accept a Windows VK code or a key name understood by
-//! `vk_by_key_name` (e.g. `--abortkey Q --abortkeymod 2`). Defaults come
-//! from `CompiledExeSettings::default()` (Q+Ctrl abort, P+Ctrl pause).
+//! `vk_by_key_name` (e.g. `--abortkey Q --abortkeymod 2`). Numeric VK
+//! codes must fit the `u16` range the backends consume (`vk as u16`
+//! truncates in the SendInput/hotkey paths); negative values are legal
+//! — the engine's `vk <= 0` guard skips registration, failing closed.
+//! Long options also accept the `--name=value` form.
+//! Defaults come from `CompiledExeSettings::default()` (Q+Ctrl abort,
+//! P+Ctrl pause).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -29,17 +34,31 @@ struct Args {
 
 const USAGE: &str = "usage: openrecorder-compile <input.mcr> -o <output.exe> \
      [--runner <path>] [--abortkey <vk|name>] [--abortkeymod <n>] \
-     [--pausekey <vk|name>] [--pausekeymod <n>] [--hideplaybox] [--blockinput]";
+     [--pausekey <vk|name>] [--pausekeymod <n>] [--hideplaybox] [--blockinput]\n\
+     (long options also accept --name=value; VK codes must be within -65535..=65535)";
 
 fn parse_key(value: &str) -> Result<i32> {
-    if let Ok(vk) = value.parse::<i32>() {
-        return Ok(vk);
+    let vk = if let Ok(vk) = value.parse::<i32>() {
+        vk
+    } else {
+        let vk = eng::vk_by_key_name(value);
+        if vk != 0 {
+            vk
+        } else {
+            bail!("unrecognised key `{value}` — pass a VK code or a key name")
+        }
+    };
+    // The original stores whatever `(Keys)` int it is given verbatim in
+    // the compiled-exe trailer, but the runner's backends consume VK
+    // codes as `u16` (`vk as u16` truncates in the SendInput and hotkey
+    // paths) — an out-of-range value would silently wrap onto a
+    // different key. Reject it here instead. Negatives stay legal:
+    // `PlaybackEngine` skips `vk <= 0` registration, so `-1` fails
+    // closed rather than wrapping.
+    if !(-0xFFFF..=0xFFFF).contains(&vk) {
+        bail!("VK code {vk} out of range — expected -65535..=65535");
     }
-    let vk = eng::vk_by_key_name(value);
-    if vk != 0 {
-        return Ok(vk);
-    }
-    bail!("unrecognised key `{value}` — pass a VK code or a key name")
+    Ok(vk)
 }
 
 fn parse_mod(value: &str) -> Result<i32> {
@@ -72,38 +91,77 @@ fn parse_args() -> Result<Args> {
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
     // Option values must not swallow a following flag (`-o --runner x`
-    // used to treat `--runner` as the output path).
-    macro_rules! next_value {
-        ($flag:literal) => {{
-            i += 1;
-            match argv.get(i) {
-                Some(v) if !v.starts_with('-') => v.clone(),
-                _ => bail!("{} requires a value\n{USAGE}", $flag),
+    // used to treat `--runner` as the output path). `inline_val`
+    // carries a `--name=value` tail (split on the FIRST '=' so values
+    // containing '=' survive); the `numeric` arm additionally accepts a
+    // dash-leading next arg that parses as an integer, so
+    // `--abortkey -1` works while `--abortkey --runner` still errors
+    // instead of eating the flag.
+    macro_rules! opt_value {
+        ($inline:expr, $flag:literal) => {{
+            match $inline {
+                Some(v) => v.to_string(),
+                None => {
+                    i += 1;
+                    match argv.get(i) {
+                        Some(v) if !v.starts_with('-') => v.clone(),
+                        _ => bail!("{} requires a value\n{USAGE}", $flag),
+                    }
+                }
+            }
+        }};
+        ($inline:expr, $flag:literal, numeric) => {{
+            match $inline {
+                Some(v) => v.to_string(),
+                None => {
+                    i += 1;
+                    match argv.get(i) {
+                        Some(v) if !v.starts_with('-') || v.parse::<i32>().is_ok() => v.clone(),
+                        _ => bail!("{} requires a value\n{USAGE}", $flag),
+                    }
+                }
             }
         }};
     }
     while i < argv.len() {
         let arg = argv[i].as_str();
-        match arg {
+        // `--name=value` — only long options split on '='; `-o=x` stays
+        // an unknown option.
+        let (name, inline_val) = match arg.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n, Some(v)),
+            _ => (arg, None),
+        };
+        match name {
             "-o" | "--output" => {
-                args.output = Some(PathBuf::from(next_value!("-o")));
+                args.output = Some(PathBuf::from(opt_value!(inline_val, "-o")));
             }
             "--runner" => {
-                args.runner = Some(PathBuf::from(next_value!("--runner")));
+                args.runner = Some(PathBuf::from(opt_value!(inline_val, "--runner")));
             }
             "--abortkey" => {
-                args.settings.abort_play_key = parse_key(&next_value!("--abortkey"))?;
+                args.settings.abort_play_key =
+                    parse_key(&opt_value!(inline_val, "--abortkey", numeric))?;
             }
             "--abortkeymod" => {
-                args.settings.abort_play_key_mod =
-                    eng::HotkeyModifiers(parse_mod(&next_value!("--abortkeymod"))?);
+                args.settings.abort_play_key_mod = eng::HotkeyModifiers(parse_mod(&opt_value!(
+                    inline_val,
+                    "--abortkeymod",
+                    numeric
+                ))?);
             }
             "--pausekey" => {
-                args.settings.pause_play_key = parse_key(&next_value!("--pausekey"))?;
+                args.settings.pause_play_key =
+                    parse_key(&opt_value!(inline_val, "--pausekey", numeric))?;
             }
             "--pausekeymod" => {
-                args.settings.pause_play_key_mod =
-                    eng::HotkeyModifiers(parse_mod(&next_value!("--pausekeymod"))?);
+                args.settings.pause_play_key_mod = eng::HotkeyModifiers(parse_mod(&opt_value!(
+                    inline_val,
+                    "--pausekeymod",
+                    numeric
+                ))?);
+            }
+            "--hideplaybox" | "--blockinput" | "-h" | "--help" if inline_val.is_some() => {
+                bail!("unknown option `{arg}`\n{USAGE}");
             }
             "--hideplaybox" => args.settings.hide_play_wnd = true,
             "--blockinput" => args.settings.block_input_on_playback = true,
@@ -111,7 +169,7 @@ fn parse_args() -> Result<Args> {
                 println!("{USAGE}");
                 std::process::exit(0);
             }
-            _ if arg.starts_with('-') => bail!("unknown option `{arg}`\n{USAGE}"),
+            _ if name.starts_with('-') => bail!("unknown option `{arg}`\n{USAGE}"),
             _ => positional.push(arg.to_string()),
         }
         i += 1;

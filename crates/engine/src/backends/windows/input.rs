@@ -169,8 +169,6 @@ pub fn send_text(text: &str) {
 // ---------------------------------------------------------------------------
 
 const WM_HOTKEY_WAKE: u32 = WM_USER + 1;
-/// Hotkey ids wrap inside the valid RegisterHotKey range 0x0000..=0xBFFF.
-const HOTKEY_ID_WRAP: i32 = pure::HOTKEY_ID_MAX;
 
 enum HotkeyOp {
     Register {
@@ -188,12 +186,125 @@ enum HotkeyOp {
     Shutdown,
 }
 
-/// Port of `WinHotkeyManager`. All `RegisterHotKey`/`UnregisterHotKey` calls
-/// happen on a dedicated STA message-pump thread so `WM_HOTKEY` is delivered
-/// to a queue we own (RegisterHotKey posts to the *calling* thread's queue —
-/// doing it on the pump thread is the only race-free arrangement).
+/// One live hotkey registration. Lives in the shared [`HotkeyTable`]
+/// (not on the pump's stack) so `HotkeyManager::try_register` can
+/// register INLINE when invoked reentrantly from a chord callback —
+/// see the H1 note in `try_register`.
+struct HotkeyEntry {
+    vk: i32,
+    mods: HotkeyModifiers,
+    /// Win32 thread id of the pump that called `RegisterHotKey`. Thread
+    /// hotkeys deliver `WM_HOTKEY` to — and can only be
+    /// `UnregisterHotKey`'d from — the registering thread, so every
+    /// unregister/drain path filters on this.
+    owner: u32,
+    /// The callback is boxed in its own mutex so `WM_HOTKEY` dispatch
+    /// can clone the `Arc` under the table lock and invoke WITHOUT
+    /// holding it: a chord callback may itself call
+    /// `HotkeyManager::try_register` (the H1 reentrant inline path
+    /// takes the same table lock) or `unregister` — holding the table
+    /// lock across the invoke would deadlock the pump.
+    callback: Arc<Mutex<Box<dyn FnMut() + Send>>>,
+}
+
+/// `id -> entry` plus the wrap-around id counter, shared between the
+/// pump thread and `HotkeyManager`. Ids are allocated from ONE counter
+/// so they stay unique even if an orphaned pump and a respawned pump
+/// ever share the `ops` queue (see `ensure_thread`'s timeout path).
+struct HotkeyTable {
+    entries: HashMap<i32, HotkeyEntry>,
+    next_id: i32,
+}
+
+impl HotkeyTable {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_id: 1,
+        }
+    }
+}
+
+/// Shared `RegisterHotKey` path used by BOTH the pump's `Register` op
+/// and `try_register`'s inline pump-thread path. The id comes from the
+/// shared wrap-around counter (consumed even on failure, as before);
+/// `RegisterHotKey` runs on the CALLING thread — Win32 associates the
+/// hotkey with the caller's message queue, and on the pump thread that
+/// is still the pump's own queue, so `WM_HOTKEY` dispatch is unchanged.
+fn register_into_table(
+    table: &mut HotkeyTable,
+    owner: u32,
+    vk: i32,
+    mods: HotkeyModifiers,
+    callback: Box<dyn FnMut() + Send>,
+) -> bool {
+    let id = table.next_id;
+    table.next_id = pure::hotkey_next_id(id);
+    // SAFETY: hwnd NULL = global hotkey; mods is already the MOD_*
+    // bit pattern (HotkeyModifiers bits == MOD_ALT/CONTROL/SHIFT/WIN).
+    let ok = unsafe {
+        RegisterHotKey(
+            None,
+            id,
+            HOT_KEY_MODIFIERS(pure::hotkey_fs_modifiers(mods)),
+            vk as u32,
+        )
+    }
+    .is_ok();
+    if ok {
+        table.entries.insert(
+            id,
+            HotkeyEntry {
+                vk,
+                mods,
+                owner,
+                callback: Arc::new(Mutex::new(callback)),
+            },
+        );
+    }
+    ok
+}
+
+/// Remove + `UnregisterHotKey` every entry OWNED by `owner` (optionally
+/// filtered to one vk/mods chord). Must run on the owning pump thread —
+/// thread hotkeys cannot be unregistered cross-thread, which is also
+/// why `HotkeyManager::unregister*` keeps its `thread_id == 0` early
+/// return: with no reachable pump there is no thread that could perform
+/// the unregister anyway. `UnregisterHotKey` failures are ignored; the
+/// table entry is dropped either way so a stale id can't dispatch a
+/// dead callback.
+fn drain_entries(table: &Mutex<HotkeyTable>, owner: u32, vk_mods: Option<(i32, HotkeyModifiers)>) {
+    let ids: Vec<i32> = {
+        let mut t = table.lock().unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<i32> = t
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                e.owner == owner && vk_mods.map_or(true, |(v, m)| e.vk == v && e.mods == m)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ids {
+            t.entries.remove(id);
+        }
+        ids
+    };
+    for id in ids {
+        // SAFETY: unregistering a hotkey this thread registered.
+        let _ = unsafe { UnregisterHotKey(None, id) };
+    }
+}
+
+/// Port of `WinHotkeyManager`. All `RegisterHotKey`/`UnregisterHotKey`
+/// calls happen on a dedicated STA message-pump thread so `WM_HOTKEY` is
+/// delivered to a queue we own (RegisterHotKey posts to the *calling*
+/// thread's queue — doing it on the pump thread is the only race-free
+/// arrangement). The registration table is shared so `try_register` can
+/// also register inline when called ON the pump thread (H1 reentrancy —
+/// chord callbacks fire synchronously inside `WM_HOTKEY` dispatch).
 pub struct HotkeyManager {
     ops: Arc<Mutex<VecDeque<HotkeyOp>>>,
+    table: Arc<Mutex<HotkeyTable>>,
     thread_id: AtomicU32,
     join: Mutex<Option<JoinHandle<()>>>,
     /// Serializes `ensure_thread` so concurrent registrations can't spawn
@@ -205,6 +316,7 @@ impl HotkeyManager {
     pub fn new() -> Self {
         Self {
             ops: Arc::new(Mutex::new(VecDeque::new())),
+            table: Arc::new(Mutex::new(HotkeyTable::new())),
             thread_id: AtomicU32::new(0),
             join: Mutex::new(None),
             spawn_lock: Mutex::new(()),
@@ -221,11 +333,12 @@ impl HotkeyManager {
         }
         let (ready_tx, ready_rx) = channel::<u32>();
         let ops = Arc::clone(&self.ops);
+        let table = Arc::clone(&self.table);
         let thread_id = Arc::new(AtomicU32::new(0));
         let tid_for_thread = Arc::clone(&thread_id);
         let spawned = std::thread::Builder::new()
             .name("WinHotkey".into())
-            .spawn(move || hotkey_pump(ops, tid_for_thread, ready_tx));
+            .spawn(move || hotkey_pump(ops, table, tid_for_thread, ready_tx));
         let Ok(handle) = spawned else {
             return false;
         };
@@ -276,6 +389,23 @@ impl HotkeyManager {
         if !self.ensure_thread() {
             return false;
         }
+        // H1 reentrancy: `WM_HOTKEY` callbacks run SYNCHRONOUSLY on the
+        // pump thread, and chord callbacks reach back here (playback /
+        // launcher chord → engine.start → register_playback_hotkeys →
+        // host.try_register_hotkey). Posting a Register op and blocking
+        // on its reply would deadlock until the 2 s timeout — and the
+        // still-queued op would then register an OS hotkey the engine
+        // believes failed (untracked: `rearm_playback_chord` stores
+        // None, `unregister_playback_hotkeys` skips it). Called ON the
+        // pump thread, `RegisterHotKey` still targets that same thread's
+        // message queue, so register inline against the shared table
+        // and answer synchronously.
+        // SAFETY: GetCurrentThreadId has no preconditions.
+        let tid = unsafe { GetCurrentThreadId() };
+        if tid == self.thread_id.load(Ordering::Acquire) {
+            let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
+            return register_into_table(&mut t, tid, vk, mods, callback);
+        }
         let (reply_tx, reply_rx) = channel::<bool>();
         self.ops
             .lock()
@@ -295,6 +425,9 @@ impl HotkeyManager {
     }
 
     pub fn unregister(&self, vk: i32, mods: HotkeyModifiers) {
+        // `thread_id == 0` means no reachable pump: ops are only drained
+        // on a `WM_HOTKEY_WAKE` posted to that tid, and thread hotkeys
+        // can't be unregistered cross-thread anyway — see `drain_entries`.
         if self.thread_id.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -306,6 +439,7 @@ impl HotkeyManager {
     }
 
     pub fn unregister_all(&self) {
+        // Same `thread_id == 0` rationale as `unregister`.
         if self.thread_id.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -337,15 +471,16 @@ impl Drop for HotkeyManager {
     }
 }
 
-fn hotkey_pump(ops: Arc<Mutex<VecDeque<HotkeyOp>>>, thread_id: Arc<AtomicU32>, ready: Sender<u32>) {
+fn hotkey_pump(
+    ops: Arc<Mutex<VecDeque<HotkeyOp>>>,
+    table: Arc<Mutex<HotkeyTable>>,
+    thread_id: Arc<AtomicU32>,
+    ready: Sender<u32>,
+) {
     // SAFETY: GetCurrentThreadId has no preconditions.
     let tid = unsafe { GetCurrentThreadId() };
     thread_id.store(tid, Ordering::Release);
     let _ = ready.send(tid);
-
-    // id -> (vk, mods, callback). Owned entirely by this thread.
-    let mut entries: HashMap<i32, (i32, HotkeyModifiers, Box<dyn FnMut() + Send>)> = HashMap::new();
-    let mut next_id: i32 = 1;
 
     // SAFETY: standard message loop; `msg` is a valid out-param.
     unsafe {
@@ -358,12 +493,23 @@ fn hotkey_pump(ops: Arc<Mutex<VecDeque<HotkeyOp>>>, thread_id: Arc<AtomicU32>, r
             match msg.message {
                 WM_HOTKEY => {
                     let id = msg.wParam.0 as i32;
-                    if let Some(entry) = entries.get_mut(&id) {
+                    // Clone the callback Arc under the table lock, drop
+                    // the lock, THEN invoke: the callback may reentrantly
+                    // call `try_register` (inline path takes the same
+                    // lock) or `unregister` — invoking under the lock
+                    // would deadlock the pump.
+                    let cb = table
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entries
+                        .get(&id)
+                        .map(|e| Arc::clone(&e.callback));
+                    if let Some(cb) = cb {
+                        let mut guard = cb.lock().unwrap_or_else(|e| e.into_inner());
                         // C# wraps the invoke in try/catch — a panicking
                         // callback must not kill the pump.
-                        let result =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (entry.2)()));
-                        let _ = result;
+                        let _ =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (**guard)()));
                     }
                 }
                 WM_HOTKEY_WAKE => {
@@ -377,52 +523,24 @@ fn hotkey_pump(ops: Arc<Mutex<VecDeque<HotkeyOp>>>, thread_id: Arc<AtomicU32>, r
                                 callback,
                                 reply,
                             } => {
-                                let id = next_id;
-                                next_id = if next_id >= HOTKEY_ID_WRAP {
-                                    1
-                                } else {
-                                    next_id + 1
+                                let ok = {
+                                    let mut t = table.lock().unwrap_or_else(|e| e.into_inner());
+                                    register_into_table(&mut t, tid, vk, mods, callback)
                                 };
-                                // SAFETY: hwnd NULL = global hotkey; mods is
-                                // already the MOD_* bit pattern (HotkeyModifiers
-                                // bits == MOD_ALT/CONTROL/SHIFT/WIN).
-                                let ok = RegisterHotKey(
-                                    None,
-                                    id,
-                                    HOT_KEY_MODIFIERS(pure::hotkey_fs_modifiers(mods)),
-                                    vk as u32,
-                                )
-                                .is_ok();
                                 let _ = reply.send(ok);
-                                if ok {
-                                    entries.insert(id, (vk, mods, callback));
-                                }
                             }
                             HotkeyOp::Unregister { vk, mods } => {
-                                let ids: Vec<i32> = entries
-                                    .iter()
-                                    .filter(|(_, (v, m, _))| *v == vk && *m == mods)
-                                    .map(|(id, _)| *id)
-                                    .collect();
-                                for id in ids {
-                                    entries.remove(&id);
-                                    // SAFETY: unregistering a hotkey we own.
-                                    let _ = UnregisterHotKey(None, id);
-                                }
+                                drain_entries(&table, tid, Some((vk, mods)));
                             }
                             HotkeyOp::UnregisterAll => {
-                                for (id, _) in entries.drain() {
-                                    // SAFETY: see above.
-                                    let _ = UnregisterHotKey(None, id);
-                                }
+                                drain_entries(&table, tid, None);
                             }
                             HotkeyOp::Shutdown => {
-                                for (id, _) in entries.drain() {
-                                    // SAFETY: see above.
-                                    let _ = UnregisterHotKey(None, id);
-                                }
+                                drain_entries(&table, tid, None);
                                 // Exit the loop; GetMessageW will not be
-                                // called again.
+                                // called again. (The post-loop drain below
+                                // is owner-filtered and idempotent, so the
+                                // early `return` skipping it is fine.)
                                 return;
                             }
                         }
@@ -435,6 +553,12 @@ fn hotkey_pump(ops: Arc<Mutex<VecDeque<HotkeyOp>>>, thread_id: Arc<AtomicU32>, r
             }
         }
     }
+    // L3: ANY exit that bypassed the `Shutdown` op — e.g. the
+    // `ensure_thread` spawn-timeout path posting WM_QUIT to an orphaned
+    // pump — must still release this thread's OS hotkeys. Entries are
+    // owner-tagged, so a second pump sharing `table`/`ops` keeps its
+    // own registrations.
+    drain_entries(&table, tid, None);
 }
 
 // ---------------------------------------------------------------------------
