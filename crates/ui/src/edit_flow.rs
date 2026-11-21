@@ -1316,8 +1316,10 @@ impl AppState {
     pub fn insert_command(&mut self, action_id: &str) -> MenuOutcome {
         // C# `ShowDialog` is modal — no collection mutation (including
         // the import picker) may start while an edit/insert dialog is
-        // pending; the Slint dialogs are modeless so guard here.
-        if self.pending_dialog_blocks() {
+        // pending; the Slint dialogs are modeless so guard here. Also
+        // blocked during record/play transport — the palette rail is
+        // part of the hidden main window (C# owner disabled).
+        if self.pending_dialog_blocks() || self.transport_live {
             return MenuOutcome::Unhandled;
         }
         if action_id == "ImportMacro" {
@@ -1512,7 +1514,7 @@ impl AppState {
     /// is dropped through the real Cancel path (an Insert's phantom row
     /// is removed exactly like a dialog cancel) before the guard reads,
     /// so the triggering action proceeds normally.
-    fn pending_dialog_blocks(&mut self) -> bool {
+    pub fn pending_dialog_blocks(&mut self) -> bool {
         if self.pending_heal_enabled
             && self.pending_dialog.is_some()
             && !self.pending_dialog_presented
@@ -1746,9 +1748,10 @@ impl AppState {
     /// removes the rows descending, marks dirty, clears the list view.
     pub fn delete_selected(&mut self, skip_undo: bool) {
         // Reachable via the Delete key (`command-delete-request`), which
-        // bypasses menu dispatch — same owner-disabled guard as
-        // `menu_action` (C# `ShowDialog`).
-        if self.pending_dialog_blocks() {
+        // bypasses menu dispatch — same owner-disabled guards as
+        // `menu_action` (C# `ShowDialog` + hidden owner during
+        // record/play transport).
+        if self.pending_dialog_blocks() || self.transport_live {
             return;
         }
         if self.selection.is_empty() {
@@ -1779,6 +1782,13 @@ impl AppState {
     /// its neighbour. NOT undoable and does NOT set `_dirty` in the C#.
     /// Non-continuous selections get the error message.
     pub fn move_selected(&mut self, delta: i32) -> MenuOutcome {
+        // Menu dispatch already guards, but the guard is cheap and
+        // keeps the C# ShowDialog-modal invariant for any future
+        // non-menu caller. `transport_live` likewise — the owner is
+        // hidden for the whole record/play transport in C#.
+        if self.pending_dialog_blocks() || self.transport_live {
+            return MenuOutcome::Unhandled;
+        }
         if self.selection.is_empty() {
             return MenuOutcome::Handled;
         }
@@ -1814,6 +1824,12 @@ impl AppState {
             i.map(|v| {
                 if (first..=last).contains(&v) {
                     (v as i64 + delta as i64).max(0) as usize
+                } else if v == boundary {
+                    // The swapped neighbour also moves — C#'s
+                    // `FocusedItem` is an item reference that follows it
+                    // to `insert_at`; an index left stale would point at
+                    // a different row.
+                    insert_at
                 } else {
                     v
                 }
@@ -1839,9 +1855,10 @@ impl AppState {
     /// - Does NOT set `_dirty` and is NOT undoable (the C# bypasses both).
     /// - Afterwards the moved rows stay selected, first one focused.
     pub fn reorder_drag(&mut self, row: i32, after: bool) {
-        // Drag-drop bypasses menu dispatch — same owner-disabled guard
-        // as `menu_action` (C# `ShowDialog`).
-        if self.pending_dialog_blocks() {
+        // Drag-drop bypasses menu dispatch — same owner-disabled guards
+        // as `menu_action` (C# `ShowDialog` + hidden owner during
+        // record/play transport).
+        if self.pending_dialog_blocks() || self.transport_live {
             return;
         }
         if self.selection.is_empty() {
@@ -1955,6 +1972,9 @@ impl AppState {
     /// replaces a multi-selection first, and logs `AddCommands` even for
     /// an empty parse like the C#.
     pub fn paste(&mut self) -> MenuOutcome {
+        if self.pending_dialog_blocks() || self.transport_live {
+            return MenuOutcome::Unhandled;
+        }
         // C# `Clipboard.GetText()` — null/empty aborts before parsing.
         // With an OS clipboard host the internal buffer is bypassed
         // entirely (command text copied from any app pastes too).
@@ -2629,6 +2649,10 @@ impl AppState {
         if mode == RecordMergeMode::Replace && !self.collection.is_empty() {
             self.collection.clear();
             self.dirty = true;
+            // C# `Items.Clear()` wipes ListView selection/focus too —
+            // without this a failed record start leaves stale indices
+            // that a later `delete_selected` would phantom-delete.
+            self.clear_list_view_state();
         }
         // Recording does NOT clear `pending_dialog`: insert/edit
         // dialogs do not suspend the global hotkeys in the C#, so the
@@ -2859,9 +2883,16 @@ impl AppState {
         if self.pending_dialog_blocks() {
             return MenuOutcome::Unhandled;
         }
-        if self.transport_live && matches!(action, "edit.undo" | "edit.redo") {
-            // C# has no undo path while the owner is hidden for
-            // recording/playback — keep the programmatic dispatch honest.
+        if self.transport_live {
+            // C# `Replay()`/`Record()` Hide()+disable the owner for the
+            // WHOLE transport, so no menu/context-menu action is
+            // reachable — not just undo/redo. The Slint window hides a
+            // tick later (`main_window_visible` consumed on the shell
+            // tick), leaving a sub-tick window where the list is still
+            // clickable; block every action here, and the non-dispatch
+            // mutators (`delete_selected`, `reorder_drag`,
+            // `insert_command`, `paste`, `move_selected`) guard
+            // themselves.
             return MenuOutcome::Unhandled;
         }
         // `file.open-recent:<path>` carries its payload in the id.

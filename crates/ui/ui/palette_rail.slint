@@ -186,7 +186,12 @@ export component PaletteRail inherits Rectangle {
                         height: 100%;
                         clicked => {
                             if (entry.kind == 2) {
+                                // The rail popup and the "»" overflow
+                                // popup are mutually exclusive
+                                // (WinForms: one ToolStripDropDown at a
+                                // time) — opening one closes the other.
                                 root.open-index = i;
+                                root.overflow-open = false;
                                 // +5px: col is inset 5px below the rail
                                 // top, so the row's rail-local y includes it.
                                 root.open-y = palette-row.y + 5px;
@@ -227,6 +232,9 @@ export component PaletteRail inherits Rectangle {
                 width: parent.width - 8px;
                 height: 100%;
                 clicked => {
+                    // Mutually exclusive with the rail entry popup —
+                    // toggling "»" closes any open PalettePopup.
+                    root.open-index = -1;
                     root.overflow-open = !root.overflow-open;
                     root.popup-state-changed();
                 }
@@ -255,6 +263,9 @@ export component PaletteRail inherits Rectangle {
         height: 100%;
         clicked => {
             root.open-index = -1;
+            // The two rail popups are mutually exclusive — dismissing
+            // one must not leave the other open.
+            root.overflow-open = false;
             root.popup-state-changed();
         }
     }
@@ -263,6 +274,7 @@ export component PaletteRail inherits Rectangle {
         height: 100%;
         clicked => {
             root.overflow-open = false;
+            root.open-index = -1;
             root.popup-state-changed();
         }
     }
@@ -331,9 +343,11 @@ export component PalettePopup inherits Rectangle {
             }
 
             if child.kind != 1 : menu-btn := Rectangle {
-                // Hover OR keyboard highlight renders the WinForms
-                // selected-item look (#316ac5 + white text).
-                property <bool> lit: menu-touch.has-hover || i == root.highlight;
+                // WinForms selected-item look (#316ac5 + white text).
+                // Hover writes `highlight` on enter, so `has-hover` is
+                // not an OR term — it would keep the hovered row lit
+                // after the selection moved elsewhere (two lit rows).
+                property <bool> lit: i == root.highlight;
                 background: lit ? #316ac5 : transparent;
 
                 // Dropdowns cloned from the menu items keep the
@@ -433,9 +447,11 @@ export component PaletteOverflowPopup inherits Rectangle {
             }
 
             if e.kind != 1 : menu-btn := Rectangle {
-                // Hover OR keyboard highlight renders the WinForms
-                // selected-item look (#316ac5 + white text).
-                property <bool> lit: ov-touch.has-hover || i == root.highlight;
+                // WinForms selected-item look (#316ac5 + white text).
+                // Hover writes `highlight` on enter, so `has-hover` is
+                // not an OR term — it would keep the hovered row lit
+                // after the selection moved elsewhere (two lit rows).
+                property <bool> lit: i == root.highlight;
                 background: lit ? #316ac5 : transparent;
 
                 Text {

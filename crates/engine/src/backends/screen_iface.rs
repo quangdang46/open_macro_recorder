@@ -201,7 +201,8 @@ mod tests {
             clamp_rect_to_screen(Rect::new(1000, 0, 1100, 50), screen),
             None
         );
-        // Rect inverted after clamping -> None.
+        // Rect straddling the screen's left edge clamps to the origin
+        // rather than being rejected.
         assert_eq!(
             clamp_rect_to_screen(Rect::new(-2000, 0, -1900, 10), screen),
             Some(Rect::new(-1920, 0, -1900, 10))

@@ -1,5 +1,4 @@
 use std::any::Any;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
@@ -232,13 +231,16 @@ pub trait PlatformHost: Send + Sync {
     /// 1=shutdown 2=reboot 0=logout (original ShutdownSystem codes).
     fn shutdown_system(&self, _code: i32) {}
     fn lock_workstation(&self) {}
-    /// Millisecond tick count; only deltas are meaningful. Defaults to unix
-    /// epoch millis so `Environment.TickCount`-style deltas still work.
+    /// Millisecond tick count; only deltas are meaningful. Defaults to a
+    /// monotonic `Instant` clock — epoch millis can step backward on an
+    /// NTP correction, which would corrupt recorded DELAYs on hosts that
+    /// use this default (HeadlessHost/Linux, tests).
     fn tick_count(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0)
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as i64
     }
     /// winmm timeBeginPeriod/timeEndPeriod — raises timer resolution during
     /// playback. No-op on non-Windows.

@@ -300,6 +300,13 @@ pub struct Recorder {
     /// First keyup after start/resume is dropped (see module docs).
     just_resumed: bool,
     last_event_ms: i64,
+    /// Floor for event timestamps: hook procs stamp `GetTickCount64`
+    /// at event time, which can precede the `input_source_ready`
+    /// re-stamp (the proc ran before the tap reported ready). Without
+    /// a floor, such an event rewinds `last_event_ms` and the NEXT
+    /// event's DELAY absorbs the whole pre-ready gap. `i64::MIN`
+    /// until the first ready stamp.
+    ready_floor_ms: i64,
     commands_changed: Option<Box<dyn FnMut() + Send>>,
     /// Hook-time mirror of [`Recorder::accepts_events`] — `true` iff
     /// `recording && !paused`, re-synced by every flag mutation below.
@@ -328,6 +335,7 @@ impl Recorder {
             paused: false,
             just_resumed: false,
             last_event_ms: 0,
+            ready_floor_ms: i64::MIN,
             commands_changed: None,
             accepting: Arc::new(AtomicBool::new(false)),
         }
@@ -371,7 +379,9 @@ impl Recorder {
     /// Always advances the clock; never fires `CommandsChanged`, exactly
     /// like the C#.
     fn add_delay(&mut self, host: &dyn PlatformHost, event_ms: Option<i64>) {
-        let now = event_ms.unwrap_or_else(|| host.tick_count());
+        let now = event_ms
+            .unwrap_or_else(|| host.tick_count())
+            .max(self.ready_floor_ms);
         let delta = now - self.last_event_ms;
         self.last_event_ms = now;
         if delta > 1 {
@@ -721,6 +731,7 @@ impl Recorder {
     pub fn input_source_ready(&mut self, host: &dyn PlatformHost) {
         if self.recording {
             self.last_event_ms = host.tick_count();
+            self.ready_floor_ms = self.last_event_ms;
         }
     }
 }
@@ -746,6 +757,7 @@ impl InputRecorder for Recorder {
     /// accumulate stale commands.
     fn start(&mut self, host: &dyn PlatformHost) -> bool {
         self.last_event_ms = host.tick_count();
+        self.ready_floor_ms = i64::MIN;
         self.mouse.clear();
         self.paused = false;
         self.just_resumed = false;

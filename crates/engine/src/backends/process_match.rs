@@ -35,12 +35,11 @@ pub(crate) fn process_name_matches(
     treat_as_regex: bool,
 ) -> bool {
     let stripped = strip_exe_suffix(process_name);
-    // `Process.GetProcessesByName("")` throws ArgumentException before any
-    // matching runs — reachable via `""` or a bare `".exe"` query. Same
-    // fatal path as the bad-regex panic below.
-    if stripped.is_empty() {
-        panic!("Process name cannot be empty.");
-    }
+    // .NET Framework `GetProcessesByName("")` does NOT throw — it
+    // returns an empty array, so `FindProcessByName` falls through to
+    // the full `GetProcesses()` scan where the empty regex / empty
+    // `Ext.Like` pattern matches EVERY process name -> true. `""` and
+    // a bare `".exe"` therefore report the process as existing.
     if names.iter().any(|n| n.eq_ignore_ascii_case(stripped)) {
         return true;
     }
@@ -59,11 +58,12 @@ pub(crate) fn process_name_matches(
 }
 
 /// `btnTest_Click`-facing variant of [`process_name_matches`]: `None`
-/// where the C# `FindProcessByName` throws — an empty stripped name
-/// (`Process.GetProcessesByName("")` ArgumentException) or an invalid
-/// regex pattern (`new Regex` ArgumentException, reached only after
-/// the exact-match pass fails, like the original ordering). The edit
-/// dialog maps `None` to "Error. Could not test the IF command." —
+/// where the C# `FindProcessByName` throws — an invalid regex pattern
+/// (`new Regex` ArgumentException, reached only after the exact-match
+/// pass fails, like the original ordering). An empty stripped name is
+/// NOT an error: `GetProcessesByName("")` returns an empty array and
+/// the full-scan fallback matches every process. The edit dialog maps
+/// `None` to "Error. Could not test the IF command." —
 /// `BaseEditIfForm.btnTest_Click`'s catch-all.
 pub(crate) fn process_name_matches_checked(
     names: &[String],
@@ -71,9 +71,6 @@ pub(crate) fn process_name_matches_checked(
     treat_as_regex: bool,
 ) -> Option<bool> {
     let stripped = strip_exe_suffix(process_name);
-    if stripped.is_empty() {
-        return None;
-    }
     if names.iter().any(|n| n.eq_ignore_ascii_case(stripped)) {
         return Some(true);
     }
@@ -142,25 +139,29 @@ mod tests {
     }
 
     #[test]
-    fn empty_name_panics_like_getprocessesbyname() {
-        // `Process.GetProcessesByName("")` throws ArgumentException —
-        // reachable via an empty query or a bare ".exe".
-        assert!(std::panic::catch_unwind(|| {
-            process_name_matches(&names(), "", false);
-        })
-        .is_err());
-        assert!(std::panic::catch_unwind(|| {
-            process_name_matches(&names(), ".EXE", true);
-        })
-        .is_err());
+    fn empty_name_matches_everything_like_dotnet_framework() {
+        // .NET Framework `GetProcessesByName("")` returns an empty
+        // array (no ArgumentException), so the full-scan fallback's
+        // empty regex / empty Like pattern matches every process.
+        assert!(process_name_matches(&names(), "", false));
+        assert!(process_name_matches(&names(), ".EXE", true));
+        assert!(process_name_matches(&names(), "", true));
+        // An empty process list still reports false — C#'s
+        // `GetProcesses()` scan finds nothing to match.
+        assert!(!process_name_matches(&[], "", false));
     }
 
     #[test]
-    fn checked_empty_name_returns_none_not_panic() {
-        // `btnTest_Click`'s catch-all: `GetProcessesByName("")` and a bare
-        // ".exe" both surface as None -> "Error. Could not test...".
-        assert_eq!(process_name_matches_checked(&names(), "", false), None);
-        assert_eq!(process_name_matches_checked(&names(), ".EXE", true), None);
+    fn checked_empty_name_returns_some_true() {
+        // `btnTest_Click` sees the same match-all result, not an error.
+        assert_eq!(
+            process_name_matches_checked(&names(), "", false),
+            Some(true)
+        );
+        assert_eq!(
+            process_name_matches_checked(&names(), ".EXE", true),
+            Some(true)
+        );
     }
 
     #[test]

@@ -175,8 +175,13 @@ export component MenuLeafPanel inherits Rectangle {
                 height: 100%;
                 // Keyboard highlight is identical to hover (WinForms
                 // ToolStripMenuItem highlight); disabled rows never lit.
+                // Hover already writes `key-sel` on enter (WinForms
+                // select-on-mouse-enter), so `has-hover` must NOT be an
+                // OR term — it would keep the hovered row lit after
+                // keyboard nav moved the selection elsewhere (two lit
+                // rows; WinForms ToolStripDropDown has one Selected).
                 property <bool> lit: item.enabled
-                    && (ta.has-hover || root.key-sel == i);
+                    && root.key-sel == i;
                 background: lit ? #316ac5 : transparent;
 
                 // 24x24 icon slot (ImageScalingSize); _none.png renders
@@ -318,8 +323,13 @@ export component MenuMidPanel inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 property <bool> has-popup: item.children.length > 0;
+                // Single-selection rule: hover writes `key-sel` on
+                // enter, so `has-hover` is not an OR term (see
+                // MenuLeafPanel). The open-sub term keeps the submenu
+                // owner lit while its popup is open (WinForms pressed
+                // state) even after the pointer moves into the popup.
                 property <bool> lit: item.enabled
-                    && (ta.has-hover || (has-popup && root.open-sub == i)
+                    && ((has-popup && root.open-sub == i)
                         || root.key-sel == i);
                 background: lit ? #316ac5 : transparent;
 
@@ -471,7 +481,9 @@ export component MenuRecentPanel inherits Rectangle {
             r := Rectangle {
                 width: 100%;
                 height: 100%;
-                property <bool> lit: ta.has-hover || root.key-sel == i;
+                // Single-selection rule: hover writes `key-sel` on
+                // enter — no `has-hover` OR term (see MenuLeafPanel).
+                property <bool> lit: root.key-sel == i;
                 background: lit ? #316ac5 : transparent;
 
                 Text {
@@ -527,8 +539,9 @@ export component MenuRecentPanel inherits Rectangle {
             r2 := Rectangle {
                 width: 100%;
                 height: 100%;
-                property <bool> lit: ta2.has-hover
-                    || root.key-sel == root.files.length + 1;
+                // Single-selection rule: hover writes `key-sel` on
+                // enter — no `has-hover` OR term (see MenuLeafPanel).
+                property <bool> lit: root.key-sel == root.files.length + 1;
                 background: lit ? #316ac5 : transparent;
 
                 Text {
@@ -638,8 +651,12 @@ export component MenuDropPanel inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 property <bool> has-popup: item.children.length > 0 || item.recent;
+                // Single-selection rule: hover writes `key-sel` on
+                // enter, so `has-hover` is not an OR term (see
+                // MenuLeafPanel). The open-sub term keeps the submenu/
+                // Recent owner lit while its popup is open.
                 property <bool> lit: item.enabled
-                    && (ta.has-hover || (has-popup && root.open-sub == i)
+                    && ((has-popup && root.open-sub == i)
                         || root.key-sel == i);
                 background: lit ? #316ac5 : transparent;
 
@@ -805,7 +822,11 @@ export component MenuStrip inherits Rectangle {
     // mode active, `sel-top` the highlighted title (-1 = none). Owned by
     // MainWindow's `menu_nav` state machine.
     in property <bool> menu-kb: false;
-    in property <int> sel-top: -1;
+    // `in-out`: title hover writes the highlighted title while menu
+    // mode is active (WinForms ToolStripMenuItem selects on
+    // mouse-enter), so Enter/Down opens the dropdown under the
+    // pointer, not a stale keyboard selection.
+    in-out property <int> sel-top: -1;
 
     // Fired whenever `open-index` changes through THIS strip (title
     // click or hover-switch) so MainWindow can reset the keyboard
@@ -899,12 +920,24 @@ export component MenuStrip inherits Rectangle {
                     }
                 }
                 // WinForms: with a menu open, hovering another title
-                // switches the dropdown to it.
+                // switches the dropdown to it. In keyboard menu mode
+                // (`menu-kb`, no dropdown open) hover also moves the
+                // title highlight — WinForms selects the item under
+                // the pointer — so Enter/Down act on the hovered title
+                // instead of a stale `sel-top`. With a dropdown open
+                // `index-changed` resets `sel-top` anyway (the open
+                // title is lit via `open-index`), so only the
+                // menu-bar level needs the write.
                 changed has-hover => {
-                    if (ta.has-hover && root.open-index >= 0) {
-                        root.open-index = i;
-                        root.open-x = btn.x;
-                        root.index-changed(i);
+                    if (ta.has-hover) {
+                        if (root.menu-kb && root.open-index < 0) {
+                            root.sel-top = i;
+                        }
+                        if (root.open-index >= 0) {
+                            root.open-index = i;
+                            root.open-x = btn.x;
+                            root.index-changed(i);
+                        }
                     }
                 }
             }

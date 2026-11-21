@@ -25,6 +25,7 @@ use anyhow::{bail, Context, Result};
 use openrecorder_app as app;
 use openrecorder_engine as eng;
 
+#[derive(Debug)]
 struct Args {
     input: PathBuf,
     output: Option<PathBuf>,
@@ -38,10 +39,13 @@ const USAGE: &str = "usage: openrecorder-compile <input.mcr> -o <output.exe> \
      (long options also accept --name=value; VK codes must be within -65535..=65535)";
 
 fn parse_key(value: &str) -> Result<i32> {
-    let vk = if let Ok(vk) = value.parse::<i32>() {
+    // `.NET int.TryParse` accepts surrounding whitespace — trim so
+    // `--abortkey " 81 "` behaves like the original.
+    let trimmed = value.trim();
+    let vk = if let Ok(vk) = trimmed.parse::<i32>() {
         vk
     } else {
-        let vk = eng::vk_by_key_name(value);
+        let vk = eng::vk_by_key_name(trimmed);
         if vk != 0 {
             vk
         } else {
@@ -71,8 +75,16 @@ fn parse_mod(value: &str) -> Result<i32> {
     Ok(v)
 }
 
-fn parse_args() -> Result<Args> {
-    let mut args = Args {
+/// `parse_args_from` outcome: either a `--help` request (print `USAGE`,
+/// exit 0) or fully-parsed arguments.
+#[derive(Debug)]
+enum Parsed {
+    Help,
+    Args(Args),
+}
+
+fn parse_args() -> Result<Parsed> {
+    let args = Args {
         input: PathBuf::new(),
         output: None,
         runner: None,
@@ -83,10 +95,14 @@ fn parse_args() -> Result<Args> {
         settings: eng::CompiledExeSettings::from(&eng::load_settings()),
     };
     let argv: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
+    parse_args_from(&argv, args)
+}
+
+fn parse_args_from(argv: &[String], mut args: Args) -> Result<Parsed> {
     // `--` ends option scanning (dash-leading input paths).
     let (argv, tail_positional) = match argv.iter().position(|a| a == "--") {
         Some(i) => (argv[..i].to_vec(), argv[i + 1..].to_vec()),
-        None => (argv, Vec::new()),
+        None => (argv.to_vec(), Vec::new()),
     };
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0;
@@ -96,10 +112,12 @@ fn parse_args() -> Result<Args> {
     // containing '=' survive); the `numeric` arm additionally accepts a
     // dash-leading next arg that parses as an integer, so
     // `--abortkey -1` works while `--abortkey --runner` still errors
-    // instead of eating the flag.
+    // instead of eating the flag. Empty values are rejected for every
+    // value-taking option — `--output=`/`-o ""` would otherwise compile
+    // to a hidden `.exe` in the cwd.
     macro_rules! opt_value {
-        ($inline:expr, $flag:literal) => {{
-            match $inline {
+        ($inline:expr, $flag:expr) => {{
+            let v = match $inline {
                 Some(v) => v.to_string(),
                 None => {
                     i += 1;
@@ -108,10 +126,14 @@ fn parse_args() -> Result<Args> {
                         _ => bail!("{} requires a value\n{USAGE}", $flag),
                     }
                 }
+            };
+            if v.is_empty() {
+                bail!("{} requires a non-empty value\n{USAGE}", $flag);
             }
+            v
         }};
-        ($inline:expr, $flag:literal, numeric) => {{
-            match $inline {
+        ($inline:expr, $flag:expr, numeric) => {{
+            let v = match $inline {
                 Some(v) => v.to_string(),
                 None => {
                     i += 1;
@@ -120,7 +142,11 @@ fn parse_args() -> Result<Args> {
                         _ => bail!("{} requires a value\n{USAGE}", $flag),
                     }
                 }
+            };
+            if v.is_empty() {
+                bail!("{} requires a non-empty value\n{USAGE}", $flag);
             }
+            v
         }};
     }
     while i < argv.len() {
@@ -133,42 +159,31 @@ fn parse_args() -> Result<Args> {
         };
         match name {
             "-o" | "--output" => {
-                args.output = Some(PathBuf::from(opt_value!(inline_val, "-o")));
+                args.output = Some(PathBuf::from(opt_value!(inline_val, name)));
             }
             "--runner" => {
-                args.runner = Some(PathBuf::from(opt_value!(inline_val, "--runner")));
+                args.runner = Some(PathBuf::from(opt_value!(inline_val, name)));
             }
             "--abortkey" => {
-                args.settings.abort_play_key =
-                    parse_key(&opt_value!(inline_val, "--abortkey", numeric))?;
+                args.settings.abort_play_key = parse_key(&opt_value!(inline_val, name, numeric))?;
             }
             "--abortkeymod" => {
-                args.settings.abort_play_key_mod = eng::HotkeyModifiers(parse_mod(&opt_value!(
-                    inline_val,
-                    "--abortkeymod",
-                    numeric
-                ))?);
+                args.settings.abort_play_key_mod =
+                    eng::HotkeyModifiers(parse_mod(&opt_value!(inline_val, name, numeric))?);
             }
             "--pausekey" => {
-                args.settings.pause_play_key =
-                    parse_key(&opt_value!(inline_val, "--pausekey", numeric))?;
+                args.settings.pause_play_key = parse_key(&opt_value!(inline_val, name, numeric))?;
             }
             "--pausekeymod" => {
-                args.settings.pause_play_key_mod = eng::HotkeyModifiers(parse_mod(&opt_value!(
-                    inline_val,
-                    "--pausekeymod",
-                    numeric
-                ))?);
+                args.settings.pause_play_key_mod =
+                    eng::HotkeyModifiers(parse_mod(&opt_value!(inline_val, name, numeric))?);
             }
             "--hideplaybox" | "--blockinput" | "-h" | "--help" if inline_val.is_some() => {
                 bail!("unknown option `{arg}`\n{USAGE}");
             }
             "--hideplaybox" => args.settings.hide_play_wnd = true,
             "--blockinput" => args.settings.block_input_on_playback = true,
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                std::process::exit(0);
-            }
+            "-h" | "--help" => return Ok(Parsed::Help),
             _ if name.starts_with('-') => bail!("unknown option `{arg}`\n{USAGE}"),
             _ => positional.push(arg.to_string()),
         }
@@ -184,11 +199,17 @@ fn parse_args() -> Result<Args> {
         .clone()
         .context(format!("missing -o <output.exe>\n{USAGE}"))?;
     args.output = Some(output);
-    Ok(args)
+    Ok(Parsed::Args(args))
 }
 
 fn run() -> Result<()> {
-    let args = parse_args()?;
+    let args = match parse_args()? {
+        Parsed::Help => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Parsed::Args(a) => a,
+    };
     let input = args.input;
     let requested = args.output.clone().expect("checked in parse_args");
     // `saveFileDialog1.DefaultExt = "exe"` — the UI path appends `.exe`
@@ -256,5 +277,93 @@ fn main() -> ExitCode {
             eprintln!("openrecorder-compile: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn fresh_args() -> Args {
+        Args {
+            input: PathBuf::new(),
+            output: None,
+            runner: None,
+            settings: eng::CompiledExeSettings::default(),
+        }
+    }
+
+    fn parse(parts: &[&str]) -> Result<Parsed> {
+        parse_args_from(&argv(parts), fresh_args())
+    }
+
+    fn args_of(parsed: Parsed) -> Args {
+        match parsed {
+            Parsed::Args(a) => a,
+            Parsed::Help => panic!("expected Args, got Help"),
+        }
+    }
+
+    #[test]
+    fn long_option_inline_value() {
+        let a = args_of(parse(&["in.mcr", "--output=out.exe", "--abortkey=-1"]).unwrap());
+        assert_eq!(a.input, PathBuf::from("in.mcr"));
+        assert_eq!(a.output, Some(PathBuf::from("out.exe")));
+        assert_eq!(a.settings.abort_play_key, -1);
+    }
+
+    #[test]
+    fn short_output_rejects_inline_value() {
+        let err = parse(&["in.mcr", "-o=x"]).unwrap_err();
+        assert!(format!("{err:#}").contains("unknown option"), "{err:#}");
+    }
+
+    #[test]
+    fn empty_inline_output_rejected() {
+        let err = parse(&["in.mcr", "--output="]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--output requires a non-empty value"),
+            "{err:#}"
+        );
+        // `-o ""` via the next-arg path is rejected too.
+        let err = parse(&["in.mcr", "-o", ""]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("-o requires a non-empty value"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn flag_value_rejected_for_bool_option() {
+        let err = parse(&["in.mcr", "-o", "out.exe", "--hideplaybox=1"]).unwrap_err();
+        assert!(format!("{err:#}").contains("unknown option"), "{err:#}");
+    }
+
+    #[test]
+    fn numeric_opt_does_not_swallow_next_flag() {
+        let err = parse(&["in.mcr", "-o", "out.exe", "--abortkey", "--runner", "r"]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--abortkey requires a value"),
+            "{err:#}"
+        );
+        // But a dash-leading integer next arg is still accepted.
+        let a = args_of(parse(&["in.mcr", "-o", "out.exe", "--abortkey", "-1"]).unwrap());
+        assert_eq!(a.settings.abort_play_key, -1);
+    }
+
+    #[test]
+    fn help_returns_parsed_help() {
+        assert!(matches!(parse(&["--help"]), Ok(Parsed::Help)));
+        assert!(matches!(parse(&["-h"]), Ok(Parsed::Help)));
+    }
+
+    #[test]
+    fn key_value_whitespace_trimmed() {
+        let a = args_of(parse(&["in.mcr", "-o", "out.exe", "--abortkey", " 81 "]).unwrap());
+        assert_eq!(a.settings.abort_play_key, 81);
     }
 }

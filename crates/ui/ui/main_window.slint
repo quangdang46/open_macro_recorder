@@ -1001,7 +1001,9 @@ export component MainWindow inherits Window {
                 open-index <=> root.menu-open-index;
                 open-x <=> root.menu-open-x;
                 menu-kb: root.menu-kb;
-                sel-top: root.menu-sel-top;
+                // `in-out` on MenuStrip.sel-top: title hover writes the
+                // highlighted title while menu mode is active.
+                sel-top <=> root.menu-sel-top;
                 // Mouse-driven open/close/switch resets the keyboard
                 // selection state (Rust `menu_nav` owns it otherwise).
                 index-changed(i) => {
@@ -1116,6 +1118,7 @@ export component MainWindow inherits Window {
                             // (WinForms mouse-opened dropdowns start
                             // unhighlighted).
                             root.caret-hl = -1;
+                            root.reset-menu-mode();
                         }
                     }
                 }
@@ -1202,6 +1205,7 @@ export component MainWindow inherits Window {
                             root.open-menu = root.open-menu == 1 ? -1 : 1;
                             // Mouse open/close: no keyboard selection.
                             root.caret-hl = -1;
+                            root.reset-menu-mode();
                         }
                     }
                 }
@@ -1278,7 +1282,18 @@ export component MainWindow inherits Window {
                     popup-state-changed() => {
                         root.palette-hl = -1;
                         root.overflow-hl = -1;
-                        root.palette-popup-from-overflow = false;
+                        // Keep the overflow-parent flag while a
+                        // PalettePopup is still open — it describes
+                        // THAT popup's parent, and popup_nav's
+                        // Left/Esc `restore_overflow` path needs it.
+                        // Only clear it once no PalettePopup is open
+                        // (a rail-clicked popup has no parent).
+                        if (root.palette-open-index < 0) {
+                            root.palette-popup-from-overflow = false;
+                        }
+                        // Rail popup open/close is a pointer interaction —
+                        // it ends MenuStrip keyboard mode too.
+                        root.reset-menu-mode();
                     }
                 }
 
@@ -1417,10 +1432,14 @@ export component MainWindow inherits Window {
             y: 56px + (root.standard-toolbar-visible ? 34px : 0px);
             items: root.caret-rec-items;
             highlight <=> root.caret-hl;
-            item-activated(a) => { root.toolbar-menu-action(a); }
+            item-activated(a) => {
+                root.reset-menu-mode();
+                root.toolbar-menu-action(a);
+            }
             dismissed => {
                 root.open-menu = -1;
                 root.caret-hl = -1;
+                root.reset-menu-mode();
             }
         }
         if root.open-menu == 1 : DropDownMenu {
@@ -1429,10 +1448,14 @@ export component MainWindow inherits Window {
             y: 56px + (root.standard-toolbar-visible ? 34px : 0px);
             items: root.caret-play-items;
             highlight <=> root.caret-hl;
-            item-activated(a) => { root.toolbar-menu-action(a); }
+            item-activated(a) => {
+                root.reset-menu-mode();
+                root.toolbar-menu-action(a);
+            }
             dismissed => {
                 root.open-menu = -1;
                 root.caret-hl = -1;
+                root.reset-menu-mode();
             }
         }
 
@@ -1474,13 +1497,17 @@ export component MainWindow inherits Window {
                 root.palette-open-index = -1;
                 root.palette-hl = -1;
                 root.palette-popup-from-overflow = false;
+                root.reset-menu-mode();
             }
         }
 
         // Outside press dismisses the overflow dropdown — declared BEFORE
         // the popup so the popup's items still receive input (later
-        // elements paint on top).
-        if root.palette-overflow-open : TouchArea {
+        // elements paint on top). Gated on `palette.overflow-shown` too:
+        // a window grow can remove the "»" button (need-overflow false)
+        // while the flag is still set — without this the catcher would
+        // eat clicks with no visible popup to dismiss.
+        if root.palette-overflow-open && palette.overflow-shown : TouchArea {
             width: 100%;
             height: 100%;
             clicked => {
@@ -1503,8 +1530,10 @@ export component MainWindow inherits Window {
         // Insert-rail "»" overflow dropdown — same body-level hoist as
         // PalettePopup so it paints above the CommandList. `entries`/size
         // are the Rust-filtered hidden set; `rail-y` anchors at the "»"
-        // button's rail-local y (`palette.overflow-y`).
-        if root.palette-overflow-open : PaletteOverflowPopup {
+        // button's rail-local y (`palette.overflow-y`). The
+        // `palette.overflow-shown` conjunct hides a stale popup when a
+        // resize removes the overflow button entirely.
+        if root.palette-overflow-open && palette.overflow-shown : PaletteOverflowPopup {
             entries: root.palette-overflow-entries;
             popup-height: root.palette-overflow-height;
             popup-width: root.palette-overflow-width;
@@ -1529,10 +1558,12 @@ export component MainWindow inherits Window {
                 root.palette-hl = -1;
                 root.overflow-hl = -1;
                 root.palette-popup-from-overflow = true;
+                root.reset-menu-mode();
             }
             dismiss => {
                 root.palette-overflow-open = false;
                 root.overflow-hl = -1;
+                root.reset-menu-mode();
             }
         }
 
@@ -1594,20 +1625,13 @@ export component MainWindow inherits Window {
             menu-width: root.context-menu-width;
             open-sub1 <=> root.context-nav-sub1;
             open-sub2 <=> root.context-nav-sub2;
-            sel-top: root.context-nav-sel-top;
-            sel-sub: root.context-nav-sel-sub;
-            sel-leaf: root.context-nav-sel-leaf;
+            // `in-out` sel bindings: row hover inside the panels
+            // writes the selection back (WinForms ToolStripItem
+            // mouse-enter select), same as `menu-sel-*`.
+            sel-top <=> root.context-nav-sel-top;
+            sel-sub <=> root.context-nav-sel-sub;
+            sel-leaf <=> root.context-nav-sel-leaf;
             item-activated(a) => { root.context-menu-action(a); }
-            // Mouse-driven popup open/close/switch (click or hover)
-            // drops the keyboard highlight state — same reset MenuStrip's
-            // `index-changed` performs for `menu-sel-*`. Without it a
-            // stale `sel-*` index keeps a wrong row lit (or out of range)
-            // in the newly opened popup.
-            popup-mouse() => {
-                root.context-nav-sel-top = -1;
-                root.context-nav-sel-sub = -1;
-                root.context-nav-sel-leaf = -1;
-            }
             dismissed => {
                 root.context-nav-sel-top = -1;
                 root.context-nav-sel-sub = -1;
@@ -1647,6 +1671,19 @@ export component MainWindow inherits Window {
         KeyBinding { keys: @keys(Shift + F5); activated => { root.menu-shortcut("actions.play.from-cursor"); } }
     }
 
+    /// Any pointer-driven popup open/close or context-menu open ends
+    /// MenuStrip keyboard mode — WinForms clears the menu's keyboard
+    /// selection state on the outside interaction that opened them.
+    function reset-menu-mode() {
+        root.menu-kb = false;
+        root.menu-sel-top = -1;
+        root.menu-sel-drop = -1;
+        root.menu-sel-mid = -1;
+        root.menu-sel-leaf = -1;
+        root.menu-sub1 = -1;
+        root.menu-sub2 = -1;
+    }
+
     /// Shared context-menu open: list-local -> body coords (32px caption
     /// + 24px MenuStrip + palette rail + toolbar), fresh nav state.
     function open-context-menu(x: length, y: length) {
@@ -1670,6 +1707,7 @@ export component MainWindow inherits Window {
         root.context-nav-sel-leaf = -1;
         root.context-nav-sub1 = -1;
         root.context-nav-sub2 = -1;
+        root.reset-menu-mode();
         root.context-menu-visible = true;
     }
 

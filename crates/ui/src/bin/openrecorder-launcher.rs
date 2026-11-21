@@ -1149,8 +1149,9 @@ fn row_entry<'a>(
 /// `view_order` (C# sorts every ListViewItem, orphans included) by the
 /// same case-insensitive column text `entry_order_for_sort` uses.
 /// Stable like the C# `ListView.Sort` approximation: ties keep their
-/// prior relative order (live indices ascending, then ghost rows in
-/// view order).
+/// prior DISPLAY order — `view_order` seeds the sort so a second sort
+/// on a different column preserves the first sort's tie order exactly
+/// like WinForms sorting the current item list.
 fn sorted_row_order(
     entries: &[HotkeyEntry],
     ghosts: &[HotkeyEntry],
@@ -1160,8 +1161,23 @@ fn sorted_row_order(
     ascending: bool,
 ) -> Vec<usize> {
     let col = if column == 1 { 1 } else { 0 };
-    let mut order: Vec<usize> = (0..entries.len()).filter(|i| !hidden.contains(i)).collect();
-    order.extend(view_order.iter().copied().filter(|&i| is_ghost_row(i)));
+    // WinForms `ListView.Sort()` sorts the items in their CURRENT
+    // display order — seed from `view_order` (live indices + ghost ids
+    // interleaved as displayed) so equal-key ties keep the order the
+    // previous sort/refresh left, not raw store order. Hidden orphan
+    // slots have no ListViewItem and are filtered out; ghost ids never
+    // collide with `hidden` store indices.
+    let mut order: Vec<usize> = view_order
+        .iter()
+        .copied()
+        .filter(|&i| is_ghost_row(i) || !hidden.contains(&i))
+        .collect();
+    // `view_order` is a permutation of the visible rows; defensively
+    // append any live entry it lacks (kept in entry order).
+    {
+        let present: std::collections::BTreeSet<usize> = order.iter().copied().collect();
+        order.extend((0..entries.len()).filter(|i| !hidden.contains(i) && !present.contains(i)));
+    }
     let keys: Vec<String> = order
         .iter()
         .map(|&id| {
@@ -1771,8 +1787,11 @@ fn edit_dialog_modal(
                 };
                 match committed {
                     Ok(()) => {
-                        let _ = form.hide();
+                        // Clear `dialog_open` BEFORE `hide()`: a panic in
+                        // hide would otherwise latch the owner-modal flag
+                        // and wedge every owner handler.
                         state.borrow_mut().dialog_open = false;
+                        let _ = form.hide();
                         runtime.register_all();
                         // `MacroHotkey.OpenForEditing` OK path calls
                         // `FormatListItem(item)` unconditionally — the row
@@ -1836,10 +1855,10 @@ fn edit_dialog_modal(
         let window_weak = window_weak.clone();
         form.on_cancel(move || {
             guard_ui_action(|| {
+                state.borrow_mut().dialog_open = false;
                 if let Some(form) = weak.upgrade() {
                     let _ = form.hide();
                 }
-                state.borrow_mut().dialog_open = false;
                 state.borrow().runtime.register_all();
                 cancel_new_entry(&state, index, is_new, &window_weak);
             });
@@ -1965,8 +1984,8 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
                 if let Err(e) = commit_settings(&runtime, &draft) {
                     eprintln!("openrecorder-launcher: cannot save settings: {e}");
                 }
-                let _ = form.hide();
                 state.borrow_mut().dialog_open = false;
+                let _ = form.hide();
             });
         });
     }
@@ -1975,10 +1994,10 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
         let state = Rc::clone(state);
         form.on_cancel(move || {
             guard_ui_action(|| {
+                state.borrow_mut().dialog_open = false;
                 if let Some(form) = weak.upgrade() {
                     let _ = form.hide();
                 }
-                state.borrow_mut().dialog_open = false;
             });
         });
     }

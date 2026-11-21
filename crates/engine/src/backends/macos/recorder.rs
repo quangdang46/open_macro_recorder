@@ -289,6 +289,12 @@ impl MacInputRecorder {
         if self.tap.is_some() {
             return true;
         }
+        // Drain-mode buffer: events buffered by a previous session's
+        // `drain_events`-less teardown would otherwise leak into the
+        // next session's first drain.
+        if let Ok(mut buf) = self.events.lock() {
+            buf.clear();
+        }
         let events = Arc::clone(&self.events);
         let handler = self.handler.clone();
         match spawn_event_tap(all_input_event_types(), move |etype, event| {

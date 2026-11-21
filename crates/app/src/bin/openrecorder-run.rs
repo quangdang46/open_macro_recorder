@@ -64,15 +64,18 @@ fn payload_self() -> Result<String> {
     }
 }
 
-fn run() -> Result<i32> {
-    // Compiled macros inject input — macOS needs the same TCC grants as
-    // the recorder (platform addition; prompts are async one-shots).
-    // `OPENRECORDER_RUN_SKIP_PERMISSIONS` suppresses the prompts for
-    // headless/test invocations — the e2e test in
-    // crates/app/tests/compile_run.rs sets it so `cargo test` never
-    // fires Accessibility/Input Monitoring/Screen Recording dialogs.
-    // A normal launch (compiled exe or bare runner) still requests the
-    // grants; hotkey taps simply fail closed without them.
+/// Compiled macros inject input — macOS needs the same TCC grants as
+/// the recorder (platform addition; prompts are async one-shots).
+/// `OPENRECORDER_RUN_SKIP_PERMISSIONS` suppresses the prompts for
+/// headless/test invocations — the e2e test in
+/// crates/app/tests/compile_run.rs sets it so `cargo test` never
+/// fires Accessibility/Input Monitoring/Screen Recording dialogs.
+/// A normal launch (compiled exe or bare runner) still requests the
+/// grants; hotkey taps simply fail closed without them.
+///
+/// Called only once a payload is known to exist and parse — bare or
+/// invalid invocations must not prompt for permissions and then fail.
+fn request_permissions() {
     #[cfg(target_os = "macos")]
     {
         use openrecorder_engine::backends::macos::permissions;
@@ -82,17 +85,26 @@ fn run() -> Result<i32> {
             permissions::request_screen_recording();
         }
     }
+}
+
+fn run() -> Result<i32> {
     // The reference `extp_etl` runner's `Main()` takes no args and always
     // plays the embedded payload — so a COMPILED exe ignores argv even
     // when given a file (`compiled.exe other.mcr` still plays the
     // embedded macro). The positional file form is an extension for the
     // bare `openrecorder-run` template only, which has no payload.
     let self_err = match payload_self() {
-        Ok(payload) => return Ok(app::play_payload(&payload)),
+        Ok(payload) => {
+            request_permissions();
+            return Ok(app::play_payload(&payload));
+        }
         Err(e) => e,
     };
     match payload_arg()? {
-        Some((payload, source)) => Ok(app::play_payload_source(&payload, source)),
+        Some((payload, source)) => {
+            request_permissions();
+            Ok(app::play_payload_source(&payload, source))
+        }
         None => {
             // Mirror MacroRunner's "No embedded macro found." -> exit 1.
             if self_err.to_string() == "No embedded macro found." {

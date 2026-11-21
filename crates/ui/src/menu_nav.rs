@@ -731,6 +731,12 @@ pub fn type_ahead(st: &MenuNavState, needle: &str, ctx: &NavCtx) -> MenuNavState
             }
         }
     }
+    // Typing is keyboard input — like the arrow/page keys it puts the
+    // menu into keyboard mode even when the dropdown was mouse-opened.
+    // Without this a mouse-opened dropdown + type-ahead + Esc took the
+    // `menu_kb == false` `close_all` path (full dismiss) instead of
+    // collapsing back to the highlighted title.
+    s.menu_kb = true;
     s
 }
 
@@ -1432,7 +1438,7 @@ mod tests {
     }
 
     #[test]
-    fn type_ahead_no_match_keeps_state() {
+    fn type_ahead_no_match_keeps_selection_but_marks_kb() {
         let st = MenuNavState {
             open_index: 0,
             sel_drop: 1,
@@ -1442,7 +1448,13 @@ mod tests {
         let m = vec![];
         let l = vec![];
         let ns = type_ahead(&st, "zzz", &ctx(&menus, &m, &l));
-        assert_eq!(ns, st);
+        // No row matches: the selection is untouched, but the
+        // keystroke is still keyboard input — `menu_kb` flips like an
+        // arrow press so a following Esc collapses to the title
+        // instead of dismissing a mouse-opened dropdown outright.
+        assert_eq!(ns.sel_drop, st.sel_drop);
+        assert_eq!(ns.open_index, st.open_index);
+        assert!(ns.menu_kb);
     }
 
     #[test]

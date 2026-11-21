@@ -633,8 +633,9 @@ impl FindImageCommand {
     /// [`Self::try_from_base64`] for that). This lenient variant exists
     /// only for dialog drafts where a bad payload must not crash;
     /// invalid base64 yields `image_bytes: None`.
-    /// `Convert.FromBase64String` ignores ASCII whitespace <= 0x20, so
-    /// it is stripped before decoding.
+    /// `Convert.FromBase64String` ignores the four ASCII whitespace
+    /// chars (space, tab, CR, LF) — stripped before decoding; other
+    /// control chars still fail, matching .NET.
     pub fn from_base64(base64_image: &str) -> Self {
         let image_bytes = if base64_image.is_empty() {
             None

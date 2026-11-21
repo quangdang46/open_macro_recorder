@@ -55,9 +55,12 @@ export component DropDownMenu inherits Rectangle {
         y: i * 30px;
         width: 100%;
         height: 30px;
-        // Hover OR keyboard highlight renders the WinForms selected-item
-        // look (#316ac5 + white text); disabled rows never light up.
-        property <bool> lit: row.enabled && (touch.has-hover || i == root.highlight);
+        // WinForms selected-item look (#316ac5 + white text); disabled
+        // rows never light up. Hover writes `highlight` on enter, so
+        // `has-hover` is not an OR term — it would keep the hovered row
+        // lit after the selection moved elsewhere (two lit rows;
+        // WinForms ToolStripDropDown has one Selected).
+        property <bool> lit: row.enabled && i == root.highlight;
         background: lit ? #316ac5 : transparent;
 
         Text {

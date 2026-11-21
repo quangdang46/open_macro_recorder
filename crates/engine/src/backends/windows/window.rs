@@ -304,6 +304,17 @@ pub fn is_foreground_window_special() -> bool {
 /// `Like`, and an invalid regex pattern returns `false` outright instead
 /// of degrading to wildcard matching.
 pub fn window_exists(title: &str, treat_as_regex: bool) -> bool {
+    // C# `WindowExists` calls `GetDesktopWindowsTitles()` FIRST — an
+    // enum failure throws before the regex is ever compiled — and only
+    // then builds the pattern inside try/catch -> false. Keep that
+    // order so an enum failure still panics on an invalid pattern.
+    let mut ctx = EnumCtx {
+        matcher: None,
+        titles: Vec::new(),
+        found: HWND::default(),
+        invalid_regex_hit: false,
+    };
+    enum_windows_or_panic(&mut ctx);
     let regex = if treat_as_regex {
         match build_case_insensitive_regex(title) {
             Some(re) => Some(re),
@@ -312,13 +323,6 @@ pub fn window_exists(title: &str, treat_as_regex: bool) -> bool {
     } else {
         None
     };
-    let mut ctx = EnumCtx {
-        matcher: None,
-        titles: Vec::new(),
-        found: HWND::default(),
-        invalid_regex_hit: false,
-    };
-    enum_windows_or_panic(&mut ctx);
     ctx.titles
         .iter()
         .any(|item| crate::command::window_exists_item_match(item, title, regex.as_ref()))

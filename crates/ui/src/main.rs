@@ -1587,9 +1587,14 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     // index — a kept highlight would silently point at
                     // a DIFFERENT command. Reset like a fresh
                     // mouse-open dropdown (WinForms rebuilds the
-                    // dropdown and drops the selection).
+                    // dropdown and drops the selection). The type-ahead
+                    // buffer keys off the popup identity tuple, which
+                    // does NOT change on a cutoff rebuild — clear it
+                    // explicitly so a stale needle can't match the
+                    // shifted rows.
                     if win.get_palette_overflow_open() {
                         win.set_overflow_hl(-1);
+                        popup_type_buf.borrow_mut().0.clear();
                     }
                     win.set_palette_overflow_entries(slint::ModelRc::new(slint::VecModel::from(
                         entries,

@@ -102,8 +102,15 @@ impl InputRecorder for WinInputRecorder {
 
     /// C# `WinInputHook.Start`: install both LL hooks on the pump thread
     /// AND arm the core recorder. Returns false when hook installation
-    /// fails (`_recording = ok` in the C#).
+    /// fails (`_recording = ok` in the C#). C# also early-returns `true`
+    /// when already recording (`WindowsInput.cs` `if (_recording)
+    /// return true`) — without the guard a second `start()` would clear
+    /// the live command list and then fail hook install on the occupied
+    /// recorder slot, silently killing session 1.
     fn start(&mut self, host: &dyn PlatformHost) -> bool {
+        if self.hook.is_some() || lock(&self.shared.recorder).is_recording() {
+            return true;
+        }
         let core_ok = lock(&self.shared.recorder).start(host);
         if !core_ok {
             return false;

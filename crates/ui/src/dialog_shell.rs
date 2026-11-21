@@ -224,8 +224,19 @@ pub fn sync_recorder_collection(state: &Rc<RefCell<AppState>>, recorder: &Record
 /// count, record options) — `AppState` and `RecorderApp` keep separate
 /// `Settings` copies, so every settings mutation re-syncs.
 fn sync_settings(ctx: &ShellCtx) {
-    ctx.recorder
-        .set_settings(ctx.state.borrow().settings().clone());
+    let settings = ctx.state.borrow().settings().clone();
+    // While a suspending dialog (SettingsForm, edit pending) holds
+    // `hotkeys_suspended`, `set_settings`' unregister/register cycle
+    // would re-arm the mains mid-dialog — a menu action that reaches
+    // `sync_settings` while SettingsForm is open would resurrect the
+    // global hotkeys C# keeps dead for the whole ShowDialog. Push the
+    // snapshot without the hotkey cycle; `resume_main_hotkeys` re-arms
+    // with the committed settings on close.
+    if ctx.hotkeys_suspended.get() {
+        ctx.recorder.push_settings_no_hotkeys(settings);
+    } else {
+        ctx.recorder.set_settings(settings);
+    }
 }
 
 /// Post-dialog bookkeeping shared by every edit outcome: mirror the
@@ -3333,6 +3344,13 @@ pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window, component_ma
 /// is `_bAutoClose`: geometry persists only for `args==1 || !_bAutoClose`.
 /// Returns `true` when the app may exit.
 pub fn close_app(ctx: &ShellCtx, window: &slint::Window, autoclose: bool) -> bool {
+    // C# edit/insert dialogs are `ShowDialog` — the owner is disabled,
+    // so the OS close (caption X / Cmd+Q / Alt+F4) cannot fire while
+    // one is pending. The Slint dialogs are modeless; gate here so a
+    // close can't kill the pending dialog and its uncommitted edit.
+    if ctx.state.borrow_mut().pending_dialog_blocks() {
+        return false;
+    }
     if !confirm_app_close(ctx) {
         return false;
     }

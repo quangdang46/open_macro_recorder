@@ -172,10 +172,22 @@ const WM_HOTKEY_WAKE: u32 = WM_USER + 1;
 
 enum HotkeyOp {
     Register {
+        /// Hotkey id preallocated by the submitter from the shared
+        /// `HotkeyTable` counter, so a timed-out `try_register` can
+        /// push a compensating [`HotkeyOp::CancelRegister`] aimed at
+        /// exactly this registration (see `try_register`).
+        id: i32,
         vk: i32,
         mods: HotkeyModifiers,
         callback: Box<dyn FnMut() + Send>,
         reply: Sender<bool>,
+    },
+    /// Undo a [`HotkeyOp::Register`] whose `try_register` reply timed
+    /// out: if the register already ran this unregisters the id; if it
+    /// is still queued AHEAD of this op it runs first and this removes
+    /// the resulting ghost. FIFO ordering makes both cases correct.
+    CancelRegister {
+        id: i32,
     },
     Unregister {
         vk: i32,
@@ -225,21 +237,30 @@ impl HotkeyTable {
     }
 }
 
+/// Draw the next hotkey id from the shared wrap-around counter
+/// (consumed even on registration failure, as before).
+fn alloc_hotkey_id(table: &mut HotkeyTable) -> i32 {
+    let id = table.next_id;
+    table.next_id = pure::hotkey_next_id(id);
+    id
+}
+
 /// Shared `RegisterHotKey` path used by BOTH the pump's `Register` op
-/// and `try_register`'s inline pump-thread path. The id comes from the
-/// shared wrap-around counter (consumed even on failure, as before);
-/// `RegisterHotKey` runs on the CALLING thread — Win32 associates the
-/// hotkey with the caller's message queue, and on the pump thread that
-/// is still the pump's own queue, so `WM_HOTKEY` dispatch is unchanged.
+/// and `try_register`'s inline pump-thread path. `id` is preallocated
+/// by the caller via [`alloc_hotkey_id`] — the queued `Register` op
+/// carries it so a timed-out `try_register` can compensate with
+/// `CancelRegister`. `RegisterHotKey` runs on the CALLING thread —
+/// Win32 associates the hotkey with the caller's message queue, and on
+/// the pump thread that is still the pump's own queue, so `WM_HOTKEY`
+/// dispatch is unchanged.
 fn register_into_table(
     table: &mut HotkeyTable,
     owner: u32,
+    id: i32,
     vk: i32,
     mods: HotkeyModifiers,
     callback: Box<dyn FnMut() + Send>,
 ) -> bool {
-    let id = table.next_id;
-    table.next_id = pure::hotkey_next_id(id);
     // SAFETY: hwnd NULL = global hotkey; mods is already the MOD_*
     // bit pattern (HotkeyModifiers bits == MOD_ALT/CONTROL/SHIFT/WIN).
     let ok = unsafe {
@@ -265,15 +286,20 @@ fn register_into_table(
     ok
 }
 
-/// Remove + `UnregisterHotKey` every entry OWNED by `owner` (optionally
-/// filtered to one vk/mods chord). Must run on the owning pump thread —
-/// thread hotkeys cannot be unregistered cross-thread, which is also
-/// why `HotkeyManager::unregister*` keeps its `thread_id == 0` early
-/// return: with no reachable pump there is no thread that could perform
-/// the unregister anyway. `UnregisterHotKey` failures are ignored; the
-/// table entry is dropped either way so a stale id can't dispatch a
-/// dead callback.
-fn drain_entries(table: &Mutex<HotkeyTable>, owner: u32, vk_mods: Option<(i32, HotkeyModifiers)>) {
+/// Remove every entry OWNED by `owner` (optionally filtered to one
+/// vk/mods chord) from the shared table. `os_unregister` controls
+/// whether `UnregisterHotKey` is also attempted: it must only run on
+/// the owning pump thread (thread hotkeys cannot be unregistered
+/// cross-thread), and off-thread it is not just useless but RISKY —
+/// ids are caller-chosen, so it could kill an unrelated hotkey the
+/// calling thread registered under the same id. Table removal always
+/// happens so a stale id can't dispatch a dead callback.
+fn drain_entries(
+    table: &Mutex<HotkeyTable>,
+    owner: u32,
+    vk_mods: Option<(i32, HotkeyModifiers)>,
+    os_unregister: bool,
+) {
     let ids: Vec<i32> = {
         let mut t = table.lock().unwrap_or_else(|e| e.into_inner());
         let ids: Vec<i32> = t
@@ -289,8 +315,11 @@ fn drain_entries(table: &Mutex<HotkeyTable>, owner: u32, vk_mods: Option<(i32, H
         }
         ids
     };
+    if !os_unregister {
+        return;
+    }
     for id in ids {
-        // SAFETY: unregistering a hotkey this thread registered.
+        // SAFETY: caller guarantees this runs on the owning thread.
         let _ = unsafe { UnregisterHotKey(None, id) };
     }
 }
@@ -306,6 +335,20 @@ pub struct HotkeyManager {
     ops: Arc<Mutex<VecDeque<HotkeyOp>>>,
     table: Arc<Mutex<HotkeyTable>>,
     thread_id: AtomicU32,
+    /// Set true by the pump once it starts and false on EVERY exit
+    /// path (message-loop break, `Shutdown` op, panic). `thread_id`
+    /// alone can't express "pump died": it stays nonzero after an
+    /// abnormal exit, which would wedge `ensure_thread` (no respawn),
+    /// `post_wake` (posts to a dead tid) and the ops queue (drained
+    /// only by a live pump). Consulted together with `thread_id`.
+    /// Only the LATEST spawned pump may write it (see `pump_gen`) —
+    /// an orphaned spawn-timeout pump must not clear a newer pump's
+    /// flag on its way out.
+    pump_alive: Arc<AtomicBool>,
+    /// Spawn generation, bumped once per `ensure_thread` spawn attempt
+    /// and shared with the pump so it can tell whether it is still the
+    /// current pump before touching `pump_alive`.
+    pump_gen: Arc<AtomicU32>,
     join: Mutex<Option<JoinHandle<()>>>,
     /// Serializes `ensure_thread` so concurrent registrations can't spawn
     /// duplicate pumps over the same `ops` queue.
@@ -318,6 +361,8 @@ impl HotkeyManager {
             ops: Arc::new(Mutex::new(VecDeque::new())),
             table: Arc::new(Mutex::new(HotkeyTable::new())),
             thread_id: AtomicU32::new(0),
+            pump_alive: Arc::new(AtomicBool::new(false)),
+            pump_gen: Arc::new(AtomicU32::new(0)),
             join: Mutex::new(None),
             spawn_lock: Mutex::new(()),
         }
@@ -328,7 +373,14 @@ impl HotkeyManager {
         // `thread_id == 0` and start duplicate pumps sharing `ops` (ops
         // are per-pump state, so a stray pump would swallow unregisters).
         let _spawn_guard = self.spawn_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.thread_id.load(Ordering::Acquire) != 0 {
+        // A nonzero `thread_id` only counts while its pump is alive:
+        // after an abnormal exit (GetMessageW error, panic) the tid
+        // stays published but posts/ops would target a corpse — treat
+        // it like `thread_id == 0` and respawn. `thread_id` is left
+        // untouched until the new pump reports ready so
+        // `unregister*`'s dead-pump local drain still knows the dead
+        // owner's tid in the meantime.
+        if self.thread_id.load(Ordering::Acquire) != 0 && self.pump_alive.load(Ordering::Acquire) {
             return true;
         }
         let (ready_tx, ready_rx) = channel::<u32>();
@@ -336,9 +388,22 @@ impl HotkeyManager {
         let table = Arc::clone(&self.table);
         let thread_id = Arc::new(AtomicU32::new(0));
         let tid_for_thread = Arc::clone(&thread_id);
+        let pump_alive = Arc::clone(&self.pump_alive);
+        let pump_gen = Arc::clone(&self.pump_gen);
+        let gen = pump_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let spawned = std::thread::Builder::new()
             .name("WinHotkey".into())
-            .spawn(move || hotkey_pump(ops, table, tid_for_thread, ready_tx));
+            .spawn(move || {
+                hotkey_pump(
+                    ops,
+                    table,
+                    tid_for_thread,
+                    pump_alive,
+                    pump_gen,
+                    gen,
+                    ready_tx,
+                )
+            });
         let Ok(handle) = spawned else {
             return false;
         };
@@ -357,6 +422,13 @@ impl HotkeyManager {
                 // is honoured whenever the loop starts). Don't join — the
                 // thread may be wedged before its message loop — and don't
                 // publish `thread_id`, so a retry spawns a fresh pump.
+                //
+                // Residual leak (documented, same class as the
+                // InputHook start-timeout path): a pump wedged BEFORE its
+                // message loop (e.g. stuck in thread startup) never
+                // honours the queued WM_QUIT and the detached `handle`
+                // is dropped here — the thread leaks until process exit.
+                // Unavoidable without a redesign of the start handshake.
                 let tid = thread_id.load(Ordering::Acquire);
                 if tid != 0 {
                     // SAFETY: PostThreadMessageW with a valid thread id (or
@@ -372,7 +444,12 @@ impl HotkeyManager {
 
     fn post_wake(&self) {
         let tid = self.thread_id.load(Ordering::Acquire);
-        if tid != 0 {
+        // `pump_alive` guards the post: after an abnormal pump exit
+        // `thread_id` is still nonzero but the tid is a corpse —
+        // PostThreadMessageW would just fail, and skipping it keeps
+        // queued ops waiting for the respawned pump instead of
+        // pretending a wake was delivered.
+        if tid != 0 && self.pump_alive.load(Ordering::Acquire) {
             // SAFETY: PostThreadMessageW with a valid thread id.
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_HOTKEY_WAKE, WPARAM(0), LPARAM(0));
@@ -403,14 +480,63 @@ impl HotkeyManager {
         // SAFETY: GetCurrentThreadId has no preconditions.
         let tid = unsafe { GetCurrentThreadId() };
         if tid == self.thread_id.load(Ordering::Acquire) {
+            // Ordering fix: a still-queued `Unregister`/`UnregisterAll`
+            // for this chord (or all chords) was submitted BEFORE this
+            // call, so it must take effect first — otherwise the inline
+            // `RegisterHotKey` hits a chord the OS still holds and
+            // fails spuriously. Pull matching ops out of the FIFO
+            // (unrelated ops keep their relative order) and apply them
+            // now; we're on the pump thread so `UnregisterHotKey`
+            // works. Queued `Register`/`Shutdown` ops are left alone —
+            // a pending Register for the same chord will simply fail
+            // its own reply after we take the chord (acceptable: the
+            // inline caller is temporally first), and `Shutdown` means
+            // teardown is already draining us.
+            let mut pending = Vec::new();
+            {
+                let mut q = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+                let old = std::mem::take(&mut *q);
+                for op in old {
+                    let take = match &op {
+                        HotkeyOp::Unregister { vk: v, mods: m } => *v == vk && *m == mods,
+                        HotkeyOp::UnregisterAll => true,
+                        _ => false,
+                    };
+                    if take {
+                        pending.push(op);
+                    } else {
+                        q.push_back(op);
+                    }
+                }
+            }
+            for op in pending {
+                match op {
+                    HotkeyOp::Unregister { vk: v, mods: m } => {
+                        drain_entries(&self.table, tid, Some((v, m)), true);
+                    }
+                    HotkeyOp::UnregisterAll => drain_entries(&self.table, tid, None, true),
+                    _ => unreachable!("only unregister ops are extracted above"),
+                }
+            }
             let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
-            return register_into_table(&mut t, tid, vk, mods, callback);
+            let id = alloc_hotkey_id(&mut t);
+            return register_into_table(&mut t, tid, id, vk, mods, callback);
         }
         let (reply_tx, reply_rx) = channel::<bool>();
+        // Preallocate the id up front so the timeout path below can
+        // compensate with `CancelRegister` for exactly this
+        // registration — without it the still-queued `Register` op
+        // would execute later, leaving a live OS hotkey + table entry
+        // the caller believes failed (a "ghost" registration).
+        let id = {
+            let mut t = self.table.lock().unwrap_or_else(|e| e.into_inner());
+            alloc_hotkey_id(&mut t)
+        };
         self.ops
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back(HotkeyOp::Register {
+                id,
                 vk,
                 mods,
                 callback,
@@ -419,16 +545,41 @@ impl HotkeyManager {
         self.post_wake();
         // The pump answers promptly; a dead pump yields `false` like a
         // failed RegisterHotKey.
-        reply_rx
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap_or(false)
+        match reply_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(ok) => ok,
+            Err(_) => {
+                // The `Register` op may still be queued (or already ran
+                // with its reply lost to the timeout). `CancelRegister`
+                // is pushed BEHIND it, so FIFO ordering guarantees the
+                // ghost — if any — is undone whenever a live pump next
+                // drains `ops` (including a respawned pump after an
+                // abnormal exit).
+                self.ops
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(HotkeyOp::CancelRegister { id });
+                self.post_wake();
+                false
+            }
+        }
     }
 
     pub fn unregister(&self, vk: i32, mods: HotkeyModifiers) {
-        // `thread_id == 0` means no reachable pump: ops are only drained
-        // on a `WM_HOTKEY_WAKE` posted to that tid, and thread hotkeys
-        // can't be unregistered cross-thread anyway — see `drain_entries`.
-        if self.thread_id.load(Ordering::Acquire) == 0 {
+        // `thread_id == 0` means no pump ever ran: nothing to clean.
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid == 0 {
+            return;
+        }
+        if !self.pump_alive.load(Ordering::Acquire) {
+            // Dead pump: the op would sit in `ops` until a respawn
+            // (maybe never), and `UnregisterHotKey` can't run
+            // cross-thread anyway — but the TABLE entry must still go
+            // so a stale id can't linger (or dispatch if the tid were
+            // ever reused). `os_unregister = false`: the OS hotkeys of
+            // a dead thread are already gone, and calling
+            // `UnregisterHotKey` here could kill an UNRELATED hotkey
+            // this thread registered under a colliding id.
+            drain_entries(&self.table, tid, Some((vk, mods)), false);
             return;
         }
         self.ops
@@ -439,8 +590,14 @@ impl HotkeyManager {
     }
 
     pub fn unregister_all(&self) {
-        // Same `thread_id == 0` rationale as `unregister`.
-        if self.thread_id.load(Ordering::Acquire) == 0 {
+        // Same dead-pump rationale as `unregister`.
+        let tid = self.thread_id.load(Ordering::Acquire);
+        if tid == 0 {
+            return;
+        }
+        if !self.pump_alive.load(Ordering::Acquire) {
+            // `os_unregister = false` — see `unregister`.
+            drain_entries(&self.table, tid, None, false);
             return;
         }
         self.ops
@@ -466,6 +623,17 @@ impl Drop for HotkeyManager {
             let _ = PostThreadMessageW(tid, WM_HOTKEY_WAKE, WPARAM(0), LPARAM(0));
         }
         if let Some(handle) = self.join.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // SAFETY: GetCurrentThreadId has no preconditions.
+            let self_tid = unsafe { GetCurrentThreadId() };
+            if self_tid == tid {
+                // Drop running ON the pump thread — a chord callback
+                // transitively dropped the backend. Joining would
+                // self-join/hang; the Shutdown op + wake posted above
+                // already let the pump exit on its own once the
+                // callback returns, so just detach the handle (same
+                // guard as the macOS InputTap self-join guard).
+                return;
+            }
             let _ = handle.join();
         }
     }
@@ -475,90 +643,150 @@ fn hotkey_pump(
     ops: Arc<Mutex<VecDeque<HotkeyOp>>>,
     table: Arc<Mutex<HotkeyTable>>,
     thread_id: Arc<AtomicU32>,
+    pump_alive: Arc<AtomicBool>,
+    pump_gen: Arc<AtomicU32>,
+    my_gen: u32,
     ready: Sender<u32>,
 ) {
     // SAFETY: GetCurrentThreadId has no preconditions.
     let tid = unsafe { GetCurrentThreadId() };
     thread_id.store(tid, Ordering::Release);
+    // Only the latest spawn may touch `pump_alive`: an orphaned
+    // spawn-timeout pump (its `ready` receiver is gone, its tid never
+    // published) must not mark the manager "alive" — or, worse, clear
+    // the flag belonging to a NEWER pump on its way out.
+    if pump_gen.load(Ordering::Acquire) == my_gen {
+        pump_alive.store(true, Ordering::Release);
+    }
     let _ = ready.send(tid);
 
-    // SAFETY: standard message loop; `msg` is a valid out-param.
-    unsafe {
-        let mut msg = MSG::default();
-        loop {
-            let ret = GetMessageW(&mut msg, None, 0, 0);
-            if ret.0 <= 0 {
-                break; // 0 = WM_QUIT, -1 = error
-            }
-            match msg.message {
-                WM_HOTKEY => {
-                    let id = msg.wParam.0 as i32;
-                    // Clone the callback Arc under the table lock, drop
-                    // the lock, THEN invoke: the callback may reentrantly
-                    // call `try_register` (inline path takes the same
-                    // lock) or `unregister` — invoking under the lock
-                    // would deadlock the pump.
-                    let cb = table
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .entries
-                        .get(&id)
-                        .map(|e| Arc::clone(&e.callback));
-                    if let Some(cb) = cb {
-                        let mut guard = cb.lock().unwrap_or_else(|e| e.into_inner());
-                        // C# wraps the invoke in try/catch — a panicking
-                        // callback must not kill the pump.
-                        let _ =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (**guard)()));
-                    }
+    // `catch_unwind` + the flag clear below guarantee `pump_alive`
+    // goes false on EVERY exit path — normal `GetMessageW` break, the
+    // `Shutdown` op's early `return` (a `return` inside this closure
+    // only leaves the closure, so the shared post-loop drain still
+    // runs; it is owner-filtered and idempotent), or a panic. Without
+    // this, `HotkeyManager` would keep a stale nonzero `thread_id`
+    // and wedge all future registrations.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: standard message loop; `msg` is a valid out-param.
+        unsafe {
+            let mut msg = MSG::default();
+            loop {
+                let ret = GetMessageW(&mut msg, None, 0, 0);
+                if ret.0 <= 0 {
+                    break; // 0 = WM_QUIT, -1 = error
                 }
-                WM_HOTKEY_WAKE => {
-                    loop {
-                        let op = ops.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-                        let Some(op) = op else { break };
-                        match op {
-                            HotkeyOp::Register {
-                                vk,
-                                mods,
-                                callback,
-                                reply,
-                            } => {
-                                let ok = {
-                                    let mut t = table.lock().unwrap_or_else(|e| e.into_inner());
-                                    register_into_table(&mut t, tid, vk, mods, callback)
-                                };
-                                let _ = reply.send(ok);
-                            }
-                            HotkeyOp::Unregister { vk, mods } => {
-                                drain_entries(&table, tid, Some((vk, mods)));
-                            }
-                            HotkeyOp::UnregisterAll => {
-                                drain_entries(&table, tid, None);
-                            }
-                            HotkeyOp::Shutdown => {
-                                drain_entries(&table, tid, None);
-                                // Exit the loop; GetMessageW will not be
-                                // called again. (The post-loop drain below
-                                // is owner-filtered and idempotent, so the
-                                // early `return` skipping it is fine.)
-                                return;
+                match msg.message {
+                    WM_HOTKEY => {
+                        let id = msg.wParam.0 as i32;
+                        // Clone the callback Arc under the table lock, drop
+                        // the lock, THEN invoke: the callback may reentrantly
+                        // call `try_register` (inline path takes the same
+                        // lock) or `unregister` — invoking under the lock
+                        // would deadlock the pump.
+                        let cb = table
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .entries
+                            .get(&id)
+                            .map(|e| Arc::clone(&e.callback));
+                        if let Some(cb) = cb {
+                            // Reentrancy note: `WM_HOTKEY` dispatch runs
+                            // inside `GetMessageW`/`DispatchMessageW`, so a
+                            // chord callback that itself pumps messages
+                            // (modal loop, nested dispatch) can reenter THIS
+                            // arm on the same thread. A nested dispatch of
+                            // the SAME hotkey would then block forever on
+                            // `cb`'s mutex — `std::sync::Mutex` is not
+                            // reentrant. Kept as-is: the C# original has
+                            // the same single-threaded exposure.
+                            let mut guard = cb.lock().unwrap_or_else(|e| e.into_inner());
+                            // C# wraps the invoke in try/catch — a panicking
+                            // callback must not kill the pump (and the outer
+                            // `catch_unwind` is the second net).
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                (**guard)()
+                            }));
+                        }
+                    }
+                    WM_HOTKEY_WAKE => {
+                        loop {
+                            let op = ops.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                            let Some(op) = op else { break };
+                            match op {
+                                HotkeyOp::Register {
+                                    id,
+                                    vk,
+                                    mods,
+                                    callback,
+                                    reply,
+                                } => {
+                                    let ok = {
+                                        let mut t = table.lock().unwrap_or_else(|e| e.into_inner());
+                                        register_into_table(&mut t, tid, id, vk, mods, callback)
+                                    };
+                                    let _ = reply.send(ok);
+                                }
+                                HotkeyOp::CancelRegister { id } => {
+                                    // Compensating op for a timed-out
+                                    // `try_register`: drop the table entry
+                                    // (owner-checked so a wrap-around-reused
+                                    // id can't evict a NEWER registration)
+                                    // and unregister the OS hotkey — but
+                                    // only if this pump actually owns it.
+                                    let owned = {
+                                        let mut t = table.lock().unwrap_or_else(|e| e.into_inner());
+                                        if t.entries.get(&id).is_some_and(|e| e.owner == tid) {
+                                            t.entries.remove(&id);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if owned {
+                                        // SAFETY: hotkey registered by this
+                                        // thread (owner check above); already
+                                        // inside the pump's `unsafe` block.
+                                        let _ = UnregisterHotKey(None, id);
+                                    }
+                                }
+                                HotkeyOp::Unregister { vk, mods } => {
+                                    drain_entries(&table, tid, Some((vk, mods)), true);
+                                }
+                                HotkeyOp::UnregisterAll => {
+                                    drain_entries(&table, tid, None, true);
+                                }
+                                HotkeyOp::Shutdown => {
+                                    drain_entries(&table, tid, None, true);
+                                    // Exit the closure; the shared post-loop
+                                    // drain below is owner-filtered and
+                                    // idempotent, so running it again is fine.
+                                    return;
+                                }
                             }
                         }
                     }
-                }
-                _ => {
-                    let _ = TranslateMessage(&msg);
-                    let _ = DispatchMessageW(&msg);
+                    _ => {
+                        let _ = TranslateMessage(&msg);
+                        let _ = DispatchMessageW(&msg);
+                    }
                 }
             }
         }
-    }
+    }));
     // L3: ANY exit that bypassed the `Shutdown` op — e.g. the
     // `ensure_thread` spawn-timeout path posting WM_QUIT to an orphaned
     // pump — must still release this thread's OS hotkeys. Entries are
     // owner-tagged, so a second pump sharing `table`/`ops` keeps its
-    // own registrations.
-    drain_entries(&table, tid, None);
+    // own registrations. `pump_alive` is cleared BEFORE the drain so a
+    // concurrent `ensure_thread` can respawn immediately; the drain is
+    // owner-filtered and safe to run concurrently with a new pump —
+    // and generation-guarded so an orphaned older pump can't clear a
+    // newer pump's flag.
+    if pump_gen.load(Ordering::Acquire) == my_gen {
+        pump_alive.store(false, Ordering::Release);
+    }
+    drain_entries(&table, tid, None, true);
 }
 
 // ---------------------------------------------------------------------------

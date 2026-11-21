@@ -280,6 +280,11 @@ struct Shared {
     /// registration race must not unregister another owner's binding.
     playback_abort_chord: Mutex<Option<(i32, HotkeyModifiers)>>,
     playback_pause_chord: Mutex<Option<(i32, HotkeyModifiers)>>,
+    /// Serializes the whole rearm/unregister sequence across the two
+    /// chord slots — without it `unregister_playback_hotkeys` (WAIT FOR
+    /// USER) can interleave between a chord's read→unregister→register
+    /// steps and orphan a fresh registration the slot no longer tracks.
+    hotkey_ops: Mutex<()>,
 
     worker: Mutex<Option<JoinHandle<()>>>,
     /// Set when the worker loop exits via the PAUSE path (the only exit
@@ -288,6 +293,11 @@ struct Shared {
     /// thread is still tearing down — without it, resume could skip the
     /// spawn and strand the engine in "Playing" with no worker.
     worker_done: AtomicBool,
+    /// Spawn generation for the worker — only the CURRENT generation may
+    /// publish `worker_done`, so a dying worker's slow teardown (its
+    /// `finish()` can take a while) can't clobber the flag a freshly
+    /// spawned successor just cleared.
+    worker_gen: AtomicU64,
     /// Claimed for the duration of `spawn_worker` so a `start()` racing
     /// a `resume()` (or two `start()`s on different threads) can't both
     /// pass the liveness guard and spawn two workers — C# serializes
@@ -424,6 +434,13 @@ impl Shared {
         let _starting_guard = StartingGuard {
             flag: &this.starting,
         };
+        // Re-check liveness under the claim, mirroring `spawn_worker`:
+        // a `resume()`→`spawn_worker` can win the claim, spawn, and
+        // release `starting` inside the guard→claim gap above, leaving
+        // a live worker this `start()` never saw.
+        if !this.worker_done.load(Ordering::SeqCst) && this.worker_alive() {
+            return;
+        }
 
         // C# `StartPlayback` calls `ResetInternalCounter()` on every
         // RepeatCommand — the Rust equivalent resets `iteration` on every
@@ -648,6 +665,7 @@ impl Shared {
     /// form), so there is no register→spawn gap whose chord presses
     /// `StartPlayback`'s flag reset would discard.
     fn register_playback_hotkeys(&self) -> bool {
+        let _ops = self.hotkey_ops.lock().unwrap_or_else(|e| e.into_inner());
         let (abort_vk, abort_mods, pause_vk, pause_mods) = {
             let s = self.settings_lock();
             (
@@ -743,6 +761,7 @@ impl Shared {
     /// WAIT FOR USER chords) are skipped, so a foreign hotkey squatting
     /// the settings chord is never touched.
     fn unregister_playback_hotkeys(&self) {
+        let _ops = self.hotkey_ops.lock().unwrap_or_else(|e| e.into_inner());
         for slot in [&self.playback_abort_chord, &self.playback_pause_chord] {
             let chord = self.playback_lock_chord(slot).take();
             if let Some((vk, mods)) = chord {
@@ -909,11 +928,12 @@ fn spawn_worker_claimed(this: &Arc<Shared>) {
     // store `true` and have this `store(false)` clobber it, leaving
     // `worker_done == false` on a dead worker.
     this.worker_done.store(false, Ordering::SeqCst);
+    let gen = this.worker_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let spawned = std::thread::Builder::new()
         .name("openrecorder-playback".into())
         .spawn({
             let this = this.clone();
-            move || worker_main(this)
+            move || worker_main(this, gen)
         });
     match spawned {
         Ok(handle) => {
@@ -922,6 +942,11 @@ fn spawn_worker_claimed(this: &Arc<Shared>) {
         Err(_) => {
             // Couldn't spawn — don't leave the engine pretending to play.
             this.finish();
+            // No worker with this generation exists to publish
+            // `worker_done` — mark it here or the flag stays false
+            // forever (harmless for the liveness guards, which also
+            // require `worker_alive`, but untruthful).
+            this.worker_done.store(true, Ordering::SeqCst);
         }
     }
     // `starting` stays claimed until the CALLER releases it —
@@ -942,7 +967,7 @@ fn spawn_mouse_poll(this: &Arc<Shared>) {
 }
 
 /// Port of `PlaybackEngine.ProcessCommandChain` — runs on the worker thread.
-fn worker_main(this: Arc<Shared>) {
+fn worker_main(this: Arc<Shared>, gen: u64) {
     // A panic OUTSIDE the per-command `catch_unwind` (event handlers,
     // `emit`, `finish` internals, `pause_execution`) would kill the
     // worker with no `Finished` event and no message, wedging the
@@ -951,7 +976,7 @@ fn worker_main(this: Arc<Shared>) {
     // restore is) still happens. C# would crash the whole process here;
     // finishing is the never-crash-policy equivalent.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        worker_main_inner(this.clone())
+        worker_main_inner(this.clone(), gen)
     }));
     // Every exit kind — normal finish, abort, pause-teardown, panic —
     // means the worker loop is done. `JoinHandle::is_finished()` only
@@ -999,10 +1024,19 @@ fn worker_main(this: Arc<Shared>) {
             }
         }
     }
-    this.worker_done.store(true, Ordering::SeqCst);
+    mark_worker_done(&this, gen);
 }
 
-fn worker_main_inner(this: Arc<Shared>) {
+/// Publish `worker_done` only for the CURRENT spawn generation — a
+/// superseded worker's teardown must not flip the flag its successor
+/// cleared in `spawn_worker_claimed`.
+fn mark_worker_done(this: &Shared, gen: u64) {
+    if this.worker_gen.load(Ordering::SeqCst) == gen {
+        this.worker_done.store(true, Ordering::SeqCst);
+    }
+}
+
+fn worker_main_inner(this: Arc<Shared>, gen: u64) {
     // Snapshot the loaded commands once per worker spawn. Resume spawns a
     // new worker which re-snapshots — identical data, `curr` persists via
     // the shared atomic.
@@ -1068,7 +1102,7 @@ fn worker_main_inner(this: Arc<Shared>) {
                 // Mark the loop done BEFORE returning: `is_finished()`
                 // only flips at thread teardown, and `resume()` must not
                 // mistake that window for a live worker.
-                this.worker_done.store(true, Ordering::SeqCst);
+                mark_worker_done(&this, gen);
                 return;
             }
 
@@ -1327,8 +1361,10 @@ impl PlaybackEngine {
             repeaters: Mutex::new(Vec::new()),
             playback_abort_chord: Mutex::new(None),
             playback_pause_chord: Mutex::new(None),
+            hotkey_ops: Mutex::new(()),
             worker: Mutex::new(None),
             worker_done: AtomicBool::new(true),
+            worker_gen: AtomicU64::new(0),
             starting: AtomicBool::new(false),
             mouse_poll_stop: AtomicBool::new(true),
             mouse_poll_gen: AtomicU64::new(0),

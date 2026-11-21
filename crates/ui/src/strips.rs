@@ -94,7 +94,7 @@ pub const RECORD_STRIP_DESIGNER_WIDTH: i32 = 268;
 /// units) for forms with `AutoScaleMode.Font` — WinForms expands them
 /// by the system DPI before `Left = wa.Width - Width`. On Windows the
 /// working-area metrics `strip_origin` receives are PHYSICAL px
-/// (PER_MONITOR_AWARE_V2 `SPI_GETWORKAREA` / `GetSystemMetrics`), so
+/// (PER_MONITOR_AWARE `SPI_GETWORKAREA` / `GetSystemMetrics`), so
 /// the designer width must be scaled to share units — subtracting the
 /// raw designer width would park the strip's right edge
 /// `width * (dpi/96 - 1)` px too far right at >100% scaling. Only the
@@ -359,7 +359,7 @@ pub fn working_area_origin_extent(screen_w: i32) -> (i32, i32, i32) {
 }
 
 /// Convert a strip origin to `PhysicalPosition` pixels. On Windows the
-/// process runs `PER_MONITOR_AWARE_V2`, so `SPI_GETWORKAREA` /
+/// process runs `PER_MONITOR_AWARE`, so `SPI_GETWORKAREA` /
 /// `GetSystemMetrics` already return physical pixels — multiplying by
 /// `scale_factor` again would double-scale the strip at >100% DPI.
 /// On macOS the working-area/screen values are points and must be
@@ -395,7 +395,7 @@ pub fn record_strip_origin(
         // RAW 268 — RecordForm's `AutoScaleMode.None` (RecordForm.cs:479)
         // means WinForms never DPI-scales `Width`, so C# subtracts 268
         // device px even at >100% system DPI. `screen_bounds_width` is
-        // already physical px on Windows (PER_MONITOR_AWARE_V2
+        // already physical px on Windows (PER_MONITOR_AWARE
         // `SM_CXSCREEN`), matching the unscaled device-px `Width`.
         // Residual divergence: the Slint strip still renders 249 logical
         // px * scale_factor physically, wider than C#'s fixed 249 device
@@ -2170,9 +2170,12 @@ mod tests {
     fn playback_origin_left_and_right() {
         // wa: left=0, top=0, width=1920; not on right -> (0,0)
         assert_eq!(playback_strip_origin(0, 0, 1920, false), (0, 0));
-        // on right -> 1920 - 547 = 1373 (ctor sees the borderless
-        // designer ClientSize.Width, WorkingArea.Width basis)
-        assert_eq!(playback_strip_origin(0, 0, 1920, true), (1373, 0));
+        // on right -> 1920 - designer_width_px(547) = 1373 at 96 DPI
+        // (ctor sees the borderless designer ClientSize.Width,
+        // WorkingArea.Width basis). Expected is computed through the
+        // same scaler so the test holds on >100%-DPI Windows hosts.
+        let expect_x = 1920 - designer_width_px(PLAYBACK_STRIP_DESIGNER_WIDTH);
+        assert_eq!(playback_strip_origin(0, 0, 1920, true), (expect_x, 0));
         // non-zero working-area origin is preserved on the left side
         // (wa_left=30, wa_top=40 -> x=30, y=40)
         assert_eq!(playback_strip_origin(30, 40, 1880, false), (30, 40));

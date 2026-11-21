@@ -260,7 +260,7 @@ pub fn overlay_set_screen(form: &ImageOverlayForm, host: &dyn PlatformHost) {
 }
 
 /// Host screen px -> Slint logical units for window sizing. On Windows
-/// the process is `PER_MONITOR_AWARE_V2`, so `GetSystemMetrics` returns
+/// the process is `PER_MONITOR_AWARE`, so `GetSystemMetrics` returns
 /// PHYSICAL px while Slint lengths are logical — divide by the window
 /// scale factor or the overlay renders `scale`× oversized at >100% DPI.
 /// On macOS host metrics are already points == logical units.

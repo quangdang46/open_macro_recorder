@@ -54,6 +54,13 @@ fn hermetic_env<'a>(cmd: &'a mut Command, tmp: &Path) -> &'a mut Command {
         .env("OPENRECORDER_RUN_SKIP_PERMISSIONS", "1")
 }
 
+/// Non-Windows only: on Windows `hide_play_wnd` seeds from the real
+/// settings.json via `config_dir()`'s Known Folder API (env redirection
+/// can't intercept it) plus the HKCU registry fallback, so a real
+/// `hideplaybox=1` setting would flip the trailer this test asserts is
+/// `hideplaybox=0` — same non-hermetic leak as
+/// `trial_reminder_precedes_runner_error` below.
+#[cfg(not(windows))]
 #[test]
 fn compile_then_run_compiled_exe() {
     let dir = target_dir();
