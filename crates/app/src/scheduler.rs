@@ -1164,6 +1164,12 @@ mod tests {
         }
     }
 
+    fn file_entry(path: &str, frequency: Frequency) -> ScheduledMacro {
+        let mut m = entry(frequency);
+        m.file = path.to_string();
+        m
+    }
+
     // ---------- store round-trip ----------
 
     #[test]
@@ -1941,5 +1947,456 @@ mod tests {
         let args = schtasks_create_argv(&m, "exe", 14, 30);
         let mo = args.iter().position(|a| a == "/mo").unwrap();
         assert_eq!(args[mo + 1], "1439", "{args:?}");
+    }
+
+    // ---------- T2 pins: apply_all resurrection / interval reset /
+    // basename collisions / schtasks swallow / crafted edges ----------
+    //
+    // Audit refs: audit/w3-scheduler-deep.md findings F2/F3/F4/F5/F7/F8/
+    // F9/F13 and audit/w4-test-gap-round2.md §4.2 + §5 bead T2. These
+    // tests pin CURRENT behavior — they are NOT a fix. Note the header
+    // doc (lines 12-33): the W3-M8 batch already landed partial fixes —
+    // `apply_all` probes `os_registration_present` (macOS: plist must
+    // exist, so a user-deleted LaunchAgent is NOT resurrected) and
+    // `write_launchd` skips `unload;load` when the plist is unchanged
+    // (so the Hourly `StartInterval` clock survives). Where the audit
+    // bug is already fixed the tests assert the fix and cite the
+    // finding; where it still reproduces (Windows no-dedup re-/create,
+    // schtasks failure swallow, basename phantoms, crafted-edge backend
+    // disagreement, Linux persist) the tests pin the buggy behavior so
+    // a later fix cannot change it silently.
+
+    /// F3 (partial fix, macOS side): `load_and_apply_all` (main.rs:477)
+    /// -> `load()` + `apply_all(env)` runs at every UI start — including
+    /// inside scheduled firings (`exe "file" /a /c` goes through
+    /// `run_ui`). CURRENT macOS behavior: `apply_all` probes each entry
+    /// via `os_registration_present` — a missing plist (user-deleted or
+    /// never-created LaunchAgent) is SKIPPED, not resurrected; an
+    /// existing-but-changed plist is healed (rewrite + `unload;load`).
+    /// Pre-W3-M8 this re-registered EVERY entry every launch.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_all_macos_probes_each_entry_no_resurrect_but_heals() {
+        let dir = tmpdir("apply_all_multi");
+        let launchd = dir.join("LaunchAgents");
+        let a = dir.join("a.mcr");
+        let b = dir.join("b.mcr");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&a, "DELAY : 1\n").unwrap();
+        fs::write(&b, "DELAY : 1\n").unwrap();
+        let pa = a.to_string_lossy().into_owned();
+        let pb = b.to_string_lossy().into_owned();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let plist_b = launchd.join("b.mcr - Macro.plist");
+
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all = vec![
+            file_entry(&pa, Frequency::Daily),
+            file_entry(&pb, Frequency::Daily),
+        ];
+
+        // Only A was ever explicitly registered -> only A has a plist.
+        assert_eq!(store.apply(&store.all[0], &env), ApplyOutcome::Applied);
+        assert_eq!(rec.calls().len(), 1);
+
+        // Startup apply_all round 1: A's plist is byte-identical -> no
+        // `unload;load`; B's plist is absent -> skipped, NOT resurrected.
+        store.apply_all(&env);
+        assert_eq!(
+            rec.calls().len(),
+            1,
+            "identical plist must not be unload;loaded (F4 clock reset)"
+        );
+        assert!(!plist_b.exists(), "deleted/never-created agent resurrected (F3)");
+
+        // Change A's schedule -> heal path rewrites + reloads A only;
+        // B stays dead (per-entry probe, not all-or-nothing).
+        store.all[0].time = "10:00".into();
+        store.apply_all(&env);
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[1].1.contains("a.mcr - Macro.plist"),
+            "expected heal reload of A, got {:?}",
+            calls[1]
+        );
+        assert!(!plist_b.exists(), "B resurrected during A's heal");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F4 (fix pinned): the scheduled firing itself (`/a /c`) re-enters
+    /// `run_ui` -> `load_and_apply_all` -> `apply_all`. CURRENT behavior:
+    /// an unchanged plist is never `unload;load`ed, so the Hourly
+    /// `StartInterval` clock keeps running across firings and restarts.
+    /// Pre-fix EVERY apply_all reset the interval (audit F4: "Hourly
+    /// cadence drifts"). A genuinely changed schedule still reloads —
+    /// that is the intended heal.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hourly_start_interval_clock_survives_repeat_apply_all() {
+        let dir = tmpdir("hourly_clock");
+        let launchd = dir.join("LaunchAgents");
+        let mcr = dir.join("hourly.mcr");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let pm = mcr.to_string_lossy().into_owned();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let mut m = file_entry(&pm, Frequency::Hourly);
+        m.interval_hours = 1;
+        m.interval_minutes = 0;
+
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(m.clone());
+
+        // Explicit register -> plist written + one unload;load.
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+        assert_eq!(rec.calls().len(), 1);
+
+        // Simulate 3 scheduled firings / app restarts: apply_all each
+        // time. Identical plist -> ZERO additional launchctl calls ->
+        // StartInterval clock never resets.
+        for round in 0..3 {
+            store.apply_all(&env);
+            assert_eq!(
+                rec.calls().len(),
+                1,
+                "apply_all round {round} reset the interval clock (F4)"
+            );
+        }
+
+        // A real schedule change still heals: new plist -> unload;load.
+        store.all[0].interval_minutes = 30;
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F3/F4 (Windows side — bug NOT fixed): `os_registration_present`
+    /// is unconditionally `true` off-macOS (no cheap unelevated probe),
+    /// so EVERY `apply_all` re-emits `schtasks /create /f` for EVERY
+    /// entry — every app start AND every `/a /c` firing. `/f` overwrites,
+    /// so an elevated run resurrects user-deleted tasks while an
+    /// unelevated run fails silently (F2). There is NO plist-style dedup:
+    /// call count grows linearly with apply_all rounds.
+    #[cfg(windows)]
+    #[test]
+    fn apply_all_windows_reregisters_every_entry_each_launch() {
+        let dir = tmpdir("apply_all_win");
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mcr");
+        let b = dir.join("b.mcr");
+        fs::write(&a, "DELAY : 1\n").unwrap();
+        fs::write(&b, "DELAY : 1\n").unwrap();
+        let pa = a.to_string_lossy().into_owned();
+        let pb = b.to_string_lossy().into_owned();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all = vec![
+            file_entry(&pa, Frequency::Daily),
+            file_entry(&pb, Frequency::Weekly),
+        ];
+
+        store.apply_all(&env);
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 2, "one schtasks /create per entry");
+        assert!(calls.iter().all(|(p, _)| p == "schtasks"));
+        assert!(calls[0].1.contains("/create") && calls[0].1.contains("/f"));
+        assert!(calls[0].1.contains("a.mcr - Macro"), "{:?}", calls[0]);
+        assert!(calls[1].1.contains("b.mcr - Macro"), "{:?}", calls[1]);
+
+        // No dedup: the next launch / firing re-creates BOTH tasks.
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 4, "Windows apply_all has no unchanged-check");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F2 (K13/L60 — bug NOT fixed, pinned): on Windows `apply` returns
+    /// `Applied` UNCONDITIONALLY after `write_schtasks`. `CommandRunner::
+    /// run`/`run_argv` return `()` — there is no failure channel, so a
+    /// rejected schtasks exit code (access denied on `/rl HIGHEST`
+    /// unelevated, bad args) is indistinguishable from success and the
+    /// `scheduled.json` entry persists anyway, retried every launch.
+    /// Needs a real Windows smoke test (w4 T12) — until then this pins
+    /// that the outcome cannot reflect runner failure.
+    #[cfg(windows)]
+    #[test]
+    fn apply_windows_applied_is_unconditional_no_failure_channel() {
+        let dir = tmpdir("apply_win_swallow");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let pm = mcr.to_string_lossy().into_owned();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store_path = dir.join("scheduled.json");
+        let mut store = ScheduledMacros::at_path(store_path.clone());
+
+        // `register` -> apply -> Applied even though `Rec` cannot report
+        // whether schtasks succeeded; the entry upserts + saves anyway.
+        let outcome = store.register(&file_entry(&pm, Frequency::Hourly), &env);
+        assert_eq!(outcome, ApplyOutcome::Applied);
+        assert_eq!(rec.calls().len(), 1);
+        assert_eq!(rec.calls()[0].0, "schtasks");
+        assert_eq!(store.all.len(), 1);
+        assert!(store_path.exists(), "entry persisted despite unverifiable schtasks");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F5 (bug NOT fixed, pinned — store side, all platforms): `task_name`
+    /// uses only the basename (`Path.GetFileName(file) + " - Macro"`)
+    /// but `register` upserts by FULL path. Two `.mcr` files sharing a
+    /// filename in different directories map to ONE OS task/plist while
+    /// BOTH stay in `scheduled.json`; each `apply_all` re-registers both
+    /// so the later Vec entry deterministically wins and the loser is a
+    /// permanent phantom entry. `register` persists on every platform
+    /// (only `Failed` early-returns; `SkippedMissingFile` /
+    /// `UnsupportedPlatform` / `Applied` all save).
+    #[test]
+    fn basename_collision_keeps_phantom_entries_in_store() {
+        let dir = tmpdir("basename_collision");
+        let da = dir.join("dirA");
+        let db = dir.join("dirB");
+        fs::create_dir_all(&da).unwrap();
+        fs::create_dir_all(&db).unwrap();
+        let fa = da.join("x.mcr");
+        let fb = db.join("x.mcr");
+        fs::write(&fa, "DELAY : 1\n").unwrap();
+        fs::write(&fb, "DELAY : 1\n").unwrap();
+        let pa = fa.to_string_lossy().into_owned();
+        let pb = fb.to_string_lossy().into_owned();
+
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        let store_path = dir.join("scheduled.json");
+        let mut store = ScheduledMacros::at_path(store_path.clone());
+        store.register(&file_entry(&pa, Frequency::Daily), &env);
+        store.register(&file_entry(&pb, Frequency::Weekly), &env);
+
+        // Upsert key is the full path -> both entries survive.
+        assert_eq!(store.all.len(), 2, "phantom entry must persist (F5)");
+        assert_ne!(store.all[0].file, store.all[1].file);
+        // ...but they share ONE OS-level task name.
+        assert_eq!(task_name(&store.all[0]), task_name(&store.all[1]));
+        assert_eq!(task_name(&store.all[0]), "x.mcr - Macro");
+        let disk = fs::read_to_string(&store_path).unwrap();
+        assert!(disk.contains(&pa) && disk.contains(&pb), "{disk}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F5 (macOS side — bug NOT fixed, pinned): both colliding entries
+    /// write the SAME plist path `<basename> - Macro.plist`; the second
+    /// `register` overwrites the first's plist (last-in-Vec wins each
+    /// `apply_all`), while `scheduled.json` keeps both entries forever.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn basename_collision_macos_single_plist_last_wins() {
+        let dir = tmpdir("basename_collision_mac");
+        let da = dir.join("dirA");
+        let db = dir.join("dirB");
+        fs::create_dir_all(&da).unwrap();
+        fs::create_dir_all(&db).unwrap();
+        let fa = da.join("x.mcr");
+        let fb = db.join("x.mcr");
+        fs::write(&fa, "DELAY : 1\n").unwrap();
+        fs::write(&fb, "DELAY : 1\n").unwrap();
+        let pa = fa.to_string_lossy().into_owned();
+        let pb = fb.to_string_lossy().into_owned();
+
+        let launchd = dir.join("LaunchAgents");
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+
+        store.register(&file_entry(&pa, Frequency::Daily), &env);
+        store.register(&file_entry(&pb, Frequency::Weekly), &env);
+
+        // Exactly ONE plist on disk — B's registration clobbered A's.
+        let plists: Vec<PathBuf> = fs::read_dir(&launchd)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "plist"))
+            .collect();
+        assert_eq!(plists.len(), 1, "expected single shared plist: {plists:?}");
+        assert_eq!(plists[0].file_name().unwrap(), "x.mcr - Macro.plist");
+        let plist = fs::read_to_string(&plists[0]).unwrap();
+        assert!(plist.contains(&pb), "last-registered entry must win: {plist}");
+        assert!(!plist.contains(&pa), "{plist}");
+        // Each register still ran its own unload;load.
+        assert_eq!(rec.calls().len(), 2);
+        // ...while the store keeps BOTH phantom entries.
+        assert_eq!(store.all.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F5 (Windows side — bug NOT fixed, pinned): colliding entries emit
+    /// two `schtasks /create` calls with the SAME `/tn` task name — the
+    /// second `/f`-overwrite wins OS-side while both stay in JSON.
+    #[cfg(windows)]
+    #[test]
+    fn basename_collision_windows_same_tn() {
+        let dir = tmpdir("basename_collision_win");
+        fs::create_dir_all(&dir).unwrap();
+        let da = dir.join("dirA");
+        let db = dir.join("dirB");
+        fs::create_dir_all(&da).unwrap();
+        fs::create_dir_all(&db).unwrap();
+        let fa = da.join("x.mcr");
+        let fb = db.join("x.mcr");
+        fs::write(&fa, "DELAY : 1\n").unwrap();
+        fs::write(&fb, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.register(
+            &file_entry(&fa.to_string_lossy().into_owned(), Frequency::Daily),
+            &env,
+        );
+        store.register(
+            &file_entry(&fb.to_string_lossy().into_owned(), Frequency::Weekly),
+            &env,
+        );
+
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 2);
+        for (_, args) in &calls {
+            assert!(args.contains("/tn"), "{args}");
+            assert!(args.contains("\"x.mcr - Macro\""), "{args}");
+            assert!(args.contains("/f"), "{args}");
+        }
+        assert_eq!(store.all.len(), 2, "phantom entries persist (F5)");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F9 (bug NOT fixed, pinned): on Linux `apply` returns
+    /// `UnsupportedPlatform` but `register` still upserts + saves —
+    /// `scheduled.json` accumulates entries that were never applied to
+    /// any OS scheduler, and the UI shows no message (only `Failed`
+    /// gets a dialog; `UnsupportedPlatform` is `eprintln!`-only).
+    /// The original is Windows-only; xplat behaviour unverifiable.
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
+    fn register_unsupported_platform_still_persists_entry() {
+        let dir = tmpdir("unsupported_persist");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let pm = mcr.to_string_lossy().into_owned();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store_path = dir.join("scheduled.json");
+        let mut store = ScheduledMacros::at_path(store_path.clone());
+
+        let outcome = store.register(&file_entry(&pm, Frequency::Daily), &env);
+        assert_eq!(outcome, ApplyOutcome::UnsupportedPlatform);
+        assert!(rec.calls().is_empty(), "no OS command on unsupported platform");
+        // ...yet the entry IS persisted — a never-applied phantom.
+        assert_eq!(store.all.len(), 1);
+        assert!(store_path.exists());
+        let disk = fs::read_to_string(&store_path).unwrap();
+        assert!(disk.contains("test.mcr"), "{disk}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F8/BA28 (bug NOT fixed, pinned): crafted `DayOfWeek` outside
+    /// 0..=6 — the two backends disagree AND both differ from the
+    /// reference. Reference `ScheduleForm.ConvertDayOfWeek`: `_ => AllDays(127)`
+    /// = EVERY day of the week. CURRENT: launchd `Weekday` clamps into
+    /// 0..=6 (7 -> 6 = Saturday, -1 -> 0 = Sunday); schtasks `day_name`
+    /// falls through to "Sunday" -> `/d SUN`. Crafted `scheduled.json`
+    /// only — the UI picker can't produce it.
+    #[test]
+    fn crafted_day_of_week_backends_disagree_with_reference_alldays() {
+        // schtasks side: day_name(7)/(-1)/(42) all hit `_` -> Sunday.
+        for dow in [7, -1, 42] {
+            let mut m = entry(Frequency::Weekly);
+            m.day_of_week = dow;
+            let args = schtasks_create_argv(&m, "exe", 14, 30);
+            let d = args.iter().position(|a| a == "/d").unwrap();
+            assert_eq!(args[d + 1], "SUN", "day_of_week={dow}: {args:?}");
+        }
+        // launchd side (plist text is platform-independent — assertable
+        // on every OS): 7 -> Weekday 6 (Saturday), -1 -> 0 (Sunday),
+        // 42 -> 6 (Saturday).
+        for (dow, want) in [(7, 6), (-1, 0), (42, 6)] {
+            let mut m = entry(Frequency::Weekly);
+            m.day_of_week = dow;
+            let plist = launchd_plist(&m, "exe", 14, 30);
+            assert!(
+                plist.contains(&format!("<key>Weekday</key><integer>{want}</integer>")),
+                "day_of_week={dow}: {plist}"
+            );
+        }
+        // Reference note: `ConvertDayOfWeek(_) => AllDays(127)` — the
+        // original would schedule EVERY day; neither backend does.
+    }
+
+    /// F7 (bug NOT fixed, pinned): crafted `IntervalHours=0,
+    /// IntervalMinutes=0` — the UI enforces minutes>=1 (ScheduleForm
+    /// NumericUpDown), so only hand-edited `scheduled.json` reaches it.
+    /// CURRENT: schtasks emits `/sc minute /mo 1` (every 1 minute) and
+    /// launchd floors `StartInterval` at 60 s (also every minute). The
+    /// reference's `TimeSpan(0,0,0)` `Repetition.Interval` is degenerate —
+    /// Task Scheduler would likely reject or ignore it.
+    #[test]
+    fn crafted_hourly_zero_interval_both_backends_floor_to_one_minute() {
+        let mut m = entry(Frequency::Hourly);
+        m.interval_hours = 0;
+        m.interval_minutes = 0;
+
+        // schtasks: falls to the minute arm, /mo clamps 1..=1439 -> 1.
+        let args = schtasks_create_argv(&m, "exe", 14, 30);
+        let sc = args.iter().position(|a| a == "/sc").unwrap();
+        let mo = args.iter().position(|a| a == "/mo").unwrap();
+        assert_eq!(args[sc + 1], "minute", "{args:?}");
+        assert_eq!(args[mo + 1], "1", "{args:?}");
+
+        // launchd: StartInterval = max(60, 0*3600 + 0*60) = 60.
+        let plist = launchd_plist(&m, "exe", 14, 30);
+        assert!(
+            plist.contains("<key>StartInterval</key><integer>60</integer>"),
+            "{plist}"
+        );
+    }
+
+    /// F13 (bug NOT fixed, pinned): the original has ONE
+    /// `dateTimePicker1` value feeding date AND time (ScheduleForm.cs:92);
+    /// `scheduled.json` splits them into `FirstRun` (date) and `Time`
+    /// (hh:mm), so crafted entries can disagree. CURRENT OneTime
+    /// behavior: `onetime_start` takes the DATE from `FirstRun` but the
+    /// wall-clock hh:mm from `Time` — the time inside `FirstRun` is
+    /// discarded. Both backends agree on the split.
+    #[test]
+    fn crafted_onetime_first_run_date_with_time_field_overrides_clock() {
+        let mut m = entry(Frequency::OneTime);
+        // FirstRun says 09:15; entry().time = "14:30" — they disagree.
+        m.first_run = "2099-06-10T09:15:00".into();
+
+        // launchd: Year/Month/Day from FirstRun's date, Hour/Minute from
+        // `Time` — NOT FirstRun's own 09:15.
+        let plist = launchd_plist(&m, "exe", 14, 30);
+        assert!(plist.contains("<key>Year</key><integer>2099</integer>"), "{plist}");
+        assert!(plist.contains("<key>Month</key><integer>6</integer>"), "{plist}");
+        assert!(plist.contains("<key>Day</key><integer>10</integer>"), "{plist}");
+        assert!(plist.contains("<key>Hour</key><integer>14</integer>"), "{plist}");
+        assert!(plist.contains("<key>Minute</key><integer>30</integer>"), "{plist}");
+
+        // schtasks agrees: /sd from FirstRun's date, /st from `Time`.
+        let args = schtasks_create_argv(&m, "exe", 14, 30);
+        let sd = args.iter().position(|a| a == "/sd").unwrap();
+        let st = args.iter().position(|a| a == "/st").unwrap();
+        assert_eq!(args[sd + 1], "2099/06/10", "{args:?}");
+        assert_eq!(args[st + 1], "14:30", "{args:?}");
+        // (Recurring frequencies ignore FirstRun's date on launchd
+        // entirely — Daily emits no date keys; pinned by
+        // plist_daily_has_calendar_interval + schtasks_recurring_past_
+        // first_run_clamps_sd_but_keeps_time above.)
     }
 }
