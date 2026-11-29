@@ -1,10 +1,12 @@
 # .mcr fixture corpus
 
 Fixtures for the OpenMacroRecorder `.mcr` text format, derived from the
-verified C# port parser at
-`reference-design/src/MacroEngine/MacroCommand.cs` (`CreateFromCommandString`,
-`ReadCommandsFromFile`) and the per-command `ToString()` writers in
-`reference-design/src/MacroEngine/Commands/*.cs`.
+clean-room analysis at `/Users/tranquangdang21/Projects/OpenMacroRecorder-re`
+(`src-reference/MacroRecorder/MacroRecorder/MacroCommand.cs` —
+`CreateFromCommandString`, `ReadCommandsFromFile` — and the flat
+`src-reference/MacroRecorder/MacroRecorder/*Command.cs` `ToString()`
+writers). Older `reference-design` citations were historical; that tree was
+removed 2026-11-29.
 
 ## Global format rules (apply to every file)
 
