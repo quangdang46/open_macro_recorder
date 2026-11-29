@@ -131,6 +131,16 @@ fn run(self_bytes: Result<Vec<u8>>) -> Result<i32> {
 }
 
 fn main() -> ExitCode {
+    // Keep `RUNNER_TEMPLATE_MARKER` bytes in this binary's image:
+    // `openrecorder-compile` requires them when validating a `--runner`
+    // template (the analogue of the original's
+    // `AssemblyDefinition.ReadAssembly` throw on non-assemblies).
+    // `black_box` stops the linker/optimizer from dropping the constant
+    // as unused — without it a stripped runner would fail every compile.
+    std::hint::black_box((
+        openrecorder_app::RUNNER_TEMPLATE_MARKER.as_ptr(),
+        openrecorder_app::RUNNER_TEMPLATE_MARKER.len(),
+    ));
     // `-h`/`--help` only applies when there is nothing to play: the
     // original `extp_etl` runner ignores argv entirely, so a compiled
     // exe invoked as `macro.exe --help` must still play its embedded

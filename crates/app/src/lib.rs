@@ -33,8 +33,20 @@ pub mod scheduler;
 /// Separator between the runner template bytes and the appended payload.
 /// Chosen to be vanishingly unlikely inside a binary or `.mcr` text; the
 /// extractor validates the length trailer and requires the payload to end
-/// exactly at EOF, so accidental in-file occurrences are rejected.
+/// exactly at EOF (or at a recognized overlay boundary — see
+/// [`extract_embedded_payload`]), so accidental in-file occurrences are
+/// rejected.
 pub const PAYLOAD_MAGIC: &[u8] = b"\n-- openrecorder-rs compiled macro payload v1 --\n";
+
+/// Marker bytes every `openrecorder-run` build carries in its image so
+/// [`compile_commands`] can verify a `--runner` template really IS the
+/// runner — the analogue of the original's
+/// `AssemblyDefinition.ReadAssembly` + `GetResByName` throwing when the
+/// template is not the expected assembly. `openrecorder-run` keeps the
+/// bytes alive via `black_box` in `main`; `compile_commands` itself also
+/// references the constant, so the bytes land in the runner's `.rodata`
+/// through the shared rlib object as well.
+pub const RUNNER_TEMPLATE_MARKER: &[u8] = b"openrecorder-rs:openrecorder-run:runner-template:v1";
 
 /// Byte length of the little-endian u64 payload length following the magic.
 const PAYLOAD_LEN_SIZE: usize = 8;
@@ -71,12 +83,30 @@ pub fn append_payload(template: &[u8], payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Recover the appended payload from compiled-exe bytes. Tries every magic
-/// occurrence from the end backwards and accepts the first whose length
-/// field lands exactly on EOF — this skips the magic constant embedded in
-/// the runner's own `.rodata` and tolerates the string appearing inside the
-/// payload itself.
+/// Recover the appended payload from compiled-exe bytes. Two passes over
+/// the magic occurrences (each scanned right-to-left so the real appended
+/// magic — which precedes the payload — is found before any magic the
+/// payload text itself contains):
+///
+/// 1. **Strict**: accept the first occurrence whose length field lands
+///    the payload end exactly on EOF or on the Authenticode
+///    certificate-table start ([`pe_signed_payload_end`]). This is the
+///    precise framing check and is tried first so payloads containing
+///    magic-like bytes can't false-positive.
+/// 2. **Overlay-tolerant**: accept the first (rightmost) occurrence
+///    whose `payload_start + len <= EOF` — i.e. the payload ends where
+///    its own length says and ANY trailing bytes are ignored. The
+///    original's Cecil resource-swap lives INSIDE the PE image, so it is
+///    immune to arbitrary post-image overlays (concatenated files,
+///    non-Authenticode signature schemes, installer wrappers, Mach-O
+///    `codesign` blobs); this pass is the port's analogue. It only runs
+///    when the strict pass found nothing, so a payload that already
+///    validates exactly is never reinterpreted.
 pub fn extract_embedded_payload(bytes: &[u8]) -> Option<&[u8]> {
+    extract_payload_pass(bytes, false).or_else(|| extract_payload_pass(bytes, true))
+}
+
+fn extract_payload_pass(bytes: &[u8], allow_trailing_overlay: bool) -> Option<&[u8]> {
     // Authenticode signing (and other overlay tools) append data AFTER
     // the payload — the PKCS#7 certificate table lives at end-of-file,
     // pointed to by `IMAGE_DIRECTORY_ENTRY_SECURITY` (a file offset,
@@ -101,7 +131,14 @@ pub fn extract_embedded_payload(bytes: &[u8]) -> Option<&[u8]> {
             let lands_at = |end: usize| start.checked_add(payload_len) == Some(end);
             let exact = lands_at(bytes.len());
             let signed = signed_end.is_some_and(lands_at);
-            if exact || signed {
+            // Overlay pass: the payload need only fit before EOF —
+            // trailing bytes (signature blobs, concatenated data) are
+            // ignored like the original's in-PE resource read.
+            let overlaid = allow_trailing_overlay
+                && start
+                    .checked_add(payload_len)
+                    .is_some_and(|end| end <= bytes.len());
+            if exact || signed || overlaid {
                 return Some(&bytes[start..start + payload_len]);
             }
         }
@@ -179,6 +216,26 @@ fn find_magic(haystack: &[u8]) -> Option<usize> {
         .rposition(|w| w == PAYLOAD_MAGIC)
 }
 
+/// Whether `bytes` start with a known executable-image magic — PE (`MZ`),
+/// ELF, Mach-O (32/64-bit, both endians) or a FAT/universal binary.
+/// Used to (a) gate payload extraction so plain text files can't be
+/// mistaken for compiled exes, and (b) sanity-check the `--runner`
+/// template before embedding (the original's
+/// `AssemblyDefinition.ReadAssembly` threw on non-assemblies).
+fn is_executable_image(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && (bytes.starts_with(b"MZ")
+            || bytes.starts_with(b"\x7fELF")
+            || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
+            || bytes.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
+            || bytes.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
+            || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+            || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+            || bytes.starts_with(&[0xbe, 0xba, 0xfe, 0xca])
+            || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbf])
+            || bytes.starts_with(&[0xbf, 0xba, 0xfe, 0xca]))
+}
+
 /// Where a runnable payload's text came from — decides the parse mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PayloadSource {
@@ -209,11 +266,21 @@ pub fn payload_from_bytes(bytes: &[u8]) -> Result<(String, PayloadSource)> {
     // The original `new StreamReader(stream)` decodes UTF-8 with U+FFFD
     // replacement and never fails on byte content — same for the
     // non-compiled file branch.
-    if let Some(payload) = extract_embedded_payload(bytes) {
-        return Ok((
-            eng::mcr::decode_csharp_bytes(payload),
-            PayloadSource::CompiledExe,
-        ));
+    //
+    // Extraction is gated on executable-image magic: a compiled exe is
+    // ALWAYS `openrecorder-run` bytes + overlay, so it starts with PE /
+    // ELF / Mach-O magic. Without the gate, a crafted TEXT file
+    // containing `PAYLOAD_MAGIC + u64len + text` at EOF would be
+    // misclassified `CompiledExe` — tolerant per-line parse plus
+    // `abortkey=` trailer extraction — bypassing the strict
+    // `ReadCommandsFromFile` parse a `.mcr`/`.mcrpack` must get.
+    if is_executable_image(bytes) {
+        if let Some(payload) = extract_embedded_payload(bytes) {
+            return Ok((
+                eng::mcr::decode_csharp_bytes(payload),
+                PayloadSource::CompiledExe,
+            ));
+        }
     }
     Ok((
         eng::mcr::decode_csharp_bytes(bytes),
@@ -326,23 +393,26 @@ pub fn compile_commands(
     })?;
 
     // The template must be a runnable executable — the C#
-    // `AssemblyDefinition.ReadAssembly` throws on non-assemblies; the
-    // port previously accepted any readable file verbatim. Require a
-    // known binary magic (PE / Mach-O / ELF / FAT).
-    let magic_ok = template.len() >= 4
-        && (template.starts_with(b"MZ")
-            || template.starts_with(b"\x7fELF")
-            || template.starts_with(&[0xfe, 0xed, 0xfa, 0xce])
-            || template.starts_with(&[0xfe, 0xed, 0xfa, 0xcf])
-            || template.starts_with(&[0xce, 0xfa, 0xed, 0xfe])
-            || template.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
-            || template.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
-            || template.starts_with(&[0xbe, 0xba, 0xfe, 0xca])
-            || template.starts_with(&[0xca, 0xfe, 0xba, 0xbf])
-            || template.starts_with(&[0xbf, 0xba, 0xfe, 0xca]));
-    if !magic_ok {
+    // `AssemblyDefinition.ReadAssembly` throws on non-assemblies. The
+    // port requires BOTH a known binary magic (PE / Mach-O / ELF / FAT)
+    // AND the [`RUNNER_TEMPLATE_MARKER`] bytes every `openrecorder-run`
+    // build carries: magic alone would accept any foreign executable
+    // and produce a "Build successful" exe whose appended payload is
+    // dead bytes (the foreign program runs instead of the macro).
+    if !is_executable_image(&template) {
         bail!(
             "runner template {} is not a runnable executable",
+            runner_template.display()
+        );
+    }
+    if !template
+        .windows(RUNNER_TEMPLATE_MARKER.len())
+        .any(|w| w == RUNNER_TEMPLATE_MARKER)
+    {
+        bail!(
+            "runner template {} is not the `openrecorder-run` binary \
+             (missing runner marker) — pass the `openrecorder-run` \
+             executable built from this workspace",
             runner_template.display()
         );
     }
@@ -803,8 +873,11 @@ mod tests {
             text.push_str("DELAY : 1\n");
         }
         std::fs::write(&mcr, &text).unwrap();
-        // Mach-O magic so the runnable-executable guard accepts the fake.
-        std::fs::write(&runner, b"\xcf\xfa\xed\xfeFAKE-RUNNER").unwrap();
+        // Mach-O magic + runner marker so the template guards accept
+        // the fake (executable image AND `openrecorder-run` identity).
+        let mut fake_runner = b"\xcf\xfa\xed\xfeFAKE-RUNNER".to_vec();
+        fake_runner.extend_from_slice(RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &fake_runner).unwrap();
 
         let report = compile_macro(
             &mcr,
@@ -1132,7 +1205,9 @@ mod tests {
         let mcr = tmp.join("same.mcr");
         std::fs::write(&mcr, "DELAY : 1\n").unwrap();
         let runner = tmp.join("runner-fake");
-        std::fs::write(&runner, b"\xcf\xfa\xed\xfeFAKE-RUNNER").unwrap();
+        let mut fake_runner = b"\xcf\xfa\xed\xfeFAKE-RUNNER".to_vec();
+        fake_runner.extend_from_slice(RUNNER_TEMPLATE_MARKER);
+        std::fs::write(&runner, &fake_runner).unwrap();
 
         let err = compile_macro(
             &mcr,
@@ -1148,6 +1223,117 @@ mod tests {
         );
         // The source file is untouched.
         assert_eq!(std::fs::read(&mcr).unwrap(), b"DELAY : 1\n");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn extract_tolerates_arbitrary_trailing_overlay() {
+        // W4-M6: the original's in-PE resource is immune to ANY
+        // post-image overlay; the strict pass only knows the
+        // Authenticode cert table, so the overlay-tolerant second pass
+        // must recover the payload when arbitrary bytes follow it.
+        let payload = b"DELAY : 5\nabortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
+        for overlay in [
+            &b"\x30\x82\x01\x00NOT-A-CERT"[..], // non-PE overlay
+            b"concatenated-file-bytes",
+            b"\x00\x01\x02\x03binary-signature-blob",
+        ] {
+            let mut exe = append_payload(b"RUNNER", payload);
+            exe.extend_from_slice(overlay);
+            assert_eq!(
+                extract_embedded_payload(&exe),
+                Some(&payload[..]),
+                "overlay {overlay:?} must not break extraction"
+            );
+        }
+        // A payload ending exactly at EOF still validates via the strict
+        // pass (unchanged behaviour).
+        let exe = append_payload(b"RUNNER", payload);
+        assert_eq!(extract_embedded_payload(&exe), Some(&payload[..]));
+    }
+
+    #[test]
+    fn extract_overlay_pass_does_not_weaken_exact_framing() {
+        // Magic + a length that lands PAST eof must still be rejected —
+        // the overlay pass only ignores TRAILING bytes, it does not
+        // truncate an over-long payload claim.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(b"runner");
+        bad.extend_from_slice(PAYLOAD_MAGIC);
+        bad.extend_from_slice(&((1usize << 20) as u64).to_le_bytes());
+        bad.extend_from_slice(b"tiny");
+        bad.extend_from_slice(b"overlay");
+        assert_eq!(extract_embedded_payload(&bad), None);
+    }
+
+    #[test]
+    fn payload_from_bytes_ignores_text_container_confusion() {
+        // W4-M10: a crafted TEXT file containing `magic + u64len + text`
+        // at EOF must NOT be classified `CompiledExe` — it has no
+        // executable-image magic, so it falls through to the raw-text
+        // (`.mcrpack`/`.mcr`) path and gets the strict parse.
+        let payload_text = "DELAY : 5\n";
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(b"DELAY : 1\n");
+        crafted.extend_from_slice(PAYLOAD_MAGIC);
+        crafted.extend_from_slice(&(payload_text.len() as u64).to_le_bytes());
+        crafted.extend_from_slice(payload_text.as_bytes());
+        // Sanity: the framing alone WOULD extract if we asked directly.
+        assert_eq!(
+            extract_embedded_payload(&crafted),
+            Some(payload_text.as_bytes())
+        );
+        let (text, source) = payload_from_bytes(&crafted).unwrap();
+        assert_eq!(source, PayloadSource::RawMcrPack);
+        assert_eq!(text, String::from_utf8_lossy(&crafted));
+
+        // The same bytes behind an executable-image magic still extract.
+        let mut fake_exe = b"MZ".to_vec();
+        fake_exe.extend_from_slice(&crafted);
+        let (text, source) = payload_from_bytes(&fake_exe).unwrap();
+        assert_eq!(source, PayloadSource::CompiledExe);
+        assert_eq!(text, payload_text);
+    }
+
+    #[test]
+    fn compile_commands_rejects_foreign_executable_template() {
+        // W4-M7: any executable-magic file used to pass the runner
+        // check and produce a dead-payload exe. The marker requirement
+        // now rejects foreign binaries like the original's
+        // `ReadAssembly`/resource lookup threw on non-`extp.etl` input.
+        let tmp = std::env::temp_dir().join(format!("or_compile_tpl_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mcr = tmp.join("in.mcr");
+        let out = tmp.join("out.exe");
+        std::fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let commands = eng::mcr::parse_commands("DELAY : 1\n").unwrap();
+
+        for (name, bytes) in [
+            ("pe-no-marker", &b"MZ\x90\x00\x03\x00\x00\x00FAKE-PE"[..]),
+            ("elf-no-marker", &b"\x7fELF\x02\x01\x01\x00FAKE-ELF"[..]),
+            ("macho-no-marker", &b"\xcf\xfa\xed\xfeFAKE-MACHO"[..]),
+            ("text-no-marker", &b"not even an executable"[..]),
+        ] {
+            let runner = tmp.join(name);
+            std::fs::write(&runner, bytes).unwrap();
+            let err = compile_commands(
+                &commands,
+                &out,
+                &runner,
+                &eng::CompiledExeSettings::default(),
+                true,
+            )
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("runner template"),
+                "{name}: unexpected error {msg}"
+            );
+            assert!(
+                !out.exists(),
+                "{name}: output must not be written on template rejection"
+            );
+        }
         std::fs::remove_dir_all(&tmp).ok();
     }
 }
