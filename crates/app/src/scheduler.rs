@@ -22,7 +22,9 @@
 //!   not resurrected every launch — matching the reference original,
 //!   which never re-registers at startup (Task Scheduler owns
 //!   persistence) and the Windows side, where unelevated
-//!   `schtasks /create /f` silently fails (W3-M8/F3).
+//!   `schtasks /create /f` silently fails (W3-M8/F3). OneTime entries
+//!   whose picked start has passed are skipped entirely — re-arming a
+//!   fired "once" task is the w10-registry-equiv re-fire bug.
 //! - **Windows**: `schtasks /create /tn "<file> - Macro" /tr ... /f
 //!   /rl HIGHEST /it` — the xplat argument strings (lowercase `/sc`,
 //!   `/sd yyyy/MM/dd`) plus `/rl HIGHEST` and `/it`, matching the
@@ -475,9 +477,23 @@ impl ScheduledMacros {
     /// unelevated `schtasks /create /f` fails silently (W3-M8/F3).
     /// Explicit (re)scheduling via [`ScheduledMacros::register`] /
     /// [`ScheduledMacros::apply`] is unaffected and still writes.
+    ///
+    /// OneTime entries whose picked start has already passed are skipped
+    /// outright ([`onetime_pick_passed`]): their registered task either
+    /// already fired or is still pending at the date it was registered
+    /// with, and re-applying can only roll `onetime_start` forward to a
+    /// fresh "now+1min" boundary — rewriting the plist / re-`/create`
+    /// `/f`-ing the schtasks task and firing the "once" macro again
+    /// ~1 minute after EVERY app start, forever (w10-registry-equiv).
+    /// The reference original never re-registers at startup, so a fired
+    /// Once-task stays fired. A OneTime whose pick is still in the
+    /// future produces a byte-identical spec and is unaffected.
     pub fn apply_all(&self, env: &SchedulerEnv) {
         for m in &self.all {
             if !self.os_registration_present(m, env) {
+                continue;
+            }
+            if m.frequency == Frequency::OneTime && onetime_pick_passed(m) {
                 continue;
             }
             self.apply(m, env);
@@ -765,6 +781,37 @@ fn parse_offset_datetime(s: &str) -> Option<NaiveDateTime> {
     )
 }
 
+/// The un-rolled OneTime boundary: `FirstRun`'s date at the wall-clock
+/// `hh:mm` from `Time` (same `unwrap_or(first)` fallback as
+/// [`onetime_start`]). This is the datetime the user actually picked —
+/// [`onetime_start`] only deviates from it by rolling a *past* pick
+/// forward to "now + 1 minute".
+fn onetime_candidate(m: &ScheduledMacro, hh: i32, mm: i32) -> NaiveDateTime {
+    let first = first_run_date(m);
+    NaiveDate::from_ymd_opt(first.year(), first.month(), first.day())
+        .and_then(|d| {
+            d.and_hms_opt(
+                hh.clamp(0, 23) as u32,
+                mm.clamp(0, 59) as u32,
+                0,
+            )
+        })
+        .unwrap_or(first)
+}
+
+/// Whether a OneTime entry's picked start has already passed — i.e.
+/// [`onetime_start`] would roll forward to a fresh "now+1min" boundary
+/// instead of reproducing a stable spec. [`ScheduledMacros::apply_all`]
+/// skips these entries: re-applying would rewrite the plist/schtasks
+/// task with a NEW future date and fire the "once" macro again ~1
+/// minute after every app start, forever (w10-registry-equiv). The
+/// reference original never re-registers at startup — a fired
+/// Once-task stays fired.
+fn onetime_pick_passed(m: &ScheduledMacro) -> bool {
+    let (hh, mm) = parse_time(&m.time);
+    onetime_candidate(m, hh, mm) <= Local::now().naive_local()
+}
+
 /// Effective OneTime fire datetime (date + wall-clock `hh:mm`).
 ///
 /// The original sets `trigger.StartBoundary = dateTimePicker1.Value` on
@@ -779,16 +826,7 @@ fn parse_offset_datetime(s: &str) -> Option<NaiveDateTime> {
 /// strictly in the future: `now + 1min` truncated to the minute still
 /// lands ahead of `now`).
 fn onetime_start(m: &ScheduledMacro, hh: i32, mm: i32) -> NaiveDateTime {
-    let first = first_run_date(m);
-    let dt = NaiveDate::from_ymd_opt(first.year(), first.month(), first.day())
-        .and_then(|d| {
-            d.and_hms_opt(
-                hh.clamp(0, 23) as u32,
-                mm.clamp(0, 59) as u32,
-                0,
-            )
-        })
-        .unwrap_or(first);
+    let dt = onetime_candidate(m, hh, mm);
     let now = Local::now().naive_local();
     if dt > now {
         return dt;
@@ -1775,6 +1813,96 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// w10-registry-equiv: a fired/missed OneTime must NOT be re-armed
+    /// by startup `apply_all`. `onetime_start` rolls a past pick forward
+    /// to "now+1min"; before the fix every apply_all rewrote the plist
+    /// with a NEW rolled date -> `unload;load` -> the "once" macro fired
+    /// again ~1min after every app start, forever. Now apply_all skips
+    /// past-OneTime entries entirely; explicit `apply`/`register` still
+    /// re-arms (the original's CreateOrUpdate on OK click).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_all_does_not_rearm_past_onetime() {
+        let dir = tmpdir("onetime_no_rearm");
+        let launchd = dir.join("LaunchAgents");
+        let mcr = dir.join("test.mcr");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let mut m = entry(Frequency::OneTime);
+        m.file = mcr.to_string_lossy().into_owned();
+        m.first_run = "2020-01-01T00:00:00".into(); // long past -> rolls
+        let plist_path = launchd.join("test.mcr - Macro.plist");
+
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(m.clone());
+
+        // Explicit apply registers the rolled-forward "run once soon"
+        // spec (register() path — unaffected by the apply_all skip).
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+        assert_eq!(rec.calls().len(), 1);
+        let plist_v1 = fs::read(&plist_path).unwrap();
+
+        // Startup apply_all rounds: the pick is past -> skip entirely.
+        // No rewrite, no unload;load -> the Once-task cannot re-fire.
+        for round in 0..3 {
+            store.apply_all(&env);
+            assert_eq!(
+                rec.calls().len(),
+                1,
+                "apply_all round {round} re-armed a past OneTime"
+            );
+            assert_eq!(
+                fs::read(&plist_path).unwrap(),
+                plist_v1,
+                "apply_all round {round} churned the plist"
+            );
+        }
+
+        // Explicit re-apply still works (user re-schedules via the
+        // dialog): Applied, plist present. Whether launchctl re-runs
+        // depends on the minute boundary of the rolled date, so only
+        // the outcome is pinned here.
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+        assert!(plist_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Companion pin: a OneTime whose pick is still in the FUTURE is
+    /// NOT skipped — apply_all keeps healing it (here: a changed
+    /// schedule rewrites + reloads like any other entry).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_all_still_heals_future_onetime() {
+        let dir = tmpdir("onetime_future_heal");
+        let launchd = dir.join("LaunchAgents");
+        let mcr = dir.join("test.mcr");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let mut m = entry(Frequency::OneTime); // first_run 2099 — future
+        m.file = mcr.to_string_lossy().into_owned();
+        m.time = "10:00".into();
+
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(m.clone());
+
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+        assert_eq!(rec.calls().len(), 1);
+
+        // Identical spec -> no reload; changed Time -> heal reload.
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 1);
+        store.all[0].time = "11:00".into();
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 2, "future OneTime lost its heal path");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(windows)]
     #[test]
     fn apply_windows_runs_schtasks_create() {
@@ -2113,6 +2241,47 @@ mod tests {
         // No dedup: the next launch / firing re-creates BOTH tasks.
         store.apply_all(&env);
         assert_eq!(rec.calls().len(), 4, "Windows apply_all has no unchanged-check");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// w10-registry-equiv (Windows side of the same bug): a past-OneTime
+    /// re-`/create /f`-d at every launch re-arms `/sc once` with a fresh
+    /// rolled `/sd`+`/st` -> the macro fires ~1min after every app start.
+    /// apply_all now skips past-OneTime picks entirely; a future OneTime
+    /// still re-registers (the heal path is preserved).
+    #[cfg(windows)]
+    #[test]
+    fn apply_all_windows_skips_past_onetime_but_heals_future() {
+        let dir = tmpdir("apply_all_win_onetime");
+        fs::create_dir_all(&dir).unwrap();
+        let past = dir.join("past.mcr");
+        let future = dir.join("future.mcr");
+        fs::write(&past, "DELAY : 1\n").unwrap();
+        fs::write(&future, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut past_entry = file_entry(past.to_str().unwrap(), Frequency::OneTime);
+        past_entry.first_run = "2020-01-01T00:00:00".into(); // past -> skip
+        let future_entry = file_entry(future.to_str().unwrap(), Frequency::OneTime); // 2099
+
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all = vec![past_entry, future_entry];
+
+        store.apply_all(&env);
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 1, "past OneTime must not be re-created: {calls:?}");
+        assert!(calls[0].1.contains("/sc once"), "{:?}", calls[0]);
+        assert!(
+            calls[0].1.contains("future.mcr"),
+            "only the future OneTime should register: {:?}",
+            calls[0]
+        );
+        assert!(!calls[0].1.contains("past.mcr"), "{:?}", calls[0]);
+
+        // Repeat launches keep skipping the past entry.
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 2, "past OneTime re-armed on 2nd launch");
         let _ = fs::remove_dir_all(&dir);
     }
 
