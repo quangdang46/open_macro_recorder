@@ -550,6 +550,9 @@ fn every_fixture_command_count_is_pinned() {
         ("74-fuzz-encoding-boms-utf32be.mcr", 2),
         ("74-fuzz-encoding-boms-utf32le.mcr", 2),
         ("79-fuzz-escapes.mcr", 33),
+        // T7 dedicated WAIT FOR window fixtures (audit w4-test-gap-round2).
+        ("84-wait-for-window-match.mcr", 13),
+        ("85-wait-for-window-modes.mcr", 11),
     ];
     for (name, expected) in EXPECTED {
         let actual = parse_fixture(name).len();

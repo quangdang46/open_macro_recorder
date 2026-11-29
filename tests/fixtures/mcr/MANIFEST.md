@@ -361,3 +361,16 @@ tests pin the PORT's actual behaviour, not reference-confirmed outcomes.
 | `81-fuzz-unknowns` | Unknown-line handling: Rust skip vs C# null->NRE whole-file divergence; `abortkey=Esc` trailer, empty `fields[0]`, CJK keyword, embedded NUL, over-long Mouse tail. 15 lines skip / 8 abort / 1 blank; file aborts line 11. | ABORT |
 | `82-fuzz-huge` | Pathological sizes (~3.8MB, 100 008 lines): 10k-separator GOTO/Mouse, 1MB LABEL, 1MB FIND IMAGE base64 (aborts line 4 — decode fails before the 100k `DELAY : 1` tail), alternating delay prefixes, 50k non-BMP LABEL chars, 500KB TYPE TEXT. `parse_commands_lossy` keeps the first 3 commands. | ABORT |
 | `83-fuzz-roundtrip` | `to_line`->parse identity battery: ` :: `/`{#crlf#}` escape round-trips, MOVE WINDOW `StateCode` swap (-1/3/99 -> 0), REPEAT setter ordering (prompt flag zeroes count), numeric mouse discriminants (999/-3 -> `Other(n)`, 526 -> HorizontalWheel), negative/wrapping rects (masked — `FF0000` hex color aborts first, line 22). | ABORT |
+
+## Fixtures 84-85 — dedicated WAIT FOR window corpus (audit T7)
+
+Two fixtures closing the thinnest canonical-command coverage gap
+(`WAIT FOR` had only scattered lines across the `22-*` series). Both
+parse cleanly, round-trip through both serializers, and are played to
+completion in `playback_fixtures.rs` (scripted `window_exists` answers +
+tick driver) with parse/serialize pins in `wait_for_window.rs`.
+
+| Fixture | Coverage | Commands |
+|---|---|---|
+| `84-wait-for-window-match` | Caption/match forms: plain titles, regex titles (`.*notepad.*`, `^calc\.exe$`, `[A-Z].* - Document`), invalid-regex caption (`RegexThatNeverCompiles[` — C# `new Regex` catch -> `WindowExists` false), `Ext.Like` wildcard title (`*wild?card*`), ` :: ` title escapes (`My Doc :: Title`, `a :: b :: c` -> captions `My Doc : Title`, `a : b : c`), partial tail (`WAIT FOR : MissingTail : appear` -> ms=0, regex=false), `<int> : ` delay prefix. All waits finite-or-satisfied so playback completes under `window_exists=true`. | 13 |
+| `85-wait-for-window-modes` | Appear/disappear modes + timeout parameter: `disappear : 0` (timeout-0 = infinite but satisfied), `appear : 5000` finite, case-quirk flags (`Appear`/`PRESENT`/`gone` — reference `array[2] == "appear"` is ordinal -> all parse as `disappear`), regex disappear, `Math.Abs`'d negative ms (`-250` -> 250), partial tails (`appear : 250` keeps ms, drops regex; bare `gone` -> disappear + defaults), delay prefix. Completes under `window_exists=false` + tick driver. | 11 |

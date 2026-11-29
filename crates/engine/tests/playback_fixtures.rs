@@ -1987,6 +1987,74 @@ fn wait_for_window_process_edge_fixture_loops_until_stopped() {
     ticker.join().unwrap();
 }
 
+/// `84-wait-for-window-match.mcr` (audit T7): dedicated WAIT FOR
+/// caption/match corpus — regex vs plain titles, `::` escapes, an
+/// invalid-regex caption, a partial tail and a delay prefix. Scripted
+/// `window_exists = true`: every `appear` wait (incl. the timeout-0
+/// `Notepad`/`MissingTail` ones) is satisfied instantly while the
+/// `disappear` waits burn their finite ms through the tick driver, so
+/// playback runs to completion. Asserts the host saw each caption
+/// UNESCAPED (` :: ` -> ` : ` on read) with the per-command regex flag.
+#[test]
+fn wait_for_window_match_fixture_plays_to_completion() {
+    let f = play_fixture_with("84-wait-for-window-match.mcr", |rig| {
+        rig.window_exists_result.store(true, Ordering::SeqCst);
+    });
+    let done = Arc::new(AtomicBool::new(false));
+    let ticker = spawn_tick_driver(&f.rig, &done);
+    assert!(wait_finished(&f, 15_000), "fixture did not finish");
+    done.store(true, Ordering::SeqCst);
+    ticker.join().unwrap();
+    assert_eq!(finished_count(&f.events), 1);
+    // Straight-line fixture: one ProgressChanged per parsed command
+    // (13 = COMMENT + 10 WAIT FOR + DELAY + WAIT FOR).
+    assert_eq!(progress_count(&f.events), 13);
+    // Titles arrive unescaped; the regex flag rides along per command.
+    for needle in [
+        "(\"My Doc : Title\", regex=false)",
+        "(\"a : b : c\", regex=false)",
+        "(\".*notepad.*\", regex=true)",
+        "(\"[A-Z].* - Document\", regex=true)",
+        "(\"*wild?card*\", regex=false)",
+        "(\"RegexThatNeverCompiles[\", regex=true)",
+        "(\"MissingTail\", regex=false)",
+        "(\"Delayed Window\", regex=true)",
+    ] {
+        assert!(
+            f.rig.log_contains("window_exists", needle),
+            "missing window_exists call {needle}"
+        );
+    }
+}
+
+/// `85-wait-for-window-modes.mcr` (audit T7): appear/disappear modes,
+/// timeout-0 waits, `Appear`/`PRESENT`/`gone` case-quirk flags (all
+/// parse as `disappear` — reference `array[2] == "appear"` is ordinal),
+/// `Math.Abs`'d negative ms and partial tails. Scripted
+/// `window_exists = false`: every `disappear` wait — including the
+/// timeout-0 `AlreadyGone`/`CaseFlagAppear`/`zzz.*`/`MissingDisappear`
+/// ones — is satisfied instantly, while the finite `appear` waits
+/// (`NeverArrives` 5000, `NegativeTimeout` 250, `PartialTail` 250) burn
+/// their ms through the tick driver. Completes.
+#[test]
+fn wait_for_window_modes_fixture_plays_to_completion() {
+    let f = play_fixture_with("85-wait-for-window-modes.mcr", |rig| {
+        rig.window_exists_result.store(false, Ordering::SeqCst);
+    });
+    let done = Arc::new(AtomicBool::new(false));
+    let ticker = spawn_tick_driver(&f.rig, &done);
+    assert!(wait_finished(&f, 15_000), "fixture did not finish");
+    done.store(true, Ordering::SeqCst);
+    ticker.join().unwrap();
+    assert_eq!(finished_count(&f.events), 1);
+    // 11 = COMMENT + 8 WAIT FOR + DELAY + WAIT FOR.
+    assert_eq!(progress_count(&f.events), 11);
+    // Every WAIT FOR polled the host at least once — the timeout-0
+    // disappear waits exit on the FIRST check (single call each), the
+    // finite appear waits re-poll until the tick timeout elapses.
+    assert!(f.rig.call_count("window_exists") >= 9);
+}
+
 /// `31-process-cmds-edge.mcr`: `WAIT FOR PROCESS : p : Appear` parses
 /// `Appear` != `appear` -> waits for DISAPPEAR, which `process_exists`
 /// = false satisfies instantly (progress 1); `p : appear : notanum`
