@@ -301,14 +301,13 @@ fn fuzz72_image_payloads_per_line() {
 }
 
 // ---------------------------------------------------------------------------
-// 73 — multiline CRLF entry (KNOWN divergence, proposal 73).
+// 73 — multiline CRLF entry (file-vs-multiline divergence, proposal 73).
 // ---------------------------------------------------------------------------
 
 /// RESOLVED (W4-M11): the REFERENCE `ReadCommandsFromMultilineString`
 /// does NOT trim — it passes each raw `Split('\n')` segment (trailing
-/// `\r` included) to `CreateFromCommandString`. The port's earlier
-/// `TrimEnd('\r')` was the verified-C#-port (`reference-design`)
-/// approximation and has been reverted. Consequences, all pinned here:
+/// `\r` included) to `CreateFromCommandString`. An earlier `TrimEnd('\r')`
+/// approximation has been reverted to match the reference original. Consequences, all pinned here:
 /// the nine bare keywords keep their `\r`, miss the ordinal switch and
 /// are SKIPPED (14 of 23 lines produce commands); field commands keep
 /// `\r` inside payloads (`GOTO : lbl\r` -> label `lbl\r`,

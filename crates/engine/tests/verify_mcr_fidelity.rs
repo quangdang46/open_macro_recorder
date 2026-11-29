@@ -1,6 +1,6 @@
 //! Fidelity regression tests for the `.mcr` parser divergences found in
 //! the audit — each test pins behaviour verified against the C# reference
-//! (`OpenMacroRecorder-src/reference/MacroRecorder/MacroRecorder/MacroCommand.cs`
+//! (`OpenMacroRecorder-re/src-reference/MacroRecorder/MacroRecorder/MacroCommand.cs`
 //! `CreateFromCommandString`, plus the per-command `ToString`s).
 
 use openrecorder_engine::command::EditDialogFields;

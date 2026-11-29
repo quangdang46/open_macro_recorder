@@ -700,9 +700,9 @@ pub fn parse_multiline(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
 /// [`ParsedCommand`]s (keeps `play_macro_file`).
 ///
 /// Segments are passed RAW (no `TrimEnd('\r')`) — the reference
-/// `ReadCommandsFromMultilineString` does not trim; the earlier trim was
-/// the verified-C#-port (`reference-design`) approximation and has been
-/// reverted for 1:1 fidelity with the reference original.
+/// `ReadCommandsFromMultilineString` does not trim; an earlier
+/// approximation trimmed `\r` and has been reverted for 1:1 fidelity
+/// with the reference original.
 pub fn parse_multiline_with(
     text: &str,
     factories: &[Box<dyn CommandParser>],

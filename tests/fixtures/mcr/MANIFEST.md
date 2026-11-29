@@ -218,8 +218,9 @@ presses), plus the `DELAY : 20000 / COMMENT : compatibility / DELAY : 20000`
 sequence.
 
 ### `19-verify-test.mcr` — real-world sample
-Verbatim copy of `OpenMacroRecorder-verify/test/test.mcr` (the only real `.mcr`
-found on disk).
+Real-world sample originally copied from `OpenMacroRecorder-verify/test/test.mcr`
+(the only real `.mcr` found on disk; that tree was removed 2026-11-29 —
+kept here as a corpus fixture).
 
 ### `20-edge-fields.mcr` — field-value edge cases (all valid)
 Per-line expectations (24 lines -> 25 commands):
@@ -345,7 +346,7 @@ tests pin the PORT's actual behaviour, not reference-confirmed outcomes.
 | `70-fuzz-culture-ignorable` | U+00AD soft hyphen / U+2060 / U+00A0 inside keyword, delay-prefix, separator and `KeyCode`/`R10` positions — ordinal vs linguistic `StartsWith`/`IndexOf`/`EndsWith`. Aborts line 9 (`int.Parse` on `\u{ad}R10`). | ABORT (VERIFY) |
 | `71-fuzz-enumparse-events` | `Mouse` event-name battery: whitespace-padded names, numeric discriminants (`522`, `+522`, `0522`, `0x204`, `5.0`, `-1`, `-2`), case variants, comma lists, u64 overflow; each emitted with `: 0` tail and bare (bare `Wheel` exposes the `array[4]` read -> abort line 2). | ABORT (VERIFY) |
 | `72-fuzz-image-payloads` | `FIND IMAGE`/`IF IMAGE` payload battery: real PNG/BMP/GIF/JPEG/TIFF/ICO decode + re-encode to canonical BMP; synthetic EMF/WMF headers; truncated/corrupt/invalid-base64/whitespace-only payloads; raw `\x0b` inside payload (only space/tab/CR/LF ignored). Aborts line 1 (field arity). | ABORT (VERIFY) |
-| `73-fuzz-multiline-crlf` | CRLF file through BOTH entries: file (`ReadLine`) and `parse_multiline` (`TrimEnd('\r')`) yield identical 23 commands. KNOWN divergence vs reference (which keeps `\r` -> bare keywords SKIP, `appear\r` mismatch) — documented in `docs/internal notes.md`. | VALID (23 cmds) |
+| `73-fuzz-multiline-crlf` | CRLF file through BOTH entries: file entry yields 23 commands; `parse_multiline` passes raw `Split('\n')` segments (trailing `\r` kept, matching the reference `ReadCommandsFromMultilineString`) so the 9 bare-keyword lines are SKIPPED -> 14 commands. File-vs-multiline divergence is reference-faithful — documented in `docs/internal notes.md` (I11/BG18). | VALID (23 file / 14 multiline) |
 | `74-fuzz-encoding-boms` | UTF-8 BOM + `DELAY`/`Mouse` -> 2 commands via `read_text_csharp`. | VALID (2 cmds) |
 | `74-fuzz-encoding-boms-invalid-utf8.bin` | Invalid UTF-8 battery (overlong, surrogate-in-UTF-8, truncated, 5-byte, `F8`, `FF`, >U+10FFFF) -> 15 U+FFFD; aborts line 3 (`DELAY : 7<FFFD>`). `.bin` — not scanned by corpus sweeps; dedicated test only. | ABORT (VERIFY) |
 | `74-fuzz-encoding-boms-lone-surrogate` | UTF-16LE BOM with lone surrogates -> U+FFFD at both ends; only `Mouse` survives -> 1 command. | VALID (1 cmd) |
@@ -376,3 +377,33 @@ tick driver) with parse/serialize pins in `wait_for_window.rs`.
 |---|---|---|
 | `84-wait-for-window-match` | Caption/match forms: plain titles, regex titles (`.*notepad.*`, `^calc\.exe$`, `[A-Z].* - Document`), invalid-regex caption (`RegexThatNeverCompiles[` — C# `new Regex` catch -> `WindowExists` false), `Ext.Like` wildcard title (`*wild?card*`), ` :: ` title escapes (`My Doc :: Title`, `a :: b :: c` -> captions `My Doc : Title`, `a : b : c`), partial tail (`WAIT FOR : MissingTail : appear` -> ms=0, regex=false), `<int> : ` delay prefix. All waits finite-or-satisfied so playback completes under `window_exists=true`. | 13 |
 | `85-wait-for-window-modes` | Appear/disappear modes + timeout parameter: `disappear : 0` (timeout-0 = infinite but satisfied), `appear : 5000` finite, case-quirk flags (`Appear`/`PRESENT`/`gone` — reference `array[2] == "appear"` is ordinal -> all parse as `disappear`), regex disappear, `Math.Abs`'d negative ms (`-250` -> 250), partial tails (`appear : 250` keeps ms, drops regex; bare `gone` -> disappear + defaults), delay prefix. Completes under `window_exists=false` + tick driver. | 11 |
+
+## Fixtures 86-93 — W10 flag/extreme-value corpus (audit/w10-fixtures-gap.md)
+
+Eight VALID fixtures closing the residual parameter-extreme gaps: every
+boolean field in the parser is `== "1"` (or `== "appear"` /
+sequential-try), so non-`"1"` discriminants must store `false` while
+still consuming their field positionally. All parse cleanly and
+round-trip through both serializers (auto-covered by the corpus sweeps;
+command counts pinned in `corpus_roundtrip.rs`).
+
+| Fixture | Coverage | Commands |
+|---|---|---|
+| `86-non1-flag-values` | One line per `== "1"` flag site with `"yes"`/`"2"`/`"-1"` discriminants: `DELAY` randomize, `REPEAT` prompt/clipboard/random flags, `SET CLIPBOARD` prompt flag, `IF CLIPBOARD EQUALS` not_equals+compare_type, `WAIT FOR USER` anything, `IF WINDOW EXISTS`/`IF WINDOW IN FOCUS`/`IF PROCESS EXISTS`/`CLOSE WINDOW`/`SWITCH TO WINDOW`/`MOVE WINDOW` regex flags, `IF ITERATION EQUALS` mod_flag, `Mouse` UseCurrentPositionIgnoreXY + RandomizeCoordinatesBy, `OPEN FILE` admin flag, `FIND PIXEL`/`IF PIXEL FOUND`/`IF PIXEL COLOR EQUALS` flags, `FIND IMAGE`/`IF IMAGE` position/fg flags, `WAIT FOR` regex tail. All store `false`; `to_line` re-emits canonical `0`/`1` so signatures are stable. | 25 |
+| `87-clipboard-compare-type-oob` | `IF CLIPBOARD EQUALS` compare_type discriminants outside 0-3 (`9`, `-1`, `yes`, `01`, `2x`) all hit the `_ => Equals` arm; `contains` derives only from exact `"1"`; not_equals likewise. `t : yes : 1` pins non-`"1"` not_equals + real Contains. | 9 |
+| `88-repeat-extremes-valid` | `REPEAT` extremes in a VALID file (previously `REPEAT : -3` existed only inside abort fixture 83, unreachable): negative `repeat_count` (`-5`, `-2147483648`), `0`, `i32::MAX`; random flag `1` with upper limits `-1`/`0`/`i32::MAX`/`5` (the random setter zeroes the count — `to_line` emits `REPEAT : 0 : ...`); prompt+clipboard flags both `1` with junk random flag `yes` + upper `-9`; `IF ITERATION EQUALS` at `-1`/`i32::MAX`. | 24 |
+| `89-increment-delay-waituser-extremes` | `INCREMENT CLIPBOARD` positive `i32::MAX`/`-2147483647`; `DELAY` randomize flag `1` with negative rand_ms and i32-extreme ms (`-1 : 1 : 2147483647`, `-2147483648 : 1 : -2147483648`) plus non-`"1"` flag `yes`/`2` still consuming `array[3]`; `WAIT FOR USER` modifier bitmask walk — defined bits singly+combos (1/4/5/7/8/12) and undefined high bits (16/32/64/100/255/4096) stored verbatim as raw `HotkeyModifiers(int)`, key `0`, and i32-min modifier paired with key `-1`. | 21 |
+| `90-image-similarity-region-edges` | `FIND IMAGE`/`IF IMAGE` similarity at `i32::MAX`/`i32::MIN`; `L;T;W;H` region edges that PARSE: 5-part region (`1;2;3;4;5` — `rect_wh` reads only parts 0-3, extra ignored), zero `0;0;0;0`, negative W/H (`-5;-5;-10;-20`), wrapping `2147483647;0;2147483647;0`. (Malformed part counts `1;2`, `1;;3;4`, `;1;2;3` ABORT — already covered per-line in `76-fuzz-field-counts.mcr`.) Inverted `T:L:B:R` pixel rects (`300:400:100:200` -> `Rect(400,300,200,100)`, left>right/top>bottom survives) in `FIND PIXEL`/`IF PIXEL FOUND`; `MOVE WINDOW` zero `W=0`/`H=0` rect and non-`"1"` regex flag in a valid file. | 12 |
+| `91-run-csharp-degenerate` | `RUN CSHARP` degenerate payloads: empty (`RUN CSHARP : ` -> `csharp_code=""`), `{#crlf#}`-only (-> `"\r\n"`), ` :: `-only (stays literal — only `{#crlf#}` unescapes for this command), whitespace-only (`"   "`), mixed escapes, bare `RUN CSHARP` (no `" : "` separator -> skipped, 0 commands), and `<int> : ` delay prefix on an empty payload. | 8 |
+| `92-open-file-args-split` | `OPEN FILE` empty filename/args fields vs `42-empty-middle` (which used mid-fields), quoted/shell-metachar arguments, admin flag `"yes"`/`"1"`/`"0"`; `COPY FILE`/`DELETE FILE` empty endpoint fields; `OPEN WEBSITE` raw `::` in the URL (no unescape — `https://./?q=::r` arrives verbatim). | 9 |
+| `93-if-window-flag-discriminants` | Remaining `== "1"` sites not in 86: `IF ITERATION EQUALS` mod_flag (`2`/`-1`/`01`), `IF WINDOW EXISTS`/`IF WINDOW IN FOCUS`/`IF PROCESS EXISTS` regex flags, `WAIT FOR`/`WAIT FOR PROCESS` regex tail + `Math.Abs`'d negative ms, `CLOSE WINDOW`/`SWITCH TO WINDOW`/`MOVE WINDOW` flags, `IF PIXEL FOUND` fg/rect flags — all non-`"1"` -> false. ` :: ` title escapes coexist with junk flag values on the escape-on-write commands (`CLOSE WINDOW`, `SWITCH TO WINDOW`, `MOVE WINDOW`, `IF PROCESS EXISTS`); `IF WINDOW EXISTS` deliberately gets a plain caption because its `to_line` writes the name RAW (non-idempotent — see `NON_IDEMPOTENT_FIXTURES`). | 14 |
+
+Intentionally skipped from the audit's top-10: proposal 95
+(`95-type-text-separator-payloads`) — its `SET CLIPBOARD`/`IF CLIPBOARD
+EQUALS` payloads unescape ` :: ` to a literal `" : "` that `to_line`
+emits raw, which would force the fixture into `NON_IDEMPOTENT_FIXTURES`
+(a test-code list the bead asked to avoid touching); the `TYPE TEXT`/
+`MESSAGE BOX`/`IF MESSAGE`/`LABEL`/`GOTO` escape asymmetries it targets
+are already pinned by `35-escapes-*`, `56-trailing-colon-quirks`,
+`79-fuzz-escapes` and `83-fuzz-roundtrip`. Audit proposals 89+93 were
+merged into `89-increment-delay-waituser-extremes.mcr`.
