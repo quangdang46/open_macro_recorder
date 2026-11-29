@@ -30,12 +30,13 @@
 //!
 //! internal notes:
 //! - `Settings.AutoStart` writes `HKCU\...\CurrentVersion\Run`
-//!   ("OpenMacroRecorder Hotkey Macro Launcher") in C#. There is no portable
-//!   autostart equivalent, so the flag persists in
+//!   ("OpenMacroRecorder Hotkey Macro Launcher") in C#. The flag persists in
 //!   `<config>/OpenMacroRecorder/launcher_settings.json`
-//!   ([`LauncherSettingsStore`]); actually registering at login remains
-//!   out of scope (the C# registry write is only half the mechanism —
-//!   Windows reads the Run key).
+//!   ([`LauncherSettingsStore`]); actual registration at login is
+//!   implemented platform-side — `apply_auto_start_platform`
+//!   (registry Run key on Windows, launchd agent on macOS,
+//!   desktop autostart entry elsewhere), probed via
+//!   `auto_start_probe` so the checkbox reflects real state.
 //! - `AbortPlayKey`/`AbortPlayKeyMod`/`HidePlayWnd` persist through
 //!   `settings_store` (`settings.json`) and are pushed into the live
 //!   engine via [`LauncherRuntime::apply_engine_settings`] on commit.

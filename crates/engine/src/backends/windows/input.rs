@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
     KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_QUIT,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
+    WM_USER,
 };
 
 use crate::backends::windows_pure as pure;
@@ -1276,12 +1276,15 @@ unsafe extern "system" fn kbd_hook_proc(n_code: i32, w_param: WPARAM, l_param: L
             // check — so playback input recorded mid-session lands in the
             // macro exactly like the original.
             let flags = s.flags.0;
+            // `up` = LLKHF_UP bit; `sys` = WM_SYSKEY* wParam — the pure
+            // decode lives in windows_pure so it is testable off-Windows.
+            let parts = pure::kbd_hook_event(flags, w_param.0 as u32);
             let ev = RecordedInput::Key {
                 vk: s.vkCode,
                 scan: s.scanCode,
                 flags,
-                up: flags & pure::LLKHF_UP != 0,
-                sys: matches!(w_param.0 as u32, WM_SYSKEYDOWN | WM_SYSKEYUP),
+                up: parts.up,
+                sys: parts.sys,
             };
             if let Some(slot) = RECORDER_TX
                 .lock()
@@ -1350,11 +1353,77 @@ unsafe extern "system" fn mouse_hook_proc(
 }
 
 // ---------------------------------------------------------------------------
-// WatchAnyInput (polling port of WinInputHook.WatchAnyInput)
+// WatchAnyInput (WH_KEYBOARD_LL/WH_MOUSE_LL hook port of SystemHook)
 // ---------------------------------------------------------------------------
 
-/// RAII guard for [`watch_any_input`]; dropping cancels the poll loop.
-pub struct AnyInputWatch {
+/// Reference `WaitForUserCommand` + `SystemHook`: WH_KEYBOARD_LL and
+/// WH_MOUSE_LL deliver EVERY low-level event — key down/up/syskey, mouse
+/// move/button/wheel — and `SystemHook`'s callbacks ignore `nCode` and
+/// `wParam` entirely, so literally any input event resumes the wait.
+/// `InputHook`'s procs deliver the same raw stream (they likewise never
+/// inspect `nCode`), so a one-shot `InputHook` session is the faithful
+/// backend: wheel notches, sub-25 ms taps and pure cursor movement are
+/// all seen event-driven, exactly like the original.
+///
+/// The watch is a bare [`InputHook`] (Send → blanket [`InputWatch`]):
+/// dropping it unhooks both LL hooks on the pump thread, like the C#
+/// `UninstallHooks` on watch teardown. The first observed event fires
+/// `on_input` once and closes the `accepting` gate so the procs stop
+/// enqueueing — the `SystemHook.UninstallHooks`-inside-the-handler
+/// equivalent (the hook pair itself stays installed until the watch is
+/// dropped a beat later; the C# also only unhooks inside the handler or
+/// on the next input event after a timeout, so this is no worse).
+///
+/// Falls back to the legacy [`watch_any_input_poll`] only when the hook
+/// session cannot start (e.g. a recorder already owns the global
+/// `RECORDER_TX` slot). The reference would propagate `SetWindowsHookEx`
+/// failure as a `Win32Exception`; the trait can only express
+/// `Option`, and keeping the wait functional via the poll is closer to
+/// the original behaviour than returning `None` (which would silently
+/// run the wait to timeout/stop).
+pub fn watch_any_input(on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
+    // Shared cell so the callback survives a failed `InputHook::start`
+    // (the closure — and anything only it owned — is dropped on every
+    // `Err` path before the dispatcher ever runs, so `cb` still holds
+    // the callback for the poll fallback).
+    let cb = Arc::new(Mutex::new(Some(on_input)));
+    let gate = Arc::new(AtomicBool::new(true));
+    {
+        let cb = Arc::clone(&cb);
+        let gate_for_cb = Arc::clone(&gate);
+        if let Ok(hook) = InputHook::start(
+            move |_ev| {
+                // First event wins — `SystemHook`'s handlers fire once
+                // then `UninstallHooks`. Close the gate BEFORE invoking
+                // so no further event is enqueued (procs check it under
+                // the slot lock), then take+call the callback.
+                gate_for_cb.store(false, Ordering::Release);
+                // The dispatcher `catch_unwind`s `on_event`, so a
+                // panicking callback can't kill the thread — same
+                // containment as the recorder path.
+                if let Some(mut f) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    f();
+                }
+            },
+            gate,
+        ) {
+            return Some(Box::new(hook));
+        }
+    }
+    // Hook session unavailable — legacy 25 ms poll fallback. Recover
+    // the callback from the shared cell (still `Some`: a failed start
+    // never reaches the dispatcher, so it cannot have fired).
+    let on_input = cb
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_else(|| Box::new(|| {}));
+    watch_any_input_poll(on_input)
+}
+
+/// RAII guard for the [`watch_any_input_poll`] fallback; dropping cancels
+/// the poll loop.
+struct AnyInputWatch {
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -1368,11 +1437,12 @@ impl Drop for AnyInputWatch {
     }
 }
 
-/// Port of `WinInputHook.WatchAnyInput`: polls `GetAsyncKeyState` for every
-/// VK 1..0xFE (the explicit mouse-button VKs 1,2,4,5,6 are inside that range)
-/// plus cursor-position changes every 25 ms; fires `on_input` once on the
-/// first hit. Wheel has no async state — same blind spot as the C#.
-pub fn watch_any_input(on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
+/// Poll-based fallback for [`watch_any_input`] when the LL-hook session
+/// cannot be installed. `GetAsyncKeyState` misses sub-25 ms taps and
+/// scroll-wheel has no async state at all — the same blind spot the
+/// xplat port's `WatchAnyInput` had (the reference `SystemHook` reference
+/// has neither; it is hook-driven).
+fn watch_any_input_poll(on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = Arc::clone(&stop);
     let handle = std::thread::Builder::new()

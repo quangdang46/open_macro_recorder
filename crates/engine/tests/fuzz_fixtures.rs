@@ -1,0 +1,1220 @@
+//! Integration tests: the W4 adversarial fuzz fixtures
+//! (`tests/fixtures/mcr/70-fuzz-*` .. `83-fuzz-*`, materialized from
+//! `audit/fixtures-proposals/`, proposals 70-83).
+//!
+//! These fixtures are NOT valid whole-file corpus members — nearly all
+//! abort `parse_commands` at their first bad line (they are listed in
+//! `corpus_roundtrip.rs::ABORT_FIXTURES` / `EMPTY_OK_FIXTURES` and skipped
+//! by the directory sweeps in `mcr_parse.rs`). This file pins the PORT's
+//! actual per-line / per-entry-point behavior so regressions are caught;
+//! expectations that depend on .NET runtime semantics (linguistic string
+//! comparison, `Enum.Parse`, GDI+ decode leniency, `StreamReader`
+//! encoding detection, native-digit `int.Parse`) are marked `VERIFY:` —
+//! they assert what the port does TODAY, not confirmed reference behavior.
+//!
+//! Entry points (per the proposal README):
+//! * **file** — `read_text_csharp` + `parse_commands` (untrimmed lines,
+//!   `"<int> : "` delay prefix, `" : "` separator).
+//! * **multiline** — `parse_multiline` (`Split('\\n')`, no delay prefix).
+//! * **paste** — `parse_command_string_auto(line.trim())`.
+
+use openrecorder_engine::command::SharedCommand;
+use openrecorder_engine::mcr::{self, ParseError};
+
+const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/mcr");
+
+fn fixture_text(name: &str) -> String {
+    // `File.OpenText` semantics (BOM sniff + lossy decode).
+    mcr::read_text_csharp(&format!("{FIXTURE_DIR}/{name}")).unwrap()
+}
+
+fn lines(name: &str) -> Vec<String> {
+    // Physical lines exactly as `ReadCommandsFromFile` sees them.
+    mcr::csharp_lines(&fixture_text(name))
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+fn to_lines(cmds: &[SharedCommand]) -> Vec<String> {
+    cmds.iter()
+        .map(|c| c.lock().unwrap().to_line())
+        .collect()
+}
+
+/// One line's outcome under the FILE entry point.
+#[derive(Debug, Clone, PartialEq)]
+enum Outcome {
+    /// Line is whitespace-only -> skipped before parsing.
+    Blank,
+    /// Parses to zero commands (unknown line -> C# null / Rust skip).
+    Skip,
+    /// `ParseError` — aborts the whole-file parse in C#.
+    Err,
+    /// Parses to commands; the `&'static` strings are expected `to_line()`s.
+    Ok(&'static [&'static str]),
+}
+
+/// Assert the per-line outcome table for `name` (FILE entry). `Ok`
+/// variants compare `to_line()` exactly; `OkName` is not needed — keep
+/// payloads short.
+fn assert_line_outcomes(name: &str, expected: &[Outcome]) {
+    openrecorder_engine::register_command_parsers();
+    let lines = lines(name);
+    assert_eq!(
+        lines.len(),
+        expected.len(),
+        "{name}: physical line count drifted"
+    );
+    for (i, (line, want)) in lines.iter().zip(expected.iter()).enumerate() {
+        if line.trim().is_empty() {
+            assert_eq!(*want, Outcome::Blank, "{name}:{} {line:?}", i + 1);
+            continue;
+        }
+        match mcr::parse_commands(line) {
+            Ok(cmds) => {
+                let got = to_lines(&cmds);
+                match want {
+                    Outcome::Skip => assert!(
+                        got.is_empty(),
+                        "{name}:{} {line:?} expected skip, got {got:?}",
+                        i + 1
+                    ),
+                    Outcome::Ok(want_lines) => assert_eq!(
+                        got,
+                        want_lines.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                        "{name}:{} {line:?}",
+                        i + 1
+                    ),
+                    other => panic!("{name}:{} {line:?} expected {other:?}, got {got:?}", i + 1),
+                }
+            }
+            Err(e) => {
+                assert_eq!(*want, Outcome::Err, "{name}:{} {line:?} unexpected {e}", i + 1)
+            }
+        }
+    }
+}
+
+/// Assert the whole-file parse aborts at `line` (1-based).
+fn assert_file_aborts_at(name: &str, line: usize) {
+    openrecorder_engine::register_command_parsers();
+    match mcr::parse_commands(&fixture_text(name)) {
+        Err(ParseError {
+            line: got, line_text, ..
+        }) => {
+            assert_eq!(got, line, "{name} abort line drifted");
+            assert!(!line_text.is_empty(), "{name} abort line_text empty");
+        }
+        Ok(cmds) => panic!("{name}: expected ParseError, got {} commands", cmds.len()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Whole-file abort fixtures — first bad line kills the parse (C# throw).
+// ---------------------------------------------------------------------------
+
+/// All eleven `.mcr` fuzz fixtures that abort `parse_commands` pin their
+/// first-error line here (the sweep-level detail lives in the per-line
+/// tests below).
+#[test]
+fn fuzz_abort_fixtures_fail_at_pinned_first_line() {
+    for (name, line) in [
+        ("70-fuzz-culture-ignorable.mcr", 9),
+        ("71-fuzz-enumparse-events.mcr", 2),
+        ("72-fuzz-image-payloads.mcr", 1),
+        ("75-fuzz-int-forms.mcr", 9),
+        ("76-fuzz-field-counts.mcr", 1),
+        ("77-fuzz-coord-prefixes.mcr", 1),
+        ("78-fuzz-separators.mcr", 8),
+        ("80-fuzz-keywords.mcr", 26),
+        ("81-fuzz-unknowns.mcr", 11),
+        ("82-fuzz-huge.mcr", 4),
+        ("83-fuzz-roundtrip.mcr", 22),
+    ] {
+        assert_file_aborts_at(name, line);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 70 — culture-ignorable characters in keyword/separator positions.
+// ---------------------------------------------------------------------------
+
+/// `StartsWith`/`IndexOf`/`EndsWith` are ordinal in the port: U+00AD soft
+/// hyphen, U+2060 word joiner and U+00A0 NBSP break the matches Rust-side.
+/// VERIFY: if .NET's linguistic comparison treats these as ignorable the
+/// C# results differ (proposal 70 is explicitly [VERIFY] unknown).
+#[test]
+fn fuzz70_culture_ignorable_per_line() {
+    assert_line_outcomes(
+        "70-fuzz-culture-ignorable.mcr",
+        &[
+            Outcome::Skip, // LA\u{ad}BEL : x — soft hyphen inside keyword
+            // LABEL\u{2060} : x — WORD JOINER eaten by Substring(8) -> " x"
+            Outcome::Ok(&["LABEL :  x"]),
+            Outcome::Skip, // MOU\u{ad}SE
+            Outcome::Skip, // 5\u{ad} : DELAY — soft hyphen inside int prefix
+            Outcome::Skip, // ENDIF\u{a0}:
+            // "Click\u{a0}:" has no trailing " : " strip; event name
+            // "Click\u{a0}:" is unknown -> default LeftButtonDown.
+            // VERIFY: .NET Enum.Parse/trim semantics for the NBSP tail.
+            Outcome::Ok(&["Mouse : 1 : 2 : LeftButtonDown : 0 : 0 : 0"]),
+            Outcome::Skip, // DELAY\u{a0}:\u{a0}5 — NBSP is not " : "
+            // VERIFY: C# `IndexOf("KeyCode")` uses linguistic comparison —
+            // U+00AD inside "Key\u{ad}Code5" MAY match there (-> keycode 5)
+            // while Rust `contains` cannot (-> key "none", code 0).
+            Outcome::Ok(&["Keyboard : none : KeyPress"]),
+            // \u{ad}R10 coord -> int.Parse fails (VERIFY: .NET may ignore
+            // the soft hyphen and parse R10 -> X=10).
+            Outcome::Err,
+        ],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 71 — Mouse event-name Enum.Parse battery (proposal 71, [VERIFY] per name).
+// ---------------------------------------------------------------------------
+
+/// Every event name is emitted twice: with a `: 0` tail and bare. The bare
+/// `Wheel` forms expose the Wheel-only `array[4]` read (missing tail ->
+/// ParseError); all other bare events default the missing tail fields.
+/// VERIFY: `Enum.Parse` on .NET accepts whitespace/case variants and
+/// numeric forms differently than `MouseEventCodes::from_event_name`.
+#[test]
+fn fuzz71_enumparse_events_per_line() {
+    const WHEEL: &[&str] = &["Mouse : 1 : 2 : Wheel : 0 : 0 : 0"];
+    const CLICK: &[&str] = &["Mouse : 1 : 2 : Click : 0 : 0 : 0"];
+    const LEFT: &[&str] = &["Mouse : 1 : 2 : LeftButtonDown : 0 : 0 : 0"];
+    const RIGHT: &[&str] = &["Mouse : 1 : 2 : RightClick : 0 : 0 : 0"];
+    assert_line_outcomes(
+        "71-fuzz-enumparse-events.mcr",
+        &[
+            Outcome::Ok(WHEEL), // "Wheel  " trailing spaces trimmed
+            Outcome::Err,       // "Wheel " bare -> array[4] OOR
+            Outcome::Ok(WHEEL), // " Wheel " padded
+            Outcome::Err,       // " Wheel" bare
+            Outcome::Ok(WHEEL), // 522 == Wheel discriminant
+            Outcome::Err,
+            Outcome::Ok(WHEEL), // " 522"
+            Outcome::Err,
+            Outcome::Ok(WHEEL), // "+522"
+            Outcome::Err,
+            Outcome::Ok(WHEEL), // "0522"
+            Outcome::Err,
+            // VERIFY: lowercase "wheel"/"WHEEL" -> LeftButtonDown here
+            // (unknown name falls back); .NET Enum.Parse is case-SENSITIVE
+            // by default so this likely matches, but confirm.
+            Outcome::Ok(LEFT),
+            Outcome::Ok(LEFT),
+            Outcome::Ok(LEFT),
+            Outcome::Ok(LEFT),
+            // Comma lists: port keeps the FIRST resolvable event for
+            // "Click, Move" but "Move, Wheel" resolves Wheel — VERIFY
+            // against `GetMouseCodeByEventName`'s split/OR logic.
+            Outcome::Ok(CLICK),
+            Outcome::Ok(CLICK),
+            Outcome::Ok(CLICK),
+            Outcome::Ok(CLICK),
+            Outcome::Ok(WHEEL),
+            Outcome::Err, // "Move, Wheel" bare -> Wheel needs array[4]
+            // Bogus/empty members poison the whole name -> LeftButtonDown.
+            Outcome::Ok(LEFT),
+            Outcome::Ok(LEFT),
+            Outcome::Ok(LEFT),
+            Outcome::Ok(LEFT),
+            // "0x204"/"5.0" are not decimal -> unknown -> LeftButtonDown.
+            // VERIFY: .NET Enum.Parse does NOT accept 0x/float forms either.
+            Outcome::Ok(LEFT),
+            Outcome::Ok(LEFT),
+            Outcome::Ok(LEFT),
+            Outcome::Ok(LEFT),
+            Outcome::Err, // u64 overflow -> Enum.Parse OverflowException
+            Outcome::Err,
+            Outcome::Ok(CLICK), // -1 -> Click discriminant
+            Outcome::Ok(CLICK),
+            Outcome::Ok(RIGHT), // -2 -> RightClick discriminant
+            Outcome::Ok(RIGHT),
+            Outcome::Ok(CLICK), // "Click\t" tab trimmed
+            Outcome::Ok(CLICK),
+        ],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 72 — image payload battery (proposal 72, [VERIFY] GDI+ vs `image` crate).
+// ---------------------------------------------------------------------------
+
+/// FIND IMAGE / IF IMAGE payloads: real PNG/BMP/GIF/JPEG/TIFF decode
+/// and re-encode to a canonical BMP base64 payload; the synthetic EMF
+/// and WMF minimal headers FAIL decode in the `image` crate (VERIFY:
+/// whether GDI+ accepts them is itself part of the probe — a divergence
+/// candidate). Truncated/corrupt/invalid-base64/whitespace-only
+/// payloads abort; `"FIND IMAGE :  : 0"` (empty payload) parses to an
+/// empty-payload command while the whitespace-only `"   "` payload
+/// fails decode. VERIFY all decode leniency against the real binary.
+#[test]
+fn fuzz72_image_payloads_per_line() {
+    openrecorder_engine::register_command_parsers();
+    let lines = lines("72-fuzz-image-payloads.mcr");
+    assert_eq!(lines.len(), 17);
+    let mut ok = 0;
+    let mut err = 0;
+    for (i, line) in lines.iter().enumerate() {
+        match mcr::parse_commands(line) {
+            Ok(cmds) => {
+                ok += 1;
+                assert_eq!(cmds.len(), 1, "72:{} {line:?}", i + 1);
+                let name = cmds[0].lock().unwrap().command_name().to_string();
+                assert!(
+                    matches!(name.as_str(), "FIND IMAGE" | "IF IMAGE"),
+                    "72:{} unexpected {name}",
+                    i + 1
+                );
+            }
+            Err(_) => err += 1,
+        }
+    }
+    // Lines 2-5 (BMP/GIF/JPEG/TIFF), 14 (empty payload) and 15 (IF IMAGE
+    // PNG) parse — 6 commands; the other 9 abort, including the
+    // synthetic EMF/WMF headers (lines 7-8 and the IF IMAGE EMF at 16)
+    // and the ICO payloads.
+    // NOTE: line 14 `FIND IMAGE :  : 0` has an EMPTY base64 field and
+    // still produces a command — VERIFY against C# `Convert.FromBase64String("")`
+    // + `Image.FromStream` on an empty stream.
+    assert_eq!((ok, err), (6, 11), "72 parse/abort counts drifted");
+    // Spot-check: line 15 IF IMAGE (PNG payload) keeps its flag/region
+    // fields and re-encodes as canonical BMP base64. (Line 16 is the
+    // EMF-payload IF IMAGE which aborts like its FIND IMAGE sibling.)
+    let cmds = mcr::parse_commands(&lines[14]).unwrap();
+    let tl = cmds[0].lock().unwrap().to_line();
+    assert!(tl.starts_with("IF IMAGE : Qk06"), "{tl}");
+    assert!(tl.ends_with(" : 0 : 90 : 0 : 0;0;1;1"), "{tl}");
+    // Line 17's raw \x0b inside the payload is NOT ignored (only
+    // space/tab/CR/LF are) -> invalid base64 -> abort.
+    assert!(mcr::parse_commands(&lines[16]).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 73 — multiline CRLF entry (KNOWN divergence, proposal 73).
+// ---------------------------------------------------------------------------
+
+/// The fixture is CRLF-terminated. FILE entry (`csharp_lines`/`ReadLine`)
+/// consumes `\r\n` so lines carry no `\r`; MULTILINE entry
+/// (`parse_multiline`) strips a trailing `\r` per segment
+/// (`trim_end_matches('\\r')`, verified-C#-port behaviour). The REFERENCE
+/// original does NOT strip `\r` in `ReadCommandsFromMultilineString` —
+/// bare keywords would keep `\r` and miss the switch (SKIP), `appear\r`
+/// != `appear`, and payloads would retain `\r`. This is a DOCUMENTED
+/// divergence (mcr.rs module docs / docs/internal notes.md); this test pins
+/// the PORT's actual behaviour: both entries yield the SAME 23 commands.
+#[test]
+fn fuzz73_multiline_crlf_file_and_multiline_agree() {
+    openrecorder_engine::register_command_parsers();
+    let text = fixture_text("73-fuzz-multiline-crlf.mcr");
+    let file_cmds = mcr::parse_commands(&text).unwrap();
+    let multi_cmds = mcr::parse_multiline(&text).unwrap();
+    assert_eq!(file_cmds.len(), 23);
+    assert_eq!(to_lines(&file_cmds), to_lines(&multi_cmds));
+    let got = to_lines(&file_cmds);
+    // Spot pins: bare keywords parse (reference would SKIP them on the
+    // multiline entry because of the retained `\r`), `DELAY : -3` is a
+    // real negative delay, and `SET CLIPBOARD : a :: b` unescapes ` :: `.
+    assert!(got.contains(&"DELAY : -3".to_string()), "{got:?}");
+    assert!(
+        got.contains(&"SET CLIPBOARD : a : b : 0 : Please enter the text to store in clipboard:".to_string()),
+        "{got:?}"
+    );
+    assert!(got.contains(&"WAIT FOR : t : disappear : 5 : 0".to_string()));
+    assert!(got.contains(&"Mouse : 1 : 2 : Wheel : 10 : 0 : 0".to_string()));
+    // No command's serialized line retains a `\r`.
+    assert!(got.iter().all(|l| !l.contains('\r')), "{got:?}");
+}
+
+// ---------------------------------------------------------------------------
+// 74 — encoding / BOM battery (proposal 74, [VERIFY] StreamReader sniff).
+// ---------------------------------------------------------------------------
+
+/// Decode-level pins for every `74-fuzz-encoding-boms*` file. VERIFY:
+/// `decode_stream_reader`'s UTF-32-first sniff order, lone-surrogate and
+/// odd-tail U+FFFD production, and mid-file U+FEFF handling are compared
+/// against `File.OpenText`/`StreamReader` semantics — the U+FFFD counts
+/// below are the PORT's actual output, not reference-confirmed.
+#[test]
+fn fuzz74_encoding_boms_decode_matrix() {
+    // (name, expected decoded text, expected U+FFFD count, expected commands)
+    let cases: &[(&str, &str, usize, &[&str])] = &[
+        (
+            "74-fuzz-encoding-boms.mcr",
+            "DELAY : 5\r\nMouse : 1 : 2 : Click\r\n",
+            0,
+            &["DELAY", "MOUSE"],
+        ),
+        (
+            "74-fuzz-encoding-boms-utf16le.mcr",
+            "DELAY : 5\r\nMouse : 1 : 2 : Click\r\n",
+            0,
+            &["DELAY", "MOUSE"],
+        ),
+        (
+            "74-fuzz-encoding-boms-utf16be.mcr",
+            "DELAY : 5\r\nMouse : 1 : 2 : Click\r\n",
+            0,
+            &["DELAY", "MOUSE"],
+        ),
+        (
+            "74-fuzz-encoding-boms-utf32le.mcr",
+            "DELAY : 5\r\nMouse : 1 : 2 : Click\r\n",
+            0,
+            &["DELAY", "MOUSE"],
+        ),
+        (
+            "74-fuzz-encoding-boms-utf32be.mcr",
+            "DELAY : 5\r\nMouse : 1 : 2 : Click\r\n",
+            0,
+            &["DELAY", "MOUSE"],
+        ),
+        // Lone surrogates at both ends -> U+FFFD; the FFFD-prefixed
+        // `DELAY` line and trailing FFFD line are unknown -> only MOUSE.
+        // VERIFY: .NET UTF-16 decoder replacement behaviour for lone
+        // surrogates (count AND position of U+FFFD).
+        (
+            "74-fuzz-encoding-boms-lone-surrogate.mcr",
+            "\u{FFFD}DELAY : 5\r\nMouse : 1 : 2 : Click\r\n\u{FFFD}",
+            2,
+            &["MOUSE"],
+        ),
+        // Mid-file UTF-8 BOM stays in the text (StreamReader only strips
+        // a leading BOM) -> the second DELAY line starts with U+FEFF and
+        // is unknown. VERIFY: .NET may treat U+FEFF as ignorable.
+        (
+            "74-fuzz-encoding-boms-ufeff-mid.mcr",
+            "DELAY : 5\n\u{FEFF}DELAY : 6\n",
+            0,
+            &["DELAY"],
+        ),
+        // Odd UTF-16 tail byte -> one trailing U+FFFD on its own line.
+        (
+            "74-fuzz-encoding-boms-utf16-odd-tail.mcr",
+            "DELAY : 5\r\nMouse : 1 : 2 : Click\r\n\u{FFFD}",
+            1,
+            &["DELAY", "MOUSE"],
+        ),
+    ];
+    openrecorder_engine::register_command_parsers();
+    for (name, want_text, want_fffd, want_cmds) in cases {
+        let text = fixture_text(name);
+        assert_eq!(&text, want_text, "{name} decoded text drifted");
+        let fffd = text.chars().filter(|&c| c == '\u{FFFD}').count();
+        assert_eq!(fffd, *want_fffd, "{name} U+FFFD count drifted");
+        let cmds = mcr::parse_commands(&text).unwrap();
+        let got: Vec<String> = cmds
+            .iter()
+            .map(|c| c.lock().unwrap().command_name().to_string())
+            .collect();
+        assert_eq!(&got, want_cmds, "{name} command names drifted");
+    }
+}
+
+/// The four no-BOM / misdetected encodings decode to NUL-riddled text
+/// where every line is unknown -> `Ok([])` (EMPTY_OK_FIXTURES members).
+/// VERIFY: `FF FE 00 00` — whether .NET `StreamReader` detects UTF-32 at
+/// all is itself unverified; the port sniffs UTF-32LE first.
+#[test]
+fn fuzz74_no_bom_encodings_parse_to_zero_commands() {
+    openrecorder_engine::register_command_parsers();
+    for name in [
+        "74-fuzz-encoding-boms-utf16-nul-first.mcr",
+        "74-fuzz-encoding-boms-utf16be-nobom.mcr",
+        "74-fuzz-encoding-boms-utf16le-nobom.mcr",
+        "74-fuzz-encoding-boms-utf32le-nobom.mcr",
+    ] {
+        let text = fixture_text(name);
+        let cmds = mcr::parse_commands(&text).unwrap();
+        assert!(cmds.is_empty(), "{name}: expected 0 commands");
+    }
+    // The UTF-32LE-misdetection trap decodes to CJK garbage, not UTF-16.
+    let text = fixture_text("74-fuzz-encoding-boms-utf16-nul-first.mcr");
+    assert!(text.contains('\u{FFFD}'), "nul-first decode lost FFFDs");
+}
+
+/// `74-fuzz-encoding-boms-invalid-utf8.bin` — invalid UTF-8 byte battery
+/// (overlong, surrogate-in-UTF-8, truncated, 5-byte, `F8`, `FF`,
+/// >U+10FFFF). Not a `.mcr` so the corpus scanners skip it; wired here.
+/// VERIFY: the U+FFFD count (15) and per-line placement depend on the
+/// exact .NET `StreamReader` fallback decoder — pin the port's output.
+#[test]
+fn fuzz74_invalid_utf8_bin_decodes_lossy_and_aborts() {
+    openrecorder_engine::register_command_parsers();
+    let text = fixture_text("74-fuzz-encoding-boms-invalid-utf8.bin");
+    let fffd = text.chars().filter(|&c| c == '\u{FFFD}').count();
+    assert_eq!(fffd, 15, "invalid-utf8.bin U+FFFD count drifted");
+    // Lines 1-2 start with U+FFFD -> unknown -> skip; line 3
+    // `DELAY : 7<FFFD>` fails int.Parse -> whole-file abort.
+    assert_file_aborts_at("74-fuzz-encoding-boms-invalid-utf8.bin", 3);
+}
+
+// ---------------------------------------------------------------------------
+// 75 — int.Parse/int.TryParse form battery (proposal 75, [VERIFY] native
+// digits and whitespace classes).
+// ---------------------------------------------------------------------------
+
+/// Sign/space/tab/double-sign forms, i32/u32 boundaries, fullwidth and
+/// Arabic-Indic digits, embedded VT/FF, delay-prefix TryParse edges and
+/// the `Math.Abs(int.MinValue)` split (swallowed in WAIT FOR/WTP, fatal
+/// in WAIT FOR USER). VERIFY: .NET `int.Parse`/`uint.Parse` accept
+/// NATIVE digits (fullwidth `５`, Arabic-Indic `٥`) where Rust rejects —
+/// lines 29-32/46-47 error here but may PARSE on the real binary.
+#[test]
+fn fuzz75_int_forms_file_aborts_at_line_9() {
+    assert_file_aborts_at("75-fuzz-int-forms.mcr", 9); // `DELAY : ++5`
+}
+
+#[test]
+fn fuzz75_int_forms_per_line_spot_checks() {
+    openrecorder_engine::register_command_parsers();
+    let ls = lines("75-fuzz-int-forms.mcr");
+    assert_eq!(ls.len(), 65);
+    let outcome = |i: usize| -> String {
+        match mcr::parse_commands(&ls[i - 1]) {
+            Ok(cmds) => format!("OK {:?}", to_lines(&cmds)),
+            Err(_) => "ERR".to_string(),
+        }
+    };
+    // Signs/whitespace normalize through int.Parse.
+    assert_eq!(outcome(1), r#"OK ["DELAY : 5"]"#); // +5
+    assert_eq!(outcome(3), r#"OK ["DELAY : 0"]"#); // -0
+    assert_eq!(outcome(17), r#"OK ["DELAY : -42"]"#); // tab + -42
+    // i32 boundaries.
+    assert_eq!(outcome(19), r#"OK ["DELAY : 2147483647"]"#);
+    assert_eq!(outcome(23), r#"OK ["DELAY : -2147483648"]"#);
+    assert_eq!(outcome(21), "ERR"); // 2147483648
+    assert_eq!(outcome(25), "ERR"); // -2147483649
+    // Double signs / sign-space / overflow all fail int.Parse.
+    for i in [9, 10, 11, 12, 13, 14, 15, 16, 27, 28] {
+        assert_eq!(outcome(i), "ERR", "75:{i}");
+    }
+    // VERIFY [VERIFY-pending]: native digits — .NET int.Parse accepts
+    // fullwidth ５ and Arabic-Indic ٥; the port rejects both.
+    assert_eq!(outcome(29), "ERR"); // DELAY : ５
+    assert_eq!(outcome(31), "ERR"); // DELAY : ٥
+    assert_eq!(outcome(30), "ERR");
+    assert_eq!(outcome(32), "ERR");
+    // Embedded VT/FF are trimmed like .NET white space -> parse as 5.
+    assert_eq!(outcome(33), r#"OK ["DELAY : 5"]"#); // 5\x0b
+    assert_eq!(outcome(35), r#"OK ["DELAY : 5"]"#); // 5\x0c
+    // uint.Parse color: u32::MAX ok, +1/-1/-0001/native digits fail.
+    assert_eq!(
+        outcome(41),
+        r#"OK ["IF PIXEL COLOR EQUALS : 10 : 20 : 4294967295 : 0"]"#
+    );
+    assert_eq!(
+        outcome(45),
+        r#"OK ["IF PIXEL COLOR EQUALS : 10 : 20 : 4294967295 : 0"]"#
+    ); // +4294967295
+    for i in [42, 43, 44, 46, 47] {
+        assert_eq!(outcome(i), "ERR", "75:{i}");
+    }
+    // SHUTDOWN int.Parse: i32 extremes/signs.
+    assert_eq!(outcome(48), r#"OK ["SHUTDOWN : 5"]"#);
+    assert_eq!(outcome(50), "ERR"); // 2147483648
+    assert_eq!(outcome(51), r#"OK ["SHUTDOWN : -2147483648"]"#);
+    // Delay-prefix TryParse: leading space ok, `-0`/overflow/`++5`
+    // consume-or-reject leaving ZERO commands (VERIFY: the C# prefix
+    // path emits the delay then re-parses the bare `DELAY` remainder —
+    // the port yields `DELAY : 5` for ` 5 : DELAY` but nothing for
+    // `-0 : DELAY`; pin and verify).
+    assert_eq!(outcome(54), r#"OK ["DELAY : 5"]"#); // " 5 : DELAY"
+    assert_eq!(outcome(55), r#"OK ["DELAY : 5"]"#); // "+5 : DELAY"
+    assert_eq!(outcome(56), r#"OK []"#); // "-0 : DELAY"
+    assert_eq!(outcome(57), r#"OK []"#); // "2147483648 : DELAY"
+    assert_eq!(outcome(58), r#"OK ["DELAY : 2147483647"]"#);
+    assert_eq!(outcome(59), r#"OK []"#); // "++5 : DELAY"
+    assert_eq!(outcome(60), r#"OK ["DELAY : 5"]"#); // "5  : DELAY"
+    // Math.Abs(int.MinValue): swallowed -> ms=0 in WAIT FOR /
+    // WAIT FOR PROCESS; FATAL in WAIT FOR USER.
+    assert_eq!(
+        outcome(61),
+        r#"OK ["WAIT FOR : t : appear : 0 : 0"]"#
+    );
+    assert_eq!(
+        outcome(62),
+        r#"OK ["WAIT FOR PROCESS : p : disappear : 0 : 0"]"#
+    );
+    assert_eq!(outcome(63), "ERR"); // WAIT FOR USER ... : -2147483648
+    // Partial WAIT FOR tails: ms kept when array[3] parses, both fields
+    // discarded on bad ms.
+    assert_eq!(
+        outcome(64),
+        r#"OK ["WAIT FOR : t : appear : 500 : 0"]"#
+    );
+    assert_eq!(outcome(65), r#"OK ["WAIT FOR : t : appear : 0 : 0"]"#);
+}
+
+// ---------------------------------------------------------------------------
+// 76 — field-count matrix (proposal 76): 37 keywords x 0-8 empty fields
+// plus targeted tails. Generated file; per-line outcomes pinned as
+// aggregate counts + spot checks.
+// ---------------------------------------------------------------------------
+
+/// Per-line FILE-entry outcomes for the generated matrix: 208 lines
+/// produce commands, 150 abort with ParseError, 0 skip (every non-empty
+/// line either matches a field keyword — bare forms then fail on the
+/// first missing `array[n]` — or parses). VERIFY: several keyword ctors
+/// have try/catch tails whose C# swallow-vs-port behaviour should be
+/// diffed against the reference switch.
+#[test]
+fn fuzz76_field_counts_per_line_aggregates() {
+    openrecorder_engine::register_command_parsers();
+    let text = fixture_text("76-fuzz-field-counts.mcr");
+    let mut parse = 0usize;
+    let mut skip = 0usize;
+    let mut abort = 0usize;
+    for line in mcr::csharp_lines(&text) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match mcr::parse_commands(line) {
+            Ok(cmds) if cmds.is_empty() => skip += 1,
+            Ok(_) => parse += 1,
+            Err(_) => abort += 1,
+        }
+    }
+    assert_eq!((parse, skip, abort), (208, 0, 150));
+
+    // Spot checks on the generated shapes (content-based, not indices —
+    // the file is generated).
+    let ls = lines("76-fuzz-field-counts.mcr");
+    assert_eq!(ls.len(), 358);
+    // Every BARE field keyword (k=0 — the line contains no `" : "` at
+    // all) aborts on the first missing `array[n]`.
+    let bare = ls
+        .iter()
+        .filter(|l| !l.contains(" : "))
+        .count();
+    assert_eq!(bare, 37, "expected 37 bare-keyword lines");
+    for line in ls.iter().filter(|l| !l.contains(" : ")) {
+        assert!(mcr::parse_commands(line).is_err(), "{line:?} should abort");
+    }
+    // `DELAY : ` / `DELAY :  : ` (empty ms field) abort on int.Parse("").
+    for line in ["DELAY : ", "DELAY :  : "] {
+        assert!(
+            ls.iter().any(|l| l == line),
+            "missing generated line {line:?}"
+        );
+        assert!(mcr::parse_commands(line).is_err(), "{line:?}");
+    }
+    // Empty-middle fields that DON'T feed int.Parse still produce a
+    // command (e.g. `TYPE TEXT :  : ` keeps an empty-ish payload path).
+    let cmds = mcr::parse_commands("TYPE TEXT :  : ").unwrap();
+    assert_eq!(cmds.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// 77 — R/C coordinate-prefix battery (proposal 77).
+// ---------------------------------------------------------------------------
+
+/// `parse_mouse`/`pixel_xy` prefix rules: the X field's `R`/`C` prefix
+/// sets coordinates_mode for BOTH axes and Y is then read via a BLIND
+/// `Substring(1)` — `Mouse : R10 : 20` yields Y=0 (`"20"` -> `"0"`),
+/// `Mouse : R10 : 5` yields `""` -> int.Parse error. X-only prefixes: a
+/// plain X with `R`/`C` Y fails int.Parse. `IF PIXEL COLOR EQUALS` lines
+/// ALL abort here because the fixture's `FF0000` color is hex —
+/// `uint.Parse` is decimal-only (same as C#), masking the coord-prefix
+/// behaviour for that command. VERIFY the lone-surrogate Y (`😀` ->
+/// U+FFFD vs C# UTF-16 lone surrogate) and non-BMP boundary.
+#[test]
+fn fuzz77_coord_prefixes_per_line_aggregates() {
+    openrecorder_engine::register_command_parsers();
+    let ls = lines("77-fuzz-coord-prefixes.mcr");
+    assert_eq!(ls.len(), 140);
+    let mut ok = 0usize;
+    let mut err = 0usize;
+    for line in &ls {
+        match mcr::parse_commands(line) {
+            Ok(cmds) if cmds.is_empty() => {}
+            Ok(_) => ok += 1,
+            Err(_) => err += 1,
+        }
+    }
+    // 12 Mouse lines parse; every IF PIXEL COLOR EQUALS line aborts on
+    // the hex `FF0000` color (or earlier on coords) — 70 IF lines + 58
+    // Mouse errors = 128.
+    assert_eq!((ok, err), (12, 128));
+
+    // The load-bearing quirks, pinned by line content.
+    let find = |needle: &str| -> usize {
+        ls.iter().position(|l| l.contains(needle)).unwrap() + 1
+    };
+    let outcome = |i: usize| -> Vec<String> {
+        match mcr::parse_commands(&ls[i - 1]) {
+            Ok(cmds) => to_lines(&cmds),
+            Err(_) => vec!["<ERR>".to_string()],
+        }
+    };
+    // X `R` prefix -> Y read blind Substring(1): "20" -> 0, "R5" -> 5.
+    assert_eq!(
+        outcome(find("Mouse : R10 : 20 :")),
+        vec!["Mouse : R10 : R0 : Click : 0 : 0 : 0"]
+    );
+    assert_eq!(
+        outcome(find("Mouse : R10 : R20 :")),
+        vec!["Mouse : R10 : R20 : Click : 0 : 0 : 0"]
+    );
+    // Y "5" -> Substring(1) = "" -> int.Parse error.
+    assert_eq!(outcome(find("Mouse : R10 : 5 :")), vec!["<ERR>"]);
+    // `R+5`/`R 5` X forms strip only the leading 'R'.
+    assert_eq!(
+        outcome(find("Mouse : R+5 : 20 :")),
+        vec!["Mouse : R5 : R0 : Click : 0 : 0 : 0"]
+    );
+    assert_eq!(
+        outcome(find("Mouse : R 5 : R5 :")),
+        vec!["Mouse : R5 : R5 : Click : 0 : 0 : 0"]
+    );
+    // Plain X + prefixed Y -> int.Parse on the raw Y.
+    assert_eq!(outcome(find("Mouse : 10 : R20 :")), vec!["<ERR>"]);
+    // `C` prefix works symmetrically on Mouse.
+    assert_eq!(
+        outcome(find("Mouse : C10 : C20 :")),
+        vec!["Mouse : C10 : C20 : Click : 0 : 0 : 0"]
+    );
+    assert_eq!(
+        outcome(find("Mouse : C10 : 20 :")),
+        vec!["Mouse : C10 : C0 : Click : 0 : 0 : 0"]
+    );
+    // Bare `R`/`C`/`RR`/`r` prefixes all fail.
+    for needle in [
+        "Mouse : R : 5 :",
+        "Mouse : C : 5 :",
+        "Mouse : RR : 5 :",
+        "Mouse : r : 5 :",
+        "Mouse : 😀R10 : 20 :",
+    ] {
+        assert_eq!(outcome(find(needle)), vec!["<ERR>"], "{needle}");
+    }
+    // IF PIXEL COLOR EQUALS: `FF0000` is not a decimal uint -> every
+    // line aborts (VERIFY: C# `uint.Parse("FF0000")` also throws —
+    // consistent, but the coord-prefix matrix for this command is
+    // therefore unobservable in this fixture).
+    assert!(ls.iter().all(|l| {
+        !l.starts_with("IF PIXEL COLOR EQUALS") || mcr::parse_commands(l).is_err()
+    }));
+}
+
+// ---------------------------------------------------------------------------
+// 78 — separator battery (proposal 78) + paste entry.
+// ---------------------------------------------------------------------------
+
+/// Exact `" : "` splitting: double/missing/tab/NBSP/fullwidth
+/// separators all yield unknown lines; `"GOTO :"` strips the trailing
+/// `" :"` -> bare GOTO -> array[1] abort while `"GOTO : "` keeps an
+/// empty label field -> PARSE. Exotic-whitespace-only lines are skipped
+/// by `trim().is_empty()`; embedded NUL/VT/FF survive into fields.
+/// VERIFY: Rust `trim` whitespace set vs .NET `IsNullOrWhiteSpace`/
+/// `Trim` (U+0085/U+2028/U+2029/U+2007/U+3000 are trimmed here).
+#[test]
+fn fuzz78_separators_per_line() {
+    assert_line_outcomes(
+        "78-fuzz-separators.mcr",
+        &[
+            Outcome::Skip, // "DELAY  :  5" double space
+            Outcome::Skip, // "DELAY\t:\t5" tabs
+            Outcome::Skip, // "DELAY :5"
+            Outcome::Skip, // "DELAY: 5"
+            Outcome::Skip, // "DELAY :: 5"
+            Outcome::Skip, // "DELAY\u{a0}:\u{a0}5" NBSP
+            Outcome::Skip, // "DELAY：：5" fullwidth colon
+            Outcome::Err,  // "GOTO :" -> strip -> bare GOTO
+            Outcome::Ok(&["GOTO : "]),  // "GOTO : " -> empty label ""
+            Outcome::Ok(&["GOTO :  "]), // "GOTO :  " -> label " "
+            Outcome::Skip, // "X : Y : :" unknown keyword
+            Outcome::Skip, // "ENDIF :"
+            Outcome::Skip, // "ENDIF ::"
+            Outcome::Skip, // "PASTE :"
+            Outcome::Skip, // "PASTE : "
+            Outcome::Skip, // "ENDIF : "
+            Outcome::Skip, // " : x" empty fields[0]
+            Outcome::Skip, // " :"
+            Outcome::Skip, // " : "
+            Outcome::Skip, // " :  " (trims to ":" — still a line)
+            Outcome::Skip, // " : : "
+            Outcome::Skip, // " : : :"
+            Outcome::Skip, // " Mouse : ..." leading space -> no match
+            Outcome::Skip, // "\tDELAY : 5" leading tab -> no match
+            // "  5 : Mouse : ..." -> delay prefix TryParse trims ->
+            // DELAY : 5 + Mouse.
+            Outcome::Ok(&["DELAY : 5", "Mouse : 1 : 2 : Click : 0 : 0 : 0"]),
+            Outcome::Blank, // "\u{a0}" NBSP-only
+            Outcome::Skip,  // "\u{200b}" ZWSP is NOT whitespace -> unknown
+            Outcome::Blank, // "\u{2007}"
+            Outcome::Blank, // "\u{3000}"
+            Outcome::Blank, // "\u{85}"
+            Outcome::Blank, // "\u{2028}"
+            Outcome::Blank, // "\u{2029}"
+            Outcome::Err,   // "DELAY : 5\0" NUL inside int field
+            Outcome::Skip,  // "DELAY\0 : 5" NUL inside keyword
+            Outcome::Ok(&["TYPE TEXT : a\u{b}b"]), // VT survives in payload
+            Outcome::Ok(&["TYPE TEXT : a\u{c}b"]), // FF survives in payload
+            Outcome::Blank, // "\u{b}"
+            Outcome::Blank, // "\u{c}"
+            Outcome::Skip,  // "WAIT FOR CURSOR : x" fields[0] mismatch
+            Outcome::Skip,  // "WAIT FOR CURSOR :"
+            Outcome::Ok(&["DELAY : 5"]), // "DELAY : 5 :" trailing " :" strip
+            Outcome::Err,               // "DELAY : 5 : :" -> int.Parse("5 :")
+            Outcome::Err,               // "DELAY : 5 :  :  " -> int.Parse(" ")
+        ],
+    );
+}
+
+/// PASTE entry (`parse_command_string_auto` on `line.trim()`): leading
+/// whitespace IS trimmed so `" Mouse : ..."`/`"\tDELAY : 5"` parse,
+/// while the file entry skips them. `"GOTO : "` trims to `"GOTO :"` ->
+/// trailing-`" :"` strip -> bare GOTO -> abort (the file entry's
+/// untrimmed `"GOTO : "` keeps an empty label and PARSES — asymmetry).
+/// No `<int> : ` delay prefix on this path: `"  5 : Mouse : ..."` trims
+/// to `"5 : Mouse : ..."` which is unknown.
+#[test]
+fn fuzz78_paste_entry_trims_and_has_no_delay_prefix() {
+    openrecorder_engine::register_command_parsers();
+    for (input, want) in [
+        (" Mouse : 1 : 2 : Click", Some("Mouse : 1 : 2 : Click : 0 : 0 : 0")),
+        ("\tDELAY : 5", Some("DELAY : 5")),
+        ("  5 : Mouse : 1 : 2 : Click", None), // no delay prefix in paste
+        ("\u{a0}", None),
+        ("\u{200b}", None),
+        ("DELAY\u{0} : 5", None),
+    ] {
+        let got = mcr::parse_command_string_auto(input.trim()).unwrap();
+        match (got, want) {
+            (Some(c), Some(w)) => {
+                assert_eq!(c.lock().unwrap().to_line(), w, "{input:?}")
+            }
+            (None, None) => {}
+            (Some(c), None) => panic!(
+                "{input:?}: expected None, got {}",
+                c.lock().unwrap().to_line()
+            ),
+            (None, Some(w)) => panic!("{input:?}: expected {w:?}, got None"),
+        }
+    }
+    // `GOTO : ` paste-trims to `GOTO :` -> ERR (file entry parses it).
+    assert!(mcr::parse_command_string_auto("GOTO : ".trim()).is_err());
+    assert!(mcr::parse_command_string_auto("DELAY : 5\u{0}".trim()).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 79 — per-family escape battery (valid corpus member).
+// ---------------------------------------------------------------------------
+
+/// Valid fixture (33 commands, pinned in `corpus_roundtrip.rs`). Pins the
+/// escape asymmetries: `unescape_text` (`{#crlf#}` then ` :: `) applies
+/// to TYPE TEXT/SET CLIPBOARD/IF CLIPBOARD/IF MESSAGE payloads;
+/// `unescape_title` to window titles; `unescape_csharp` to RUN CSHARP;
+/// NONE to LABEL/COMMENT/GOTO — and `LABEL : a : b` keeps `"a : b"`
+/// while `GOTO : a : b` addresses only `"a"`.
+#[test]
+fn fuzz79_escapes_command_lines() {
+    openrecorder_engine::register_command_parsers();
+    let text = fixture_text("79-fuzz-escapes.mcr");
+    let cmds = mcr::parse_commands(&text).unwrap();
+    assert_eq!(cmds.len(), 33);
+    let got = to_lines(&cmds);
+    // Malformed/case/nested `{#crlf#}` variants stay literal.
+    for literal in [
+        "TYPE TEXT : {#crlf",
+        "TYPE TEXT : {#CRLF#}",
+        "TYPE TEXT : {#crlf##}",
+        "TYPE TEXT : {{#crlf#}}",
+    ] {
+        assert!(got.iter().any(|l| l == literal), "missing {literal}");
+    }
+    // `a  ::  b` (double spaces) does NOT match `" :: "` -> literal.
+    assert!(got.iter().any(|l| l == "TYPE TEXT : a  ::  b"));
+    // SET CLIPBOARD prompt flag clears Text (C# setter quirk).
+    assert!(
+        got.contains(&"SET CLIPBOARD :  : 1 : prompt".to_string()),
+        "{got:?}"
+    );
+    // LABEL/COMMENT/GOTO keep escapes RAW.
+    assert!(got.contains(&"LABEL : a{#crlf#}b :: c".to_string()));
+    assert!(got.contains(&"COMMENT : a{#crlf#}b :: c".to_string()));
+    assert!(got.contains(&"GOTO : a{#crlf#}b".to_string()));
+    assert!(got.contains(&"GOTO : a :: b".to_string()));
+    // LABEL keeps the whole `"a : b"`; GOTO takes only fields[1].
+    assert!(got.contains(&"LABEL : a : b".to_string()));
+    assert!(got.contains(&"GOTO : a".to_string()));
+    assert!(!got.contains(&"GOTO : a : b".to_string()));
+}
+
+// ---------------------------------------------------------------------------
+// 80 — bare-keyword suffix + LABEL/COMMENT offset battery.
+// ---------------------------------------------------------------------------
+
+/// Bare-keyword exact-match matrix and the `Substring(8)`/`Substring(10)`
+/// offset quirks: `LABEL`/`LABELX`/`LABELXX` (<8 chars) abort;
+/// `LABELXXX` (len 9 -> Substring(8) = "X"... wait len 9 gives "XX"?) —
+/// pin the port's actual labels: `LABELXXX` -> empty, `LABELXXXX` ->
+/// "X", `LABEL: x`/`LABELLED`/`LABEL😀 : e` produce boundary-eaten
+/// payloads. VERIFY the C# `Substring` char-vs-UTF16-unit boundary on
+/// the non-BMP `LABEL😀` line.
+#[test]
+fn fuzz80_keywords_bare_and_offsets() {
+    openrecorder_engine::register_command_parsers();
+    let ls = lines("80-fuzz-keywords.mcr");
+    assert_eq!(ls.len(), 65);
+    let mut parse = 0usize;
+    let mut skip = 0usize;
+    let mut abort = 0usize;
+    for line in &ls {
+        match mcr::parse_commands(line) {
+            Ok(cmds) if cmds.is_empty() => skip += 1,
+            Ok(_) => parse += 1,
+            Err(_) => abort += 1,
+        }
+    }
+    // 26 lines produce >=1 command, 22 skip (unknown/bare-suffix),
+    // 17 abort (LABEL/COMMENT Substring OOR + bare field keywords).
+    assert_eq!((parse, skip, abort), (26, 22, 17));
+
+    // Index map (0-based `ls`): lines 1-25 are the bare/suffix matrix,
+    // 26-36 LABEL offsets, 37-46 COMMENT offsets, 47-53 delay-prefix
+    // forms, 54-65 bare field keywords (all abort).
+    // Bare keywords with ANY suffix/colon parse to nothing — the bare
+    // match precedes the `" :"` strip.
+    for i in [1usize, 2, 3, 4, 5, 6, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24] {
+        assert!(
+            mcr::parse_commands(&ls[i]).unwrap().is_empty(),
+            "80:{} {:?} should skip",
+            i + 1,
+            ls[i]
+        );
+    }
+    // Exact bare keywords DO parse.
+    assert_eq!(to_lines(&mcr::parse_commands(&ls[0]).unwrap()), ["ENDIF"]);
+    assert_eq!(to_lines(&mcr::parse_commands(&ls[7]).unwrap()), ["PASTE"]);
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[12]).unwrap()),
+        ["EXIT LOOP"]
+    );
+    // LABEL Substring(8) offsets: len<8 aborts.
+    assert!(mcr::parse_commands(&ls[25]).is_err()); // "LABEL"
+    assert!(mcr::parse_commands(&ls[26]).is_err()); // "LABELX"
+    assert!(mcr::parse_commands(&ls[27]).is_err()); // "LABELXX"
+    // Boundary-eaten payloads — VERIFY against C# `Substring(8)` on the
+    // non-BMP `LABEL😀` line (UTF-16 units vs chars).
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[28]).unwrap()),
+        ["LABEL : "] // "LABELXXX"
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[29]).unwrap()),
+        ["LABEL : X"] // "LABELXXXX"
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[30]).unwrap()),
+        ["LABEL : "] // "LABEL: x"
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[31]).unwrap()),
+        ["LABEL : _space"] // "LABEL:no_space"
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[32]).unwrap()),
+        ["LABEL : "] // "LABELLED"
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[33]).unwrap()),
+        ["LABEL : x"] // "LABEL : x"
+    );
+    // "LABEL   : spaced" -> Substring(8) eats into the spaces -> ": spaced".
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[34]).unwrap()),
+        ["LABEL : : spaced"]
+    );
+    // Non-BMP `LABEL😀 : e` — VERIFY UTF-16-unit vs char Substring.
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[35]).unwrap()),
+        ["LABEL : : e"]
+    );
+    // COMMENT Substring(10) offsets: len<10 aborts.
+    assert!(mcr::parse_commands(&ls[36]).is_err()); // "COMMENT"
+    assert!(mcr::parse_commands(&ls[37]).is_err()); // "COMMENTX"
+    assert!(mcr::parse_commands(&ls[38]).is_err()); // "COMMENTXX"
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[39]).unwrap()),
+        ["COMMENT : "] // "COMMENTXXX"
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[40]).unwrap()),
+        ["COMMENT : X"] // "COMMENTXXXX"
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[41]).unwrap()),
+        ["COMMENT : XXX"] // "COMMENTXXXXXX"
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[42]).unwrap()),
+        ["COMMENT : "] // "COMMENT: x"
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[43]).unwrap()),
+        ["COMMENT : _space"] // "COMMENT:no_space"
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[44]).unwrap()),
+        ["COMMENT : : x"] // "COMMENTED : x"
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[45]).unwrap()),
+        ["COMMENT : y"] // "COMMENT : y"
+    );
+    // Delay-prefix + prefix-match commands (i=46..52).
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[46]).unwrap()),
+        ["DELAY : 3", "LABEL : "] // "3 : LABELfoo"
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[47]).unwrap()),
+        ["DELAY : 3", "COMMENT : "] // "3 : COMMENTbar"
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[48]).unwrap()),
+        ["DELAY : 3", "LABEL : x"] // "3 : LABEL : x"
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[49]).unwrap()),
+        ["PASTE"] // "0 : PASTE" — 0 prefix consumed, no delay emitted
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[50]).unwrap()),
+        ["DELAY : 5", "Mouse : 1 : 2 : Click : 0 : 0 : 0"] // " 5 : Mouse..."
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[51]).unwrap()),
+        ["DELAY : 5"] // "+5 : DELAY"
+    );
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[52]).unwrap()),
+        ["GOTO : l"] // "-0 : GOTO : l"
+    );
+    // Bare field keywords (i=53..64) all abort on missing array[n] —
+    // EXCEPT i=57 `"GOTO : "` whose trailing space survives the `" :"`
+    // strip and leaves an empty label field -> PARSES.
+    for i in 53..ls.len() {
+        if i == 57 {
+            continue;
+        }
+        let line = &ls[i];
+        if line.trim().is_empty() {
+            continue;
+        }
+        assert!(mcr::parse_commands(line).is_err(), "80:{} {line:?}", i + 1);
+    }
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[57]).unwrap()),
+        ["GOTO : "] // "GOTO : " -> empty label ""
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 81 — unknown-line handling (proposal 81).
+// ---------------------------------------------------------------------------
+
+/// Rust SKIPS unknown lines where the C# `ReadCommandsFromFile` adds the
+/// factory's null to the list and later NREs — a documented divergence
+/// (mcr.rs:303-307 area). This fixture pins which lines the PORT treats
+/// as unknown-skip vs field-keyword abort: bare field keywords abort
+/// (missing `array[n]`), everything else — including `abortkey=Esc`
+/// compiled-trailer lines, empty `fields[0]`, CJK keywords, embedded
+/// NUL and over-long tails that still parse — skips.
+#[test]
+fn fuzz81_unknowns_per_line() {
+    assert_line_outcomes(
+        "81-fuzz-unknowns.mcr",
+        &[
+            Outcome::Skip, // NOTACOMMAND
+            Outcome::Skip, // notacommand (case)
+            Outcome::Skip, // abortkey=Esc compiled-EXE trailer
+            Outcome::Skip, // FUTURE COMMAND : x
+            Outcome::Skip, // OPENRECORDER v2
+            Outcome::Skip, // DELAYX : 5 (prefix but not keyword)
+            Outcome::Skip, // " : x" empty fields[0]
+            Outcome::Skip, // " :"
+            Outcome::Skip, // " : "
+            Outcome::Blank, // ""
+            Outcome::Err,   // bare DELAY
+            Outcome::Err,   // bare Mouse
+            Outcome::Err,   // bare Keyboard
+            Outcome::Err,   // bare TYPE TEXT
+            Outcome::Err,   // bare GOTO
+            Outcome::Skip,  // "ENDIF extra" — bare match needs exact
+            Outcome::Err,   // bare LABEL -> Substring(8) OOR
+            Outcome::Err,   // bare COMMENT -> Substring(10) OOR
+            Outcome::Skip,  // "WAIT FOR CURSOR extra"
+            Outcome::Skip,  // "PASTE extra"
+            Outcome::Skip,  // "0x1F600"
+            Outcome::Skip,  // "中文 : 命令"
+            Outcome::Skip,  // "NULL\0BYTE"
+            Outcome::Err,   // Mouse over-long tail -> int.Parse("here")
+        ],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 82 — pathological sizes (proposal 82).
+// ---------------------------------------------------------------------------
+
+/// ~3.8MB / 100 008 lines. File parse aborts at line 4 — the 1MB
+/// `FIND IMAGE` base64-of-'A's payload fails image decode BEFORE the
+/// 100k `DELAY : 1` tail is reached (intentional: pins first-error line
+/// ordering). `parse_commands_lossy` therefore yields exactly the first
+/// three commands (60k-separator GOTO, 10k-separator Mouse, 1MB LABEL).
+/// The huge-but-valid lines (1MB LABEL payload, 50k non-BMP chars,
+/// 500KB TYPE TEXT) are asserted individually below.
+#[test]
+fn fuzz82_huge_file_aborts_at_line_4_and_lossy_keeps_prefix() {
+    openrecorder_engine::register_command_parsers();
+    assert_file_aborts_at("82-fuzz-huge.mcr", 4);
+    let text = fixture_text("82-fuzz-huge.mcr");
+    let lossy = mcr::parse_commands_lossy(&text);
+    assert_eq!(lossy.len(), 3);
+    let names: Vec<String> = lossy
+        .iter()
+        .map(|c| c.lock().unwrap().command_name().to_string())
+        .collect();
+    assert_eq!(names, ["GOTO", "MOUSE", "LABEL"]);
+}
+
+#[test]
+fn fuzz82_huge_lines_parse_individually() {
+    openrecorder_engine::register_command_parsers();
+    let ls = lines("82-fuzz-huge.mcr");
+    assert_eq!(ls.len(), 100_008);
+    // Line 1: GOTO with 10k `" : lbl"` separators — fields[1] wins.
+    let cmds = mcr::parse_commands(&ls[0]).unwrap();
+    assert_eq!(to_lines(&cmds), ["GOTO : lbl"]);
+    // Line 2: Mouse with 10k extra tail fields — ignored past array[6].
+    let cmds = mcr::parse_commands(&ls[1]).unwrap();
+    assert_eq!(to_lines(&cmds), ["Mouse : 1 : 2 : Click : 0 : 0 : 0"]);
+    // Line 3: 1MB LABEL payload (Substring boundary + storage).
+    let cmds = mcr::parse_commands(&ls[2]).unwrap();
+    assert_eq!(cmds.len(), 1);
+    assert!(to_lines(&cmds)[0].len() > 1_000_000);
+    // Line 5: alternating delay prefixes — only the FIRST is consumed.
+    let cmds = mcr::parse_commands(&ls[4]).unwrap();
+    assert_eq!(to_lines(&cmds), ["DELAY : 1"]);
+    // Line 6: `5 : x : x : ...` — prefix 5 consumed, `x`-keyword remainder
+    // is unknown -> just the delay? pinned actual: single command.
+    let cmds = mcr::parse_commands(&ls[5]).unwrap();
+    assert_eq!(cmds.len(), 1);
+    // Line 7: 50k non-BMP chars in LABEL (UTF-16 substring boundary).
+    let cmds = mcr::parse_commands(&ls[6]).unwrap();
+    assert_eq!(cmds.len(), 1);
+    // Line 8: 500KB TYPE TEXT round-trips.
+    let cmds = mcr::parse_commands(&ls[7]).unwrap();
+    assert_eq!(cmds.len(), 1);
+    assert!(to_lines(&cmds)[0].len() > 500_000);
+    // The 100k `DELAY : 1` tail lines each parse (spot check).
+    assert_eq!(to_lines(&mcr::parse_commands(&ls[8]).unwrap()), ["DELAY : 1"]);
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[ls.len() - 1]).unwrap()),
+        ["DELAY : 1"]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 83 — to_line -> parse round-trip battery (proposal 83).
+// ---------------------------------------------------------------------------
+
+/// File parse aborts at line 22 (`FIND PIXEL : FF0000` — hex color is
+/// not a decimal `uint.Parse`, same as C#; this also MASKS the negative-
+/// rect cases on lines 22-23). Lines 24-38 still parse individually and
+/// pin the round-trip quirks: MOVE WINDOW `StateCode` swap (-1/3/99 ->
+/// 0), REPEAT setter ordering (prompt flag zeroes the count), numeric
+/// mouse discriminants (`999`->Other, `526`->HorizontalWheel), and the
+/// `" :: "` escape round-trips.
+#[test]
+fn fuzz83_roundtrip_file_aborts_at_line_22() {
+    assert_file_aborts_at("83-fuzz-roundtrip.mcr", 22);
+}
+
+#[test]
+fn fuzz83_roundtrip_per_line_quirks() {
+    openrecorder_engine::register_command_parsers();
+    let ls = lines("83-fuzz-roundtrip.mcr");
+    assert_eq!(ls.len(), 38);
+    let outcome = |i: usize| -> Vec<String> {
+        match mcr::parse_commands(&ls[i - 1]) {
+            Ok(cmds) => to_lines(&cmds),
+            Err(_) => vec!["<ERR>".to_string()],
+        }
+    };
+    // Lines 1-21 parse (escape round-trips across every family).
+    for i in 1..=21 {
+        assert_ne!(outcome(i), vec!["<ERR>".to_string()], "83:{i}");
+    }
+    // Hex colors are not decimal uints — BOTH FIND PIXEL lines abort.
+    assert_eq!(outcome(22), vec!["<ERR>"]);
+    assert_eq!(outcome(23), vec!["<ERR>"]);
+    // MOVE WINDOW StateCode swap: -1/3/99 all serialize as 0
+    // (verified against MoveWindowCommand.cs:17-46 field order).
+    assert_eq!(
+        outcome(16),
+        vec!["MOVE WINDOW : cap : 0 : 0 : -10 : -20 : -5 : -5"]
+    );
+    assert_eq!(
+        outcome(19),
+        vec!["MOVE WINDOW : cap : 0 : 0 : 0 : 0 : 0 : 0"]
+    ); // state 3 -> 0
+    assert_eq!(
+        outcome(20),
+        vec!["MOVE WINDOW : cap : 0 : 0 : 1 : 2 : 3 : 4"]
+    ); // state 99 -> 0
+    assert_eq!(
+        outcome(21),
+        vec!["MOVE WINDOW : cap : 0 : 0 : 1 : 2 : 3 : 4"]
+    ); // state -1 -> 0
+    // REPEAT: bare/minimal forms fill defaults; prompt flag (field 3 = 1)
+    // ZEROES the count via the C# setter ordering quirk.
+    assert_eq!(
+        outcome(24),
+        vec!["REPEAT : 5 : 0 : 0 : Enter the number of iterations: : 0 : 0"]
+    );
+    assert_eq!(
+        outcome(25),
+        vec!["REPEAT : 0 : 1 : 0 : Enter the number of iterations: : 0 : 0"]
+    );
+    assert_eq!(
+        outcome(26),
+        vec!["REPEAT : 0 : 0 : 1 : Enter the number of iterations: : 0 : 0"]
+    );
+    assert_eq!(
+        outcome(27),
+        vec!["REPEAT : 0 : 1 : 1 : prompt :: text : 0 : 0"]
+    );
+    assert_eq!(outcome(28), vec!["REPEAT : 0 : 1 : 1 : p : 1 : 9"]);
+    assert_eq!(outcome(29), vec!["REPEAT : 5 : 0 : 0 : p : 0 : 0"]);
+    assert_eq!(outcome(30), vec!["REPEAT : 0 : 1 : 1 : neg : 0 : 0"]);
+    // Numeric mouse discriminants: 999/-3 stay Other(n) decimal,
+    // 526 -> HorizontalWheel named event.
+    assert_eq!(
+        outcome(31),
+        vec!["Mouse : 1 : 2 : 999 : 0 : 0 : 0"]
+    );
+    assert_eq!(
+        outcome(32),
+        vec!["Mouse : 1 : 2 : -3 : 0 : 0 : 0"]
+    );
+    assert_eq!(
+        outcome(33),
+        vec!["Mouse : 1 : 2 : HorizontalWheel : 0 : 0 : 0"]
+    );
+    // "Mouse : R5 : 6 : ..." — X R-prefix makes Y Substring(1): "6" -> ""
+    // -> int.Parse error (same blind-substring quirk as 77).
+    assert_eq!(outcome(34), vec!["<ERR>"]);
+    // Tail commands still parse past the abort point.
+    assert_eq!(outcome(35), vec!["DELAY : 0"]); // -0
+    assert_eq!(outcome(36), vec!["INCREMENT CLIPBOARD : 42"]); // +42
+    assert_eq!(outcome(37), vec!["SHUTDOWN : 2"]);
+    assert_eq!(outcome(38), vec!["IF ITERATION EQUALS : 7 : 1"]);
+}

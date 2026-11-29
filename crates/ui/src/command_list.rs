@@ -26,8 +26,12 @@
 //! - icons: `iconNN.png` (16x16) per the `FormatListItemInternal` type switch,
 //!   matched here by `command_name()` since trait objects can't downcast.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use openrecorder_engine::collection::MacroCommandsCollection;
-use openrecorder_engine::command::{CommandKind, ItemColor};
+use openrecorder_engine::command::{CommandKind, ItemColor, SharedCommand};
 use slint::{Color, SharedString};
 
 use crate::palette::icon_path;
@@ -114,13 +118,351 @@ fn icon_for(command_name: &str) -> slint::Image {
     slint::Image::load_from_path(&icon_path(&format!("icon{index:02}"))).unwrap_or_default()
 }
 
+// ---------------------------------------------------------------------------
+// `ListViewItem.IndentCount` side store (MainForm.cs)
+// ---------------------------------------------------------------------------
+//
+// C# keeps `IndentCount` as per-`ListViewItem` state, NOT derived from the
+// command structure on every paint. `RedrawListViewIndent`
+// (MainForm.cs:2336-2372) is the only wholesale recompute and runs only
+// from `BulkAddCommands`, `DeleteSelected`, `DeleteAt` and — for
+// IF/REPEAT/END IF/END REPEAT only — `AddNewCommandToList`
+// (MainForm.cs:1425-1445). `listCommands_DragDrop` clones carry the value
+// with the item; `MoveSelected` re-`Insert`s the swapped neighbour as a
+// NEW `ListViewItem` (`Items.Insert(i, val.Text, val.ImageIndex)` —
+// `IndentCount` is not copied, so it resets to 0); in-place edits
+// (`FormatListItem`) never touch it. Indents therefore go STALE after
+// drag/move until the next structural op redraws from its index.
+//
+// The Slint row model is rebuilt from the command collection on every
+// refresh, so the per-item values live here — a positional `Vec<i32>`
+// parallel to `collection.commands()`, keyed by the collection's address
+// (the document `AppState.collection` is never moved after startup).
+// `edit_flow.rs` mirrors every C# `Items` mutation with the matching
+// update; [`rows_from_collection`] validates the book by row count and
+// member `Arc` sum and falls back to a structural recompute when they
+// diverge (unhooked `collection_mut` writes, address reuse in tests).
+
+/// Stored `IndentCount` values for one command list.
+#[derive(Default)]
+struct IndentBook {
+    /// `ListViewItem.IndentCount` per row.
+    indents: Vec<i32>,
+    /// Order-insensitive member fingerprint: wrapping sum of the
+    /// `SharedCommand` `Arc` addresses. Survives reorder/drag (same
+    /// members) while catching membership changes from unhooked writes.
+    members: u64,
+}
+
+thread_local! {
+    static INDENT_BOOKS: RefCell<HashMap<usize, IndentBook>> = RefCell::new(HashMap::new());
+}
+
+fn book_key(collection: &MacroCommandsCollection) -> usize {
+    collection as *const MacroCommandsCollection as usize
+}
+
+fn member_ptr(command: &SharedCommand) -> u64 {
+    // `Arc::as_ptr` on `Arc<Mutex<dyn MacroCommand>>` is a WIDE pointer —
+    // drop the metadata via a thin `*const u8` hop before taking the
+    // address (identity only; the value is never dereferenced).
+    Arc::as_ptr(command) as *const u8 as usize as u64
+}
+
+fn member_sum(commands: &[SharedCommand]) -> u64 {
+    commands
+        .iter()
+        .fold(0u64, |acc, c| acc.wrapping_add(member_ptr(c)))
+}
+
+/// Flow-command classes for indent bookkeeping — mirrors the C# `is`
+/// checks: `IfMacroCommand` (every IF* subclass), `RepeatCommand`,
+/// `EndIfCommand`, `EndRepeatCommand`. `ElseCommand` is in NONE of them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    /// IF* / REPEAT — opens a level AFTER its own row.
+    Open,
+    /// END IF / END REPEAT — closes a level; the row gets the dedented value.
+    Close,
+    Plain,
+}
+
+fn flow_of(command: &SharedCommand) -> Flow {
+    // `try_lock` like `rows_from_collection`: a poisoned mutex means the
+    // command is mid-`process()` on the playback worker — treat it as
+    // Plain rather than blocking the UI tick.
+    let Ok(command) = command.try_lock() else {
+        return Flow::Plain;
+    };
+    match command.kind() {
+        CommandKind::If | CommandKind::Repeat => Flow::Open,
+        CommandKind::EndIf | CommandKind::EndRepeat => Flow::Close,
+        _ => Flow::Plain,
+    }
+}
+
+/// `true` for the four types `AddNewCommandToList` treats as flow
+/// commands (`IfMacroCommand | RepeatCommand | EndIfCommand |
+/// EndRepeatCommand` — ELSE is excluded).
+fn is_flow_boundary(flow: Flow) -> bool {
+    matches!(flow, Flow::Open | Flow::Close)
+}
+
+/// Full structural recompute — what every row's `IndentCount` becomes when
+/// the ListView is (re)built from scratch (`Items.Clear` +
+/// `BulkAddCommands` → `RedrawListViewIndent(0)`).
+fn structural_indents(collection: &MacroCommandsCollection) -> Vec<i32> {
+    let mut indents = Vec::with_capacity(collection.len());
+    let mut num = 0i32;
+    for command in collection.commands() {
+        match flow_of(command) {
+            Flow::Open => {
+                indents.push(num);
+                num += 1;
+            }
+            Flow::Close => {
+                num = (num - 1).max(0);
+                indents.push(num);
+            }
+            Flow::Plain => indents.push(num),
+        }
+    }
+    indents
+}
+
+/// Borrow the indent book for `collection`, creating it (structural) or
+/// rebuilding it when it no longer describes this list. Validation is
+/// row count + member sum — hooked mutations keep both in sync; anything
+/// else (a direct `collection_mut` write, a recycled stack address in
+/// tests) rebuilds, which is what a fresh ListView load produces anyway.
+fn with_book<R>(collection: &MacroCommandsCollection, f: impl FnOnce(&mut IndentBook) -> R) -> R {
+    let key = book_key(collection);
+    let len = collection.len();
+    let members = member_sum(collection.commands());
+    INDENT_BOOKS.with(|books| {
+        let mut books = books.borrow_mut();
+        let book = books.entry(key).or_default();
+        if book.indents.len() != len || book.members != members {
+            *book = IndentBook {
+                indents: structural_indents(collection),
+                members,
+            };
+        }
+        f(book)
+    })
+}
+
+/// The stored `IndentCount` per row — stale values included (C# ListView
+/// item state). Self-heals into a structural recompute when the book
+/// doesn't describe this collection.
+fn indent_snapshot(collection: &MacroCommandsCollection) -> Vec<i32> {
+    with_book(collection, |book| book.indents.clone())
+}
+
+/// C# `Items.Insert`/`Add` of fresh `ListViewItem`s — `IndentCount`
+/// defaults to 0. Call BEFORE the matching `collection.insert_at`/`add`:
+/// the book is advanced to the post-insert shape (zeroed slots + member
+/// sum) while the collection still shows the pre-insert state.
+pub(crate) fn indent_note_insert(
+    collection: &MacroCommandsCollection,
+    at: usize,
+    added: &[SharedCommand],
+) {
+    if added.is_empty() {
+        return;
+    }
+    let sum = member_sum(added);
+    let at = at.min(collection.len());
+    with_book(collection, |book| {
+        for _ in 0..added.len() {
+            let pos = at.min(book.indents.len());
+            book.indents.insert(pos, 0);
+        }
+        book.members = book.members.wrapping_add(sum);
+    });
+}
+
+/// C# `Items.Remove`/`RemoveAt` — the item's stored `IndentCount` leaves
+/// with it. Call BEFORE the matching collection removal.
+pub(crate) fn indent_note_remove(
+    collection: &MacroCommandsCollection,
+    index: usize,
+    removed: &SharedCommand,
+) {
+    with_book(collection, |book| {
+        if index < book.indents.len() {
+            book.indents.remove(index);
+        }
+        book.members = book.members.wrapping_sub(member_ptr(removed));
+    });
+}
+
+/// Batched [`indent_note_remove`] — the `removed` slice must be the
+/// commands leaving `start..start+removed.len()`.
+pub(crate) fn indent_note_remove_range(
+    collection: &MacroCommandsCollection,
+    start: usize,
+    removed: &[SharedCommand],
+) {
+    if removed.is_empty() {
+        return;
+    }
+    let sum = member_sum(removed);
+    with_book(collection, |book| {
+        let end = (start + removed.len()).min(book.indents.len());
+        if start < end {
+            book.indents.drain(start..end);
+        }
+        book.members = book.members.wrapping_sub(sum);
+    });
+}
+
+/// C# `Items.Clear()` — every `ListViewItem` (and its `IndentCount`) is
+/// dropped; the next access rebuilds structurally like a fresh load.
+pub(crate) fn indent_note_clear(collection: &MacroCommandsCollection) {
+    let key = book_key(collection);
+    INDENT_BOOKS.with(|books| books.borrow_mut().remove(&key));
+}
+
+/// `ListViewItem` swap that keeps the ROW's `IndentCount` — used by
+/// `replace_command` (C# edits mutate the item in place; the Rust
+/// remove+insert keeps the same position, so only the member fingerprint
+/// changes).
+pub(crate) fn indent_note_replace(
+    collection: &MacroCommandsCollection,
+    old: &SharedCommand,
+    new: &SharedCommand,
+) {
+    with_book(collection, |book| {
+        book.members = book
+            .members
+            .wrapping_sub(member_ptr(old))
+            .wrapping_add(member_ptr(new));
+    });
+}
+
+/// C# `listCommands_DragDrop`: each dragged item is re-inserted as a
+/// `Clone()` then the original removed — `Clone()` carries `IndentCount`,
+/// so the stored value TRAVELS with the row. Call BEFORE the collection's
+/// remove/insert pair (`from`/`to` in the same coordinates the collection
+/// ops use: `to` is the post-removal insert index).
+pub(crate) fn indent_note_move(collection: &MacroCommandsCollection, from: usize, to: usize) {
+    with_book(collection, |book| {
+        if from >= book.indents.len() {
+            return;
+        }
+        let value = book.indents.remove(from);
+        let pos = to.min(book.indents.len());
+        book.indents.insert(pos, value);
+    });
+}
+
+/// C# `MoveSelected`: the swapped neighbour is re-inserted via
+/// `Items.Insert(i, val.Text, val.ImageIndex)` — a NEW `ListViewItem`
+/// whose `IndentCount` defaults to 0 (the C# copies ForeColor/SubItems/
+/// Tag but NOT IndentCount). Call BEFORE the collection remove/insert.
+pub(crate) fn indent_note_move_selected(
+    collection: &MacroCommandsCollection,
+    boundary: usize,
+    insert_at: usize,
+) {
+    with_book(collection, |book| {
+        if boundary < book.indents.len() {
+            book.indents.remove(boundary);
+        }
+        let pos = insert_at.min(book.indents.len());
+        book.indents.insert(pos, 0);
+    });
+}
+
+/// C# `RedrawListViewIndent(startFrom)` (MainForm.cs:2336-2372): recompute
+/// stored indents from `start_from` to the end, seeded by the STORED
+/// (possibly stale) indent of `start_from - 1`. Early-returns when
+/// `start_from >= count`, like the C#.
+pub(crate) fn indent_redraw_from(collection: &MacroCommandsCollection, start_from: usize) {
+    with_book(collection, |book| {
+        if start_from >= book.indents.len() {
+            return;
+        }
+        let mut num = if start_from == 0 {
+            0
+        } else {
+            book.indents[start_from - 1].max(0)
+        };
+        for i in start_from..book.indents.len() {
+            match collection
+                .commands()
+                .get(i)
+                .map(flow_of)
+                .unwrap_or(Flow::Plain)
+            {
+                Flow::Open => {
+                    book.indents[i] = num;
+                    num += 1;
+                }
+                Flow::Close => {
+                    num = (num - 1).max(0);
+                    book.indents[i] = num;
+                }
+                Flow::Plain => book.indents[i] = num,
+            }
+        }
+    });
+}
+
+/// C# `AddNewCommandToList` tail (MainForm.cs:1425-1445): after the edit
+/// dialog resolves OK, the inserted row's `IndentCount` is set from the
+/// PREVIOUS item's stored value (+1 when that item is IF/REPEAT/END IF/
+/// END REPEAT), and — only when the NEW command is one of those four
+/// types — `RedrawListViewIndent` runs from the insert index.
+///
+/// `num` is the C# insert index (`-1` = appended with no focused item);
+/// `live_pos` is the inserted command's CURRENT index (`val.Index` — the
+/// C# sets `IndentCount` on the item object, so a record merge that moved
+/// the row still lands on it; `None` = the item already left the list,
+/// where the C# write is a no-op but the redraw still runs).
+pub(crate) fn indent_apply_insert_rule(
+    collection: &MacroCommandsCollection,
+    num: i64,
+    live_pos: Option<usize>,
+    new_is_flow: bool,
+) {
+    with_book(collection, |book| {
+        if let Some(pos) = live_pos {
+            if pos < book.indents.len() {
+                book.indents[pos] = if num < 1 {
+                    // `num < 1` -> IndentCount = 0 (append with
+                    // FocusedItem == null).
+                    0
+                } else {
+                    let prev = (num - 1) as usize;
+                    let prev_indent = book.indents.get(prev).copied().unwrap_or(0).max(0);
+                    let prev_flow = collection
+                        .commands()
+                        .get(prev)
+                        .map(flow_of)
+                        .map(is_flow_boundary)
+                        .unwrap_or(false);
+                    prev_indent + i32::from(prev_flow)
+                };
+            }
+        }
+    });
+    if new_is_flow {
+        let start = if num == -1 { 0 } else { num.max(0) as usize };
+        indent_redraw_from(collection, start);
+    }
+}
+
 /// Port of `MainForm.RefreshGrid`: one [`CommandRow`] per command with the
-/// IF/REPEAT indent level, describe split and colors resolved. `selected`
+/// stored IF/REPEAT indent level (C# `ListViewItem.IndentCount` — stale
+/// values included), describe split and colors resolved. `selected`
 /// starts false — apply [`apply_selection`] afterwards.
 pub fn rows_from_collection(collection: &MacroCommandsCollection) -> Vec<CommandRow> {
+    let indents = indent_snapshot(collection);
     let mut rows = Vec::with_capacity(collection.len());
-    let mut indent = 0i32;
-    for shared in collection.commands() {
+    for (i, shared) in collection.commands().iter().enumerate() {
+        let indent = indents.get(i).copied().unwrap_or(0);
         // A poisoned mutex means the command is being edited elsewhere; the
         // C# has no equivalent (single-threaded UI). Skip the row's dynamic
         // fields but keep a placeholder so indices stay aligned.
@@ -146,16 +488,6 @@ pub fn rows_from_collection(collection: &MacroCommandsCollection) -> Vec<Command
             }
         };
 
-        let kind = command.kind();
-        // RedrawListViewIndent: ENDIF/ENDREPEAT close a level and align with
-        // the opener; IF/REPEAT open one AFTER their own row.
-        let level = if matches!(kind, CommandKind::EndIf | CommandKind::EndRepeat) {
-            indent = (indent - 1).max(0);
-            indent
-        } else {
-            indent
-        };
-
         let describe = command.describe();
         let item_color = command.item_color();
         let name_color = item_color_slint(item_color);
@@ -173,13 +505,9 @@ pub fn rows_from_collection(collection: &MacroCommandsCollection) -> Vec<Command
             icon: icon_for(command.command_name()),
             color: name_color,
             detail_color,
-            indent: level,
+            indent,
             selected: false,
         });
-
-        if matches!(kind, CommandKind::If | CommandKind::Repeat) {
-            indent += 1;
-        }
     }
     rows
 }

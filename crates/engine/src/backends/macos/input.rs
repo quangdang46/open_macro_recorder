@@ -163,14 +163,17 @@ pub fn post_key(vk: i32, event_type: KeyboardEventType) -> bool {
 /// VK code -> macOS virtual keycode. `None` when unmapped (C# returns -1).
 pub fn vk_to_mac_keycode(vk: i32) -> Option<u16> {
     let kc = match vk {
-        // Modifiers — left/right collapse exactly like the C# table.
+        // Modifiers — left/right collapse mostly like the C# table;
+        // VK_RWIN is the exception (maps to kVK_RightCommand, not the
+        // collapsed kVK_Command) so right-Command playback is physical.
         0xA0 | 0x10 => 0x38, // VK_LSHIFT / VK_SHIFT -> kVK_Shift
         0xA1 => 0x3C,        // VK_RSHIFT -> kVK_RightShift
         0xA2 | 0x11 => 0x3B, // VK_LCONTROL / VK_CONTROL -> kVK_Control
         0xA3 => 0x3E,        // VK_RCONTROL -> kVK_RightControl
         0xA4 | 0x12 => 0x3A, // VK_LMENU / VK_MENU -> kVK_Option
         0xA5 => 0x3D,        // VK_RMENU -> kVK_RightOption
-        0x5B | 0x5C => 0x37, // VK_LWIN / VK_RWIN -> kVK_Command
+        0x5B => 0x37,        // VK_LWIN -> kVK_Command (left)
+        0x5C => 0x36,        // VK_RWIN -> kVK_RightCommand (divergence: C# collapsed both to 0x37)
         // Misc keys.
         0x08 => 0x33, // Backspace -> kVK_Delete (backspace key)
         0x09 => 0x30, // Tab
@@ -210,12 +213,14 @@ pub fn vk_to_mac_keycode(vk: i32) -> Option<u16> {
         0x67 => 0x59,
         0x68 => 0x5B,
         0x69 => 0x5C,
-        0x6A => 0x5D,
-        0x6B => 0x45, // Add
-        0x6C => 0x4E, // Separator
-        0x6D => 0x4B, // Subtract
-        0x6E => 0x4F, // Decimal
-        0x6F => 0x4C, // Divide
+        0x6A => 0x43, // Multiply -> kVK_ANSI_KeypadMultiply (was wrongly 0x5D = JIS Yen)
+        0x6B => 0x45, // Add -> kVK_ANSI_KeypadPlus
+        // 0x6C VK_SEPARATOR: Windows "Break"/separator key has no macOS
+        // equivalent — unmapped rather than aliasing a real key.
+        0x6C => return None,
+        0x6D => 0x4E, // Subtract -> kVK_ANSI_KeypadMinus
+        0x6E => 0x41, // Decimal -> kVK_ANSI_KeypadDecimal
+        0x6F => 0x4B, // Divide -> kVK_ANSI_KeypadDivide
         // Letters A-Z (VK 0x41..=0x5A).
         0x41 => 0x00,
         0x42 => 0x0B,
@@ -258,10 +263,11 @@ pub fn vk_to_mac_keycode(vk: i32) -> Option<u16> {
         _ => {
             // F-keys VK_F1..F20 (0x70..=0x83) -> ANSI kVK_F* table.
             if (0x70..=0x83).contains(&vk) {
-                // kVK codes for F1..F20 (C# K_F* constants).
+                // kVK codes for F1..F20 (verified against
+                // core_graphics::event::KeyCode / kVK_* constants).
                 const F_CODES: [u16; 20] = [
                     0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, // F1..F10
-                    0x67, 0x6F, 0x69, 0x6B, 0x71, 0x6A, 0x40, 0x41, 0x42, 0x43, // F11..F20
+                    0x67, 0x6F, 0x69, 0x6B, 0x71, 0x6A, 0x40, 0x4F, 0x50, 0x5A, // F11..F20
                 ];
                 return F_CODES.get((vk - 0x70) as usize).copied();
             }
@@ -284,6 +290,7 @@ pub fn mac_keycode_to_vk(keycode: u16) -> Option<i32> {
         0x3A => 0xA4, // kVK_Option -> VK_LMENU
         0x3D => 0xA5, // kVK_RightOption
         0x37 => 0x5B, // kVK_Command -> VK_LWIN
+        0x36 => 0x5C, // kVK_RightCommand -> VK_RWIN
         // Misc.
         0x33 => 0x08,
         0x30 => 0x09,
@@ -323,12 +330,12 @@ pub fn mac_keycode_to_vk(keycode: u16) -> Option<i32> {
         0x59 => 0x67,
         0x5B => 0x68,
         0x5C => 0x69,
-        0x5D => 0x6A,
-        0x45 => 0x6B,
-        0x4E => 0x6C,
-        0x4B => 0x6D,
-        0x4F => 0x6E,
-        0x4C => 0x6F,
+        0x45 => 0x6B, // kVK_ANSI_KeypadPlus -> VK_ADD
+        0x43 => 0x6A, // kVK_ANSI_KeypadMultiply -> VK_MULTIPLY
+        0x4E => 0x6D, // kVK_ANSI_KeypadMinus -> VK_SUBTRACT
+        0x4B => 0x6F, // kVK_ANSI_KeypadDivide -> VK_DIVIDE
+        0x41 => 0x6E, // kVK_ANSI_KeypadDecimal -> VK_DECIMAL
+        0x4C => 0x0D, // kVK_ANSI_KeypadEnter -> VK_RETURN (no distinct VK)
         // Letters.
         0x00 => 0x41, // A
         0x01 => 0x53, // S
@@ -378,9 +385,9 @@ pub fn mac_keycode_to_vk(keycode: u16) -> Option<i32> {
         0x71 => 0x7E, // F15
         0x6A => 0x7F, // F16
         0x40 => 0x80, // F17
-        0x41 => 0x81, // F18
-        0x42 => 0x82, // F19
-        0x43 => 0x83, // F20
+        0x4F => 0x81, // F18
+        0x50 => 0x82, // F19
+        0x5A => 0x83, // F20
         // OEM.
         0x18 => 0xBB, // =
         0x1B => 0xBD, // -
@@ -695,13 +702,13 @@ mod tests {
         assert_eq!(vk_to_mac_keycode(0x30), Some(0x1D)); // '0'
         assert_eq!(vk_to_mac_keycode(0x39), Some(0x19)); // '9'
         assert_eq!(vk_to_mac_keycode(0x70), Some(0x7A)); // F1
-        assert_eq!(vk_to_mac_keycode(0x83), Some(0x43)); // F20
+        assert_eq!(vk_to_mac_keycode(0x83), Some(0x5A)); // F20 -> kVK_F20
         assert_eq!(vk_to_mac_keycode(0x7F), Some(0x6A)); // F16
         assert_eq!(vk_to_mac_keycode(0x84), None); // F21+ unmapped (C# compatibility)
         assert_eq!(vk_to_mac_keycode(0xBA), Some(0x29)); // ;
         assert_eq!(vk_to_mac_keycode(0xC0), Some(0x32)); // `
         assert_eq!(vk_to_mac_keycode(0x60), Some(0x52)); // NumPad0
-        assert_eq!(vk_to_mac_keycode(0x6F), Some(0x4C)); // NumPadDivide
+        assert_eq!(vk_to_mac_keycode(0x6F), Some(0x4B)); // NumPadDivide -> kVK_ANSI_KeypadDivide
         assert_eq!(vk_to_mac_keycode(0x00), None);
         assert_eq!(vk_to_mac_keycode(999), None);
     }
@@ -722,9 +729,11 @@ mod tests {
             vk_to_mac_keycode(0x10).and_then(mac_keycode_to_vk),
             Some(0xA0)
         );
+        // VK_RWIN is NOT collapsed anymore: it round-trips to itself via
+        // kVK_RightCommand (0x36).
         assert_eq!(
             vk_to_mac_keycode(0x5C).and_then(mac_keycode_to_vk),
-            Some(0x5B)
+            Some(0x5C)
         );
     }
 
@@ -737,5 +746,35 @@ mod tests {
         assert_eq!(mac_keycode_to_vk(0x24), Some(0x0D)); // Return
         assert_eq!(mac_keycode_to_vk(0x7A), Some(0x70)); // F1
         assert_eq!(mac_keycode_to_vk(0xFFFF), None);
+    }
+
+    #[test]
+    fn keycode_numpad_and_f18_f20_values() {
+        // Numpad operators map to the real kVK_ANSI_Keypad* codes.
+        assert_eq!(vk_to_mac_keycode(0x6A), Some(0x43)); // Multiply
+        assert_eq!(vk_to_mac_keycode(0x6B), Some(0x45)); // Add
+        assert_eq!(vk_to_mac_keycode(0x6D), Some(0x4E)); // Subtract
+        assert_eq!(vk_to_mac_keycode(0x6E), Some(0x41)); // Decimal
+        assert_eq!(vk_to_mac_keycode(0x6F), Some(0x4B)); // Divide
+        assert_eq!(vk_to_mac_keycode(0x6C), None); // Separator: no macOS equiv
+                                                   // F17..F20.
+        assert_eq!(vk_to_mac_keycode(0x80), Some(0x40)); // F17
+        assert_eq!(vk_to_mac_keycode(0x81), Some(0x4F)); // F18
+        assert_eq!(vk_to_mac_keycode(0x82), Some(0x50)); // F19
+        assert_eq!(vk_to_mac_keycode(0x83), Some(0x5A)); // F20
+                                                         // Right Command.
+        assert_eq!(vk_to_mac_keycode(0x5C), Some(0x36)); // RWin -> kVK_RightCommand
+                                                         // Reverse direction.
+        assert_eq!(mac_keycode_to_vk(0x43), Some(0x6A)); // KeypadMultiply
+        assert_eq!(mac_keycode_to_vk(0x4E), Some(0x6D)); // KeypadMinus
+        assert_eq!(mac_keycode_to_vk(0x4B), Some(0x6F)); // KeypadDivide
+        assert_eq!(mac_keycode_to_vk(0x41), Some(0x6E)); // KeypadDecimal
+        assert_eq!(mac_keycode_to_vk(0x4C), Some(0x0D)); // KeypadEnter -> Return
+        assert_eq!(mac_keycode_to_vk(0x4F), Some(0x81)); // F18
+        assert_eq!(mac_keycode_to_vk(0x50), Some(0x82)); // F19
+        assert_eq!(mac_keycode_to_vk(0x5A), Some(0x83)); // F20
+        assert_eq!(mac_keycode_to_vk(0x36), Some(0x5C)); // RightCommand -> RWin
+                                                         // 0x5D is kVK_JIS_Yen — no VK equivalent, stays unmapped.
+        assert_eq!(mac_keycode_to_vk(0x5D), None);
     }
 }

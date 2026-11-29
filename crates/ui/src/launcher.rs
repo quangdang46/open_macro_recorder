@@ -406,8 +406,9 @@ mod tests {
         );
         assert_eq!(entry().hotkey_display(), "Ctrl+Alt+X");
         // `GetStringRepresentation` has no "(none)" shortcut: Keys.None
-        // ("None") loses its first char via Substring(1) -> "one".
-        assert_eq!(HotkeyEntry::default().hotkey_display(), "one");
+        // ("None") is vk 0 — outside the IL-verified 48-57 D0-D9 strip
+        // range, so the name survives whole -> "None".
+        assert_eq!(HotkeyEntry::default().hotkey_display(), "None");
         assert!(HotkeyEntry::default().is_empty());
         assert!(HotkeyEntry::default().enabled);
     }

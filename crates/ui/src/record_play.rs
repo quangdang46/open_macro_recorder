@@ -406,6 +406,15 @@ pub(crate) struct Inner {
     /// `is_recording` check through `begin_recording`'s store, released
     /// on every exit (RAII guard).
     record_lifecycle: Mutex<()>,
+    /// Depth counter for record-start critical sections — `true`-equivalent
+    /// while >0. Covers the `is_recording()` check-then-store window that
+    /// `start_playback` (which does NOT hold `record_lifecycle`) could
+    /// otherwise slip a playback start into between `recorder.start()`
+    /// and the `recorder` slot store. A counter (not a bool) because
+    /// `record_start_pub` -> `begin_recording_locked` nests two
+    /// `with_record_starting` scopes and concurrent hotkey-thread calls
+    /// can overlap before the lifecycle mutex serializes them.
+    record_starting: AtomicU64,
     /// Replace-mode overwrite confirmation in flight
     /// (`(mode, at_index)` like `_recordMode`/`_pendingRecordAt`).
     pending_record_confirm: Mutex<Option<(RecordMergeMode, Option<usize>)>>,
@@ -515,6 +524,59 @@ impl Inner {
 
     fn is_recording(&self) -> bool {
         lock(&self.recorder).is_some()
+    }
+
+    /// `true` while any record-start critical section is between its
+    /// entry and return — the `is_recording()` check-then-store window
+    /// that `start_playback` (no `record_lifecycle`) could otherwise
+    /// slip into. Depth-counted; cleared on every exit, including panic.
+    fn record_start_in_progress(&self) -> bool {
+        self.record_starting.load(Ordering::SeqCst) > 0
+    }
+
+    /// `true` while a playback run owns the input-injection / chord
+    /// slots — either the engine is live (running, or stopped but its
+    /// worker is still inside `finish()`) or a finished run left the
+    /// strip open with the playback abort/pause chords re-armed for
+    /// strip restart (`pending_playback_finish`). C# never arms the
+    /// record hotkeys in either state (`Replay` unregisters ALL mains
+    /// and the stopped strip keeps `_hkAbort`/`_hkPause` until
+    /// FormClosed), so a record start there is unreachable — and
+    /// harmful here: recording would capture injected input, and the
+    /// deferred `finish_playback` -> `clear_armed_hotkeys` would drop
+    /// the live recording session's chords.
+    fn playback_blocks_recording(&self) -> bool {
+        self.engine()
+            .is_some_and(|e| !e.is_stopped() || e.worker_alive())
+            || self.pending_playback_finish.load(Ordering::SeqCst)
+    }
+
+    /// Run `f` inside a `record_starting` scope; the depth is dropped
+    /// on every exit and a panic is resumed after the drop so it can't
+    /// wedge playback starts forever. Scopes nest safely (counter).
+    fn with_record_starting<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.record_starting.fetch_add(1, Ordering::SeqCst);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        self.record_starting.fetch_sub(1, Ordering::SeqCst);
+        match result {
+            Ok(r) => r,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// Run `f`; on panic restore `main_window_visible` before resuming
+    /// the unwind — a fault inside a finish tail (hotkey re-arm, merge
+    /// bookkeeping, status) must not strand the flag `false`, which
+    /// would leave `transport_live` stuck and the main window hidden
+    /// after the session is already gone.
+    fn with_main_window_recovery(&self, f: impl FnOnce()) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        if result.is_err() {
+            self.main_window_visible.store(true, Ordering::SeqCst);
+        }
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     fn settings(&self) -> Settings {
@@ -737,7 +799,7 @@ impl Inner {
     /// PLAY hotkey callback: `!_recording && _commands.Count > 0 &&
     /// (_engine == null || _engine.IsStopped)` -> play all.
     fn play_hotkey(&self) {
-        if self.is_recording() {
+        if self.is_recording() || self.record_start_in_progress() {
             return;
         }
         let engine_stopped = self.engine().map(|e| e.is_stopped()).unwrap_or(true);
@@ -1095,74 +1157,126 @@ impl Inner {
         mode: RecordMergeMode,
         at_index: Option<usize>,
     ) -> RecordStartOutcome {
-        // Claim the lifecycle guard BEFORE the `is_recording` check and
-        // hold it through `begin_recording`'s store — C# runs this on a
-        // single UI thread so the check-then-act race was unreachable;
-        // two concurrent hotkey-thread calls here could both pass it.
-        let _lifecycle = lock(&self.record_lifecycle);
-        if self.is_recording() {
-            return RecordStartOutcome::AlreadyRecording;
-        }
-        // Recording while a playback engine is live would capture the
-        // engine's own injected input — the symmetric gate to
-        // `start_playback`'s `is_recording` check (C# never arms the
-        // record hotkey during playback: `Replay` unregisters ALL
-        // hotkeys, so this is unreachable there).
-        if self
-            .engine()
-            .is_some_and(|e| !e.is_stopped() || e.worker_alive())
-        {
-            return RecordStartOutcome::Failed;
-        }
-        // `InsertAtCursor` without a cursor index collapses to Replace in
-        // `merge_recorded` — normalize up front so `RecordMergeInfo.mode`
-        // and the selection remap see the same mode the merge used.
-        let (mode, at_index) = if mode == RecordMergeMode::InsertAtCursor && at_index.is_none() {
-            (RecordMergeMode::Replace, None)
-        } else {
-            (mode, at_index)
-        };
-        // Original Record(): the overwrite prompt applies to Replace only.
-        if mode == RecordMergeMode::Replace
-            && at_index.is_none()
-            && !self.settings().hide_recording_confirmation
-            && self.with_collection(|c| !c.is_empty())
-        {
-            *lock(&self.pending_record_confirm) = Some((mode, at_index));
-            self.notify();
-            lock(&self.ui_requests).push(UiRequest::ConfirmRecordOverwrite);
-            return RecordStartOutcome::AwaitingConfirmation;
-        }
-        self.begin_recording_locked(mode, at_index)
+        // `record_starting` covers the whole check-then-act span —
+        // including the gate checks and the AwaitingConfirmation
+        // decision — so `start_playback` (no `record_lifecycle`) can't
+        // slip a playback start into any part of it.
+        self.with_record_starting(|| {
+            // Claim the lifecycle guard BEFORE the `is_recording` check and
+            // hold it through `begin_recording`'s store — C# runs this on a
+            // single UI thread so the check-then-act race was unreachable;
+            // two concurrent hotkey-thread calls here could both pass it.
+            let _lifecycle = lock(&self.record_lifecycle);
+            if self.is_recording() {
+                return RecordStartOutcome::AlreadyRecording;
+            }
+            // Recording while a playback run owns the input/chord slots
+            // would capture the engine's own injected input — the symmetric
+            // gate to `start_playback`'s `is_recording` check (C# never
+            // arms the record hotkey during playback: `Replay` unregisters
+            // ALL hotkeys, so this is unreachable there). Covers both a
+            // live engine and the finished-but-strip-open state that keeps
+            // the playback chords armed for restart.
+            if self.playback_blocks_recording() {
+                return RecordStartOutcome::Failed;
+            }
+            // `InsertAtCursor` without a cursor index collapses to Replace in
+            // `merge_recorded` — normalize up front so `RecordMergeInfo.mode`
+            // and the selection remap see the same mode the merge used.
+            let (mode, at_index) =
+                if mode == RecordMergeMode::InsertAtCursor && at_index.is_none() {
+                    (RecordMergeMode::Replace, None)
+                } else {
+                    (mode, at_index)
+                };
+            // Original Record(): the overwrite prompt applies to Replace only.
+            if mode == RecordMergeMode::Replace
+                && at_index.is_none()
+                && !self.settings().hide_recording_confirmation
+                && self.with_collection(|c| !c.is_empty())
+            {
+                *lock(&self.pending_record_confirm) = Some((mode, at_index));
+                self.notify();
+                lock(&self.ui_requests).push(UiRequest::ConfirmRecordOverwrite);
+                return RecordStartOutcome::AwaitingConfirmation;
+            }
+            self.begin_recording_locked(mode, at_index)
+        })
     }
 
     /// Guarded entry for callers outside `record_start_pub`
     /// (`confirm_record_start`, `finish_playback`'s play-then-record
     /// chain). `record_start_pub` reaches `begin_recording_locked`
-    /// directly while already holding the guard.
+    /// directly while already holding the guard. `with_record_starting`
+    /// nests harmlessly inside `begin_recording_locked`'s own scope
+    /// (depth counter).
     fn begin_recording(
         &self,
         mode: RecordMergeMode,
         at_index: Option<usize>,
     ) -> RecordStartOutcome {
-        let _lifecycle = lock(&self.record_lifecycle);
-        self.begin_recording_locked(mode, at_index)
+        self.with_record_starting(|| {
+            let _lifecycle = lock(&self.record_lifecycle);
+            self.begin_recording_locked(mode, at_index)
+        })
     }
 
-    /// `begin_recording` with `record_lifecycle` already held.
+    /// `begin_recording` with `record_lifecycle` already held. Wraps
+    /// the gated core in `record_starting` — `start_playback` doesn't
+    /// hold the lifecycle mutex, so the flag is what closes the
+    /// `is_recording()` check-then-store window for playback starts.
     fn begin_recording_locked(
         &self,
         mode: RecordMergeMode,
         at_index: Option<usize>,
     ) -> RecordStartOutcome {
-        // `record_start_pub` guards this, but `confirm_record_start`
-        // reaches here directly — a stale overwrite confirmation must
-        // not start a second session over a live one (C#'s modal
-        // MessageBox made the race unreachable).
-        if self.is_recording() {
-            lock(&self.pending_record_confirm).take();
-            return RecordStartOutcome::AlreadyRecording;
-        }
+        self.with_record_starting(|| {
+            // `record_start_pub` guards this, but `confirm_record_start`
+            // reaches here directly — a stale overwrite confirmation must
+            // not start a second session over a live one (C#'s modal
+            // MessageBox made the race unreachable).
+            if self.is_recording() {
+                lock(&self.pending_record_confirm).take();
+                return RecordStartOutcome::AlreadyRecording;
+            }
+            // Re-check playback occupancy HERE, not only in
+            // `record_start_pub`: an overwrite confirmation raised while
+            // playback was stopped can be confirmed after a playback
+            // started (PLAY hotkey / queued UiRequest / strip restart),
+            // and `confirm_record_start` reaches this directly. Same
+            // predicate as the `record_start_pub` gate.
+            if self.playback_blocks_recording() {
+                return RecordStartOutcome::Failed;
+            }
+            self.begin_recording_core(mode, at_index)
+        })
+    }
+
+    /// `finish_playback`'s PlayAllThenRecord arm — the playback gate
+    /// would veto its own just-finished run (the worker is still alive
+    /// inside the `Finished` handler that calls this), so it goes
+    /// straight to the core with only the recording guard. Takes
+    /// `record_lifecycle` itself like [`Inner::begin_recording`].
+    fn begin_recording_after_playback(&self) -> RecordStartOutcome {
+        let _lifecycle = lock(&self.record_lifecycle);
+        self.with_record_starting(|| {
+            if self.is_recording() {
+                return RecordStartOutcome::AlreadyRecording;
+            }
+            self.begin_recording_core(RecordMergeMode::Append, None)
+        })
+    }
+
+    /// `begin_recording` past the recording/playback guards — session
+    /// setup, hotkey hand-off, tap install, collection clear, window
+    /// hide. Callers must hold `record_lifecycle` and have passed
+    /// `is_recording()`/`playback_blocks_recording()` (or deliberately
+    /// skipped the playback gate like `begin_recording_after_playback`).
+    fn begin_recording_core(
+        &self,
+        mode: RecordMergeMode,
+        at_index: Option<usize>,
+    ) -> RecordStartOutcome {
         let mut recorder = Recorder::new();
         // `CommandsChanged` — the C# `RefreshRecording` live-count hook;
         // here it just wakes the UI (the grid refreshes on stop anyway).
@@ -1264,7 +1378,20 @@ impl Inner {
                     // Restore the idle hotkey set the unregister above
                     // removed (the session never started).
                     self.register_main_hotkeys();
-                    self.set_status(format!("Could not start input recording.\n{e}"));
+                    // `status` (C# `StatusBarText`) has no production
+                    // consumer yet, so a bare `set_status` would leave
+                    // the failure invisible — queue the same
+                    // `UiRequest` channel the hotkey-registration
+                    // warnings use so the user gets a real dialog
+                    // (audit W4-M5: Linux tap refusal must not record
+                    // "successfully" into an empty macro).
+                    let text = format!("Could not start input recording.\n{e}");
+                    self.set_status(text.clone());
+                    lock(&self.ui_requests).push(UiRequest::ShowMessageTitled {
+                        text,
+                        title: "Error".to_string(),
+                    });
+                    self.notify();
                     return RecordStartOutcome::Failed;
                 }
             }
@@ -1299,6 +1426,12 @@ impl Inner {
     }
 
     fn finish_recording_trimmed(&self, trim: StopTrim) {
+        // Panic recovery: a fault in the fallible tail must not strand
+        // `main_window_visible` false — see `with_main_window_recovery`.
+        self.with_main_window_recovery(|| self.finish_recording_trimmed_inner(trim));
+    }
+
+    fn finish_recording_trimmed_inner(&self, trim: StopTrim) {
         // Serialize against `record_start_pub`/`record_pause_toggle` —
         // C# ran all of this on one UI thread; the hotkey-thread abort
         // and a UI-thread stop/pause could otherwise interleave into a
@@ -1588,7 +1721,11 @@ impl Inner {
         // C# unregisters every hotkey for the RecordForm session, so no
         // play path is reachable mid-recording; queued UiRequests could
         // still land here — gate at the single funnel.
-        if self.is_recording() {
+        // `record_start_in_progress` closes the check-then-store window:
+        // `begin_recording` holds `record_lifecycle` but this path
+        // doesn't, so without the flag a PLAY hotkey could start an
+        // engine while `recorder.start()` is still setting up.
+        if self.is_recording() || self.record_start_in_progress() {
             return;
         }
         // Symmetric to `record_start_pub`'s engine-live gate: C# can't
@@ -1841,6 +1978,12 @@ impl Inner {
     /// hotkey restore, `NumberOfPlaybacks` restore, play-then-record chain,
     /// window re-show and the last-played snapshot.
     fn finish_playback(&self, engine: &PlaybackEngine) {
+        // Panic recovery: a fault in the fallible tail must not strand
+        // `main_window_visible` false — see `with_main_window_recovery`.
+        self.with_main_window_recovery(|| self.finish_playback_inner(engine));
+    }
+
+    fn finish_playback_inner(&self, engine: &PlaybackEngine) {
         // Both callers single-shot via `playback_tail_done`; latch here
         // too so the tail can never run twice for one stop.
         self.playback_tail_done.store(true, Ordering::SeqCst);
@@ -1872,7 +2015,7 @@ impl Inner {
             engine.unregister_playback_hotkeys();
             self.clear_armed_hotkeys();
             self.close_playback_strip.store(true, Ordering::SeqCst);
-            self.begin_recording(RecordMergeMode::Append, None);
+            self.begin_recording_after_playback();
             return;
         }
 
@@ -2012,6 +2155,7 @@ impl RecorderApp {
             status: Mutex::new("Ready".to_string()),
             ui_requests: Mutex::new(Vec::new()),
             record_lifecycle: Mutex::new(()),
+            record_starting: AtomicU64::new(0),
             pending_record_confirm: Mutex::new(None),
             record_mode: Mutex::new(RecordMergeMode::Replace),
             pending_record_at: Mutex::new(None),
@@ -2072,7 +2216,10 @@ impl RecorderApp {
         // unregister the engine's hotkeys. Unreachable in C# (the
         // settings dialog is modal over a hidden main window) but
         // guard anyway for queued UiRequest paths.
-        if !self.inner.is_recording() && !self.is_playing() {
+        if !self.inner.is_recording()
+            && !self.inner.record_start_in_progress()
+            && !self.is_playing()
+        {
             self.inner.clear_armed_hotkeys();
             self.inner.register_main_hotkeys();
         }
@@ -3360,5 +3507,103 @@ mod tests {
         assert!(app.is_recording());
         app.record_stop_from_strip();
         assert!(!app.is_recording());
+    }
+
+    /// D1: a Replace-mode overwrite confirmation raised while playback
+    /// was stopped must NOT start recording after a playback began —
+    /// `confirm_record_start` reaches `begin_recording_locked`, which
+    /// re-checks the playback gate (same predicate as `record_start_pub`).
+    #[test]
+    fn confirm_record_start_blocked_by_live_playback() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(400));
+        });
+        assert_eq!(
+            app.record_start_replace(),
+            RecordStartOutcome::AwaitingConfirmation
+        );
+        // Playback starts while the overwrite confirm is still pending.
+        app.play_all();
+        assert!(app.is_playing());
+        assert_eq!(app.confirm_record_start(), RecordStartOutcome::Failed);
+        assert!(!app.is_recording());
+        // The pending confirm was consumed — a second confirm is a no-op.
+        assert_eq!(
+            app.confirm_record_start(),
+            RecordStartOutcome::AlreadyRecording
+        );
+        app.playback_strip_close();
+        assert!(wait_for(|| app.main_window_visible()));
+    }
+
+    /// D3: a finished playback whose strip stays open keeps the playback
+    /// abort/pause chords armed for strip restart — recording there
+    /// would collide with them, and the deferred `finish_playback` ->
+    /// `clear_armed_hotkeys` tail would drop the recording session's
+    /// chords. The record-start gate treats that state as live.
+    #[test]
+    fn record_start_blocked_while_stopped_playback_strip_open() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(30));
+        });
+        app.play_all();
+        assert!(wait_for(|| app.playback_state().finished));
+        // Strip stays open in "Stopped." — engine reads dead but the
+        // playback chords are still armed (`pending_playback_finish`).
+        assert!(!app.is_playing());
+        assert_eq!(app.record_append(), RecordStartOutcome::Failed);
+        assert!(!app.is_recording());
+        // Closing the strip runs the deferred finish tail; recording
+        // works again once the worker has fully exited.
+        app.playback_strip_close();
+        assert!(wait_for(|| app.main_window_visible()));
+        assert!(wait_for(|| {
+            app.inner
+                .engine()
+                .map(|e| !e.worker_alive())
+                .unwrap_or(true)
+        }));
+        assert_eq!(app.record_append(), RecordStartOutcome::Started);
+        app.record_stop_from_strip();
+    }
+
+    /// D2: `record_start_in_progress` covers the `begin_recording`
+    /// check-then-store window — `start_playback` doesn't hold
+    /// `record_lifecycle`, so a playback start landing while the
+    /// recorder slot isn't stored yet must be dropped.
+    #[test]
+    fn playback_blocked_while_record_start_in_progress() {
+        let (app, _host) = test_app();
+        app.with_collection_mut(|c| {
+            c.add(delay_cmd(200));
+        });
+        app.inner.record_starting.store(1, Ordering::SeqCst);
+        app.play_all();
+        assert!(app.inner.engine().is_none());
+        assert!(!app.is_playing());
+        app.inner.record_starting.store(0, Ordering::SeqCst);
+        app.play_all();
+        assert!(app.is_playing());
+        app.playback_strip_close();
+        assert!(wait_for(|| app.main_window_visible()));
+    }
+
+    /// Finish-tail panic recovery: `with_main_window_recovery` restores
+    /// `main_window_visible` before resuming the unwind so a fault in
+    /// `finish_recording_trimmed`/`finish_playback` can't strand the
+    /// flag false (transport_live stuck + hidden main window).
+    #[test]
+    fn main_window_recovery_restores_visibility_on_panic() {
+        let (app, _host) = test_app();
+        app.inner
+            .main_window_visible
+            .store(false, Ordering::SeqCst);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            app.inner.with_main_window_recovery(|| panic!("boom"));
+        }));
+        assert!(result.is_err());
+        assert!(app.inner.main_window_visible.load(Ordering::SeqCst));
     }
 }

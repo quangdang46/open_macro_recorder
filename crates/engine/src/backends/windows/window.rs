@@ -1,17 +1,16 @@
 //! Window management for the Windows backend — port of the
-//! `EnumWindows`/`FindWindowByTitle`/`ShowWindow`/`SetWindowPos`/`PostMessage`
-//! half of `WindowsBackend.cs` plus `GetForegroundWindow*` queries and the
-//! foreground-window "special" check (desktop / taskbar / own process).
+//! `EnumDesktopWindows`/`FindWindowByTitle`/`ShowWindow`/`SetWindowPos`/
+//! `PostMessage` half of `WindowsBackend.cs` plus `GetForegroundWindow*`
+//! queries and the foreground-window "special" check (desktop / taskbar /
+//! own process).
 
 use std::sync::atomic::{AtomicIsize, Ordering};
-
-use regex::Regex;
 
 use windows::core::{BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Threading::AttachThreadInput;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, FindWindowW, GetDesktopWindow, GetForegroundWindow,
+    BringWindowToTop, FindWindowW, GetDesktopWindow, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
     ShowWindowAsync, SystemParametersInfoW, GWLP_HWNDPARENT, SPIF_SENDCHANGE,
@@ -20,7 +19,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT,
 };
 
-use crate::command::like;
+use crate::backends::windows_pure::{
+    build_case_insensitive_regex, build_matcher, TitleMatcher,
+};
 use crate::primitives::Rect;
 
 /// `WM_CLOSE`.
@@ -31,6 +32,25 @@ const TRAY_WND_CLASS: &str = "Shell_TrayWnd";
 /// `StringBuilder(255)` and passed `Capacity + 1` as nMaxCount, so the
 /// buffer is MAXTITLE+1 UTF-16 units and at most MAXTITLE chars survive.
 const MAXTITLE: usize = 255;
+
+/// `WNDENUMPROC` — identical signature to [`enum_windows_proc`].
+type WndEnumProc = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
+
+// `EnumDesktopWindows` (user32). The reference's P/Invoke
+// (`WinApi.cs:173`) calls it with `IntPtr.Zero` for `hDesktop`, which
+// enumerates the desktop the calling thread is attached to (the input
+// desktop under normal use) — on that desktop it yields the same
+// top-level set as `EnumWindows`, but off-input-desktop edge cases
+// differ, so the original API is used verbatim.
+//
+// Declared locally rather than via the `windows` crate: the pinned
+// 0.62 feature set does not enable `Win32_System_StationsAndDesktops`
+// (where the crate exposes this function), and the signature's
+// `HDESK` is just a nullable HANDLE — `isize` 0 matches
+// `IntPtr.Zero`/`NULL`.
+extern "system" {
+    fn EnumDesktopWindows(hdesktop: isize, lpfn: WndEnumProc, lparam: LPARAM) -> BOOL;
+}
 
 /// The record strip's HWND — the C# `this.Handle` inside `RecordForm`.
 /// `is_foreground_window_special` exempts ONLY this window (plus
@@ -46,7 +66,7 @@ pub fn set_record_strip_hwnd(hwnd: isize) {
     RECORD_STRIP_HWND.store(hwnd, Ordering::Relaxed);
 }
 
-/// Callback context threaded through `EnumWindows` via LPARAM.
+/// Callback context threaded through `EnumDesktopWindows` via LPARAM.
 struct EnumCtx {
     matcher: Option<TitleMatcher>,
     /// Collect mode: every visible non-empty title.
@@ -57,61 +77,14 @@ struct EnumCtx {
     found: HWND,
     /// Set when the callback hits the first non-empty titled window with
     /// an invalid regex — the C# `ArgumentException` propagates out of
-    /// `EnumWindows`, so we stop the enumeration and panic AFTER it
+    /// `EnumDesktopWindows`, so we stop the enumeration and panic AFTER it
     /// returns (a panic inside the `extern "system"` callback would
     /// abort the process across the FFI boundary instead of reaching the
     /// playback engine's `catch_unwind`).
     invalid_regex_hit: bool,
 }
 
-struct TitleMatcher {
-    pattern: String,
-    regex: Option<Regex>,
-    /// `Regex.IsMatch` threw `ArgumentException` on the first
-    /// non-empty titled window — the C# enum callback has no catch, so
-    /// an invalid pattern surfaces as a command error, not a
-    /// wildcard fallback.
-    invalid_regex: bool,
-}
-
-impl TitleMatcher {
-    /// C# `FindWindowByTitle`: regex uses `RegexOptions.IgnoreCase`;
-    /// an invalid pattern throws inside `Regex.IsMatch` (no catch in
-    /// `EnumRegexWindowsProc`). Non-regex is
-    /// `Equals(OrdinalIgnoreCase) || Like` (Like is itself
-    /// case-insensitive).
-    fn is_match(&self, title: &str) -> bool {
-        if let Some(re) = &self.regex {
-            return re.is_match(title);
-        }
-        // OrdinalIgnoreCase full-match, then Ext.Like wildcard.
-        title.to_lowercase() == self.pattern.to_lowercase() || like(title, &self.pattern)
-    }
-}
-
-fn build_matcher(title: &str, treat_as_regex: bool) -> TitleMatcher {
-    let regex = if treat_as_regex {
-        build_case_insensitive_regex(title)
-    } else {
-        None
-    };
-    TitleMatcher {
-        invalid_regex: treat_as_regex && regex.is_none(),
-        pattern: title.to_string(),
-        regex,
-    }
-}
-
-/// `new Regex(title, RegexOptions.IgnoreCase)`; invalid pattern -> None
-/// (the C# `catch { match = false }`).
-fn build_case_insensitive_regex(pattern: &str) -> Option<Regex> {
-    regex::RegexBuilder::new(pattern)
-        .case_insensitive(true)
-        .build()
-        .ok()
-}
-
-/// `EnumWindows` callback: `lParam` is `*mut EnumCtx`.
+/// `EnumDesktopWindows` callback: `lParam` is `*mut EnumCtx`.
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // A panic unwinding out of an `extern "system"` callback is UB/abort —
     // contain it and keep enumerating (BOOL(1) = continue), matching the
@@ -124,7 +97,7 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
 }
 
 unsafe fn enum_windows_proc_inner(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    // SAFETY: lparam is the EnumCtx pointer passed to EnumWindows.
+    // SAFETY: lparam is the EnumCtx pointer passed to EnumDesktopWindows.
     let ctx = unsafe { &mut *(lparam.0 as *mut EnumCtx) };
     // SAFETY: plain Win32 queries on a valid HWND.
     unsafe {
@@ -161,7 +134,7 @@ unsafe fn enum_windows_proc_inner(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if let Some(m) = &ctx.matcher {
             // C# `Regex.IsMatch` throws `ArgumentException` on the first
             // non-empty titled window; the exception unwinds through
-            // `EnumWindows`. Flag it and stop — the panic is re-thrown
+            // `EnumDesktopWindows`. Flag it and stop — the panic is re-thrown
             // by the caller after `enum_windows` returns.
             if m.invalid_regex {
                 ctx.invalid_regex_hit = true;
@@ -194,7 +167,9 @@ fn find_window_handle(class: &str, name: Option<&str>) -> HWND {
     }
 }
 
-/// Run `EnumWindows` with `ctx`, returning the raw success flag.
+/// Run `EnumDesktopWindows(NULL, ...)` with `ctx`, returning the raw
+/// success flag — `NULL` `hDesktop` matches the C# `IntPtr.Zero`
+/// (WinApi.cs:249,351).
 ///
 /// C# compatibility split (reference `WinApi.cs`):
 /// - `GetHWndByCaption` (WinApi.cs:253) DISCARDS `EnumDesktopWindows`'s
@@ -206,8 +181,10 @@ fn find_window_handle(class: &str, name: Option<&str>) -> HWND {
 fn enum_windows(ctx: &mut EnumCtx) -> Result<(), u32> {
     let ptr = ctx as *mut EnumCtx;
     // SAFETY: ctx outlives the call; the callback only touches it.
-    let ok = unsafe { EnumWindows(Some(enum_windows_proc), LPARAM(ptr as isize)) };
-    if ok.is_err() {
+    // `hDesktop = 0` (NULL) = the desktop the calling thread is attached
+    // to — verbatim `IntPtr.Zero` from the C# P/Invoke.
+    let ok = unsafe { EnumDesktopWindows(0, enum_windows_proc, LPARAM(ptr as isize)) };
+    if !ok.as_bool() {
         // SAFETY: plain Win32 error query.
         let code = unsafe { GetLastError() }.0;
         return Err(code);
@@ -383,7 +360,7 @@ pub fn switch_to_window_by_title(title: &str, treat_as_regex: bool) {
 ///    (with NULL pvParam, ported verbatim — the GET is a no-op and the
 ///    SETs write timeout 0 / "restore" 0, exactly as the original).
 fn switch_to_window(hwnd: HWND) {
-    // SAFETY: `hwnd` is a live top-level window from EnumWindows; all
+    // SAFETY: `hwnd` is a live top-level window from EnumDesktopWindows; all
     // calls below are plain Win32 window-manager operations on it.
     unsafe {
         if IsIconic(hwnd).as_bool() {
@@ -477,7 +454,7 @@ pub fn set_window_rect_by_title(title: &str, treat_as_regex: bool, state: i32, r
 /// edges. `None` when no window matches or the rect query fails.
 pub fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
     let hwnd = find_window_by_title(caption, false)?;
-    // SAFETY: `hwnd` is a live top-level window from EnumWindows; all
+    // SAFETY: `hwnd` is a live top-level window from EnumDesktopWindows; all
     // three queries are plain Win32 reads.
     unsafe {
         // WinApi.cs GetWindowState: `lpwndpl.length =

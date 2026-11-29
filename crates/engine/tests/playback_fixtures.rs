@@ -1453,14 +1453,29 @@ fn pixel_and_image_edge_fixtures_play_to_completion() {
                 assert!(!f.rig.has_call("capture_screen_rgb24"), "{name}");
             }
             // 25-if-image-*: IF IMAGE captures BEFORE checking its
-            // payload (documented quirk), so exactly one
-            // capture_screen_rgb24 runs before the first false
-            // IF IMAGE scans off the end; FIND IMAGE commands bail in
-            // image_search_region on the 0x0 screen (no capture).
-            "25-if-image-basics.mcr"
-            | "25-if-image-field-edges.mcr"
-            | "25-if-image-payload-quirks.mcr" => {
-                assert_eq!(f.rig.call_count("capture_screen_rgb24"), 1, "{name}");
+            // payload (documented quirk). FIND IMAGE now also runs the
+            // C# `GetScreenshotFromRect` side-effects (park check +
+            // capture attempt on the UNCLAMPED rect) even when the
+            // region clamps empty on the 0x0 screen — only the bitmap
+            // search is skipped. Counts = FIND IMAGEs that reach the
+            // capture (fg-window FIND IMAGEs with no fg window still
+            // early-out; the empty-payload FIND IMAGE never gets that
+            // far) + the first IF IMAGE's capture before its false
+            // condition scans off the end.
+            "25-if-image-basics.mcr" => {
+                // 2 non-fg FIND IMAGEs + 1 IF IMAGE.
+                assert_eq!(f.rig.call_count("capture_screen_rgb24"), 3, "{name}");
+                assert!(f.rig.has_call("screen_width"), "{name}");
+            }
+            "25-if-image-field-edges.mcr" => {
+                // 6 non-fg FIND IMAGEs + 1 IF IMAGE.
+                assert_eq!(f.rig.call_count("capture_screen_rgb24"), 7, "{name}");
+                assert!(f.rig.has_call("screen_width"), "{name}");
+            }
+            "25-if-image-payload-quirks.mcr" => {
+                // 1 non-fg FIND IMAGE + 1 IF IMAGE (the false IF IMAGE
+                // scans off the end before the later commands run).
+                assert_eq!(f.rig.call_count("capture_screen_rgb24"), 2, "{name}");
                 assert!(f.rig.has_call("screen_width"), "{name}");
             }
             _ => unreachable!("unexpected fixture {name}"),
@@ -2028,6 +2043,7 @@ fn malformed_fixtures_abort_parse_and_must_not_play() {
     for (name, line, line_text) in [
         ("16-malformed-edge.mcr", 12, "DELAY"),
         ("21-edge-errors.mcr", 2, "FIND IMAGE : Qk1G : 0"),
+        ("59-parse-error-edges.mcr", 1, "WAIT FOR USER : 88"),
     ] {
         let err = match mcr::parse_commands(&fixture_text(name)) {
             Err(e) => e,

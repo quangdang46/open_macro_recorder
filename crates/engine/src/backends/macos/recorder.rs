@@ -19,8 +19,11 @@
 //!   KeyboardCommand; `flagsChanged` inference already done here)
 //! - `MouseMove { x, y }` -> `Recorder::on_mouse_move`
 //! - `MouseButton { button, down, x, y }` -> `Recorder::on_mouse_button`;
-//!   EVERY `OtherMouse*` event maps to `Middle` unconditionally (the
-//!   reference `MacInput.RecordMouseButton` has no button-number check)
+//!   `OtherMouse*` splits on `kCGMouseEventButtonNumber`: button 2 ->
+//!   `Middle` (the reference's mapping), 3+ -> `Extra` ->
+//!   `MouseEventCodes::Other(523/524)`, the inert `WM_XBUTTON*` codes
+//!   Windows records (W4-M1 — the xplat reference mapped every
+//!   `OtherMouse*` to `Middle`, making buttons 3+ live middle clicks)
 //! - `Scroll { delta_y, delta_x }` -> `Recorder::on_mouse_wheel` with
 //!   `WheelScroll { code: Wheel, raw_delta: delta_y,
 //!   units_per_notch: MACOS_SCROLL_UNITS_PER_NOTCH, use_current_position: true }`
@@ -48,10 +51,11 @@ pub enum RecordedMouseButton {
     Left,
     Right,
     Middle,
-    /// Currently unreachable — `convert_event` maps every
-    /// `OtherMouse*` to `Middle` like the reference. Retained because its
-    /// `event_code` documents the Windows `WM_XBUTTONDOWN/UP` ids
-    /// (523/524) that `MouseEventCodes::Other` would carry on Windows.
+    /// Buttons beyond right/center — CG `kCGMouseEventButtonNumber` 3+
+    /// (macOS "back/forward" etc.). `event_code` carries the Windows
+    /// `WM_XBUTTONDOWN/UP` ids (523/524) that `MouseEventCodes::Other`
+    /// records on Windows; `MouseCommand::process` ignores `Other`, so
+    /// these record inertly instead of synthesizing Middle clicks.
     Extra,
 }
 
@@ -138,10 +142,11 @@ pub enum RecordedInputEvent {
     /// `key_up` selects the reference's case-11 semantics (clear
     /// `just_resumed` only when it is set or the command list is
     /// empty); `false` covers BOTH keyDown and flagsChanged, whose
-    /// `_justResumed = false` effect is identical. Pending consumer
-    /// support: `Inner::feed_recorded_event` needs an arm plus a
-    /// clear-only `Recorder` entry point (e.g.
-    /// `Recorder::on_macos_unmapped_key`).
+    /// `_justResumed = false` effect is identical. Wired: the
+    /// consumer routes this variant to `Recorder::
+    /// on_macos_unmapped_key` (record_play.rs) under the
+    /// `accepts_events` + `EnableKeyboardRecording` gates — a
+    /// clear-only entry point that records no command/delay.
     UnmappedKey { key_up: bool },
 }
 
@@ -153,12 +158,72 @@ fn modifier_flag_for_vk(vk: i32) -> Option<CGEventFlags> {
         0xA0 | 0xA1 => Some(CGEventFlags::CGEventFlagShift),
         0xA2 | 0xA3 => Some(CGEventFlags::CGEventFlagControl),
         0xA4 | 0xA5 => Some(CGEventFlags::CGEventFlagAlternate),
-        0x5B => Some(CGEventFlags::CGEventFlagCommand),
+        0x5B | 0x5C => Some(CGEventFlags::CGEventFlagCommand),
         _ => None,
     }
 }
 
-fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEvent> {
+/// Side-blind `CGEventFlags` bit for a modifier KEYCODE (left and right
+/// variants share the flag). Used by [`ModifierTracker`] to reconcile
+/// its per-keycode hold set against the aggregate flags.
+fn modifier_side_flag_for_keycode(keycode: u16) -> Option<CGEventFlags> {
+    match keycode {
+        0x38 | 0x3C => Some(CGEventFlags::CGEventFlagShift),
+        0x3B | 0x3E => Some(CGEventFlags::CGEventFlagControl),
+        0x3A | 0x3D => Some(CGEventFlags::CGEventFlagAlternate),
+        0x37 | 0x36 => Some(CGEventFlags::CGEventFlagCommand),
+        _ => None,
+    }
+}
+
+/// Per-keycode modifier hold state for `flagsChanged` down/up
+/// inference.
+///
+/// A `flagsChanged` event carries no direction bit, and `CGEventFlags`
+/// is SIDE-BLIND: releasing left Shift while right Shift stays held
+/// still reports `CGEventFlagShift`, so flag-membership alone records
+/// `down: true` for the release. Each `flagsChanged` does, however,
+/// toggle exactly ONE physical modifier — identified by the event's
+/// `kCGKeyboardEventKeycode` — so tracking which keycodes are currently
+/// held gives the correct per-key direction even when both variants of
+/// a side are down.
+///
+/// Limitation: state is learned from observed events only. If recording
+/// starts while a modifier is already held, the first `flagsChanged`
+/// for it is mis-inferred (no press was seen); the flag reconciliation
+/// in [`Self::transition`] bounds the damage by dropping stale entries
+/// once a side's flag bit clears.
+#[derive(Default)]
+struct ModifierTracker {
+    held: std::collections::HashSet<u16>,
+}
+
+impl ModifierTracker {
+    /// Record a `flagsChanged` for `keycode` (whose side flag is
+    /// `side_flag`) and return whether that key is now DOWN.
+    fn transition(&mut self, keycode: u16, side_flag: CGEventFlags, flags: CGEventFlags) -> bool {
+        let was_held = self.held.remove(&keycode);
+        let down = !was_held;
+        if down {
+            self.held.insert(keycode);
+        }
+        // Reconcile with the side-blind flag: if the side's flag bit is
+        // now clear, NO keycode of that side can still be held — purge
+        // stale entries left by a missed press/release or a recording
+        // start mid-hold.
+        if !flags.contains(side_flag) {
+            self.held
+                .retain(|&kc| modifier_side_flag_for_keycode(kc) != Some(side_flag));
+        }
+        down
+    }
+}
+
+fn convert_event(
+    etype: CGEventType,
+    event: &CGEvent,
+    modifiers: &mut ModifierTracker,
+) -> Option<RecordedInputEvent> {
     let pos = event.location();
     match etype {
         CGEventType::KeyDown | CGEventType::KeyUp => {
@@ -178,12 +243,16 @@ fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEve
             }
         }
         CGEventType::FlagsChanged => {
-            // flagsChanged carries no down/up; infer from the event's
-            // modifier flags (same approach as the C# MacInputRecorder).
-            let vk =
+            // flagsChanged carries no down/up. The event's keycode
+            // identifies which physical modifier toggled; `modifiers`
+            // tracks per-keycode hold state so releasing one of two
+            // held same-side modifiers still records down:false (raw
+            // CGEventFlags membership alone is side-blind and would
+            // report down:true).
+            let keycode =
                 u16::try_from(event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE))
-                    .ok()
-                    .and_then(mac_keycode_to_vk);
+                    .ok();
+            let vk = keycode.and_then(mac_keycode_to_vk);
             let Some(vk) = vk else {
                 // Reference case 12 clears `_justResumed` BEFORE
                 // `RecordModifier` returns on `vk == 0`.
@@ -192,9 +261,13 @@ fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEve
             // Reference `IsModifierDown` defaults `false` for unmapped
             // keycodes (e.g. Caps Lock) — a `flagsChanged` there records
             // a KeyUp, not a dropped event.
-            let down = modifier_flag_for_vk(vk)
-                .map(|flag| event.get_flags().contains(flag))
-                .unwrap_or(false);
+            let down = match modifier_flag_for_vk(vk) {
+                Some(flag) => match keycode {
+                    Some(kc) => modifiers.transition(kc, flag, event.get_flags()),
+                    None => false,
+                },
+                None => false,
+            };
             Some(RecordedInputEvent::Modifier { vk, down })
         }
         CGEventType::MouseMoved
@@ -221,12 +294,25 @@ fn convert_event(etype: CGEventType, event: &CGEvent) -> Option<RecordedInputEve
             })
         }
         CGEventType::OtherMouseDown | CGEventType::OtherMouseUp => {
-            // Reference `MacInput.RecordMouseButton`: EVERY `OtherMouse*`
-            // event maps to `MiddleButtonDown/Up` unconditionally — no
-            // `kCGMouseEventButtonNumber` check. CG button 2 is center;
-            // 3+ are extras, but the reference records them as Middle too.
+            // CG delivers every non-left/right button through
+            // `OtherMouse*`; `kCGMouseEventButtonNumber` identifies it
+            // (0 left / 1 right / 2 center / 3+ extras — the first two
+            // shouldn't occur here but are mapped defensively). Button
+            // 2 keeps the reference's unconditional Middle mapping; 3+
+            // record as `Extra` -> `MouseEventCodes::Other(523/524)`,
+            // matching the Windows backend's inert `WM_XBUTTON*`
+            // recording instead of the xplat reference's live Middle
+            // clicks (W4-M1).
+            let button_number =
+                event.get_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER);
+            let button = match button_number {
+                0 => RecordedMouseButton::Left,
+                1 => RecordedMouseButton::Right,
+                2 => RecordedMouseButton::Middle,
+                _ => RecordedMouseButton::Extra,
+            };
             Some(RecordedInputEvent::MouseButton {
-                button: RecordedMouseButton::Middle,
+                button,
                 down: matches!(etype, CGEventType::OtherMouseDown),
                 x: pos.x.round_ties_even() as i32,
                 y: pos.y.round_ties_even() as i32,
@@ -297,11 +383,17 @@ impl MacInputRecorder {
         }
         let events = Arc::clone(&self.events);
         let handler = self.handler.clone();
+        // Per-keycode modifier hold state for flagsChanged direction
+        // inference (see `ModifierTracker`). Lives for the tap's
+        // lifetime; `start` clears the event buffer but NOT this —
+        // held-state learned before a stop/start gap is reconciled
+        // against flags on the next transition.
+        let mut modifiers = ModifierTracker::default();
         match spawn_event_tap(all_input_event_types(), move |etype, event| {
             if is_injected_event(event) {
                 return true;
             }
-            if let Some(ev) = convert_event(etype, event) {
+            if let Some(ev) = convert_event(etype, event, &mut modifiers) {
                 if let Some(handler) = &handler {
                     handler(ev);
                 } else if let Ok(mut buf) = events.lock() {
@@ -379,7 +471,47 @@ mod tests {
             modifier_flag_for_vk(0x5B),
             Some(CGEventFlags::CGEventFlagCommand)
         );
+        assert_eq!(
+            modifier_flag_for_vk(0x5C),
+            Some(CGEventFlags::CGEventFlagCommand)
+        );
         assert_eq!(modifier_flag_for_vk(0x41), None);
+    }
+
+    #[test]
+    fn modifier_tracker_same_side_pairs() {
+        // kVK_LeftShift=0x38, kVK_RightShift=0x3C share the side-blind
+        // Shift flag. Pressing both then releasing one must report
+        // down:false for the release even though the flag stays set.
+        let mut t = ModifierTracker::default();
+        let shift = CGEventFlags::CGEventFlagShift;
+        // Press LShift (flags now contain Shift).
+        assert!(t.transition(0x38, shift, shift));
+        // Press RShift while LShift held.
+        assert!(t.transition(0x3C, shift, shift));
+        // Release LShift: flag STILL set (RShift held) — tracker must
+        // still say down:false because 0x38 toggled off.
+        assert!(!t.transition(0x38, shift, shift));
+        // Release RShift: flag clears, purge runs, down:false.
+        assert!(!t.transition(0x3C, shift, CGEventFlags::empty()));
+        // Fresh press reports down:true again.
+        assert!(t.transition(0x38, shift, shift));
+    }
+
+    #[test]
+    fn modifier_tracker_purges_stale_entries_when_flag_clears() {
+        // Simulate a missed press: RShift recorded as held, then a
+        // LShift release arrives with NO shift flag set — stale RShift
+        // entry must be purged so its next flagsChanged isn't inverted.
+        let mut t = ModifierTracker::default();
+        let shift = CGEventFlags::CGEventFlagShift;
+        assert!(t.transition(0x3C, shift, shift)); // "press" RShift
+        assert!(t.held.contains(&0x3C));
+        // LShift "release" with flag clear: LShift wasn't held so this
+        // toggles it ON (down:true) — the inherent first-event
+        // limitation — but the purge must drop the stale 0x3C entry.
+        let _ = t.transition(0x38, shift, CGEventFlags::empty());
+        assert!(!t.held.contains(&0x3C));
     }
 
     #[test]

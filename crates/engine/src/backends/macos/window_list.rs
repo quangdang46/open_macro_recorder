@@ -12,7 +12,10 @@ use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
 use core_graphics::display::CGDisplay;
-use core_graphics::window::kCGWindowListOptionOnScreenOnly;
+use core_graphics::window::{
+    kCGWindowListExcludeDesktopElements, CGWindowListOption, kCGWindowListOptionAll,
+    kCGWindowListOptionOnScreenOnly,
+};
 
 /// One `CGWindowListCopyWindowInfo` row — xplat `WindowInfo`.
 #[derive(Debug, Clone)]
@@ -100,10 +103,8 @@ fn parse_entry(dict: &CFDictionary) -> WindowEntry {
     }
 }
 
-/// `GetOnscreenWindows` — every on-screen window in z-order
-/// (front-to-back), all layers.
-pub fn onscreen_windows() -> Vec<WindowEntry> {
-    let Some(arr) = CGDisplay::window_list_info(kCGWindowListOptionOnScreenOnly, None) else {
+fn windows_with_options(option: CGWindowListOption) -> Vec<WindowEntry> {
+    let Some(arr) = CGDisplay::window_list_info(option, None) else {
         return Vec::new();
     };
     arr.iter()
@@ -119,8 +120,32 @@ pub fn onscreen_windows() -> Vec<WindowEntry> {
         .collect()
 }
 
+/// `GetOnscreenWindows` — every on-screen window in z-order
+/// (front-to-back), all layers. Minimized (Dock-icon) windows are
+/// absent; use [`all_windows`] for the `EnumDesktopWindows`-equivalent
+/// set that includes them.
+pub fn onscreen_windows() -> Vec<WindowEntry> {
+    windows_with_options(kCGWindowListOptionOnScreenOnly)
+}
+
+/// The `EnumDesktopWindows` + `IsWindowVisible` analogue (W4-M3): every
+/// top-level window the WindowServer tracks — on-screen windows PLUS
+/// minimized-to-Dock windows, which `kCGWindowListOptionOnScreenOnly`
+/// drops. `CGWindowListCopyWindowInfo` has no "on-screen-or-minimized"
+/// option, so `kCGWindowListOptionAll` is the only way to see iconic
+/// windows; it also surfaces windows on inactive Spaces and hidden
+/// apps — over-inclusive vs the Windows input-desktop scope, but
+/// strictly better than missing minimized windows entirely (WINDOW
+/// EXISTS / WAIT FOR WINDOW / SWITCH|CLOSE|MOVE WINDOW all operate on
+/// iconic windows in the original). Desktop elements are excluded.
+pub fn all_windows() -> Vec<WindowEntry> {
+    windows_with_options(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements)
+}
+
 /// `GetFrontWindow` — first z-order window with `Layer == 0` and a
-/// non-empty name.
+/// non-empty name. Stays on-screen-only: a minimized window is never
+/// the frontmost window (same as `GetForegroundWindow`, which never
+/// returns an iconic HWND).
 pub fn front_window() -> Option<WindowEntry> {
     onscreen_windows()
         .into_iter()
@@ -128,10 +153,12 @@ pub fn front_window() -> Option<WindowEntry> {
 }
 
 /// `GetWindowTitles` — layer-0 named windows, distinct titles in
-/// z-order.
+/// z-order. Uses [`all_windows`] like the Windows backend's
+/// `GetDesktopWindowsTitles` (EnumDesktopWindows + IsWindowVisible
+/// includes iconic windows), so minimized windows' titles are offered.
 pub fn window_titles() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for w in onscreen_windows() {
+    for w in all_windows() {
         if w.layer == 0 && !w.name.is_empty() && !out.contains(&w.name) {
             out.push(w.name);
         }

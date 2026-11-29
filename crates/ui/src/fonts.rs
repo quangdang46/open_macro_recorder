@@ -37,12 +37,6 @@ fn candidate_dirs() -> Vec<PathBuf> {
             dirs.push(path.join("Contents/Resources/wine/share/wine/fonts"));
         }
     }
-    // The verification reference's Wine Staging build keeps its fonts here.
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        dirs.push(home.join(
-            "Projects/OpenMacroRecorder-verify/Wine Staging.app/Contents/Resources/wine/share/wine/fonts",
-        ));
-    }
     dirs
 }
 

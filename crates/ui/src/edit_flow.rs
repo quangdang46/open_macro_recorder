@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 
 use openrecorder_engine::clipboard;
 use openrecorder_engine::collection::{FileMacroParser, MacroCommandsCollection};
-use openrecorder_engine::command::{MacroCommand, SharedCommand};
+use openrecorder_engine::command::{CommandKind, MacroCommand, SharedCommand};
 use openrecorder_engine::commands::flow::{
     CommentCommand, GotoCommand, LabelCommand, PlayMacroCommand,
 };
@@ -64,7 +64,11 @@ use openrecorder_engine::settings_store;
 use openrecorder_engine::HotkeyModifiers;
 use openrecorder_engine::PlatformHost;
 
-use crate::command_list::click_selection;
+use crate::command_list::{
+    click_selection, indent_apply_insert_rule, indent_note_clear, indent_note_insert,
+    indent_note_move, indent_note_move_selected, indent_note_remove, indent_note_remove_range,
+    indent_note_replace, indent_redraw_from,
+};
 
 // ---------------------------------------------------------------------------
 // Dialog dispatch (CommandEdit.cs / EditFormRegistry.cs)
@@ -605,6 +609,10 @@ enum PendingDialog {
         index: usize,
         command: SharedCommand,
         was_dirty: bool,
+        /// C# `AddNewCommandToList`'s `num` — `FocusedItem.Index + 1`,
+        /// or -1 when nothing was focused (append). Drives the
+        /// `IndentCount` rule + `RedrawListViewIndent` start index.
+        num: i64,
     },
     /// EditSelected/EditCommandAt flow: OK marks dirty + selects; Cancel
     /// is a no-op (the command is only mutated by the dialog on OK).
@@ -1196,9 +1204,17 @@ impl AppState {
             UndoActionKind::AddCommands => {
                 let count = Self::serialized_count(&action.commands_str);
                 if count > 0 && action.index + count <= self.collection.len() {
+                    // C# `DeleteAt` removes the items, then
+                    // `RedrawListViewIndent(index)` — the stored indents
+                    // of the removed rows leave with them.
+                    let removed: Vec<SharedCommand> = (action.index..action.index + count)
+                        .filter_map(|i| self.collection.get(i).cloned())
+                        .collect();
+                    indent_note_remove_range(&self.collection, action.index, &removed);
                     self.collection
                         .remove_range(action.index, action.index + count);
                     self.remap_after_remove(action.index, count);
+                    indent_redraw_from(&self.collection, action.index);
                 }
             }
             // Undo of a delete = UndoBulkAdd: re-parse + insert at index.
@@ -1207,6 +1223,9 @@ impl AppState {
                 let cmds = Self::deserialize_commands(&action.commands_str);
                 let at = action.index.min(self.collection.len());
                 let n = cmds.len();
+                // `BulkAddCommands` builds fresh `ListViewItem`s
+                // (`IndentCount` = 0) then `RedrawListViewIndent(index)`.
+                indent_note_insert(&self.collection, at, &cmds);
                 for (offset, cmd) in cmds.into_iter().enumerate() {
                     self.collection.insert_at(at + offset, cmd);
                 }
@@ -1216,6 +1235,7 @@ impl AppState {
                 // selection/focus at or past the insert point shift by
                 // the inserted count.
                 self.remap_after_insert(at, n);
+                indent_redraw_from(&self.collection, at);
                 // `BulkAddCommands` -> `EnsureVisible(index)` when the
                 // insert point isn't the last row (MainForm.cs:790).
                 if at < self.collection.len().saturating_sub(1) {
@@ -1235,15 +1255,21 @@ impl AppState {
             UndoActionKind::DeleteCommands => {
                 let count = Self::serialized_count(&action.commands_str);
                 if count > 0 && action.index + count <= self.collection.len() {
+                    let removed: Vec<SharedCommand> = (action.index..action.index + count)
+                        .filter_map(|i| self.collection.get(i).cloned())
+                        .collect();
+                    indent_note_remove_range(&self.collection, action.index, &removed);
                     self.collection
                         .remove_range(action.index, action.index + count);
                     self.remap_after_remove(action.index, count);
+                    indent_redraw_from(&self.collection, action.index);
                 }
             }
             UndoActionKind::AddCommands => {
                 let cmds = Self::deserialize_commands(&action.commands_str);
                 let at = action.index.min(self.collection.len());
                 let n = cmds.len();
+                indent_note_insert(&self.collection, at, &cmds);
                 for (offset, cmd) in cmds.into_iter().enumerate() {
                     self.collection.insert_at(at + offset, cmd);
                 }
@@ -1251,6 +1277,7 @@ impl AppState {
                 // Re-added items were never selected in C# — only the
                 // surviving rows' selection/focus shift past the insert.
                 self.remap_after_insert(at, n);
+                indent_redraw_from(&self.collection, at);
                 if at < self.collection.len().saturating_sub(1) {
                     self.pending_ensure_visible = Some(at);
                 }
@@ -1355,10 +1382,16 @@ impl AppState {
             return MenuOutcome::Unhandled;
         }
         let was_dirty = self.dirty;
+        // C# `num = FocusedItem.Index + 1`, or -1 when `FocusedItem` is
+        // null — the insert position AND the `IndentCount` rule input.
+        let num = self.current.map(|i| i as i64 + 1).unwrap_or(-1);
         let at = self
             .current
             .map(|i| (i + 1).min(self.collection.len()))
             .unwrap_or(self.collection.len());
+        // The new `ListViewItem` starts at `IndentCount` 0; the
+        // `AddNewCommandToList` tail sets it on OK (see finish_insert).
+        indent_note_insert(&self.collection, at, std::slice::from_ref(&command));
         self.collection.insert_at(at, command.clone());
         self.dirty = true;
 
@@ -1370,7 +1403,7 @@ impl AppState {
             // Non-editable (or PropertyGrid-fallback): C# treats the
             // immediate `cmd` return as OK — select + undo-log now.
             None => {
-                self.finish_insert(at, &command);
+                self.finish_insert(at, &command, num);
                 MenuOutcome::Handled
             }
             Some(kind) => {
@@ -1381,6 +1414,7 @@ impl AppState {
                     index: at,
                     command,
                     was_dirty,
+                    num,
                 });
                 self.pending_dialog_presented = false;
                 MenuOutcome::ShowEditDialog {
@@ -1393,14 +1427,15 @@ impl AppState {
     }
 
     /// InsertCommand OK path: select the new row and log `AddCommands`.
-    fn finish_insert(&mut self, at: usize, command: &SharedCommand) {
+    fn finish_insert(&mut self, at: usize, command: &SharedCommand, num: i64) {
         // C# `MainForm.cs:735-741` selects the row ONLY when
         // `IndexOf(final) >= 0` — a command that already left the
         // collection (record merge, file load while the modeless
         // dialog was open) leaves the selection untouched. The
         // `AddCommands` undo entry is still logged unconditionally at
         // the insert index (MainForm.cs:730).
-        if let Some(index) = self.index_of_command(command) {
+        let live = self.index_of_command(command);
+        if let Some(index) = live {
             self.selection = vec![index];
             self.selection_anchor = Some(index);
             self.current = Some(index);
@@ -1414,6 +1449,18 @@ impl AppState {
         // collection (record-Replace, file load).
         let payload = Self::serialize_commands(std::slice::from_ref(command));
         self.undo.log(UndoActionKind::AddCommands, at, payload);
+        // C# `AddNewCommandToList` tail (MainForm.cs:1425-1445): the
+        // inserted row's `IndentCount` comes from the PREVIOUS item's
+        // stored value (+1 for IF/REPEAT/END IF/END REPEAT), and only a
+        // flow-type NEW command triggers `RedrawListViewIndent(num)`.
+        let new_is_flow = {
+            let c = command.lock().unwrap_or_else(|e| e.into_inner());
+            matches!(
+                c.kind(),
+                CommandKind::If | CommandKind::Repeat | CommandKind::EndIf | CommandKind::EndRepeat
+            )
+        };
+        indent_apply_insert_rule(&self.collection, num, live, new_is_flow);
     }
 
     /// Edit dispatch — `command-activate` (Enter/double-click) and
@@ -1568,7 +1615,12 @@ impl AppState {
             return MenuOutcome::Unhandled;
         };
         match pending {
-            PendingDialog::Insert { index, command, .. } => {
+            PendingDialog::Insert {
+                index,
+                command,
+                num,
+                ..
+            } => {
                 // The stored `index` was captured at dialog-open; a
                 // record merge can shift/remove rows while the
                 // modeless dialog is pending, leaving it stale. C#
@@ -1583,7 +1635,7 @@ impl AppState {
                 // `AddCommands` undo bounds-check (`index + count <=
                 // len`) makes an out-of-range index a safe no-op.
                 let at = self.index_of_command(&command).unwrap_or(index);
-                self.finish_insert(at, &command);
+                self.finish_insert(at, &command, num);
             }
             PendingDialog::Edit { index, command, .. } => {
                 // C# `EditCommandAt` marks dirty on OK, then
@@ -1610,10 +1662,16 @@ impl AppState {
             return MenuOutcome::Unhandled;
         };
         if let PendingDialog::Insert {
-            command, was_dirty, ..
+            command,
+            was_dirty,
+            num,
+            ..
         } = pending
         {
             if let Some(pos) = self.index_of_command(&command) {
+                // The cancelled `ListViewItem` leaves with its
+                // `IndentCount`; C# does NOT redraw followers here.
+                indent_note_remove(&self.collection, pos, &command);
                 self.collection.remove_at(pos);
                 // The removed row simply isn't re-selected; later rows
                 // shift down one (RefreshGrid cleared everything anyway).
@@ -1635,6 +1693,24 @@ impl AppState {
                 // the stale `was_dirty` would silently drop the flag and
                 // lose data on close without a prompt.
                 self.dirty = was_dirty;
+            }
+            // C# `AddNewCommandToList` (MainForm.cs:1425-1445) runs its
+            // indent tail UNCONDITIONALLY — on Cancel the `val` write is
+            // a no-op (the item is detached), but a flow-type command
+            // still triggers `RedrawListViewIndent(num != -1 ? num : 0)`.
+            let cancelled_is_flow = {
+                let c = command.lock().unwrap_or_else(|e| e.into_inner());
+                matches!(
+                    c.kind(),
+                    CommandKind::If
+                        | CommandKind::Repeat
+                        | CommandKind::EndIf
+                        | CommandKind::EndRepeat
+                )
+            };
+            if cancelled_is_flow {
+                let start = if num == -1 { 0 } else { num.max(0) as usize };
+                indent_redraw_from(&self.collection, start);
             }
         }
         MenuOutcome::Handled
@@ -1665,6 +1741,12 @@ impl AppState {
             if pos < self.collection.len() {
                 // No replace API on the collection — remove+insert_at
                 // keeps label indices consistent for everything after.
+                // The ROW keeps its `IndentCount` (C# edits mutate the
+                // ListViewItem in place); only the member fingerprint
+                // of the indent book changes with the new Arc.
+                if let Some(old) = self.collection.get(pos).cloned() {
+                    indent_note_replace(&self.collection, &old, &command);
+                }
                 self.collection.remove_at(pos);
                 self.collection.insert_at(pos, command.clone());
             }
@@ -1806,6 +1888,12 @@ impl AppState {
         }
         for &i in sel.iter().rev() {
             if i < self.collection.len() {
+                // C# `DeleteSelected` removes the `ListViewItem`s
+                // (their `IndentCount`s leave with them), then calls
+                // `RedrawListViewIndent(first_selected_index)` once.
+                if let Some(cmd) = self.collection.get(i).cloned() {
+                    indent_note_remove(&self.collection, i, &cmd);
+                }
                 self.collection.remove_at(i);
                 // C# `DeleteAt` removes only the target items — a
                 // surviving `FocusedItem` keeps focus (remapped below).
@@ -1813,6 +1901,7 @@ impl AppState {
             }
         }
         self.dirty = true;
+        indent_redraw_from(&self.collection, sel[0]);
     }
 
     /// `MoveSelected(delta)` — swaps the continuous selected block with
@@ -1848,22 +1937,28 @@ impl AppState {
         let Some(other) = self.collection.get(boundary).cloned() else {
             return MenuOutcome::Handled;
         };
-        self.collection.remove_at(boundary);
         let insert_at = if delta < 0 { last } else { first };
+        // C# `MoveSelected` re-`Insert`s the neighbour as a NEW
+        // `ListViewItem` — `IndentCount` resets to 0 (never copied) —
+        // and NEVER calls `RedrawListViewIndent`, so every stored indent
+        // stays put (stale) except the neighbour's.
+        indent_note_move_selected(&self.collection, boundary, insert_at);
+        self.collection.remove_at(boundary);
         self.collection.insert_at(insert_at, other);
         // C# re-selects the moved block at its new position; the swapped
         // neighbour stays unselected. Focus/anchor ride along with their
-        // row (the C# ListViewItems keep their state).
+        // row (the C# ListViewItems keep their state — `MoveSelected`
+        // never calls `RefreshGrid`/`RedrawListViewIndent`, so stored
+        // `IndentCount`s stay put; only the re-inserted neighbour's
+        // resets to 0, mirrored in the indent book above).
         //
-        // UNVERIFIED vs C# `MoveSelected` (MainForm.cs:1084-1105): the C#
-        // calls `RefreshGrid()` — `Items.Clear()` + rebuild — so
-        // `FocusedItem` is NULL afterwards and only the `Selected` flags
-        // in `[nf, nl]` are re-applied. Consequence: a following
-        // `InsertCommand`/`AddNewCommandToList` sees `FocusedItem ==
-        // null` and appends at END, while this port preserves `current`
-        // (mapped below) so the insert lands after the shifted focused
-        // row instead. Behavior kept as-is pending confirmation of the
-        // intended 1:1 semantics — flagged for docs/internal notes review.
+        // UNVERIFIED vs C# `MoveSelected` (MainForm.cs:1637-1700): the C#
+        // moves the NEIGHBOUR item across the selection block (the
+        // selected `ListViewItem`s never change index), so `FocusedItem`
+        // follows the neighbour to `insert_at` while the selection is
+        // re-applied at `[nf, nl]`. This port preserves `current`
+        // (mapped below) accordingly — flagged for docs/internal notes
+        // review.
         let nf = if delta < 0 { first - 1 } else { first + 1 };
         let nl = nf + (last - first);
         self.selection = (nf..=nl).collect();
@@ -1957,6 +2052,11 @@ impl AppState {
                 num as usize + 1
             };
             let insert_pos = num2.saturating_sub(usize::from(val_index < num2));
+            // C# inserts a `Clone()` (which carries `IndentCount`) then
+            // removes the original — the stored indent TRAVELS with the
+            // row; no `RedrawListViewIndent` runs, so everything else
+            // keeps its (possibly stale) value.
+            indent_note_move(&self.collection, val_index, insert_pos);
             self.collection.remove_at(val_index);
             self.collection
                 .insert_at(insert_pos.min(self.collection.len()), cmd.clone());
@@ -2062,12 +2162,17 @@ impl AppState {
             at = at.saturating_sub(1);
         }
         let ins_at = at.min(self.collection.len());
+        // `BulkAddCommands(list, num)` — fresh `ListViewItem`s
+        // (`IndentCount` 0) then `RedrawListViewIndent(num)`; runs even
+        // for an empty parse like the C#.
+        indent_note_insert(&self.collection, ins_at, &parsed);
         for (offset, cmd) in parsed.iter().enumerate() {
             self.collection.insert_at(ins_at + offset, cmd.clone());
         }
         self.dirty = true;
         let payload = Self::serialize_commands(&parsed);
         self.undo.log(UndoActionKind::AddCommands, ins_at, payload);
+        indent_redraw_from(&self.collection, ins_at);
         // `BulkAddCommands` preserves surviving `ListViewItem` selection
         // and focus — they shift past the insert (the deleted selection
         // is already gone).
@@ -2196,6 +2301,7 @@ impl AppState {
     /// `NewMacro` — the caller already passed the dirty gate.
     pub fn new_macro(&mut self) {
         self.collection.clear();
+        indent_note_clear(&self.collection);
         self.file_path = None;
         self.title_set = true;
         self.title_license_suffix = false;
@@ -2310,6 +2416,10 @@ impl AppState {
             self.sync_file_watch(&resolved);
             self.dirty = false;
             self.undo.reset();
+            // C# `Items.Clear()` + `BulkAddCommands(.., 0)` — every
+            // `ListViewItem` is fresh; the next book access rebuilds
+            // structurally like `RedrawListViewIndent(0)`.
+            indent_note_clear(&self.collection);
             self.clear_list_view_state();
             self.pending_dialog = None;
             self.pending_dialog_presented = false;
@@ -2317,6 +2427,9 @@ impl AppState {
             self.pending_record_at = None;
             self.x_times_restore = None;
         } else {
+            // `BulkAddCommands(parsed, ensure_at)` — fresh
+            // `ListViewItem`s then `RedrawListViewIndent(ensure_at)`.
+            indent_note_insert(&self.collection, ensure_at, &parsed);
             for (offset, cmd) in parsed.iter().enumerate() {
                 self.collection.insert_at(ensure_at + offset, cmd.clone());
             }
@@ -2324,6 +2437,7 @@ impl AppState {
             let payload = Self::serialize_commands(&parsed);
             self.undo
                 .log(UndoActionKind::AddCommands, ensure_at, payload);
+            indent_redraw_from(&self.collection, ensure_at);
             // `BulkAddCommands` preserves the existing rows' selection —
             // indices at/past the insert point shift by the added count.
             self.remap_after_insert(ensure_at, parsed.len());
@@ -2342,9 +2456,11 @@ impl AppState {
         if let Some(path) = self.file_path.clone() {
             return match self.save_file(&path) {
                 Ok(()) => MenuOutcome::Handled,
-                // Match the save-as path's titled "Error" dialog rather
-                // than an untitled info popup.
-                Err(e) => MenuOutcome::Notify(NotifyMsg::boxed(e.to_string(), "Error", false)),
+                // Match the save-as/close/compile paths' error-level
+                // "Error" dialog — `NotifyMsg` has no Error level, so
+                // `warning: true` (rfd Warning) is the closest surface,
+                // same as the other "Error"-caption notifications.
+                Err(e) => MenuOutcome::Notify(NotifyMsg::boxed(e.to_string(), "Error", true)),
             };
         }
         if self.collection.is_empty() {
@@ -2749,6 +2865,9 @@ impl AppState {
         };
         if mode == RecordMergeMode::Replace && !self.collection.is_empty() {
             self.collection.clear();
+            // C# `Items.Clear()` drops every `ListViewItem`'s
+            // `IndentCount` with it.
+            indent_note_clear(&self.collection);
             self.dirty = true;
             // C# `Items.Clear()` wipes ListView selection/focus too —
             // without this a failed record start leaves stale indices
@@ -2811,7 +2930,20 @@ impl AppState {
             for cmd in recorded {
                 self.collection.add(cmd);
             }
+            // C# `Items.Clear()` + `BulkAddCommands(.., 0)` — fresh
+            // `ListViewItem`s; next book access rebuilds structurally.
+            indent_note_clear(&self.collection);
         } else {
+            // C# `RecordForm` -> `BulkAddCommands(_cmdCollection, RecordAt)`:
+            // fresh `ListViewItem`s at the merge point, then
+            // `RedrawListViewIndent(RecordAt)` — existing rows keep their
+            // stored indents before the insert index.
+            let book_at = match mode {
+                RecordMergeMode::InsertAtCursor => outcome.undo_index.min(self.collection.len()),
+                // Append / PlayThenRecord — `Record(Items.Count)`.
+                _ => self.collection.len(),
+            };
+            indent_note_insert(&self.collection, book_at, &recorded);
             match mode {
                 RecordMergeMode::InsertAtCursor => {
                     let at = outcome.undo_index.min(self.collection.len());
@@ -2826,6 +2958,7 @@ impl AppState {
                     }
                 }
             }
+            indent_redraw_from(&self.collection, book_at);
         }
         self.undo
             .log(UndoActionKind::AddCommands, outcome.undo_index, payload);
@@ -2883,13 +3016,6 @@ impl AppState {
         // Recording transport ended — release the synchronous
         // `transport_live` latch (see `playback_finished`).
         self.transport_live = false;
-        self.collection.clear();
-        for cmd in merged {
-            self.collection.add(cmd);
-        }
-        self.undo
-            .log(UndoActionKind::AddCommands, undo_index, undo_payload);
-        self.note_pending_safe_dirty();
         // `pending_dialog` intentionally survives — see
         // `begin_record_confirmed`.
         self.pending_record_mode = None;
@@ -2904,6 +3030,38 @@ impl AppState {
         } else {
             mode
         };
+        // C# `RecordForm` -> `BulkAddCommands(_cmdCollection, RecordAt)`:
+        // the recorded commands arrive as FRESH `ListViewItem`s
+        // (`IndentCount` 0) at `RecordAt`, then `RedrawListViewIndent`
+        // recomputes from there — surviving rows keep their stored
+        // (possibly stale) indents before it. `merged` is
+        // `existing[0..at] ++ recorded ++ existing[at..]`, so the book
+        // gets `recorded_count` zeroed slots at `undo_index` (the
+        // resolved C# index) before the collection swap.
+        let mut adopt_redraw: Option<usize> = None;
+        if sel_mode == RecordMergeMode::Replace {
+            // `Items.Clear()` already ran in C# `Record` — every
+            // `ListViewItem` is fresh; rebuild structurally on demand.
+            indent_note_clear(&self.collection);
+        } else {
+            let at = undo_index.min(self.collection.len());
+            let added = merged.get(at..at + recorded_count).unwrap_or(&[]);
+            indent_note_insert(&self.collection, at, added);
+            adopt_redraw = Some(at);
+        }
+        self.collection.clear();
+        for cmd in merged {
+            self.collection.add(cmd);
+        }
+        // `RedrawListViewIndent(RecordAt)` runs against the POST-merge
+        // list (the book was pre-shaped above; validation needs the new
+        // membership to line up).
+        if let Some(at) = adopt_redraw {
+            indent_redraw_from(&self.collection, at);
+        }
+        self.undo
+            .log(UndoActionKind::AddCommands, undo_index, undo_payload);
+        self.note_pending_safe_dirty();
         self.apply_record_selection(sel_mode, undo_index, recorded_count);
         // C# `BulkAddCommands` -> `EnsureVisible(index)` when the insert
         // point isn't the last row (MainForm.cs:790); `undo_index` is the
@@ -3835,6 +3993,142 @@ mod tests {
             .map(|c| c.lock().unwrap().delay_milliseconds().unwrap())
             .collect();
         assert_eq!(delays, vec![2, 1, 3]);
+    }
+
+    // ---------- `ListViewItem.IndentCount` staleness (W2-M3) ---------------
+    //
+    // C# keeps `IndentCount` as per-item state: `RedrawListViewIndent`
+    // runs only from BulkAddCommands/DeleteSelected/DeleteAt and
+    // (flow commands only) AddNewCommandToList. Drag-drop clones carry
+    // the value; MoveSelected re-`Insert`s the neighbour with
+    // `IndentCount = 0`; neither op redraws — so indents go STALE.
+
+    /// Row `indent` values as `rows_from_collection` publishes them —
+    /// the stored (possibly stale) `ListViewItem.IndentCount`s.
+    fn indents(state: &AppState) -> Vec<i32> {
+        crate::command_list::rows_from_collection(state.collection())
+            .iter()
+            .map(|r| r.indent)
+            .collect()
+    }
+
+    #[test]
+    fn move_selected_keeps_stale_indents_and_resets_neighbour_to_zero() {
+        // [COMMENT, IF, COMMENT, END IF] — structural indents [0,0,1,0].
+        let mut state = state_with_commands(&[
+            "COMMENT : top",
+            "IF MESSAGE : q",
+            "COMMENT : inner",
+            "ENDIF",
+        ]);
+        assert_eq!(indents(&state), vec![0, 0, 1, 0]);
+        // Move the top COMMENT down: the IF becomes the swapped
+        // neighbour — C# re-`Insert`s it as a NEW ListViewItem, so its
+        // IndentCount resets to 0 (it was already 0 — no visible change),
+        // and NO redraw runs: the moved COMMENT keeps its stale 0 even
+        // though it now sits inside the IF (structural would be 1).
+        state.set_selection(&[0]);
+        state.set_current_index(Some(0));
+        let _ = state.move_selected(1);
+        assert_eq!(
+            names(&state),
+            vec!["IF MESSAGE", "COMMENT", "COMMENT", "END IF"]
+        );
+        // Stale: row 1 (COMMENT inside IF) shows 0, not the structural 1.
+        assert_eq!(indents(&state), vec![0, 0, 1, 0]);
+        // A second refresh must NOT "heal" it — the value is stored
+        // ListViewItem state, not recomputed per paint.
+        assert_eq!(indents(&state), vec![0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn reorder_drag_carries_indent_with_the_row() {
+        // [IF, COMMENT(inner,1), END IF, COMMENT(tail)] — [0,1,0,0].
+        let mut state = state_with_commands(&[
+            "IF MESSAGE : q",
+            "COMMENT : inner",
+            "ENDIF",
+            "COMMENT : tail",
+        ]);
+        assert_eq!(indents(&state), vec![0, 1, 0, 0]);
+        // Drag the inner COMMENT to the end: the clone carries
+        // IndentCount 1 with it — stale, since it now sits outside the IF
+        // (structural would be 0).
+        state.set_selection(&[1]);
+        state.reorder_drag(3, true);
+        assert_eq!(
+            names(&state),
+            vec!["IF MESSAGE", "END IF", "COMMENT", "COMMENT"]
+        );
+        assert_eq!(indents(&state), vec![0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn delete_selected_redraws_indents_from_first_removed_index() {
+        // Build the stale state from the move test, then delete: C#
+        // DeleteSelected -> RedrawListViewIndent(sel[0]) recomputes the
+        // tail — staleness BEFORE the index survives, after it is
+        // overwritten by the (quirky) recompute.
+        let mut state = state_with_commands(&[
+            "COMMENT : top",
+            "IF MESSAGE : q",
+            "COMMENT : inner",
+            "ENDIF",
+        ]);
+        state.set_selection(&[0]);
+        state.set_current_index(Some(0));
+        let _ = state.move_selected(1);
+        assert_eq!(indents(&state), vec![0, 0, 1, 0]); // stale row 1
+                                                       // Delete the stale COMMENT (now row 1): [IF, COMMENT, END IF].
+                                                       // C# seeds `num` from `Items[startFrom-1].IndentCount` — the IF
+                                                       // row's stored 0, NOT its opened level — so the tail recomputes
+                                                       // to all zeros (verbatim quirk: the redraw loses the nesting).
+        state.set_selection(&[1]);
+        state.delete_selected(false);
+        assert_eq!(names(&state), vec!["IF MESSAGE", "COMMENT", "END IF"]);
+        assert_eq!(indents(&state), vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn insert_with_no_focus_forces_indent_zero_like_csharp() {
+        // C# `AddNewCommandToList`: `num < 1` (FocusedItem == null) ->
+        // `IndentCount = 0` unconditionally — even inside an IF — and a
+        // non-flow command triggers NO redraw, so the 0 sticks.
+        let mut state = state_with_commands(&["IF MESSAGE : q", "COMMENT : inner"]);
+        assert_eq!(indents(&state), vec![0, 1]);
+        // current is None (nothing focused) -> num = -1 -> append at
+        // end with IndentCount 0.
+        assert!(state.current_index().is_none());
+        let _ = state.insert_command("BREAKPOINT"); // non-editable -> immediate OK
+        assert_eq!(names(&state), vec!["IF MESSAGE", "COMMENT", "BREAKPOINT"]);
+        assert_eq!(indents(&state), vec![0, 1, 0]); // NOT the structural 1
+    }
+
+    #[test]
+    fn insert_after_flow_command_uses_stored_prev_indent() {
+        // C# rule: prev item is IF/REPEAT/END IF/END REPEAT ->
+        // `IndentCount = prev.IndentCount + 1` — the STORED value, so a
+        // stale prev propagates the staleness into the new row.
+        let mut state = state_with_commands(&[
+            "COMMENT : top",
+            "IF MESSAGE : q",
+            "COMMENT : inner",
+            "ENDIF",
+        ]);
+        state.set_selection(&[0]);
+        state.set_current_index(Some(0));
+        let _ = state.move_selected(1);
+        // [IF, COMMENT(stale 0), COMMENT(1), END IF] — focus the IF.
+        assert_eq!(indents(&state), vec![0, 0, 1, 0]);
+        state.set_current_index(Some(0));
+        // Insert a non-editable BREAKPOINT after the IF: prev = IF
+        // (flow, stored 0) -> new row gets 0 + 1 = 1, no redraw.
+        let _ = state.insert_command("BREAKPOINT");
+        assert_eq!(
+            names(&state),
+            vec!["IF MESSAGE", "BREAKPOINT", "COMMENT", "COMMENT", "END IF"]
+        );
+        assert_eq!(indents(&state), vec![0, 1, 0, 1, 0]);
     }
 
     #[test]
@@ -4825,5 +5119,127 @@ mod tests {
         assert_eq!(state.selection(), &[0]);
         // The pending dialog itself is untouched.
         assert!(state.pending_dialog.is_some());
+    }
+
+    // ---------- wave-23 regressions: transport-live + modal coverage ----------
+
+    /// `transport_live` is the synchronous latch `begin_record`/
+    /// `play_*` set before the shell tick re-derives it; C# hides +
+    /// disables the owner for the WHOLE transport so EVERY play entry
+    /// point, EVERY collection mutation and every menu action (except
+    /// the programmatic `/sched` exemption) is unreachable. The direct
+    /// (non-dispatch) mutators guard themselves for the sub-tick window
+    /// where the Slint list is still clickable.
+    #[test]
+    fn transport_live_blocks_every_play_and_mutation_path() {
+        let mut state = state_with_commands(&["DELAY : 1", "DELAY : 2", "DELAY : 3"]);
+        state.set_selection(&[0, 1]);
+        state.settings.number_of_playbacks = 4;
+        state.set_clipboard_text("COMMENT : pasted\n".to_string());
+        state.set_transport_live(true);
+
+        // Every play entry point is a silent no-op Handled.
+        for outcome in [
+            state.play_all(),
+            state.play_selection(),
+            state.play_from_cursor(),
+            state.play_to_cursor(),
+            state.play_step(),
+            state.play_x_times(9),
+            state.play_then_record(),
+        ] {
+            assert!(matches!(outcome, MenuOutcome::Handled));
+        }
+        // play_x_times must not stash/overwrite number_of_playbacks.
+        assert_eq!(state.settings.number_of_playbacks, 4);
+
+        // Non-dispatch mutators: all no-op, collection untouched.
+        state.delete_selected(false);
+        assert_eq!(names(&state), vec!["DELAY", "DELAY", "DELAY"]);
+        assert!(matches!(state.move_selected(-1), MenuOutcome::Unhandled));
+        assert!(matches!(state.paste(), MenuOutcome::Unhandled));
+        assert!(matches!(
+            state.insert_command("ENDIF"),
+            MenuOutcome::Unhandled
+        ));
+        assert!(matches!(state.edit_command(0), MenuOutcome::Unhandled));
+        state.reorder_drag(2, true);
+        assert_eq!(names(&state), vec!["DELAY", "DELAY", "DELAY"]);
+        // begin_record can't even raise the overwrite confirm.
+        assert!(matches!(
+            state.begin_record(RecordMergeMode::Replace),
+            MenuOutcome::Handled
+        ));
+        assert_eq!(names(&state), vec!["DELAY", "DELAY", "DELAY"]);
+        assert!(state.pending_dialog.is_none());
+        assert_eq!(state.selection(), &[0, 1]);
+
+        // Menu dispatch refuses everything except the `/sched`
+        // exemption (C# `MainForm_Shown` invokes it programmatically).
+        assert!(matches!(
+            state.menu_action("actions.play"),
+            MenuOutcome::Unhandled
+        ));
+        assert!(matches!(
+            state.menu_action("edit.paste"),
+            MenuOutcome::Unhandled
+        ));
+        // tools.schedule still dispatches: dirty -> the C#
+        // "Cannot schedule" Notify, not Unhandled.
+        assert!(matches!(
+            state.menu_action("tools.schedule"),
+            MenuOutcome::Notify(_)
+        ));
+        // Toolbar paths are guarded too.
+        assert!(matches!(
+            state.toolbar_action("play"),
+            MenuOutcome::Unhandled
+        ));
+        assert!(matches!(
+            state.toolbar_menu_action("play.step"),
+            MenuOutcome::Unhandled
+        ));
+    }
+
+    /// C# `File.Exists` returns false for a directory, so `LoadFile` on
+    /// a directory path is a silent no-op -> `FileOutcome::NotFound`
+    /// (the `metadata` probe's `is_dir` arm).
+    #[test]
+    fn open_file_directory_is_not_found() {
+        let dir = std::env::temp_dir().join(format!("orr-ef-dir-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut state = AppState::new();
+        assert!(matches!(
+            state.open_file(dir.to_str().unwrap()),
+            FileOutcome::NotFound
+        ));
+        assert!(state.collection().is_empty());
+        // import_file shares the same probe.
+        let mut state2 = state_with_commands(&["DELAY : 1"]);
+        assert!(matches!(
+            state2.import_file(dir.to_str().unwrap()),
+            FileOutcome::NotFound
+        ));
+        assert_eq!(names(&state2), vec!["DELAY"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `modal_dialogs_reset` is the shell's teardown path (window
+    /// close / state drop) — after it, the nested-modal count is zero
+    /// and `pending_dialog_blocks` is clear even with two opens.
+    #[test]
+    fn modal_dialogs_reset_zeroes_count() {
+        let mut state = AppState::new();
+        assert!(!state.pending_dialog_blocks());
+        state.modal_dialog_opened();
+        state.modal_dialog_opened();
+        assert!(state.pending_dialog_blocks());
+        state.modal_dialogs_reset();
+        assert!(!state.pending_dialog_blocks());
+        // Menu dispatch works again.
+        assert!(matches!(
+            state.menu_action("file.new"),
+            MenuOutcome::Handled
+        ));
     }
 }

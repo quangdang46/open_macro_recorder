@@ -186,8 +186,16 @@ pub fn process_exists(process_name: &str, treat_as_regex: bool) -> bool {
 
 /// `PlatformHost::process_exists_checked` — the non-panicking variant
 /// for the edit dialog's Test button (`btnTest_Click` catch-all).
+/// `process_names()` panics on sysctl failure (the C#
+/// `Process.GetProcesses()` throw propagates); the checked variant must
+/// honor the `Option` contract — panic -> `None`, same as the trait
+/// default's `catch_unwind`.
 pub fn process_exists_checked(process_name: &str, treat_as_regex: bool) -> Option<bool> {
-    process_name_matches_checked(&process_names(), process_name, treat_as_regex)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        process_name_matches_checked(&process_names(), process_name, treat_as_regex)
+    }))
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]

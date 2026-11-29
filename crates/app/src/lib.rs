@@ -27,6 +27,7 @@ use openrecorder_engine as eng;
 
 pub mod cli;
 pub mod file_assoc;
+mod playback_strip;
 pub mod scheduler;
 
 /// Separator between the runner template bytes and the appended payload.
@@ -409,7 +410,7 @@ pub fn compile_commands(
 /// screen and read the clipboard exactly like the recorder does. Only
 /// the playback-prompt role stays headless (the runner has no UI).
 pub fn play_payload(payload: &str) -> i32 {
-    play_payload_with(
+    play_payload_auto(
         payload,
         PayloadSource::CompiledExe,
         eng::backends::create_host(),
@@ -421,10 +422,22 @@ pub fn play_payload(payload: &str) -> i32 {
 /// raw `.mcrpack`/`.mcr` text gets the strict `ReadCommandsFromFile`
 /// parse so `<int> : ` delay prefixes survive.
 pub fn play_payload_source(payload: &str, source: PayloadSource) -> i32 {
-    play_payload_with(payload, source, eng::backends::create_host())
+    play_payload_auto(payload, source, eng::backends::create_host())
 }
 
-/// Parse-only preflight mirroring [`play_payload_with`]'s source-dependent
+/// Public-runner entry point: identical to `play_payload_with` but the
+/// PlaybackForm strip is allowed to engage (`extp.etl` `Program.cs` runs
+/// `Application.Run(PlaybackForm)` — the strip shows unless
+/// `hideplaybox=1`, with an `OPENRECORDER_RUN_NO_UI`/headless fallback).
+fn play_payload_auto(
+    payload: &str,
+    source: PayloadSource,
+    platform_host: Box<dyn eng::PlatformHost>,
+) -> i32 {
+    play_payload_impl(payload, source, platform_host, true)
+}
+
+/// Parse-only preflight mirroring `play_payload_with`'s source-dependent
 /// parse — `openrecorder-run` calls this BEFORE requesting macOS
 /// permissions so a malformed `.mcr`/`.mcrpack` argument fails without
 /// firing one-shot TCC prompts it can never revoke. `CompiledExe`'s
@@ -442,10 +455,24 @@ pub fn payload_parses(payload: &str, source: PayloadSource) -> Result<(), String
     }
 }
 
+/// `ui == false` keeps the runner fully headless — the hermetic variant
+/// tests use (`play_payload_with` injects `HeadlessHost`, so no window is
+/// ever attempted under `cargo test`). Test-only: the public runner
+/// entries go through [`play_payload_auto`].
+#[cfg(test)]
 fn play_payload_with(
     payload: &str,
     source: PayloadSource,
     platform_host: Box<dyn eng::PlatformHost>,
+) -> i32 {
+    play_payload_impl(payload, source, platform_host, false)
+}
+
+fn play_payload_impl(
+    payload: &str,
+    source: PayloadSource,
+    platform_host: Box<dyn eng::PlatformHost>,
+    ui: bool,
 ) -> i32 {
     // Only compiled-exe and `.mcrpack` payloads carry the `abortkey=`
     // trailer section; a plain `.mcr` file argument is parsed whole.
@@ -520,6 +547,10 @@ fn play_payload_with(
         return 0;
     }
 
+    // `Screen.PrimaryScreen` extent fallback for the strip's ctor
+    // placement — read before the host moves into the engine.
+    let screen_w = platform_host.primary_screen_width();
+
     // C# `host.IsStoppedFunc = () => engine.IsStopped`: the playback proxy
     // already ORs the engine stop flag, so a constant-false predicate gives
     // identical `is_stopped` semantics.
@@ -534,15 +565,53 @@ fn play_payload_with(
     // recorder app's.
     engine.set_compiled_runner(true);
     engine.load_collection(&collection);
+    // `Arc` so the strip's pause/stop/close callbacks can hold the
+    // engine (`PlaybackEngine` is `Send + Sync` — all state is `Arc`).
+    let engine = std::sync::Arc::new(engine);
 
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    // Forward EVERY event (not just Finished): the strip consumes
+    // ProgressChanged/IterationChanged/StatusChanged for its status
+    // text, progress bar and play count; the headless path below still
+    // blocks on `Finished` only.
+    let (tx, rx) = std::sync::mpsc::channel::<eng::PlaybackEvent>();
     engine.add_event_handler(move |event| {
-        if matches!(event, eng::PlaybackEvent::Finished { .. }) {
-            let _ = tx.send(());
-        }
+        let _ = tx.send(event);
     });
+
+    // `extp_etl` `Program.cs`: `playbackForm.AutoCloseAfterPlayback =
+    // true` then `Application.Run(playbackForm)` — the PlaybackForm
+    // strip shows during playback unless `hideplaybox=1`
+    // (`Settings.HidePlayWnd`; `apply_compiled_exe_trailer` already wrote
+    // it into `settings`). `maybe_new` also returns `None` on
+    // `OPENRECORDER_RUN_NO_UI` or when no UI can be created, and the
+    // `ui` flag keeps `play_payload_with` (tests) headless.
+    let strip = if ui {
+        playback_strip::PlaybackStripUi::maybe_new(
+            &engine,
+            &engine.settings(),
+            screen_w,
+        )
+    } else {
+        None
+    };
+
     engine.start();
-    let _ = rx.recv();
+
+    match strip {
+        Some(strip_ui) => {
+            strip_ui.run(std::sync::Arc::new(std::sync::Mutex::new(rx)), &engine);
+        }
+        None => {
+            // Headless path — block on `Finished` like `MacroRunner`'s
+            // `ManualResetEventSlim` (the channel now carries all event
+            // kinds, so skip to Finished).
+            while let Ok(event) = rx.recv() {
+                if matches!(event, eng::PlaybackEvent::Finished { .. }) {
+                    break;
+                }
+            }
+        }
+    }
     0
 }
 

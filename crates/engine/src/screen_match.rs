@@ -287,6 +287,14 @@ pub fn search_bitmap(
 /// that is off-screen, then `region.bottom / 2`), the engine pauses 200ms,
 /// the region is captured, and the cursor is ALWAYS restored afterwards —
 /// even when it was never parked, matching the C# `finally`.
+///
+/// `region` uses EXCLUSIVE right/bottom bounds (`Rect::new(l, t, l+w, t+h)`),
+/// identical to the C# `Rectangle`'s `Right = X + Width` / `Bottom = Y +
+/// Height`. The C# park test `IsPointWihtinRect` is `pt <= rect.Right`, so
+/// the one-past-edge pixel (cursor exactly at `region.right`/`region.bottom`)
+/// DOES park — `Rect::contains`' inclusive edges reproduce that exactly, and
+/// the park fallbacks `region.right + 100` / `region.bottom / 2` line up with
+/// C# `rectangle.Right + 100` / `rectangle.Bottom / 2` with no ±1.
 pub fn capture_with_cursor_park(
     region: Rect,
     host: &dyn PlatformHost,
@@ -332,33 +340,46 @@ pub fn capture_with_cursor_park(
     }
 }
 
-/// Port of the `FindImageCommand.ProcessCommand` region selection:
-/// foreground-window rect, else `SearchRegion` or the full primary
-/// screen — then CLAMPED to `[0, screen]` for both paths exactly like
-/// the reference (`Math.Max(0, …)`/`Math.Min(…, ScreenWidth/Height)`).
-/// `None` mirrors the C# early `return null`: no foreground window, or
-/// a region that clamps to empty. Right/bottom are exclusive bounds
-/// matching `Rect.Width`/`Height`.
-pub fn image_search_region(
+/// Port of the UNCLAMPED region `FindImageCommand.ProcessCommand`
+/// builds: the foreground-window rect (`Right`/`Bottom` inclusive edges
+/// widened by +1 exactly like the C# `Width = Right - Left + 1`), else
+/// `SearchRegion` or the full primary screen. `None` mirrors the ONLY
+/// C# early `return null`: no foreground window — the original still
+/// runs `GetScreenshotFromRect` (cursor park + 200 ms + capture attempt)
+/// when the region merely falls outside the screen, so callers needing
+/// those side-effects must pair this with [`clamp_image_search_region`]
+/// and capture the unclamped rect on `None`. Right/bottom are exclusive
+/// bounds matching `Rect.Width`/`Height`.
+pub fn image_search_region_raw(
     foreground_window_only: bool,
     search_region: Option<Rect>,
     host: &dyn PlatformHost,
 ) -> Option<Rect> {
-    let region = if foreground_window_only {
+    if foreground_window_only {
         // C# `if (!fg.HasValue) return null` — no foreground window means
         // the command no-ops before any capture.
         let r = host.get_foreground_window_rect()?;
         // wrapping like the C# unchecked `+1` — a host returning i32::MAX
         // edges wraps identically instead of debug-panicking.
-        Rect::new(
+        Some(Rect::new(
             r.left,
             r.top,
             r.right.wrapping_add(1),
             r.bottom.wrapping_add(1),
-        )
+        ))
     } else {
-        search_region.unwrap_or_else(|| Rect::new(0, 0, host.screen_width(), host.screen_height()))
-    };
+        Some(
+            search_region
+                .unwrap_or_else(|| Rect::new(0, 0, host.screen_width(), host.screen_height())),
+        )
+    }
+}
+
+/// The clamp half of [`image_search_region`]: `[0, screen]` on all four
+/// edges exactly like the reference (`Math.Max(0, …)`/`Math.Min(…,
+/// ScreenWidth/Height)`); `None` when nothing of `region` remains
+/// on-screen.
+pub fn clamp_image_search_region(region: Rect, host: &dyn PlatformHost) -> Option<Rect> {
     let left = region.left.max(0);
     let top = region.top.max(0);
     let right = region.right.min(host.screen_width());
@@ -367,6 +388,25 @@ pub fn image_search_region(
         return None;
     }
     Some(Rect::new(left, top, right, bottom))
+}
+
+/// Port of the `FindImageCommand.ProcessCommand` region selection:
+/// foreground-window rect, else `SearchRegion` or the full primary
+/// screen — then CLAMPED to `[0, screen]` for both paths exactly like
+/// the reference. `None` mirrors the C# early `return null`: no foreground
+/// window, or a region that clamps to empty. Right/bottom are exclusive
+/// bounds matching `Rect.Width`/`Height`.
+///
+/// NOTE: a `None` from an empty clamp does NOT mean the original skipped
+/// the capture — C# hands the UNCLAMPED rect to `GetScreenshotFromRect`
+/// regardless (see [`image_search_region_raw`]).
+pub fn image_search_region(
+    foreground_window_only: bool,
+    search_region: Option<Rect>,
+    host: &dyn PlatformHost,
+) -> Option<Rect> {
+    let region = image_search_region_raw(foreground_window_only, search_region, host)?;
+    clamp_image_search_region(region, host)
 }
 
 /// Absolute screen position for the cursor-to-match move shared by FIND
@@ -631,6 +671,38 @@ mod tests {
         // No park move: first cursor event is the restore to the same pos.
         assert_eq!(events[0], "capture:50");
         assert_eq!(events[1], "cursor:5,5");
+    }
+
+    #[test]
+    fn cursor_park_far_edge_pixel_parks_like_csharp() {
+        // C# `IsPointWihtinRect` is `pt.X <= rect.Right` where `Right =
+        // X + Width` is the EXCLUSIVE edge — the cursor sitting exactly on
+        // `region.right`/`region.bottom` still counts as inside and parks.
+        // `Rect::contains` reproduces that deliberately (primitives.rs);
+        // region (150,10)-(250,60) has exclusive bounds, so (250,60) is the
+        // last pixel the original treats as inside.
+        let host = MockHost::new(300, 100, 0);
+        *host.cursor.lock().unwrap() = Some((250, 60));
+        capture_with_cursor_park(Rect::new(150, 10, 250, 60), &host).unwrap();
+        let events = host.events.lock().unwrap();
+        // nx = left-100 = 50 >= 0 -> park at (50, top=10), capture, restore.
+        assert_eq!(events[0], "cursor:50,10");
+        assert_eq!(events[1], "capture:150");
+        assert_eq!(events[2], "cursor:250,60");
+    }
+
+    #[test]
+    fn cursor_park_one_px_past_far_edge_does_not_park() {
+        // One pixel beyond the exclusive edge is outside in C# too
+        // (`pt.X <= rect.Right` fails at Right+1) — no park, no 200 ms.
+        let host = MockHost::new(300, 100, 0);
+        *host.cursor.lock().unwrap() = Some((251, 60));
+        capture_with_cursor_park(Rect::new(150, 10, 250, 60), &host).unwrap();
+        let events = host.events.lock().unwrap();
+        assert_eq!(events[0], "capture:150");
+        // Unconditional C# `SetCursorPos(pt)` restore still runs.
+        assert_eq!(events[1], "cursor:251,60");
+        assert_eq!(events.len(), 2);
     }
 
     /// Host whose `capture_screen_rgb24` panics — mirrors the

@@ -1,4 +1,4 @@
-// EditCSharpForm — port of EditForms/EditCSharpForm.cs.
+// EditCSharpForm — port of src-reference/MacroRecorder/MacroRecorder/EditCSharpForm.cs.
 // RUN C# command editor. Unlike the other edit dialogs this one is a large
 // SIZABLE form (ClientSize 756x577, MinimumSize 769x607 outer,
 // FormBorderStyle=Sizable=4, MaximizeBox=true, MinimizeBox=false —
@@ -127,7 +127,7 @@ export component EditCSharpForm inherits DialogWindow {
 
     // C# non-client X -> DialogResult.Cancel, same as btnCancel.
     caption-close => { root.cancel(); }
-    // FixedToolWindow keeps all three caption buttons — forward the
+    // Sizable with MinimizeBox=false keeps max/close — forward the
     // inherited DialogWindow caption callbacks to this form's API.
     caption-minimize => { root.minimize(); }
     caption-maximize-toggle => { root.maximize-toggle(); }

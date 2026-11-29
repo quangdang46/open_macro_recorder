@@ -93,8 +93,19 @@ struct Inner {
     /// C# effectively serialises replay by unregistering all hotkeys
     /// during playback; the `Play` toolbar button can still fire, so we
     /// keep an explicit re-entrancy guard (documented divergence: C#'s
-    /// second `Replay` would open a second `PlaybackForm`).
+    /// second `Replay` would open a second `PlaybackForm`). Ghost chords
+    /// are the exception — C# has NO guard for them at all (a deleted
+    /// `MacroHotkey` keeps its OS registration during playback and a
+    /// press spawns a concurrent `PlaybackForm`), so presses landing
+    /// while `playing` are queued in `pending_ghost_replays` and
+    /// replayed FIFO from `playback_finished` — the closest semantic a
+    /// single-engine port can offer (see `hotkey_pressed`).
     playing: AtomicBool,
+    /// Ghost-chord presses that arrived while `playing` — C# would run
+    /// each as its own concurrent `PlaybackForm`; the port's single
+    /// `PlaybackEngine` can't, so they replay sequentially after the
+    /// current run finishes (drained in `playback_finished`).
+    pending_ghost_replays: Mutex<std::collections::VecDeque<crate::launcher::HotkeyEntry>>,
     /// Row id currently playing (-1 = none) — UI status tint. Holds a
     /// store index for live rows or a [`GHOST_ROW_ID_BASE`] id for a
     /// ghost row (see that const); `i64` because ghost ids exceed `i32`.
@@ -161,7 +172,7 @@ struct GhostHotkey {
     /// arguments — `Some` while the ghost holds an OS registration;
     /// `None` while C#'s `_hotkey.Registered` is false (never
     /// registered, disabled, or a failed `GetCanRegister` probe). Differs from
-    /// `(entry.vk, entry.modifier & 0x0F)` in the window
+    /// `(entry.vk, entry.modifier)` in the window
     /// `EditHotkeyForm.btnOK_Click` creates by assigning `KeyCode`
     /// FIRST — firing `Hotkey.Reregister` while `Modifiers` still holds
     /// the pre-edit value — and `Modifiers` SECOND, an auto-property
@@ -181,13 +192,16 @@ impl Inner {
     }
 
     fn emit_fatal(&self, text: String) {
-        if let Some(f) = self
+        // Clone the callback out and drop the lock before invoking —
+        // a re-entrant emit_fatal would deadlock on the held guard, and
+        // a panicking callback must not skip the caller's rearm tail.
+        let f = self
             .on_fatal
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            f(text);
+            .clone();
+        if let Some(f) = f {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(text)));
         }
     }
 
@@ -415,6 +429,7 @@ impl LauncherRuntime {
             playback_events: Mutex::new(Vec::new()),
             ui_requests: Mutex::new(Vec::new()),
             ghosts: Mutex::new(Vec::new()),
+            pending_ghost_replays: Mutex::new(std::collections::VecDeque::new()),
         });
         *inner.me.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&inner);
 
@@ -480,12 +495,14 @@ impl LauncherRuntime {
         index
     }
 
-    /// `btnDelete_Click` — removes the entry. C#
-    /// `HotkeyCollection.RemoveAt` does NOT unregister the OS hotkey:
-    /// the removed `MacroHotkey` stays live (and keeps replaying) until
-    /// process exit, so a registered entry moves to the ghost list.
-    /// Playing/last-replay row ids shift down with the store compaction
-    /// ([`Self::remove_entry_remap`] with no ghost row).
+    /// `btnDelete_Click` — removes the entry with NO surviving
+    /// `ListViewItem` (hidden orphan). C# `HotkeyCollection.RemoveAt`
+    /// does NOT unregister the OS hotkey: the removed `MacroHotkey`
+    /// stays live until `~Hotkey`'s finalizer frees it at GC time —
+    /// Rust has no finalizer, so [`Self::remove_entry_remap`] with
+    /// `ghost_row: None` unregisters a registered entry's chord
+    /// deterministically at delete (W2-L9). Playing/last-replay row
+    /// ids shift down with the store compaction.
     pub fn remove_entry(&self, index: usize) -> Option<crate::launcher::HotkeyEntry> {
         self.remove_entry_remap(index, None)
     }
@@ -496,7 +513,10 @@ impl LauncherRuntime {
     /// deleted entry's `ListViewItem` survives as an orphan row — a row
     /// id pointing at `index` retargets to it so the play tint follows
     /// the orphan like C#'s `PlaybackForm` keeps running on the removed
-    /// `MacroHotkey`. `None` clears it (the entry is gone).
+    /// `MacroHotkey`. `None` means no `ListViewItem` survived — a
+    /// hidden orphan, whose OS chord is freed at delete (the
+    /// deterministic stand-in for C#'s `~Hotkey` finalizer; see the
+    /// `entry.registered && ghost_row.is_none()` arm below).
     pub fn remove_entry_remap(
         &self,
         index: usize,
@@ -510,16 +530,32 @@ impl LauncherRuntime {
             store.entries.remove(index)
         };
         // C# `HotkeyCollection.RemoveAt` leaves the orphaned
-        // `MacroHotkey` alive regardless of `Registered`: a registered
-        // entry keeps its OS hotkey (and squats the chord) until process
-        // exit even with NO ghost row, and ANY entry whose `ListViewItem`
-        // survived as a ghost row (`ghost_row` Some) gets a runtime
-        // ghost too — its checkbox drives `IsEnabled` ->
-        // `RegisterHotkey`, so a deleted DISABLED or chord-conflicted
+        // `MacroHotkey` alive regardless of `Registered`: ANY entry
+        // whose `ListViewItem` survived as a ghost row (`ghost_row`
+        // Some) gets a runtime ghost — its checkbox drives `IsEnabled`
+        // -> `RegisterHotkey`, so a deleted DISABLED or chord-conflicted
         // entry can still arm its chord. `armed` models
-        // `_hotkey.Registered` (`None` = never armed).
-        if entry.registered || ghost_row.is_some() {
-            let armed = entry.registered.then(|| (entry.vk, entry.modifier & 0x0F));
+        // `_hotkey.Registered` (`None` = never armed). A registered
+        // entry with NO surviving row is the hidden-orphan case handled
+        // below (C# frees it via the `~Hotkey` finalizer; we unregister
+        // deterministically — no finalizer exists).
+        if entry.registered && ghost_row.is_none() {
+            // Hidden orphan (no surviving `ListViewItem`): in C# the
+            // orphaned `MacroHotkey`/`Hotkey` becomes GC-eligible and
+            // `~Hotkey` calls `Unregister` at NONDETERMINISTIC GC time
+            // (Hotkey.cs:85-91) — the chord keeps replaying until then.
+            // Rust has no finalizer, so the deterministic approximation
+            // of that end state is to free the chord NOW: it stops
+            // replaying immediately instead of at some later GC point.
+            // Residual divergence: C#'s orphan may keep firing for an
+            // unbounded window; ours never does. (`armed` chords store
+            // the RAW modifier — the `RegisterHotKey` fsModifiers value;
+            // see `register_entry_at`.)
+            self.inner
+                .host
+                .unregister_hotkey(entry.vk, HotkeyModifiers(entry.modifier));
+        } else if entry.registered || ghost_row.is_some() {
+            let armed = entry.registered.then(|| (entry.vk, entry.modifier));
             self.inner
                 .ghosts
                 .lock()
@@ -594,7 +630,7 @@ impl LauncherRuntime {
             match store.entries.get_mut(index) {
                 Some(slot) => {
                     let stale = if slot.registered {
-                        Some((slot.vk, slot.modifier & 0x0F))
+                        Some((slot.vk, slot.modifier))
                     } else {
                         None
                     };
@@ -1004,7 +1040,7 @@ impl Inner {
             store
                 .entries
                 .iter()
-                .any(|e| e.registered && e.vk == vk && (e.modifier & 0x0F) == mods)
+                .any(|e| e.registered && e.vk == vk && e.modifier == mods)
         };
         live || self
             .ghosts
@@ -1030,9 +1066,18 @@ impl Inner {
         if entry.is_empty() || !entry.enabled || entry.registered {
             return;
         }
-        // Only the four HotkeyModifiers flag bits exist (Alt/Control/
-        // Shift/Win); mask so stray high bits can't reach the backend.
-        let (vk, mods) = (entry.vk, entry.modifier & 0x0F);
+        // C# `Hotkey.Register` passes `Modifiers` VERBATIM as
+        // `RegisterHotKey`'s fsModifiers — no masking. A stored value
+        // outside the Alt/Control/Shift/Win bits (e.g. the HKCU
+        // `Hotkey{n}modifier` import default of -1, which casts to
+        // fsModifiers=0xFFFFFFFF) makes RegisterHotKey fail, so
+        // `GetCanRegister` returns false and the entry never registers.
+        // Masking `& 0x0F` here would turn -1 into 15 and arm an
+        // Alt+Ctrl+Shift+Win chord the original refuses (audit F-04 /
+        // W2-L7). The backend forwards the raw bits (`mods.0 as u32`),
+        // reproducing the OS-level failure on Windows; off-Windows a
+        // garbage modifier simply never matches a real chord.
+        let (vk, mods) = (entry.vk, entry.modifier);
         if self.chord_held(vk, mods) {
             return;
         }
@@ -1056,7 +1101,7 @@ impl Inner {
             // chord and never free it).
             let mut store = self.store_lock();
             let still_same = store.entries.get(index).is_some_and(|slot| {
-                !slot.is_empty() && slot.enabled && slot.vk == vk && (slot.modifier & 0x0F) == mods
+                !slot.is_empty() && slot.enabled && slot.vk == vk && slot.modifier == mods
             });
             if still_same {
                 if let Some(slot) = store.entries.get_mut(index) {
@@ -1082,7 +1127,7 @@ impl Inner {
             match store.entries.get_mut(index) {
                 Some(e) if e.registered => {
                     e.registered = false;
-                    (e.vk, e.modifier & 0x0F)
+                    (e.vk, e.modifier)
                 }
                 _ => return,
             }
@@ -1100,7 +1145,7 @@ impl Inner {
             for e in store.entries.iter_mut() {
                 if e.registered {
                     e.registered = false;
-                    out.push((e.vk, e.modifier & 0x0F));
+                    out.push((e.vk, e.modifier));
                 }
             }
             out
@@ -1170,7 +1215,7 @@ impl Inner {
             // The display chord comes from the ghost's own snapshot —
             // identical to what the bin's ghost row shows.
             let vk = g.entry.vk;
-            let mods = g.entry.modifier & 0x0F;
+            let mods = g.entry.modifier;
             (vk, mods, g.armed.take())
         };
         if !enabled {
@@ -1273,7 +1318,7 @@ impl Inner {
             let armed = ghosts[pos].armed.take();
             // Pre-edit `Modifiers` — the value `KeyCode`'s `Reregister`
             // still sees (see the doc comment above).
-            let old_mods = ghosts[pos].entry.modifier & 0x0F;
+            let old_mods = ghosts[pos].entry.modifier;
             let g = &mut ghosts[pos];
             g.entry.vk = entry.vk;
             g.entry.modifier = entry.modifier;
@@ -1373,7 +1418,7 @@ impl Inner {
                 .entries
                 .iter()
                 .enumerate()
-                .find(|(_, e)| e.registered && e.vk == vk && (e.modifier & 0x0F) == mods)
+                .find(|(_, e)| e.registered && e.vk == vk && e.modifier == mods)
                 .map(|(i, e)| (i, e.clone()))
         };
         if let Some((index, entry)) = found {
@@ -1396,8 +1441,30 @@ impl Inner {
             })
             .map(|g| g.entry.clone());
         if let Some(entry) = ghost {
-            // No list index — `playing_index` stays -1 like an unknown row.
-            self.replay(usize::MAX, &entry);
+            // C# `MacroHotkey.Replay` has NO re-entrancy guard: ghost
+            // chords stay registered during playback
+            // (`UnregisterAllHotkeys` only covers collection entries)
+            // and a press spawns a SECOND concurrent `PlaybackForm`.
+            // The port's single `PlaybackEngine` cannot run two
+            // playbacks, so instead of dropping the press (the I14
+            // `playing` guard covers only the btnPlay/live-entry path)
+            // we queue it — `playback_finished` drains the queue FIFO,
+            // so the macro still runs, just sequentially. Residual
+            // divergence: a press landing in the tiny window between
+            // the `playing` check and the queue push (or after the
+            // last `playback_finished` drain) waits for the NEXT run's
+            // finish — effectively lost if none comes, same as the old
+            // unconditional drop but far narrower.
+            if self.playing.load(Ordering::SeqCst) {
+                self.pending_ghost_replays
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(entry);
+            } else {
+                // No list index — `playing_index` stays -1 like an
+                // unknown row.
+                self.replay(usize::MAX, &entry);
+            }
         }
     }
 
@@ -1464,6 +1531,12 @@ impl Inner {
         }));
         if let Err(e) = started {
             self.playing.store(false, Ordering::SeqCst);
+            // Clear the tint/replay state set inside the panicked
+            // closure — a failed ExceptionForm build doesn't quit the
+            // loop, so a stale playing_index would tint the row and let
+            // play_pause_toggle resurrect a dead run.
+            self.playing_index.store(-1, Ordering::SeqCst);
+            self.last_replay_index.store(-1, Ordering::SeqCst);
             self.emit_fatal(crate::dialog_shell::panic_text(&*e));
             self.rearm_hotkeys();
             return false;
@@ -1521,6 +1594,26 @@ impl Inner {
         })) {
             self.emit_fatal(crate::dialog_shell::panic_text(&*e));
             self.rearm_hotkeys();
+        }
+        // Drain ghost-chord presses queued during playback (C# ran them
+        // as concurrent PlaybackForms — impossible on the single
+        // engine, so they run sequentially here). Stop at the first
+        // replay that actually starts: it re-arms `playing` and the
+        // rest wait for the NEXT Finished. `replay()`'s own gates
+        // (File.Exists, parse) decide per entry — a refused press is
+        // skipped like C#'s `Replay` no-op, not retried.
+        loop {
+            let next = self
+                .pending_ghost_replays
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
+            let Some(entry) = next else {
+                break;
+            };
+            if self.replay(usize::MAX, &entry) {
+                break;
+            }
         }
     }
 }
@@ -1721,10 +1814,14 @@ mod tests {
     }
 
     #[test]
-    fn remove_entry_keeps_registered_hotkey_as_ghost() {
-        // C# `HotkeyCollection.RemoveAt` never unregisters: the deleted
-        // macro's hotkey keeps replaying (and squats the chord) until
-        // process exit.
+    fn remove_entry_frees_hidden_orphan_hotkey() {
+        // W2-L9: a deleted entry whose `ListViewItem` did NOT survive
+        // (no ghost row) is a hidden orphan. C# leaves it to the
+        // `~Hotkey` finalizer — `Unregister` at nondeterministic GC
+        // time; Rust has no finalizer, so `remove_entry_remap` frees
+        // the OS chord deterministically at delete. (Contrast
+        // `ghost_disable_unregisters_and_blocks_replay`: a VISIBLE
+        // ghost row keeps its chord until its checkbox is unchecked.)
         let dir = std::env::temp_dir().join(format!("launcher-ghost-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mcr = dir.join("ok.mcr");
@@ -1734,12 +1831,12 @@ mod tests {
         rt.register_all();
         assert!(rt.remove_entry(0).is_some());
         assert!(rt.entries().is_empty());
-        // No unregister call — the ghost keeps its OS registration.
-        assert!(host.calls_named("unregister_hotkey").is_empty());
-        // The chord still fires and replays the removed macro.
-        assert!(host.press_registered_hotkey(0x58));
-        assert!(rt.is_playing()); // leading DELAY keeps it alive
-        wait_until_stopped(&rt);
+        // The hidden orphan's chord is freed immediately — no ghost
+        // keeps it armed until exit.
+        assert_eq!(host.calls_named("unregister_hotkey").len(), 1);
+        // The chord no longer fires.
+        assert!(!host.press_registered_hotkey(0x58));
+        assert!(!rt.is_playing());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

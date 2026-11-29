@@ -51,9 +51,10 @@ pub fn open_command_value(exe: &Path) -> String {
 /// as `FileAssociate.CreateAssociation`; on other platforms it is a no-op
 /// (see module docs).
 ///
-/// Errors are returned rather than swallowed so the caller can log them —
-/// the C# `RegistryKey.SetValue` calls would throw on failure, which
-/// `Program.Main`'s catch-all turns into the ExceptionForm dialog.
+/// Errors are returned rather than swallowed so the caller can log them.
+/// NOTE: unlike the C# path — where `RegistryKey.SetValue` failures throw
+/// into `Program.Main`'s catch-all ExceptionForm — the port currently only
+/// `eprintln!`s and continues (documented divergence, internal notes BE4).
 pub fn register_mcr_association(exe: &Path) -> io::Result<()> {
     register_impl(exe)
 }

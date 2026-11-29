@@ -23,16 +23,9 @@ const CF_TEXT: u32 = 1;
 /// `GMEM_MOVEABLE | GMEM_DDESHARE` — 0x2002, the flags the C#
 /// `GlobalAlloc(8194)` used for clipboard payloads (not ZEROINIT).
 const GMEM_FLAGS: u32 = 0x2002;
-/// GDI-handle clipboard formats that cannot round-trip through HGLOBAL
-/// memory — skipped by the snapshot. C# `ClipboardHelper.GetClipboard`
-/// enumerates ALL formats, but for these the "data" is a GDI handle, not
-/// an HGLOBAL, so its `GlobalSize`/`GlobalLock`/`Marshal.Copy` produces
-/// unusable bytes anyway; skipping is the practical equivalent.
-/// (`CF_BITMAP`=2, `CF_PALETTE`=9, `CF_ENHMETAFILE`=14).
-/// `CF_METAFILEPICT` (3) is NOT skipped: its clipboard payload is an
-/// HGLOBAL `METAFILEPICT` struct, which copies/restores cleanly — the
-/// reference original round-trips it.
-const SKIPPED_FORMATS: [u32; 3] = [2, 9, 14];
+// GDI-handle clipboard formats skipped by the snapshot live in
+// `windows_pure::CLIPBOARD_SKIPPED_FORMATS` (CF_BITMAP=2, CF_PALETTE=9,
+// CF_ENHMETAFILE=14) — see `clipboard_format_is_snapshotable`.
 
 /// `OpenClipboardSafe` — retry for ~100 ms like the C# (another process may
 /// hold the clipboard briefly).
@@ -99,12 +92,16 @@ pub fn clipboard_get_text() -> Option<String> {
 }
 
 /// `ClipboardHelper.SetClipboardValue`'s contention gate — poll
-/// `GetOpenClipboardWindow()` and give up after ~1 s (20 × 50 ms)
-/// like the C# `while … Thread.Sleep(50); num > 20 → return` — which
-/// returns WITHOUT writing. Returns `false` when the clipboard stayed
-/// contended so the caller skips the write entirely.
+/// `GetOpenClipboardWindow()` and give up after ~1 s (21 × 50 ms)
+/// like the C# `while (open) { Sleep(50); num++; if (num > 20) return; }`
+/// — which returns WITHOUT writing. That loop checks the window, sleeps,
+/// then re-checks — up to 21 checks and 21 sleeps (~1050 ms) — so this
+/// is a check-then-sleep loop, not a bounded `for _ in 0..20`. Returns
+/// `false` when the clipboard stayed contended so the caller skips the
+/// write entirely.
 fn wait_for_clipboard_free() -> bool {
-    for _ in 0..20 {
+    let mut num = 0;
+    loop {
         // SAFETY: plain user32 query, no state. Error → treat as free.
         let free = unsafe { GetOpenClipboardWindow() }
             .map(|h| h.0.is_null())
@@ -113,8 +110,11 @@ fn wait_for_clipboard_free() -> bool {
             return true;
         }
         std::thread::sleep(Duration::from_millis(50));
+        num += 1;
+        if num > 20 {
+            return false;
+        }
     }
-    false
 }
 
 /// `ClipboardSet` — EmptyClipboard once, then SetClipboardData for both
@@ -211,7 +211,7 @@ pub fn clipboard_snapshot_formats() -> ClipboardSnapshot {
             if format == 0 {
                 break;
             }
-            if SKIPPED_FORMATS.contains(&format) {
+            if !crate::backends::windows_pure::clipboard_format_is_snapshotable(format) {
                 continue;
             }
             let Ok(handle) = GetClipboardData(format) else {

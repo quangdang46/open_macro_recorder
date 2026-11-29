@@ -6,12 +6,15 @@
 //!
 //! Load semantics under test (`settings_store.rs`):
 //! - missing/unreadable file -> `Settings::default()`;
-//! - parse error OR any field type error -> `Settings::default()` for the
-//!   WHOLE file (`serde_json::from_str(...).unwrap_or_default()`), so one
-//!   bad field discards every good one — `#[serde(default)]` only covers
-//!   absent keys, not wrong-typed ones;
-//! - unknown keys are ignored on load and dropped on save (the save path
-//!   serializes `Settings`, not the input document).
+//! - non-object or unparseable document -> `Settings::default()` for the
+//!   WHOLE file;
+//! - a wrong-typed FIELD falls back to THAT field's default while the
+//!   other fields still load (W4-M8 per-field tolerant parse — the C#
+//!   registry reads each value independently; one bad value must not
+//!   reset all 37 settings);
+//! - unknown keys are ignored on load; on save they are PRESERVED in the
+//!   document (W4-H1 per-key merge — C# `SetValue` never deletes sibling
+//!   registry values), while changed settings keys are overlaid.
 
 use std::fs;
 use std::path::PathBuf;
@@ -69,11 +72,12 @@ fn corrupt_json_yields_defaults() {
     }
 }
 
-/// 3) `"PlaybackSpeed": null` is a type error for `i32`, so the WHOLE
-/// document fails to deserialize and every field — including valid ones
-/// elsewhere in the same file — falls back to defaults. No panic.
+/// 3) `"PlaybackSpeed": null` is a type error for `i32`, so ONLY that
+/// field falls back to its default (W4-M8 per-field tolerant parse —
+/// the C# `GetValue` analogue reads each value independently). The
+/// valid fields elsewhere in the same file survive. No panic.
 #[test]
-fn null_playback_speed_nukes_whole_file_to_defaults() {
+fn null_playback_speed_falls_back_per_field() {
     let path = temp_file("null-speed");
     fs::write(
         &path,
@@ -81,16 +85,17 @@ fn null_playback_speed_nukes_whole_file_to_defaults() {
     )
     .unwrap();
     let s = load_settings_from(&path);
-    assert_eq!(s.playback_speed, 5);
-    assert_eq!(s.number_of_playbacks, 1);
-    assert!(!s.pause_on_mouse);
+    assert_eq!(s.playback_speed, Settings::default().playback_speed);
+    assert_eq!(s.number_of_playbacks, 42);
+    assert!(s.pause_on_mouse);
 }
 
-/// 4) Wrong types per field are STRICT: serde rejects the document and the
-/// load path returns pure defaults — nothing is salvaged per-field.
-/// Covers int<-string, bool<-string, bool<-int, int<-bool, and mod<-string.
+/// 4) Wrong types per field are tolerated PER FIELD (W4-M8): the bad
+/// field falls back to its default while the sentinel valid fields
+/// (`NumberOfPlaybacks:42`, `PlaybackSpeed:9`) still load. Covers
+/// int<-string, bool<-string, bool<-int, int<-bool, and mod<-string.
 #[test]
-fn wrong_field_types_nuke_whole_file_to_defaults() {
+fn wrong_field_types_fall_back_per_field() {
     for (name, key, value) in [
         ("int-from-string", "PlaybackSpeed", r#""fast""#),
         ("int-from-float", "NumberOfPlaybacks", "2.5"),
@@ -102,19 +107,47 @@ fn wrong_field_types_nuke_whole_file_to_defaults() {
         ("window-from-string", "WindowTop", r#""100""#),
     ] {
         let path = temp_file(name);
-        // A sentinel valid field proves the whole file is discarded, not
-        // just the bad field.
-        fs::write(
-            &path,
-            format!(r#"{{"NumberOfPlaybacks":42,"PlaybackSpeed":9,{key}:{value}}}"#),
-        )
-        .unwrap();
+        // Sentinel valid fields prove the good values survive; the bad
+        // key replaces its own sentinel slot so no duplicate keys are
+        // emitted (serde_json rejects/last-wins duplicates — either way
+        // the per-field probe sees only the bad value).
+        let sentinels = match key {
+            "PlaybackSpeed" => r#""NumberOfPlaybacks":42"#.to_string(),
+            "NumberOfPlaybacks" => r#""PlaybackSpeed":9"#.to_string(),
+            _ => r#""NumberOfPlaybacks":42,"PlaybackSpeed":9"#.to_string(),
+        };
+        fs::write(&path, format!(r#"{{{sentinels},"{key}":{value}}}"#)).unwrap();
         let s = load_settings_from(&path);
-        assert_eq!(
-            as_json(&s),
-            as_json(&Settings::default()),
-            "case {name}: {key}={value}"
-        );
+        // The sentinel fields survive UNLESS the bad key IS one of them.
+        if key != "PlaybackSpeed" {
+            assert_eq!(s.playback_speed, 9, "case {name}");
+        } else {
+            assert_eq!(s.playback_speed, Settings::default().playback_speed);
+        }
+        if key != "NumberOfPlaybacks" {
+            assert_eq!(s.number_of_playbacks, 42, "case {name}");
+        } else {
+            assert_eq!(
+                s.number_of_playbacks,
+                Settings::default().number_of_playbacks,
+                "case {name}"
+            );
+        }
+        // The bad field itself lands on its default.
+        let d = Settings::default();
+        match key {
+            "PlaybackSpeed" => assert_eq!(s.playback_speed, d.playback_speed, "case {name}"),
+            "NumberOfPlaybacks" => {
+                assert_eq!(s.number_of_playbacks, d.number_of_playbacks, "case {name}")
+            }
+            "PauseOnMouse" => assert!(!s.pause_on_mouse, "case {name}"),
+            "SpyMode" => assert!(!s.spy_mode, "case {name}"),
+            "HidePlayWnd" => assert!(!s.hide_play_wnd, "case {name}"),
+            "AbortPlayKeyMod" => assert_eq!(s.abort_play_key_mod, d.abort_play_key_mod, "case {name}"),
+            "RecordKeyMod" => assert_eq!(s.record_key_mod, d.record_key_mod, "case {name}"),
+            "WindowTop" => assert_eq!(s.window_top, d.window_top, "case {name}"),
+            _ => unreachable!("unlisted key {key}"),
+        }
     }
 }
 
@@ -130,10 +163,14 @@ fn absent_fields_merge_onto_defaults() {
     assert_eq!(s.pause_play_key, 0x50);
 }
 
-/// 5) Unknown keys are ignored on load and DROPPED on save: the store
-/// serializes `Settings`, not the original document.
+/// 5) Unknown keys are ignored on load and PRESERVED on save (W4-H1
+/// per-key merge): the C# registry keeps sibling values (`Email`/`Code`,
+/// `Hotkey{n}*`, `RecentFile{n}`) in the same key and per-value
+/// `SetValue` never deletes them — the JSON merge now matches by keeping
+/// any key this process didn't change. Changed settings keys are still
+/// overlaid from the in-memory `Settings`.
 #[test]
-fn unknown_keys_dropped_on_save() {
+fn unknown_keys_preserved_on_save() {
     let path = temp_file("unknown");
     fs::write(
         &path,
@@ -146,12 +183,26 @@ fn unknown_keys_dropped_on_save() {
 
     save_settings_to(&path, &s).unwrap();
     let text = fs::read_to_string(&path).unwrap();
-    assert!(!text.contains("FutureKey"), "{text}");
-    assert!(!text.contains("Another"), "{text}");
+    // Unchanged save -> foreign keys survive verbatim.
+    assert!(text.contains("FutureKey"), "{text}");
+    assert!(text.contains("Another"), "{text}");
     // And the surviving values round-trip.
     let reloaded = load_settings_from(&path);
     assert_eq!(reloaded.playback_speed, 9);
     assert_eq!(reloaded.number_of_playbacks, 42);
+}
+
+/// 5b) A CHANGED settings key is still overlaid while unknown keys stay.
+#[test]
+fn changed_key_overlaid_unknown_keys_kept() {
+    let path = temp_file("unknown-changed");
+    fs::write(&path, r#"{"PlaybackSpeed":9,"FutureKey":"keep"}"#).unwrap();
+    let mut s = load_settings_from(&path);
+    s.playback_speed = 3;
+    save_settings_to(&path, &s).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("FutureKey"), "{text}");
+    assert!(text.contains("\"PlaybackSpeed\":3"), "{text}");
 }
 
 /// 6) Spot-check the documented C# defaults: playback_speed=5,

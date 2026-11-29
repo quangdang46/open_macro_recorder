@@ -157,6 +157,8 @@ fn slint_key_char_vk(c: char) -> Option<i32> {
         '\u{0012}' => 18,                             // Alt -> Menu
         '\u{0013}' => 165,                            // AltGr -> RMenu
         '\u{0014}' => 20,                             // CapsLock
+        '\u{0017}' => 91,                             // Meta -> LWin
+        '\u{0018}' => 92,                             // MetaR -> RWin
         '\u{0020}' => 32,                             // Space
         '\u{f700}' => 38,                             // UpArrow
         '\u{f701}' => 40,                             // DownArrow
@@ -502,6 +504,8 @@ mod tests {
         assert_eq!(vk_for_text("\u{0009}"), 9); // Tab
         assert_eq!(vk_for_text("\u{000a}"), 13); // Return
         assert_eq!(vk_for_text("\u{001b}"), 27); // Escape
+        assert_eq!(vk_for_text("\u{0017}"), 91); // Meta -> LWin
+        assert_eq!(vk_for_text("\u{0018}"), 92); // MetaR -> RWin
         assert_eq!(vk_for_text("\u{007f}"), 46); // Delete
         assert_eq!(vk_for_text(" "), 32); // Space (was -1 before)
         assert_eq!(vk_for_text("\u{f700}"), 38); // UpArrow

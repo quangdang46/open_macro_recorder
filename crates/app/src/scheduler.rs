@@ -13,7 +13,16 @@
 //!
 //! - **macOS**: a launchd agent plist under `~/Library/LaunchAgents/`
 //!   (`StartCalendarInterval` for Daily/Weekly/Monthly/OneTime,
-//!   `StartInterval` seconds for Hourly), then `launchctl unload; load`.
+//!   `StartInterval` seconds for Hourly), then `launchctl unload; load`
+//!   — but ONLY when the on-disk plist actually changed: an identical
+//!   registration is left untouched so `unload;load` cannot restart the
+//!   `StartInterval` clock on every app start / scheduled firing
+//!   (W3-M8/F4). [`ScheduledMacros::apply_all`] additionally skips
+//!   entries whose plist is absent, so a user-deleted LaunchAgent is
+//!   not resurrected every launch — matching the reference original,
+//!   which never re-registers at startup (Task Scheduler owns
+//!   persistence) and the Windows side, where unelevated
+//!   `schtasks /create /f` silently fails (W3-M8/F3).
 //! - **Windows**: `schtasks /create /tn "<file> - Macro" /tr ... /f
 //!   /rl HIGHEST /it` — the xplat argument strings (lowercase `/sc`,
 //!   `/sd yyyy/MM/dd`) plus `/rl HIGHEST` and `/it`, matching the
@@ -57,7 +66,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 use openrecorder_engine as eng;
@@ -453,11 +462,43 @@ impl ScheduledMacros {
         Some(store)
     }
 
-    /// C# `ApplyAll()`.
+    /// C# `ApplyAll()` — the startup heal path (`load_and_apply_all`).
+    ///
+    /// The reference original has NO startup re-registration at all:
+    /// scheduled tasks live in Windows Task Scheduler and persist (or
+    /// stay deleted) without the app's involvement. The xplat port's
+    /// `ApplyAll` exists to heal drift (moved exe, edited entry), so we
+    /// keep it — but only for registrations that still exist. On macOS
+    /// a missing plist means the user deleted the LaunchAgent (or it
+    /// was never written); recreating it every launch would resurrect
+    /// deleted schedules, an asymmetry vs Windows where the same
+    /// unelevated `schtasks /create /f` fails silently (W3-M8/F3).
+    /// Explicit (re)scheduling via [`ScheduledMacros::register`] /
+    /// [`ScheduledMacros::apply`] is unaffected and still writes.
     pub fn apply_all(&self, env: &SchedulerEnv) {
         for m in &self.all {
+            if !self.os_registration_present(m, env) {
+                continue;
+            }
             self.apply(m, env);
         }
+    }
+
+    /// Whether the OS-side registration for `m` still exists — the
+    /// "was this schedule deleted?" probe for [`apply_all`]. macOS: the
+    /// LaunchAgent plist IS the registration, so its absence means
+    /// deleted/never-created. Windows has no cheap unelevated probe
+    /// (`schtasks /query` needs output capture the runner lacks), and
+    /// the re-`/create` there fails silently anyway — always `true`,
+    /// preserving the xplat heal attempt.
+    #[cfg(target_os = "macos")]
+    fn os_registration_present(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+        Self::plist_path(m, &env.launchd_dir).exists()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn os_registration_present(&self, _m: &ScheduledMacro, _env: &SchedulerEnv) -> bool {
+        true
     }
 
     /// C# `Apply(m)`: skip missing files, then dispatch per-OS.
@@ -527,6 +568,20 @@ impl ScheduledMacros {
         fs::create_dir_all(dir)?;
         let plist = launchd_plist(m, &env.exe, hh, mm);
         let path = Self::plist_path(m, dir);
+        // Skip the rewrite + `unload;load` when the on-disk plist is
+        // already identical: `load` restarts the `StartInterval` clock
+        // (and re-anchors `StartCalendarInterval` jobs), and `apply_all`
+        // runs on EVERY app start — including inside scheduled
+        // firings (`exe "file" /a /c` goes through `run_ui`) — so an
+        // unconditional reload reset the Hourly cadence each time
+        // (W3-M8/F4). The C# `TimeTrigger.Repetition` is anchored to
+        // `StartBoundary` and unaffected by app restarts.
+        if fs::read(&path)
+            .map(|existing| existing == plist.as_bytes())
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         fs::write(&path, plist)?;
         let p = sh_single_quote(&path.to_string_lossy());
         env.runner
@@ -621,19 +676,25 @@ fn first_run_date(m: &ScheduledMacro) -> NaiveDateTime {
     // covers the `T`-separated `±HH:MM`/`Z` forms; the suffix parser
     // below adds the compact `±HHMM`/`±HH`/`Z` and space-separated
     // variants .NET also accepts.
-    if let Ok(dt) = DateTime::parse_from_rfc3339(m.first_run.trim()) {
-        return dt.with_timezone(&Local).naive_local();
+    let parsed = DateTime::parse_from_rfc3339(m.first_run.trim())
+        .ok()
+        .map(|dt| dt.with_timezone(&Local).naive_local())
+        .or_else(|| parse_offset_datetime(&m.first_run))
+        .or_else(|| parse_naive_first_run(&m.first_run));
+    match parsed {
+        // .NET `DateTime` spans years 1..=9999; chrono's NaiveDateTime
+        // accepts a wider range (year 0, negatives, >9999), so a crafted
+        // `scheduled.json` could otherwise emit invalid native scheduler
+        // data (launchd `<integer>` year / schtasks `/sd yyyy/MM/dd`).
+        // Treat an out-of-range year like a `TryParse` failure.
+        Some(dt) if (1..=9999).contains(&dt.year()) => dt,
+        _ => {
+            // `DateTime.Now.AddMinutes(5)` truncated to seconds (chrono
+            // has no sub-second need here — the C# `ToString("o")`
+            // round-trips anyway).
+            Local::now().naive_local() + Duration::minutes(5)
+        }
     }
-    if let Some(dt) = parse_offset_datetime(&m.first_run) {
-        return dt;
-    }
-    if let Some(dt) = parse_naive_first_run(&m.first_run) {
-        return dt;
-    }
-    // `DateTime.Now.AddMinutes(5)` truncated to seconds (chrono has no
-    // sub-second need here — the C# `ToString("o")` round-trips anyway).
-    let now = Local::now().naive_local();
-    now + Duration::minutes(5)
 }
 
 /// Naive `FirstRun` forms — C# `DateTime.TryParse` also accepts
@@ -704,6 +765,68 @@ fn parse_offset_datetime(s: &str) -> Option<NaiveDateTime> {
     )
 }
 
+/// Effective OneTime fire datetime (date + wall-clock `hh:mm`).
+///
+/// The original sets `trigger.StartBoundary = dateTimePicker1.Value` on
+/// a `TimeTrigger`; Task Scheduler treats a StartBoundary in the past
+/// as "run as soon as possible after a scheduled start is missed", so
+/// the dialog's now()-defaulted picker still fires once even when the
+/// user clicks OK within the same minute. Neither backend reproduces
+/// that natively: launchd `StartCalendarInterval` with a past
+/// Year/Month/Day NEVER fires, and schtasks `/sc once` rejects a past
+/// `/sd`+`/st` pair. A missed start therefore rolls forward to the next
+/// whole minute — the closest faithful "run once soon" (always
+/// strictly in the future: `now + 1min` truncated to the minute still
+/// lands ahead of `now`).
+fn onetime_start(m: &ScheduledMacro, hh: i32, mm: i32) -> NaiveDateTime {
+    let first = first_run_date(m);
+    let dt = NaiveDate::from_ymd_opt(first.year(), first.month(), first.day())
+        .and_then(|d| {
+            d.and_hms_opt(
+                hh.clamp(0, 23) as u32,
+                mm.clamp(0, 59) as u32,
+                0,
+            )
+        })
+        .unwrap_or(first);
+    let now = Local::now().naive_local();
+    if dt > now {
+        return dt;
+    }
+    let rolled = now + Duration::minutes(1);
+    rolled
+        .date()
+        .and_hms_opt(rolled.hour() as u32, rolled.minute() as u32, 0)
+        .unwrap_or(rolled)
+}
+
+/// schtasks `/sd`+`/st` pair. OneTime uses [`onetime_start`] (the whole
+/// picked datetime is the boundary, so a past one rolls forward). For
+/// the recurring frequencies the wall-clock time stays `hh:mm` from
+/// `Time`; only the `/sd` date is clamped to today when `FirstRun` is
+/// already past — the recurrence itself is unaffected, and a past
+/// start date can't make the task never-fire.
+fn schtasks_start(m: &ScheduledMacro, hh: i32, mm: i32) -> (String, String) {
+    if m.frequency == Frequency::OneTime {
+        let s = onetime_start(m, hh, mm);
+        return (
+            format!("{:04}/{:02}/{:02}", s.year(), s.month(), s.day()),
+            format!("{:02}:{:02}", s.hour(), s.minute()),
+        );
+    }
+    let first = first_run_date(m);
+    let today = Local::now().naive_local().date();
+    let date = if first.date() < today {
+        today
+    } else {
+        first.date()
+    };
+    (
+        format!("{:04}/{:02}/{:02}", date.year(), date.month(), date.day()),
+        format!("{hh:02}:{mm:02}"),
+    )
+}
+
 /// C# `DayName(d)` — 0 (and anything unexpected) -> Sunday.
 pub fn day_name(d: i32) -> &'static str {
     match d {
@@ -735,7 +858,6 @@ pub fn describe(m: &ScheduledMacro) -> String {
 /// C# `ScheduleKeys(m, hh, mm)` — the `<key>StartCalendarInterval</key>`
 /// dict or `<key>StartInterval</key>` integer, verbatim whitespace.
 fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
-    let first = first_run_date(m);
     // C# `Cal(params string[] kv)` — alternating key/value pairs.
     let cal = |pairs: &[(&str, String)]| {
         let mut s = String::from("          <key>StartCalendarInterval</key><dict>\n");
@@ -761,13 +883,18 @@ fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
             ("Hour", hh.to_string()),
             ("Minute", mm.to_string()),
         ]),
-        Frequency::OneTime => cal(&[
-            ("Year", first.year().to_string()),
-            ("Month", first.month().to_string()),
-            ("Day", first.day().to_string()),
-            ("Hour", hh.to_string()),
-            ("Minute", mm.to_string()),
-        ]),
+        // A past StartBoundary rolls forward via `onetime_start` — see
+        // its doc for the original TimeTrigger "run ASAP once" semantics.
+        Frequency::OneTime => {
+            let start = onetime_start(m, hh, mm);
+            cal(&[
+                ("Year", start.year().to_string()),
+                ("Month", start.month().to_string()),
+                ("Day", start.day().to_string()),
+                ("Hour", start.hour().to_string()),
+                ("Minute", start.minute().to_string()),
+            ])
+        }
         Frequency::Hourly => format!(
             "          <key>StartInterval</key><integer>{}</integer>",
             // Hand-edited scheduled.json can carry negative intervals;
@@ -822,17 +949,19 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
     // The `/tr` VALUE keeps the inner quotes verbatim — C# `tr` is
     // `"exe" "file" /a /c` and schtasks re-parses it as the action line.
     let tr = format!("\"{exe}\" \"{}\" /a /c", m.file);
-    let first = first_run_date(m);
-    let sd = format!(
-        "{:04}/{:02}/{:02}",
-        first.year(),
-        first.month(),
-        first.day()
-    );
-    let st = format!("{hh:02}:{mm:02}");
-    // Hand-edited scheduled.json can carry negative intervals — clamp
-    // at 0 so `/mo` and the hourly-vs-minute arm choice stay sane
-    // (same clamp as the launchd StartInterval in `schedule_keys`).
+    // `/sd`+`/st`: OneTime rolls a missed StartBoundary forward like the
+    // original TimeTrigger's run-ASAP-once; recurring frequencies keep
+    // `hh:mm` and only clamp a past `/sd` date to today.
+    let (sd, st) = schtasks_start(m, hh, mm);
+    // Hand-edited scheduled.json can carry out-of-range intervals —
+    // clamp at 0 so `/mo` and the hourly-vs-minute arm choice stay sane
+    // (same clamp as the launchd StartInterval in `schedule_keys`);
+    // the `/mo` emissions below additionally clamp to the schtasks
+    // domains (hourly 1..=23, minute 1..=1439). The xplat reference
+    // passes raw values through, but wave-41 established the
+    // crafted-input-clamp policy for this file's OS-task outputs, so
+    // the upper bounds clamp the same way. The operands stay unclamped
+    // here so the minute-arm total still sees the real hours value.
     let interval_hours = m.interval_hours.max(0);
     let interval_minutes = m.interval_minutes.max(0);
     let mut args = vec![
@@ -884,7 +1013,8 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
             "/sc".into(),
             "hourly".into(),
             "/mo".into(),
-            interval_hours.to_string(),
+            // schtasks `/mo` for /sc hourly is 1..=23.
+            interval_hours.min(23).to_string(),
             "/st".into(),
             st,
             "/sd".into(),
@@ -896,11 +1026,12 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
             "/mo".into(),
             // Same release-wrap semantics as the launchd StartInterval
             // above (unchecked C# int math; internal notes AC26) — on the
-            // already-clamped non-negative operands.
-            interval_hours
-                .wrapping_mul(60)
-                .wrapping_add(interval_minutes)
-                .max(1)
+            // already-clamped non-negative operands — then clamped into
+            // the schtasks `/mo` minute domain 1..=1439. i64 math keeps
+            // a huge crafted hours value from wrapping negative before
+            // the clamp.
+            (i64::from(interval_hours) * 60 + i64::from(interval_minutes))
+                .clamp(1, 1439)
                 .to_string(),
             "/st".into(),
             st,
@@ -916,6 +1047,11 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
             sd,
         ]),
     }
+    // The original WinForms `ScheduleForm` also sets
+    // `RegistrationInfo.Description = "Launch macro - <file>"` —
+    // schtasks `/create` has NO description option (`/d` is the day(s)
+    // parameter, already used by Weekly/Monthly), so that field stays
+    // lost exactly like the xplat reference (docs/internal notes.md I22e).
     // `/it` = InteractiveToken (run only while the user is logged on),
     // the schtasks spelling of the original's
     // `taskDefinition.Principal.LogonType = TaskLogonType.InteractiveToken`.
@@ -1021,7 +1157,10 @@ mod tests {
             day_of_month: 15,
             interval_hours: 2,
             interval_minutes: 30,
-            first_run: "2025-06-10T09:15:00".into(),
+            // Far-future FirstRun: a past boundary now rolls forward
+            // (original TimeTrigger run-ASAP-once semantics), so the
+            // deterministic fixture date must stay in the future.
+            first_run: "2099-06-10T09:15:00".into(),
         }
     }
 
@@ -1305,8 +1444,8 @@ mod tests {
     #[test]
     fn plist_onetime_includes_full_date() {
         let plist = launchd_plist(&entry(Frequency::OneTime), "exe", 9, 5);
-        // FirstRun "2025-06-10T09:15:00" -> Year/Month/Day keys.
-        assert!(plist.contains("<key>Year</key><integer>2025</integer>"));
+        // FirstRun "2099-06-10T09:15:00" -> Year/Month/Day keys.
+        assert!(plist.contains("<key>Year</key><integer>2099</integer>"));
         assert!(plist.contains("<key>Month</key><integer>6</integer>"));
         assert!(plist.contains("<key>Day</key><integer>10</integer>"));
         assert!(plist.contains("<key>Hour</key><integer>9</integer>"));
@@ -1343,6 +1482,103 @@ mod tests {
         assert!((2024..=2100).contains(&year));
     }
 
+    /// Parse the OneTime `StartCalendarInterval` Y/M/D/H/M integers out
+    /// of a plist into a `NaiveDateTime`.
+    fn plist_onetime_datetime(plist: &str) -> NaiveDateTime {
+        let get = |key: &str| -> i32 {
+            plist
+                .split(&format!("<key>{key}</key><integer>"))
+                .nth(1)
+                .and_then(|s| s.split("</integer>").next())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| panic!("missing {key} in {plist}"))
+        };
+        NaiveDate::from_ymd_opt(get("Year"), get("Month") as u32, get("Day") as u32)
+            .unwrap()
+            .and_hms_opt(get("Hour") as u32, get("Minute") as u32, 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn onetime_past_start_rolls_forward_to_fire_once() {
+        // Original TimeTrigger semantics: a StartBoundary in the past
+        // runs ASAP once. launchd can't express that, so the calendar
+        // interval rolls to the next minute — a near-future datetime.
+        let mut m = entry(Frequency::OneTime);
+        m.first_run = "2020-01-01T00:00:00".into(); // long past
+        let plist = launchd_plist(&m, "exe", 9, 5);
+        let start = plist_onetime_datetime(&plist);
+        let now = Local::now().naive_local();
+        assert!(start > now, "rolled start {start} not in future (now {now})");
+        assert!(
+            start <= now + Duration::minutes(2),
+            "rolled start {start} too far ahead (now {now})"
+        );
+    }
+
+    #[test]
+    fn onetime_future_start_is_not_rolled() {
+        // entry() first_run is 2099 — far future, must pass through.
+        let plist = launchd_plist(&entry(Frequency::OneTime), "exe", 9, 5);
+        let start = plist_onetime_datetime(&plist);
+        assert_eq!(start.to_string(), "2099-06-10 09:05:00");
+    }
+
+    #[test]
+    fn schtasks_onetime_past_start_rolls_forward() {
+        let mut m = entry(Frequency::OneTime);
+        m.first_run = "2020-01-01T00:00:00".into();
+        let args = schtasks_create_argv(&m, "exe", 14, 30);
+        let sd = args.iter().position(|a| a == "/sd").unwrap();
+        let st = args.iter().position(|a| a == "/st").unwrap();
+        let sd_parts: Vec<i32> = args[sd + 1]
+            .split('/')
+            .map(|p| p.parse().unwrap())
+            .collect();
+        let st_parts: Vec<u32> = args[st + 1]
+            .split(':')
+            .map(|p| p.parse().unwrap())
+            .collect();
+        let start = NaiveDate::from_ymd_opt(sd_parts[0], sd_parts[1] as u32, sd_parts[2] as u32)
+            .unwrap()
+            .and_hms_opt(st_parts[0], st_parts[1], 0)
+            .unwrap();
+        let now = Local::now().naive_local();
+        assert!(start > now, "schtasks /sd//st {start} not in future (now {now})");
+        assert!(
+            start <= now + Duration::minutes(2),
+            "schtasks start {start} too far ahead (now {now})"
+        );
+    }
+
+    #[test]
+    fn schtasks_recurring_past_first_run_clamps_sd_but_keeps_time() {
+        // Recurring frequencies keep the wall-clock `hh:mm` from `Time`;
+        // only a past `/sd` date clamps to today so the task can't
+        // never-fire.
+        let today = Local::now().naive_local().date();
+        let expected_sd = format!(
+            "{:04}/{:02}/{:02}",
+            today.year(),
+            today.month(),
+            today.day()
+        );
+        for freq in [
+            Frequency::Daily,
+            Frequency::Weekly,
+            Frequency::Monthly,
+            Frequency::Hourly,
+        ] {
+            let mut m = entry(freq);
+            m.first_run = "2020-06-01T09:00:00".into();
+            let args = schtasks_create_argv(&m, "exe", 14, 30);
+            let sd = args.iter().position(|a| a == "/sd").unwrap();
+            let st = args.iter().position(|a| a == "/st").unwrap();
+            assert_eq!(args[sd + 1], expected_sd, "{freq:?}: {args:?}");
+            assert_eq!(args[st + 1], "14:30", "{freq:?}: {args:?}");
+        }
+    }
+
     // ---------- schtasks args (xplat dialect) ----------
 
     #[test]
@@ -1351,20 +1587,20 @@ mod tests {
         assert_eq!(
             schtasks_create_args(&m, "/opt/openrecorder", 14, 30),
             "/create /tn \"test.mcr - Macro\" /tr \"\"/opt/openrecorder\" \"/tmp/macros/test.mcr\" /a /c\" \
-             /sc daily /st 14:30 /sd 2025/06/10 /f /rl HIGHEST /it"
+             /sc daily /st 14:30 /sd 2099/06/10 /f /rl HIGHEST /it"
         );
 
         let m = entry(Frequency::Weekly); // Wednesday -> WED
         assert!(schtasks_create_args(&m, "exe", 14, 30)
-            .contains("/sc weekly /d WED /st 14:30 /sd 2025/06/10 /f"));
+            .contains("/sc weekly /d WED /st 14:30 /sd 2099/06/10 /f"));
 
         let m = entry(Frequency::Monthly);
         assert!(schtasks_create_args(&m, "exe", 14, 30)
-            .contains("/sc monthly /d 15 /st 14:30 /sd 2025/06/10 /f"));
+            .contains("/sc monthly /d 15 /st 14:30 /sd 2099/06/10 /f"));
 
         let m = entry(Frequency::OneTime);
         assert!(schtasks_create_args(&m, "exe", 14, 30)
-            .contains("/sc once /st 14:30 /sd 2025/06/10 /f"));
+            .contains("/sc once /st 14:30 /sd 2099/06/10 /f"));
 
         // Hourly with only hours -> /sc hourly /mo <h> + /st//sd
         // (the original's StartBoundary applies to Hourly too).
@@ -1373,7 +1609,7 @@ mod tests {
         m.interval_minutes = 0;
         let args = schtasks_create_args(&m, "exe", 14, 30);
         assert!(
-            args.contains("/sc hourly /mo 3 /st 14:30 /sd 2025/06/10 /f"),
+            args.contains("/sc hourly /mo 3 /st 14:30 /sd 2099/06/10 /f"),
             "{args}"
         );
 
@@ -1381,7 +1617,7 @@ mod tests {
         let m = entry(Frequency::Hourly); // 2h30m -> 150
         let args = schtasks_create_args(&m, "exe", 14, 30);
         assert!(
-            args.contains("/sc minute /mo 150 /st 14:30 /sd 2025/06/10 /f"),
+            args.contains("/sc minute /mo 150 /st 14:30 /sd 2099/06/10 /f"),
             "{args}"
         );
 
@@ -1391,7 +1627,7 @@ mod tests {
         m.interval_minutes = 0;
         let args = schtasks_create_args(&m, "exe", 14, 30);
         assert!(
-            args.contains("/sc minute /mo 1 /st 14:30 /sd 2025/06/10 /f"),
+            args.contains("/sc minute /mo 1 /st 14:30 /sd 2099/06/10 /f"),
             "{args}"
         );
 
@@ -1479,6 +1715,57 @@ mod tests {
         }
         // launchctl must NOT run when the plist write failed.
         assert!(rec.calls().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// W3-M8: startup `apply_all` must not resurrect a deleted
+    /// LaunchAgent, and an unchanged plist must not be `unload;load`ed
+    /// (that restarts the `StartInterval` clock on every app start and
+    /// every scheduled firing).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_all_no_resurrect_and_no_clock_reset() {
+        let dir = tmpdir("apply_all_heal");
+        let launchd = dir.join("LaunchAgents");
+        let mcr = dir.join("test.mcr");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), launchd.clone());
+        let mut m = entry(Frequency::Hourly); // StartInterval — clock matters
+        m.file = mcr.to_string_lossy().into_owned();
+        let plist_path = launchd.join("test.mcr - Macro.plist");
+
+        let mut store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        store.all.push(m.clone());
+
+        // Never registered (or user-deleted): startup apply_all must NOT
+        // recreate the agent — the original never re-registers at
+        // startup, and unelevated Windows re-/create fails silently.
+        store.apply_all(&env);
+        assert!(!plist_path.exists());
+        assert!(rec.calls().is_empty());
+
+        // Explicit apply (register path) still creates it.
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+        assert!(plist_path.exists());
+        assert_eq!(rec.calls().len(), 1);
+
+        // Identical re-apply (next app start / next firing): plist
+        // unchanged -> no rewrite, no unload;load -> interval clock
+        // keeps running.
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+        assert_eq!(rec.calls().len(), 1);
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 1);
+
+        // A changed schedule still rewrites + reloads (heal path).
+        let mut changed = m.clone();
+        changed.interval_minutes = 45; // 2h45m != 2h30m -> new plist
+        assert_eq!(store.apply(&changed, &env), ApplyOutcome::Applied);
+        assert_eq!(rec.calls().len(), 2);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1603,5 +1890,56 @@ mod tests {
         assert_eq!(args[mo + 1], "2", "{args:?}");
         let sc = args.iter().position(|a| a == "/sc").unwrap();
         assert_eq!(args[sc + 1], "hourly", "{args:?}");
+    }
+
+    #[test]
+    fn crafted_first_run_outside_dotnet_year_range_falls_back() {
+        // chrono accepts years outside .NET DateTime's 1..=9999; a
+        // crafted `scheduled.json` must fall back to now+5min like a
+        // `TryParse` failure instead of emitting invalid scheduler data.
+        let entries: Vec<ScheduledMacro> = serde_json::from_str(
+            r#"[
+                {"File":"/tmp/y0.mcr","Frequency":"OneTime","FirstRun":"0000-01-01T00:00:00"},
+                {"File":"/tmp/y10000.mcr","Frequency":"OneTime","FirstRun":"10000-01-01T00:00:00"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 2);
+        for m in &entries {
+            let year = first_run_date(m).year();
+            assert!((2024..=2100).contains(&year), "year {year} — fallback missed");
+        }
+    }
+
+    #[test]
+    fn crafted_interval_overflow_clamps_schtasks_mo_upper_bounds() {
+        // schtasks `/mo` domains: hourly 1..=23, minute 1..=1439. The
+        // xplat reference passes raw values; the crafted-input-clamp policy
+        // caps them like the lower-bound clamps.
+        let mut m = entry(Frequency::Hourly);
+        m.interval_hours = 24;
+        m.interval_minutes = 0;
+        let args = schtasks_create_argv(&m, "exe", 14, 30);
+        let mo = args.iter().position(|a| a == "/mo").unwrap();
+        assert_eq!(args[mo + 1], "23", "{args:?}");
+        let sc = args.iter().position(|a| a == "/sc").unwrap();
+        assert_eq!(args[sc + 1], "hourly", "{args:?}");
+
+        // 1440 minutes = the minute-arm ceiling -> clamps to 1439.
+        m.interval_hours = 0;
+        m.interval_minutes = 1440;
+        let args = schtasks_create_argv(&m, "exe", 14, 30);
+        let mo = args.iter().position(|a| a == "/mo").unwrap();
+        assert_eq!(args[mo + 1], "1439", "{args:?}");
+        let sc = args.iter().position(|a| a == "/sc").unwrap();
+        assert_eq!(args[sc + 1], "minute", "{args:?}");
+
+        // Mixed overflow: the total (not the clamped hours operand)
+        // drives the minute-arm /mo — 100h30m -> 1439, not 1410.
+        m.interval_hours = 100;
+        m.interval_minutes = 30;
+        let args = schtasks_create_argv(&m, "exe", 14, 30);
+        let mo = args.iter().position(|a| a == "/mo").unwrap();
+        assert_eq!(args[mo + 1], "1439", "{args:?}");
     }
 }

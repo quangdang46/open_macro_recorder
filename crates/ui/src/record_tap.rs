@@ -190,9 +190,12 @@ pub(crate) fn start_input_tap(
     Ok(InputTapHandle { hook: Some(hook) })
 }
 
-/// No platform input backend on this OS — recording still "works" for
-/// manually fed events (`RecorderApp::record_*`), it just captures nothing.
+/// No platform input backend on this OS (Linux/BSD/…) — recording must
+/// NOT silently succeed: `begin_recording` treats `Err` like the C#
+/// `SystemHook.InstallHooks` `SetWindowsHookEx` failure (roll back the
+/// session and surface the reason) instead of showing the record strip
+/// over a recorder that can never capture an event (audit W4-M5).
 #[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn start_input_tap(_inner: Weak<Inner>) -> Result<InputTapHandle, String> {
-    Ok(InputTapHandle)
+    Err("input recording is not supported on this platform".to_string())
 }

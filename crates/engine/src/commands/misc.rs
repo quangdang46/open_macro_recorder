@@ -14,8 +14,8 @@ use crate::command::{escape_text, CommandContext, CommandKind, MacroCommand, Sha
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
 use crate::screen_match::{
-    capture_with_cursor_park, decode_to_rgb24, find_pixel, get_bitmap_as_base64,
-    image_search_region, search_bitmap, set_cursor_to_match,
+    capture_with_cursor_park, clamp_image_search_region, decode_to_rgb24, find_pixel,
+    get_bitmap_as_base64, image_search_region_raw, search_bitmap, set_cursor_to_match,
 };
 
 /// Window-title escape used by CLOSE/SWITCH/MOVE WINDOW — only `" : "` is
@@ -44,6 +44,20 @@ impl MacroCommand for MessageBoxCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         // C# `TopMostMessageBox` is modal on the playback thread —
         // playback halts until the user clicks OK.
+        //
+        // Fidelity gap (wave-2 W2-L3): the C# call is
+        // `MessageBox.Show(text, "Message", MessageBoxButtons.OK,
+        // MessageBoxIcon.Information, DefaultButton0,
+        // MessageBoxOptions.DefaultDesktopOnly)` — caption "Message",
+        // Information icon, desktop-only topmost. The port's blocking
+        // surface `PlaybackHost::show_message_blocking` carries only the
+        // text (no caption/icon/options parameter), and the UI's
+        // `ShowMessageModal` request likewise has no title field, so the
+        // caption and icon cannot be restored without extending the
+        // `PlaybackHost` trait and the UI request enum — both outside the
+        // engine command files. The non-blocking `show_message_captioned`
+        // exists but would break the modal-blocking contract, which is
+        // the load-bearing part of this command.
         ctx.playback.show_message_blocking(&self.message_text);
         None
     }
@@ -461,8 +475,9 @@ impl MacroCommand for SwitchToWindowCommand {
 
 /// `MoveWindowCommand`.
 ///
-/// StateCode quirk preserved verbatim: the file stores 0=Normal 1=Min
-/// 2=Max, but the C# `State`/`StateCode` property pair swaps 1<->2, so the
+/// StateCode quirk preserved verbatim: the file stores 0=Normal
+/// 1=Maximized 2=Minimized (`StateCode` getter/setter swap the file
+/// codes 1<->2 into `FormWindowState` 1=Minimized/2=Maximized), so the
 /// value passed to `set_window_rect_by_title` is the *swapped* one
 /// (file 1 -> state 2, file 2 -> state 1). `to_line` writes the file code
 /// back via `state_code()`, so the swap round-trips losslessly.
@@ -675,14 +690,23 @@ impl MacroCommand for FindImageCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         let bytes = self.image_bytes.as_deref()?;
         // Region per `FindImageCommand.ProcessCommand`: foreground-window
-        // rect or explicit region/full screen, clamped to the screen —
-        // `image_search_region` returns None like the C# `return null`.
-        let region =
-            image_search_region(self.foreground_window_only, self.search_region, ctx.host)?;
+        // rect or explicit region/full screen. The UNCLAMPED rect is what
+        // C# hands to `GetScreenshotFromRect` — the cursor-park check, the
+        // possible 200 ms pause and the capture attempt run even when the
+        // screen-clamped region is empty/off-screen; only the bitmap
+        // search is skipped then (the original's `CopyFromScreen` of an
+        // off-screen rect yields nothing searchable). `image_search_region_raw`'s
+        // `None` is the real C# early-out (no foreground window).
+        let raw =
+            image_search_region_raw(self.foreground_window_only, self.search_region, ctx.host)?;
+        let region = clamp_image_search_region(raw, ctx.host);
         // C# captures via `CaptureWithCursorPark` BEFORE checking the
         // decoded payload — an undecodable image still parks the cursor,
         // waits 200 ms and captures, then no-ops.
-        let cap = capture_with_cursor_park(region, ctx.host)?;
+        let cap = capture_with_cursor_park(region.unwrap_or(raw), ctx.host)?;
+        let Some(region) = region else {
+            return None;
+        };
         let small = decode_to_rgb24(bytes)?;
         if let Some(found) = search_bitmap(&small, &cap, self.similarity, Some(&*ctx.playback)) {
             set_cursor_to_match(found, region, ctx.host);

@@ -47,6 +47,12 @@ use slint::{ComponentHandle, Model as _};
 /// autoplay->autoclose exit prompt enough without busy-polling.
 const SHELL_TICK: Duration = Duration::from_millis(50);
 
+/// Designer `ClientSize` 1476x1172 (`MainForm.cs:3757`) rendered in Slint
+/// logical px — the ~0.667x autoscaled figure, same as the
+/// never-realised-window fallback in the shell tick. This is the C#
+/// `RestoreBounds` a `StartMaximized` window un-maximizes to (W3-M7).
+const DESIGNER_WINDOW_LOGICAL: (f32, f32) = (984.0, 781.0);
+
 /// Gather the `menu_nav` inputs from the live window: current nav state,
 /// drop-level rows for all seven titles, and mid/leaf rows for the open
 /// sub1/sub2 popups. Shared by `menu-nav-key` and `menu-nav-char`.
@@ -1459,6 +1465,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let menu_type_buf = Rc::clone(&menu_type_buf);
         let context_type_buf = Rc::clone(&context_type_buf);
         let popup_type_buf = Rc::clone(&popup_type_buf);
+        // Startup-maximize seeds the un-maximize restore rect (W3-M7) —
+        // see the `start_maximized` branch in the geometry block below.
+        let saved_caption_rect = Rc::clone(&saved_caption_rect);
         // `_bAutoPlayAlreadyLaunched` is one-shot: `frmPlay_PlaybackFinished`
         // resets it, so only the FIRST finished playback can autoclose.
         let autoplay_pending = Cell::new(autoplay_launched);
@@ -1612,6 +1621,30 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                     if handle.window_handle().is_ok() {
                         apply_startup_geometry(win.window(), &startup_settings, screen_w, screen_h);
                         if startup_settings.start_maximized {
+                            // C# `WindowState = Maximized` in
+                            // `MainForm_Load` (`MainForm.cs:879-881`)
+                            // leaves WinForms `RestoreBounds` = the
+                            // designer-normal rect — `ClientSize
+                            // 1476x1172` (`MainForm.cs:3757`), i.e.
+                            // `DESIGNER_WINDOW_LOGICAL` here — NOT the
+                            // stored Top/Left/W/H (untouched while
+                            // maximized, `MainForm.cs:1065-1072`).
+                            // Size the window to that rect and seed
+                            // `saved_caption_rect` BEFORE maximizing so
+                            // the caption un-maximize path restores it
+                            // instead of falling back to winit's
+                            // min-clamped `standardFrame` (W3-M7). The
+                            // position stays whatever the OS assigned at
+                            // realize time — C#'s `WindowsDefaultLocation`
+                            // is equally OS-chosen.
+                            let sf = win.window().scale_factor();
+                            let pos = win.window().position();
+                            let size = slint::PhysicalSize::new(
+                                (DESIGNER_WINDOW_LOGICAL.0 * sf) as u32,
+                                (DESIGNER_WINDOW_LOGICAL.1 * sf) as u32,
+                            );
+                            win.window().set_size(slint::WindowSize::Physical(size));
+                            *saved_caption_rect.borrow_mut() = Some((pos, size));
                             win.window().set_maximized(true);
                             win.set_window_maximized(true);
                         }
@@ -1622,7 +1655,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         // still usable.
                         win.window()
                             .set_size(slint::WindowSize::Logical(slint::LogicalSize::new(
-                                984.0, 781.0,
+                                DESIGNER_WINDOW_LOGICAL.0, DESIGNER_WINDOW_LOGICAL.1,
                             )));
                         geometry_applied = true;
                     }
@@ -2294,11 +2327,16 @@ fn apply_startup_geometry(
 /// anything else clamps to 0. `bounds` is `Screen.Bounds` (default
 /// centre), `working` is `Screen.WorkingArea` (clamp) — the C# uses
 /// different rectangles for each (`Settings.cs:121,138,673-674`).
+/// NOTE: `-1` here means ONLY "never stored" — `settings_store` rewrites
+/// an explicitly stored `-1` to `0` at load (audit F1), matching the
+/// C# getter which clamps any stored `<0` to 0.
 fn csharp_window_origin(stored: i32, bounds: i32, working: i32, default_size: i32) -> i32 {
     // JSON `-1` is the unset sentinel standing in for the registry
-    // `GetValue` default `(bounds - default_size) / 2`. Every other
-    // stored value — including negatives other than -1 — goes through
-    // the C# getter verbatim: in-range wins, else 0 (`Settings.cs:117-149`).
+    // `GetValue` default `(bounds - default_size) / 2` — reachable only
+    // when the key was never written (a stored `-1` was normalized to
+    // `0` on load). Every other stored value — including negatives —
+    // goes through the C# getter verbatim: in-range wins, else 0
+    // (`Settings.cs:117-149`).
     let raw = if stored == -1 {
         (bounds - default_size) / 2
     } else {

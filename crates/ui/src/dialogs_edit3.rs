@@ -46,6 +46,10 @@
 //! - F2 / ColorPickerForm sampling uses `get_pixel_rgb` only (the C#
 //!   `WinApi.GetPixelUintColor` path — no 1x1-capture fallback that
 //!   `screen_match::get_pixel_color` adds for playback).
+//! - ImageOverlayForm drag coords are GLOBAL-cursor polled
+//!   (`Host::get_cursor_pos` + `overlay_drag_poll`) to match the C#
+//!   `Cursor.Position` reads — see `overlay_cursor_logical` and
+//!   docs/internal notes.md BD59 for the residual off-window `up` gap.
 
 use std::cell::{Cell, RefCell};
 use std::io::Cursor;
@@ -278,16 +282,21 @@ fn overlay_screen_logical(px: i32, _scale_factor: f32) -> f32 {
 
 /// Slint logical drag coords -> engine screen px. Windows engine
 /// coordinates are physical px, so logical units must be scaled back
-/// up; macOS engine coordinates are points == logical units.
+/// up; macOS engine coordinates are points == logical units. C#
+/// `Cursor.Position`/`MousePosition` are INTEGER screen px, so each
+/// endpoint rounds to the nearest whole px — `as i32` truncation drops
+/// a px at fractional DPI (125/150/175%).
 #[cfg(windows)]
 fn overlay_logical_to_engine(v: f32, scale_factor: f32) -> i32 {
-    (v * scale_factor) as i32
+    (v * scale_factor).round() as i32
 }
 
-/// See the Windows variant.
+/// See the Windows variant — non-Windows logical units already ARE the
+/// engine's integer coordinate space, so round (not truncate) to match
+/// the C# integer cursor positions.
 #[cfg(not(windows))]
 fn overlay_logical_to_engine(v: f32, _scale_factor: f32) -> i32 {
-    v as i32
+    v.round() as i32
 }
 
 /// `region-selected(x, y, w, h)` floats (window px == screen px, overlay
@@ -1530,9 +1539,29 @@ fn open_color_picker(
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
-                if let Some(pick) = color_picker_confirm(&f, &*host) {
-                    on_pick(pick);
-                }
+                // Sample + latch while the picker is still up. EVERY
+                // exit restores the hidden parents BEFORE `on_pick`
+                // runs the caller's write-back — a panic there must
+                // not latch `dialog_main_hidden`/`transport_live`
+                // (same order as `on_closed` below). The sample itself
+                // is guarded too: a fault still restores + hides
+                // before re-raising so `guard_dialog_action` reports.
+                let pick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    color_picker_confirm(&f, &*host)
+                }));
+                let pick = match pick {
+                    Ok(p) => p,
+                    Err(payload) => {
+                        if let Some(set) = &set_main_hidden {
+                            set(false);
+                        }
+                        if let Some(set) = &set_dialog_hidden {
+                            set(false);
+                        }
+                        let _ = f.hide();
+                        std::panic::resume_unwind(payload);
+                    }
+                };
                 if let Some(set) = &set_main_hidden {
                     set(false);
                 }
@@ -1540,6 +1569,9 @@ fn open_color_picker(
                     set(false);
                 }
                 let _ = f.hide();
+                if let Some(pick) = pick {
+                    on_pick(pick);
+                }
             })
         });
     }
@@ -1651,12 +1683,23 @@ fn finish_overlay_selection(
 ) {
     slint::Timer::single_shot(OVERLAY_SETTLE, move || {
         crate::dialog_shell::guard_dialog_action(|| {
-            on_region(rect);
+            // `on_region` runs the capture while the parents are still
+            // hidden — that IS the C# order (`ShowDialog` returns, the
+            // screenshot runs, THEN `parent.Show()`), so it can't be
+            // reordered. Guard it instead: a panic must still restore
+            // the hidden flags or `dialog_main_hidden` latches with
+            // the main window + transport stuck.
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                on_region(rect);
+            }));
             if let Some(set) = &set_main_hidden {
                 set(false);
             }
             if let Some(set) = &set_dialog_hidden {
                 set(false);
+            }
+            if let Err(payload) = ran {
+                std::panic::resume_unwind(payload);
             }
         })
     });
@@ -1690,6 +1733,95 @@ fn overlay_pin_to_origin_retry(weak: slint::Weak<ImageOverlayForm>, attempt: u8)
                 f.window().set_position(slint::PhysicalPosition::new(0, 0));
                 overlay_pin_to_origin_retry(weak, attempt + 1);
             }
+        })
+    });
+}
+
+/// Global-cursor polling cadence for the overlay drag — approximates
+/// the C# `MouseMove` event stream (which fires per cursor move, far
+/// faster than this) closely enough that the rubber-band tracks the
+/// pointer smoothly while it is over the overlay.
+const OVERLAY_DRAG_POLL: Duration = Duration::from_millis(10);
+
+/// Global cursor position (engine units: physical px on Windows,
+/// points on macOS) -> overlay window-logical coords, or `None` when
+/// the host can't report the cursor (headless/mock — the Slint
+/// `mouse-x/y` values already written stay in effect). The window is
+/// pinned to the primary-display origin, but `Window::position()` is
+/// still subtracted so a failed pin can't skew the mapping.
+fn overlay_cursor_logical(
+    host: &dyn PlatformHost,
+    form: &ImageOverlayForm,
+) -> Option<(f32, f32)> {
+    let (cx, cy) = host.get_cursor_pos()?;
+    let pos = form.window().position();
+    let sf = form.window().scale_factor().max(f32::EPSILON);
+    #[cfg(windows)]
+    {
+        // Engine px and `PhysicalPosition` are both physical px.
+        Some(((cx as f32 - pos.x as f32) / sf, (cy as f32 - pos.y as f32) / sf))
+    }
+    #[cfg(not(windows))]
+    {
+        // Engine coords are points; the physical window origin must be
+        // converted back to points before subtracting.
+        Some((cx as f32 - pos.x as f32 / sf, cy as f32 - pos.y as f32 / sf))
+    }
+}
+
+/// C# `MouseDown`: `_clickPoint = Control.MousePosition` — the drag
+/// anchor is the GLOBAL cursor pos, not the window-relative event
+/// coords. Returns false when the cursor is unavailable (caller keeps
+/// the Slint fallback).
+fn overlay_apply_drag_anchor(form: &ImageOverlayForm, host: &dyn PlatformHost) -> bool {
+    match overlay_cursor_logical(host, form) {
+        Some((lx, ly)) => {
+            form.set_drag_start_x(lx);
+            form.set_drag_start_y(ly);
+            form.set_drag_cur_x(lx);
+            form.set_drag_cur_y(ly);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Deferred drag-corner poll — the port of C# `MouseMove`'s
+/// `Cursor.Position` reads. WinForms keeps delivering move/up to the
+/// form after the press (implicit mouse capture) and `Cursor.Position`
+/// is GLOBAL, so the selection can extend past the maximized primary
+/// overlay onto secondary displays; Slint `TouchArea` coords are
+/// window-relative and stop at the window edge. Polling the global
+/// cursor while `dragging` reproduces the C# coordinates — the rubber
+/// band clips at the window edge like the C# `Graphics` drawing does,
+/// but `region-selected` reports the full global rect. Re-chains
+/// itself each tick and dies with the overlay (weak upgrade fails).
+fn overlay_drag_poll(
+    weak: slint::Weak<ImageOverlayForm>,
+    host: Arc<dyn PlatformHost>,
+    last: Rc<Cell<Option<(i32, i32)>>>,
+) {
+    slint::Timer::single_shot(OVERLAY_DRAG_POLL, move || {
+        crate::dialog_shell::guard_dialog_action(|| {
+            let Some(f) = weak.upgrade() else {
+                return;
+            };
+            if f.get_dragging() {
+                if let Some((cx, cy)) = host.get_cursor_pos() {
+                    if last.get() != Some((cx, cy)) {
+                        last.set(Some((cx, cy)));
+                        if let Some((lx, ly)) = overlay_cursor_logical(host.as_ref(), &f) {
+                            f.set_drag_cur_x(lx);
+                            f.set_drag_cur_y(ly);
+                            // Any cursor move while the button is down
+                            // is a C# MouseMove — mark the drag as moved
+                            // even when it happens off-window.
+                            f.set_moved(true);
+                        }
+                    }
+                }
+            }
+            overlay_drag_poll(weak, host, last);
         })
     });
 }
@@ -1756,6 +1888,27 @@ fn open_region_overlay(
             })
         });
     }
+    // Last cursor sample (engine px) shared by `drag-begin` and the
+    // drag poll — `None` means "no sample yet", so the first poll after
+    // MouseDown always registers a move like the C# MouseMove stream.
+    let last_cursor: Rc<Cell<Option<(i32, i32)>>> = Rc::new(Cell::new(None));
+    {
+        let weak = overlay.as_weak();
+        let host = host.clone();
+        let last = last_cursor.clone();
+        overlay.on_drag_begin(move || {
+            crate::dialog_shell::guard_dialog_action(|| {
+                if let Some(f) = weak.upgrade() {
+                    // C# `MouseDown` latches the GLOBAL `MousePosition`
+                    // as `_clickPoint`; seed the poll's last-sample with
+                    // the same read so a stationary press stays "unmoved".
+                    last.set(host.get_cursor_pos());
+                    overlay_apply_drag_anchor(&f, host.as_ref());
+                }
+            })
+        });
+    }
+    overlay_drag_poll(overlay.as_weak(), host.clone(), last_cursor);
     {
         let weak = overlay.as_weak();
         let on_region = on_region.clone();

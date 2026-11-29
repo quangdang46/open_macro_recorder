@@ -17,13 +17,9 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use windows::Win32::UI::WindowsAndMessaging::{
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-};
-
 use crate::backends::windows::input::{InputHook, RecordedInput};
 use crate::backends::windows::WindowsHost;
+use crate::backends::windows_pure::{recorded_mouse_dispatch, RecordedMouseDispatch};
 use crate::command::SharedCommand;
 use crate::host::PlatformHost;
 use crate::primitives::MouseEventCodes;
@@ -218,57 +214,17 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput, event_ms: i64) {
             x,
             y,
             mouse_data,
-        } => match msg {
-            WM_MOUSEMOVE => rec.on_mouse_move_at(x, y, event_ms, host, &settings),
-            WM_LBUTTONDOWN => rec.on_mouse_button_at(
+        } => match recorded_mouse_dispatch(msg) {
+            RecordedMouseDispatch::Move => rec.on_mouse_move_at(x, y, event_ms, host, &settings),
+            RecordedMouseDispatch::Button(code) => rec.on_mouse_button_at(
                 x,
                 y,
-                MouseEventCodes::LeftButtonDown,
+                code,
                 event_ms,
                 host,
                 &settings,
             ),
-            WM_LBUTTONUP => rec.on_mouse_button_at(
-                x,
-                y,
-                MouseEventCodes::LeftButtonUp,
-                event_ms,
-                host,
-                &settings,
-            ),
-            WM_RBUTTONDOWN => rec.on_mouse_button_at(
-                x,
-                y,
-                MouseEventCodes::RightButtonDown,
-                event_ms,
-                host,
-                &settings,
-            ),
-            WM_RBUTTONUP => rec.on_mouse_button_at(
-                x,
-                y,
-                MouseEventCodes::RightButtonUp,
-                event_ms,
-                host,
-                &settings,
-            ),
-            WM_MBUTTONDOWN => rec.on_mouse_button_at(
-                x,
-                y,
-                MouseEventCodes::MiddleButtonDown,
-                event_ms,
-                host,
-                &settings,
-            ),
-            WM_MBUTTONUP => rec.on_mouse_button_at(
-                x,
-                y,
-                MouseEventCodes::MiddleButtonUp,
-                event_ms,
-                host,
-                &settings,
-            ),
-            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            RecordedMouseDispatch::Wheel(code) => {
                 // `(int)mouseData / 65536` — signed division of the WHOLE
                 // DWORD per reference SystemHook.cs:147, so the low MK_*
                 // word stays in (the xplat's clean-high-word read diverges
@@ -280,11 +236,7 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput, event_ms: i64) {
                     x,
                     y,
                     WheelScroll {
-                        code: if msg == WM_MOUSEWHEEL {
-                            MouseEventCodes::Wheel
-                        } else {
-                            MouseEventCodes::HorizontalWheel
-                        },
+                        code,
                         raw_delta: raw,
                         units_per_notch: WINDOWS_WHEEL_DELTA,
                         use_current_position: false,
@@ -297,10 +249,10 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput, event_ms: i64) {
             // C# `SysHook_MouseEvent` records EVERY message verbatim —
             // `(MouseEventCodes)mouseEventCode` preserves unknown ids
             // (XBUTTON 523-525, etc.) with WheelDelta = 0.
-            other => rec.on_mouse_button_at(
+            RecordedMouseDispatch::Other(other) => rec.on_mouse_button_at(
                 x,
                 y,
-                MouseEventCodes::Other(other as i32),
+                MouseEventCodes::Other(other),
                 event_ms,
                 host,
                 &settings,

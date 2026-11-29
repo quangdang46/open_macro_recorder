@@ -26,8 +26,8 @@
 //! Expiry (`VerifyResult`): `Wrong` = bad format/signature, `OK`,
 //! `Expired` = the reference time is past the serial's expiry. For
 //! `releaseLimited` serials the C# compares against the PE linker
-//! timestamp of the calling assembly; the port anchors to a
-//! compile-time build date instead — see [`build_date_time`]. For
+//! timestamp of the calling assembly; the port reproduces the reference
+//! binary's timestamp — see [`build_date_time`]. For
 //! normal serials it is the wall clock, preserving the "free upgrades
 //! for N months after purchase" semantics.
 //!
@@ -47,7 +47,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use chrono::{
+    offset::LocalResult, DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime,
+    TimeZone, Utc,
+};
 use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, Zero};
 use regex::Regex;
@@ -84,11 +87,14 @@ const NO_EXPIRATION: NaiveDate = match NaiveDate::from_ymd_opt(1, 1, 1) {
     None => NaiveDate::MIN,
 };
 
-/// Fallback build date for release-limited serials when
-/// `OPENRECORDER_BUILD_DATE` is not set at compile time. Release builds
-/// should set it (e.g. `OPENRECORDER_BUILD_DATE=2025-06-01 cargo build
-/// --release`) so "valid until version X" anchors to the real build.
-const BUILD_DATE_FALLBACK: &str = "2025-01-01";
+/// PE `TimeDateStamp` of the reference `MacroRecorder.exe` 0.1.0
+/// (`extracted/app/app/MacroRecorder.exe`: e_lfanew = 0x80,
+/// TimeDateStamp = 1670058832 = 2022-12-03 09:13:52 UTC — verified
+/// against the binary). `SerialGenerator.RetrieveLinkerTimestamp`
+/// anchors release-limited serials to this instant; the port is a
+/// build of the same product version, so the same anchor is the
+/// faithful default.
+const REFERENCE_PE_TIMESTAMP: i64 = 1_670_058_832;
 
 /// Hidden-ish trial marker dir under the app config dir — the port of
 /// `%LocalAppData%\Microsoft\Windows\Installer\2d520a8f-…\`.
@@ -96,7 +102,7 @@ const TRIAL_DIR_NAME: &str = ".trial";
 const TRIAL_MARKER_NAME: &str = "config.ini";
 /// Verbatim C# marker content (obfuscated; only creation timestamps are
 /// ever read).
-const TRIAL_MARKER_CONTENT: &str = "[AuthSection]\nRGF0ZT1GRjMyU0FDMTI0MTI0RjtUaW1lPUYyMzcyMUY3MTI2NDIzNEYyMTM0RUFDRDMzMjRFODc2QUM7\n";
+const TRIAL_MARKER_CONTENT: &str = "[AuthSection]\r\nRGF0ZT1GRjMyU0FDMTI0MTI0RjtUaW1lPUYyMzcyMUY3MTI2NDIzNEYyMTM0RUFDRDMzMjRFODc2QUM7\r\n";
 
 // ===========================================================================
 // VerifyResult
@@ -280,24 +286,52 @@ pub fn serial_expiration_date(email: &str, code: &str) -> Option<NaiveDateTime> 
 // ===========================================================================
 
 /// The C# anchors release-limited serials to the PE linker timestamp of
-/// the calling assembly. The port has no PE timestamp, so it uses a
-/// build date: `OPENRECORDER_BUILD_DATE=YYYY-MM-DD` at compile time,
-/// else [`BUILD_DATE_FALLBACK`]. Treated as `00:00:00` local — a serial
-/// whose expiry IS the build date stays valid that day (the C# linker
-/// timestamp carries a time-of-day, so it would already be expired;
-/// one-day edge divergence, documented).
+/// the calling assembly (`SerialGenerator.RetrieveLinkerTimestamp`).
+/// The port has no PE timestamp, so it reproduces the reference binary's
+/// anchor: [`REFERENCE_PE_TIMESTAMP`] converted to local time with the
+/// original's whole-hours-offset quirk — see
+/// [`reference_linker_timestamp_local`]. `OPENRECORDER_BUILD_DATE` at
+/// compile time overrides it (`YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`,
+/// interpreted as local) for builds that must diverge.
 pub fn build_date_time() -> NaiveDateTime {
     if let Some(raw) = option_env!("OPENRECORDER_BUILD_DATE") {
-        if let Ok(date) = NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d") {
+        let raw = raw.trim();
+        if let Ok(dt) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S") {
+            return dt;
+        }
+        if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
             if let Some(dt) = date.and_hms_opt(0, 0, 0) {
                 return dt;
             }
         }
     }
-    NaiveDate::parse_from_str(BUILD_DATE_FALLBACK, "%Y-%m-%d")
-        .ok()
+    reference_linker_timestamp_local()
+}
+
+/// `RetrieveLinkerTimestamp` for the reference binary. The C# builds a
+/// `DateTime` of `1970-01-01 + TimeDateStamp` (UTC wall-clock fields,
+/// `Kind=Unspecified`), looks up `TimeZone.CurrentTimeZone.GetUtcOffset`
+/// treating those fields as LOCAL time, adds only the offset's whole
+/// `.Hours` component, and returns the result as a local `DateTime`.
+fn reference_linker_timestamp_local() -> NaiveDateTime {
+    let utc_wall = NaiveDate::from_ymd_opt(1970, 1, 1)
         .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .unwrap_or(NaiveDateTime::MIN)
+        .map(|epoch| epoch + Duration::seconds(REFERENCE_PE_TIMESTAMP))
+        .unwrap_or(NaiveDateTime::MIN);
+    let offset_seconds = match Local.from_local_datetime(&utc_wall) {
+        LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => {
+            dt.offset().local_minus_utc()
+        }
+        // Local time skipped by a DST transition: the C# still returns
+        // some offset; fall back to the offset at the true instant
+        // (sub-hour difference at worst, and `.Hours` truncates anyway).
+        LocalResult::None => DateTime::<Utc>::from_timestamp(REFERENCE_PE_TIMESTAMP, 0)
+            .map(|u| u.with_timezone(&Local).offset().local_minus_utc())
+            .unwrap_or(0),
+    };
+    // `TimeSpan.Hours` keeps only whole hours — truncates toward zero
+    // for negative offsets (e.g. UTC-3:30 contributes -3h).
+    utc_wall + Duration::hours(i64::from(offset_seconds / 3600))
 }
 
 // ===========================================================================
@@ -514,11 +548,22 @@ fn trial_dir() -> Option<PathBuf> {
 }
 
 /// `GetTrialDaysLeft(trialDays)` against the real config dir.
+///
+/// Panics when the trial marker cannot be created or no config dir can
+/// be resolved — the C# `Directory.CreateDirectory`/`File.CreateText`
+/// throws out of `GetTrialDaysLeft` → `TrialForm` ctor → `Program.Main`
+/// catch → `ExceptionForm` + exit. `panic!` routes through the same
+/// fatal boundary (`dialog_shell` installs the ExceptionForm panic
+/// path); silently granting a fresh trial on IO failure would let an
+/// unwritable config dir bypass expiry entirely.
 pub fn trial_days_left(trial_days: i32) -> i32 {
     match trial_dir() {
         Some(dir) => trial_days_left_in(&dir, trial_days, Local::now().naive_local()),
-        // No config dir: behave as a fresh install.
-        None => trial_days,
+        // `Environment.GetFolderPath(LocalApplicationData)` failure
+        // leaves the C# with a relative path whose CreateDirectory
+        // throws; with no config location at all there is no honest
+        // trial answer — fatal like the original.
+        None => panic!("GetTrialDaysLeft: no local application data directory"),
     }
 }
 
@@ -560,30 +605,44 @@ fn mark_dir_hidden(_dir: &Path) {}
 ///   here);
 /// - remaining days = whole days of `(start + trialDays) - Now`
 ///   (`TimeSpan.Days` truncation == `num_days`).
+///
+/// Failure semantics: `Directory.CreateDirectory`/`File.CreateText`
+/// failures panic (the original throws → ExceptionForm). Timestamp
+/// reads never throw in the C# — missing/unreadable paths yield the
+/// 1601-01-01 file-time floor, i.e. a long-expired trial, never a
+/// fresh one.
 fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
     let file = dir.join(TRIAL_MARKER_NAME);
-    if !file.exists() {
+    // `File.Exists` is false for directories — `Path::exists` is not;
+    // guard so a directory named `config.ini` still triggers the
+    // creation attempt (and `fs::write` then fails like C#
+    // `File.CreateText`, which throws on a directory path).
+    if !file.is_file() {
         // C# only sets `Attributes = Hidden | Directory` inside
         // `if (!Directory.Exists(text))` before CreateDirectory — a
         // pre-existing trial dir keeps its attributes.
         let dir_preexisting = dir.exists();
-        let _ = fs::create_dir_all(dir);
+        fs::create_dir_all(dir).unwrap_or_else(|e| {
+            panic!(
+                "GetTrialDaysLeft: Directory.CreateDirectory({}): {e}",
+                dir.display()
+            )
+        });
         if !dir_preexisting {
             mark_dir_hidden(dir);
         }
-        let _ = fs::write(&file, TRIAL_MARKER_CONTENT);
+        fs::write(&file, TRIAL_MARKER_CONTENT).unwrap_or_else(|e| {
+            panic!(
+                "GetTrialDaysLeft: File.CreateText({}): {e}",
+                file.display()
+            )
+        });
     }
-    let file_ct = creation_local(&file);
-    let dir_ct = creation_local(dir);
-    let start = match (file_ct, dir_ct) {
-        (Some(f), Some(d)) => f.min(d),
-        (Some(f), None) => f,
-        (None, Some(d)) => d,
-        // Both unreadable: treat as just created.
-        (None, None) => now,
-    };
+    let file_ct = creation_local_or_floor(&file);
+    let dir_ct = creation_local_or_floor(dir);
+    let start = file_ct.min(dir_ct);
     // Rollback guard — C# `creationTime` is the FILE timestamp.
-    let guard_base = file_ct.unwrap_or(start);
+    let guard_base = file_ct;
     // C# `DateTime.Now.Date < creationTime.AddDays(-1.0)`: the left side
     // is today at 00:00; the right side is the file timestamp minus
     // 24h WITH its time-of-day preserved, so the threshold sits up to
@@ -600,7 +659,9 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
 
 /// `File.GetCreationTime`/`Directory.GetCreationTime` equivalent:
 /// birth time where the platform exposes it, mtime as fallback (the
-/// marker is write-once so mtime ≈ creation).
+/// marker is write-once so mtime ≈ creation). `None` when the metadata
+/// cannot be read — the C# returns the 1601-01-01 file-time floor in
+/// that case rather than throwing.
 fn creation_local(path: &Path) -> Option<NaiveDateTime> {
     let md = fs::metadata(path).ok()?;
     let st = md.created().or_else(|_| md.modified()).ok()?;
@@ -609,6 +670,18 @@ fn creation_local(path: &Path) -> Option<NaiveDateTime> {
             .with_timezone(&Local)
             .naive_local(),
     )
+}
+
+/// [`creation_local`] with the .NET missing/unreadable-path floor:
+/// `GetCreationTime` yields 1601-01-01 local, which pushes the trial
+/// start so far back that the trial reads as long expired — the safe
+/// direction (never a fresh 40 days from an unreadable marker).
+fn creation_local_or_floor(path: &Path) -> NaiveDateTime {
+    creation_local(path).unwrap_or_else(|| {
+        NaiveDate::from_ymd_opt(1601, 1, 1)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .unwrap_or(NaiveDateTime::MIN)
+    })
 }
 
 // ===========================================================================
@@ -932,5 +1005,77 @@ mod tests {
     fn trial_marker_content_matches_csharp() {
         assert!(TRIAL_MARKER_CONTENT.contains("[AuthSection]"));
         assert!(TRIAL_MARKER_CONTENT.contains("RGF0ZT1GRjMy"));
+    }
+
+    // ---------------- trial marker failure edges ------------------------
+
+    #[test]
+    #[should_panic(expected = "GetTrialDaysLeft")]
+    fn trial_marker_dir_blocked_by_file_panics() {
+        // A regular file where the trial dir must be created:
+        // `Directory.CreateDirectory` throws in C# -> ExceptionForm.
+        let base =
+            std::env::temp_dir().join(format!("openrecorder-lic-block-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let blocker = base.join("blocker");
+        fs::write(&blocker, b"x").unwrap();
+        let _ = trial_days_left_in(&blocker, 40, Local::now().naive_local());
+    }
+
+    #[test]
+    #[should_panic(expected = "GetTrialDaysLeft")]
+    fn trial_marker_config_ini_is_directory_panics() {
+        // `config.ini` occupied by a directory: `File.Exists` is false,
+        // `File.CreateText` throws in C# -> ExceptionForm.
+        let dir = std::env::temp_dir().join(format!(
+            "openrecorder-lic-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join(TRIAL_MARKER_NAME)).unwrap();
+        let _ = trial_days_left_in(&dir, 40, Local::now().naive_local());
+    }
+
+    #[test]
+    fn unreadable_marker_time_is_1601_floor_not_fresh_trial() {
+        // .NET GetCreationTime on a missing path -> 1601-01-01 local,
+        // which reads as long expired — never a fresh 40 days.
+        let missing = Path::new("/nonexistent/openrecorder-license/config.ini");
+        assert_eq!(creation_local_or_floor(missing), dt(1601, 1, 1));
+    }
+
+    // ---------------- release-limited anchor ----------------------------
+
+    #[test]
+    fn build_date_matches_reference_linker_timestamp() {
+        // `OPENRECORDER_BUILD_DATE` is unset for tests -> reference path.
+        // The anchor must be the reference PE TimeDateStamp expressed in
+        // local time: UTC wall 2022-12-03 09:13:52 plus a whole-hours
+        // offset (the C# `.Hours` truncation).
+        let expected_utc_wall = ymd(2022, 12, 3).and_hms_opt(9, 13, 52).unwrap();
+        let got = build_date_time();
+        let delta = got - expected_utc_wall;
+        let hours = delta.num_hours();
+        assert_eq!(delta, Duration::hours(hours), "offset must be whole hours");
+        assert!(
+            (-12..=14).contains(&hours),
+            "local UTC offset out of range: {hours}h"
+        );
+    }
+
+    #[test]
+    fn release_limited_serial_anchors_to_reference_build_date() {
+        // months=282 -> expiry 2023-06-30, after the 2022-12-03 reference
+        // stamp in every real timezone -> OK.
+        let ok_serial = mint_serial("rl-ok", 282, true);
+        assert_eq!(verify_key("rl-ok", &ok_serial), VerifyResult::Ok);
+        // months=270 -> expiry 2022-06-30, before the stamp -> Expired.
+        // (Under the old 2025-01-01 fallback both would be Expired.)
+        let exp_serial = mint_serial("rl-exp", 270, true);
+        assert_eq!(verify_key("rl-exp", &exp_serial), VerifyResult::Expired);
     }
 }

@@ -826,6 +826,48 @@ export component CommandList inherits Rectangle {
         }
     }
 
+    /// Right-button press forwarded by MainWindow's popup catcher —
+    /// while a ToolStripDropDown popup is open the catcher sits above
+    /// this list and a TouchArea can't pass the press through, so the
+    /// catcher replays the list-local point here after dismissing the
+    /// popups. Runs the same select-under-cursor + context-menu-report
+    /// path as the row/empty TouchAreas (WinForms right-down opens the
+    /// ContextMenuStrip and selects an unselected row first).
+    /// `x`/`y` are list-local coords (origin = top-left of this
+    /// component, header included — same space `context-menu-request`
+    /// reports); `ctrl`/`shift` are the press modifiers.
+    public function context-menu-at(x: length, y: length,
+                                    ctrl: bool, shift: bool) {
+        // Only the ListView client area owns the context menu: the
+        // header band, the cmd-inset margin ring and the scrollbar
+        // column are inert (C# ContextMenuStrip is on the ListView).
+        if (x < 0px || x > root.list-w
+            || y < root.header-h || y > root.height) {
+            return;
+        }
+        fs.focus();
+        // Row under the cursor (content space): select it like the
+        // row TouchArea does — unselected -> selection-changed,
+        // already-selected -> focus-changed only. The native ListView
+        // hit-test returns -1 for points outside the items, so a click
+        // in the empty client area BELOW the last row (reachable via
+        // the list-catcher replay) must not select: compare cy against
+        // the content height BEFORE clamping (clamping alone maps every
+        // overshoot onto the last row).
+        let cy = y - root.header-h - flick.content-y;
+        if (cy >= 0px && cy < root.content-h && root.rows.length > 0) {
+            let i = max(min(floor(cy / root.row-h),
+                            root.rows.length - 1), 0);
+            if (!root.rows[i].selected) {
+                root.selection-changed(i, ctrl, shift);
+            } else {
+                root.focus-changed(i);
+            }
+            root.current-index = i;
+        }
+        root.context-menu-request(x, y);
+    }
+
     /// Opens the context menu at the focused (`current-index`) row — the
     /// keyboard path (Shift+F10 / Menu key). WinForms shows the strip
     /// near the focused item; anchor at the row's vertical centre. With

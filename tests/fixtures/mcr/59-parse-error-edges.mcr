@@ -1,0 +1,29 @@
+WAIT FOR USER : 88
+WAIT FOR : title
+SWITCH TO WINDOW
+IF WINDOW EXISTS
+IF WINDOW IN FOCUS
+IF PROCESS EXISTS
+MOVE WINDOW : cap
+OPEN FILE
+PLAY MACRO
+TYPE TEXT
+RUN CSHARP
+GOTO :
+FIND PIXEL : 255 : 0 : 1 : 10
+IF PIXEL FOUND : 255 : 0 : 1 : 10 : 20
+FIND PIXEL : -1 : 0
+IF PIXEL COLOR EQUALS : 1 : 2 : -1 : 0
+IF PIXEL COLOR EQUALS : 1 : 2 : 0xFF : 0
+IF PIXEL COLOR EQUALS : R : 5 : 255 : 0
+Mouse : R : 5 : Click : 0 : 0 : 0
+Mouse : RC10 : 20 : Click : 0 : 0 : 0
+Mouse : CR10 : 20 : Click : 0 : 0 : 0
+WAIT FOR USER : 88 : 3 : 1 : -2147483648
+WAIT FOR USER : x : y : 1 : -2147483648
+DELAY : 2147483648
+DELAY : 100 : :
+DELAY : 100 ::
+Keyboard : XKeyCode5 : KeyPress
+Keyboard : KeyCode : KeyDown
+Keyboard : abcKeyCode77 : KeyPress

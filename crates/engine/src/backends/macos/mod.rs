@@ -643,6 +643,10 @@ impl PlatformHost for MacosHost {
         if w.owner.is_empty() {
             return;
         }
+        // `PostMessage(WM_CLOSE)` reaches iconic windows on Windows; a
+        // Dock-minimized window is not key, so the app's Cmd+W would
+        // miss it — restore it first (W4-M3).
+        deminiaturize_window(&w);
         activate_app(&w.owner);
         apple_script(&format!(
             "tell application \"System Events\" to tell (first process whose name is {}) to keystroke \"w\" using command down",
@@ -654,19 +658,32 @@ impl PlatformHost for MacosHost {
         // Port of MacOSBackend.SwitchToWindow.
         if let Some(w) = find_window(title, treat_as_regex) {
             if !w.owner.is_empty() {
+                // Win32 `SwitchToWindow` runs `SW_RESTORE` when the
+                // target `IsIconic` — a Dock-minimized window must be
+                // deminiaturized before app activation can surface it
+                // (W4-M3). Maximize is left alone, like the original.
+                deminiaturize_window(&w);
                 activate_app(&w.owner);
             }
         }
     }
 
-    /// Port of MacOSBackend.SetWindowRect — activates the owning app even
-    /// when `rect` is `None` (the C# checks `rect.HasValue` only after
-    /// `ActivateApp`); `state` is ignored on both sides.
+    /// Port of MacOSBackend.SetWindowRect — activates the owning app
+    /// even when `rect` is `None` (the C# checks `rect.HasValue` only
+    /// after `ActivateApp`). `state` carries the swapped C# `State`
+    /// codes the engine passes: 2=maximized, 1=minimized, anything else
+    /// = normal — applied via `AXMinimized`/`AXFullScreen` like Win32
+    /// `ShowWindow(SW_SHOWMAXIMIZED/SW_SHOWMINIMIZED/SW_SHOWNORMAL)`
+    /// (W4-M2; the xplat reference ignored it). The rect leg runs after
+    /// the state transition whenever `rect` is `Some`, matching the
+    /// Windows backend's ShowWindow-then-SetWindowPos order (the engine
+    /// only passes `Some` for state 0, but the backend honours the
+    /// contract for any caller).
     fn set_window_rect_by_title(
         &self,
         title: &str,
         treat_as_regex: bool,
-        _state: i32,
+        state: i32,
         rect: Option<Rect>,
     ) {
         let Some(w) = find_window(title, treat_as_regex) else {
@@ -676,6 +693,7 @@ impl PlatformHost for MacosHost {
             return;
         }
         activate_app(&w.owner);
+        apple_script(&window_state_script(&w.owner, &w.name, state));
         let Some(r) = rect else { return };
         apple_script(&format!(
             "tell application \"System Events\" to tell (first process whose name is {}) \
@@ -804,11 +822,14 @@ fn window_title_matches(title: &str, candidate: &str, treat_as_regex: bool) -> b
     }
 }
 
-/// Port of `MacOSBackend.FindWindow` — first on-screen window (any
-/// layer, like the C# `GetOnscreenWindows` scan) whose name equals
+/// Port of `MacOSBackend.FindWindow` — first window (any layer, like
+/// the C# `GetOnscreenWindows` scan) whose name equals
 /// (case-insensitive), wildcard-`like`s, or regex-matches `title`.
+/// Uses [`window_list::all_windows`] so minimized (Dock-icon) windows
+/// match too — the Windows `EnumDesktopWindows` + `IsWindowVisible`
+/// enumeration sees iconic windows (W4-M3).
 fn find_window(title: &str, treat_as_regex: bool) -> Option<window_list::WindowEntry> {
-    window_list::onscreen_windows()
+    window_list::all_windows()
         .into_iter()
         .find(|w| !w.name.is_empty() && window_title_matches(title, &w.name, treat_as_regex))
 }
@@ -817,11 +838,11 @@ fn find_window(title: &str, treat_as_regex: bool) -> Option<window_list::WindowE
 /// `Equals(OrdinalIgnoreCase) || Like`) + `GetWindowState` +
 /// `GetWndPosition`. Only layer-0 named windows are candidates — the
 /// top-level desktop windows `EnumDesktopWindows` enumerates, and the
-/// same set the title combo lists. Minimized windows are absent from
-/// the on-screen `CGWindowList`, so they can't be probed here even
-/// though `EnumDesktopWindows` sees iconic windows (documented gap).
+/// same set the title combo lists. Uses [`window_list::all_windows`]
+/// so minimized windows can be probed too (W4-M3; `EnumDesktopWindows`
+/// sees iconic windows).
 fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
-    let w = window_list::onscreen_windows().into_iter().find(|w| {
+    let w = window_list::all_windows().into_iter().find(|w| {
         w.layer == 0 && !w.name.is_empty() && window_title_matches(caption, &w.name, false)
     })?;
     Some((window_ax_state(&w), w.bounds_rect()))
@@ -891,6 +912,57 @@ fn activate_app(owner: &str) {
         "tell application \"System Events\" to set frontmost of (first process whose name is {}) to true",
         quote(owner)
     ));
+}
+
+/// Best-effort `AXMinimized = false` for `w` — the macOS analogue of
+/// Win32 `SW_RESTORE`/`IsIconic` handling (W4-M3). Used by CLOSE
+/// WINDOW (`PostMessage(WM_CLOSE)` reaches iconic windows on Windows;
+/// a Dock-minimized window isn't key so the app's Cmd+W would miss it)
+/// and SWITCH TO WINDOW (`SwitchToWindow` restores iconic targets
+/// before foregrounding). `try`-guarded: windows without the attribute
+/// must not abort the script, and failures are ignored like every
+/// other best-effort AppleScript here.
+fn deminiaturize_window(w: &window_list::WindowEntry) {
+    apple_script(&format!(
+        "tell application \"System Events\" to tell (first process whose name is {}) \
+         to tell window {}\n\
+         try\n\
+         set value of attribute \"AXMinimized\" to false\n\
+         end try\n\
+         end tell",
+        quote(&w.owner),
+        quote(&w.name),
+    ));
+}
+
+/// The `ShowWindow`-equivalent AppleScript for MOVE WINDOW (W4-M2).
+/// `state` uses the swapped C# `State` codes the engine passes:
+/// 2=maximized, 1=minimized, anything else = normal/restore — mirroring
+/// the Windows backend's `SW_SHOWMAXIMIZED`/`SW_SHOWMINIMIZED`/
+/// `SW_SHOWNORMAL` mapping. macOS has no classic maximize, so
+/// `AXFullScreen` is the fill-screen analogue — it round-trips with
+/// [`window_ax_state`]'s `AXFullScreen -> 2` reporting. `SW_SHOWNORMAL`
+/// restores BOTH minimized and maximized windows on Windows, so the
+/// normal arm clears `AXMinimized` and `AXFullScreen`. Every attribute
+/// write is `try`-guarded: an unsupported attribute must not abort the
+/// remaining writes.
+fn window_state_script(owner: &str, name: &str, state: i32) -> String {
+    let target = format!("window {}", quote(name));
+    let process = format!("(first process whose name is {})", quote(owner));
+    let set = |attr: &str, value: &str| {
+        format!("try\nset value of attribute \"{attr}\" to {value}\nend try")
+    };
+    let body = match state {
+        // SW_SHOWMINIMIZED.
+        1 => set("AXMinimized", "true"),
+        // SW_SHOWMAXIMIZED.
+        2 => set("AXFullScreen", "true"),
+        // SW_SHOWNORMAL — restore from minimized AND fullscreen.
+        _ => format!("{}\n{}", set("AXMinimized", "false"), set("AXFullScreen", "false")),
+    };
+    format!(
+        "tell application \"System Events\" to tell {process} to tell {target}\n{body}\nend tell"
+    )
 }
 
 /// C# `Run` waits `WaitForExit(5000)` — same bounded-wait contract.

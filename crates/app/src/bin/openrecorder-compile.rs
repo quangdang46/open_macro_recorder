@@ -255,11 +255,15 @@ fn run() -> Result<()> {
             // `AssemblyDefinition.ReadAssembly` accepts any .NET
             // assembly the same way), but only the `openrecorder-run`
             // binary knows how to play the appended payload — warn on
-            // explicit overrides.
-            eprintln!(
-                "warning: --runner {} — the template must be the `openrecorder-run` binary",
-                p.display()
-            );
+            // explicit overrides that aren't the resolved default.
+            let is_default = app::default_runner_template()
+                .is_some_and(|d| app::paths_same(p, &d));
+            if !is_default {
+                eprintln!(
+                    "warning: --runner {} — the template must be the `openrecorder-run` binary",
+                    p.display()
+                );
+            }
             p.clone()
         }
         None => app::default_runner_template().context(

@@ -4151,11 +4151,18 @@ name = "openrecorder-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "chrono",
  "directories",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "openrecorder-engine",
+ "raw-window-handle",
  "serde",
  "serde_json",
+ "slint",
+ "slint-build",
+ "windows-sys 0.61.2",
  "winreg",
  "winresource",
 ]

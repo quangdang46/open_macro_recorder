@@ -26,8 +26,10 @@
 //! never contain a `'.'`.
 //!
 //! Icons: only Cut/Copy/Paste/Move up/Move down carry one in the C#
-//! (`Icons.Load("main_*ToolStripMenuItem1")`); `BuildInsertItem` never sets
-//! an image, so the whole Insert subtree is icon-less here too. The 16px
+//! (`Icons.Load("main_*ToolStripMenuItem1")`). The Insert subtree is
+//! icon-less here because `Clone()` copies the designer's (never-set)
+//! `Image` onto every cloned item — the spec's icons never reach the
+//! cloned menu. The 16px
 //! `main_*` assets are loaded raw — `context_menu.slint` renders them at
 //! 24px and lets the toolkit scale (pre-scaling caused pixel diffs).
 
@@ -112,9 +114,9 @@ fn submenu(label: &'static str, children: Vec<ContextMenuItem>, popup_w: i32) ->
 }
 
 /// `PaletteEntry` -> [`ContextMenuItem`] for the Insert clone tree.
-/// `BuildInsertItem` (MainForm.cs L487-499) builds plain
-/// `ToolStripMenuItem`s — labels and actions only, NEVER images — so
-/// `icon_name` is always `None` here even though the spec carries icons.
+/// The clone keeps the designer's `Image`, which is never set on
+/// insert items — labels and actions only, so `icon_name` is always
+/// `None` here even though the spec carries icons.
 fn palette_entry_to_item(e: &PaletteEntry) -> ContextMenuItem {
     match e.kind {
         EntryKind::Separator => sep(),

@@ -30,7 +30,30 @@ fn all_valid_fixtures_parse() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|e| e == "mcr") {
             let name = path.file_name().unwrap().to_string_lossy().to_string();
-            if name == "16-malformed-edge.mcr" || name == "21-edge-errors.mcr" {
+            if matches!(
+                name.as_str(),
+                "16-malformed-edge.mcr"
+                    | "21-edge-errors.mcr"
+                    | "59-parse-error-edges.mcr"
+                    | "52-utf16le-no-bom.mcr"
+                    // W4 fuzz fixtures: abort-at-first-bad-line (covered by
+                    // `fuzz_fixtures.rs`) and decode-to-zero-command encodings.
+                    | "70-fuzz-culture-ignorable.mcr"
+                    | "71-fuzz-enumparse-events.mcr"
+                    | "72-fuzz-image-payloads.mcr"
+                    | "75-fuzz-int-forms.mcr"
+                    | "76-fuzz-field-counts.mcr"
+                    | "77-fuzz-coord-prefixes.mcr"
+                    | "78-fuzz-separators.mcr"
+                    | "80-fuzz-keywords.mcr"
+                    | "81-fuzz-unknowns.mcr"
+                    | "82-fuzz-huge.mcr"
+                    | "83-fuzz-roundtrip.mcr"
+                    | "74-fuzz-encoding-boms-utf16-nul-first.mcr"
+                    | "74-fuzz-encoding-boms-utf16be-nobom.mcr"
+                    | "74-fuzz-encoding-boms-utf16le-nobom.mcr"
+                    | "74-fuzz-encoding-boms-utf32le-nobom.mcr"
+            ) {
                 continue;
             }
             let cmds = parse(path.to_str().unwrap())
@@ -50,7 +73,25 @@ fn corpus_covers_all_command_types() {
         if path.extension().is_some_and(|e| e == "mcr")
             && !matches!(
                 path.file_name().unwrap().to_string_lossy().as_ref(),
-                "16-malformed-edge.mcr" | "21-edge-errors.mcr"
+                "16-malformed-edge.mcr"
+                    | "21-edge-errors.mcr"
+                    | "59-parse-error-edges.mcr"
+                    | "52-utf16le-no-bom.mcr"
+                    | "70-fuzz-culture-ignorable.mcr"
+                    | "71-fuzz-enumparse-events.mcr"
+                    | "72-fuzz-image-payloads.mcr"
+                    | "75-fuzz-int-forms.mcr"
+                    | "76-fuzz-field-counts.mcr"
+                    | "77-fuzz-coord-prefixes.mcr"
+                    | "78-fuzz-separators.mcr"
+                    | "80-fuzz-keywords.mcr"
+                    | "81-fuzz-unknowns.mcr"
+                    | "82-fuzz-huge.mcr"
+                    | "83-fuzz-roundtrip.mcr"
+                    | "74-fuzz-encoding-boms-utf16-nul-first.mcr"
+                    | "74-fuzz-encoding-boms-utf16be-nobom.mcr"
+                    | "74-fuzz-encoding-boms-utf16le-nobom.mcr"
+                    | "74-fuzz-encoding-boms-utf32le-nobom.mcr"
             )
         {
             for n in names(&parse(path.to_str().unwrap()).unwrap()) {
@@ -135,6 +176,68 @@ fn edge_errors_fixture_aborts_at_line_2() {
     };
     assert_eq!(err.line, 2);
     assert_eq!(err.line_text, "FIND IMAGE : Qk1G : 0");
+}
+
+/// `59-parse-error-edges.mcr`: the first factory error is line 1 —
+/// `WAIT FOR USER : 88` lacks `array[2]` (modifier flags), indexed
+/// outside any try/catch.
+#[test]
+fn parse_error_edges_fixture_aborts_at_line_1() {
+    let err = match parse(&format!("{FIXTURE_DIR}/59-parse-error-edges.mcr")) {
+        Err(e) => e,
+        Ok(_) => panic!("expected parse error"),
+    };
+    assert_eq!(err.line, 1);
+    assert_eq!(err.line_text, "WAIT FOR USER : 88");
+}
+
+/// Every line of `59-parse-error-edges.mcr` independently produces a
+/// `ParseError` via single-line `parse_commands` — missing-field OOR
+/// outside try blocks, `uint.Parse`/`int.Parse` failures, `R`/`C`/
+/// double coordinate prefixes, `Math.Abs(int.MinValue)` overflow in
+/// `WAIT FOR USER`, i32 delay overflow, trailing `" : :"`/`" ::"` strip
+/// leftovers, and embedded `KeyCode` name misalignment.
+#[test]
+fn parse_error_edge_lines_all_error() {
+    let text = std::fs::read_to_string(format!("{FIXTURE_DIR}/59-parse-error-edges.mcr")).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 29);
+    for line in lines {
+        assert!(
+            mcr::parse_commands(line).is_err(),
+            "{line} should error"
+        );
+    }
+}
+
+/// `52-utf16le-no-bom.mcr` has no BOM, so `File.OpenText` decodes it as
+/// UTF-8: the UTF-16LE NUL bytes survive as valid UTF-8, the embedded
+/// `0x0D`/`0x0A` still split lines, and every resulting line is unknown
+/// — `Ok([])`, not an error.
+#[test]
+fn utf16le_no_bom_parses_to_empty() {
+    let cmds = parse(&format!("{FIXTURE_DIR}/52-utf16le-no-bom.mcr")).unwrap();
+    assert!(cmds.is_empty());
+}
+
+/// Encoding-matrix fixtures 49-51 + 53: UTF-16BE / UTF-32LE / UTF-32BE
+/// BOMs decode through `read_text_csharp`'s `decode_stream_reader`
+/// (UTF-32 sniffed before UTF-16 because `FF FE 00 00` prefixes the
+/// UTF-16LE BOM); invalid UTF-8 bytes inside string payloads decode
+/// lossily to U+FFFD and still parse.
+#[test]
+fn encoding_matrix_fixtures_decode_and_parse() {
+    for (name, expected) in [
+        ("49-utf16be-bom.mcr", vec!["LABEL", "DELAY", "TYPE TEXT"]),
+        ("50-utf32le-bom.mcr", vec!["LABEL", "DELAY", "TYPE TEXT"]),
+        ("51-utf32be-bom.mcr", vec!["LABEL", "DELAY", "TYPE TEXT"]),
+        ("53-invalid-utf8.mcr", vec!["LABEL", "TYPE TEXT", "MESSAGE BOX"]),
+    ] {
+        let cmds = parse(&format!("{FIXTURE_DIR}/{name}")).unwrap();
+        let got = names(&cmds);
+        let got: Vec<&str> = got.iter().map(String::as_str).collect();
+        assert_eq!(got, expected, "{name}");
+    }
 }
 
 /// Line-level outcomes for the malformed fixture, one line at a time via

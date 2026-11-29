@@ -25,7 +25,42 @@ fn signature(cmds: &[SharedCommand]) -> Vec<(String, Vec<String>, String)> {
 
 /// Fixtures whose parse aborts at the first bad line — covered by the
 /// malformed/edge-errors abort tests, skipped by the whole-corpus sweeps.
-const ABORT_FIXTURES: &[&str] = &["16-malformed-edge.mcr", "21-edge-errors.mcr"];
+const ABORT_FIXTURES: &[&str] = &[
+    "16-malformed-edge.mcr",
+    "21-edge-errors.mcr",
+    "59-parse-error-edges.mcr",
+    // W4 fuzz fixtures (audit/fixtures-proposals, proposals 70-83) whose
+    // first unparseable line aborts the whole-file parse — each is covered
+    // by a dedicated per-line/abort test in `mcr_parse.rs` /
+    // `fuzz_fixtures.rs`.
+    "70-fuzz-culture-ignorable.mcr",   // line 9: int.Parse on U+00AD coord
+    "71-fuzz-enumparse-events.mcr",   // line 2: Wheel event missing tail
+    "72-fuzz-image-payloads.mcr",     // line 1: FIND IMAGE field arity
+    "75-fuzz-int-forms.mcr",          // line 9: `DELAY : ++5`
+    "76-fuzz-field-counts.mcr",       // line 1: bare `DELAY`
+    "77-fuzz-coord-prefixes.mcr",     // line 1: `Mouse : R :  : ...`
+    "78-fuzz-separators.mcr",         // line 8: `GOTO :`
+    "80-fuzz-keywords.mcr",           // line 26: bare `LABEL`
+    "81-fuzz-unknowns.mcr",           // line 11: bare `DELAY`
+    "82-fuzz-huge.mcr",               // line 4: 1MB FIND IMAGE decode
+    "83-fuzz-roundtrip.mcr",          // line 22: `FIND PIXEL : FF0000` hex color
+];
+
+/// Fixtures that legitimately parse to ZERO commands — every line is
+/// unknown to the parser, so `parse_commands` returns `Ok([])` rather
+/// than an error. They cannot join the whole-corpus sweeps (which assert
+/// a non-empty command list) and are covered by dedicated tests instead.
+const EMPTY_OK_FIXTURES: &[&str] = &[
+    "52-utf16le-no-bom.mcr",
+    // 74-* encoding probes that decode to text with NO recognizable
+    // command lines (NUL-riddled UTF-16/UTF-32 without BOM, or the
+    // `FF FE 00 00` UTF-32-misdetected trap) — `parse_commands` returns
+    // `Ok([])`. Covered by `fuzz_fixtures.rs` decode tests.
+    "74-fuzz-encoding-boms-utf16-nul-first.mcr",
+    "74-fuzz-encoding-boms-utf16be-nobom.mcr",
+    "74-fuzz-encoding-boms-utf16le-nobom.mcr",
+    "74-fuzz-encoding-boms-utf32le-nobom.mcr",
+];
 
 /// `.mcr` paths relative to `FIXTURE_DIR` (`/`-separated), recursing into
 /// subdirectories so a fixture dropped into a subdir still round-trips.
@@ -88,6 +123,12 @@ const NON_IDEMPOTENT_FIXTURES: &[&str] = &[
     "04-text-clipboard.mcr",
     "14-escapes.mcr",
     "20-edge-fields.mcr",
+    "60-nonidempotent-trailing-colon.mcr",
+    // W4 fuzz fixtures whose `SET CLIPBOARD` payloads unescape ` :: ` to
+    // a literal `" : "` that `to_line` then emits raw — same verified
+    // C# non-idempotency as `14-escapes.mcr`.
+    "73-fuzz-multiline-crlf.mcr",
+    "79-fuzz-escapes.mcr",
 ];
 
 /// Indices of commands whose stored payload contains `" : "` after
@@ -99,7 +140,16 @@ fn unstable_payload_indices(cmds: &[SharedCommand]) -> Vec<usize> {
             let c = c.lock().unwrap();
             let raw_emit = matches!(c.command_name(), "SET CLIPBOARD" | "IF WINDOW EXISTS");
             let has_colon_sep = c.describe().get(1).is_some_and(|t| t.contains(" : "));
-            (raw_emit && has_colon_sep).then_some(i)
+            // `60-nonidempotent-trailing-colon.mcr`: `TYPE TEXT`'s
+            // `to_line` DOES re-escape `" : "` -> `" :: "` via
+            // `escape_text`, but a payload ending in `" :"` (e.g. text
+            // `hi :` from `TYPE TEXT : hi : :` after the single trailing-
+            // `" :"` strip) emits a line that itself ends in `" :"` — the
+            // re-parse strips it again and loses the tail. `escape_text`
+            // cannot repair this (no trailing space after the colon), so
+            // test the emitted line directly.
+            let trailing_colon_strip = c.to_line().ends_with(" :");
+            ((raw_emit && has_colon_sep) || trailing_colon_strip).then_some(i)
         })
         .collect()
 }
@@ -112,8 +162,10 @@ fn every_fixture_round_trips_through_both_serializers() {
     openrecorder_engine::register_command_parsers();
     let mut checked = 0;
     for name in fixture_names() {
-        if ABORT_FIXTURES.contains(&name.as_str()) {
-            continue; // covered by the malformed/edge-errors abort tests
+        if ABORT_FIXTURES.contains(&name.as_str())
+            || EMPTY_OK_FIXTURES.contains(&name.as_str())
+        {
+            continue; // covered by the abort / empty-ok dedicated tests
         }
         let cmds = parse_fixture(&name);
         assert!(!cmds.is_empty(), "{name} produced no commands");
@@ -191,11 +243,15 @@ fn every_fixture_round_trips_through_both_serializers() {
         }
         checked += 1;
     }
-    // Every `.mcr` except the two abort-at-first-bad-line fixtures is a
-    // valid corpus member — derive the count so new fixtures don't need
-    // a test edit.
+    // Every `.mcr` except the abort-at-first-bad-line and zero-command
+    // fixtures is a valid corpus member — derive the count so new
+    // fixtures don't need a test edit.
     let total = fixture_names().len();
-    assert_eq!(checked, total - 2, "valid-fixture count drifted");
+    assert_eq!(
+        checked,
+        total - ABORT_FIXTURES.len() - EMPTY_OK_FIXTURES.len(),
+        "valid-fixture count drifted"
+    );
 }
 
 /// `16-malformed-edge.mcr` aborts the whole-file parse at the first bad
@@ -214,6 +270,36 @@ fn malformed_edge_fixture_aborts_at_line_12() {
         }
         Ok(cmds) => panic!("expected ParseError, got {} commands", cmds.len()),
     }
+}
+
+/// `59-parse-error-edges.mcr` aborts the whole-file parse at line 1 —
+/// `WAIT FOR USER : 88` is missing `array[2]` (modifier flags), which is
+/// indexed outside any try/catch in the C# factory.
+#[test]
+fn parse_error_edges_fixture_aborts_at_line_1() {
+    openrecorder_engine::register_command_parsers();
+    let text = std::fs::read_to_string(format!("{FIXTURE_DIR}/59-parse-error-edges.mcr")).unwrap();
+    match mcr::parse_commands(&text) {
+        Err(ParseError {
+            line, line_text, ..
+        }) => {
+            assert_eq!(line, 1);
+            assert_eq!(line_text, "WAIT FOR USER : 88");
+        }
+        Ok(cmds) => panic!("expected ParseError, got {} commands", cmds.len()),
+    }
+}
+
+/// `52-utf16le-no-bom.mcr` is UTF-16LE WITHOUT a BOM: `File.OpenText`
+/// does not sniff it, so the bytes decode as UTF-8 — NUL bytes are valid
+/// UTF-8 and the embedded `0x0D`/`0x0A` still split lines, but every
+/// resulting line is unknown to the parser. `parse_commands` therefore
+/// returns `Ok([])`, not an error and not commands.
+#[test]
+fn utf16le_no_bom_fixture_parses_to_zero_commands() {
+    openrecorder_engine::register_command_parsers();
+    let cmds = parse_fixture("52-utf16le-no-bom.mcr");
+    assert!(cmds.is_empty(), "expected 0 commands, got {}", cmds.len());
 }
 
 /// Documented intentional normalizations — cases where the serialized
@@ -443,6 +529,27 @@ fn every_fixture_command_count_is_pinned() {
         ("46-utf16le-bom.mcr", 3),
         ("47-lone-cr.mcr", 3),
         ("48-prefix-sign-edge.mcr", 3),
+        ("49-utf16be-bom.mcr", 3),
+        ("50-utf32le-bom.mcr", 3),
+        ("51-utf32be-bom.mcr", 3),
+        ("53-invalid-utf8.mcr", 3),
+        ("55-label-goto-colon-space.mcr", 7),
+        ("56-trailing-colon-quirks.mcr", 5),
+        ("57-raw-fields-more.mcr", 8),
+        ("58-alt-keywords-null.mcr", 3),
+        ("60-nonidempotent-trailing-colon.mcr", 2),
+        ("61-wait-for-partial-tail.mcr", 8),
+        // W4 fuzz fixtures that parse cleanly (proposals 73/74/79).
+        ("73-fuzz-multiline-crlf.mcr", 23),
+        ("74-fuzz-encoding-boms.mcr", 2),
+        ("74-fuzz-encoding-boms-lone-surrogate.mcr", 1),
+        ("74-fuzz-encoding-boms-ufeff-mid.mcr", 1),
+        ("74-fuzz-encoding-boms-utf16-odd-tail.mcr", 2),
+        ("74-fuzz-encoding-boms-utf16be.mcr", 2),
+        ("74-fuzz-encoding-boms-utf16le.mcr", 2),
+        ("74-fuzz-encoding-boms-utf32be.mcr", 2),
+        ("74-fuzz-encoding-boms-utf32le.mcr", 2),
+        ("79-fuzz-escapes.mcr", 33),
     ];
     for (name, expected) in EXPECTED {
         let actual = parse_fixture(name).len();
@@ -452,8 +559,10 @@ fn every_fixture_command_count_is_pinned() {
     // list so a newly added .mcr fails here until pinned.
     let pinned: std::collections::HashSet<&str> = EXPECTED.iter().map(|(n, _)| *n).collect();
     for name in fixture_names() {
-        if ABORT_FIXTURES.contains(&name.as_str()) {
-            continue; // abort-at-first-bad-line fixtures, covered above
+        if ABORT_FIXTURES.contains(&name.as_str())
+            || EMPTY_OK_FIXTURES.contains(&name.as_str())
+        {
+            continue; // abort/empty fixtures, covered by dedicated tests
         }
         assert!(
             pinned.contains(name.as_str()),

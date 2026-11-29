@@ -1,0 +1,65 @@
+DELAY : +5
+Mouse : +5 : 2 : Click
+DELAY : -0
+Mouse : -0 : 2 : Click
+DELAY :  5
+Mouse :  5 : 2 : Click
+DELAY : 5 
+Mouse : 5  : 2 : Click
+DELAY : ++5
+Mouse : ++5 : 2 : Click
+DELAY : +-5
+Mouse : +-5 : 2 : Click
+DELAY : --5
+Mouse : --5 : 2 : Click
+DELAY : + 5
+Mouse : + 5 : 2 : Click
+DELAY : 	-42
+Mouse : 	-42 : 2 : Click
+DELAY : 2147483647
+Mouse : 2147483647 : 2 : Click
+DELAY : 2147483648
+Mouse : 2147483648 : 2 : Click
+DELAY : -2147483648
+Mouse : -2147483648 : 2 : Click
+DELAY : -2147483649
+Mouse : -2147483649 : 2 : Click
+DELAY : 99999999999999999999
+Mouse : 99999999999999999999 : 2 : Click
+DELAY : ５
+Mouse : ５ : 2 : Click
+DELAY : ٥
+Mouse : ٥ : 2 : Click
+DELAY : 5
+Mouse : 5 : 2 : Click
+DELAY : 5
+Mouse : 5 : 2 : Click
+IF PIXEL COLOR EQUALS : 10 : 20 : +5 : 0
+IF PIXEL COLOR EQUALS : 10 : 20 : -0 : 0
+IF PIXEL COLOR EQUALS : 10 : 20 :  5 : 0
+IF PIXEL COLOR EQUALS : 10 : 20 : 5  : 0
+IF PIXEL COLOR EQUALS : 10 : 20 : 4294967295 : 0
+IF PIXEL COLOR EQUALS : 10 : 20 : 4294967296 : 0
+IF PIXEL COLOR EQUALS : 10 : 20 : -1 : 0
+IF PIXEL COLOR EQUALS : 10 : 20 : -0001 : 0
+IF PIXEL COLOR EQUALS : 10 : 20 : +4294967295 : 0
+IF PIXEL COLOR EQUALS : 10 : 20 : ５ : 0
+IF PIXEL COLOR EQUALS : 10 : 20 : ٥ : 0
+SHUTDOWN : +5
+SHUTDOWN : -0
+SHUTDOWN : 2147483648
+SHUTDOWN : -2147483648
+SHUTDOWN :  5
+SHUTDOWN : 5 
+ 5 : DELAY
++5 : DELAY
+-0 : DELAY
+2147483648 : DELAY
+ 2147483647  : DELAY
+++5 : DELAY
+5  : DELAY
+WAIT FOR : t : appear : -2147483648 : 0
+WAIT FOR PROCESS : p : disappear : -2147483648 : 1
+WAIT FOR USER : 65 : 2 : 0 : -2147483648
+WAIT FOR : t : appear : 500
+WAIT FOR : t : appear : bad : 1

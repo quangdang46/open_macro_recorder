@@ -851,6 +851,11 @@ export component MenuStrip inherits Rectangle {
     // click or hover-switch) so MainWindow can reset the keyboard
     // selection/submenu state — passes the new index.
     callback index-changed(int);
+    // Fired on a press over empty strip space (any button) — MainWindow
+    // uses it to dismiss caret/palette/overflow popups: WinForms closes
+    // every dropdown on a press outside them, and this strip's own
+    // dropdown is closed by the `open-index = -1` above.
+    callback outside-press();
 
     private property <[string]> titles: [
         "File", "Edit", "View", "Insert", "Actions", "Tools", "Help",
@@ -884,15 +889,21 @@ export component MenuStrip inherits Rectangle {
         }
     }
 
-    // Click-catcher behind the titles — clicking empty strip area (or
-    // anywhere on the strip while a menu is open) dismisses the dropdown.
-    // Declared first so the title TouchAreas receive input first.
+    // Click-catcher behind the titles — pressing empty strip area (or
+    // anywhere on the strip while a menu is open) dismisses the
+    // dropdown. `pointer-event` on down covers right/middle presses
+    // too (`clicked` is left-button only); WinForms treats any press
+    // outside the dropdowns as a dismiss. Declared first so the title
+    // TouchAreas receive input first.
     TouchArea {
         width: 100%;
         height: 100%;
-        clicked => {
-            root.open-index = -1;
-            root.index-changed(-1);
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.open-index = -1;
+                root.index-changed(-1);
+                root.outside-press();
+            }
         }
     }
 

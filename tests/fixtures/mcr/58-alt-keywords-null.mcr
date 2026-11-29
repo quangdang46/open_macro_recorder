@@ -1,0 +1,9 @@
+END IF
+END REPEAT
+OPEN URL
+END IF : x
+END REPEAT : y
+OPEN URL : http://example.com
+REPEAT : 1 : 0 : 0 :  : 0 : 0
+ENDREPEAT
+DELAY : 1

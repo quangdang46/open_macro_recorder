@@ -1,4 +1,4 @@
-// ColorPickerForm — port of EditForms/ColorPickerForm.cs (284x122 client,
+// ColorPickerForm — port of src-reference/MacroRecorder/MacroRecorder/ColorPickerForm.cs (284x122 client,
 // FixedToolWindow=5, TopMost). Live "color under mouse" readout: the WinForms
 // 100ms timer samples GetCursorPos/GetPixel; here Rust owns sampling and
 // writes the properties, `poll` fires every 100ms as the tick.
@@ -10,13 +10,11 @@ export component ColorPickerForm inherits DialogWindow {
     dark-chrome: chrome-dark;
     // C# FormBorderStyle=FixedToolWindow(5): fixed size (no
     // MinimumSize, no resize), tool caption, TopMost, CenterScreen.
-    // MinimizeBox/MaximizeBox keep their default true, so the caption
-    // carries all three buttons like the reference designer output.
+    // A FixedToolWindow caption carries ONLY the close button — the
+    // MinimizeBox/MaximizeBox defaults are ignored by the style.
     preferred-width: 284px;
     preferred-height: 145px;
     caption-height: 23px;
-    caption-show-min: true;
-    caption-show-max: true;
     default-font-size: 11px;
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;

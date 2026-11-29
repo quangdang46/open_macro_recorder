@@ -333,6 +333,10 @@ pub fn apply_settings_draft_to_form(draft: &SettingsDraft, form: &SettingsForm) 
     form.set_play_rec_forms_on_right(draft.play_rec_forms_on_right);
     form.set_hide_rec_confirmation(draft.hide_rec_confirmation);
     form.set_enable_mouse_rec(draft.enable_mouse_rec);
+    // `SettingsForm_Load` freezes rbRecMouse/rbNoRecMouse `.Enabled` at
+    // the load-time `cbEnableMouseRec.Checked` — `CheckedChanged` only
+    // toggles `grpMouse.Enabled`, never the radios' own flag.
+    form.set_mouse_radios_enabled(draft.enable_mouse_rec);
     form.set_enable_keyboard_rec(draft.enable_keyboard_rec);
     form.set_spy_mode(draft.spy_mode);
     form.set_record_mouse_moves(draft.record_mouse_moves);

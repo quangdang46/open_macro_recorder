@@ -99,6 +99,18 @@ export component PaletteRail inherits Rectangle {
             root.overflow-open = false;
         }
     }
+    // `palette-overflow-open` can also be set from Rust
+    // (popup_nav's `restore_overflow` writes it unconditionally) while
+    // the rail has no overflow button — never let the flag stay latched
+    // without an instantiated popup (it would stick in
+    // `menu-owns-keys`/`toolstrip-popup-open` and cover the list with
+    // the invisible-popup catcher).
+    changed overflow-open => {
+        if (root.overflow-open && !root.need-overflow) {
+            root.overflow-open = false;
+            root.popup-state-changed();
+        }
+    }
 
     callback insert-command(string);
     // Fired whenever `open-index`/`overflow-open` is (re)assigned inside
@@ -106,6 +118,10 @@ export component PaletteRail inherits Rectangle {
     // (`palette-hl`/`overflow-hl`) on every mouse open/close, matching
     // WinForms' no-selection-on-mouse-open rule.
     callback popup-state-changed();
+    // Fired when a NON-popup rail entry (plain button) is clicked —
+    // WinForms ToolStripManager closes every open dropdown before the
+    // item's action runs; the parent owns the other popups' state.
+    callback popup-dismiss-request();
 
     // Clipped entry column — the C# Table-layout ToolStrip shows only
     // what fits and clips the rest (no scroll, no overflow chevron).
@@ -209,6 +225,11 @@ export component PaletteRail inherits Rectangle {
                                 // top, so the row's rail-local y includes it.
                                 root.open-y = palette-row.y + 5px;
                             } else {
+                                // Plain rail button: WinForms
+                                // ToolStripManager closes every open
+                                // dropdown (caret/menu/overflow) before
+                                // the item action runs.
+                                root.popup-dismiss-request();
                                 root.insert-command(entry.action);
                             }
                             root.popup-state-changed();

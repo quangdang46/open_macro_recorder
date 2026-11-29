@@ -29,6 +29,18 @@ impl HeadlessHost {
     pub fn set_is_stopped_func(&mut self, func: impl Fn() -> bool + Send + Sync + 'static) {
         self.is_stopped_func = Some(Box::new(func));
     }
+
+    /// Host for playback loops that must NOT look stopped: installs a
+    /// `|| false` predicate so `is_stopped()` reports `false` instead of
+    /// the `HeadlessHost::new()` default of `true` (which would make the
+    /// engine believe playback already stopped). For real headless runs
+    /// that need a stop signal, use [`HeadlessHost::new`] +
+    /// [`set_is_stopped_func`](Self::set_is_stopped_func) with a live flag.
+    pub fn for_playback() -> Self {
+        let mut host = Self::new();
+        host.set_is_stopped_func(|| false);
+        host
+    }
 }
 
 impl Default for HeadlessHost {
@@ -211,6 +223,19 @@ mod tests {
     fn is_stopped_defaults_to_true() {
         let host = HeadlessHost::new();
         assert!(host.is_stopped());
+    }
+
+    #[test]
+    fn for_playback_reports_not_stopped() {
+        // `HeadlessHost::new()` defaults `is_stopped` to true (C#
+        // `IsStoppedFunc?.Invoke() ?? true`) — a footgun for playback
+        // loops. `for_playback` installs `|| false`.
+        let host = HeadlessHost::for_playback();
+        assert!(!host.is_stopped());
+        // stop_playback still just invokes the predicate (discards result).
+        let mut host = host;
+        host.stop_playback();
+        assert!(!host.is_stopped());
     }
 
     #[test]

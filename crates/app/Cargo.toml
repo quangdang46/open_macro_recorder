@@ -23,11 +23,32 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 directories.workspace = true
+# PlaybackForm strip for the compiled runner (W2-M1) — the same
+# `playback_strip.slint` component crates/ui uses, compiled here because
+# crates/app cannot depend on crates/ui (the dependency runs the other
+# way). `raw-window-handle-06` exposes `slint::Window::window_handle()`
+# for the borderless/topmost/no-activate native chrome.
+slint.workspace = true
+raw-window-handle.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # HKCU .mcr file association (internal notes.md E2) — same keys as the C#
 # `FileAssociate.CreateAssociation`.
 winreg = "0.52"
+# Strip chrome: SPI_GETWORKAREA placement + WS_EX_TOPMOST/
+# WS_EX_NOACTIVATE/WS_EX_TOOLWINDOW exstyle (strips.rs port).
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Strip chrome: NSWindow styleMask/level + NSScreen working area —
+# same objc2 generation crates/ui uses.
+objc2-app-kit.workspace = true
+objc2.workspace = true
+block2 = "0.6"
 
 [build-dependencies]
 winresource = "0.1.34"
+slint-build = "1"

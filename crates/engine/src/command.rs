@@ -702,9 +702,10 @@ pub struct UrlDialogFields {
 /// Port of `Hotkey.ToString()`/`GetStringRepresentation`: `"(none)"` when
 /// the hotkey is empty (keyCode == 0), else `keys_representation` — the
 /// `Enum.GetName(Keys)` table, NOT `key_name_by_vk` (`GetKeyByCode`).
-/// Original quirk kept verbatim: `vk <= 57` gets `Substring(1)` applied to
-/// the key name (so `D0` -> `"0"`, but also `Back` -> `"ack"`, `Menu` ->
-/// `"enu"` — faithful bug).
+/// Original quirk kept verbatim: vk 48-57 (D0-D9) gets `Substring(1)`
+/// applied to the key name (so `D0` -> `"0"`). IL-verified bound — the
+/// reference signed compare is an ILSpy artifact; keys below 48 keep
+/// their full name (`Menu` -> `"Menu"`, not `"enu"`).
 pub fn hotkey_string(vk: i32, mods: HotkeyModifiers) -> String {
     if vk == 0 {
         return "(none)".to_string();
@@ -864,6 +865,20 @@ pub fn unescape_text(s: &str) -> String {
 /// `rand_ms != 0`, returns immediately when the total is <= 2ms, otherwise
 /// sleeps in <=50ms slices checking the playback stop flag. Runs on the
 /// playback worker thread.
+///
+/// Wave-2 W2-L4 divergence (accepted): the C# sleeps via
+/// `MsgWaitForMultipleObjects(..., QS_ALLINPUT)` which wakes on ANY queued
+/// thread input message and calls `Application.DoEvents()` each iteration —
+/// necessary because WinForms playback ran ON the UI thread, so the pump
+/// kept the message loop (and marshalled `Control.Invoke` work) alive.
+/// The port's playback worker is a dedicated thread that never owned the
+/// UI message loop: the Slint UI thread runs its event loop independently
+/// and stays responsive during sleeps, and there is no thread-affine work
+/// to marshal (`run_on_ui_thread` only dispatches closures; it cannot pump
+/// the UI loop). The only residue is stop-check latency, bounded by the
+/// <=50ms slice granularity vs the C#'s input-wake promptness — well under
+/// any human-perceptible threshold. No pump is implemented because there
+/// is no UI-thread message queue on this thread to service.
 pub fn pause_execution(milliseconds: i32, randomize_ms: i32, playback: Option<&dyn PlaybackHost>) {
     let mut ms = milliseconds;
     if randomize_ms != 0 {
@@ -951,12 +966,16 @@ mod tests {
     }
 
     #[test]
-    fn hotkey_string_vk_le_57_strips_first_char() {
-        // Quirk: D0 -> "0", PageUp -> "ageUp", Menu -> "enu", Space -> "pace".
+    fn hotkey_string_strips_first_char_only_for_d_digits() {
+        // IL-verified quirk: Substring(1) applies to vk 48-57 (D0-D9)
+        // only. Keys below 48 keep their full enum name.
         assert_eq!(hotkey_string(48, HotkeyModifiers::NONE), "0");
-        assert_eq!(hotkey_string(33, HotkeyModifiers::NONE), "ageUp");
-        assert_eq!(hotkey_string(18, HotkeyModifiers::NONE), "enu");
-        assert_eq!(hotkey_string(32, HotkeyModifiers::NONE), "pace");
+        assert_eq!(hotkey_string(57, HotkeyModifiers::NONE), "9");
+        assert_eq!(hotkey_string(33, HotkeyModifiers::NONE), "PageUp");
+        assert_eq!(hotkey_string(18, HotkeyModifiers::NONE), "Menu");
+        assert_eq!(hotkey_string(32, HotkeyModifiers::NONE), "Space");
+        assert_eq!(hotkey_string(8, HotkeyModifiers::NONE), "Back");
+        assert_eq!(hotkey_string(13, HotkeyModifiers::NONE), "Return");
     }
 
     #[test]

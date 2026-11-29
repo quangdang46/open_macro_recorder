@@ -1,4 +1,4 @@
-// SettingsForm — port of EditForms/SettingsForm.cs (499x377 client).
+// SettingsForm — port of src-reference/MacroRecorder/MacroRecorder/SettingsForm.cs (499x377 client).
 // TabControl 475x324 @ (12,12) with FOUR tabs in designer add-order:
 //   General (tabPage3), Recording settings (tabPage1),
 //   Playback settings (tabPage2), Keyboard shortcuts (hotkeys) (tabPage4).
@@ -83,6 +83,13 @@ export component SettingsForm inherits DialogWindow {
 
     // ---- Recording tab (tabPage1) ---------------------------------------
     in-out property <bool> enable-mouse-rec: false;
+    // rbRecMouse/rbNoRecMouse `.Enabled` is assigned ONCE in
+    // SettingsForm_Load (= cbEnableMouseRec.Checked at load time) and is
+    // NOT touched by cbEnableMouseRec_CheckedChanged — unlike every
+    // sibling inside grpMouse the radio pair does NOT follow the live
+    // checkbox (only grpMouse.Enabled does). Frozen at the load-time
+    // value; set once by `apply_settings_draft_to_form`.
+    in property <bool> mouse-radios-enabled: true;
     in-out property <bool> enable-keyboard-rec: false;
     in-out property <bool> spy-mode: false;
     // rbRecMouse.Checked == Settings.RecordMouseMoves.
@@ -348,7 +355,8 @@ export component SettingsForm inherits DialogWindow {
                 text: "Record mouse clicks only (recommended\nto record fast resource-intensive scripts)";
                 checked: !root.record-mouse-moves;
                 tab-stop: !root.record-mouse-moves;
-                enabled: root.enable-mouse-rec;
+                // Frozen at Load — see `mouse-radios-enabled`.
+                enabled: root.mouse-radios-enabled;
                 clicked => { root.record-mouse-moves = false; }
             }
             WinRadioML {
@@ -359,7 +367,8 @@ export component SettingsForm inherits DialogWindow {
                 text: "Record mouse movement also\n(recommended for tutorials, presentations)";
                 checked: root.record-mouse-moves;
                 tab-stop: root.record-mouse-moves;
-                enabled: root.enable-mouse-rec;
+                // Frozen at Load — see `mouse-radios-enabled`.
+                enabled: root.mouse-radios-enabled;
                 clicked => { root.record-mouse-moves = true; }
             }
             WinCheckBox {

@@ -108,7 +108,7 @@ fn notify_cb(
     }
     // `EnableRaisingEvents = false` around `SaveFile`: events
     // observed while our write is in flight are dropped.
-    if writing.load(Ordering::Relaxed) {
+    if writing.load(Ordering::SeqCst) {
         return;
     }
     for p in event.paths {
@@ -188,7 +188,7 @@ impl FileWatch {
         // `writing` first: a notify event landing between the two stores
         // must see the drop flag, not a self_writes entry whose bytes
         // don't match the not-yet-written file (spurious reload prompt).
-        self.writing.store(true, Ordering::Relaxed);
+        self.writing.store(true, Ordering::SeqCst);
         self.self_writes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -197,7 +197,7 @@ impl FileWatch {
 
     /// Re-arm event delivery after [`FileWatch::begin_self_write`].
     pub fn end_self_write(&self) {
-        self.writing.store(false, Ordering::Relaxed);
+        self.writing.store(false, Ordering::SeqCst);
     }
 
     /// Drain queued change events (called from the shell tick).

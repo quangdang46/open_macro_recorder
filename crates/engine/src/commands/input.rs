@@ -283,9 +283,9 @@ fn dotnet_to_chrono_format(fmt: &str) -> String {
                     j += 1;
                 }
                 let run = j - i;
-                // Era specifiers 'g'/'G' return empty (Gregorian era is
-                // implicit); all other outcomes are handled inside
-                // `chrono_specifier` (including FormatException panics).
+                // Era specifiers 'g'/'G' are resolved inside
+                // `chrono_specifier` like every other specifier
+                // (including FormatException panics).
                 out.push_str(&chrono_specifier(c, run));
                 i = j;
             }
@@ -347,34 +347,27 @@ fn chrono_specifier(c: char, n: usize) -> String {
             5 => sentinel("D5"),
             _ => dotnet_format_exception(),
         },
-        'H' => {
-            if n == 1 {
-                "%-H".to_string()
-            } else {
-                "%H".to_string()
-            }
-        }
-        'h' => {
-            if n == 1 {
-                "%-I".to_string()
-            } else {
-                "%I".to_string()
-            }
-        }
-        'm' => {
-            if n == 1 {
-                "%-M".to_string()
-            } else {
-                "%M".to_string()
-            }
-        }
-        's' => {
-            if n == 1 {
-                "%-S".to_string()
-            } else {
-                "%S".to_string()
-            }
-        }
+        'H' => match n {
+            1 => "%-H".to_string(),
+            2 => "%H".to_string(),
+            // .NET throws FormatException on runs of 3+ 'H'.
+            _ => dotnet_format_exception(),
+        },
+        'h' => match n {
+            1 => "%-I".to_string(),
+            2 => "%I".to_string(),
+            _ => dotnet_format_exception(),
+        },
+        'm' => match n {
+            1 => "%-M".to_string(),
+            2 => "%M".to_string(),
+            _ => dotnet_format_exception(),
+        },
+        's' => match n {
+            1 => "%-S".to_string(),
+            2 => "%S".to_string(),
+            _ => dotnet_format_exception(),
+        },
         // .NET 'f'..'fffffff' = exactly n fractional digits, no decimal
         // point (chrono's `%.Nf` always emits the point, so this goes
         // through the sentinel path); 8+ repeats are a FormatException.
@@ -405,11 +398,25 @@ fn chrono_specifier(c: char, n: usize) -> String {
                 "%p".to_string()
             }
         }
-        // .NET 'K' = "Z" for zero offset else ±hh:mm — approximated by the
-        // always-offset form (documented residual).
-        'K' => "%:z".to_string(),
-        // .NET 'k' = hour 0-23 (the 'K'/'k' pair is offset-vs-hour).
-        'k' => "%H".to_string(),
+        // .NET 'K' is a single-specifier-only custom format ("Z" for a
+        // zero offset else ±hh:mm) — approximated by the always-offset
+        // form (documented residual); 'KK'+ throws FormatException.
+        'K' => {
+            if n == 1 {
+                "%:z".to_string()
+            } else {
+                dotnet_format_exception()
+            }
+        }
+        // .NET 'k' = hour 0-23 UNPADDED (the 'K'/'k' pair is
+        // offset-vs-hour); 'kk'+ throws FormatException.
+        'k' => {
+            if n == 1 {
+                "%-H".to_string()
+            } else {
+                dotnet_format_exception()
+            }
+        }
         'z' => match n {
             1 => sentinel("z1"),
             2 => sentinel("z2"),
@@ -420,7 +427,20 @@ fn chrono_specifier(c: char, n: usize) -> String {
             4 => "%Z".to_string(),
             _ => dotnet_format_exception(),
         },
-        'g' | 'G' => String::new(),
+        // .NET 'g'/'gg' = abbreviated era name, 'ggg'+ = full era
+        // name; the app's Gregorian calendar yields "A.D."/
+        // "Anno Domini" (chrono has no era item, so these are
+        // emitted as literal text — neither contains '%').
+        'g' => {
+            if n <= 2 {
+                "A.D.".to_string()
+            } else {
+                "Anno Domini".to_string()
+            }
+        }
+        // 'G' is not a .NET custom-format specifier (the single-char
+        // "G" standard pattern is handled earlier) -> FormatException.
+        'G' => dotnet_format_exception(),
         // Any other letter is not a .NET custom-format specifier —
         // DateTime.ToString throws FormatException (e.g. 'e', 'w', 'q').
         _ => dotnet_format_exception(),
@@ -2048,9 +2068,11 @@ mod tests {
         assert!(z.starts_with('+') || z.starts_with('-'));
         let z2 = format_local_now("zz");
         assert!(z2.len() >= 3);
-        // 'k' = hour 0-23 (paired with 'K' = offset designator).
+        // 'k' = hour 0-23 UNPADDED (paired with 'K' = offset designator).
         let k = format_local_now("k");
-        assert!(k.parse::<u32>().is_ok() && k.parse::<u32>().unwrap() <= 23);
+        let k_hour = k.parse::<u32>().unwrap();
+        assert!(k_hour <= 23, "{k:?}");
+        assert_eq!(k, k_hour.to_string(), "'k' must be unpadded: {k:?}");
         // 'y'/'yy' = two-digit year, 'yyy'+ = full.
         assert_eq!(format_local_now("yy").len(), 2);
         assert!(format_local_now("yyy").len() >= 3);
@@ -2151,5 +2173,102 @@ mod tests {
                 by + n
             );
         }
+    }
+
+    #[test]
+    fn randomize_coordinates_by_negative_wrapped_span_succeeds() {
+        // C# `r.Next(n * 2) - n` with unchecked int math: for
+        // n = -(2^30) - 1, `n*2` wraps to +2 (positive), `Next(2)`
+        // succeeds, and the subtract/adds wrap — the command must NOT
+        // panic. Only n <= -2^30 with a wrapped-NEGATIVE span (i.e.
+        // n = -2^30 exactly, where `n*2` wraps to i32::MIN) throws.
+        let commands = Vec::new();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut m = mouse_at(10, -20, -(1i32 << 30) - 1);
+        run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        // rx in [0, 2): x = 10 + (rx - n) wrapping — a real cursor move
+        // happened (not the panic path's no-move).
+        assert!(host.cursor.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn randomize_coordinates_by_negative_boundary_panics() {
+        // n = -(2^30): `n * 2` wraps to i32::MIN < 0 -> C#
+        // `Next(negative)` throws -> the port panics with the same
+        // "out of range" message before any cursor move.
+        let commands = Vec::new();
+        let host = mock_host();
+        let mut playback = mock_playback();
+        let settings = Settings::default();
+        let mut m = mouse_at(0, 0, -(1i32 << 30));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(&mut m, 0, &commands, &host, &mut playback, &settings);
+        }));
+        let err = result.expect_err("n = -2^30 must panic like C# Next(n*2)");
+        let msg = err
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| err.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(msg.contains("out of range"), "panic message: {msg}");
+        assert_eq!(*host.cursor.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn dotnet_date_format_tt_zz_run_length_bounds() {
+        // 'tt' (2) is valid -> AM/PM; 'ttt' (3) is a .NET
+        // FormatException. Same boundary for 'z': 'zzzz' (4) is the
+        // timezone display name, 'zzzzz' (5+) throws.
+        assert!(matches!(
+            std::panic::catch_unwind(|| format_local_now("tt")),
+            Ok(_)
+        ));
+        assert!(std::panic::catch_unwind(|| format_local_now("ttt")).is_err());
+        assert!(matches!(
+            std::panic::catch_unwind(|| format_local_now("zzzz")),
+            Ok(_)
+        ));
+        assert!(std::panic::catch_unwind(|| format_local_now("zzzzz")).is_err());
+    }
+
+    #[test]
+    fn dotnet_date_format_hms_k_run_length_bounds() {
+        // .NET allows at most 2 repeats of H/h/m/s (1 = unpadded,
+        // 2 = zero-padded); 3+ is a FormatException. 'K' and 'k' are
+        // single-specifier-only — any repeat throws.
+        for spec in ["HHH", "hhh", "mmm", "sss", "KK", "kk", "kkk"] {
+            assert!(
+                std::panic::catch_unwind(|| format_local_now(spec)).is_err(),
+                "{spec:?} must be a FormatException"
+            );
+        }
+        for spec in ["HH", "hh", "mm", "ss", "K"] {
+            assert!(
+                matches!(std::panic::catch_unwind(|| format_local_now(spec)), Ok(_)),
+                "{spec:?} must format"
+            );
+        }
+    }
+
+    #[test]
+    fn dotnet_date_format_era_specifiers() {
+        // .NET 'g'/'gg' = abbreviated era, 'ggg'+ = full era name;
+        // the Gregorian calendar gives "A.D." / "Anno Domini".
+        // (A lone 'g' is the standard general-date specifier, so use
+        // multi-char formats to reach the custom specifier path.)
+        assert_eq!(format_local_now("'x' g"), "x A.D.");
+        assert_eq!(format_local_now("gg"), "A.D.");
+        assert_eq!(format_local_now("ggg"), "Anno Domini");
+        assert_eq!(format_local_now("gggg"), "Anno Domini");
+        // 'G' is not a custom specifier -> FormatException (a lone 'G'
+        // is the standard general date/time pattern and stays valid).
+        assert!(std::panic::catch_unwind(|| format_local_now("GG")).is_err());
+        assert!(std::panic::catch_unwind(|| format_local_now("gG")).is_err());
+        assert!(matches!(
+            std::panic::catch_unwind(|| format_local_now("G")),
+            Ok(_)
+        ));
     }
 }

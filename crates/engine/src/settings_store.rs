@@ -12,14 +12,35 @@
 //! - `WindowTop/Left/Width/Height` persist in JSON like every other
 //!   setting — C# keeps them in the same registry key as the rest of
 //!   `Settings`, and JSON is our single store (see the field comment on
-//!   [`Settings`]).
+//!   [`Settings`]). Their `-1` "unset" sentinel is never written: unset
+//!   keys are omitted on save so a stored `-1` stays distinguishable
+//!   (audit F1 — stored negatives clamp to 0, absent keys centre).
 //! - The `PausePlayKey == 19 -> P+Ctrl` migration is a registry-path quirk
 //!   in C#; we apply it on every JSON load since JSON is our only store.
+//! - W4-M8: loads are per-field tolerant — one wrong-typed JSON field
+//!   falls back to that field's default instead of resetting all 37
+//!   settings (the C# registry reads each value independently; serde's
+//!   container `default` cannot express that, so each key is validated
+//!   in isolation — see [`parse_settings_lenient`]).
+//! - W4-H1: saves merge per-key. C# `Settings.Save` writes each value
+//!   individually via registry `SetValue`, so the recorder and launcher
+//!   processes can never clobber values they didn't touch. The JSON
+//!   store is a single file, so [`save_settings_to`] re-reads the
+//!   current document and overlays only the keys THIS process changed
+//!   since its last load (tracked via a per-path snapshot recorded by
+//!   [`load_settings_from`] / refreshed after every successful save).
+//!   Keys this process never touched keep whatever the file currently
+//!   holds — a newer value written by another process wins. Foreign
+//!   keys (`Email`/`Code`/`Hotkey*`/`RecentFile*` equivalents stored by
+//!   sibling stores, or unknown keys) are preserved verbatim, matching
+//!   `SetValue`'s never-delete semantics. See [`merge_settings_document`].
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -65,18 +86,29 @@ pub fn load_settings() -> Settings {
             // E1 one-time import: a missing JSON store on Windows means
             // first run of the port — pull `HKCU\Software\OpenMacroRecorder\Macro
             // Recorder` once and persist it so later loads stay JSON.
-            // A present-but-CORRUPT file also triggers the import: the
+            // A present-but-UNUSABLE file also triggers the import: the
             // xplat non-atomic save could leave torn JSON that would
-            // otherwise shadow the HKCU values forever.
+            // otherwise shadow the HKCU values forever. "Unusable" now
+            // means "not a JSON object" — a wrong-typed FIELD is handled
+            // per-field by `parse_settings_lenient` (W4-M8) and no longer
+            // discards the whole document, so it must not trigger import.
             #[cfg(windows)]
             let registry_shadowed = match fs::read_to_string(&path) {
-                Ok(text) => serde_json::from_str::<Settings>(&text).is_err(),
+                Ok(text) => !matches!(
+                    serde_json::from_str::<serde_json::Value>(&text),
+                    Ok(serde_json::Value::Object(_))
+                ),
                 Err(_) => true,
             };
             #[cfg(windows)]
             if registry_shadowed {
                 if let Some(mut imported) = import_windows_registry_settings() {
                     apply_pause_play_key_migration(&mut imported);
+                    // Imported values were never "loaded" by this
+                    // process — drop any stale snapshot so the save
+                    // below writes the full imported document instead
+                    // of diffing against keys this process didn't set.
+                    clear_settings_snapshot(&path);
                     let _ = save_settings_to(&path, &imported);
                     return imported;
                 }
@@ -88,13 +120,81 @@ pub fn load_settings() -> Settings {
 }
 
 /// Load settings from `path` with the same fallbacks as [`load_settings`].
+///
+/// Per-field tolerant (W4-M8): a wrong-typed field falls back to that
+/// field's default while the other fields still load — see
+/// [`parse_settings_lenient`]. Also records the per-path snapshot that
+/// [`save_settings_to`] diffs against for the per-key merge (W4-H1).
 pub fn load_settings_from(path: &Path) -> Settings {
     let mut settings = match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str::<Settings>(&text).unwrap_or_default(),
+        Ok(text) => {
+            let mut s = parse_settings_lenient(&text);
+            normalize_stored_window_origin(&text, &mut s);
+            s
+        }
         Err(_) => Settings::default(),
     };
     apply_pause_play_key_migration(&mut settings);
+    record_settings_snapshot(path, &settings);
     settings
+}
+
+/// W4-M8: per-field tolerant document parse. C# `Settings.Load` reads
+/// each registry value independently (`GetValue` per key), so one bad
+/// value only affects that setting — the port's previous whole-document
+/// `serde_json::from_str(...).unwrap_or_default()` let ONE wrong-typed
+/// field reset all 37 settings, a bigger blast radius than the original.
+/// serde's container `#[serde(default)]` cannot express per-field
+/// fallback, so each top-level key is validated IN ISOLATION: a
+/// single-key probe `{"K": v}` must deserialize as `Settings` for the
+/// pair to survive into the final parse; a failing field is dropped and
+/// `#[serde(default)]` supplies that field's default on the final pass.
+/// Fields are independent (no cross-field validation in `Settings`), so
+/// per-key probing is exact. Unknown keys pass the probe (serde ignores
+/// them) and are ignored by the final parse as before. A non-object
+/// top level still yields pure defaults, matching the old corrupt-file
+/// fallback.
+fn parse_settings_lenient(text: &str) -> Settings {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text)
+    else {
+        return Settings::default();
+    };
+    let mut clean = serde_json::Map::with_capacity(map.len());
+    for (key, value) in map {
+        let mut probe = serde_json::Map::new();
+        probe.insert(key.clone(), value.clone());
+        if serde_json::from_value::<Settings>(serde_json::Value::Object(probe)).is_ok() {
+            clean.insert(key, value);
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(clean)).unwrap_or_default()
+}
+
+/// audit/runtime-settings.md F1: `-1` is the port's "never stored"
+/// sentinel for `WindowTop`/`WindowLeft` (the C# registry `GetValue`
+/// defaults are screen-relative and computed at apply time), but serde's
+/// container `default` cannot distinguish a MISSING key from a stored
+/// `-1`. The C# `Settings.WindowTop`/`WindowLeft` getters clamp ANY
+/// stored `<0` — and anything above `WorkingArea - 50` — to `0`
+/// (`Settings.cs:117-149`), so a stored `-1` must clamp to 0 as well,
+/// not centre. When the raw JSON shows the key present with value
+/// `-1`, rewrite it to `0` — the exact value the C# getter yields — so
+/// the apply-time `csharp_window_origin` (ui/main.rs) takes the same
+/// branch as any other stored value. Other negatives pass through raw
+/// and clamp downstream identically.
+fn normalize_stored_window_origin(text: &str, settings: &mut Settings) {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text)
+    else {
+        return;
+    };
+    for (key, slot) in [
+        ("WindowTop", &mut settings.window_top),
+        ("WindowLeft", &mut settings.window_left),
+    ] {
+        if map.get(key).and_then(serde_json::Value::as_i64) == Some(-1) {
+            *slot = 0;
+        }
+    }
 }
 
 /// Write `settings` as JSON to the platform path, creating the config
@@ -163,15 +263,184 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
     }
 }
 
+// ---------------- per-key merge state (W4-H1) ----------------
+//
+// C# `Settings.Save` writes each value individually via registry
+// `SetValue`, so the recorder, launcher and compiled-runner processes
+// only ever write the values THEY touched — a stale in-memory copy
+// cannot revert another process's edits. The JSON store is one file,
+// so we reproduce that granularity with a per-path snapshot: the last
+// `Settings` document this process loaded (or last wrote). On save we
+// diff the current in-memory settings against that snapshot and overlay
+// ONLY the changed keys onto the freshly-read on-disk document.
+//
+// Snapshot = the serialized settings document (same shape
+// [`settings_to_json_map`] produces, `Window*` `-1` keys already
+// omitted). It deliberately stores OUR serialization — not the raw disk
+// bytes — so "changed" means "this process's value differs from what it
+// last knew", which is exactly the set of `SetValue` calls C# would
+// have made.
+
+type SettingsDocument = serde_json::Map<String, serde_json::Value>;
+
+static SETTINGS_SNAPSHOTS: Mutex<Option<HashMap<PathBuf, SettingsDocument>>> =
+    Mutex::new(None);
+
+fn settings_snapshots(
+) -> std::sync::MutexGuard<'static, Option<HashMap<PathBuf, SettingsDocument>>> {
+    // A poisoned lock just means a previous holder panicked mid-update;
+    // the map contents stay valid, so recover rather than propagate.
+    SETTINGS_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Canonicalize when possible so `load_settings_from`/`save_settings_to`
+/// callers passing different spellings of the same file still share a
+/// snapshot; fall back to the given path (first save before the file
+/// exists cannot canonicalize, but both sides then use the same raw
+/// path anyway).
+fn snapshot_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Record `settings` as this process's last-known document for `path`.
+fn record_settings_snapshot(path: &Path, settings: &Settings) {
+    if let Ok(doc) = settings_to_json_map(settings) {
+        settings_snapshots()
+            .get_or_insert_with(HashMap::new)
+            .insert(snapshot_key(path), doc);
+    }
+}
+
+/// Drop the snapshot for `path` — used by the Windows registry-import
+/// path, which writes settings this process never loaded and must not
+/// diff against a stale snapshot.
+#[allow(dead_code)] // called only from the #[cfg(windows)] import branch
+fn clear_settings_snapshot(path: &Path) {
+    if let Some(map) = settings_snapshots().as_mut() {
+        map.remove(&snapshot_key(path));
+    }
+}
+
+/// Serialize `settings` to the JSON object written on save — all fields
+/// PascalCase, with the `Window*` `-1` unset sentinel omitted (absent =
+/// centred `GetValue` default; a stored `-1` would clamp to 0 — audit
+/// F1). Shared by the save path and the snapshot diff so both compare
+/// identical shapes.
+fn settings_to_json_map(settings: &Settings) -> io::Result<SettingsDocument> {
+    let mut value = serde_json::to_value(settings)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if let serde_json::Value::Object(map) = &mut value {
+        for key in ["WindowTop", "WindowLeft", "WindowWidth", "WindowHeight"] {
+            if map.get(key).and_then(serde_json::Value::as_i64) == Some(-1) {
+                map.remove(key);
+            }
+        }
+        return Ok(std::mem::take(map));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "settings did not serialize to a JSON object",
+    ))
+}
+
+/// The current on-disk document as a raw JSON object. Foreign keys are
+/// preserved verbatim — in C# the same registry key also holds `Email`/
+/// `Code`, `Hotkey{n}*`, `RecentFile{n}` etc., and per-value `SetValue`
+/// never deletes them, so neither do we. Missing, unreadable, corrupt
+/// or non-object content yields an empty map (the merge then writes
+/// every known key, same as the pre-merge whole-file save).
+fn read_settings_document(path: &Path) -> SettingsDocument {
+    let Ok(text) = fs::read_to_string(path) else {
+        return SettingsDocument::new();
+    };
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => SettingsDocument::new(),
+    }
+}
+
+/// Merge `ours` (this process's serialized settings) into the current
+/// on-disk document, per key:
+///
+/// - **changed since this process's last load** (`ours` differs from
+///   the recorded snapshot) -> our value wins. Per-key last-writer-wins
+///   is the `SetValue` analogue: two processes editing DIFFERENT keys
+///   no longer lose each other's writes.
+/// - **unchanged** -> keep the file's CURRENT value verbatim, even when
+///   it differs from ours — that difference means another process wrote
+///   the key after we loaded, and C# would not have overwritten it
+///   either (we never called the setter). Known limitation shared with
+///   C#: if WE changed a key and another process changed it later, the
+///   later write wins only until our next save of that same key.
+/// - **absent from `ours` but present in the snapshot** — a `Window*`
+///   geometry field reset to the `-1` "unset" sentinel — -> the key is
+///   REMOVED from the merged document. This is the JSON encoding of
+///   "the value is not stored" (absent keys reload as unset/centred;
+///   a literal `-1` would clamp to 0 — audit F1). C# has no unset
+///   operation (`SetValue` only writes), so deletion is a deliberate,
+///   documented divergence required by our sentinel encoding; it only
+///   ever removes keys THIS process changed.
+/// - **no snapshot** (this process never loaded the file — e.g. a
+///   first-run save or the registry import) -> write every known key,
+///   preserving foreign keys already on disk. Same coverage as the old
+///   whole-file write for the settings schema.
+fn merge_settings_document(path: &Path, ours: &SettingsDocument) -> SettingsDocument {
+    let mut merged = read_settings_document(path);
+    let snapshots = settings_snapshots();
+    let snapshot = snapshots
+        .as_ref()
+        .and_then(|map| map.get(&snapshot_key(path)));
+    match snapshot {
+        Some(snapshot) => {
+            for (key, value) in ours {
+                // Write when the value changed since our last load, or
+                // when the file simply lacks the key (e.g. first save
+                // after a foreign writer produced a partial document).
+                if snapshot.get(key) != Some(value) || !merged.contains_key(key) {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+            // Keys we unset since the snapshot (Window* -1 omission):
+            // remove them so "unset" round-trips as absent.
+            for key in snapshot.keys() {
+                if !ours.contains_key(key) {
+                    merged.remove(key);
+                }
+            }
+        }
+        None => {
+            for (key, value) in ours {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    merged
+}
+
 /// Write `settings` to `path` as compact JSON (same shape as C#
-/// `JsonSerializer.Serialize(new SettingsData { .. })`).
+/// `JsonSerializer.Serialize(new SettingsData { .. })`), merged
+/// per-key against the current file contents — see
+/// [`merge_settings_document`] for the W4-H1 semantics. Still atomic
+/// via [`write_json_atomic`]; the merge only changes WHICH keys land in
+/// the document, not how it is written.
 pub fn save_settings_to(path: &Path, settings: &Settings) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let json = serde_json::to_string(settings)
+    let ours = settings_to_json_map(settings)?;
+    let merged = merge_settings_document(path, &ours);
+    let json = serde_json::to_string(&serde_json::Value::Object(merged))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    write_json_atomic(path, &json)
+    write_json_atomic(path, &json)?;
+    // The file now holds `merged`; our last-known document is OUR
+    // serialization (`ours`), NOT `merged` — unchanged keys may carry
+    // foreign values we must keep deferring to on the next save. This
+    // also makes a save->revert->save sequence write the reverted value
+    // (the first save moved the snapshot forward).
+    settings_snapshots()
+        .get_or_insert_with(HashMap::new)
+        .insert(snapshot_key(path), ours);
+    Ok(())
 }
 
 /// Original migration (Settings.cs static ctor, registry path): a stored
@@ -394,8 +663,11 @@ fn reg_bool(key: &winreg::RegKey, name: &str, default: bool) -> bool {
 /// Read `Settings.Load`'s registry table verbatim — every `GetValue`
 /// default mirrored, including the `HideRecordingConfimation` typo and
 /// the `PausePlayKey == 19` migration. Window geometry uses `-1` (unset)
-/// for missing values: the C# screen-relative defaults are computed at
-/// apply time, which our `-1` sentinel already reproduces.
+/// ONLY for missing values: the C# screen-relative defaults are computed
+/// at apply time, which our `-1` sentinel already reproduces. A stored
+/// `-1` is NOT unset — the C# `WindowTop`/`WindowLeft` getters clamp any
+/// stored `<0` to 0 (audit F1) — so it is normalized to 0 here, the same
+/// rewrite [`normalize_stored_window_origin`] applies to JSON.
 #[cfg(windows)]
 fn import_windows_registry_settings() -> Option<Settings> {
     let key = registry_key()?;
@@ -440,8 +712,14 @@ fn import_windows_registry_settings() -> Option<Settings> {
         play_rec_forms_on_the_right: reg_bool(&key, "PlayRecFormsOnTheRight", false),
         // Registry keeps the original "Confimation" typo; JSON does not.
         hide_recording_confirmation: reg_bool(&key, "HideRecordingConfimation", false),
-        window_top: reg_i32_opt(&key, "WindowTop").unwrap_or(-1),
-        window_left: reg_i32_opt(&key, "WindowLeft").unwrap_or(-1),
+        // Stored -1 clamps to 0 like every other negative (C# getter);
+        // only a MISSING value keeps the -1 unset sentinel (audit F1).
+        window_top: reg_i32_opt(&key, "WindowTop")
+            .map(|v| if v == -1 { 0 } else { v })
+            .unwrap_or(-1),
+        window_left: reg_i32_opt(&key, "WindowLeft")
+            .map(|v| if v == -1 { 0 } else { v })
+            .unwrap_or(-1),
         window_width: reg_i32_opt(&key, "WindowWidth").unwrap_or(-1),
         window_height: reg_i32_opt(&key, "WindowHeight").unwrap_or(-1),
         ..Settings::default()
@@ -705,6 +983,215 @@ mod tests {
         assert_eq!(s.window_top, -1);
         assert_eq!(s.window_height, -1);
         assert_eq!(s.number_of_playbacks, 1);
+    }
+
+    #[test]
+    fn stored_window_origin_minus_one_clamps_to_zero() {
+        // audit F1: a stored -1 is NOT the unset sentinel — the C#
+        // WindowTop/WindowLeft getters clamp any stored <0 to 0.
+        let path = temp_file("win-origin-neg1");
+        fs::write(&path, br#"{"WindowTop":-1,"WindowLeft":-1}"#).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.window_top, 0);
+        assert_eq!(loaded.window_left, 0);
+    }
+
+    #[test]
+    fn missing_window_origin_keys_keep_unset_sentinel() {
+        // Absent keys keep -1 (the centred `GetValue` default path);
+        // other negatives pass through raw for the apply-time clamp.
+        let path = temp_file("win-origin-missing");
+        fs::write(&path, br#"{"PlaybackSpeed":7}"#).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.window_top, -1);
+        assert_eq!(loaded.window_left, -1);
+
+        let path = temp_file("win-origin-neg5");
+        fs::write(&path, br#"{"WindowTop":-5,"WindowLeft":-2}"#).unwrap();
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.window_top, -5);
+        assert_eq!(loaded.window_left, -2);
+    }
+
+    #[test]
+    fn unset_window_geometry_keys_are_omitted_on_save() {
+        // The -1 unset sentinel must never reach the file: an absent
+        // key reloads as unset (centred default), while a stored -1
+        // would clamp to 0 (audit F1).
+        let path = temp_file("win-origin-omit");
+        save_settings_to(&path, &Settings::default()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        for key in [
+            "\"WindowTop\"",
+            "\"WindowLeft\"",
+            "\"WindowWidth\"",
+            "\"WindowHeight\"",
+        ] {
+            assert!(!text.contains(key), "{key} should be absent: {text}");
+        }
+        let loaded = load_settings_from(&path);
+        assert_eq!(loaded.window_top, -1);
+        assert_eq!(loaded.window_height, -1);
+    }
+
+    /// W4-M8: one wrong-typed field falls back to ITS default while the
+    /// other fields still load — the C# per-value `GetValue` analogue.
+    /// Previously `unwrap_or_default()` reset all 37 settings.
+    #[test]
+    fn bad_typed_field_falls_back_per_field() {
+        let path = temp_file("lenient-field");
+        fs::write(
+            &path,
+            br#"{"PlaybackSpeed":"fast","NumberOfPlaybacks":42,"PauseOnMouse":true,"WindowTop":"100"}"#,
+        )
+        .unwrap();
+        let s = load_settings_from(&path);
+        // Bad fields -> their own defaults...
+        assert_eq!(s.playback_speed, Settings::default().playback_speed);
+        assert_eq!(s.window_top, -1);
+        // ...good fields survive.
+        assert_eq!(s.number_of_playbacks, 42);
+        assert!(s.pause_on_mouse);
+    }
+
+    /// W4-M8: `null` and wrong-typed bools/modifiers are per-field too;
+    /// non-object documents still yield pure defaults.
+    #[test]
+    fn lenient_parse_still_defaults_whole_non_object() {
+        let path = temp_file("lenient-nonobject");
+        fs::write(&path, b"[1,2,3]").unwrap();
+        assert_eq!(
+            serde_json::to_string(&load_settings_from(&path)).unwrap(),
+            serde_json::to_string(&Settings::default()).unwrap()
+        );
+        let path = temp_file("lenient-nulls");
+        fs::write(
+            &path,
+            br#"{"PlaybackSpeed":null,"SpyMode":"yes","AbortPlayKeyMod":true,"NumberOfPlaybacks":7}"#,
+        )
+        .unwrap();
+        let s = load_settings_from(&path);
+        assert_eq!(s.playback_speed, 5);
+        assert!(!s.spy_mode);
+        assert_eq!(s.abort_play_key_mod, HotkeyModifiers::CONTROL);
+        assert_eq!(s.number_of_playbacks, 7);
+    }
+
+    /// W4-H1: a save after load must NOT revert keys another process
+    /// wrote since our load — only keys this process actually changed
+    /// are overlaid. Simulates: we load, the "launcher" rewrites
+    /// `PlaybackSpeed`, we change `PauseOnMouse` and save.
+    #[test]
+    fn save_merges_per_key_preserving_foreign_writes() {
+        let path = temp_file("merge-foreign");
+        fs::write(&path, br#"{"PlaybackSpeed":5,"PauseOnMouse":false}"#).unwrap();
+        let mut ours = load_settings_from(&path);
+        assert_eq!(ours.playback_speed, 5);
+
+        // "Other process" edits the file directly.
+        fs::write(&path, br#"{"PlaybackSpeed":9,"PauseOnMouse":false,"FutureKey":"keep"}"#)
+            .unwrap();
+
+        // We change ONE key and save our (stale) in-memory copy.
+        ours.pause_on_mouse = true;
+        save_settings_to(&path, &ours).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        // Our change landed...
+        assert_eq!(doc["PauseOnMouse"], serde_json::json!(true));
+        // ...the foreign PlaybackSpeed edit survived (would have been
+        // reverted to 5 by the old whole-file write)...
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(9));
+        // ...and the foreign unknown key is preserved (SetValue never
+        // deletes sibling values).
+        assert_eq!(doc["FutureKey"], serde_json::json!("keep"));
+    }
+
+    /// W4-H1: when THIS process changes a key, our value wins even if
+    /// the file holds a different (foreign) value — per-key
+    /// last-writer-wins.
+    #[test]
+    fn save_overwrites_only_changed_keys() {
+        let path = temp_file("merge-changed");
+        fs::write(&path, br#"{"PlaybackSpeed":5,"NumberOfPlaybacks":1}"#).unwrap();
+        let mut ours = load_settings_from(&path);
+        // Foreign process bumps NumberOfPlaybacks after our load.
+        fs::write(&path, br#"{"PlaybackSpeed":5,"NumberOfPlaybacks":3}"#).unwrap();
+        // We change PlaybackSpeed only.
+        ours.playback_speed = 7;
+        save_settings_to(&path, &ours).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(7));
+        assert_eq!(doc["NumberOfPlaybacks"], serde_json::json!(3));
+    }
+
+    /// W4-H1: unsetting a `Window*` geometry field (back to the `-1`
+    /// sentinel) removes the key from the document — the JSON encoding
+    /// of "not stored" — while a foreign Window value written after our
+    /// load for an UNCHANGED field is preserved.
+    #[test]
+    fn save_removes_unset_window_keys_only_when_changed() {
+        let path = temp_file("merge-window");
+        fs::write(&path, br#"{"WindowTop":100,"WindowLeft":50}"#).unwrap();
+        let mut ours = load_settings_from(&path);
+        assert_eq!(ours.window_top, 100);
+
+        // We unset WindowTop; foreign process sets WindowWidth.
+        ours.window_top = -1;
+        fs::write(
+            &path,
+            br#"{"WindowTop":100,"WindowLeft":50,"WindowWidth":640}"#,
+        )
+        .unwrap();
+        save_settings_to(&path, &ours).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(doc.get("WindowTop").is_none(), "{text}");
+        // WindowLeft unchanged by us -> foreign file value kept (50 ==
+        // what we loaded anyway; WindowWidth we never touched survives).
+        assert_eq!(doc["WindowLeft"], serde_json::json!(50));
+        assert_eq!(doc["WindowWidth"], serde_json::json!(640));
+    }
+
+    /// W4-H1: a save with NO prior load in this process writes the full
+    /// settings document (minus unset Window keys) — the pre-merge
+    /// coverage — while still preserving foreign keys on disk.
+    #[test]
+    fn save_without_prior_load_writes_full_document() {
+        let path = temp_file("merge-noload");
+        fs::write(&path, br#"{"PlaybackSpeed":2,"Email":"a@b.c"}"#).unwrap();
+        let mut s = Settings::default();
+        s.playback_speed = 8;
+        save_settings_to(&path, &s).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        // All known keys present (default PlaybackSpeed overridden)...
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(8));
+        assert_eq!(doc["NumberOfPlaybacks"], serde_json::json!(1));
+        assert_eq!(doc["StandartToolbar"], serde_json::json!(true));
+        // ...foreign key preserved, unset Window keys absent.
+        assert_eq!(doc["Email"], serde_json::json!("a@b.c"));
+        assert!(doc.get("WindowTop").is_none());
+    }
+
+    /// W4-H1: save -> revert -> save writes the reverted value — the
+    /// post-save snapshot must reflect OUR serialization so the second
+    /// diff sees the revert as a change.
+    #[test]
+    fn save_revert_save_writes_reverted_value() {
+        let path = temp_file("merge-revert");
+        fs::write(&path, br#"{"PlaybackSpeed":5}"#).unwrap();
+        let mut s = load_settings_from(&path);
+        s.playback_speed = 9;
+        save_settings_to(&path, &s).unwrap();
+        s.playback_speed = 5; // back to the loaded value
+        save_settings_to(&path, &s).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["PlaybackSpeed"], serde_json::json!(5));
     }
 
     #[test]

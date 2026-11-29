@@ -16,6 +16,9 @@ export struct HotkeyBindRow {
 }
 
 export component HotkeyBindDialog inherits DialogWindow {
+    // Port-invented spec: sizable window — borderless needs an explicit
+    // resize edge on Windows/Linux (macOS uses the monitor).
+    resize-border-width: 8px;
     in property <bool> chrome-dark: false;
     dark-chrome: chrome-dark;
     // Port-invented spec: sizable window, 520x400 outer, min/max/close.

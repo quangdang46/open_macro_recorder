@@ -1,4 +1,11 @@
 fn main() {
+    // PlaybackForm strip (W2-M1): the SAME component crates/ui compiles —
+    // crates/app cannot depend on crates/ui, so the .slint is compiled
+    // here too (image assets resolve relative to the .slint file, which
+    // lives under crates/ui/ui and points at the shared assets/ tree).
+    println!("cargo:rerun-if-changed=../ui/ui/playback_strip.slint");
+    slint_build::compile("../ui/ui/playback_strip.slint").unwrap();
+
     // Windows icon for compiled macro exes: `openrecorder-run` IS
     // the extp.etl template (compile embeds its bytes into outputs),
     // and the original embeds `app.ico` as its

@@ -683,13 +683,15 @@ pub fn keys_enum_name(vk: i32) -> Option<&'static str> {
 }
 
 /// Port of `Hotkey.GetStringRepresentation(keyCode, modifiers)` —
-/// `Enum.GetName(Keys)` + `Substring(1)` for `keyCode <= Keys.D9` (57)
+/// `Enum.GetName(Keys)` + `Substring(1)` for vk 48-57 (D0-D9 only;
+/// IL-verified `bgt.un` bound in all 3 binaries — the reference
+/// `(int)keyCode-48<=9` reads as signed but is an ILSpy artifact)
 /// + `Shift+`/`Ctrl+`/`Alt+`/`Windows+` prefixes in that order. Unlike
 ///   [`hotkey_string`] there is NO `Empty -> "(none)"` shortcut: callers
 ///   like `WaitForUserCommand.FormatListItemInternal` invoke this directly.
 pub fn keys_representation(vk: i32, mods: HotkeyModifiers) -> String {
     let mut name = keys_enum_name(vk).unwrap_or("").to_string();
-    if vk <= 57 && !name.is_empty() {
+    if (48..=57).contains(&vk) && !name.is_empty() {
         name = name.chars().skip(1).collect();
     }
     let mut s = String::new();

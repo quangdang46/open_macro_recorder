@@ -231,13 +231,21 @@ fn is_wait_cursor() -> bool {
     }
 }
 
-/// `ShellExecuteW` wrapper — `open` verb for URLs, file verbs for `open_file`.
+/// `ShellExecuteW` wrapper. `verb = None` passes `lpVerb = NULL` —
+/// the DEFAULT verb, matching .NET `Process.Start` with an unset
+/// `ProcessStartInfo.Verb` (the CLR passes NULL to `ShellExecuteEx`,
+/// NOT the literal `"open"`). `Some("runas")` is the only explicit verb
+/// the original ever sets (`FileOpenCommand` admin path).
 /// Returns the `HINSTANCE`/error code (`<= 32` is `SE_ERR_*`).
-fn shell_execute(verb: &str, file: &str, params: Option<&str>, dir: Option<&str>) -> isize {
-    let verb = HSTRING::from(verb);
+fn shell_execute(verb: Option<&str>, file: &str, params: Option<&str>, dir: Option<&str>) -> isize {
+    let verb = verb.map(HSTRING::from);
     let file = HSTRING::from(file);
     let params = params.map(HSTRING::from);
     let dir = dir.map(HSTRING::from);
+    let verb_pc = verb
+        .as_ref()
+        .map(|v| PCWSTR(v.as_ptr()))
+        .unwrap_or_else(PCWSTR::null);
     let params_pc = params
         .as_ref()
         .map(|p| PCWSTR(p.as_ptr()))
@@ -250,7 +258,7 @@ fn shell_execute(verb: &str, file: &str, params: Option<&str>, dir: Option<&str>
     unsafe {
         ShellExecuteW(
             None,
-            PCWSTR(verb.as_ptr()),
+            verb_pc,
             PCWSTR(file.as_ptr()),
             params_pc,
             dir_pc,
@@ -416,15 +424,17 @@ impl PlatformHost for WindowsHost {
     fn is_wait_cursor(&self) -> bool {
         is_wait_cursor()
     }
-    /// `Process.Start(UseShellExecute)` -> `ShellExecuteW("open")`.
+    /// `Process.Start(url)` — `UseShellExecute=true` with NO explicit
+    /// verb -> `ShellExecuteW` with `lpVerb = NULL` (the shell's
+    /// registered default verb, not the literal `"open"`).
     fn open_url(&self, url: &str) {
-        shell_execute("open", url, None, None);
+        shell_execute(None, url, None, None);
     }
     /// OPEN WEBSITE error surface — `Process.Start(url)` throws
     /// `Win32Exception` when the shell can't launch; `ShellExecuteW`
     /// reports the same failure as a return code `<= 32` (`SE_ERR_*`).
     fn open_url_checked(&self, url: &str) -> Result<(), String> {
-        let rc = shell_execute("open", url, None, None);
+        let rc = shell_execute(None, url, None, None);
         if rc <= 32 {
             Err(format!("ShellExecute failed ({rc})"))
         } else {
@@ -432,13 +442,15 @@ impl PlatformHost for WindowsHost {
         }
     }
     /// `Process.Start(file, args, UseShellExecute, WorkingDirectory=cwd,
-    /// Verb="runas" when admin)` -> `ShellExecuteW`.
+    /// Verb="runas" when admin)` -> `ShellExecuteW`. `FileOpenCommand`
+    /// leaves `ProcessStartInfo.Verb` EMPTY for the non-admin path, so
+    /// .NET passes `lpVerb = NULL` (default verb) — NOT `"open"`.
     fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
         let cwd = std::env::current_dir()
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
         shell_execute(
-            if run_as_admin { "runas" } else { "open" },
+            if run_as_admin { Some("runas") } else { None },
             path,
             Some(arguments),
             cwd.as_deref(),
@@ -490,9 +502,14 @@ impl PlatformHost for WindowsHost {
     /// `RASHelper.RASDialConnection` — the interactive `RasDialDlgW`
     /// dial dialog from rasdlg.dll (the C# P/Invoked `RasDialDlg` with
     /// `CharSet.Auto` = Unicode marshaling; it did not spawn
-    /// `rasdial.exe`).
+    /// `rasdial.exe`). A P/Invoke load failure THROWS in the original
+    /// (`DllNotFoundException`/`EntryPointNotFoundException`) -> engine
+    /// error; the panic here surfaces the same way through playback's
+    /// `catch_unwind` -> "Error executing command".
     fn connect_vpn(&self, name: &str) {
-        ras_dial_connection(name);
+        if let Err(e) = ras_dial_connection(name) {
+            panic!("{e}");
+        }
     }
 }
 
@@ -572,15 +589,19 @@ type RasDialDlgWFn =
 /// `RAS_DlgNT_Dial(NULL phonebook, entry, NULL phone number)`:
 /// `RasDialDlgW(NULL, entryUtf16, NULL, &info)` with `info.dwSize =
 /// sizeof(RASDIALDLG)` and all other fields zero. rasdlg.dll is loaded
-/// at runtime (LoadLibrary/GetProcAddress) exactly like the C#
-/// P/Invoke's lazy binding; a missing DLL or export makes the command a
-/// no-op instead of breaking process startup.
-fn ras_dial_connection(entry_name: &str) {
+/// at runtime (LoadLibrary/GetProcAddress) exactly like the C# P/Invoke's
+/// lazy binding; a missing DLL or export is an `Err` — the C# P/Invoke
+/// throws `DllNotFoundException`/`EntryPointNotFoundException` there, so
+/// the command must fail, not silently no-op.
+fn ras_dial_connection(entry_name: &str) -> Result<(), String> {
     let dll = HSTRING::from("rasdlg.dll");
     // SAFETY: plain kernel32 loader calls.
     let module = unsafe { LoadLibraryW(PCWSTR(dll.as_ptr())) };
     if module == 0 {
-        return;
+        return Err(format!(
+            "rasdlg.dll not found (LoadLibraryW failed, error {})",
+            unsafe { windows::Win32::Foundation::GetLastError() }.0
+        ));
     }
     let proc_name = b"RasDialDlgW\0";
     // SAFETY: `module` is a valid HMODULE; GetProcAddress takes an ANSI
@@ -591,7 +612,7 @@ fn ras_dial_connection(entry_name: &str) {
         unsafe {
             let _ = FreeLibrary(module);
         }
-        return;
+        return Err("RasDialDlgW export not found in rasdlg.dll".to_string());
     }
     // SAFETY: rasdlg.dll's RasDialDlgW has the documented signature.
     let ras_dial_dlg: RasDialDlgWFn = unsafe { std::mem::transmute(proc) };
@@ -621,4 +642,5 @@ fn ras_dial_connection(entry_name: &str) {
         // SAFETY: balances LoadLibraryW.
         let _ = FreeLibrary(module);
     }
+    Ok(())
 }

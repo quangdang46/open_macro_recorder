@@ -129,13 +129,21 @@ impl MacroCommand for RepeatCommand {
                 }
             }
         } else if self.random_number_repeats {
-            // C# `new Random().Next(0, upper + 1)` throws
-            // ArgumentOutOfRangeException when `upper + 1` (unchecked
-            // int — i32::MAX wraps to i32::MIN) is not > 0, i.e. for
-            // upper < -1 AND for upper == i32::MAX. Values above
-            // i32::MAX can't exist in C# (`int.Parse` overflows at parse
-            // time); treat them as the same error rather than letting
-            // the i64 field wrap into a multi-billion-iteration range.
+            // C# `new Random().Next(0, RandomRepeatsUpperLimit + 1)` —
+            // `RandomRepeatsUpperLimit` is an `int`, so `upper + 1` is
+            // unchecked int math: `upper == i32::MAX` wraps to
+            // i32::MIN. `Next(min, max)` throws ArgumentOutOfRangeException
+            // only when `minValue > maxValue` — when they are EQUAL it
+            // returns `minValue` (documented .NET behaviour, all
+            // framework versions). So:
+            //   upper == -1  -> Next(0, 0)   -> returns 0 (LEGAL, count 0)
+            //   upper <= -2  -> Next(0, <=-1)-> throws (maxValue < minValue)
+            //   upper >= i32::MAX -> wraps -> throws; values above i32::MAX
+            //     can't exist in C# (`int.Parse` overflows at parse time) —
+            //     treat them as the same error rather than letting the i64
+            //     field wrap into a multi-billion-iteration range.
+            // The draw is `Next(0, upper + 1)` = inclusive `0..=upper`;
+            // `upper == -1` collapses to the single value 0 via `.max(0)`.
             let upper = self.random_repeats_upper_limit;
             if upper < -1 || upper >= i32::MAX as i64 {
                 ctx.playback.show_message(&format!(
@@ -332,17 +340,17 @@ impl MacroCommand for WaitForUserCommand {
         if !self.wait_for_anything {
             if let Some((resume_ok, abort_ok)) = registered {
                 // C# unregisters the ABORT chord first, then the resume
-                // chord (`WaitForUserCommand.cs:87-94`). The actual
-                // unregister is DEFERRED: this command can't reach the
-                // engine's `hotkey_ops` mutex through `CommandContext`,
-                // so the chords are recorded and `resume_play_wait_for_user`
-                // below drains them inside `hotkey_ops` together with
-                // the playback-chord re-arm — a raw unregister here could
-                // remove a concurrently re-registered engine chord while
-                // its slot still claims it armed. (Timing note: the
-                // chords therefore stay live through the C#'s
-                // `PauseExecution(100)` — a press in that window now
-                // also sets the flag, a benign superset of the C#.)
+                // chord (`WaitForUserCommand.cs:87-94`) — and BOTH before
+                // the `PauseExecution(100)` tail, so a chord press inside
+                // that window is dead in the original. The actual
+                // unregister is still DEFERRED: this command can't reach
+                // the engine's `hotkey_ops` mutex through `CommandContext`,
+                // so the chords are recorded and
+                // `PlaybackProxy::resume_play_wait_for_user` below drains
+                // them under `hotkey_ops` BEFORE its `PauseExecution(100)`
+                // — a raw unregister here could remove a concurrently
+                // re-registered engine chord while its slot still claims
+                // it armed.
                 if abort_ok {
                     crate::command::defer_wait_user_unregister(
                         ctx.settings.abort_play_key,
@@ -354,8 +362,13 @@ impl MacroCommand for WaitForUserCommand {
                 }
             }
         }
-        // C# calls PauseExecution(100) without a playback host: no stop check.
-        pause_execution(100, 0, None);
+        // C# tail: `PauseExecution(100)` (the no-host overload — no stop
+        // check) THEN `ResumePlayWaitForUser`. Both now live engine-side
+        // inside `PlaybackProxy::resume_play_wait_for_user`, which drains
+        // the deferred unregisters first so the wait chords are dead for
+        // the whole 100 ms window like the C#. For non-proxy
+        // `PlaybackHost`s (unit-test mocks only — the engine always
+        // wraps commands in `PlaybackProxy`) the tail sleep is skipped.
         ctx.playback.resume_play_wait_for_user();
         if abort_macro.load(Ordering::SeqCst) {
             ctx.playback.stop_playback();
@@ -656,7 +669,7 @@ mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     /// `PlatformHost` methods take `&self` — counters/logs live behind
@@ -676,6 +689,13 @@ mod tests {
         register_result: bool,
         /// VK codes whose `on_press` fires synchronously on registration.
         fire_on_register: Vec<i32>,
+        /// Synthetic input schedule (ms offsets from watch creation) for
+        /// the polling `watch_any_input` double — see [`PollEvent`].
+        /// Empty keeps the legacy fire-immediately behavior.
+        poll_events: Mutex<Vec<(u64, PollEvent)>>,
+        /// Set when the watch's `on_input` callback actually ran — lets a
+        /// test prove a missed input never reached the command.
+        watch_fired: Arc<AtomicBool>,
     }
 
     impl MockHost {
@@ -694,6 +714,8 @@ mod tests {
                 unregistered: Mutex::new(Vec::new()),
                 register_result: true,
                 fire_on_register: Vec::new(),
+                poll_events: Mutex::new(Vec::new()),
+                watch_fired: Arc::new(AtomicBool::new(false)),
             }
         }
     }
@@ -725,9 +747,18 @@ mod tests {
             on_input: Box<dyn FnMut() + Send>,
         ) -> Option<Box<dyn InputWatch>> {
             self.watch_any_input_calls.fetch_add(1, Ordering::SeqCst);
+            let events = std::mem::take(&mut *self.poll_events.lock().unwrap());
+            let fired = Arc::clone(&self.watch_fired);
             let mut on_input = on_input;
-            on_input();
-            Some(Box::new(()))
+            if events.is_empty() {
+                on_input();
+                fired.store(true, Ordering::SeqCst);
+                return Some(Box::new(()));
+            }
+            Some(spawn_sampling_watch(events, move || {
+                fired.store(true, Ordering::SeqCst);
+                on_input();
+            }))
         }
 
         fn window_exists(&self, _title: &str, treat_as_regex: bool) -> bool {
@@ -749,6 +780,109 @@ mod tests {
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
         }
+    }
+
+    /// Synthetic physical input for [`spawn_sampling_watch`] — a
+    /// `(ms_offset, event)` pair where the offset is measured from the
+    /// watch thread's start (self-consistent regardless of spawn lag).
+    #[derive(Clone, Copy)]
+    enum PollEvent {
+        KeyDown(i32),
+        KeyUp(i32),
+        Cursor(i32, i32),
+        /// Scroll wheel. The reference's `WH_MOUSE_LL` hook sees
+        /// `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL` (`SystemHook.cs:135-159`), but
+        /// the ported poll has NO observable for it — no wheel VK and no
+        /// cursor move — so it is deliberately invisible here, pinning
+        /// the documented blind spot.
+        Wheel,
+    }
+
+    /// RAII token for [`spawn_sampling_watch`]; dropping stops the poll
+    /// thread like the real `AnyInputWatch`.
+    struct SamplingWatch {
+        stop: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for SamplingWatch {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    /// Test double for the Windows `watch_any_input` poll
+    /// (`backends/windows/input.rs:1375-1411`): samples synthetic VK-down
+    /// state (VK 1..=0xFE, like the real `GetAsyncKeyState` sweep) plus
+    /// cursor-position delta every 25 ms and fires `on_input` once on the
+    /// first hit. Events are applied lazily — every transition whose
+    /// offset has elapsed is drained before the sample, which yields the
+    /// same state `GetAsyncKeyState`/`cursor_pos` would read at that
+    /// instant. This reproduces BOTH documented blind spots at the
+    /// polling-logic level: a press+release entirely inside a 25 ms
+    /// sample gap leaves no VK down at any sample, and `Wheel` events
+    /// produce no observable at all.
+    fn spawn_sampling_watch(
+        mut events: Vec<(u64, PollEvent)>,
+        on_input: impl FnMut() + Send + 'static,
+    ) -> Box<dyn InputWatch> {
+        events.sort_by_key(|(t, _)| *t);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("SamplingWatch".into())
+            .spawn(move || {
+                let start = Instant::now();
+                // vk -> currently-down.
+                let mut keys: HashMap<i32, bool> = HashMap::new();
+                // `pos` starts `None` = "no cursor event applied yet".
+                // `last_pos` likewise — the real poll seeds `last_pos`
+                // with the PRE-WATCH cursor position, so the first
+                // `Cursor` event (a move away from that unknown
+                // baseline) must count as `pos != last_pos`, i.e. the
+                // `None` baseline compares unequal to `Some`.
+                let mut pos: Option<(i32, i32)> = None;
+                let mut last_pos: Option<(i32, i32)> = None;
+                let mut on_input = on_input;
+                while !stop2.load(Ordering::Relaxed) {
+                    let elapsed = start.elapsed().as_millis() as u64;
+                    while events.first().is_some_and(|(t, _)| *t <= elapsed) {
+                        let (_, ev) = events.remove(0);
+                        match ev {
+                            PollEvent::KeyDown(vk) => {
+                                keys.insert(vk, true);
+                            }
+                            PollEvent::KeyUp(vk) => {
+                                keys.insert(vk, false);
+                            }
+                            PollEvent::Cursor(x, y) => pos = Some((x, y)),
+                            // No VK state, no cursor move — invisible to
+                            // the poll (the LL-hook reference sees it).
+                            PollEvent::Wheel => {}
+                        }
+                    }
+                    let mut hit = keys.values().any(|down| *down);
+                    if pos != last_pos {
+                        hit = true;
+                    }
+                    last_pos = pos;
+                    if hit {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            || on_input(),
+                        ));
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            })
+            .expect("spawn sampling watch");
+        Box::new(SamplingWatch {
+            stop,
+            join: Some(handle),
+        })
     }
 
     struct MockPlayback {
@@ -1154,6 +1288,126 @@ mod tests {
         let start2 = Instant::now();
         cmd2.process(&mut f2.ctx());
         assert!(start2.elapsed() < Duration::from_millis(200));
+    }
+
+    // ---- WAIT FOR USER any-input poll blind spot (reproducing tests) ----
+    //
+    // Reference: `WaitForUserCommand` any-input mode installs real
+    // low-level hooks — `SetWindowsHookEx(WH_KEYBOARD_LL)` +
+    // `SetWindowsHookEx(WH_MOUSE_LL)` (`SystemHook.cs:161-184`) — which
+    // see EVERY input message, including `WM_MOUSEWHEEL` and key
+    // taps shorter than any poll interval.
+    //
+    // Port: `backends/windows/input.rs::watch_any_input` polls
+    // `GetAsyncKeyState` (VK 1..0xFE) + cursor position every 25 ms.
+    // `spawn_sampling_watch` above models that poll faithfully over a
+    // synthetic event schedule, so these tests pin the blind spot at
+    // the polling-logic level: input the poll cannot observe never
+    // reaches `WaitForUserCommand`, which then waits out its full
+    // `PauseInMilliseconds` timeout instead of resuming. The LL-hook
+    // rewrite is tracked separately; these tests document current
+    // behavior, they do not bless it.
+
+    #[test]
+    fn wait_for_user_any_input_misses_sub_poll_tap() {
+        // Key down+up 7 ms apart, entirely inside the first 25 ms sample
+        // gap (samples land at ~0 ms then ~25 ms — the first check runs
+        // before any event can be due, the next sees only the released
+        // state). The reference's LL hook would resume instantly.
+        let mut f = Fixture::new();
+        *f.host.poll_events.lock().unwrap() = vec![
+            (10, PollEvent::KeyDown(0x41)), // 'A'
+            (17, PollEvent::KeyUp(0x41)),
+        ];
+        let mut cmd = WaitForUserCommand::new();
+        cmd.pause_in_milliseconds = 400;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        // The tap never fired `on_input` — the command ran to its
+        // timeout (~400 ms + up to one 100 ms pause slice).
+        assert!(
+            elapsed >= Duration::from_millis(350),
+            "missed tap must wait out the timeout, elapsed {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_millis(2500), "elapsed {elapsed:?}");
+        assert!(
+            !f.host.watch_fired.load(Ordering::SeqCst),
+            "sub-25ms tap must not reach on_input"
+        );
+        // The tail still ran: pause/resume bracketed the wait.
+        assert_eq!(f.playback.pause_wait_calls.get(), 1);
+        assert_eq!(f.playback.resume_wait_calls.get(), 1);
+    }
+
+    #[test]
+    fn wait_for_user_any_input_ignores_scroll_wheel() {
+        // Wheel has no VK state and doesn't move the cursor — the poll
+        // has NO observable for it, so wheel-only input never fires
+        // `on_input`. The reference's WH_MOUSE_LL sees WM_MOUSEWHEEL and
+        // resumes (`SystemHook.cs:145-148` decodes the delta).
+        let mut f = Fixture::new();
+        *f.host.poll_events.lock().unwrap() = (0..30)
+            .map(|i| (5 + i * 10, PollEvent::Wheel))
+            .collect();
+        let mut cmd = WaitForUserCommand::new();
+        cmd.pause_in_milliseconds = 400;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(350),
+            "wheel-only input must wait out the timeout, elapsed {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_millis(2500), "elapsed {elapsed:?}");
+        assert!(
+            !f.host.watch_fired.load(Ordering::SeqCst),
+            "scroll wheel must not reach on_input"
+        );
+    }
+
+    #[test]
+    fn wait_for_user_any_input_sustained_press_resumes() {
+        // Positive control: a key held across a 25 ms sample boundary IS
+        // observed — the same poll that misses the tap above catches a
+        // sustained press (~25-50 ms detection + ≤100 ms command slice).
+        let mut f = Fixture::new();
+        *f.host.poll_events.lock().unwrap() = vec![
+            (10, PollEvent::KeyDown(0x41)),
+            (5000, PollEvent::KeyUp(0x41)),
+        ];
+        let mut cmd = WaitForUserCommand::new();
+        cmd.pause_in_milliseconds = 10000;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(2000),
+            "sustained press must resume early, elapsed {elapsed:?}"
+        );
+        assert!(f.host.watch_fired.load(Ordering::SeqCst));
+        assert_eq!(f.playback.resume_wait_calls.get(), 1);
+    }
+
+    #[test]
+    fn wait_for_user_any_input_cursor_move_resumes() {
+        // Cursor delta is the poll's other observable: a `Cursor` event
+        // differs from the pre-watch baseline (the real poll seeds
+        // `last_pos` with `cursor_pos()` before the loop), so even a
+        // single move fires on the first sample that sees it — robust
+        // to arbitrary sample-phase drift.
+        let mut f = Fixture::new();
+        *f.host.poll_events.lock().unwrap() = vec![(30, PollEvent::Cursor(300, 300))];
+        let mut cmd = WaitForUserCommand::new();
+        cmd.pause_in_milliseconds = 10000;
+        let start = Instant::now();
+        cmd.process(&mut f.ctx());
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(2000),
+            "cursor move must resume early, elapsed {elapsed:?}"
+        );
+        assert!(f.host.watch_fired.load(Ordering::SeqCst));
     }
 
     #[test]

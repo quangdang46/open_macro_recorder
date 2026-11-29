@@ -4,8 +4,8 @@
 //! differential test harness (`eng-tests`).
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
@@ -22,9 +22,20 @@ pub struct RecordedCall {
     pub at_ms: u64,
 }
 
-/// RAII token returned by `MockHost::watch_any_input`; dropping is a no-op.
+/// RAII token returned by `MockHost::watch_any_input`. Dropping it
+/// disarms the watch: `fire_input_watch` discards callbacks whose token
+/// was dropped, mirroring real backends where dropping the `InputWatch`
+/// cancels the OS-level input watch.
 #[derive(Debug)]
-pub struct MockInputWatch;
+pub struct MockInputWatch {
+    armed: Arc<AtomicBool>,
+}
+
+impl Drop for MockInputWatch {
+    fn drop(&mut self) {
+        self.armed.store(false, Ordering::SeqCst);
+    }
+}
 
 /// Hotkey callback kept for tests to fire manually.
 type MockHotkeyCallback = Box<dyn FnMut() + Send>;
@@ -54,12 +65,37 @@ pub struct MockHost {
     pub clipboard_formats_supported: bool,
     pub screen_size: (i32, i32),
     pub capture: Option<ScreenCaptureRgb24>,
+    /// When `true`, `capture` is the FULL-SCREEN RGB24 image and
+    /// `capture_screen_rgb24(rect)` crops `rect` out of it — right/bottom
+    /// edges exclusive, negative origins clamped, `None` on an empty
+    /// intersection — the same bounds rules as the fixture Rig in
+    /// `tests/playback_fixtures.rs`. `get_pixel_rgb` then samples `capture`
+    /// (after the `pixel_rgb` override) with bounds checks.
+    ///
+    /// When `false` (default) `capture` is returned verbatim for any rect
+    /// — the legacy "scripted return value" behaviour existing tests rely
+    /// on (they store a ready-made region image, not a full-screen buffer).
+    pub capture_is_fullscreen: bool,
     pub pixel_rgb: Option<u32>,
     pub foreground_rect: Option<Rect>,
+    /// Tri-state `foreground_window_rect_strict` override. `None`
+    /// (default) derives from `foreground_rect` exactly like the trait
+    /// default (`Some(rect)` -> `Some(Some(rect))`, `None` -> `None`);
+    /// `Some(inner)` is returned verbatim, so `Some(None)` scripts the
+    /// "window exists but the rect query failed -> skip the move" arm
+    /// that `foreground_rect` alone cannot express.
+    pub foreground_rect_strict: Option<Option<Rect>>,
     pub foreground_title: Option<String>,
     pub foreground_special: bool,
     pub titles: Vec<String>,
+    /// `window_info_by_title` override (`GetHwndByCaption` +
+    /// `GetWindowState` + `GetWndPosition` probe): returned verbatim.
+    /// `None` (default) = no matching window, same as the trait default.
+    pub window_info_by_title_result: Option<(i32, Rect)>,
     pub window_exists_result: bool,
+    /// `process_names` dropdown source (EditWaitProcessForm). Empty by
+    /// default like the trait; set to script the process list.
+    pub process_names: Vec<String>,
     pub process_exists_result: bool,
     pub wait_cursor: bool,
     pub buttons_swapped: bool,
@@ -72,6 +108,10 @@ pub struct MockHost {
     last_injected_ms: AtomicI64,
     pub hotkey_registration_ok: bool,
     pub watch_supported: bool,
+    /// `open_url_checked` result override. `None` (default) = success,
+    /// matching the trait default (`open_url` + `Ok(())`). `Some(Err(..))`
+    /// scripts the `OPEN WEBSITE` launch-failure path.
+    pub open_url_checked_result: Option<Result<(), String>>,
 
     // ---- PlaybackHost configuration ----
     is_stopped: AtomicBool,
@@ -79,13 +119,22 @@ pub struct MockHost {
     pub prompt_string_result: String,
     pub prompt_int_result: Option<i32>,
 
-    // Callbacks handed to us, kept so tests can fire them.
+    // Callbacks handed to us, kept so tests can fire them. Each entry is
+    // paired with the `MockInputWatch`'s armed flag so a dropped watch
+    // cancels its pending callback like the real backends.
     hotkeys: Mutex<Vec<(i32, HotkeyModifiers, MockHotkeyCallback)>>,
-    /// Bumped by `unregister_hotkey(s)` so `press_registered_hotkey` can
-    /// tell "the callback unregistered itself mid-press" (drop the entry)
-    /// from "the press changed nothing" (reinsert — level-triggered).
-    hotkey_epoch: AtomicU64,
-    input_watches: Mutex<Vec<Box<dyn FnMut() + Send>>>,
+    /// `(vk, mods)` chords currently inside `press_hotkey_inner` dispatch:
+    /// the table entry is removed while the callback runs, but the OS
+    /// still holds the registration — so `try_register_hotkey` must fail
+    /// for the same chord (ERROR_HOTKEY_ALREADY_REGISTERED) and
+    /// `unregister_hotkey(s)` must mark it cancelled instead of hitting
+    /// an empty table.
+    hotkeys_in_flight: Mutex<std::collections::HashSet<(i32, HotkeyModifiers)>>,
+    /// In-flight chords whose callback unregistered them mid-press;
+    /// consumed by `press_hotkey_inner` to skip the level-triggered
+    /// reinsert (the hotkey stays unregistered, like Win32).
+    hotkeys_cancelled: Mutex<std::collections::HashSet<(i32, HotkeyModifiers)>>,
+    input_watches: Mutex<Vec<(Box<dyn FnMut() + Send>, Arc<AtomicBool>)>>,
 }
 
 impl Default for MockHost {
@@ -104,12 +153,16 @@ impl MockHost {
             clipboard_formats_supported: false,
             screen_size: (0, 0),
             capture: None,
+            capture_is_fullscreen: false,
             pixel_rgb: None,
             foreground_rect: None,
+            foreground_rect_strict: None,
             foreground_title: None,
             foreground_special: false,
             titles: Vec::new(),
+            window_info_by_title_result: None,
             window_exists_result: false,
+            process_names: Vec::new(),
             process_exists_result: false,
             wait_cursor: false,
             buttons_swapped: false,
@@ -119,12 +172,14 @@ impl MockHost {
             last_injected_ms: AtomicI64::new(0),
             hotkey_registration_ok: false,
             watch_supported: false,
+            open_url_checked_result: None,
             is_stopped: AtomicBool::new(false),
             confirm_yes_no_result: false,
             prompt_string_result: String::new(),
             prompt_int_result: None,
             hotkeys: Mutex::new(Vec::new()),
-            hotkey_epoch: AtomicU64::new(0),
+            hotkeys_in_flight: Mutex::new(std::collections::HashSet::new()),
+            hotkeys_cancelled: Mutex::new(std::collections::HashSet::new()),
             input_watches: Mutex::new(Vec::new()),
         }
     }
@@ -182,6 +237,21 @@ impl MockHost {
         self.last_injected_ms.store(ms, Ordering::SeqCst);
     }
 
+    /// Current fake tick WITHOUT recording a `tick_count` call — the mock
+    /// counterpart of the real backends' `touch_injected`. Injection
+    /// methods (`set_cursor_pos`/`send_key`/`send_mouse_button`, and
+    /// `send_keybd_event` via its `send_key` forward) stamp
+    /// `last_injected_input_ms` with this. The stamp is absolute, so
+    /// tests age it out of the `INJECTED_MOVE_GRACE_MS` window by moving
+    /// the clock forward via [`advance_tick_ms`](Self::advance_tick_ms)
+    /// or `tick_ms`.
+    fn touch_injected(&self) {
+        let now = self
+            .tick_ms
+            .wrapping_add(self.tick_offset.load(Ordering::Relaxed));
+        self.last_injected_ms.store(now, Ordering::Relaxed);
+    }
+
     /// Fire the `on_press` callback of the most recent successful
     /// `try_register_hotkey` for `vk`, if any. Returns whether one ran.
     ///
@@ -194,9 +264,11 @@ impl MockHost {
     /// Hotkeys are LEVEL-TRIGGERED like the OS backends: the registration
     /// survives the press, so a second press of the same chord fires the
     /// callback again (previously the entry was consumed one-shot). The
-    /// entry is dropped only when the callback itself unregisters during
-    /// dispatch (the `hotkey_epoch` bump), e.g. an abort chord whose
-    /// callback stops playback and unregisters.
+    /// entry is dropped only when the callback itself unregisters its own
+    /// chord during dispatch (tracked per-chord via `hotkeys_in_flight` /
+    /// `hotkeys_cancelled`), e.g. an abort chord whose callback stops
+    /// playback and unregisters. Unregistering a DIFFERENT chord mid-press
+    /// no longer loses the pressed chord's registration.
     pub fn press_registered_hotkey(&self, vk: i32) -> bool {
         self.press_hotkey_inner(vk, None)
     }
@@ -211,33 +283,50 @@ impl MockHost {
     }
 
     fn press_hotkey_inner(&self, vk: i32, mods: Option<HotkeyModifiers>) -> bool {
-        let epoch = self.hotkey_epoch.load(Ordering::SeqCst);
-        let (pos, mods, mut cb) = {
+        let (pos, chord, mut cb) = {
             let mut hotkeys = self.hotkeys.lock().unwrap();
             match hotkeys
                 .iter()
                 .rposition(|(k, m, _)| *k == vk && mods.map_or(true, |want| *m == want))
             {
                 Some(pos) => {
-                    let (_, m, c) = hotkeys.remove(pos);
-                    (pos, m, c)
+                    let (k, m, c) = hotkeys.remove(pos);
+                    (pos, (k, m), c)
                 }
                 None => return false,
             }
         };
-        cb();
-        if self.hotkey_epoch.load(Ordering::SeqCst) == epoch {
+        // The OS still holds the registration while the hotkey proc runs:
+        // mark the chord in-flight so a same-chord re-register fails and
+        // an unregister cancels the re-arm below.
+        self.hotkeys_in_flight.lock().unwrap().insert(chord);
+        // `PlatformHost::try_register_hotkey` contract: impls MUST
+        // contain callback panics (the OS backends dispatch on
+        // input-hook/tap threads where unwinding is UB). The mock fires
+        // synchronously, but tests must observe the same containment.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
+        let cancelled = {
+            self.hotkeys_in_flight.lock().unwrap().remove(&chord);
+            self.hotkeys_cancelled.lock().unwrap().remove(&chord)
+        };
+        if !cancelled {
             let mut hotkeys = self.hotkeys.lock().unwrap();
             let ins = pos.min(hotkeys.len());
-            hotkeys.insert(ins, (vk, mods, cb));
+            hotkeys.insert(ins, (chord.0, chord.1, cb));
         }
         true
     }
 
     /// Fire the callback passed to `watch_any_input`, simulating user input.
-    /// Returns whether a watch callback was pending.
+    /// Returns whether a watch callback was pending. Callbacks whose
+    /// `MockInputWatch` was dropped are discarded first — real backends
+    /// cancel the watch on drop, so they never fire.
     pub fn fire_input_watch(&self) -> bool {
-        let cb = self.input_watches.lock().unwrap().pop();
+        let cb = {
+            let mut watches = self.input_watches.lock().unwrap();
+            watches.retain(|(_, armed)| armed.load(Ordering::SeqCst));
+            watches.pop().map(|(cb, _)| cb)
+        };
         if let Some(mut cb) = cb {
             cb();
             true
@@ -252,6 +341,7 @@ impl PlatformHost for MockHost {
     fn set_cursor_pos(&self, x: i32, y: i32) {
         self.record("set_cursor_pos", format!("({x}, {y})"));
         *self.cursor_pos.lock().unwrap() = Some((x, y));
+        self.touch_injected();
     }
 
     fn get_cursor_pos(&self) -> Option<(i32, i32)> {
@@ -261,6 +351,7 @@ impl PlatformHost for MockHost {
 
     fn send_mouse_button(&self, code: MouseEventCodes, delta: i32) {
         self.record("send_mouse_button", format!("({code:?}, delta={delta})"));
+        self.touch_injected();
     }
 
     fn mouse_buttons_swapped(&self) -> bool {
@@ -271,11 +362,16 @@ impl PlatformHost for MockHost {
     // ---- keyboard ----
     fn send_key(&self, vk: i32, event: KeyboardEventType) {
         self.record("send_key", format!("(vk={vk}, {event:?})"));
+        self.touch_injected();
     }
 
-    fn send_keybd_event(&self, vk: i32, event: KeyboardEventType) {
-        self.record("send_keybd_event", format!("(vk={vk}, {event:?})"));
-    }
+    // `send_keybd_event` deliberately uses the trait default
+    // (`send_keybd_event` -> `send_key`): backends without a
+    // `keybd_event` distinction (macOS, headless) record/observe the
+    // chord through `send_key`, and the mock's call-log must match that
+    // observable behaviour rather than inventing a Windows-only name.
+    // The `last_injected_input_ms` stamp still applies — it happens
+    // inside `send_key`.
 
     fn try_register_hotkey(
         &self,
@@ -285,13 +381,19 @@ impl PlatformHost for MockHost {
     ) -> bool {
         self.record("try_register_hotkey", format!("(vk={vk}, mods={mods:?})"));
         if self.hotkey_registration_ok {
-            let mut hotkeys = self.hotkeys.lock().unwrap();
             // Win32 `RegisterHotKey` fails with ERROR_HOTKEY_ALREADY_REGISTERED
-            // when the chord is already held — including by ourselves.
-            if hotkeys.iter().any(|(k, m, _)| *k == vk && *m == mods) {
+            // when the chord is already held — including by ourselves, and
+            // including a chord whose press callback is still running
+            // (`hotkeys_in_flight`: the table entry is out for dispatch but
+            // the OS registration is still held).
+            let held = {
+                let hotkeys = self.hotkeys.lock().unwrap();
+                hotkeys.iter().any(|(k, m, _)| *k == vk && *m == mods)
+            } || self.hotkeys_in_flight.lock().unwrap().contains(&(vk, mods));
+            if held {
                 return false;
             }
-            hotkeys.push((vk, mods, on_press));
+            self.hotkeys.lock().unwrap().push((vk, mods, on_press));
             true
         } else {
             false
@@ -300,7 +402,14 @@ impl PlatformHost for MockHost {
 
     fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
         self.record("unregister_hotkey", format!("(vk={vk}, mods={mods:?})"));
-        self.hotkey_epoch.fetch_add(1, Ordering::SeqCst);
+        let chord = (vk, mods);
+        // A chord mid-dispatch has no table entry; flag it so
+        // `press_hotkey_inner` does not re-arm it afterwards — Win32
+        // `UnregisterHotKey` succeeds and the hotkey stays gone.
+        if self.hotkeys_in_flight.lock().unwrap().contains(&chord) {
+            self.hotkeys_cancelled.lock().unwrap().insert(chord);
+            return;
+        }
         self.hotkeys
             .lock()
             .unwrap()
@@ -309,15 +418,26 @@ impl PlatformHost for MockHost {
 
     fn unregister_hotkeys(&self) {
         self.record("unregister_hotkeys", "()".into());
-        self.hotkey_epoch.fetch_add(1, Ordering::SeqCst);
         self.hotkeys.lock().unwrap().clear();
+        // Cancel every in-flight press too — Win32 unregisters all,
+        // including the hotkey whose callback is currently running. The
+        // in-flight set is cleared so a same-callback re-register AFTER
+        // the unregister succeeds, like the OS.
+        let mut inflight = self.hotkeys_in_flight.lock().unwrap();
+        let mut cancelled = self.hotkeys_cancelled.lock().unwrap();
+        cancelled.extend(inflight.iter().copied());
+        inflight.clear();
     }
 
     fn watch_any_input(&self, on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
         self.record("watch_any_input", "<callback>".into());
         if self.watch_supported {
-            self.input_watches.lock().unwrap().push(on_input);
-            Some(Box::new(MockInputWatch))
+            let armed = Arc::new(AtomicBool::new(true));
+            self.input_watches
+                .lock()
+                .unwrap()
+                .push((on_input, armed.clone()));
+            Some(Box::new(MockInputWatch { armed }))
         } else {
             None
         }
@@ -341,8 +461,14 @@ impl PlatformHost for MockHost {
 
     fn clipboard_snapshot_formats(&self) -> Option<Box<dyn Any + Send>> {
         self.record("clipboard_snapshot_formats", "()".into());
-        self.clipboard_formats_supported
-            .then(|| Box::new(Vec::<u8>::new()) as Box<dyn Any + Send>)
+        // Snapshot the observable clipboard state (the text channel) so
+        // `clipboard_restore_formats` round-trips it — the real backends
+        // snapshot ALL formats; the mock's surface is text.
+        self.clipboard_formats_supported.then(|| {
+            Box::new(MockClipboardSnapshot {
+                text: self.clipboard_text.lock().unwrap().clone(),
+            }) as Box<dyn Any + Send>
+        })
     }
 
     fn clipboard_restore_formats(&self, snapshot: Box<dyn Any + Send>) {
@@ -350,6 +476,9 @@ impl PlatformHost for MockHost {
             "clipboard_restore_formats",
             format!("<{} bytes>", snapshot_size_hint(&snapshot)),
         );
+        if let Some(snap) = snapshot.downcast_ref::<MockClipboardSnapshot>() {
+            *self.clipboard_text.lock().unwrap() = snap.text.clone();
+        }
     }
 
     // ---- screen ----
@@ -365,17 +494,63 @@ impl PlatformHost for MockHost {
 
     fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
         self.record("capture_screen_rgb24", format!("({rect:?})"));
-        self.capture.clone()
+        let full = self.capture.clone()?;
+        if !self.capture_is_fullscreen {
+            // Legacy scripted-return mode: `capture` IS the region image.
+            return Some(full);
+        }
+        // Fixture-Rig bounds rules: `rect` edges are exclusive on
+        // right/bottom (callers pass `x1 + 1` / `y1 + 1`); crops the
+        // stored full-screen image.
+        let x0 = rect.left.max(0);
+        let y0 = rect.top.max(0);
+        let x1 = rect.right.min(full.width);
+        let y1 = rect.bottom.min(full.height);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let w = full.width as usize;
+        let mut rgb24 = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 3) as usize);
+        for y in y0..y1 {
+            let row = ((y as usize) * w + x0 as usize) * 3;
+            let row_end = ((y as usize) * w + x1 as usize) * 3;
+            rgb24.extend_from_slice(&full.rgb24[row..row_end]);
+        }
+        Some(ScreenCaptureRgb24 {
+            width: x1 - x0,
+            height: y1 - y0,
+            rgb24,
+        })
     }
 
     fn get_pixel_rgb(&self, x: i32, y: i32) -> Option<u32> {
         self.record("get_pixel_rgb", format!("({x}, {y})"));
-        self.pixel_rgb
+        if let Some(p) = self.pixel_rgb {
+            return Some(p);
+        }
+        if !self.capture_is_fullscreen {
+            return None;
+        }
+        let cap = self.capture.clone()?;
+        if x < 0 || y < 0 || x >= cap.width || y >= cap.height {
+            return None;
+        }
+        let i = ((y * cap.width + x) * 3) as usize;
+        let b = cap.rgb24.get(i..i + 3)?;
+        Some(((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32)
     }
 
     fn get_foreground_window_rect(&self) -> Option<Rect> {
         self.record("get_foreground_window_rect", "()".into());
         self.foreground_rect
+    }
+
+    fn foreground_window_rect_strict(&self) -> Option<Option<Rect>> {
+        self.record("foreground_window_rect_strict", "()".into());
+        match self.foreground_rect_strict {
+            Some(strict) => Some(strict),
+            None => self.foreground_rect.map(Some),
+        }
     }
 
     fn is_foreground_window_special(&self) -> bool {
@@ -392,6 +567,11 @@ impl PlatformHost for MockHost {
     fn foreground_window_title(&self) -> Option<String> {
         self.record("foreground_window_title", "()".into());
         self.foreground_title.clone()
+    }
+
+    fn window_info_by_title(&self, caption: &str) -> Option<(i32, Rect)> {
+        self.record("window_info_by_title", format!("({caption:?})"));
+        self.window_info_by_title_result
     }
 
     fn window_exists(&self, title: &str, treat_as_regex: bool) -> bool {
@@ -430,6 +610,11 @@ impl PlatformHost for MockHost {
     }
 
     // ---- processes ----
+    fn process_names(&self) -> Vec<String> {
+        self.record("process_names", "()".into());
+        self.process_names.clone()
+    }
+
     fn process_exists(&self, name: &str, treat_as_regex: bool) -> bool {
         self.record(
             "process_exists",
@@ -446,6 +631,14 @@ impl PlatformHost for MockHost {
 
     fn open_url(&self, url: &str) {
         self.record("open_url", format!("({url:?})"));
+    }
+
+    fn open_url_checked(&self, url: &str) -> Result<(), String> {
+        // Route through `open_url` so the call log keeps the
+        // `"open_url"` name the trait default produced, then apply the
+        // scripted result (`None` = success).
+        self.open_url(url);
+        self.open_url_checked_result.clone().unwrap_or(Ok(()))
     }
 
     fn open_file(&self, path: &str, arguments: &str, run_as_admin: bool) {
@@ -492,9 +685,19 @@ impl PlatformHost for MockHost {
     }
 }
 
+/// Opaque payload boxed by `clipboard_snapshot_formats`: carries the
+/// mock's observable clipboard state (the text channel) so
+/// `clipboard_restore_formats` can round-trip it.
+#[derive(Debug)]
+struct MockClipboardSnapshot {
+    text: Option<String>,
+}
+
 /// Best-effort size hint for an opaque clipboard snapshot payload.
 fn snapshot_size_hint(snapshot: &Box<dyn Any + Send>) -> usize {
-    if let Some(v) = snapshot.downcast_ref::<Vec<u8>>() {
+    if let Some(s) = snapshot.downcast_ref::<MockClipboardSnapshot>() {
+        s.text.as_ref().map_or(0, |t| t.len())
+    } else if let Some(v) = snapshot.downcast_ref::<Vec<u8>>() {
         v.len()
     } else {
         0
@@ -688,10 +891,191 @@ mod tests {
         let fired2 = fired.clone();
         let watch = host.watch_any_input(Box::new(move || fired2.store(true, Ordering::SeqCst)));
         assert!(watch.is_some());
+        // Dropping the watch cancels it like the real backends: the
+        // pending callback must NOT fire.
         drop(watch);
+        assert!(!host.fire_input_watch());
+        assert!(!fired.load(Ordering::SeqCst));
+        // A live watch still fires, once.
+        let fired3 = fired.clone();
+        let watch = host.watch_any_input(Box::new(move || fired3.store(true, Ordering::SeqCst)));
+        assert!(watch.is_some());
         assert!(host.fire_input_watch());
         assert!(fired.load(Ordering::SeqCst));
         assert!(!host.fire_input_watch());
+    }
+
+    #[test]
+    fn press_unregister_other_chord_keeps_pressed_registration() {
+        let mut host = MockHost::new();
+        host.hotkey_registration_ok = true;
+        let host = Arc::new(host);
+        // Pressing A unregisters B mid-callback; A must be re-armed
+        // (level-triggered) and B must stay gone — the old global-epoch
+        // scheme lost A's registration here.
+        let h = host.clone();
+        assert!(host.try_register_hotkey(
+            0x41,
+            HotkeyModifiers::NONE,
+            Box::new(move || h.unregister_hotkey(0x42, HotkeyModifiers::NONE)),
+        ));
+        let b_fired = Arc::new(AtomicBool::new(false));
+        let bf = b_fired.clone();
+        assert!(host.try_register_hotkey(
+            0x42,
+            HotkeyModifiers::NONE,
+            Box::new(move || bf.store(true, Ordering::SeqCst)),
+        ));
+        assert!(host.press_registered_hotkey(0x41));
+        // B was unregistered by A's callback.
+        assert!(!host.press_registered_hotkey(0x42));
+        assert!(!b_fired.load(Ordering::SeqCst));
+        // A survived its own press and fires again.
+        assert!(host.press_registered_hotkey(0x41));
+    }
+
+    #[test]
+    fn same_chord_reregister_during_callback_fails() {
+        let mut host = MockHost::new();
+        host.hotkey_registration_ok = true;
+        let host = Arc::new(host);
+        let h = host.clone();
+        let reregistered = Arc::new(AtomicBool::new(false));
+        let r = reregistered.clone();
+        assert!(host.try_register_hotkey(
+            0x41,
+            HotkeyModifiers::NONE,
+            Box::new(move || {
+                // Win32: the chord is still held while its callback runs,
+                // so RegisterHotKey fails with
+                // ERROR_HOTKEY_ALREADY_REGISTERED.
+                if h
+                    .try_register_hotkey(0x41, HotkeyModifiers::NONE, Box::new(|| {}))
+                {
+                    r.store(true, Ordering::SeqCst);
+                }
+            }),
+        ));
+        assert!(host.press_registered_hotkey(0x41));
+        assert!(!reregistered.load(Ordering::SeqCst));
+        // After the press the original registration is intact and still
+        // level-triggered.
+        assert!(host.press_registered_hotkey(0x41));
+    }
+
+    #[test]
+    fn injection_methods_stamp_last_injected_input() {
+        let mut host = MockHost::new();
+        host.tick_ms = 1000;
+        assert_eq!(host.last_injected_input_ms(), 0);
+        host.set_cursor_pos(1, 2);
+        assert_eq!(host.last_injected_input_ms(), 1000);
+        host.send_key(0x41, KeyboardEventType::KeyDown);
+        assert_eq!(host.last_injected_input_ms(), 1000);
+        host.send_mouse_button(MouseEventCodes::LeftButtonDown, 0);
+        assert_eq!(host.last_injected_input_ms(), 1000);
+        // send_keybd_event forwards to send_key -> also stamps.
+        host.send_keybd_event(0x42, KeyboardEventType::KeyUp);
+        assert_eq!(host.last_injected_input_ms(), 1000);
+        // Moving the clock forward ages the stamp out of the grace
+        // window (engine compares tick_count - stamp < 100ms).
+        host.advance_tick_ms(150);
+        assert_eq!(host.tick_count(), 1150);
+        assert_eq!(host.last_injected_input_ms(), 1000);
+        // A fresh injection re-stamps at the new tick.
+        host.set_cursor_pos(3, 4);
+        assert_eq!(host.last_injected_input_ms(), 1150);
+    }
+
+    #[test]
+    fn fullscreen_capture_crops_rect_and_samples_pixels() {
+        let mut host = MockHost::new();
+        host.capture_is_fullscreen = true;
+        // 4x2 full-screen: row0 = red pixels, row1 = green pixels.
+        let mut rgb24 = Vec::new();
+        for _ in 0..4 {
+            rgb24.extend_from_slice(&[255, 0, 0]);
+        }
+        for _ in 0..4 {
+            rgb24.extend_from_slice(&[0, 255, 0]);
+        }
+        host.capture = Some(ScreenCaptureRgb24 {
+            width: 4,
+            height: 2,
+            rgb24,
+        });
+        // Sub-rect crop (right/bottom exclusive).
+        let cap = host.capture_screen_rgb24(Rect::new(1, 0, 3, 2)).unwrap();
+        assert_eq!((cap.width, cap.height), (2, 2));
+        assert_eq!(cap.rgb24.len(), 2 * 2 * 3);
+        // Out-of-bounds / empty intersection -> None.
+        assert!(host.capture_screen_rgb24(Rect::new(10, 10, 12, 12)).is_none());
+        // Negative origin clamps to the capture edge.
+        let cap = host.capture_screen_rgb24(Rect::new(-2, -1, 1, 1)).unwrap();
+        assert_eq!((cap.width, cap.height), (1, 1));
+        // get_pixel_rgb samples the capture (0xRRGGBB), bounds-checked.
+        assert_eq!(host.get_pixel_rgb(0, 0), Some(0xFF0000));
+        assert_eq!(host.get_pixel_rgb(3, 1), Some(0x00FF00));
+        assert_eq!(host.get_pixel_rgb(4, 0), None);
+        assert_eq!(host.get_pixel_rgb(-1, 0), None);
+        // pixel_rgb override still wins.
+        host.pixel_rgb = Some(0x123456);
+        assert_eq!(host.get_pixel_rgb(0, 0), Some(0x123456));
+    }
+
+    #[test]
+    fn scripted_region_capture_returns_verbatim() {
+        // Default mode (capture_is_fullscreen = false): the scripted
+        // `capture` is returned as-is regardless of rect — the legacy
+        // behaviour UI tests depend on.
+        let mut host = MockHost::new();
+        host.capture = Some(ScreenCaptureRgb24 {
+            width: 4,
+            height: 4,
+            rgb24: vec![9u8; 4 * 4 * 3],
+        });
+        let cap = host.capture_screen_rgb24(Rect::new(10, 10, 14, 14)).unwrap();
+        assert_eq!((cap.width, cap.height), (4, 4));
+        // get_pixel_rgb stays coordinate-blind without the flag.
+        assert_eq!(host.get_pixel_rgb(7, 8), None);
+        host.pixel_rgb = Some(0x804020);
+        assert_eq!(host.get_pixel_rgb(7, 8), Some(0x804020));
+    }
+
+    #[test]
+    fn clipboard_formats_snapshot_round_trips_text() {
+        let mut host = MockHost::new();
+        host.clipboard_formats_supported = true;
+        host.clipboard_set_text("payload");
+        let snap = host.clipboard_snapshot_formats().expect("supported");
+        // Mutate, then restore — text round-trips through the snapshot.
+        host.clipboard_set_text("changed");
+        host.clipboard_restore_formats(snap);
+        assert_eq!(host.clipboard_get_text().as_deref(), Some("payload"));
+    }
+
+    #[test]
+    fn open_url_checked_scripts_failure() {
+        let mut host = MockHost::new();
+        assert!(host.open_url_checked("https://example.com").is_ok());
+        host.open_url_checked_result = Some(Err("no handler".into()));
+        assert_eq!(
+            host.open_url_checked("https://example.com"),
+            Err("no handler".to_string())
+        );
+        // The attempt is still logged under the open_url name.
+        assert_eq!(host.call_names().iter().filter(|&&n| n == "open_url").count(), 2);
+    }
+
+    #[test]
+    fn window_info_and_process_names_overrides() {
+        let mut host = MockHost::new();
+        assert_eq!(host.window_info_by_title("x"), None);
+        assert!(host.process_names().is_empty());
+        host.window_info_by_title_result = Some((2, Rect::new(1, 2, 3, 4)));
+        host.process_names = vec!["notepad".into(), "chrome".into()];
+        assert_eq!(host.window_info_by_title("x"), Some((2, Rect::new(1, 2, 3, 4))));
+        assert_eq!(host.process_names(), vec!["notepad".to_string(), "chrome".to_string()]);
     }
 
     #[test]

@@ -200,6 +200,25 @@ impl PlaybackHost for PlaybackProxy<'_> {
             .pause_play_wait_for_user();
     }
     fn resume_play_wait_for_user(&mut self) {
+        // C# `WaitForUserCommand.ProcessCommand` tail order:
+        //   unregister the wait chords -> `PauseExecution(100)` ->
+        //   `ResumePlayWaitForUser` -> maybe `StopPlayback`.
+        // The command can't reach `hotkey_ops` through `CommandContext`,
+        // so it DEFERS its chord unregisters; drain them here —
+        // serialized — BEFORE the 100 ms tail sleep. Previously they
+        // were drained inside `resume_play_wait_for_user_hotkeys` AFTER
+        // the sleep, leaving the abort chord live ~100 ms past the
+        // C#'s unregister point: a press in that window set
+        // `_abortMacroCompletely` and stopped playback where the
+        // original's chord was already dead.
+        self.shared.drain_wait_user_unregisters();
+        // C# `MacroCommand.PauseExecution(100)` — the no-host overload,
+        // so NO stop check. It lives here (not in the command) so it
+        // always runs after the serialized unregisters; only the
+        // engine's `PlaybackProxy` wraps commands in production, so
+        // non-proxy `PlaybackHost`s (unit-test mocks) simply skip the
+        // tail sleep.
+        pause_execution(100, 0, None);
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -209,10 +228,11 @@ impl PlaybackHost for PlaybackProxy<'_> {
         // `engine.register_playback_hotkeys()`; doing it engine-side too
         // keeps headless/UI-less hosts (compiled runner, `--play`,
         // scheduler) armed — idempotent, so the UI host's own re-arm is
-        // a no-op. `resume_play_wait_for_user_hotkeys` also performs the
-        // WAIT FOR USER command's deferred chord unregisters inside the
-        // same `hotkey_ops` section. Same for the PauseOnMouse poll C#
-        // `ResumePlayWaitForUser` restarts via `RestartMousePausePolling`.
+        // a no-op. `resume_play_wait_for_user_hotkeys` also performs any
+        // WAIT FOR USER chord unregisters the early drain didn't reach
+        // inside the same `hotkey_ops` section as the re-arm. Same for
+        // the PauseOnMouse poll C# `ResumePlayWaitForUser` restarts via
+        // `RestartMousePausePolling`.
         self.shared.resume_play_wait_for_user_hotkeys();
         Shared::restart_mouse_pause_polling(self.shared);
     }
@@ -837,18 +857,25 @@ impl Shared {
         slot.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Engine side of `ResumePlayWaitForUser`'s hotkey work, serialized
-    /// under ONE `hotkey_ops` hold: first the WAIT FOR USER command's own
-    /// chord unregisters (deferred by the command — it can't reach this
-    /// mutex through `CommandContext`), then the playback-chord re-arm.
-    /// Doing both inside the same critical section closes the race where
-    /// the command's raw `unregister_hotkey` landed AFTER a concurrent
-    /// `register_playback_hotkeys` re-armed the same chord (the WAIT FOR
-    /// USER abort chord IS `Settings.AbortPlayKey`), leaving the OS
-    /// binding removed while the tracked slot still claimed it armed.
-    fn resume_play_wait_for_user_hotkeys(&self) {
+    /// WAIT FOR USER's deferred chord unregisters WITHOUT the
+    /// playback-chord re-arm — `PlaybackProxy::resume_play_wait_for_user`
+    /// drains them BEFORE the C# `PauseExecution(100)` tail so the wait
+    /// chords are dead inside that window exactly like the original.
+    /// Serialized under `hotkey_ops` like the re-arm: a concurrent
+    /// `register_playback_hotkeys`/`unregister_playback_hotkeys` can't
+    /// interleave between the slot clears and the OS unregisters.
+    fn drain_wait_user_unregisters(&self) {
+        let pending = crate::command::take_wait_user_pending_unregisters();
+        if pending.is_empty() {
+            return;
+        }
         let _ops = self.hotkey_ops.lock().unwrap_or_else(|e| e.into_inner());
-        for (vk, mods) in crate::command::take_wait_user_pending_unregisters() {
+        self.unregister_wait_user_chords(pending);
+    }
+
+    /// The pending-unregister drain body — `hotkey_ops` ALREADY held.
+    fn unregister_wait_user_chords(&self, pending: Vec<(i32, HotkeyModifiers)>) {
+        for (vk, mods) in pending {
             // If a tracked playback slot claims this chord, the
             // unregister below removes OUR registration as well — drop
             // the slot so the re-arm re-registers instead of skipping a
@@ -861,6 +888,23 @@ impl Shared {
             }
             self.host.unregister_hotkey(vk, mods);
         }
+    }
+
+    /// Engine side of `ResumePlayWaitForUser`'s hotkey work, serialized
+    /// under ONE `hotkey_ops` hold: first any WAIT FOR USER chord
+    /// unregisters the command deferred (normally already drained by
+    /// `drain_wait_user_unregisters` before the `PauseExecution(100)`
+    /// tail — this covers leftovers, e.g. entries orphaned by a panic),
+    /// then the playback-chord re-arm. Doing both inside the same
+    /// critical section closes the race where the command's raw
+    /// `unregister_hotkey` landed AFTER a concurrent
+    /// `register_playback_hotkeys` re-armed the same chord (the WAIT FOR
+    /// USER abort chord IS `Settings.AbortPlayKey`), leaving the OS
+    /// binding removed while the tracked slot still claimed it armed.
+    fn resume_play_wait_for_user_hotkeys(&self) {
+        let _ops = self.hotkey_ops.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = crate::command::take_wait_user_pending_unregisters();
+        self.unregister_wait_user_chords(pending);
         self.register_playback_hotkeys_locked();
     }
 
@@ -934,6 +978,11 @@ impl Shared {
         // cleanup (its `is_stopped.swap` early-return is the C#
         // `if (IsStopped) return` guard).
         self.is_stopped.store(true, Ordering::SeqCst);
+        // C# `StopPlayback` also clears `_bPause` (`PlaybackForm.cs:286`)
+        // — a pause landing on the LAST command (after the worker's
+        // `is_paused` boundary check) used to leave the flag set on a
+        // finished run, where `stop()`'s own clear never runs.
+        self.is_paused.store(false, Ordering::SeqCst);
         self.mouse_poll_stop.store(true, Ordering::SeqCst);
         self.finish_tail();
     }
@@ -964,6 +1013,10 @@ impl Shared {
                 false
             } else {
                 self.is_stopped.store(true, Ordering::SeqCst);
+                // Same `_bPause = false` as `finish()`/`stop()` — this
+                // claim also ends the run, so a stale pause flag must
+                // not survive it.
+                self.is_paused.store(false, Ordering::SeqCst);
                 self.mouse_poll_stop.store(true, Ordering::SeqCst);
                 true
             }
@@ -2939,11 +2992,15 @@ mod tests {
         assert!(!f.engine.worker_alive());
     }
 
-    /// WAIT FOR USER's own hotkey unregisters are deferred and drained
-    /// inside `resume_play_wait_for_user` under `hotkey_ops` — they must
-    /// land AFTER `pb:resume_play_wait_for_user` in the host log, not
-    /// before the C#'s `PauseExecution(100)` tail like the old raw
-    /// `ctx.host.unregister_hotkey` calls did.
+    /// WAIT FOR USER's own hotkey unregisters are deferred by the command
+    /// (it can't reach `hotkey_ops`) and drained inside
+    /// `PlaybackProxy::resume_play_wait_for_user` under `hotkey_ops` —
+    /// BEFORE the C# `PauseExecution(100)` tail and `ResumePlayWaitForUser`,
+    /// matching `WaitForUserCommand.cs:82-94` where the chords are dead
+    /// inside that window. They must therefore land BEFORE
+    /// `pb:resume_play_wait_for_user` in the host log (previously they
+    /// were drained after it, leaving the abort chord live ~100 ms too
+    /// long).
     #[test]
     fn wait_for_user_hotkey_unregisters_are_serialized() {
         let mut s = settings();
@@ -2979,21 +3036,182 @@ mod tests {
             .iter()
             .position(|e| e == "pb:resume_play_wait_for_user")
             .expect("resume_play_wait_for_user ran");
-        // The deferred unregisters (resume chord vk 88, abort chord =
-        // settings.abort_play_key = 0x51) must appear after the resume
-        // call — i.e. inside the serialized engine-side section.
-        let late_unregister = |vk: i32| {
-            log.iter()
-                .enumerate()
-                .any(|(i, e)| i > resume_pos && e.starts_with(&format!("unregister_hotkey:{vk}:")))
-        };
+        // The deferred resume-chord unregister (vk 88 — unique to the
+        // WAIT FOR USER command; the playback chords are 80/81) must
+        // appear BEFORE the resume call — i.e. inside the serialized
+        // engine-side drain that now precedes the C#
+        // `PauseExecution(100)` tail. (The abort chord 0x51 = 81 is
+        // also unregistered at wait START for the playback chord, so
+        // its drain unregister is verified by the tail-order check
+        // below instead.)
+        let early_unregister_88 = log
+            .iter()
+            .enumerate()
+            .any(|(i, e)| i < resume_pos && e.starts_with("unregister_hotkey:88:"));
         assert!(
-            late_unregister(88),
-            "resume chord unregister not deferred: {log:?}"
+            early_unregister_88,
+            "resume chord unregister not drained before resume: {log:?}"
+        );
+        // C# order inside the drain: abort chord (0x51 = 81) first, then
+        // the resume chord (88). The 100 ms `PauseExecution` tail logs
+        // nothing, so the two drain unregisters are the entries
+        // immediately before `pb:resume_play_wait_for_user`. (An earlier
+        // `unregister_hotkey:81:` also exists — the wait-start playback
+        // -chord unregister hits the same AbortPlayKey chord — so match
+        // on the tail, not the first occurrence.)
+        let tail = |offset: usize| log.get(resume_pos.wrapping_sub(offset));
+        assert!(
+            tail(1).is_some_and(|e| e.starts_with("unregister_hotkey:88:")),
+            "resume chord unregister not immediately before resume: {log:?}"
         );
         assert!(
-            late_unregister(0x51),
-            "abort chord unregister not deferred: {log:?}"
+            tail(2).is_some_and(|e| e.starts_with("unregister_hotkey:81:")),
+            "abort chord unregister not before resume chord: {log:?}"
+        );
+    }
+
+    /// Regression (bug 2): the WAIT FOR USER abort/resume chords must be
+    /// DEAD for the whole `PauseExecution(100)` tail — C#
+    /// `WaitForUserCommand.cs:82-94` unregisters them BEFORE the sleep.
+    /// Previously the deferred unregisters ran inside
+    /// `resume_play_wait_for_user` AFTER the sleep, so the chords stayed
+    /// armed ~100 ms too long. Measure the both-unarmed window between
+    /// the drain and the playback-chord re-arm: it must span the
+    /// ~100 ms tail, not collapse to ~0.
+    #[test]
+    fn wait_for_user_chords_dead_during_pause_execution_tail() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(
+            s,
+            vec![sc(WaitForUserCommand {
+                wait_for_anything: false,
+                key: 88,
+                modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
+                pause_in_milliseconds: 0,
+            })],
+        );
+        f.engine.start();
+        // Wait until the command armed its resume (88) + abort (0x51)
+        // chords, then release the wait via the resume chord.
+        let host2 = f.host.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if host2.press_hotkey(88) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        // Sample armed state every ~1 ms until the run finishes.
+        let samples = Arc::new(Mutex::new(Vec::<(u128, bool, bool)>::new()));
+        let samples2 = samples.clone();
+        let host3 = f.host.clone();
+        let shared = f.engine.shared.clone();
+        let poller = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let deadline = start + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                let armed = |vk: i32| {
+                    host3
+                        .hotkeys
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(k, _, _)| *k == vk)
+                };
+                samples2
+                    .lock()
+                    .unwrap()
+                    .push((start.elapsed().as_millis(), armed(88), armed(0x51)));
+                if shared.finished.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            8000
+        ));
+        poller.join().unwrap();
+        let samples = samples.lock().unwrap();
+        // The resume chord (88) is armed ONLY by the WAIT FOR USER
+        // command — find the last sample where it's still armed, then
+        // the first later sample where the abort chord (0x51) is dead:
+        // that's the drain. The first later sample where 0x51 is armed
+        // again is the playback-chord re-arm. The gap must cover the
+        // ~100 ms `PauseExecution` tail (pre-fix the drain+re-arm ran
+        // back-to-back inside `resume_play_wait_for_user`, gap ~0).
+        let last_88 = samples
+            .iter()
+            .rposition(|(_, a88, _)| *a88)
+            .expect("resume chord never observed armed");
+        let dead_start = samples
+            .iter()
+            .enumerate()
+            .skip(last_88 + 1)
+            .find(|(_, (_, _, a51))| !*a51)
+            .map(|(i, _)| i)
+            .expect("abort chord never observed unarmed after wait release");
+        let rearm = samples
+            .iter()
+            .enumerate()
+            .skip(dead_start + 1)
+            .find(|(_, (_, _, a51))| *a51)
+            .map(|(i, _)| i)
+            .expect("abort chord never re-armed");
+        let dead_ms = samples[rearm].0.saturating_sub(samples[dead_start].0);
+        assert!(
+            dead_ms >= 50,
+            "wait chords dead only {dead_ms}ms — the PauseExecution(100) \
+             tail must run with them unregistered (C# order)"
+        );
+    }
+
+    /// Regression (bug 1): `finish()` must clear `is_paused` — C#
+    /// `StopPlayback` sets `_bPause = false`. A pause landing on the
+    /// LAST command (after the worker's `is_paused` boundary check —
+    /// e.g. PAUSE PLAYBACK as the final command, or the pause hotkey
+    /// during the last DELAY) used to leave the flag set on a finished
+    /// run.
+    struct PauseEngineCommand {
+        shared: Arc<Shared>,
+    }
+
+    impl MacroCommand for PauseEngineCommand {
+        fn process(&mut self, _ctx: &mut CommandContext) -> Option<usize> {
+            // The net effect of PAUSE PLAYBACK through a real host:
+            // `PlaybackForm.PausePlayback` -> `_bPause = true`.
+            self.shared.pause();
+            None
+        }
+        fn command_name(&self) -> &'static str {
+            "PAUSE PLAYBACK"
+        }
+        fn to_line(&self) -> String {
+            "PAUSE PLAYBACK".to_string()
+        }
+    }
+
+    #[test]
+    fn finish_clears_is_paused_left_by_last_command() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let host = TestHost::new();
+        let engine = PlaybackEngine::new(Box::new(host.clone()), Box::new(host.clone()), s);
+        let shared = engine.shared.clone();
+        engine.load_commands(vec![sc(PauseEngineCommand { shared })]);
+        engine.start();
+        assert!(wait_for(
+            || engine.is_stopped() && !engine.worker_alive(),
+            3000
+        ));
+        assert!(engine.finished());
+        assert!(
+            !engine.is_paused(),
+            "finish() must clear is_paused like C# StopPlayback's _bPause = false"
         );
     }
 

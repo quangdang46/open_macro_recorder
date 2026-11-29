@@ -52,9 +52,9 @@
 //! - `ComboBox.Sorted = true` is approximated by the case-insensitive
 //!   sort used across the dialog modules.
 //! - `EditRasForm_Load` reads `rasphone.pbk` INI sections via
-//!   `RASHelper.GetRASConnectionsFromFile` — Windows-only. The shell
-//!   supplies the entry list to [`open_edit_ras`]; on other platforms
-//!   it is expected to pass an empty list (the combo stays editable).
+//!   `RASHelper.GetRASConnectionsFromFile` — ported in [`ras_pbk`]
+//!   (Windows `%ProgramData%`/`%APPDATA%` paths exact; macOS/Linux use
+//!   documented config-root approximations; missing file -> empty).
 //! - `EditPlayMacroForm.btnBrowse` opens an `OpenFileDialog` with the
 //!   `Macro files (*.mcr)|*.mcr|All files (*.*)|*.*` filter; `rfd` is
 //!   not a `ui` dependency, so [`open_edit_play_macro`] takes a
@@ -932,6 +932,168 @@ impl PlayMacroDraft {
 // RAS / DIAL-UP — EditRasForm / RasCommand
 // ===========================================================================
 
+/// Port of `IniHelper.EnumSections` + `RASHelper.GetRASConnectionsFromFile`
+/// — the `EditRasForm_Load` source of `lstRASConnections` entries.
+///
+/// The C# `EnumSections` is a P/Invoke over `GetPrivateProfileStringW`
+/// with NULL app/key: the API writes every INI section name
+/// `\0`-separated with a trailing `\0` into a 64 KiB buffer, and the C#
+/// `Split('\0')` + `RemoveRange(count - 2, 2)` trims the tail. The
+/// observable result is reproduced here directly: section headers
+/// `[name]` in file order.
+///
+/// Windows INI quirks mirrored:
+/// - a section header is `[` + name + `]`; leading whitespace before `[`,
+///   whitespace around the name, and any trailing text after `]` are
+///   ignored;
+/// - `;` and `#` comment lines, blank lines, and `key=value` pairs carry
+///   no section;
+/// - section names compare case-insensitively and the Windows parser
+///   merges duplicate sections, so each name is listed once (first
+///   spelling wins);
+/// - the W API accepts ANSI and Unicode profiles; a UTF-16 BOM selects
+///   the UTF-16 decode, otherwise the bytes are taken as ANSI/UTF-8.
+/// - a missing/unreadable file yields an empty list (the C# would
+///   enumerate the empty default string to nothing).
+mod ras_pbk {
+    use std::path::{Path, PathBuf};
+
+    /// Decode a profile file the way `GetPrivateProfileStringW` accepts
+    /// it: UTF-16LE/BE with BOM, otherwise ANSI (approximated as UTF-8
+    /// lossy — pbk files are ASCII in practice).
+    pub fn decode_profile(bytes: &[u8]) -> String {
+        if bytes.starts_with(&[0xFF, 0xFE]) {
+            let units: Vec<u16> = bytes[2..]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else if bytes.starts_with(&[0xFE, 0xFF]) {
+            let units: Vec<u16> = bytes[2..]
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+    }
+
+    /// The observable result of `IniHelper.EnumSections` on profile text:
+    /// ordered, case-insensitively unique section names.
+    pub fn enum_sections(text: &str) -> Vec<String> {
+        let mut sections: Vec<String> = Vec::new();
+        for raw in text.lines() {
+            let line = raw.trim_start_matches([' ', '\t']);
+            let Some(rest) = line.strip_prefix('[') else {
+                continue; // comments (`;`/`#`), keys, blanks
+            };
+            let end = rest.find(']').unwrap_or(rest.len());
+            let name = rest[..end].trim();
+            if name.is_empty() {
+                continue;
+            }
+            // Windows merges duplicate sections case-insensitively.
+            if !sections.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+                sections.push(name.to_string());
+            }
+        }
+        sections
+    }
+
+    /// `IniHelper.EnumSections(path)` — missing/unreadable file -> empty.
+    pub fn enum_sections_file(path: &Path) -> Vec<String> {
+        match std::fs::read(path) {
+            Ok(bytes) => enum_sections(&decode_profile(&bytes)),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// The two pbk locations `GetRASConnectionsFromFile` enumerates, in
+    /// the C# order: `SHGetSpecialFolderPath(CSIDL_COMMON_APPDATA)` first,
+    /// then `Environment.SpecialFolder.ApplicationData`.
+    ///
+    /// On Windows these are `%ProgramData%` (CSIDL_COMMON_APPDATA = 35)
+    /// and `%APPDATA%`. The original is Windows-only; the non-Windows
+    /// arms are documented approximations using each platform's
+    /// roaming/common config roots:
+    /// - macOS: `/Library/Application Support` (common) then
+    ///   `~/Library/Application Support` (per-user);
+    /// - other Unix: first `$XDG_CONFIG_DIRS` entry (default
+    ///   `/etc/xdg`, common) then `$XDG_CONFIG_HOME`/`~/.config`.
+    fn pbk_paths() -> Vec<PathBuf> {
+        let rel = Path::new("Microsoft")
+            .join("Network")
+            .join("Connections")
+            .join("Pbk")
+            .join("rasphone.pbk");
+        #[cfg(windows)]
+        {
+            let program_data = std::env::var_os("ProgramData")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+            let appdata = std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("USERPROFILE")
+                        .map(|u| PathBuf::from(u).join(r"AppData\Roaming"))
+                })
+                .unwrap_or_else(|| PathBuf::from(r"C:\Users\Default\AppData\Roaming"));
+            vec![program_data.join(&rel), appdata.join(&rel)]
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut paths = vec![PathBuf::from("/Library/Application Support").join(&rel)];
+            if let Some(home) = std::env::var_os("HOME") {
+                paths.push(
+                    PathBuf::from(home)
+                        .join("Library")
+                        .join("Application Support")
+                        .join(&rel),
+                );
+            }
+            paths
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let common = std::env::var_os("XDG_CONFIG_DIRS")
+                .and_then(|v| std::env::split_paths(&v).next().map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("/etc/xdg"));
+            let user = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+            let mut paths = vec![common.join(&rel)];
+            if let Some(u) = user {
+                paths.push(u.join(&rel));
+            }
+            paths
+        }
+        // No INI-profile convention on other targets — empty list.
+        #[cfg(not(any(windows, unix)))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// `RASHelper.GetRASConnectionsFromFile` — concatenates the section
+    /// names of both pbk locations (common first), dropping empties.
+    /// `ComboBox.Sorted` ordering is applied by the caller.
+    pub fn connections() -> Vec<String> {
+        pbk_paths()
+            .iter()
+            .flat_map(|p| enum_sections_file(p))
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+}
+
+/// Connection names for `EditRasForm`'s `lstRASConnections` combo —
+/// the `RASHelper.GetRASConnectionsFromFile` port (see [`ras_pbk`]).
+/// Empty when no `rasphone.pbk` exists at the resolved locations.
+pub fn ras_phonebook_connections() -> Vec<String> {
+    ras_pbk::connections()
+}
+
 /// `EditRasForm` field state. `connection_index` mirrors the combo
 /// selection; `SaveCommand` stores the combo TEXT only.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -942,8 +1104,8 @@ pub struct RasDraft {
 
 impl RasDraft {
     /// `EditRasForm_Load` — `ras_values` are the entries the shell
-    /// collected (the C# `RASHelper.GetRASConnectionsFromFile` pbk
-    /// sections; empty off Windows).
+    /// collected via [`ras_phonebook_connections`] (the C#
+    /// `RASHelper.GetRASConnectionsFromFile` pbk sections).
     pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
         let EditDialogFields::Ras(f) = cmd.edit_dialog_fields()? else {
             return None;
@@ -1307,10 +1469,84 @@ fn csharp_form_size_file() -> Option<std::path::PathBuf> {
     openrecorder_engine::config_dir().map(|d| d.join("csharp_form_size.txt"))
 }
 
-fn load_csharp_form_size() -> Option<(i32, i32)> {
-    let text = std::fs::read_to_string(csharp_form_size_file()?).ok()?;
+fn parse_csharp_form_size(text: &str) -> Option<(i32, i32)> {
     let (w, h) = text.trim().split_once(',')?;
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+fn load_csharp_form_size() -> Option<(i32, i32)> {
+    // Same shadowing rule as the `settings_store` HKCU imports: a
+    // missing OR corrupt file falls back to the one-time registry
+    // import (C# reads `csFormPosition` from HKCU on every Load — the
+    // file is only the port's persistence layer).
+    if let Some(path) = csharp_form_size_file() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Some(size) = parse_csharp_form_size(&text) {
+                return Some(size);
+            }
+        }
+    }
+    registry_csharp_form_size()
+}
+
+/// `Registry.CurrentUser.CreateSubKey("Software\\OpenMacroRecorder\\Macro
+/// Recorder").GetValue("csFormPosition", ...)` — the C# store itself,
+/// read as the fallback when the JSON-side file is absent/corrupt.
+/// `None` off Windows or when the subkey/value is missing. The value
+/// is a REG_SZ "W,H" (C# `SetValue` writes `Width + "," + Height`).
+#[cfg(windows)]
+fn registry_csharp_form_size() -> Option<(i32, i32)> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+    };
+    const KEY_PATH: &str = "Software\\OpenMacroRecorder\\Macro Recorder";
+    const VALUE_NAME: &str = "csFormPosition";
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let sub_key = wide(KEY_PATH);
+    let value_name = wide(VALUE_NAME);
+    let mut hk: HKEY = std::ptr::null_mut();
+    // SAFETY: standard registry calls; buffers are NUL-terminated UTF-16.
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            sub_key.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hk,
+        )
+    };
+    if rc != 0 || hk.is_null() {
+        return None;
+    }
+    let mut buf = [0u8; 64];
+    let mut len = buf.len() as u32;
+    let mut ty = 0u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hk,
+            value_name.as_ptr(),
+            std::ptr::null(),
+            &mut ty,
+            buf.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    unsafe {
+        RegCloseKey(hk);
+    }
+    if rc != 0 {
+        return None;
+    }
+    // REG_SZ UTF-16LE, `len` includes the NUL terminator.
+    let units = (len as usize / 2).min(buf.len() / 2);
+    let words = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u16, units) };
+    let text = String::from_utf16_lossy(words);
+    parse_csharp_form_size(text.trim_end_matches('\0'))
+}
+
+#[cfg(not(windows))]
+fn registry_csharp_form_size() -> Option<(i32, i32)> {
+    None
 }
 
 fn save_csharp_form_size(outer_w: i32, outer_h: i32) {
@@ -3105,5 +3341,100 @@ mod tests {
             sorted_combo_values(vec!["b".into(), "A".into(), "a".into(), "C".into()]),
             vec!["A", "a", "b", "C"]
         );
+    }
+
+    // -- rasphone.pbk INI section enumeration (IniHelper.EnumSections) ----
+
+    #[test]
+    fn ras_pbk_enum_sections_basic() {
+        let text = "[VPN One]\r\nPhoneNumber=5551234\r\n\r\n[Office-Dialup]\r\nDEVICE=modem\r\n";
+        assert_eq!(
+            ras_pbk::enum_sections(text),
+            vec!["VPN One".to_string(), "Office-Dialup".to_string()]
+        );
+        // LF-only and mixed endings parse identically.
+        assert_eq!(
+            ras_pbk::enum_sections("[A]\nx=1\n[B]\ny=2"),
+            vec!["A".to_string(), "B".to_string()]
+        );
+    }
+
+    #[test]
+    fn ras_pbk_enum_sections_ignores_comments_keys_blanks() {
+        let text = "; leading comment\n# hash comment\nPhoneNumber=1\n\n   \n[Real]\n; inner comment\n# inner\nkey = value\n[Other] ; trailing note\n";
+        assert_eq!(
+            ras_pbk::enum_sections(text),
+            vec!["Real".to_string(), "Other".to_string()]
+        );
+    }
+
+    #[test]
+    fn ras_pbk_enum_sections_whitespace_and_trimming() {
+        // Whitespace before `[` and around the name is ignored; text
+        // after `]` does not leak into the name.
+        let text = "   [  Spaced Name  ]   extra\n\t[TAB]\t\n";
+        assert_eq!(
+            ras_pbk::enum_sections(text),
+            vec!["Spaced Name".to_string(), "TAB".to_string()]
+        );
+        // `[]` and whitespace-only names carry no section.
+        assert!(ras_pbk::enum_sections("[]\n[   ]\n[Ok]\n").eq(&["Ok".to_string()]));
+    }
+
+    #[test]
+    fn ras_pbk_enum_sections_case_insensitive_dedup() {
+        // Windows merges duplicate sections case-insensitively; the
+        // first spelling wins and file order is kept.
+        let text = "[VPN]\n[B]\n[vpn]\nkey=1\n";
+        assert_eq!(
+            ras_pbk::enum_sections(text),
+            vec!["VPN".to_string(), "B".to_string()]
+        );
+    }
+
+    #[test]
+    fn ras_pbk_enum_sections_unclosed_bracket() {
+        // No `]` on the line: the name runs to end-of-line (lenient,
+        // matching the Windows parser's tolerance).
+        assert_eq!(
+            ras_pbk::enum_sections("[Unclosed\n[Closed]\n"),
+            vec!["Unclosed".to_string(), "Closed".to_string()]
+        );
+    }
+
+    #[test]
+    fn ras_pbk_decode_profile_utf16() {
+        // UTF-16LE with BOM — the W profile API accepts Unicode files.
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in "[VPN]\nkey=1".encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(
+            ras_pbk::enum_sections(&ras_pbk::decode_profile(&bytes)),
+            vec!["VPN".to_string()]
+        );
+        // UTF-16BE with BOM.
+        let mut bytes = vec![0xFE, 0xFF];
+        for u in "[BE]".encode_utf16() {
+            bytes.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(
+            ras_pbk::enum_sections(&ras_pbk::decode_profile(&bytes)),
+            vec!["BE".to_string()]
+        );
+        // Plain ANSI/UTF-8 bytes pass through.
+        assert_eq!(ras_pbk::decode_profile(b"[A]\n"), "[A]\n");
+    }
+
+    #[test]
+    fn ras_pbk_missing_file_is_empty() {
+        assert!(ras_pbk::enum_sections_file(std::path::Path::new(
+            "/nonexistent/definitely/missing/rasphone.pbk"
+        ))
+        .is_empty());
+        // End-to-end: no pbk at the resolved locations on a clean
+        // machine -> empty (locations may exist on dev boxes; only
+        // assert the function doesn't panic and returns strings).
+        let _ = ras_phonebook_connections();
     }
 }

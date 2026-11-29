@@ -1,4 +1,4 @@
-// ImageOverlayForm — port of EditForms/ImageOverlayForm.cs: a fullscreen
+// ImageOverlayForm — port of src-reference/MacroRecorder/MacroRecorder/ImageOverlayForm.cs: a fullscreen
 // pale-yellow overlay for rubber-band region selection.
 // WinForms uses Form.Opacity=0.3 over BackColor #ffffc0; Rust applies
 // the same 0.3 as uniform WINDOW alpha (strips::install_window_alpha),
@@ -25,6 +25,11 @@ export component ImageOverlayForm inherits Window {
 
     callback region-selected(x: float, y: float, w: float, h: float);
     callback cancelled();
+    // C# MouseDown latches `_clickPoint` from the GLOBAL
+    // `Control.MousePosition` (not window-relative coords) — Rust
+    // re-samples `Host::get_cursor_pos` here so the drag anchor matches
+    // the original even if the window is not at the screen origin.
+    callback drag-begin();
 
     // Drag state in window px (MouseArea mouse-x/y are lengths).
     in-out property <length> drag-start-x: 0px;
@@ -79,6 +84,11 @@ export component ImageOverlayForm inherits Window {
                 root.drag-start-y = self.mouse-y;
                 root.drag-cur-x = self.mouse-x;
                 root.drag-cur-y = self.mouse-y;
+                // Rust overwrites start/cur with GLOBAL cursor coords
+                // (C# `Control.MousePosition`); the mouse-x/y values
+                // above are only the fallback for hosts without
+                // `get_cursor_pos` (headless/mock).
+                root.drag-begin();
             } else if (event.kind == PointerEventKind.up) {
                 if (root.dragging) {
                     root.dragging = false;

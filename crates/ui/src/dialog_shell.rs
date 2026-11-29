@@ -32,6 +32,10 @@
 //!   thread like WinForms); `OpenFileDialog`/`SaveFileDialog` are
 //!   `rfd::FileDialog`. On a headless Linux without GTK/portal the rfd
 //!   calls degrade to `None`/`false`.
+//! - rfd's Windows backend never sets `FOS_OVERWRITEPROMPT`, so the
+//!   save pickers re-implement WinForms `OverwritePrompt` themselves
+//!   (`confirm_save_overwrite`, Windows-only — other rfd backends
+//!   prompt natively).
 //! - Playback `UiRequest::ConfirmYesNo` uses the same rfd Yes/No dialog;
 //!   `PromptString`/`PromptInt` show the non-blocking
 //!   `PromptForm` and answer the worker's channel on OK/cancel.
@@ -39,8 +43,10 @@
 //!   `PlatformHost::window_info_by_title` (`WinApi.GetHWndByCaption` +
 //!   `GetWindowState` + `GetWndPosition`); platforms without a window
 //!   query leave the button a no-op.
-//! - `EditRasForm`'s connection list is Windows-only
-//!   (`RASHelper.GetRASConnectionsFromFile`); `ras_values` is empty.
+//! - `EditRasForm`'s connection list comes from
+//!   `RASHelper.GetRASConnectionsFromFile` — `rasphone.pbk` INI section
+//!   enumeration ported in `dialogs_edit4::ras_pbk` (Windows paths are
+//!   exact; other platforms use documented config-root approximations).
 //! - `help.check-updates` has no updater backend (`is_new_version_available`
 //!   is stubbed false); the check resolves `Silent`/`LatestVersion`/
 //!   `NewVersionPrompt` via the licensing stub with the documented
@@ -51,7 +57,7 @@
 //!   logged, not fatal.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -671,6 +677,33 @@ pub fn confirm_discard_open() -> bool {
 const RECORD_OVERWRITE_MESSAGE: &str =
     "Are you sure? The recording will overwrite your existing macro!";
 
+/// The C# `OverwritePrompt` check shared by every `SaveFileDialog`
+/// site (W3-M4): WinForms `SaveFileDialog` defaults
+/// `OverwritePrompt = true`, so `GetSaveFileName` shows the OS
+/// `"path" already exists.\r\nDo you want to replace it?` Yes/No under
+/// caption "Confirm Save As" and re-shows the picker on No. rfd 0.17.2's
+/// Windows backend (`win_cid`) never sets `FOS_OVERWRITEPROMPT`, so the
+/// save pickers below re-implement it. `true` = proceed with `path`.
+///
+/// Windows-only shim: AppKit `NSSavePanel`, GTK
+/// `do_overwrite_confirmation` and zenity `--confirm-overwrite` already
+/// prompt natively, and a second port-side prompt would double-ask
+/// there (audit `w3-file-flows-deep` F1).
+fn confirm_save_overwrite(path: &Path) -> bool {
+    if !cfg!(windows) || !path.exists() {
+        return true;
+    }
+    // Closest rfd surface to the OS prompt: same caption and Yes/No
+    // shape; the body keeps the OS wording with the full path.
+    confirm_yes_no_titled(
+        &format!(
+            "\"{}\" already exists.\nDo you want to replace it?",
+            path.display()
+        ),
+        "Confirm Save As",
+    )
+}
+
 fn pick_open_file() -> Option<PathBuf> {
     // C# `openFileDialog1.Filter` = "Macro files (*.mcr)|*.mcr|All files
     // (*.*)|*.*". The `*` extension maps to the `*.*` pattern on the
@@ -683,30 +716,43 @@ fn pick_open_file() -> Option<PathBuf> {
 }
 
 fn pick_save_file() -> Option<PathBuf> {
-    let path = rfd::FileDialog::new()
-        .add_filter("Macro files", &["mcr"])
-        .save_file()?;
-    // C# `saveMacroDialog.DefaultExt = "mcr"` appends the extension when
-    // the typed name has none (same emulation as compile_to_exe/.exe).
-    // `Path::extension` returns `Some("")` for a trailing-dot name —
-    // treat it as missing like WinForms `DefaultExt` does.
-    if path.extension().map_or(true, |e| e.is_empty()) {
-        let mut s = path.into_os_string();
-        s.push(".mcr");
-        Some(PathBuf::from(s))
-    } else {
-        Some(path)
+    loop {
+        let path = rfd::FileDialog::new()
+            .add_filter("Macro files", &["mcr"])
+            .save_file()?;
+        // C# `saveMacroDialog.DefaultExt = "mcr"` appends the extension when
+        // the typed name has none (same emulation as compile_to_exe/.exe).
+        // `Path::extension` returns `Some("")` for a trailing-dot name —
+        // treat it as missing like WinForms `DefaultExt` does.
+        let path = if path.extension().map_or(true, |e| e.is_empty()) {
+            let mut s = path.into_os_string();
+            s.push(".mcr");
+            PathBuf::from(s)
+        } else {
+            path
+        };
+        // `FOS_OVERWRITEPROMPT`: No re-shows `GetSaveFileName` (the OS
+        // picker loops), Cancel aborts the whole pick.
+        if confirm_save_overwrite(&path) {
+            return Some(path);
+        }
     }
 }
 
 fn pick_browse_file(target: BrowseTarget) -> Option<String> {
-    let dialog = rfd::FileDialog::new();
-    let path = match target {
-        // `btnBrowseTo` on COPY FILE is a SaveFileDialog in C#.
-        BrowseTarget::CopyFileTo => dialog.save_file(),
-        _ => dialog.pick_file(),
-    }?;
-    Some(path.to_string_lossy().into_owned())
+    loop {
+        let dialog = rfd::FileDialog::new();
+        let path = match target {
+            // `btnBrowseTo` on COPY FILE is a SaveFileDialog in C# —
+            // `OverwritePrompt` applies here too.
+            BrowseTarget::CopyFileTo => dialog.save_file(),
+            _ => dialog.pick_file(),
+        }?;
+        if matches!(target, BrowseTarget::CopyFileTo) && !confirm_save_overwrite(&path) {
+            continue;
+        }
+        return Some(path.to_string_lossy().into_owned());
+    }
 }
 
 // ===========================================================================
@@ -1396,9 +1442,11 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
             })
         }
         DialogKind::EditRas => {
-            // `RASHelper.GetRASConnectionsFromFile` is Windows-only —
-            // empty list on every platform here (documented divergence).
-            let ras_values: Vec<String> = Vec::new();
+            // `EditRasForm_Load` -> `RASHelper.GetRASConnectionsFromFile`:
+            // enumerates `rasphone.pbk` INI sections at the common-appdata
+            // and per-user appdata locations (non-Windows uses documented
+            // config-root approximations; missing file -> empty list).
+            let ras_values = dialogs_edit4::ras_phonebook_connections();
             edit14!(|cb| {
                 dialogs_edit4::open_edit_ras(cmd.clone(), ras_values.clone(), hooks1.clone(), cb)
             })
@@ -1574,11 +1622,27 @@ fn open_schedule_dialog(ctx: &ShellCtx) {
                 // fails; our text field can — keep the dialog open on error.
                 match draft.to_spec() {
                     Ok(spec) => {
-                        create_scheduled_task(&spec, form.get_macro_file_path().as_ref());
+                        // `create_scheduled_task` can panic (store I/O,
+                        // rfd error prompt) — the sheet closes regardless,
+                        // so run it under `catch_unwind` and release the
+                        // modal count + hide BEFORE re-raising, or
+                        // `modal_dialogs_open` latches and every later
+                        // action/quit is refused.
+                        let created = std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| {
+                                create_scheduled_task(
+                                    &spec,
+                                    form.get_macro_file_path().as_ref(),
+                                );
+                            }),
+                        );
                         // Modal close BEFORE hide (C# `ShowDialog` owner
                         // re-enabled when the form closes).
                         modal_dialog_close(&ctx2);
                         let _ = form.hide();
+                        if let Err(payload) = created {
+                            std::panic::resume_unwind(payload);
+                        }
                     }
                     Err(e) => {
                         eprintln!("openrecorder: cannot schedule macro: {e:?}");
@@ -1733,25 +1797,32 @@ fn launch_hotkey_launcher(ctx: &ShellCtx) {
 /// trial-cap reminder when unlicensed (>30 commands), then
 /// `"Build successful"`/`"Build complete"`.
 fn compile_to_exe(ctx: &ShellCtx) {
-    let Some(output) = rfd::FileDialog::new()
-        .add_filter("EXE files", &["exe"])
-        .save_file()
-    else {
-        return; // Cancel — C# `fileName == ""` returns silently.
-    };
-    // `saveFileDialog1.DefaultExt = "exe"` — WinForms appends it when the
-    // typed name has no extension; rfd does not. `Path::extension`
-    // returns `Some("")` for a trailing-dot name — treat it as missing
-    // like WinForms `DefaultExt` does.
-    let output = if output.extension().map_or(true, |e| e.is_empty()) {
-        let mut name = output
-            .file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new(""))
-            .to_os_string();
-        name.push(".exe");
-        output.with_file_name(name)
-    } else {
-        output
+    // `saveFileDialog1` loops like `GetSaveFileName`: a "No" on the
+    // overwrite prompt re-shows the picker, Cancel returns silently.
+    let output = loop {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("EXE files", &["exe"])
+            .save_file()
+        else {
+            return; // Cancel — C# `fileName == ""` returns silently.
+        };
+        // `saveFileDialog1.DefaultExt = "exe"` — WinForms appends it when
+        // the typed name has no extension; rfd does not.
+        // `Path::extension` returns `Some("")` for a trailing-dot name —
+        // treat it as missing like WinForms `DefaultExt` does.
+        let output = if path.extension().map_or(true, |e| e.is_empty()) {
+            let mut name = path
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new(""))
+                .to_os_string();
+            name.push(".exe");
+            path.with_file_name(name)
+        } else {
+            path
+        };
+        if confirm_save_overwrite(&output) {
+            break output;
+        }
     };
 
     let (commands, compile_settings) = {
@@ -2013,8 +2084,24 @@ fn open_register_dialog(ctx: &ShellCtx) {
                     return;
                 };
                 let draft = dialogs_misc::trial_draft_from_form(&f);
-                let result =
-                    crate::licensing::LicenseState::load().register(&draft.username, &draft.serial);
+                // A panic inside `register` leaves the sheet OPEN — the
+                // modal count correctly stays held (the form is still
+                // up and its Evaluate/X/close paths still decrement),
+                // so there is nothing to release here. Catch + report
+                // explicitly and bail: re-raising would only make
+                // `guard_dialog_action` show the same ExceptionForm.
+                let result = match std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(|| {
+                        crate::licensing::LicenseState::load()
+                            .register(&draft.username, &draft.serial)
+                    }),
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        report_dialog_panic(&*e);
+                        return;
+                    }
+                };
                 // `Ok` exits the app via `close_app` — release the modal
                 // count first or `pending_dialog_blocks` would refuse
                 // the quit. `Invalid`/`Expired` keep the form open.
@@ -2207,57 +2294,78 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
-                let (choice, username, serial) = dialogs_misc::update_fail_draft_from_form(&f);
-                {
-                    let mut state = ctx3.state.borrow_mut();
-                    dialogs_misc::update_fail_apply_choice(choice, state.settings_mut());
-                    state.persist_settings_now();
-                }
-                match choice {
-                    UpdateFailChoice::CheckPricing => {
-                        // `btnOK_Click`: `Process.Start(url)` then
-                        // `Thread.Sleep(4000)` — the dialog stays open
-                        // (frozen) for 4s before `AcceptButton` closes it.
-                        ctx3.recorder
-                            .host()
-                            .open_url(dialogs_misc::TRIAL_PURCHASE_URL);
-                        let weak2 = f.as_weak();
-                        let ctx4 = ctx3.clone();
-                        let modal_closed = modal_closed.clone();
-                        // `Timer::single_shot` runs on the UI thread —
-                        // unlike `invoke_from_event_loop` its closure
-                        // needn't be `Send`, so `ShellCtx` captures fine.
-                        slint::Timer::single_shot(std::time::Duration::from_secs(4), move || {
-                            crate::dialog_shell::guard_dialog_action(|| {
-                                if !modal_closed.replace(true) {
-                                    modal_dialog_close(&ctx4);
-                                }
-                                if let Some(f) = weak2.upgrade() {
-                                    let _ = f.hide();
-                                }
+                // Every arm below dismisses the sheet (directly or via
+                // the 4s CheckPricing timer) — a panic before the
+                // once-guarded `modal_dialog_close` would latch
+                // `modal_dialogs_open` and refuse every later
+                // action/quit. Run the fallible body under
+                // `catch_unwind`; on fault release the count + hide,
+                // then re-raise so `guard_dialog_action` reports it.
+                // The once-flag also covers a panic AFTER the
+                // CheckPricing timer was armed (it will fire later and
+                // find the count already released).
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let (choice, username, serial) =
+                        dialogs_misc::update_fail_draft_from_form(&f);
+                    {
+                        let mut state = ctx3.state.borrow_mut();
+                        dialogs_misc::update_fail_apply_choice(choice, state.settings_mut());
+                        state.persist_settings_now();
+                    }
+                    match choice {
+                        UpdateFailChoice::CheckPricing => {
+                            // `btnOK_Click`: `Process.Start(url)` then
+                            // `Thread.Sleep(4000)` — the dialog stays open
+                            // (frozen) for 4s before `AcceptButton` closes it.
+                            ctx3.recorder
+                                .host()
+                                .open_url(dialogs_misc::TRIAL_PURCHASE_URL);
+                            let weak2 = f.as_weak();
+                            let ctx4 = ctx3.clone();
+                            let modal_closed = modal_closed.clone();
+                            // `Timer::single_shot` runs on the UI thread —
+                            // unlike `invoke_from_event_loop` its closure
+                            // needn't be `Send`, so `ShellCtx` captures fine.
+                            slint::Timer::single_shot(std::time::Duration::from_secs(4), move || {
+                                crate::dialog_shell::guard_dialog_action(|| {
+                                    if !modal_closed.replace(true) {
+                                        modal_dialog_close(&ctx4);
+                                    }
+                                    if let Some(f) = weak2.upgrade() {
+                                        let _ = f.hide();
+                                    }
+                                });
                             });
-                        });
-                    }
-                    _ => {
-                        if !modal_closed.replace(true) {
-                            modal_dialog_close(&ctx3);
                         }
-                        let _ = f.hide();
-                        // C# `btnOK_Click` calls `LicenseChecker.Register(username,
-                        // serial)` inline and discards the RESULT — but
-                        // `Register`'s own side effects still run (thank-you
-                        // + exit on OK, invalid box on Wrong; NO upgrade
-                        // prompt — that's TrialForm-only).
-                        if choice == UpdateFailChoice::EnterSerial {
-                            // `Ok` exits via `close_app` — the modal count
-                            // is already released above.
-                            let result =
-                                crate::licensing::LicenseState::load().register(&username, &serial);
-                            apply_register_result(&ctx3, result, false);
+                        _ => {
+                            if !modal_closed.replace(true) {
+                                modal_dialog_close(&ctx3);
+                            }
+                            let _ = f.hide();
+                            // C# `btnOK_Click` calls `LicenseChecker.Register(username,
+                            // serial)` inline and discards the RESULT — but
+                            // `Register`'s own side effects still run (thank-you
+                            // + exit on OK, invalid box on Wrong; NO upgrade
+                            // prompt — that's TrialForm-only).
+                            if choice == UpdateFailChoice::EnterSerial {
+                                // `Ok` exits via `close_app` — the modal count
+                                // is already released above.
+                                let result =
+                                    crate::licensing::LicenseState::load().register(&username, &serial);
+                                apply_register_result(&ctx3, result, false);
+                            }
                         }
                     }
+                    ctx3.refresh.set(true);
+                }));
+                if let Err(payload) = ran {
+                    if !modal_closed.replace(true) {
+                        modal_dialog_close(&ctx3);
+                    }
+                    let _ = f.hide();
+                    ctx3.refresh.set(true);
+                    std::panic::resume_unwind(payload);
                 }
-                ctx3.refresh.set(true);
             })
         });
     }
@@ -2397,6 +2505,14 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
                     let _ = f.hide();
                 }
                 let path = path.to_string();
+                // C# `MainForm_Shown` routes the pick through `OpenFile`,
+                // which applies the `WasChanged` "Changes are not saved!"
+                // gate. Reachable only in the dirty+empty corner —
+                // Welcome requires an empty list but `dirty` survives
+                // clearing all rows.
+                if ctx2.state.borrow().dirty() && !confirm_discard_open() {
+                    return;
+                }
                 match ctx2.state.borrow_mut().open_file(&path) {
                     FileOutcome::Loaded { .. } => post_dialog(&ctx2),
                     FileOutcome::ReadError(e) | FileOutcome::ParseError(e) => {
@@ -2777,8 +2893,22 @@ fn open_bulk_timeouts_dialog(ctx: &ShellCtx) {
                 let Some(f) = weak.upgrade() else {
                     return;
                 };
-                let draft = dialogs_misc::bulk_draft_from_form(&f);
-                let (mode, value) = draft.to_result();
+                // OK always closes the sheet — a panic reading the draft
+                // must not latch `modal_dialogs_open`: release the count
+                // + hide BEFORE re-raising so `guard_dialog_action`
+                // still reports the fault.
+                let draft = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let draft = dialogs_misc::bulk_draft_from_form(&f);
+                    draft.to_result()
+                }));
+                let (mode, value) = match draft {
+                    Ok(v) => v,
+                    Err(payload) => {
+                        modal_dialog_close(&ctx2);
+                        let _ = f.hide();
+                        std::panic::resume_unwind(payload);
+                    }
+                };
                 modal_dialog_close(&ctx2);
                 let _ = f.hide();
                 ctx2.state.borrow_mut().bulk_set_delays(mode, value);
@@ -3865,7 +3995,19 @@ fn create_scheduled_task(spec: &dialogs_misc::ScheduleSpec, macro_file_path: &st
             )
         }
         ApplyOutcome::UnsupportedPlatform => {
-            eprintln!("openrecorder: scheduled tasks unsupported on this platform")
+            // Audit W4-M4: `register` still upserts + saves the entry to
+            // scheduled.json on this outcome (only `Failed` early-returns),
+            // so the schedule dialog "succeeds" but the task can never
+            // fire — tell the user instead of only logging to stderr.
+            eprintln!("openrecorder: scheduled tasks unsupported on this platform");
+            message_dialog()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("Cannot schedule macro")
+                .set_description(
+                    "Scheduled tasks are not supported on this platform.\n\n\
+                     The entry was saved to scheduled.json, but it will never run.",
+                )
+                .show();
         }
         // Audit M1: the C# crashes btnOK_Click here (no try/catch around
         // File.WriteAllText); we surface the failure instead of silently

@@ -1,0 +1,2 @@
+DELAY : 5
+﻿DELAY : 6
