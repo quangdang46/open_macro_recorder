@@ -124,7 +124,7 @@ struct LauncherState {
 
 impl LauncherState {
     fn new(runtime: LauncherRuntime) -> Self {
-        let len = runtime.entries().len();
+        let len = runtime.entries_len();
         let playing = runtime.playing_index();
         Self {
             runtime,
@@ -193,9 +193,10 @@ impl LauncherState {
     }
 
     /// Whether the tick should rebuild rows (entry count or playing row
-    /// changed since the last refresh).
+    /// changed since the last refresh). `entries_len()` avoids the
+    /// per-tick deep clone `entries()` would do just for a count.
     fn needs_refresh(&self) -> bool {
-        (self.runtime.entries().len(), self.runtime.playing_index()) != self.last_signature
+        (self.runtime.entries_len(), self.runtime.playing_index()) != self.last_signature
     }
 }
 
@@ -1500,8 +1501,9 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
         return;
     }
     // `MessageBox.Show("Are you sure?", "Confirm", YesNo, Question)` —
-    // the C# icon is Question (32); rfd has no Question level, so
-    // Warning is the closest available (internal notes.md). rfd runs a
+    // the C# icon is Question (32); rfd has no Question level, so Info
+    // is the closest available — same H13 choice as the recorder's
+    // Question prompts (`dialog_shell.rs`). rfd runs a
     // nested run loop on macOS — mark the owner modal so a second
     // Delete keypress can't stack another confirm.
     state.borrow_mut().dialog_open = true;
@@ -1513,7 +1515,7 @@ fn delete_selected(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow) 
         openrecorder_ui::dialog_shell::message_dialog()
             .set_title("Confirm")
             .set_description("Are you sure?")
-            .set_level(rfd::MessageLevel::Warning)
+            .set_level(rfd::MessageLevel::Info)
             .set_buttons(rfd::MessageButtons::YesNo)
             .show()
     }));
@@ -1880,12 +1882,13 @@ fn edit_dialog_modal(
                             }
                             // `MessageBox.Show("Please enter a valid path.")` —
                             // the single-arg overload: empty caption, no icon,
-                            // OK only. rfd has no icon-less level, so Warning is
-                            // the closest available (internal notes.md).
+                            // OK only. rfd has no icon-less level, so Info is
+                            // the least-intrusive available — matching the
+                            // recorder's documented H13 Question→Info choice.
                             openrecorder_ui::dialog_shell::message_dialog()
                                 .set_title("")
                                 .set_description(message)
-                                .set_level(rfd::MessageLevel::Warning)
+                                .set_level(rfd::MessageLevel::Info)
                                 .show();
                             form.invoke_focus_path();
                         }

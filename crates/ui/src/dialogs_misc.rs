@@ -752,15 +752,14 @@ impl ScheduleSpec {
     }
 
     /// `TaskName()` — `Path.GetFileName(MacroFilePath) + " - Macro"`.
-    /// Platform separators only (unix: `/`; the backslash is a legal
-    /// filename char there), matching `Path.GetFileName` on the host.
+    /// Delegates to [`openrecorder_app::scheduler::platform_file_name`]
+    /// so the platform-separator rules stay in one place (the dialog
+    /// side previously duplicated the logic — w9-low-triage F14).
     pub fn task_name(macro_file_path: &str) -> String {
-        let seps: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
-        let file_name = match macro_file_path.rfind(seps) {
-            Some(i) => &macro_file_path[i + 1..],
-            None => macro_file_path,
-        };
-        format!("{file_name} - Macro")
+        format!(
+            "{} - Macro",
+            openrecorder_app::scheduler::platform_file_name(macro_file_path)
+        )
     }
 }
 

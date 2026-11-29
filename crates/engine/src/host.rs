@@ -5,6 +5,16 @@ use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rec
 /// Result of `PlatformHost::capture_screen_rgb24`: packed 24bpp RGB bytes,
 /// 3 bytes per pixel R,G,B, row-major, top-left origin (mirrors the C#
 /// `(int Width, int Height, byte[] Rgb24)` tuple).
+///
+/// ORIGIN CONTRACT: pixel (0,0) of `rgb24` MUST be the top-left pixel of
+/// the `Rect` passed to [`PlatformHost::capture_screen_rgb24`] — the
+/// buffer carries no origin field, so `find_pixel`/`search_bitmap` label
+/// matches as `requested_origin + index` and backends that cannot honor
+/// the exact rect MUST return `None` rather than a clamped/shifted image
+/// (a shifted capture would place the cursor at wrong coordinates with
+/// no error). w9-low-triage screen-image F3: documented contract only —
+/// chosen over adding an origin field or debug_assert (cheapest faithful
+/// option; all engine call sites already pass regions the backends honor).
 #[derive(Debug, Clone)]
 pub struct ScreenCaptureRgb24 {
     pub width: i32,
@@ -126,6 +136,10 @@ pub trait PlatformHost: Send + Sync {
     fn primary_screen_height(&self) -> i32 {
         self.screen_height()
     }
+    /// Capture `rect` (global screen coords, top-left origin) as packed
+    /// RGB24. See [`ScreenCaptureRgb24`] for the origin-preservation
+    /// contract: the returned buffer's (0,0) pixel is `rect`'s top-left;
+    /// partial/unhonorable captures return `None`, never a shifted image.
     fn capture_screen_rgb24(&self, _rect: Rect) -> Option<ScreenCaptureRgb24> {
         None
     }

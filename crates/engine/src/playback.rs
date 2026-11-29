@@ -620,9 +620,11 @@ impl Shared {
         self.quiet(|| {
             self.host.block_input(false);
         });
-        // Release any stuck modifiers.
+        // Release any stuck modifiers. VK 0xA0 is VK_LSHIFT — the
+        // Windows backend remaps 160→161 (VK_RSHIFT) in
+        // `keyboard_send_vk`, matching the C# SendKey quirk.
         self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
-        self.quiet(|| self.host.send_key(0xA0, KeyboardEventType::KeyUp)); // LSHIFT
+        self.quiet(|| self.host.send_key(0xA0, KeyboardEventType::KeyUp)); // VK_LSHIFT (sent as VK_RSHIFT on Windows)
         self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
 
         // If the worker already exited (e.g. paused when Stop was
@@ -1070,7 +1072,7 @@ impl Shared {
             self.host.block_input(false);
         });
         self.quiet(|| self.host.send_key(0xA2, KeyboardEventType::KeyUp)); // LCONTROL
-        self.quiet(|| self.host.send_key(0xA0, KeyboardEventType::KeyUp)); // LSHIFT
+        self.quiet(|| self.host.send_key(0xA0, KeyboardEventType::KeyUp)); // VK_LSHIFT (sent as VK_RSHIFT on Windows)
         self.quiet(|| self.host.send_key(0xA4, KeyboardEventType::KeyUp)); // LMENU
                                                                            // C# `PlaybackForm` unregisters _hkAbort/_hkPause only in
                                                                            // FormClosing — after a finished run they stay live so the pause

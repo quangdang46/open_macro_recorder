@@ -138,6 +138,12 @@ struct Inner {
     /// by [`LauncherPlaybackHost`] for the launcher binary to drain and
     /// service with real dialogs — the launcher's `PlaybackForm`.
     ui_requests: Mutex<Vec<UiRequest>>,
+    /// One-shot latch for the no-hotkey-backend warning queued by
+    /// [`Inner::register_entry_at`] on platforms where EVERY
+    /// `try_register_hotkey` fails (the headless fallback host) — without
+    /// it `register_all` would queue one dialog per entry.
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    hotkey_registration_warned: AtomicBool,
     /// Deleted entries whose orphaned `MacroHotkey` is still alive. C#
     /// `HotkeyCollection.RemoveAt` never calls `UnregisterHotkey`, so a
     /// registered entry's OS hotkey keeps firing the removed
@@ -428,6 +434,8 @@ impl LauncherRuntime {
             on_exit: Mutex::new(None),
             playback_events: Mutex::new(Vec::new()),
             ui_requests: Mutex::new(Vec::new()),
+            #[cfg(all(not(target_os = "macos"), not(windows)))]
+            hotkey_registration_warned: AtomicBool::new(false),
             ghosts: Mutex::new(Vec::new()),
             pending_ghost_replays: Mutex::new(std::collections::VecDeque::new()),
         });
@@ -467,6 +475,13 @@ impl LauncherRuntime {
 
     pub fn entries(&self) -> Vec<crate::launcher::HotkeyEntry> {
         self.inner.store_lock().entries.clone()
+    }
+
+    /// Entry count without cloning the `HotkeyEntry` vec — the launcher
+    /// tick polls this every frame (`needs_refresh` signature check) and
+    /// `entries()` would deep-clone every entry ~20x/s just for a `len()`.
+    pub fn entries_len(&self) -> usize {
+        self.inner.store_lock().entries.len()
     }
 
     /// [`LauncherRow`] model for `LauncherWindow.rows` (`playing` marks
@@ -1110,6 +1125,25 @@ impl Inner {
             } else {
                 drop(store);
                 self.host.unregister_hotkey(vk, HotkeyModifiers(mods));
+            }
+        } else {
+            // On OSes where `create_host()` is the headless fallback
+            // (`HeadlessHost::try_register_hotkey` always returns false)
+            // EVERY launcher hotkey is dead — the entries stay
+            // `registered == false` and silently never fire. Warn once
+            // per runtime via the same `ShowMessageTitled` dialog path
+            // as the duplicate-LABEL warning; on macOS/Windows a failed
+            // registration is just a taken chord and stays silent like
+            // C#'s `GetCanRegister` probe.
+            #[cfg(all(not(target_os = "macos"), not(windows)))]
+            if !self
+                .hotkey_registration_warned
+                .swap(true, Ordering::SeqCst)
+            {
+                self.queue_warning_message(
+                    "Warning: this platform has no hotkey backend — \
+                     launcher hotkeys cannot be registered and will not respond.",
+                );
             }
         }
     }

@@ -387,7 +387,7 @@ pub fn dib_getdibits_fully_read(lines_returned: i32, height: i32) -> bool {
 // ---- EnumDesktopWindows title matcher (FindWindowByTitle / WindowExists) ----
 
 /// The `FindWindowByTitle`/`GetHWndByCaption` matcher: a literal pattern
-/// (OrdinalIgnoreCase full-match, then `Ext.Like` wildcard) or a
+/// (case-insensitive full-match, then `Ext.Like` wildcard) or a
 /// case-insensitive regex when `treat_as_regex` is set.
 pub struct TitleMatcher {
     pattern: String,
@@ -402,14 +402,17 @@ pub struct TitleMatcher {
 impl TitleMatcher {
     /// C# `FindWindowByTitle`: regex uses `RegexOptions.IgnoreCase`;
     /// an invalid pattern throws inside `Regex.IsMatch` (no catch in
-    /// `EnumRegexWindowsProc`). Non-regex is
-    /// `Equals(OrdinalIgnoreCase) || Like` (Like is itself
-    /// case-insensitive).
+    /// `EnumRegexWindowsProc`). The C# non-regex leg is
+    /// `Equals(Ordinal)` (case-SENSITIVE) `|| Like` — `Ext.Like` is
+    /// itself case-insensitive and subsumes the equals check, so this
+    /// port's case-insensitive full-match + `Like` is behaviour-
+    /// equivalent (w9-low-triage text-commands F4: comment-only fix;
+    /// earlier "OrdinalIgnoreCase" wording misdescribed the C# leg).
     pub fn is_match(&self, title: &str) -> bool {
         if let Some(re) = &self.regex {
             return re.is_match(title);
         }
-        // OrdinalIgnoreCase full-match, then Ext.Like wildcard.
+        // Case-insensitive full-match, then Ext.Like wildcard.
         title.to_lowercase() == self.pattern.to_lowercase() || like(title, &self.pattern)
     }
 }
