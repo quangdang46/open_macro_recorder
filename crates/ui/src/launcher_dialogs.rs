@@ -34,8 +34,9 @@
 //!   `<config>/OpenMacroRecorder/launcher_settings.json`
 //!   ([`LauncherSettingsStore`]); actual registration at login is
 //!   implemented platform-side — `apply_auto_start_platform`
-//!   (registry Run key on Windows, launchd agent on macOS,
-//!   desktop autostart entry elsewhere), probed via
+//!   (registry Run key on Windows, launchd agent on macOS, no-op
+//!   elsewhere — Linux autostart is unimplemented, internal notes BG14),
+//!   probed via
 //!   `auto_start_probe` so the checkbox reflects real state.
 //! - `AbortPlayKey`/`AbortPlayKeyMod`/`HidePlayWnd` persist through
 //!   `settings_store` (`settings.json`) and are pushed into the live
