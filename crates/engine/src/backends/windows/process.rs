@@ -13,7 +13,6 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 
 use crate::backends::process_match::{process_name_matches, process_name_matches_checked};
-use crate::backends::windows_pure::strip_process_name_extension;
 
 /// All process names (without the ".exe" extension), like
 /// `Process.GetProcesses().Select(p => p.ProcessName)`.
@@ -50,18 +49,13 @@ pub(crate) fn process_names() -> Vec<String> {
             panic!("Process32FirstW failed: {e:?}");
         }
         loop {
-            // szExeFile is NUL-terminated UTF-16.
-            let len = entry
-                .szExeFile
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
-            // `Process.ProcessName` strips the last extension of any
-            // kind, not just ".exe".
-            let base = strip_process_name_extension(&exe);
-            if !base.is_empty() {
-                names.push(base.to_string());
+            // NUL-terminated UTF-16 decode + `Process.ProcessName`
+            // last-extension strip + empty-base drop — pure logic in
+            // windows_pure (unit-tested off-Windows).
+            if let Some(base) =
+                crate::backends::windows_pure::process_name_from_sz_exe_file(&entry.szExeFile)
+            {
+                names.push(base);
             }
             match Process32NextW(snap, &mut entry) {
                 Ok(()) => {}

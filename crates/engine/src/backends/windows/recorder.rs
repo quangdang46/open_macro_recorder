@@ -19,13 +19,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::backends::windows::input::{InputHook, RecordedInput};
 use crate::backends::windows::WindowsHost;
-use crate::backends::windows_pure::{recorded_mouse_dispatch, RecordedMouseDispatch};
+use crate::backends::windows_pure::{
+    recorded_key_dispatch, recorded_mouse_dispatch, recorded_wheel_scroll, RecordedMouseDispatch,
+};
 use crate::command::SharedCommand;
 use crate::host::PlatformHost;
 use crate::primitives::MouseEventCodes;
-use crate::recording::{
-    windows_wheel_field_delta, InputRecorder, Recorder, WheelScroll, WINDOWS_WHEEL_DELTA,
-};
+use crate::recording::{windows_wheel_field_delta, InputRecorder, Recorder};
 use crate::settings::Settings;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -196,17 +196,15 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput, event_ms: i64) {
     let mut rec = lock(&shared.recorder);
     match ev {
         RecordedInput::Key { vk, up, sys, .. } => {
-            let ty = if up {
-                crate::primitives::KeyboardEventType::KeyUp
-            } else {
-                crate::primitives::KeyboardEventType::KeyDown
-            };
+            // up -> KeyUp/KeyDown; sys (WM_SYSKEY*) -> on_sys_key_event_at
+            // — the route decision lives in windows_pure (unit-tested).
+            let d = recorded_key_dispatch(vk, up, sys);
             // C# `SysHook_KeyboardEvent`: WM_SYSKEYUP bypasses the
             // empty-list/just-resumed skip that WM_KEYUP gets.
-            if sys {
-                rec.on_sys_key_event_at(vk as i32, ty, event_ms, host, &settings);
+            if d.sys {
+                rec.on_sys_key_event_at(d.vk, d.event, event_ms, host, &settings);
             } else {
-                rec.on_key_event_at(vk as i32, ty, event_ms, host, &settings);
+                rec.on_key_event_at(d.vk, d.event, event_ms, host, &settings);
             }
         }
         RecordedInput::Mouse {
@@ -231,16 +229,12 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput, event_ms: i64) {
                 // for negative deltas with modifier flags held). The
                 // `/ 120` notch step happens in `on_mouse_wheel_inner`.
                 // C# records the command even when the delta is zero.
+                // The WheelScroll field constants live in windows_pure.
                 let raw = windows_wheel_field_delta(mouse_data);
                 rec.on_mouse_wheel_at(
                     x,
                     y,
-                    WheelScroll {
-                        code,
-                        raw_delta: raw,
-                        units_per_notch: WINDOWS_WHEEL_DELTA,
-                        use_current_position: false,
-                    },
+                    recorded_wheel_scroll(code, raw),
                     event_ms,
                     host,
                     &settings,

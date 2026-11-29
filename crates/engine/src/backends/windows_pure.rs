@@ -7,7 +7,7 @@
 use regex::{Regex, RegexBuilder};
 
 use crate::command::like;
-use crate::primitives::{HotkeyModifiers, MouseEventCodes};
+use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes};
 
 // ---- Win32 constant values (kept as plain ints so this file needs no
 // `windows` crate on non-Windows targets) ----
@@ -153,11 +153,235 @@ pub fn strip_process_name_extension(name: &str) -> &str {
 /// reference original round-trips it.
 pub const CLIPBOARD_SKIPPED_FORMATS: [u32; 3] = [2, 9, 14];
 
+// ---- Clipboard text-write formats (Clipboard.SetDataObject compatibility) ----
+
+/// Standard clipboard format ids for a plain-text write. The reference's
+/// `ClipboardHelper.SetClipboardValue` goes through WinForms
+/// `Clipboard.SetDataObject(string, ...)` → `OleSetClipboard`, and the
+/// OLE clipboard synthesizes the OEM-codepage and locale variants from
+/// the text — so a string on the reference's clipboard shows all four of
+/// these formats, not just CF_UNICODETEXT/CF_TEXT.
+pub const CF_TEXT: u32 = 1;
+pub const CF_OEMTEXT: u32 = 7;
+pub const CF_UNICODETEXT: u32 = 13;
+pub const CF_LOCALE: u32 = 16;
+
+/// The formats `clipboard_set_text` publishes, in write order — kept as
+/// data (not scattered literals) so the list itself is unit-testable
+/// off-Windows.
+pub const CLIPBOARD_TEXT_FORMATS: [u32; 4] =
+    [CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT, CF_LOCALE];
+
+/// CF_LOCALE payload — a little-endian DWORD holding the locale /
+/// input-language id. The clipboard HGLOBAL is exactly `sizeof(DWORD)`
+/// bytes (Wine `dlls/user32/tests/clipboard.c` asserts
+/// `GlobalSize == sizeof(UINT)` for synthesized CF_LOCALE).
+pub fn clipboard_locale_payload(lcid: u32) -> [u8; 4] {
+    lcid.to_le_bytes()
+}
+
 /// Whether `format` (a `EnumClipboardFormats` result) is copied into the
 /// all-formats clipboard snapshot. Everything except the GDI-handle
 /// formats in [`CLIPBOARD_SKIPPED_FORMATS`] is accepted.
 pub fn clipboard_format_is_snapshotable(format: u32) -> bool {
     !CLIPBOARD_SKIPPED_FORMATS.contains(&format)
+}
+
+// ---- window state mapping (window.rs) ----
+
+/// `WinApi.GetWindowState` reads `GetWindowPlacement.showCmd` and maps it
+/// to the FormWindowState codes the edit dialog uses — 3->Maximized(2),
+/// 2->Minimized(1), everything else Normal(0). Verbatim, NOT
+/// `IsIconic`/`IsZoomed` (which can disagree with the stored `showCmd`).
+/// `showCmd` is `u32` — the `windows` crate types `WINDOWPLACEMENT.
+/// showCmd` unsigned (winuser.h declares it `UINT`).
+pub fn show_cmd_to_window_state(show_cmd: u32) -> i32 {
+    match show_cmd {
+        3 => 2, // SW_SHOWMAXIMIZED -> FormWindowState.Maximized
+        2 => 1, // SW_SHOWMINIMIZED -> FormWindowState.Minimized
+        _ => 0, // everything else -> FormWindowState.Normal
+    }
+}
+
+// `SW_*` show-command values as plain ints (winuser.h) — kept as ints so
+// this file needs no `windows` crate on non-Windows targets.
+pub const SW_SHOWNORMAL: i32 = 1;
+pub const SW_SHOWMINIMIZED: i32 = 2;
+pub const SW_SHOWMAXIMIZED: i32 = 3;
+
+/// `SetWindowRectByTitle`'s state->`ShowWindow` map (window.rs): the
+/// original state codes are 2=Maximized, 1=Minimized, anything else =
+/// Normal (SW_SHOWNORMAL).
+pub fn window_state_show_cmd(state: i32) -> i32 {
+    match state {
+        2 => SW_SHOWMAXIMIZED,
+        1 => SW_SHOWMINIMIZED,
+        _ => SW_SHOWNORMAL,
+    }
+}
+
+// ---- mod.rs: shutdown / shell / rasdlg decisions ----
+
+/// `EWX_*` ExitWindowsEx flags (winuser.h) as plain ints.
+pub const EWX_LOGOFF: u32 = 0x0000_0000;
+pub const EWX_SHUTDOWN: u32 = 0x0000_0001;
+pub const EWX_REBOOT: u32 = 0x0000_0002;
+pub const EWX_FORCE: u32 = 0x0000_0004;
+
+/// `ShutdownCommand.DoExitWin` flag combos: host codes 0=LogOff →
+/// EWX_LOGOFF, 2=Reboot → EWX_REBOOT|EWX_FORCE, else ShutDown →
+/// EWX_SHUTDOWN|EWX_FORCE — the exact flag combos the C# used.
+pub fn shutdown_exit_flags(code: i32) -> u32 {
+    match code {
+        0 => EWX_LOGOFF,
+        2 => EWX_REBOOT | EWX_FORCE,
+        _ => EWX_SHUTDOWN | EWX_FORCE,
+    }
+}
+
+/// `open_file`'s verb decision (mod.rs): `Some("runas")` only for the
+/// admin path — the C# leaves `ProcessStartInfo.Verb` EMPTY otherwise so
+/// .NET passes `lpVerb = NULL` (the shell's registered default verb, NOT
+/// the literal "open"). `open_url` always passes `None` for the same
+/// reason.
+pub fn open_file_verb(run_as_admin: bool) -> Option<&'static str> {
+    if run_as_admin {
+        Some("runas")
+    } else {
+        None
+    }
+}
+
+/// `IDC_WAIT` as a MAKEINTRESOURCE value (32514) — `is_wait_cursor`
+/// compares `CURSORINFO.hCursor` against `LoadCursorW(NULL, 32514)`.
+pub const IDC_WAIT_RESOURCE: usize = 32514;
+
+/// `RASHelper.RASDialConnection` entry buffer: the UTF-16 entry name +
+/// NUL terminator, zero-padded to 4096 units — the headroom mod.rs gives
+/// `RasDialDlgW` so any write-back stays in bounds (the C# marshaled
+/// buffer was exactly name+NUL; this is a deliberate, documented
+/// widening). `Vec::resize` also TRUNCATES: an entry whose UTF-16
+/// length exceeds the buffer is cut to 4096 units (possibly dropping
+/// the NUL), matching the original `entry.resize(4096, 0)` verbatim.
+pub const RAS_ENTRY_BUFFER_UNITS: usize = 4096;
+
+pub fn ras_entry_utf16_buffer(entry_name: &str) -> Vec<u16> {
+    let mut entry: Vec<u16> = entry_name.encode_utf16().collect();
+    entry.push(0);
+    entry.resize(RAS_ENTRY_BUFFER_UNITS, 0);
+    entry
+}
+
+// ---- process.rs: PROCESSENTRY32W.szExeFile decode ----
+
+/// `szExeFile` -> `Process.ProcessName`: NUL-terminated UTF-16 decode,
+/// then .NET's last-extension strip (see [`strip_process_name_extension`]).
+/// `None` when the base is empty — Toolhelp32 can report an EMPTY
+/// `szExeFile` for synthesized system processes (System/Idle, PID 0/4),
+/// which the original's `Process.ProcessName` names but this port drops
+/// (see the RESIDUAL note in `backends/windows/process.rs`).
+pub fn process_name_from_sz_exe_file(units: &[u16]) -> Option<String> {
+    // szExeFile is NUL-terminated UTF-16.
+    let len = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    let exe = String::from_utf16_lossy(&units[..len]);
+    // `Process.ProcessName` strips the last extension of any kind.
+    let base = strip_process_name_extension(&exe);
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_string())
+    }
+}
+
+// ---- recorder.rs: hook-event -> Recorder dispatch decisions ----
+
+/// `RecordedInput::Key` -> the `Recorder::on_*_key_event_at` route
+/// (recorder.rs `dispatch_event`): `up` picks KeyUp/KeyDown;
+/// `sys` (WM_SYSKEY* wParam) routes to `on_sys_key_event_at` — C#
+/// `SysHook_KeyboardEvent` treats keyEventCode 261 differently from 257
+/// (the empty-list/just-resumed skip only applies to 257).
+pub struct RecordedKeyDispatch {
+    pub vk: i32,
+    pub event: KeyboardEventType,
+    /// `true` -> `on_sys_key_event_at`; `false` -> `on_key_event_at`.
+    pub sys: bool,
+}
+
+pub fn recorded_key_dispatch(vk: u32, up: bool, sys: bool) -> RecordedKeyDispatch {
+    RecordedKeyDispatch {
+        vk: vk as i32,
+        event: if up {
+            KeyboardEventType::KeyUp
+        } else {
+            KeyboardEventType::KeyDown
+        },
+        sys,
+    }
+}
+
+/// `RecordedInput::Mouse` wheel branch -> the `WheelScroll` handed to
+/// `Recorder::on_mouse_wheel_at` (recorder.rs): `raw_delta` is the
+/// SystemHook.cs:147 whole-DWORD division result (see
+/// [`crate::recording::windows_wheel_field_delta`]), `units_per_notch`
+/// is [`crate::recording::WINDOWS_WHEEL_DELTA`] (120) and
+/// `use_current_position` stays `false` — Windows records coords via
+/// `RecordingMouse`, unlike the macOS `UseCurrentPositionIgnoreXY` path.
+pub fn recorded_wheel_scroll(
+    code: MouseEventCodes,
+    raw_delta: i32,
+) -> crate::recording::WheelScroll {
+    crate::recording::WheelScroll {
+        code,
+        raw_delta,
+        units_per_notch: crate::recording::WINDOWS_WHEEL_DELTA,
+        use_current_position: false,
+    }
+}
+
+// ---- input.rs: hotkey pump op classification ----
+
+/// The unregister target a queued `HotkeyOp` represents for
+/// `HotkeyManager::try_register`'s H1 inline-reentrancy drain
+/// (input.rs). `HotkeyOp` itself lives behind `#[cfg(windows)]`, so the
+/// decision is expressed over this plain enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyUnregister {
+    /// Not an unregister op — `Register`/`CancelRegister`/`Shutdown`
+    /// keep their FIFO position.
+    NotUnregister,
+    /// `HotkeyOp::Unregister { vk, mods }` for this chord.
+    Chord(i32, HotkeyModifiers),
+    /// `HotkeyOp::UnregisterAll`.
+    All,
+}
+
+/// Whether a queued hotkey op must be applied BEFORE an inline
+/// `RegisterHotKey` for `(target_vk, target_mods)` in `try_register`'s
+/// pump-thread path: `UnregisterAll` always, `Unregister` only for the
+/// same chord — a still-queued unregister submitted earlier must take
+/// effect first or the inline register hits a chord the OS still holds.
+/// Register/CancelRegister/Shutdown are left queued (a pending Register
+/// for the same chord simply fails its own reply; `Shutdown` means
+/// teardown is already draining).
+pub fn pending_unregister_matches(
+    op: HotkeyUnregister,
+    target_vk: i32,
+    target_mods: HotkeyModifiers,
+) -> bool {
+    match op {
+        HotkeyUnregister::All => true,
+        HotkeyUnregister::Chord(v, m) => v == target_vk && m == target_mods,
+        HotkeyUnregister::NotUnregister => false,
+    }
+}
+
+/// `GetDIBits` return check in `capture_screen_rgb24` (screen.rs): the
+/// API returns the number of scan lines written; a SHORT read
+/// (`0 < lines < h`) would leave the zeroed tail of the DIB buffer as
+/// black pixels — false FIND PIXEL 000000 hits — so the capture requires
+/// the full frame, not just "not a total failure".
+pub fn dib_getdibits_fully_read(lines_returned: i32, height: i32) -> bool {
+    lines_returned == height
 }
 
 // ---- EnumDesktopWindows title matcher (FindWindowByTitle / WindowExists) ----
@@ -419,6 +643,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn clipboard_text_formats_cover_oem_and_locale() {
+        // Clipboard.SetDataObject(string) compatibility: the OLE clipboard
+        // publishes CF_UNICODETEXT + CF_TEXT + CF_OEMTEXT + CF_LOCALE.
+        assert_eq!(
+            CLIPBOARD_TEXT_FORMATS,
+            [CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT, CF_LOCALE]
+        );
+        assert_eq!(CF_UNICODETEXT, 13);
+        assert_eq!(CF_TEXT, 1);
+        assert_eq!(CF_OEMTEXT, 7);
+        assert_eq!(CF_LOCALE, 16);
+    }
+
+    #[test]
+    fn clipboard_locale_payload_is_little_endian_dword() {
+        // en-US input language 0x0409 -> bytes 09 04 00 00, the exact
+        // 4-byte GlobalSize the synthesized CF_LOCALE carries.
+        assert_eq!(clipboard_locale_payload(0x0409), [0x09, 0x04, 0x00, 0x00]);
+        assert_eq!(clipboard_locale_payload(0), [0, 0, 0, 0]);
+    }
+
     // ---- enum-window title matcher ----
 
     #[test]
@@ -636,5 +882,191 @@ mod tests {
         }
         // Width 1 is the maximal-padding case (3 -> 4).
         assert_eq!(bgr24_stride(1), 4);
+    }
+
+    // ---- window state mapping (window.rs) ----
+
+    #[test]
+    fn show_cmd_maps_to_form_window_state_verbatim() {
+        // WinApi.cs GetWindowState: showCmd 3->Maximized(2),
+        // 2->Minimized(1), else Normal(0). NOT IsIconic/IsZoomed.
+        assert_eq!(show_cmd_to_window_state(3), 2);
+        assert_eq!(show_cmd_to_window_state(2), 1);
+        for cmd in [0u32, 1, 4, 5, u32::MAX] {
+            assert_eq!(show_cmd_to_window_state(cmd), 0, "showCmd {cmd}");
+        }
+    }
+
+    #[test]
+    fn window_state_maps_to_show_window_command() {
+        // SetWindowRectByTitle: original codes 2=Max, 1=Min, else Normal.
+        assert_eq!(window_state_show_cmd(2), SW_SHOWMAXIMIZED);
+        assert_eq!(window_state_show_cmd(1), SW_SHOWMINIMIZED);
+        for state in [0i32, 3, -1, i32::MIN] {
+            assert_eq!(window_state_show_cmd(state), SW_SHOWNORMAL, "state {state}");
+        }
+        // SW_* values match winuser.h.
+        assert_eq!((SW_SHOWNORMAL, SW_SHOWMINIMIZED, SW_SHOWMAXIMIZED), (1, 2, 3));
+    }
+
+    // ---- shutdown / shell / rasdlg decisions (mod.rs) ----
+
+    #[test]
+    fn shutdown_exit_flags_match_do_exit_win() {
+        // ShutdownCommand.DoExitWin: 0=LogOff, 2=Reboot, else ShutDown.
+        assert_eq!(shutdown_exit_flags(0), EWX_LOGOFF);
+        assert_eq!(shutdown_exit_flags(0), 0x0000_0000);
+        assert_eq!(shutdown_exit_flags(2), EWX_REBOOT | EWX_FORCE);
+        assert_eq!(shutdown_exit_flags(2), 0x0000_0006);
+        for code in [1i32, 3, 4, -1, i32::MAX] {
+            assert_eq!(
+                shutdown_exit_flags(code),
+                EWX_SHUTDOWN | EWX_FORCE,
+                "code {code}"
+            );
+        }
+        assert_eq!(shutdown_exit_flags(1), 0x0000_0005);
+    }
+
+    #[test]
+    fn open_file_verb_is_runas_only_for_admin() {
+        // Non-admin leaves Verb empty -> lpVerb NULL (default verb), NOT
+        // the literal "open".
+        assert_eq!(open_file_verb(false), None);
+        assert_eq!(open_file_verb(true), Some("runas"));
+    }
+
+    #[test]
+    fn idc_wait_resource_is_makeintresource_32514() {
+        assert_eq!(IDC_WAIT_RESOURCE, 32514);
+    }
+
+    #[test]
+    fn ras_entry_buffer_is_utf16_nul_padded_to_4096() {
+        let buf = ras_entry_utf16_buffer("My VPN");
+        assert_eq!(buf.len(), RAS_ENTRY_BUFFER_UNITS);
+        // Name + NUL + zero padding.
+        let name: Vec<u16> = "My VPN".encode_utf16().collect();
+        assert_eq!(&buf[..name.len()], &name[..]);
+        assert_eq!(buf[name.len()], 0);
+        assert!(buf[name.len() + 1..].iter().all(|&u| u == 0));
+        // Non-ASCII entry names survive as UTF-16 (CharSet.Auto = W).
+        let uni = ras_entry_utf16_buffer("VPN-Ω");
+        assert_eq!(uni[4], 'Ω' as u16);
+        // An over-long name IS truncated to 4096 units — `resize`
+        // shrinks too, matching the original verbatim (NUL may be cut).
+        let long = "x".repeat(RAS_ENTRY_BUFFER_UNITS + 10);
+        let buf = ras_entry_utf16_buffer(&long);
+        assert_eq!(buf.len(), RAS_ENTRY_BUFFER_UNITS);
+        assert!(buf.iter().all(|&u| u == b'x' as u16));
+    }
+
+    // ---- szExeFile decode (process.rs) ----
+
+    #[test]
+    fn sz_exe_file_decodes_nul_terminated_and_strips_extension() {
+        // "notepad.exe" + NUL + padding like PROCESSENTRY32W.szExeFile.
+        let mut units: Vec<u16> = "notepad.exe".encode_utf16().collect();
+        units.push(0);
+        units.extend(std::iter::repeat(0).take(260 - units.len()));
+        assert_eq!(
+            process_name_from_sz_exe_file(&units).as_deref(),
+            Some("notepad")
+        );
+        // No NUL at all -> whole slice is the name.
+        let raw: Vec<u16> = "calc".encode_utf16().collect();
+        assert_eq!(process_name_from_sz_exe_file(&raw).as_deref(), Some("calc"));
+        // .NET strips the LAST extension of any kind, not just .exe.
+        let dotnet: Vec<u16> = "foo.com".encode_utf16().collect();
+        assert_eq!(process_name_from_sz_exe_file(&dotnet).as_deref(), Some("foo"));
+        // Empty szExeFile (synthesized System/Idle) -> dropped.
+        assert_eq!(process_name_from_sz_exe_file(&[]), None);
+        let zeros = [0u16; 4];
+        assert_eq!(process_name_from_sz_exe_file(&zeros), None);
+        // A name that is ONLY an extension (".hidden") -> empty base -> None.
+        let hidden: Vec<u16> = ".hidden".encode_utf16().collect();
+        assert_eq!(process_name_from_sz_exe_file(&hidden), None);
+        // Trailing dot is not an extension ("foo." keeps its dot).
+        let trail: Vec<u16> = "foo.".encode_utf16().collect();
+        assert_eq!(process_name_from_sz_exe_file(&trail).as_deref(), Some("foo."));
+    }
+
+    // ---- recorder dispatch decisions (recorder.rs) ----
+
+    #[test]
+    fn recorded_key_dispatch_maps_up_and_sys() {
+        let d = recorded_key_dispatch(0x41, false, false);
+        assert_eq!(d.vk, 0x41);
+        assert_eq!(d.event, KeyboardEventType::KeyDown);
+        assert!(!d.sys);
+        let up = recorded_key_dispatch(0x41, true, false);
+        assert_eq!(up.event, KeyboardEventType::KeyUp);
+        // WM_SYSKEY* routes to on_sys_key_event_at regardless of up/down.
+        for up in [false, true] {
+            let sys = recorded_key_dispatch(0x12, up, true);
+            assert!(sys.sys);
+            assert_eq!(sys.event, if up { KeyboardEventType::KeyUp } else { KeyboardEventType::KeyDown });
+        }
+        // vk is passed through as i32 verbatim (u32 -> i32 cast like the C#).
+        assert_eq!(recorded_key_dispatch(0xFFFF_FFFF, false, false).vk, -1);
+    }
+
+    #[test]
+    fn recorded_wheel_scroll_uses_windows_notch_constants() {
+        let s = recorded_wheel_scroll(MouseEventCodes::Wheel, -119);
+        assert_eq!(s.code, MouseEventCodes::Wheel);
+        assert_eq!(s.raw_delta, -119);
+        assert_eq!(s.units_per_notch, crate::recording::WINDOWS_WHEEL_DELTA);
+        assert_eq!(s.units_per_notch, 120);
+        // Windows records coords — never the macOS UseCurrentPosition path.
+        assert!(!s.use_current_position);
+        let h = recorded_wheel_scroll(MouseEventCodes::HorizontalWheel, 240);
+        assert_eq!(h.code, MouseEventCodes::HorizontalWheel);
+        assert_eq!(h.raw_delta, 240);
+    }
+
+    // ---- hotkey op classification (input.rs) ----
+
+    #[test]
+    fn pending_unregister_matches_chord_and_all() {
+        let vk = 0x12; // VK_MENU/ALT
+        let mods = HotkeyModifiers(1 | 2); // Alt|Ctrl — same bit values as MOD_*
+        // UnregisterAll is extracted for ANY target chord.
+        assert!(pending_unregister_matches(HotkeyUnregister::All, vk, mods));
+        assert!(pending_unregister_matches(HotkeyUnregister::All, 0x41, HotkeyModifiers(0)));
+        // Chord unregister only matches the SAME vk+mods.
+        assert!(pending_unregister_matches(
+            HotkeyUnregister::Chord(vk, mods),
+            vk,
+            mods
+        ));
+        assert!(!pending_unregister_matches(
+            HotkeyUnregister::Chord(vk, mods),
+            0x41,
+            mods
+        ));
+        assert!(!pending_unregister_matches(
+            HotkeyUnregister::Chord(vk, mods),
+            vk,
+            HotkeyModifiers(mods.0 | 4) // extra Shift bit -> different chord
+        ));
+        // Register/CancelRegister/Shutdown stay queued.
+        assert!(!pending_unregister_matches(HotkeyUnregister::NotUnregister, vk, mods));
+    }
+
+    // ---- GetDIBits completeness (screen.rs) ----
+
+    #[test]
+    fn dib_getdibits_requires_full_frame() {
+        // Full read -> capture proceeds.
+        assert!(dib_getdibits_fully_read(100, 100));
+        // Short read leaves zeroed tail -> rejected (false FIND PIXEL hits).
+        assert!(!dib_getdibits_fully_read(0, 100));
+        assert!(!dib_getdibits_fully_read(99, 100));
+        assert!(!dib_getdibits_fully_read(-1, 100));
+        // height 0 edge: GetDIBits never returns 0 lines for a 0-height
+        // capture in practice (guarded upstream), but the predicate is
+        // an exact equality like the C# `lines != h` check.
+        assert!(dib_getdibits_fully_read(0, 0));
     }
 }

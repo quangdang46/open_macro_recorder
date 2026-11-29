@@ -29,8 +29,7 @@ use windows::Win32::Security::{
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::Shutdown::{
-    ExitWindowsEx, LockWorkStation, EWX_FORCE, EWX_LOGOFF, EWX_REBOOT, EWX_SHUTDOWN,
-    SHUTDOWN_REASON,
+    ExitWindowsEx, LockWorkStation, EXIT_WINDOWS_FLAGS, SHUTDOWN_REASON,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -43,6 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorInfo, GetSystemMetrics, LoadCursorW, CURSORINFO, SM_SWAPBUTTON, SW_SHOWNORMAL,
 };
 
+use crate::backends::windows_pure as pure;
 use crate::host::{InputWatch, PlatformHost, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
@@ -164,20 +164,24 @@ extern "system" {
 /// `CP_ACP` — the system ANSI codepage .NET used for `CharSet.Ansi`/
 /// `CharSet.Auto` string marshaling and for CF_TEXT clipboard data.
 const CP_ACP: u32 = 0;
+/// `CP_OEMCP` — the system OEM codepage used for CF_OEMTEXT clipboard
+/// data (what the OLE clipboard synthesizes for `SetDataObject(string)`).
+const CP_OEMCP: u32 = 1;
 
-/// NUL-terminated CP_ACP bytes of `text`, via two-call
+/// NUL-terminated single-byte-codepage bytes of `text`, via two-call
 /// `WideCharToMultiByte` (size query, then convert). `None` on API
-/// failure — callers treat that as "no ANSI rendering", matching the
-/// C# paths that simply had no fallback. Still needed for CF_TEXT
-/// clipboard data; the VPN path no longer uses it (RasDialDlgW takes
-/// UTF-16 directly).
-fn ansi_c_string(text: &str) -> Option<Vec<u8>> {
+/// failure — callers treat that as "no rendering in that codepage",
+/// matching the C# paths that simply had no fallback. Used for CF_TEXT
+/// (CP_ACP via [`ansi_c_string`]) and CF_OEMTEXT (CP_OEMCP via
+/// [`oem_c_string`]) clipboard data; the VPN path no longer uses ANSI
+/// conversion (RasDialDlgW takes UTF-16 directly).
+fn codepage_c_string(text: &str, codepage: u32) -> Option<Vec<u8>> {
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0); // NUL terminator; cchWideChar = -1 expects it
                   // SAFETY: kernel32 export; NULL output buffer = size query only.
     let needed = unsafe {
         WideCharToMultiByte(
-            CP_ACP,
+            codepage,
             0,
             wide.as_ptr(),
             -1,
@@ -194,7 +198,7 @@ fn ansi_c_string(text: &str) -> Option<Vec<u8>> {
     // SAFETY: buf is `needed` bytes, exactly what the query returned.
     let written = unsafe {
         WideCharToMultiByte(
-            CP_ACP,
+            codepage,
             0,
             wide.as_ptr(),
             -1,
@@ -211,6 +215,17 @@ fn ansi_c_string(text: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// NUL-terminated CP_ACP bytes of `text` — the CF_TEXT rendering.
+fn ansi_c_string(text: &str) -> Option<Vec<u8>> {
+    codepage_c_string(text, CP_ACP)
+}
+
+/// NUL-terminated CP_OEMCP bytes of `text` — the CF_OEMTEXT rendering
+/// the OLE clipboard publishes alongside CF_TEXT for a string.
+fn oem_c_string(text: &str) -> Option<Vec<u8>> {
+    codepage_c_string(text, CP_OEMCP)
+}
+
 /// `Host.IsWaitCursor` — `GetCursorInfo().hCursor == LoadCursor(IDC_WAIT)`.
 fn is_wait_cursor() -> bool {
     // SAFETY: plain Win32 calls.
@@ -222,8 +237,8 @@ fn is_wait_cursor() -> bool {
         if GetCursorInfo(&mut ci).is_err() {
             return false;
         }
-        // IDC_WAIT = MAKEINTRESOURCE(32514).
-        let wait = LoadCursorW(None, PCWSTR(32514usize as *const u16));
+        // IDC_WAIT = MAKEINTRESOURCE(32514) — value pinned in windows_pure.
+        let wait = LoadCursorW(None, PCWSTR(pure::IDC_WAIT_RESOURCE as *const u16));
         match wait {
             Ok(wait) => ci.hCursor == wait,
             Err(_) => false,
@@ -450,7 +465,9 @@ impl PlatformHost for WindowsHost {
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
         shell_execute(
-            if run_as_admin { Some("runas") } else { None },
+            // `Some("runas")` only for admin — else NULL verb (the
+            // shell's default verb, NOT the literal "open").
+            pure::open_file_verb(run_as_admin),
             path,
             Some(arguments),
             cwd.as_deref(),
@@ -462,11 +479,9 @@ impl PlatformHost for WindowsHost {
     /// 2=Reboot → EWX_REBOOT|EWX_FORCE(6), else ShutDown →
     /// EWX_SHUTDOWN|EWX_FORCE(5) — the exact flag combos the C# used.
     fn shutdown_system(&self, code: i32) {
-        let flags = match code {
-            0 => EWX_LOGOFF,
-            2 => EWX_REBOOT | EWX_FORCE,
-            _ => EWX_SHUTDOWN | EWX_FORCE,
-        };
+        // Host codes 0=LogOff / 2=Reboot / else ShutDown -> the exact
+        // EWX_* flag combos the C# used (mapping in windows_pure).
+        let flags = EXIT_WINDOWS_FLAGS(pure::shutdown_exit_flags(code));
         enable_shutdown_privilege();
         // SAFETY: plain Win32 call; dwReason uint.MaxValue like the C#.
         let _ = unsafe { ExitWindowsEx(flags, SHUTDOWN_REASON(u32::MAX)) };
@@ -618,15 +633,12 @@ fn ras_dial_connection(entry_name: &str) -> Result<(), String> {
     let ras_dial_dlg: RasDialDlgWFn = unsafe { std::mem::transmute(proc) };
 
     // lpszPhonebook = NULL → default phone book; lpszPhoneNumber = NULL;
-    // lpszEntry = UTF-16 entry name (CharSet.Auto = Unicode on Windows,
-    // matching RasDialDlgW — the CLR marshals `string` parameters as
-    // UTF-16 for the W entry point). Pad the buffer: the API contract
-    // marks it IN-only, but the original's marshaled buffer was exactly
-    // name+NUL — 4 KiB of UTF-16 headroom keeps any write-back in bounds
-    // at zero cost.
-    let mut entry: Vec<u16> = entry_name.encode_utf16().collect();
-    entry.push(0);
-    entry.resize(4096, 0);
+    // lpszEntry = UTF-16 entry name + NUL, zero-padded to 4096 units —
+    // buffer construction lives in windows_pure (unit-tested
+    // off-Windows). The API contract marks lpszEntry IN-only, but the
+    // original's marshaled buffer was exactly name+NUL — 4 KiB of
+    // UTF-16 headroom keeps any write-back in bounds at zero cost.
+    let entry = pure::ras_entry_utf16_buffer(entry_name);
 
     let mut info: RasDialDlgInfo = unsafe { std::mem::zeroed() };
     info.dw_size = std::mem::size_of::<RasDialDlgInfo>() as u32;

@@ -45,19 +45,14 @@ impl MacroCommand for MessageBoxCommand {
         // C# `TopMostMessageBox` is modal on the playback thread —
         // playback halts until the user clicks OK.
         //
-        // Fidelity gap (wave-2 W2-L3): the C# call is
+        // W2-L3 resolved: the C# call is
         // `MessageBox.Show(text, "Message", MessageBoxButtons.OK,
         // MessageBoxIcon.Information, DefaultButton0,
-        // MessageBoxOptions.DefaultDesktopOnly)` — caption "Message",
-        // Information icon, desktop-only topmost. The port's blocking
-        // surface `PlaybackHost::show_message_blocking` carries only the
-        // text (no caption/icon/options parameter), and the UI's
-        // `ShowMessageModal` request likewise has no title field, so the
-        // caption and icon cannot be restored without extending the
-        // `PlaybackHost` trait and the UI request enum — both outside the
-        // engine command files. The non-blocking `show_message_captioned`
-        // exists but would break the modal-blocking contract, which is
-        // the load-bearing part of this command.
+        // MessageBoxOptions.DefaultDesktopOnly)`. The UI layer's
+        // `ShowMessageModal` handler reproduces caption "Message" +
+        // Information icon, and on Windows calls `MessageBoxW` with
+        // `MB_DEFAULT_DESKTOP_ONLY` directly (rfd cannot express that
+        // flag) — see `dialog_shell::message_box_command_dialog`.
         ctx.playback.show_message_blocking(&self.message_text);
         None
     }

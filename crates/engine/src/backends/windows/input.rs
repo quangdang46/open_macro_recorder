@@ -497,10 +497,26 @@ impl HotkeyManager {
                 let mut q = self.ops.lock().unwrap_or_else(|e| e.into_inner());
                 let old = std::mem::take(&mut *q);
                 for op in old {
+                    // Same-chord Unregister + UnregisterAll are pulled
+                    // out; the match decision lives in windows_pure
+                    // (unit-tested off-Windows).
                     let take = match &op {
-                        HotkeyOp::Unregister { vk: v, mods: m } => *v == vk && *m == mods,
-                        HotkeyOp::UnregisterAll => true,
-                        _ => false,
+                        HotkeyOp::Unregister { vk: v, mods: m } => {
+                            pure::pending_unregister_matches(
+                                pure::HotkeyUnregister::Chord(*v, *m),
+                                vk,
+                                mods,
+                            )
+                        }
+                        HotkeyOp::UnregisterAll => {
+                            pure::pending_unregister_matches(pure::HotkeyUnregister::All, vk, mods)
+                        }
+                        // Register/CancelRegister/Shutdown keep FIFO order.
+                        _ => pure::pending_unregister_matches(
+                            pure::HotkeyUnregister::NotUnregister,
+                            vk,
+                            mods,
+                        ),
                     };
                     if take {
                         pending.push(op);

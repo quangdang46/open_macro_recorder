@@ -100,6 +100,21 @@ pub fn clamp_rect_to_screen(rect: Rect, screen: Rect) -> Option<Rect> {
     }
 }
 
+/// Port of `Extensions.SwitchColorFormatBGRRGB` (Extensions.cs:31-34):
+/// swaps the outer bytes of a `COLORREF`-style value
+/// (`0x00BBGGRR` -> `0x00RRGGBB`). The C# `uint` arithmetic wraps; the
+/// operands here can never exceed `u32` (`num <= 0xFFFF`,
+/// `num * 65537 <= 0xFFFFFFFF`), so plain ops match exactly.
+///
+/// IMPORTANT: the reference applies this to `GetPixel`'s raw return
+/// *unchecked* — `CLR_INVALID` (`0xFFFFFFFF`) swaps to `0x00FF00FF`,
+/// which is what `IF PIXEL COLOR EQUALS` compares against for
+/// off-screen/invalid reads (IfPixelColorCommand.cs:47).
+pub fn switch_color_format_bgr_rgb(color: u32) -> u32 {
+    let num = (color & 0xFF) ^ (color / 65536);
+    color ^ num.wrapping_mul(65537)
+}
+
 /// `0xRRGGBB` -> packed `R,G,B` triplet helper for tests/assertions.
 #[cfg(test)]
 pub fn rgb_triplet(color: u32) -> [u8; 3] {
@@ -147,6 +162,23 @@ mod tests {
         assert!(bgr24_dib_to_rgb24(&[0; 3], 1, 1).is_none()); // needs 4
         assert!(bgr24_dib_to_rgb24(&[0; 8], 0, 1).is_none());
         assert!(bgr24_dib_to_rgb24(&[0; 8], 1, -1).is_none());
+    }
+
+    #[test]
+    fn switch_color_format_bgr_rgb_swaps_outer_bytes() {
+        // COLORREF 0x00BBGGRR -> 0x00RRGGBB.
+        assert_eq!(switch_color_format_bgr_rgb(0x00112233), 0x00332211);
+        assert_eq!(switch_color_format_bgr_rgb(0x00FFFFFF), 0x00FFFFFF);
+        assert_eq!(switch_color_format_bgr_rgb(0x00000000), 0x00000000);
+    }
+
+    #[test]
+    fn switch_color_format_bgr_rgb_clr_invalid_is_00ff00ff() {
+        // GetPixel's failure sentinel flows through unchecked in the
+        // reference (WinApi.GetPixelUintColor -> SwitchColorFormatBGRRGB):
+        // 0xFFFFFFFF -> 0x00FF00FF, the value IF PIXEL COLOR EQUALS
+        // compares against for off-screen reads.
+        assert_eq!(switch_color_format_bgr_rgb(0xFFFF_FFFF), 0x00FF_00FF);
     }
 
     #[test]

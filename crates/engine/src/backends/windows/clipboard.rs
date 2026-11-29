@@ -1,7 +1,9 @@
 //! Clipboard for the Windows backend — port of `WindowsBackend`'s
 //! `ClipboardGet`/`ClipboardSet`/`ClipboardClear`/`ClipboardSnapshotAll`/
-//! `ClipboardRestoreAll` (CF_UNICODETEXT text plus an all-formats
-//! HGLOBAL snapshot).
+//! `ClipboardRestoreAll` (the full text-format family .NET's
+//! `Clipboard.SetDataObject(string)` publishes — CF_UNICODETEXT,
+//! CF_TEXT, CF_OEMTEXT, CF_LOCALE — plus an all-formats HGLOBAL
+//! snapshot).
 
 use std::time::Duration;
 
@@ -14,12 +16,13 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GLOBAL_ALLOC_FLAGS,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 
-/// `CF_UNICODETEXT`.
-const CF_UNICODETEXT: u32 = 13;
-/// `CF_TEXT` — the ANSI (system codepage) rendering .NET's
-/// `Clipboard.SetDataObject(string)` exposes alongside CF_UNICODETEXT.
-const CF_TEXT: u32 = 1;
+use crate::backends::windows_pure::{
+    clipboard_locale_payload, CF_LOCALE, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT,
+    CLIPBOARD_TEXT_FORMATS,
+};
+
 /// `GMEM_MOVEABLE | GMEM_DDESHARE` — 0x2002, the flags the C#
 /// `GlobalAlloc(8194)` used for clipboard payloads (not ZEROINIT).
 const GMEM_FLAGS: u32 = 0x2002;
@@ -117,10 +120,69 @@ fn wait_for_clipboard_free() -> bool {
     }
 }
 
-/// `ClipboardSet` — EmptyClipboard once, then SetClipboardData for both
-/// CF_UNICODETEXT (NUL-terminated UTF-16 HGLOBAL) and CF_TEXT (NUL-
-/// terminated ANSI/CP_ACP bytes) — the two formats .NET's
-/// `Clipboard.SetDataObject(string)` publishes.
+/// `SetClipboardData` with a freshly allocated HGLOBAL payload — the
+/// `GlobalAlloc`/`GlobalLock`/copy/`SetClipboardData`/free-on-failure
+/// dance shared by every format `clipboard_set_text` publishes and by
+/// `clipboard_restore_formats`.
+///
+/// # Safety
+/// The caller must hold the clipboard open (`OpenClipboard`).
+unsafe fn set_clipboard_hglobal(format: u32, data: &[u8]) {
+    // `data` is always non-empty for the text formats (NUL terminator or
+    // the CF_LOCALE DWORD); `max(1)` keeps GlobalAlloc(0) from failing on
+    // an empty snapshot payload.
+    let bytes = data.len().max(1);
+    // SAFETY: plain kernel32 alloc.
+    let Ok(hmem) = GlobalAlloc(GLOBAL_ALLOC_FLAGS(GMEM_FLAGS), bytes) else {
+        return;
+    };
+    // SAFETY: hmem is a valid HGLOBAL.
+    let ptr = GlobalLock(hmem);
+    if ptr.is_null() {
+        // SAFETY: balances nothing (lock failed) but frees the alloc;
+        // GlobalUnlock on an unlocked HGLOBAL is a harmless error.
+        unsafe {
+            let _ = GlobalUnlock(hmem);
+            let _ = GlobalFree(Some(hmem));
+        }
+        return;
+    }
+    // SAFETY: `bytes >= data.len()` and the HGLOBAL is `bytes` big.
+    unsafe {
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
+        let _ = GlobalUnlock(hmem);
+        // SetClipboardData takes ownership of the handle on success only —
+        // free it ourselves on failure or it leaks.
+        if SetClipboardData(format, Some(HANDLE(hmem.0))).is_err() {
+            let _ = GlobalFree(Some(hmem));
+        }
+    }
+}
+
+/// CF_LOCALE value — the low word of the current thread's
+/// `GetKeyboardLayout(0)` HKL, i.e. the active input-language id. This
+/// is what user32/ole32 synthesize for clipboard text data: Wine's
+/// `dlls/user32/tests/clipboard.c` asserts a synthesized CF_LOCALE
+/// equals `(DWORD)GetKeyboardLayout(0) & 0xffff` ("by default CF_LOCALE
+/// matches the current input language, not the default user LCID"), and
+/// MSDN documents the same "current input language" behavior. For
+/// primary LANGIDs this equals the LCID; for locale variants with a
+/// distinct sort id (e.g. zh-Hant) it is the LANGID, matching the
+/// synthesizer rather than `GetUserDefaultLCID`.
+fn keyboard_layout_lcid() -> u32 {
+    // SAFETY: pure query; idThread 0 = the calling thread.
+    let hkl = unsafe { GetKeyboardLayout(0) };
+    (hkl.0 as usize as u32) & 0xffff
+}
+
+/// `ClipboardSet` — EmptyClipboard once, then SetClipboardData for the
+/// full text-format family .NET's `Clipboard.SetDataObject(string)`
+/// publishes through the OLE clipboard: CF_UNICODETEXT (NUL-terminated
+/// UTF-16), CF_TEXT (NUL-terminated ANSI/CP_ACP), CF_OEMTEXT (NUL-
+/// terminated OEM/CP_OEMCP) and CF_LOCALE (DWORD input-language id).
+/// Without CF_LOCALE/CF_OEMTEXT, consumers that ask for them explicitly
+/// (legacy ANSI apps) see the format missing — audit
+/// `audit/w6-windows-backend-deep.md` item 4.2 / AC29.
 pub fn clipboard_set_text(text: &str) {
     // C# `SetClipboardValue` returns without writing when the
     // clipboard stays contended past the ~1 s poll — under sustained
@@ -131,49 +193,33 @@ pub fn clipboard_set_text(text: &str) {
     if !open_clipboard() {
         return;
     }
-    // SAFETY: clipboard is open.
+    // SAFETY: clipboard is open for the whole block.
     unsafe {
         let _ = EmptyClipboard();
+
+        // Build every payload first, then emit in the canonical
+        // `CLIPBOARD_TEXT_FORMATS` order (the list the unit tests pin
+        // down). The codepage conversions can fail independently — a
+        // `None` simply skips that format, like the C#'s silent
+        // marshaling gaps.
         let mut units: Vec<u16> = text.encode_utf16().collect();
         units.push(0); // NUL terminator
-        let bytes = units.len() * 2;
-        let hmem = match GlobalAlloc(GLOBAL_ALLOC_FLAGS(GMEM_FLAGS), bytes) {
-            Ok(h) => h,
-            Err(_) => {
-                close_clipboard();
-                return;
-            }
-        };
-        let ptr = GlobalLock(hmem);
-        if !ptr.is_null() {
-            std::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, ptr as *mut u8, bytes);
-            let _ = GlobalUnlock(hmem);
-            // SetClipboardData takes ownership of the handle on success
-            // only — free it ourselves on failure or it leaks.
-            if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_err() {
-                let _ = GlobalFree(Some(hmem));
-            }
-        } else {
-            let _ = GlobalUnlock(hmem);
-            let _ = GlobalFree(Some(hmem));
-        }
-        // CF_TEXT: .NET marshals a string to CF_TEXT in the system ANSI
-        // codepage (CP_ACP) — `super::ansi_c_string` is the same
-        // WideCharToMultiByte conversion, NUL-terminated.
-        if let Some(ansi) = super::ansi_c_string(text) {
-            let bytes = ansi.len();
-            if let Ok(hmem_ansi) = GlobalAlloc(GLOBAL_ALLOC_FLAGS(GMEM_FLAGS), bytes) {
-                let ptr = GlobalLock(hmem_ansi);
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(ansi.as_ptr(), ptr as *mut u8, bytes);
-                    let _ = GlobalUnlock(hmem_ansi);
-                    if SetClipboardData(CF_TEXT, Some(HANDLE(hmem_ansi.0))).is_err() {
-                        let _ = GlobalFree(Some(hmem_ansi));
-                    }
-                } else {
-                    let _ = GlobalUnlock(hmem_ansi);
-                    let _ = GlobalFree(Some(hmem_ansi));
-                }
+        let wide_bytes =
+            std::slice::from_raw_parts(units.as_ptr() as *const u8, units.len() * 2);
+        let ansi = super::ansi_c_string(text);
+        let oem = super::oem_c_string(text);
+        let locale = clipboard_locale_payload(keyboard_layout_lcid());
+
+        for format in CLIPBOARD_TEXT_FORMATS {
+            let payload: Option<&[u8]> = match format {
+                CF_UNICODETEXT => Some(wide_bytes),
+                CF_TEXT => ansi.as_deref(),
+                CF_OEMTEXT => oem.as_deref(),
+                CF_LOCALE => Some(locale.as_slice()),
+                _ => None,
+            };
+            if let Some(payload) = payload {
+                set_clipboard_hglobal(format, payload);
             }
         }
     }
@@ -246,25 +292,10 @@ pub fn clipboard_restore_formats(snapshot: ClipboardSnapshot) {
     unsafe {
         let _ = EmptyClipboard();
         for (format, data) in snapshot {
-            let bytes = data.len();
-            let Ok(hmem) = GlobalAlloc(GLOBAL_ALLOC_FLAGS(GMEM_FLAGS), bytes.max(1)) else {
-                continue;
-            };
-            // GlobalLock failure leaves the HGLOBAL unwritten — free and
-            // skip rather than publishing garbage bytes (same guard as
-            // clipboard_set_text; reference C# would throw here).
-            if bytes > 0 {
-                let ptr = GlobalLock(hmem);
-                if ptr.is_null() {
-                    let _ = GlobalFree(Some(hmem));
-                    continue;
-                }
-                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, bytes);
-                let _ = GlobalUnlock(hmem);
-            }
-            if SetClipboardData(format, Some(HANDLE(hmem.0))).is_err() {
-                let _ = GlobalFree(Some(hmem));
-            }
+            // `set_clipboard_hglobal` allocates `max(1)` bytes and skips
+            // the copy for empty payloads — identical to the previous
+            // inline alloc/lock/copy/set/free block.
+            set_clipboard_hglobal(format, &data);
         }
     }
     close_clipboard();

@@ -6,18 +6,32 @@
 //! Windows and macOS backends so the three-stage algorithm can't drift
 //! between platforms.
 
+use std::borrow::Cow;
+
 use regex::Regex;
 
 use crate::command::like;
+use crate::primitives::{culture_ends_with, utf16_units_prefix_len};
 
-/// `FindProcessByName`'s `EndsWith(".exe")` + `Substring` — ONE trailing
-/// suffix, applied up front so the exact, regex AND wildcard passes all
-/// see the stripped name. `get(..)` keeps a name whose last four bytes
-/// aren't a char boundary from panicking on the slice.
-fn strip_exe_suffix(name: &str) -> &str {
-    match name.get(name.len().saturating_sub(4)..) {
-        Some(tail) if tail.eq_ignore_ascii_case(".exe") => &name[..name.len() - 4],
-        _ => name,
+/// `FindProcessByName`'s `ToLower().EndsWith(".exe")` + `Substring` — ONE
+/// trailing suffix, applied up front so the exact, regex AND wildcard
+/// passes all see the stripped name.
+///
+/// `EndsWith` is culture-sensitive (CurrentCulture): collation-ignorable
+/// chars inside the `".exe"` span are skipped, so `"foo.e\u{AD}xe"`
+/// strips. `ToLower()` runs first, making the check effectively
+/// case-insensitive (no char lowercases INTO `.exe`'s ASCII letters, so
+/// the lowered copy is only used for the boolean). The strip itself is
+/// the blind `Substring(0, Length - 4)` — the last FOUR UTF-16 units of
+/// the ORIGINAL name, not the matched span (an ignorable inside the
+/// suffix survives the cut, e.g. `"ab\u{AD}.exe"` -> `"ab\u{AD}"`).
+fn strip_exe_suffix(name: &str) -> Cow<'_, str> {
+    if culture_ends_with(&name.to_lowercase(), ".exe") {
+        let total_units: usize = name.chars().map(char::len_utf16).sum();
+        let keep = utf16_units_prefix_len(name, total_units.saturating_sub(4));
+        Cow::Borrowed(&name[..keep])
+    } else {
+        Cow::Borrowed(name)
     }
 }
 
@@ -53,10 +67,10 @@ pub(crate) fn process_name_matches(
         // -> the engine's catch_unwind shows "Error executing command
         // ..." and continues (see `dotnet_format_exception`, the
         // IF ITERATION `% 0` panic).
-        let re = Regex::new(stripped).unwrap_or_else(|e| panic!("parsing \"{stripped}\": {e}"));
+        let re = Regex::new(stripped.as_ref()).unwrap_or_else(|e| panic!("parsing \"{stripped}\": {e}"));
         names.iter().any(|n| re.is_match(n))
     } else {
-        names.iter().any(|n| like(n, stripped))
+        names.iter().any(|n| like(n, stripped.as_ref()))
     }
 }
 
@@ -79,10 +93,10 @@ pub(crate) fn process_name_matches_checked(
         return Some(true);
     }
     if treat_as_regex {
-        let re = Regex::new(stripped).ok()?;
+        let re = Regex::new(stripped.as_ref()).ok()?;
         Some(names.iter().any(|n| re.is_match(n)))
     } else {
-        Some(names.iter().any(|n| like(n, stripped)))
+        Some(names.iter().any(|n| like(n, stripped.as_ref())))
     }
 }
 

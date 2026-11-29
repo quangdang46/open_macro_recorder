@@ -33,7 +33,10 @@ use crate::primitives::Rect;
 #[cfg(windows)]
 use crate::backends::screen_iface::{
     bgr24_dib_to_rgb24, bgr24_stride, capture_rect_within_limits, normalize_rect,
+    switch_color_format_bgr_rgb,
 };
+#[cfg(windows)]
+use crate::backends::windows_pure::dib_getdibits_fully_read;
 
 // ---------------------------------------------------------------------------
 // Pure / metric helpers (compiled on every platform so `cargo check` stays
@@ -78,7 +81,10 @@ mod win {
     pub type Hbitmap = *mut c_void;
     pub type Hgdiobj = *mut c_void;
 
-    /// `COLORREF` failure sentinel returned by `GetPixel`.
+    /// `COLORREF` failure sentinel returned by `GetPixel` — documented
+    /// here for readers; `get_pixel_rgb` no longer branches on it (the
+    /// reference swaps it unchecked into `0x00FF00FF`).
+    #[allow(dead_code)]
     pub const CLR_INVALID: u32 = 0xFFFF_FFFF;
     /// `BitBlt` raster op `SRCCOPY`.
     pub const SRCCOPY: u32 = 0x00CC_0020;
@@ -252,8 +258,9 @@ pub fn capture_screen_rgb24(rect: Rect) -> Option<ScreenCaptureRgb24> {
             // GetDIBits returns the number of scan lines written. A short
             // read (0 < lines < h) would leave the zeroed tail of `dib` as
             // black pixels — false FIND PIXEL 000000 hits — so require the
-            // full frame, not just "not a total failure".
-            if lines != h {
+            // full frame, not just "not a total failure" (predicate in
+            // windows_pure, unit-tested off-Windows).
+            if !dib_getdibits_fully_read(lines, h) {
                 return None;
             }
             let rgb24 = bgr24_dib_to_rgb24(&dib, w, h)?;
@@ -280,23 +287,28 @@ pub fn capture_screen_rgb24(rect: Rect) -> Option<ScreenCaptureRgb24> {
 }
 
 /// 0xRRGGBB of one screen pixel via `GetPixel` — port of
-/// `Host.GetPixelRgb` (WindowsBackend.cs:34). `GetPixel` returns a
-/// `COLORREF` (`0x00BBGGRR`); only `CLR_INVALID` (-1) is a failure — 0 is a
-/// valid black pixel.
+/// `WinApi.GetPixelUintColor` + `Extensions.SwitchColorFormatBGRRGB`
+/// (WinApi.cs:418-424, Extensions.cs:31-34).
+///
+/// The reference NEVER checks the Win32 results: `GetDC`/`GetPixel`/
+/// `ReleaseDC` return values are all ignored, so a failed `GetDC` or an
+/// off-screen coordinate still yields `GetPixel`'s `CLR_INVALID`
+/// (`0xFFFFFFFF`), which `SwitchColorFormatBGRRGB` swaps — unchecked —
+/// to `0x00FF00FF`. That is the value `IF PIXEL COLOR EQUALS` compares
+/// against for invalid reads (IfPixelColorCommand.cs:47). This
+/// function therefore always returns `Some`; `None` is reserved for the
+/// trait contract (non-Windows/mock backends may still decline).
 #[cfg(windows)]
 pub fn get_pixel_rgb(x: i32, y: i32) -> Option<u32> {
     unsafe {
+        // `GetPixel` on a NULL DC fails with `CLR_INVALID` — the same
+        // value the reference's unchecked `GetPixel(NULL, ...)` produces.
         let dc = win::GetDC(std::ptr::null_mut());
-        if win::is_null(dc) {
-            return None;
-        }
         let c = win::GetPixel(dc, x, y);
-        win::ReleaseDC(std::ptr::null_mut(), dc);
-        if c == win::CLR_INVALID {
-            return None;
+        if !win::is_null(dc) {
+            win::ReleaseDC(std::ptr::null_mut(), dc);
         }
-        // BGR -> RGB (same bit math as the C#).
-        Some(((c >> 16) & 0xFF) | ((c & 0xFF) << 16) | (c & 0xFF00))
+        Some(switch_color_format_bgr_rgb(c))
     }
 }
 

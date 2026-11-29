@@ -15,12 +15,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
     ShowWindowAsync, SystemParametersInfoW, GWLP_HWNDPARENT, SPIF_SENDCHANGE,
     SPI_GETFOREGROUNDLOCKTIMEOUT, SPI_SETFOREGROUNDLOCKTIMEOUT, SWP_SHOWWINDOW, SW_RESTORE,
-    SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT,
+    SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT,
 };
 
 use crate::backends::windows_pure::{
-    build_case_insensitive_regex, build_matcher, TitleMatcher,
+    build_case_insensitive_regex, build_matcher, show_cmd_to_window_state,
+    window_state_show_cmd, TitleMatcher,
 };
 use crate::primitives::Rect;
 
@@ -415,11 +415,11 @@ pub fn set_window_rect_by_title(title: &str, treat_as_regex: bool, state: i32, r
     };
     // SAFETY: valid window handle.
     unsafe {
-        let sw = match state {
-            2 => SW_SHOWMAXIMIZED,
-            1 => SW_SHOWMINIMIZED,
-            _ => SW_SHOWNORMAL,
-        };
+        // State codes 2=Maximized / 1=Minimized / else Normal — the
+        // mapping lives in windows_pure (unit-tested off-Windows).
+        let sw = windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD(
+            window_state_show_cmd(state),
+        );
         let _ = ShowWindow(hwnd, sw);
     }
     if let Some(r) = rect {
@@ -465,11 +465,9 @@ pub fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
             ..Default::default()
         };
         let _ = GetWindowPlacement(hwnd, &mut wp);
-        let state = match wp.showCmd {
-            3 => 2, // SW_SHOWMAXIMIZED → FormWindowState.Maximized
-            2 => 1, // SW_SHOWMINIMIZED → FormWindowState.Minimized
-            _ => 0, // everything else → FormWindowState.Normal
-        };
+        // showCmd 3->Maximized(2), 2->Minimized(1), else Normal(0) —
+        // verbatim, NOT IsIconic/IsZoomed (windows_pure, unit-tested).
+        let state = show_cmd_to_window_state(wp.showCmd);
         let mut rc = RECT::default();
         // C# `GetWndPosition` returns `Rectangle.Empty` on failure —
         // the form then zeroes the numeric fields (not "leave them").

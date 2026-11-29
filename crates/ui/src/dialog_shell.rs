@@ -372,6 +372,62 @@ pub fn message_dialog() -> rfd::MessageDialog {
     }
 }
 
+/// The `MESSAGE BOX` command's dialog — C#
+/// `Extensions.TopMostMessageBox(text, playbackForm, "Message",
+/// MessageBoxButtons.OK, MessageBoxIcon.Information)` →
+/// `MessageBox.Show(text, "Message", OK, Information, DefaultButton0,
+/// MessageBoxOptions.DefaultDesktopOnly)` (Extensions.cs:46-48,
+/// MessageBoxCommand.cs:27). Blocks until dismissed; callers wrap it in
+/// the reply-channel guard.
+///
+/// On Windows this calls `MessageBoxW` directly so the reference's exact
+/// `dwStyle` survives: `MB_OK | MB_ICONINFORMATION |
+/// MB_DEFAULT_DESKTOP_ONLY` with a NULL owner. WinForms
+/// `MessageBox.Show` maps `MessageBoxOptions` straight onto the style
+/// flags and keeps `hwndOwner = NULL` once `DefaultDesktopOnly` is set
+/// (dotnet/winforms `MessageBox.ShowCore`), which is exactly
+/// `MB_DEFAULT_DESKTOP_ONLY` — rfd's `MessageDialog` exposes no
+/// equivalent flag (it only emits `MB_OK`/icon/button bits), so the
+/// native call is the 1:1 path. (The C# helper is named "TopMost" but
+/// sets NO topmost flag — the name is a misnomer; do not add
+/// `MB_TOPMOST`/`HWND_TOPMOST`.)
+///
+/// Off Windows there is no `DefaultDesktopOnly` concept; the rfd
+/// equivalent keeps the blocking modal contract with the same
+/// caption/`Info` level.
+#[cfg(windows)]
+fn message_box_command_dialog(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_DEFAULT_DESKTOP_ONLY, MB_ICONINFORMATION, MB_OK,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let text_w = wide(text);
+    let caption_w = wide("Message");
+    // SAFETY: both buffers are NUL-terminated UTF-16 and outlive the
+    // call; `MessageBoxW` blocks until the user dismisses the dialog,
+    // which is the modal contract this helper exists for.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text_w.as_ptr(),
+            caption_w.as_ptr(),
+            MB_OK | MB_ICONINFORMATION | MB_DEFAULT_DESKTOP_ONLY,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn message_box_command_dialog(text: &str) {
+    message_dialog()
+        .set_title("Message")
+        .set_description(text)
+        .set_level(rfd::MessageLevel::Info)
+        .show();
+}
+
 /// rfd parent substitute for the hidden-main-window case (macOS
 /// only): wraps the `NSView*` resolved by
 /// [`crate::strips::visible_appkit_dialog_parent_view`] so it
@@ -3132,14 +3188,12 @@ pub fn service_ui_request(ctx: &ShellCtx, req: UiRequest) {
                 .show();
         }
         UiRequest::ShowMessageModal { text, reply } => {
-            // rfd `show()` blocks the UI thread until dismissed; the
-            // reply releases the playback worker — the modal contract.
+            // Blocks the UI thread until dismissed; the reply releases
+            // the playback worker — the modal contract. Windows shows
+            // the native `MessageBoxW` (caption "Message", Information
+            // icon, `MB_DEFAULT_DESKTOP_ONLY`); elsewhere rfd.
             guarded_reply_rfd(reply, (), || {
-                message_dialog()
-                    .set_title("Message")
-                    .set_description(&text)
-                    .set_level(rfd::MessageLevel::Info)
-                    .show();
+                message_box_command_dialog(&text);
             });
         }
         UiRequest::RunOnUiThread(action) => run_ui_action(action),
@@ -3315,11 +3369,7 @@ pub fn service_playback_ui_request(req: UiRequest) {
         }
         UiRequest::ShowMessageModal { text, reply } => {
             guarded_reply_rfd(reply, (), || {
-                message_dialog()
-                    .set_title("Message")
-                    .set_description(&text)
-                    .set_level(rfd::MessageLevel::Info)
-                    .show();
+                message_box_command_dialog(&text);
             });
         }
         UiRequest::RunOnUiThread(action) => run_ui_action(action),
