@@ -838,6 +838,32 @@ pub fn export_windows_launcher_minimized(minimized: bool) {
 #[cfg(not(windows))]
 pub fn export_windows_launcher_minimized(_minimized: bool) {}
 
+/// `EditCSharpForm_FormClosed` (`MacroRecorder/MacroRecorder/
+/// EditCSharpForm.cs:51-54`): `CreateSubKey("Software\\OpenMacroRecorder\\Macro
+/// Recorder").SetValue("csFormPosition", Width + "," + Height)` — a
+/// REG_SZ "W,H" write under the same HKCU key on EVERY dialog close,
+/// unconditional (no try/catch, fires for OK/Cancel/X alike). The
+/// port's `csharp_form_size.txt` is the persistence layer; this
+/// write-through keeps the original C# app's stored editor size in
+/// sync — the same compatibility `export_windows_launcher_*` gives the
+/// launcher stores. No-op off Windows or when the key can't be
+/// created (the C# `CreateSubKey`+`SetValue` errors propagate; our
+/// callers already log-and-continue like the launcher exports).
+#[cfg(windows)]
+pub fn export_windows_csharp_form_size(width: i32, height: i32) {
+    let Ok((key, _)) =
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(REGISTRY_SUBKEY)
+    else {
+        return;
+    };
+    // C# `SetValue(name, string)` infers REG_SZ — identical payload to
+    // the file store's "W,H".
+    let _ = key.set_value("csFormPosition", &format!("{width},{height}"));
+}
+
+#[cfg(not(windows))]
+pub fn export_windows_csharp_form_size(_width: i32, _height: i32) {}
+
 /// `LicenseChecker` ctor: `GetValue("Email", "")` / `GetValue("Code", "")`
 /// under the same `HKCU\Software\OpenMacroRecorder\Macro Recorder` key.
 #[cfg(windows)]
@@ -1304,6 +1330,23 @@ mod tests {
         // On Windows the functions exist with the same signatures; the
         // registry path itself is verified manually (HKCU writes are
         // process-global and unsafe to scribble on in unit tests).
+    }
+
+    /// Same stub contract for the `csFormPosition` write-through
+    /// (`EditCSharpForm_FormClosed`'s `SetValue`): off Windows the
+    /// export is a no-op that never fails; on Windows it exists with
+    /// the same signature and the HKCU write is verified manually.
+    #[test]
+    fn csharp_form_size_export_stub_contract() {
+        #[cfg(not(windows))]
+        {
+            export_windows_csharp_form_size(800, 600);
+            export_windows_csharp_form_size(-1, -1);
+        }
+        #[cfg(windows)]
+        {
+            export_windows_csharp_form_size(800, 600);
+        }
     }
 
     /// `write_json_atomic` uses `create_new` on a unique tmp sibling —

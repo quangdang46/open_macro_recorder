@@ -1463,8 +1463,9 @@ pub fn open_edit_comment(
 
 /// C# `EditCSharpForm_Load/FormClosed` persist the outer `Width,Height`
 /// under `HKCU\Software\OpenMacroRecorder\Macro Recorder\csFormPosition`. The
-/// port keeps the same "W,H" payload in the config dir — the registry
-/// is Windows-only and the JSON settings store has no slot for it.
+/// port keeps the same "W,H" payload in the config dir for storage and
+/// writes the same value back to HKCU on save (the registry is
+/// Windows-only; off Windows the export is a no-op).
 fn csharp_form_size_file() -> Option<std::path::PathBuf> {
     openrecorder_engine::config_dir().map(|d| d.join("csharp_form_size.txt"))
 }
@@ -1549,14 +1550,30 @@ fn registry_csharp_form_size() -> Option<(i32, i32)> {
     None
 }
 
+/// Write the "W,H" payload to `path` via the shared tmp+rename helper —
+/// a plain `fs::write` truncate could leave a torn file on crash (the
+/// HKCU fallback masks it, but no store in the port writes non-atomically).
+fn write_csharp_form_size_file(
+    path: &std::path::Path,
+    outer_w: i32,
+    outer_h: i32,
+) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    openrecorder_engine::write_json_atomic(path, &format!("{outer_w},{outer_h}"))
+}
+
 fn save_csharp_form_size(outer_w: i32, outer_h: i32) {
+    // `EditCSharpForm_FormClosed` writes `csFormPosition` to HKCU on
+    // EVERY close — unconditional and independent of the file store,
+    // so it runs even when there is no config dir (off Windows the
+    // export is a no-op).
+    openrecorder_engine::settings_store::export_windows_csharp_form_size(outer_w, outer_h);
     let Some(path) = csharp_form_size_file() else {
         return;
     };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(path, format!("{outer_w},{outer_h}"));
+    let _ = write_csharp_form_size_file(&path, outer_w, outer_h);
 }
 
 /// Outer (frame-inclusive) size of a Slint window — the value C#
@@ -2765,6 +2782,76 @@ mod tests {
                 "code {bad:?} should be rejected"
             );
         }
+    }
+
+    // -- csFormPosition store --------------------------------------------
+
+    /// Unique scratch dir per test (no tempfile dev-dep in this crate).
+    fn csharp_size_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "csharp-form-size-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn csharp_form_size_parse_trims_and_rejects() {
+        // C# `int.Parse(Substring)` needs exact `int,int`; the port trims
+        // whitespace (documented tolerant divergence, audit §6.3).
+        assert_eq!(parse_csharp_form_size("800,600"), Some((800, 600)));
+        assert_eq!(parse_csharp_form_size(" 800 , 600 "), Some((800, 600)));
+        assert_eq!(parse_csharp_form_size("800"), None);
+        assert_eq!(parse_csharp_form_size("a,b"), None);
+        assert_eq!(parse_csharp_form_size("800,600,1"), None);
+        assert_eq!(parse_csharp_form_size(""), None);
+        // Negative dims parse like C# `int.Parse` would (garbage-in edge).
+        assert_eq!(parse_csharp_form_size("-1,-1"), Some((-1, -1)));
+    }
+
+    #[test]
+    fn csharp_form_size_write_roundtrips_and_rewrites() {
+        let dir = csharp_size_test_dir("roundtrip");
+        let path = dir.join("csharp_form_size.txt");
+        write_csharp_form_size_file(&path, 800, 600).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "800,600");
+        assert_eq!(
+            parse_csharp_form_size(&std::fs::read_to_string(&path).unwrap()),
+            Some((800, 600))
+        );
+        // Repeat write (OK then Cancel close paths) lands the latest
+        // payload — the unique tmp sibling never collides.
+        write_csharp_form_size_file(&path, 1024, 768).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1024,768");
+        // No `.tmp*` litter left in the store dir.
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csharp_form_size_write_failure_leaves_no_partial_file() {
+        // Parent component is a REGULAR FILE, so `create_dir_all` fails
+        // before any tmp file is created — the destination must not
+        // exist and no tmp sibling may be left behind.
+        let dir = csharp_size_test_dir("failure");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let bad = blocker.join("csharp_form_size.txt");
+        assert!(write_csharp_form_size_file(&bad, 800, 600).is_err());
+        assert!(!bad.exists());
+        // The blocker "directory" is untouched.
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // -- GOTO --------------------------------------------------------------
