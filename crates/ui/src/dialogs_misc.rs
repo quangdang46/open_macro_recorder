@@ -41,7 +41,7 @@ use openrecorder_engine::settings_store::MAX_RECENT_FILES;
 use slint::{Model as _, ModelRc, SharedString, VecModel};
 
 use crate::edit_flow::DelayResetMode;
-use crate::hotkey::{key_name, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
+use crate::hotkey::{modifiers_display as hotkey_modifiers_display, redraw_text};
 use crate::{
     AboutForm, BulkEditTimeoutsForm, ExceptionForm, HotkeyBindDialog, HotkeyBindRow, PromptForm,
     ScheduleForm, SettingsForm, TrialForm, UpdateFailForm, UpdateProgressForm, WelcomeForm,
@@ -1129,54 +1129,33 @@ pub fn apply_exception_to_form(form: &ExceptionForm, text: &str) {
 pub struct HotkeyBindEntry {
     /// `.mcr` path ("Macro file" column).
     pub file: String,
-    /// Windows VK code ("Hotkey" column; <=0 renders `"x00"` via the
-    /// reference's `KeyName(0)`+`Substring(1)` quirk — see
-    /// [`hotkey_bind_rows`]).
+    /// Windows VK code ("Hotkey" column — rendered through
+    /// [`redraw_text`], so vk 0/91/92 show `"None"`).
     pub vk: i32,
     /// Modifier flags Alt=1 Ctrl=2 Shift=4 Win=8 ("Modifiers" column).
     pub modifier: i32,
 }
 
 /// `Hotkey.ToString`-style modifier list for the "Modifiers" column —
-/// same flag order as [`crate::hotkey::hotkey_string`] (Shift, Ctrl, Alt,
-/// Windows), `"None"` when empty. Display-only; the port's grid never
-/// edits bindings.
+/// delegates to [`crate::hotkey::modifiers_display`], the .NET [Flags]
+/// `Enum.ToString` of the `Keys`-space `_modifiers` value: names joined
+/// `", "` in ascending-value order (`"Shift, Control, Alt"`), `"None"`
+/// when empty, Win dropped (no `Keys.Modifiers` bit). Display-only; the
+/// port's grid never edits bindings.
 pub fn modifiers_display(modifier: i32) -> String {
-    let mut parts = Vec::new();
-    if modifier & MOD_SHIFT != 0 {
-        parts.push("Shift");
-    }
-    if modifier & MOD_CTRL != 0 {
-        parts.push("Ctrl");
-    }
-    if modifier & MOD_ALT != 0 {
-        parts.push("Alt");
-    }
-    if modifier & MOD_WIN != 0 {
-        parts.push("Windows");
-    }
-    if parts.is_empty() {
-        "None".to_string()
-    } else {
-        parts.join("+")
-    }
+    hotkey_modifiers_display(modifier)
 }
 
 /// Build the `HotkeyBindRow` model: file verbatim, hotkey =
-/// [`key_name`] (vk clamped to 0 → `"x00"` like the reference's
-/// `KeyName(0)`+`Substring(1)` quirk), modifiers = [`modifiers_display`].
+/// [`redraw_text`] — the `HotkeyControl.Redraw` chord text
+/// (`_modifiers.ToString() + " + " + _hotkey.ToString()`, `"None"` for
+/// vk 0/91/92) — modifiers = [`modifiers_display`].
 pub fn hotkey_bind_rows(entries: &[HotkeyBindEntry]) -> Vec<HotkeyBindRow> {
     entries
         .iter()
         .map(|e| HotkeyBindRow {
             file: e.file.as_str().into(),
-            // Reference `MakeItem` renders `ModsString + KeyName` verbatim —
-            // an unbound row (vk 0) shows `"x00"` via the `Substring(1)`
-            // quirk, not a friendly "None". The `max(0)` clamp diverges
-            // from the reference for NEGATIVE vk (`KeyName(-1)` ->
-            // `"0xFFFFFFFB"` -> `"xFFFFFFFB"`), but a negative code is
-            // only reachable through a corrupt `hotkeys.json`.
-            hotkey: key_name(e.vk.max(0)).into(),
+            hotkey: redraw_text(e.vk, e.modifier).into(),
             modifiers: modifiers_display(e.modifier).into(),
         })
         .collect()
@@ -1262,6 +1241,7 @@ pub fn apply_update_fail_to_form(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotkey::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN};
 
     fn chord(vk: i32, mods: HotkeyModifiers) -> HotkeyChord {
         HotkeyChord { vk, mods }
@@ -1620,13 +1600,15 @@ mod tests {
             },
         ]);
         assert_eq!(rows[0].file.as_str(), "/a/b.mcr");
-        assert_eq!(rows[0].hotkey.as_str(), "X");
-        assert_eq!(rows[0].modifiers.as_str(), "Ctrl+Alt");
-        // Reference `KeyName(0)` + `Substring(1)` renders "x00" for an
-        // unbound row, not a friendly name.
-        assert_eq!(rows[1].hotkey.as_str(), "x00");
+        // `HotkeyControl.Redraw`: `modifiers.ToString() + " + " +
+        // key.ToString()` — Keys flags names joined ", ", full enum key
+        // names (no Substring strip).
+        assert_eq!(rows[0].hotkey.as_str(), "Control, Alt + X");
+        assert_eq!(rows[0].modifiers.as_str(), "Control, Alt");
+        // Unbound row -> "None" (Redraw's `_hotkey == 0` arm).
+        assert_eq!(rows[1].hotkey.as_str(), "None");
         assert_eq!(rows[1].modifiers.as_str(), "None");
-        assert_eq!(modifiers_display(MOD_SHIFT | MOD_WIN), "Shift+Windows");
+        assert_eq!(modifiers_display(MOD_SHIFT | MOD_WIN), "Shift");
     }
 
     // ---------------- Update dialogs --------------------------------------

@@ -75,70 +75,390 @@ pub fn is_empty(vk_code: i32) -> bool {
     vk_code == 0
 }
 
-/// Display name for a VK code — mirrors the xplat reference
-/// `HotkeyBindings.KeyName` (`reference-design/src/MacroRecorder.App/
-/// HotkeyBindings.cs:40-64`), which approximates
-/// `Hotkey.GetStringRepresentation`: `vk <= 0x39` loses its first char
-/// (`Back` -> `"ack"`, `Return` -> `"eturn"`), digits render bare, and
-/// unknown VKs fall back to `"0x{vk:X2}"`.
+/// `System.Windows.Forms.Keys.ToString()` for a VK-sized value — the
+/// exact text `HotkeyControl.Redraw` renders for `_hotkey`
+/// (`src-reference/MacroRecorder/MacroRecorder/HotkeyControl.cs:190-245`,
+/// identical in the MacroLauncher tree). `Keys` is a flags enum, so
+/// values that decompose into named members render comma-joined
+/// (e.g. `7` -> `"LButton, XButton2"`); undefined values render as
+/// decimal (`64` -> `"64"`).
+///
+/// Table verified verbatim against .NET Framework 4.x `Enum.ToString`
+/// via csc.exe under the Wine reference (docs/UI-PARITY.md §16) — the same
+/// output `hotkey_control.slint::keys-name` reproduces for the capture
+/// field. There is deliberately NO `Substring(1)` strip here: that
+/// quirk belongs only to `Hotkey.GetStringRepresentation` (vk 48-57,
+/// IL-verified) used by read-only displays — implemented in
+/// `engine::primitives::keys_representation`. An earlier version of
+/// this function copied the removed xplat `HotkeyBindings.KeyName`
+/// approximation (`vk <= 0x39` drops the first char, `"0x{vk:X2}"`
+/// fallback); the reference shows the real control never strips.
 pub fn key_name(vk_code: i32) -> String {
     let name = match vk_code {
-        0x70..=0x87 => format!("F{}", vk_code - 0x6F),
-        0x30..=0x39 => format!("D{}", (b'0' + (vk_code - 0x30) as u8) as char),
-        0x41..=0x5A => ((b'A' + (vk_code - 0x41) as u8) as char).to_string(),
-        vk::BACK => "Back".to_string(),
-        vk::TAB => "Tab".to_string(),
-        vk::RETURN => "Return".to_string(),
-        vk::ESCAPE => "Escape".to_string(),
-        vk::SPACE => "Space".to_string(),
-        vk::PRIOR => "PageUp".to_string(),
-        vk::NEXT => "PageDown".to_string(),
-        vk::END => "End".to_string(),
-        vk::HOME => "Home".to_string(),
-        vk::LEFT => "Left".to_string(),
-        vk::UP => "Up".to_string(),
-        vk::RIGHT => "Right".to_string(),
-        vk::DOWN => "Down".to_string(),
-        vk::SNAPSHOT => "PrintScreen".to_string(),
-        vk::INSERT => "Insert".to_string(),
-        vk::DELETE => "Delete".to_string(),
-        0x60 => "NumPad0".to_string(),
-        0x61 => "NumPad1".to_string(),
-        0x62 => "NumPad2".to_string(),
-        0x63 => "NumPad3".to_string(),
-        0x64 => "NumPad4".to_string(),
-        0x65 => "NumPad5".to_string(),
-        0x66 => "NumPad6".to_string(),
-        0x67 => "NumPad7".to_string(),
-        0x68 => "NumPad8".to_string(),
-        0x69 => "NumPad9".to_string(),
-        0x6A => "Multiply".to_string(),
-        0x6B => "Add".to_string(),
-        0x6C => "Separator".to_string(),
-        0x6D => "Subtract".to_string(),
-        0x6E => "Decimal".to_string(),
-        0x6F => "Divide".to_string(),
-        0xBA => "Oem1".to_string(),
-        0xBB => "OemPlus".to_string(),
-        0xBC => "OemComma".to_string(),
-        0xBD => "OemMinus".to_string(),
-        0xBE => "OemPeriod".to_string(),
-        0xBF => "Oem2".to_string(),
-        0xC0 => "Oem3".to_string(),
-        0xDB => "Oem4".to_string(),
-        0xDC => "Oem5".to_string(),
-        0xDD => "Oem6".to_string(),
-        0xDE => "Oem7".to_string(),
-        0xDF => "Oem8".to_string(),
-        0xE2 => "Oem102".to_string(),
-        _ => format!("0x{vk_code:02X}"),
+        0 => "None",
+        1 => "LButton",
+        2 => "RButton",
+        3 => "Cancel",
+        4 => "MButton",
+        5 => "XButton1",
+        6 => "XButton2",
+        7 => "LButton, XButton2",
+        8 => "Back",
+        9 => "Tab",
+        10 => "LineFeed",
+        11 => "LButton, LineFeed",
+        12 => "Clear",
+        13 => "Return",
+        14 => "RButton, Clear",
+        15 => "RButton, Return",
+        16 => "ShiftKey",
+        17 => "ControlKey",
+        18 => "Menu",
+        19 => "Pause",
+        20 => "Capital",
+        21 => "KanaMode",
+        22 => "RButton, Capital",
+        23 => "JunjaMode",
+        24 => "FinalMode",
+        25 => "HanjaMode",
+        26 => "RButton, FinalMode",
+        27 => "Escape",
+        28 => "IMEConvert",
+        29 => "IMENonconvert",
+        30 => "IMEAceept",
+        31 => "IMEModeChange",
+        32 => "Space",
+        33 => "PageUp",
+        34 => "Next",
+        35 => "End",
+        36 => "Home",
+        37 => "Left",
+        38 => "Up",
+        39 => "Right",
+        40 => "Down",
+        41 => "Select",
+        42 => "Print",
+        43 => "Execute",
+        44 => "PrintScreen",
+        45 => "Insert",
+        46 => "Delete",
+        47 => "Help",
+        48 => "D0",
+        49 => "D1",
+        50 => "D2",
+        51 => "D3",
+        52 => "D4",
+        53 => "D5",
+        54 => "D6",
+        55 => "D7",
+        56 => "D8",
+        57 => "D9",
+        58 => "RButton, D8",
+        59 => "RButton, D9",
+        60 => "MButton, D8",
+        61 => "MButton, D9",
+        62 => "XButton2, D8",
+        63 => "XButton2, D9",
+        64 => "64",
+        65 => "A",
+        66 => "B",
+        67 => "C",
+        68 => "D",
+        69 => "E",
+        70 => "F",
+        71 => "G",
+        72 => "H",
+        73 => "I",
+        74 => "J",
+        75 => "K",
+        76 => "L",
+        77 => "M",
+        78 => "N",
+        79 => "O",
+        80 => "P",
+        81 => "Q",
+        82 => "R",
+        83 => "S",
+        84 => "T",
+        85 => "U",
+        86 => "V",
+        87 => "W",
+        88 => "X",
+        89 => "Y",
+        90 => "Z",
+        91 => "LWin",
+        92 => "RWin",
+        93 => "Apps",
+        94 => "RButton, RWin",
+        95 => "Sleep",
+        96 => "NumPad0",
+        97 => "NumPad1",
+        98 => "NumPad2",
+        99 => "NumPad3",
+        100 => "NumPad4",
+        101 => "NumPad5",
+        102 => "NumPad6",
+        103 => "NumPad7",
+        104 => "NumPad8",
+        105 => "NumPad9",
+        106 => "Multiply",
+        107 => "Add",
+        108 => "Separator",
+        109 => "Subtract",
+        110 => "Decimal",
+        111 => "Divide",
+        112 => "F1",
+        113 => "F2",
+        114 => "F3",
+        115 => "F4",
+        116 => "F5",
+        117 => "F6",
+        118 => "F7",
+        119 => "F8",
+        120 => "F9",
+        121 => "F10",
+        122 => "F11",
+        123 => "F12",
+        124 => "F13",
+        125 => "F14",
+        126 => "F15",
+        127 => "F16",
+        128 => "F17",
+        129 => "F18",
+        130 => "F19",
+        131 => "F20",
+        132 => "F21",
+        133 => "F22",
+        134 => "F23",
+        135 => "F24",
+        136 => "Back, F17",
+        137 => "Back, F18",
+        138 => "Back, F19",
+        139 => "Back, F20",
+        140 => "Back, F21",
+        141 => "Back, F22",
+        142 => "Back, F23",
+        143 => "Back, F24",
+        144 => "NumLock",
+        145 => "Scroll",
+        146 => "RButton, NumLock",
+        147 => "RButton, Scroll",
+        148 => "MButton, NumLock",
+        149 => "MButton, Scroll",
+        150 => "XButton2, NumLock",
+        151 => "XButton2, Scroll",
+        152 => "Back, NumLock",
+        153 => "Back, Scroll",
+        154 => "LineFeed, NumLock",
+        155 => "LineFeed, Scroll",
+        156 => "Clear, NumLock",
+        157 => "Clear, Scroll",
+        158 => "RButton, Clear, NumLock",
+        159 => "RButton, Clear, Scroll",
+        160 => "LShiftKey",
+        161 => "RShiftKey",
+        162 => "LControlKey",
+        163 => "RControlKey",
+        164 => "LMenu",
+        165 => "RMenu",
+        166 => "BrowserBack",
+        167 => "BrowserForward",
+        168 => "BrowserRefresh",
+        169 => "BrowserStop",
+        170 => "BrowserSearch",
+        171 => "BrowserFavorites",
+        172 => "BrowserHome",
+        173 => "VolumeMute",
+        174 => "VolumeDown",
+        175 => "VolumeUp",
+        176 => "MediaNextTrack",
+        177 => "MediaPreviousTrack",
+        178 => "MediaStop",
+        179 => "MediaPlayPause",
+        180 => "LaunchMail",
+        181 => "SelectMedia",
+        182 => "LaunchApplication1",
+        183 => "LaunchApplication2",
+        184 => "Back, MediaNextTrack",
+        185 => "Back, MediaPreviousTrack",
+        186 => "Oem1",
+        187 => "Oemplus",
+        188 => "Oemcomma",
+        189 => "OemMinus",
+        190 => "OemPeriod",
+        191 => "OemQuestion",
+        192 => "Oemtilde",
+        193 => "LButton, Oemtilde",
+        194 => "RButton, Oemtilde",
+        195 => "Cancel, Oemtilde",
+        196 => "MButton, Oemtilde",
+        197 => "XButton1, Oemtilde",
+        198 => "XButton2, Oemtilde",
+        199 => "LButton, XButton2, Oemtilde",
+        200 => "Back, Oemtilde",
+        201 => "Tab, Oemtilde",
+        202 => "LineFeed, Oemtilde",
+        203 => "LButton, LineFeed, Oemtilde",
+        204 => "Clear, Oemtilde",
+        205 => "Return, Oemtilde",
+        206 => "RButton, Clear, Oemtilde",
+        207 => "RButton, Return, Oemtilde",
+        208 => "ShiftKey, Oemtilde",
+        209 => "ControlKey, Oemtilde",
+        210 => "Menu, Oemtilde",
+        211 => "Pause, Oemtilde",
+        212 => "Capital, Oemtilde",
+        213 => "KanaMode, Oemtilde",
+        214 => "RButton, Capital, Oemtilde",
+        215 => "JunjaMode, Oemtilde",
+        216 => "FinalMode, Oemtilde",
+        217 => "HanjaMode, Oemtilde",
+        218 => "RButton, FinalMode, Oemtilde",
+        219 => "OemOpenBrackets",
+        220 => "Oem5",
+        221 => "Oem6",
+        222 => "Oem7",
+        223 => "Oem8",
+        224 => "Space, Oemtilde",
+        225 => "PageUp, Oemtilde",
+        226 => "OemBackslash",
+        227 => "LButton, OemBackslash",
+        228 => "Home, Oemtilde",
+        229 => "ProcessKey",
+        230 => "MButton, OemBackslash",
+        231 => "Packet",
+        232 => "Down, Oemtilde",
+        233 => "Select, Oemtilde",
+        234 => "Back, OemBackslash",
+        235 => "Tab, OemBackslash",
+        236 => "PrintScreen, Oemtilde",
+        237 => "Back, ProcessKey",
+        238 => "Clear, OemBackslash",
+        239 => "Back, Packet",
+        240 => "D0, Oemtilde",
+        241 => "D1, Oemtilde",
+        242 => "ShiftKey, OemBackslash",
+        243 => "ControlKey, OemBackslash",
+        244 => "D4, Oemtilde",
+        245 => "ShiftKey, ProcessKey",
+        246 => "Attn",
+        247 => "Crsel",
+        248 => "Exsel",
+        249 => "EraseEof",
+        250 => "Play",
+        251 => "Zoom",
+        252 => "NoName",
+        253 => "Pa1",
+        254 => "OemClear",
+        255 => "LButton, OemClear",
+        _ => return keys_flags_fallback(vk_code),
     };
-    // `vk <= 0x39 && name.Length > 1` -> `name[1..]` (Substring(1) quirk).
-    if vk_code <= 0x39 && name.chars().count() > 1 {
-        name.chars().skip(1).collect()
-    } else {
-        name
+    name.to_string()
+}
+
+/// `Enum.ToString` fallback for `Keys` values outside the probed
+/// 0..=255 VK range. The only `Keys` members above 255 are the modifier
+/// flags Shift=0x10000, Control=0x20000, Alt=0x40000; they decompose
+/// greedily and emit in ascending-value order ("LButton, Shift"), with
+/// any unrepresentable remainder appended as decimal — unreachable for
+/// real VK captures (all <= 0xFE) but kept for corrupt/foreign values.
+fn keys_flags_fallback(vk_code: i32) -> String {
+    if vk_code < 0 {
+        return vk_code.to_string();
     }
+    let mut rem = vk_code;
+    let mut high: Vec<&'static str> = Vec::new();
+    for (flag, name) in [
+        (0x10000, "Shift"),
+        (0x20000, "Control"),
+        (0x40000, "Alt"),
+    ] {
+        if rem & flag == flag {
+            high.push(name);
+            rem &= !flag;
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if rem != 0 {
+        // The low part sorts before every modifier flag; a value in
+        // 1..=255 recurses into the literal table (possibly yielding an
+        // already-composite name), anything else is decimal like
+        // `Enum.ToString`'s numeric fallback.
+        parts.push(if (1..=255).contains(&rem) {
+            key_name(rem)
+        } else {
+            rem.to_string()
+        });
+    }
+    parts.extend(high.iter().map(|s| (*s).to_string()));
+    parts.join(", ")
+}
+
+/// Engine `HotkeyModifiers` flags (Alt=1 Ctrl=2 Shift=4 Win=8) -> the
+/// `System.Windows.Forms.Keys` value `HotkeyControl` keeps in
+/// `_modifiers`: Keys.Shift=0x10000, Keys.Control=0x20000,
+/// Keys.Alt=0x40000 (HotkeyControl.cs `HotkeyModifiersNative` setter).
+/// Win has no `Keys.Modifiers` bit — the setter drops it — so MOD_WIN
+/// contributes nothing here.
+pub fn modifiers_to_keys(modifier: i32) -> i32 {
+    let mut v = 0;
+    if modifier & MOD_SHIFT != 0 {
+        v |= 0x10000;
+    }
+    if modifier & MOD_CTRL != 0 {
+        v |= 0x20000;
+    }
+    if modifier & MOD_ALT != 0 {
+        v |= 0x40000;
+    }
+    v
+}
+
+/// `_modifiers.ToString()` — .NET [Flags] `Enum.ToString` joins member
+/// names with `", "` in ascending-value order, yielding
+/// `"Shift, Control, Alt"` for the full set; `(Keys)0` renders `"None"`.
+pub fn modifiers_display(modifier: i32) -> String {
+    let v = modifiers_to_keys(modifier);
+    if v == 0 {
+        return "None".to_string();
+    }
+    let mut parts = Vec::new();
+    if v & 0x10000 != 0 {
+        parts.push("Shift");
+    }
+    if v & 0x20000 != 0 {
+        parts.push("Control");
+    }
+    if v & 0x40000 != 0 {
+        parts.push("Alt");
+    }
+    parts.join(", ")
+}
+
+/// `HotkeyControl.Redraw` display text for a programmatically loaded
+/// chord — `Redraw(bCalledProgramatically: true)`
+/// (HotkeyControl.cs:190-245, identical in the MacroLauncher tree):
+///   * `_hotkey == 0 || 91 || 92` -> `"None"`
+///   * `_modifiers == 0` -> `_hotkey.ToString()`
+///   * else -> `_modifiers.ToString() + " + " + _hotkey.ToString()`,
+///     after zeroing `_hotkey` 16/17/18 (ShiftKey/ControlKey/Menu),
+///     which makes the key part render `"None"`.
+/// The capture-time `"Invalid key"` / default-modifier arms only run
+/// when `bCalledProgramatically` is false, so they cannot arise for a
+/// stored binding — an unbound row is just `"None"`.
+pub fn redraw_text(vk_code: i32, modifier: i32) -> String {
+    if vk_code == 0 || vk_code == 91 || vk_code == 92 {
+        return "None".to_string();
+    }
+    if modifiers_to_keys(modifier) == 0 {
+        return key_name(vk_code);
+    }
+    let key = if vk_code == 16 || vk_code == 17 || vk_code == 18 {
+        0
+    } else {
+        vk_code
+    };
+    format!("{} + {}", modifiers_display(modifier), key_name(key))
 }
 
 /// `event.text` for special keys carries the key CHAR, not the `Key`
@@ -522,6 +842,80 @@ mod tests {
         assert_eq!(vk_for_text("F10"), 121); // Key-name form still works
         assert_eq!(vk_for_text(""), -1);
         assert_eq!(vk_for_text("ab"), -1); // multi-char -> unmapped
+    }
+
+    // `key_name` is `Keys.ToString()` verbatim (HotkeyControl.Redraw's
+    // `_hotkey` arm) — full enum names, flags composites, decimal
+    // fallback. NO `Substring(1)` strip: that quirk is only in
+    // `Hotkey.GetStringRepresentation` (engine `keys_representation`).
+    #[test]
+    fn key_name_is_keys_tostring() {
+        assert_eq!(key_name(0), "None"); // Keys.None
+        assert_eq!(key_name(0x08), "Back"); // was "ack" under the strip
+        assert_eq!(key_name(0x0D), "Return"); // was "eturn"
+        assert_eq!(key_name(0x21), "PageUp");
+        assert_eq!(key_name(0x22), "Next");
+        assert_eq!(key_name(0x30), "D0"); // digits keep the D prefix here
+        assert_eq!(key_name(0x39), "D9");
+        assert_eq!(key_name(0x41), "A");
+        assert_eq!(key_name(0x70), "F1");
+        assert_eq!(key_name(0x60), "NumPad0");
+        assert_eq!(key_name(0xBA), "Oem1");
+        assert_eq!(key_name(0xBB), "Oemplus");
+        assert_eq!(key_name(0xE2), "OemBackslash");
+        assert_eq!(key_name(0xFE), "OemClear");
+        // Flags-enum composites and decimal fallbacks (Wine-probed).
+        assert_eq!(key_name(7), "LButton, XButton2");
+        assert_eq!(key_name(11), "LButton, LineFeed");
+        assert_eq!(key_name(64), "64");
+        assert_eq!(key_name(255), "LButton, OemClear");
+        assert_eq!(key_name(300), "300");
+        assert_eq!(key_name(-1), "-1");
+        // Above-255: high modifier flags decompose, low part first.
+        assert_eq!(key_name(0x10000), "Shift");
+        assert_eq!(key_name(0x10041), "A, Shift");
+        assert_eq!(key_name(0x60000), "Control, Alt"); // AltGr combo
+        assert_eq!(key_name(0x70000), "Shift, Control, Alt");
+    }
+
+    // `modifiers_display` = `_modifiers.ToString()` on the Keys-space
+    // value: ", "-joined names in ascending order, Win dropped.
+    #[test]
+    fn modifiers_display_is_flags_tostring() {
+        assert_eq!(modifiers_display(0), "None");
+        assert_eq!(modifiers_display(MOD_SHIFT), "Shift");
+        assert_eq!(modifiers_display(MOD_CTRL), "Control");
+        assert_eq!(modifiers_display(MOD_ALT), "Alt");
+        assert_eq!(modifiers_display(MOD_CTRL | MOD_ALT), "Control, Alt");
+        assert_eq!(
+            modifiers_display(MOD_SHIFT | MOD_CTRL | MOD_ALT),
+            "Shift, Control, Alt"
+        );
+        // Win has no Keys.Modifiers bit — dropped like the C# setter.
+        assert_eq!(modifiers_display(MOD_WIN), "None");
+        assert_eq!(modifiers_display(MOD_SHIFT | MOD_WIN), "Shift");
+    }
+
+    // `redraw_text` ports HotkeyControl.Redraw's programmatic path.
+    #[test]
+    fn redraw_text_matches_redraw_arms() {
+        assert_eq!(redraw_text(0, 0), "None");
+        assert_eq!(redraw_text(91, 0), "None"); // LWin
+        assert_eq!(redraw_text(92, MOD_CTRL), "None"); // RWin
+        assert_eq!(redraw_text(0x58, 0), "X");
+        assert_eq!(redraw_text(0x30, 0), "D0");
+        assert_eq!(redraw_text(0x08, 0), "Back");
+        assert_eq!(redraw_text(0x58, MOD_CTRL | MOD_ALT), "Control, Alt + X");
+        assert_eq!(
+            redraw_text(0x58, MOD_SHIFT | MOD_CTRL | MOD_ALT),
+            "Shift, Control, Alt + X"
+        );
+        // Modifier key as _hotkey is zeroed -> key part "None".
+        assert_eq!(redraw_text(16, MOD_SHIFT), "Shift + None");
+        assert_eq!(redraw_text(17, MOD_CTRL), "Control + None");
+        assert_eq!(redraw_text(18, MOD_ALT), "Alt + None");
+        // Win-only modifier collapses to the bare key (no Keys bit).
+        assert_eq!(redraw_text(0x58, MOD_WIN), "X");
     }
 
     // menu_label mirrors KeysConverter.ConvertToString, probed from the
