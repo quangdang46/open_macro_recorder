@@ -601,3 +601,57 @@ pub fn register_all() {
         misc::register_misc_parser();
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::key_code_strict;
+
+    /// `KeyboardCommand.GetCodeByKey` boundary pins (audit w4 §4.8 / T9).
+    /// The C# does `key.IndexOf("KeyCode") > -1` (culture-sensitive
+    /// contains ANYWHERE) then `int.Parse(key.Substring(7))` — an
+    /// ABSOLUTE UTF-16 offset, NOT the match position. These edges are
+    /// load-bearing quirks; the reference (`MacroRecorder` analysis +
+    /// audit/w2-engine-edge-cases.md:85) behaves identically.
+    #[test]
+    fn key_code_strict_prefix_and_whitespace() {
+        // Canonical escape.
+        assert_eq!(key_code_strict("KeyCode5"), Ok(5));
+        assert_eq!(key_code_strict("KeyCode0"), Ok(0));
+        // `int.Parse` allows surrounding whitespace; the port trims the
+        // tail first — same result either way.
+        assert_eq!(key_code_strict("KeyCode 42 "), Ok(42));
+        assert_eq!(key_code_strict("KeyCode\t7"), Ok(7));
+        // `int.Parse` accepts a sign — a negative "key code" parses.
+        assert_eq!(key_code_strict("KeyCode-5"), Ok(-5));
+        // Unknown names fall through to the key-name table (unknown -> 0).
+        assert_eq!(key_code_strict("Bogus"), Ok(0));
+        assert_eq!(key_code_strict("Return"), Ok(13));
+        // Case-SENSITIVE contains: lowercase "keycode" never matches.
+        assert_eq!(key_code_strict("keycode5"), Ok(0));
+        assert_eq!(key_code_strict("KEYCODE5"), Ok(0));
+    }
+
+    #[test]
+    fn key_code_strict_embedded_substring_edges() {
+        // `IndexOf("KeyCode")` hits at ANY position, but `Substring(7)`
+        // is absolute: with a non-empty prefix the tail starts inside
+        // the literal "KeyCode" letters -> `int.Parse` throws -> the
+        // strict parser errors (C# FormatException aborts the read).
+        // "xxKeyCode5": units 0-6 = "xxKeyCo", tail = "de5" -> Err.
+        assert!(key_code_strict("xxKeyCode5").is_err());
+        // Even a 1-char prefix breaks it: "xKeyCode5" -> tail "e5".
+        assert!(key_code_strict("xKeyCode5").is_err());
+        // "KeyCode" must be followed by a parseable int.
+        assert!(key_code_strict("KeyCode").is_err()); // empty tail
+        assert!(key_code_strict("KeyCode5x").is_err()); // trailing junk
+        assert!(key_code_strict("KeyCode99999999999").is_err()); // i32 overflow
+        // Culture-sensitive contains edges (en-US CurrentCulture):
+        // U+00AD soft hyphen is collation-ignorable so `IndexOf` still
+        // hits — but `Substring(7)` counts it as a real unit, leaving
+        // "e5" -> Err (same arithmetic as C#).
+        assert!(key_code_strict("Key\u{AD}Code5").is_err());
+        // U+212A KELVIN SIGN compares equal to 'K' — the contains hits
+        // and Substring(7) lands exactly on the digit.
+        assert_eq!(key_code_strict("\u{212A}eyCode5"), Ok(5));
+    }
+}

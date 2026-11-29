@@ -979,6 +979,66 @@ mod tests {
     }
 
     #[test]
+    fn hotkey_string_full_vk_table_edges() {
+        // Boundary sweep through the Keys table (GetStringRepresentation):
+        // vk 8/18/33 are the classic signed-vs-unsigned-bound canaries —
+        // the IL `bgt.un` keeps their FULL names.
+        for (vk, expected) in [
+            (0, "(none)"),
+            (8, "Back"),
+            (9, "Tab"),
+            (13, "Return"),
+            (18, "Menu"),
+            (30, "IMEAceept"), // real .NET Keys misspelling
+            (33, "PageUp"),
+            (34, "Next"),
+            (44, "PrintScreen"),
+            (48, "0"),
+            (57, "9"),
+            (58, ""),   // no Keys member -> GetName null -> ""
+            (64, ""),   // gap between D9 and A
+            (91, "LWin"),
+            (92, "RWin"),
+            (226, "OemBackslash"),
+            (300, ""),  // out of enum range
+            (-1, ""),   // negative vk
+        ] {
+            assert_eq!(hotkey_string(vk, HotkeyModifiers::NONE), expected, "vk {vk}");
+        }
+        // "(none)" short-circuits on vk == 0 EVEN with modifiers set —
+        // C# `Hotkey.Empty => keyCode == 0` ignores Modifiers.
+        assert_eq!(
+            hotkey_string(0, HotkeyModifiers::SHIFT | HotkeyModifiers::CONTROL),
+            "(none)"
+        );
+    }
+
+    #[test]
+    fn hotkey_string_compositions_and_modifier_order() {
+        // Win+key compositions and the fixed Shift/Ctrl/Alt/Windows order.
+        assert_eq!(hotkey_string(88, HotkeyModifiers::WIN), "Windows+X");
+        assert_eq!(hotkey_string(123, HotkeyModifiers::WIN), "Windows+F12");
+        assert_eq!(hotkey_string(91, HotkeyModifiers::WIN), "Windows+LWin");
+        let all = HotkeyModifiers::SHIFT
+            | HotkeyModifiers::CONTROL
+            | HotkeyModifiers::ALT
+            | HotkeyModifiers::WIN;
+        assert_eq!(
+            hotkey_string(80, all),
+            "Shift+Ctrl+Alt+Windows+P"
+        );
+        assert_eq!(
+            hotkey_string(49, HotkeyModifiers::CONTROL | HotkeyModifiers::SHIFT),
+            "Shift+Ctrl+1"
+        );
+        // Digit strip composes with modifiers.
+        assert_eq!(
+            hotkey_string(57, HotkeyModifiers::ALT),
+            "Alt+9"
+        );
+    }
+
+    #[test]
     fn like_does_not_trim_either_side() {
         // C# `Ext.Like` is a bare `Regex.IsMatch(input, pattern,
         // IgnoreCase)` — neither side is trimmed. Unanchored matching
@@ -1059,6 +1119,34 @@ mod tests {
     }
 
     #[test]
+    fn like_case_fold_kelvin_and_simple_fold_residual() {
+        // DOCUMENTED RESIDUAL (internal notes AC34): `like` lowercases both
+        // sides with Rust `str::to_lowercase` (FULL case folding), while
+        // the C# `RegexOptions.IgnoreCase` applies .NET simple case
+        // folding per UTF-16 unit. Pinned to CURRENT Rust behavior — do
+        // not "fix" without re-verifying against the reference.
+        //
+        // U+212A KELVIN SIGN: both sides agree — Rust folds it to 'k'
+        // and .NET simple-folds 'k'/'K'/U+212A into one class, so all
+        // three spellings match each other.
+        assert!(like("k", "\u{212A}"));
+        assert!(like("K", "\u{212A}"));
+        assert!(like("\u{212A}", "k"));
+        assert!(like("a\u{212A}c", "A?C"));
+        // 'ſ' (U+017F LATIN SMALL LETTER LONG S): Rust `to_lowercase`
+        // leaves it unchanged, so it does NOT equal 's' here. .NET
+        // simple case folding maps U+017F -> 's', so the C# original
+        // likely DOES match — an accepted residual edge (crafted window
+        // titles only; unreachable via normal recording).
+        assert!(!like("ſ", "s"));
+        assert!(!like("s", "ſ"));
+        // 'ß' stays 'ß' under Rust lowercase; .NET's simple fold keeps
+        // it distinct from 'ss' too — agreement, pinned anyway.
+        assert!(!like("ß", "ss"));
+        assert!(like("ß", "ẞ")); // U+1E9E capital sharp-s lowercases to ß
+    }
+
+    #[test]
     fn repeat_iterate_wraps_threshold_like_csharp_int() {
         // Normal counts.
         let mut s = RepeatState::new(0, 3);
@@ -1073,6 +1161,39 @@ mod tests {
             assert!(s.iterate());
         }
         assert_eq!(s.iteration, 1000);
+    }
+
+    /// Audit w4 §4.8 / T8: `RepeatState::iterate` threshold boundary pins
+    /// (command.rs:149-157) — pure math, no loops run. C#
+    /// `RepeatCommand.Iterate` is `mInternalLoopCounter > RepeatCount - 1`
+    /// on unchecked `int`s, so `RepeatCount - 1` wraps at i32::MIN.
+    #[test]
+    fn repeat_iterate_threshold_boundaries() {
+        // count <= 0: threshold <= -1, first increment already exceeds
+        // it -> done immediately (the count-0 "body runs once" quirk
+        // lives in the caller, not here).
+        for count in [0i64, -1, i32::MIN as i64 + 1] {
+            let mut s = RepeatState::new(0, count);
+            assert!(!s.iterate(), "count {count} should finish on first Iterate");
+            assert_eq!(s.iteration, 0, "counter resets when Iterate fails");
+        }
+        // count == 1: threshold 0 -> first Iterate (counter 1) finishes.
+        let mut s = RepeatState::new(0, 1);
+        assert!(!s.iterate());
+        assert_eq!(s.iteration, 0);
+        // count == 2: exactly one `true` before the finish.
+        let mut s = RepeatState::new(0, 2);
+        assert!(s.iterate());
+        assert!(!s.iterate());
+        assert_eq!(s.iteration, 0);
+        // i32::MIN itself wraps `RepeatCount - 1` to i32::MAX — covered
+        // by `repeat_iterate_wraps_threshold_like_csharp_int` above;
+        // `repeat_count` is i64 in Rust but C# `RepeatCount` is `int`
+        // and `int.Parse` rejects out-of-range .mcr values at load, so
+        // values outside i32 can't arrive via the parser; the `as i32`
+        // cast is still total for programmatic construction.
+        let mut s = RepeatState::new(0, i64::from(i32::MAX) + 1);
+        assert!(s.iterate()); // `as i32` -> i32::MIN -> wrapped MAX threshold
     }
 
     #[test]
@@ -1131,6 +1252,59 @@ mod tests {
         assert_eq!(parse_numeric("1,234.5"), Some(1234.5));
     }
 
+    /// `parse_numeric` is an en-US approximation of .NET Framework
+    /// `double.TryParse` (`NumberStyles.Float | AllowThousands`,
+    /// en-US-like invariant culture — internal notes AC34). These edges
+    /// pin the CURRENT approximation so a culture or grammar change
+    /// can't silently alter command parsing.
+    #[test]
+    fn parse_numeric_en_us_approximation_edges() {
+        // ',' is the en-US GROUP separator and is stripped loosely —
+        // "1,5" parses as 15, NOT 1.5 (a de-DE reader would see 1.5).
+        // This is the documented approximation: the original runs under
+        // the machine's current culture, which for the reference was
+        // en-US.
+        assert_eq!(parse_numeric("1,5"), Some(15.0));
+        assert_eq!(parse_numeric("1,000"), Some(1000.0));
+        // '.' is the decimal point — "1.5" is 1.5, never grouped.
+        assert_eq!(parse_numeric("1.5"), Some(1.5));
+        // Mixed separators: '.' BEFORE ',' is invalid under every
+        // culture ("1.234,5" would be 1234.5 in de-DE) — rejected.
+        assert_eq!(parse_numeric("1.234,5"), None);
+        // ',' BEFORE '.' is en-US-valid grouping ("1,234.5" -> 1234.5).
+        assert_eq!(parse_numeric("1,234.5"), Some(1234.5));
+        // Whitespace: .NET TryParse trims leading/trailing whitespace
+        // (NumberStyles.Float includes AllowLeadingWhite/TrailingWhite,
+        // which uses char.IsWhiteSpace — NBSP included); Rust `trim`
+        // agrees on all of these.
+        assert_eq!(parse_numeric("  1.5  "), Some(1.5));
+        assert_eq!(parse_numeric("\t-2.5\n"), Some(-2.5));
+        assert_eq!(parse_numeric("\u{A0}1.5\u{A0}"), Some(1.5));
+        // Sign/exponent forms accepted by Float style.
+        assert_eq!(parse_numeric("+1.5"), Some(1.5));
+        assert_eq!(parse_numeric("-1.5e2"), Some(-150.0));
+        assert_eq!(parse_numeric("1E3"), Some(1000.0));
+        // Rust `f64::from_str` forms .NET rejects: "inf"/"infinity"
+        // short forms are handled above; hex floats and underscores
+        // are not accepted by either.
+        assert_eq!(parse_numeric("0x10"), None);
+        assert_eq!(parse_numeric("1_000"), None);
+        // Bare "." / "," / sign-only are not numbers.
+        assert_eq!(parse_numeric("."), None);
+        assert_eq!(parse_numeric(","), None);
+        assert_eq!(parse_numeric("-"), None);
+        assert_eq!(parse_numeric(""), None);
+        // Overflow -> .NET Framework returns FALSE (not Infinity);
+        // underflow to 0.0 is accepted.
+        assert_eq!(parse_numeric("1e999"), None);
+        assert_eq!(parse_numeric("1e-999"), Some(0.0));
+        // Case-insensitive NaN/Infinity literals (NumberStyles.Float
+        // accepts "NaN"/"Infinity" spellings; the port lowercases).
+        assert!(parse_numeric("nan").unwrap().is_nan());
+        assert!(parse_numeric("NAN").unwrap().is_nan()); // NaN != NaN: no assert_eq
+        assert_eq!(parse_numeric("-INFINITY"), Some(f64::NEG_INFINITY));
+    }
+
     #[test]
     fn vk_tables_roundtrip() {
         assert_eq!(key_name_by_vk(8), "Back");
@@ -1165,6 +1339,54 @@ mod tests {
         let start = Instant::now();
         pause_execution(60_000, 0, Some(&host));
         assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    /// Audit w4 §4.8 / T8: pin the <=50 ms stop-check latency. The C#
+    /// `PauseExecution` sleeps the FULL remaining time in one
+    /// `MsgWaitForMultipleObjects(QS_ALLINPUT)` call — abort latency is
+    /// the rest of the delay — while the port slices into <=50 ms
+    /// chunks checking `is_stopped` twice per slice (documented
+    /// accepted divergence in `pause_execution`'s doc comment and
+    /// playback.rs module docs; the C# `DoEvents` pump has no analogue
+    /// because the playback worker never owned a UI message loop).
+    /// Flip the stop flag mid-sleep and bound the observed latency.
+    #[test]
+    fn pause_execution_stop_latency_bounded_by_slice() {
+        // FlipHost shares one AtomicBool between the sleeper's view and
+        // the flipper thread (MockPlayback owns its flag privately).
+        struct FlipHost {
+            stopped: Arc<AtomicBool>,
+        }
+        impl PlaybackHost for FlipHost {
+            fn is_stopped(&self) -> bool {
+                self.stopped.load(Ordering::SeqCst)
+            }
+            fn pause_playback(&mut self) {}
+            fn resume_playback(&mut self) {}
+            fn stop_playback(&mut self) {}
+            fn pause_play_wait_for_user(&mut self) {}
+            fn resume_play_wait_for_user(&mut self) {}
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag2 = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            flag2.store(true, Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        pause_execution(60_000, 0, Some(&FlipHost { stopped: flag }));
+        let elapsed = start.elapsed();
+        // Worst case is one full 50 ms slice past the flip; allow
+        // generous scheduler slack but stay far under the remaining
+        // ~59.8 s the C# single-sleep would have run.
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "stop observed after {elapsed:?} — slice granularity regressed"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "returned before the flip at ~120 ms — slept through the flag"
+        );
     }
 
     #[test]

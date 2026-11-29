@@ -1331,6 +1331,17 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
 
     loop {
         // while ((_countPlaybacks < N || N == 0) && !IsStopped)
+        // C# `PlaybackForm.ProcessCommandChain` reads the STATIC
+        // `Settings.NumberOfPlaybacks` live at EVERY while-condition
+        // check AND again at the pass-wrap `if` (PlaybackForm.cs:182,
+        // :220) and inside the `lblPlayCount` Invoke (:187-190). The
+        // port snapshots it ONCE per pass here: a mid-pass settings
+        // change is observed at the next pass boundary for the loop
+        // bound, but the wrap decision below (:1494) and the
+        // `IterationChanged` payload reuse THIS pass's snapshot —
+        // see the pinned divergence test
+        // `number_of_playbacks_change_mid_pass_uses_pass_snapshot`
+        // (audit w4 §4.8 AK15d / T8).
         let num_playbacks = this.number_of_playbacks();
         if (count >= i64::from(num_playbacks) && num_playbacks != 0)
             || this.is_stopped.load(Ordering::SeqCst)
@@ -1491,6 +1502,15 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
 
         count += 1;
         this.count_playbacks.store(count, Ordering::SeqCst);
+        // C# re-reads `Settings.NumberOfPlaybacks` live here
+        // (PlaybackForm.cs:220 `_countPlaybacks < Settings.NumberOfPlaybacks
+        // || Settings.NumberOfPlaybacks == 0`); the port reuses the
+        // per-pass `num_playbacks` snapshot taken at the top of this
+        // iteration. Observable divergence when the setting changes
+        // mid-pass: the port can emit `IterationChanged` for a pass
+        // whose commands never re-run because `curr` wasn't reset —
+        // pinned by `number_of_playbacks_change_mid_pass_uses_pass_snapshot`
+        // (audit w4 §4.8 AK15d / T8).
         if count < i64::from(num_playbacks) || num_playbacks == 0 {
             curr = 0;
             this.curr_cmd_number.store(0, Ordering::SeqCst);
@@ -3213,6 +3233,107 @@ mod tests {
             !engine.is_paused(),
             "finish() must clear is_paused like C# StopPlayback's _bPause = false"
         );
+    }
+
+    /// Pin (audit w4 §4.8 AK15d / T8): `NumberOfPlaybacks` is read ONCE
+    /// per pass into `num_playbacks`; the wrap decision reuses that
+    /// snapshot while the C# re-reads `Settings.NumberOfPlaybacks` live
+    /// at PlaybackForm.cs:220. Observable divergence: raising the
+    /// setting 1 -> 2 DURING pass 1 makes the port emit
+    /// `IterationChanged { iteration: 2 }` but NOT re-run the commands
+    /// (`curr` was never reset), where the C# would reset `curr` and
+    /// replay the list. `set_settings` mid-playback is the existing
+    /// seam; the 500 ms delay gives a wide deterministic window.
+    #[test]
+    fn number_of_playbacks_change_mid_pass_uses_pass_snapshot() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(s, vec![delay(500), kb(65)]);
+        let shared = f.engine.shared.clone();
+        std::thread::spawn(move || {
+            // Land inside pass 1 (which takes ~500 ms): after the pass-1
+            // snapshot read but well before the pass-2 read.
+            std::thread::sleep(Duration::from_millis(150));
+            shared.settings_lock().number_of_playbacks = 2;
+        });
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            5000
+        ));
+        // The bumped count IS observed at the next pass boundary: two
+        // IterationChanged events and playback_count == 2 ...
+        let iterations: Vec<usize> = f
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                PlaybackEvent::IterationChanged { iteration, .. } => Some(*iteration),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(iterations, vec![1, 2]);
+        assert_eq!(f.engine.playback_count(), 2);
+        // ...but the pass-2 snapshot kept `curr == cmd_len`, so the
+        // command list did NOT replay — send_key:65 fired exactly once.
+        // The C# live re-read would have reset curr and fired it twice.
+        assert_eq!(
+            f.host.calls("send_key:65:KeyDown"),
+            vec!["send_key:65:KeyDown".to_string()]
+        );
+    }
+
+    /// Pin (audit w4 §4.8 / T8): an abort mid-REPEAT leaves entries on
+    /// `Shared::repeaters`; `start()` clears the stack outright because
+    /// the C# builds a FRESH `MacroCommandsCollection` per play
+    /// (`MainForm.PrepareCollectionForPlayback` -> ctor news an empty
+    /// `RepeatersStack`, MacroCommandsCollection.cs:25) plus
+    /// `StartPlayback` resets every `RepeatCommand` counter
+    /// (MainForm.cs:246-253). Mechanism differs (explicit clear vs
+    /// fresh collection) but the observable result matches: the next
+    /// play starts with an empty repeater stack, so REPEAT .. ENDOREPEAT
+    /// runs the body exactly N times again.
+    #[test]
+    fn restart_after_abort_clears_repeaters_stack() {
+        let mut repeat = RepeatCommand::new();
+        repeat.repeat_count = 3;
+        let f = fixture(
+            settings(),
+            vec![
+                sc(repeat),
+                delay(400),
+                kb(65),
+                sc(EndRepeatCommand),
+                kb(66),
+            ],
+        );
+        f.engine.start();
+        // Abort while inside the REPEAT body — the repeater stack holds
+        // a live entry when stop() lands.
+        std::thread::sleep(Duration::from_millis(250));
+        f.engine.stop();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            5000
+        ));
+        // Restart the SAME engine: start() must clear the stale stack.
+        f.engine.start();
+        // `Finished` fires once per run — wait for the SECOND one so we
+        // don't return in the gap between the abort and the restart.
+        assert!(wait_for(
+            || finished_events(&f.events).len() == 2 && !f.engine.worker_alive(),
+            8000
+        ));
+        // Second run: the body key fired exactly 3 more times (fresh
+        // count) — a stale stack entry would have made the re-push
+        // inherit the live iteration and run fewer/zero times.
+        assert_eq!(
+            f.host.calls("send_key:65:KeyDown").len(),
+            3,
+            "REPEAT body must run exactly 3 times on the restarted play"
+        );
+        assert_eq!(f.host.calls("send_key:66:KeyDown").len(), 1);
     }
 
     // Silence unused-import warnings for Rect if a future test needs it.

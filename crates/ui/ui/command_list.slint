@@ -110,8 +110,8 @@ export component CommandList inherits Rectangle {
     callback activate(int);
     // `ListView.DoubleClick` is a control-level event: it also fires on
     // empty client space and edits `SelectedItems[0]` (no-op when the
-    // selection is empty). Rows call `activate(i)`; empty-ta reports
-    // through this callback instead.
+    // selection is empty). `list-ta` hit-tests rows -> `activate(i)`;
+    // empty client space reports through this callback instead.
     callback activate-selection();
     // Backspace — delete the current selection.
     callback delete-request();
@@ -184,51 +184,21 @@ export component CommandList inherits Rectangle {
     /// `selection-changed` on mouse-down (so mouse-up doesn't also
     /// report `focus-changed` for the same click).
     private property <bool> press-changed-selection: false;
+    /// Model index of the row the current press started on (-1 = the
+    /// press landed in the empty client area below the last row, or no
+    /// press is active). The persistent `list-ta` TouchArea owns the
+    /// whole gesture, so this survives row virtualization — the old
+    /// per-row TouchArea could be spliced mid-drag and kill the gesture.
+    private property <int> press-row: -1;
     // Escape (or pointer cancel) aborted an in-progress drag — the next
     // release is swallowed and further moves must NOT re-arm the drag
     // (WinForms DoDragDrop: Esc cancels, there is no re-drag mid-gesture).
     private property <bool> drag-cancelled: false;
 
-    // Empty-area clicks: the C# `ContextMenuStrip` is assigned to the
-    // whole ListView, so it opens below the last row — but NOT on the
-    // header: SysHeader32 is a separate HWND in Win32 and header clicks
-    // are inert to the ListView, so this TouchArea starts BELOW the
-    // header (y = header-h) and leaves the header with no hit area at
-    // all (right-click/double-click there do nothing). Declared before
-    // `header`/`flick` so row TouchAreas still win; only right-button-
-    // down reports the menu. Mouse coords are empty-ta-local, so the
-    // context-menu request adds header-h back to get list-local y.
-    empty-ta := TouchArea {
-        x: 0px;
-        y: root.header-h;
-        width: root.list-w;
-        height: parent.height - root.header-h;
-        pointer-event(ev) => {
-            if (ev.kind == PointerEventKind.down) {
-                root.pointer-down();
-                if (ev.button == PointerEventButton.left) {
-                    // Clicking empty client area focuses the ListView
-                    // (WinForms gives it focus on any left-button down)
-                    // and — like WM_LBUTTONDOWN outside any item —
-                    // collapses the selection UNLESS Ctrl/Shift is held.
-                    // `selection-changed(-1)` is the empty-area sentinel:
-                    // Rust clears the selection and the focused item.
-                    fs.focus();
-                    if (!ev.modifiers.control && !ev.modifiers.shift) {
-                        root.selection-changed(-1, false, false);
-                    }
-                } else if (ev.button == PointerEventButton.right) {
-                    fs.focus();
-                    root.context-menu-request(empty-ta.mouse-x,
-                                              root.header-h + empty-ta.mouse-y);
-                }
-            }
-        }
-        double-clicked => {
-            fs.focus();
-            root.activate-selection();
-        }
-    }
+    // Pointer input for the whole ListView client area is owned by the
+    // persistent `list-ta` TouchArea declared AFTER `flick` (see below) —
+    // a single hit layer covering rows AND the empty client area, so row
+    // gestures survive ListView virtualization.
 
     // ------------------------- header ----------------------------------
     // x:0px is REQUIRED — Slint auto-centers any element that sets width
@@ -381,191 +351,6 @@ export component CommandList inherits Rectangle {
                 font-size: 11px;
                 overflow: elide;
             }
-
-            row-ta := TouchArea {
-                width: 100%;
-                height: 100%;
-                pointer-event(ev) => {
-                    if (ev.kind == PointerEventKind.down) {
-                        root.pointer-down();
-                    }
-                    if (ev.kind == PointerEventKind.down
-                        && ev.button == PointerEventButton.left) {
-                        // WinForms ListView applies selection on mouse-DOWN,
-                        // before ItemDrag: Ctrl toggles, Shift ranges, a
-                        // plain press on an unselected row collapses to it,
-                        // and a plain press on an already-selected row keeps
-                        // the multi-selection (so drags carry it).
-                        root.press-changed-selection =
-                            ev.modifiers.control || ev.modifiers.shift
-                            || !row.selected;
-                        // WinForms ListView takes focus on ANY
-                        // button-down, not just selection-changing ones.
-                        fs.focus();
-                        if (root.press-changed-selection) {
-                            root.current-index = i;
-                            root.selection-changed(i, ev.modifiers.control,
-                                                   ev.modifiers.shift);
-                        }
-                        // Potential drag start — ItemDrag fires after the
-                        // OS drag threshold; we use 4px like WinForms.
-                        root.press-x = row-ta.mouse-x;
-                        root.press-y = row-ta.mouse-y;
-                        root.drag-started = false;
-                        root.drag-cancelled = false;
-                        root.drop-row = -1;
-                    } else if (ev.kind == PointerEventKind.move
-                               && row-ta.pressed
-                               && ev.button == PointerEventButton.left) {
-                        if (!root.drag-started && !root.drag-cancelled) {
-                            // WinForms drag threshold = SM_CXDRAG/SM_CYDRAG
-                            // (~4px per axis, leave the drag rect in ANY
-                            // direction), not a Euclidean radius.
-                            let dx = row-ta.mouse-x - root.press-x;
-                            let dy = row-ta.mouse-y - root.press-y;
-                            if (dx > 4px || dx < -4px
-                                || dy > 4px || dy < -4px) {
-                                root.drag-started = true;
-                            }
-                        }
-                        if (root.drag-started) {
-                            // Pointer content-y: this row's content offset
-                            // plus the (possibly out-of-bounds) mouse-y —
-                            // the TouchArea keeps pointer capture while
-                            // pressed, so the drag tracks outside the row.
-                            let cy = i * root.row-h + row-ta.mouse-y;
-                            // vy is flick-viewport coords: 0 at the
-                            // flickable's top edge, which sits below the
-                            // header. The native ListView auto-scrolls in
-                            // symmetric edge bands measured from the
-                            // client area, not skewed by header-h.
-                            let vy = cy + flick.content-y;
-                            // DragLeave equivalent: the pointer left the
-                            // ListView (header included) — hide the mark.
-                            // x bound matches the drop check below:
-                            // the scrollbar zone is INSIDE the control
-                            // (root.width = list-w + scroll-w).
-                            if (vy < -root.header-h || vy > root.view-h
-                                || row-ta.mouse-x < 0px
-                                || row-ta.mouse-x > root.width) {
-                                root.drop-row = -1;
-                            } else {
-                                let h = max(
-                                    min(floor(cy / root.row-h),
-                                        root.rows.length - 1), 0);
-                                // C# InsertionMark.NearestIndex returns
-                                // -1 when the nearest item is part of the
-                                // drag — the dragged rows are exactly the
-                                // selection (DoDragDrop(SelectedItems)).
-                                // The mark hides and the drop no-ops via
-                                // reorder_drag's Index == -1 path; like
-                                // C#, AppearsAfterItem keeps its stale
-                                // value so drop-after is NOT updated here.
-                                root.drop-row =
-                                    root.rows.length > 0
-                                    && root.rows[h].selected ? -1 : h;
-                                if (root.drop-row >= 0) {
-                                    // DragOver midpoint rule:
-                                    // AppearsAfterItem when
-                                    // point.Y > itemRect.Top + Height/2.
-                                    root.drop-after =
-                                        cy - h * root.row-h
-                                            > root.row-h / 2;
-                                }
-                                // Edge auto-scroll while dragging.
-                                if (vy < 24px) {
-                                    flick.content-y =
-                                        min(flick.content-y + 8px, 0px);
-                                } else if (vy > root.view-h - 24px) {
-                                    flick.content-y =
-                                        max(flick.content-y - 8px,
-                                            -root.max-scroll);
-                                }
-                            }
-                        }
-                    } else if (ev.kind == PointerEventKind.up
-                               && ev.button == PointerEventButton.left) {
-                        if (root.drag-started) {
-                            // WinForms DragDrop only fires when the drop
-                            // lands on the ListView. The pressed TouchArea
-                            // keeps pointer capture, so `up` arrives even
-                            // over other chrome — check list-local coords.
-                            let cy = i * root.row-h + row-ta.mouse-y;
-                            let ly = root.header-h + cy + flick.content-y;
-                            // The header is a separate HWND in C# —
-                            // DragDrop can't fire above `header-h`.
-                            if (row-ta.mouse-x >= 0px
-                                && row-ta.mouse-x <= root.width
-                                && ly >= root.header-h && ly <= root.height) {
-                                root.drag-drop(root.drop-row, root.drop-after);
-                                // A completed drag-drop is still a click
-                                // on the list — WinForms focuses it.
-                                fs.focus();
-                            }
-                            root.drag-started = false;
-                            root.drop-row = -1;
-                        } else if (root.drag-cancelled) {
-                            // Escape/pointer-cancel aborted the drag —
-                            // swallow this release without a click either.
-                            root.drag-cancelled = false;
-                        } else {
-                            root.current-index = i;
-                            fs.focus();
-                            // `press-changed-selection == false` means a
-                            // PLAIN press (no Ctrl/Shift) on an
-                            // already-selected row. On release without a
-                            // drag the ListView collapses the
-                            // multi-selection to the clicked row
-                            // (comctl32 button-up) — `selection-changed`
-                            // with no modifiers does exactly that and
-                            // also moves FocusedItem/anchor, so
-                            // `focus-changed` alone would leave the stale
-                            // multi-selection behind.
-                            if (!root.press-changed-selection) {
-                                root.selection-changed(i, false, false);
-                            }
-                        }
-                    } else if (ev.kind == PointerEventKind.cancel) {
-                        root.drag-started = false;
-                        root.drop-row = -1;
-                        root.drag-cancelled = true;
-                    }
-                    if (ev.kind == PointerEventKind.down
-                        && ev.button == PointerEventButton.right) {
-                        // WinForms ListView default: right-click on an
-                        // unselected row selects it first (Ctrl toggles
-                        // it into the selection, Shift ranges); an
-                        // already-selected row keeps the multi-selection.
-                        if (!row.selected) {
-                            root.selection-changed(i, ev.modifiers.control,
-                                                   ev.modifiers.shift);
-                        } else {
-                            // Already-selected row: selection unchanged
-                            // but FocusedItem follows the right-click.
-                            root.focus-changed(i);
-                        }
-                        // FocusedItem follows the right-clicked row even
-                        // when it was already selected (selection-changed
-                        // only fires for unselected rows).
-                        root.current-index = i;
-                        // WinForms: right-click focuses the list and the
-                        // ContextMenuStrip opens at the cursor.
-                        fs.focus();
-                        // List-local point: rows live in flick content at
-                        // y = i*row-h, scrolled by flick.content-y (<= 0),
-                        // below the 22px header.
-                        root.context-menu-request(
-                            row-ta.mouse-x,
-                            root.header-h + i * root.row-h
-                                + flick.content-y + row-ta.mouse-y);
-                    }
-                }
-                double-clicked => {
-                    root.current-index = i;
-                    fs.focus();
-                    root.activate(i);
-                }
-            }
         }
 
         // EnsureVisible (WinForms scrolls the MINIMUM amount, unlike the
@@ -611,6 +396,238 @@ export component CommandList inherits Rectangle {
             width: root.list-w;
             height: 2px;
             background: #0078d7;
+        }
+    }
+
+    // ------------------- persistent pointer layer -----------------------
+    // ONE TouchArea owns every pointer gesture in the ListView client
+    // area — rows AND the empty space below the last row (the C#
+    // ContextMenuStrip covers the whole ListView). It MUST live outside
+    // the virtualized `for`: row instances are spliced once they scroll
+    // past the overscan, and a pressed row TouchArea would be destroyed
+    // mid-drag — auto-scroll then killed the gesture before `drag-drop`
+    // (WinForms DoDragDrop has no such limit). All gesture state already
+    // lives on `root`; the row under the pointer is recomputed from
+    // content-space y exactly like `context-menu-at`, so nothing depends
+    // on a row instance surviving. Covers only the client area: starts
+    // BELOW the header (SysHeader32 is a separate HWND — header clicks
+    // are inert) and ends at `list-w`, left of the scrollbar.
+    list-ta := TouchArea {
+        x: 0px;
+        y: root.header-h;
+        width: root.list-w;
+        height: root.view-h;
+
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.pointer-down();
+                if (ev.button == PointerEventButton.left) {
+                    // Content-space y of the pointer; the row index is
+                    // hit-tested like `context-menu-at` — -1 in the
+                    // empty client area below the last row.
+                    let cy = list-ta.mouse-y - flick.content-y;
+                    let i = cy >= 0px && cy < root.content-h
+                        && root.rows.length > 0
+                        ? max(min(floor(cy / root.row-h),
+                                 root.rows.length - 1), 0)
+                        : -1;
+                    if (i >= 0) {
+                        // WinForms ListView applies selection on
+                        // mouse-DOWN, before ItemDrag: Ctrl toggles,
+                        // Shift ranges, a plain press on an unselected
+                        // row collapses to it, and a plain press on an
+                        // already-selected row keeps the multi-selection
+                        // (so drags carry it).
+                        root.press-changed-selection =
+                            ev.modifiers.control || ev.modifiers.shift
+                            || !root.rows[i].selected;
+                        // WinForms ListView takes focus on ANY
+                        // button-down, not just selection-changing ones.
+                        fs.focus();
+                        if (root.press-changed-selection) {
+                            root.current-index = i;
+                            root.selection-changed(i, ev.modifiers.control,
+                                                   ev.modifiers.shift);
+                        }
+                        // Potential drag start — ItemDrag fires after the
+                        // OS drag threshold; we use 4px like WinForms.
+                        root.press-x = list-ta.mouse-x;
+                        root.press-y = list-ta.mouse-y;
+                        root.drag-started = false;
+                        root.drag-cancelled = false;
+                        root.drop-row = -1;
+                        root.press-row = i;
+                    } else {
+                        // Clicking empty client area focuses the ListView
+                        // (WinForms gives it focus on any left-button
+                        // down) and — like WM_LBUTTONDOWN outside any
+                        // item — collapses the selection UNLESS
+                        // Ctrl/Shift is held. `selection-changed(-1)` is
+                        // the empty-area sentinel: Rust clears the
+                        // selection and the focused item.
+                        fs.focus();
+                        if (!ev.modifiers.control && !ev.modifiers.shift) {
+                            root.selection-changed(-1, false, false);
+                        }
+                        root.press-row = -1;
+                    }
+                } else if (ev.button == PointerEventButton.right) {
+                    // WinForms ListView default: right-click on an
+                    // unselected row selects it first (Ctrl toggles it
+                    // into the selection, Shift ranges); an
+                    // already-selected row keeps the multi-selection.
+                    // FocusedItem follows the right-clicked row even when
+                    // it was already selected.
+                    fs.focus();
+                    let cy = list-ta.mouse-y - flick.content-y;
+                    if (cy >= 0px && cy < root.content-h
+                        && root.rows.length > 0) {
+                        let i = max(min(floor(cy / root.row-h),
+                                        root.rows.length - 1), 0);
+                        if (!root.rows[i].selected) {
+                            root.selection-changed(i, ev.modifiers.control,
+                                                   ev.modifiers.shift);
+                        } else {
+                            root.focus-changed(i);
+                        }
+                        root.current-index = i;
+                    }
+                    // List-local point: the client area sits below the
+                    // header; list-ta-local y IS the flick-viewport y.
+                    root.context-menu-request(
+                        list-ta.mouse-x,
+                        root.header-h + list-ta.mouse-y);
+                }
+            } else if (ev.kind == PointerEventKind.move
+                       && list-ta.pressed
+                       && ev.button == PointerEventButton.left
+                       && root.press-row >= 0) {
+                if (!root.drag-started && !root.drag-cancelled) {
+                    // WinForms drag threshold = SM_CXDRAG/SM_CYDRAG
+                    // (~4px per axis, leave the drag rect in ANY
+                    // direction), not a Euclidean radius.
+                    let dx = list-ta.mouse-x - root.press-x;
+                    let dy = list-ta.mouse-y - root.press-y;
+                    if (dx > 4px || dx < -4px
+                        || dy > 4px || dy < -4px) {
+                        root.drag-started = true;
+                    }
+                }
+                if (root.drag-started) {
+                    // Pointer content-y / flick-viewport y — identical
+                    // values to the old row-local math (i*row-h +
+                    // row-mouse-y == pointer content-y; cy + content-y
+                    // == viewport y). list-ta keeps pointer capture for
+                    // the whole gesture, so the drag tracks outside the
+                    // rows and survives row splicing.
+                    let cy = list-ta.mouse-y - flick.content-y;
+                    let vy = list-ta.mouse-y;
+                    // DragLeave equivalent: the pointer left the
+                    // ListView (header included) — hide the mark.
+                    // x bound matches the drop check below: the
+                    // scrollbar zone is INSIDE the control
+                    // (root.width = list-w + scroll-w).
+                    if (vy < -root.header-h || vy > root.view-h
+                        || list-ta.mouse-x < 0px
+                        || list-ta.mouse-x > root.width) {
+                        root.drop-row = -1;
+                    } else {
+                        let h = max(
+                            min(floor(cy / root.row-h),
+                                root.rows.length - 1), 0);
+                        // C# InsertionMark.NearestIndex returns -1 when
+                        // the nearest item is part of the drag — the
+                        // dragged rows are exactly the selection
+                        // (DoDragDrop(SelectedItems)). The mark hides and
+                        // the drop no-ops via reorder_drag's Index == -1
+                        // path; like C#, AppearsAfterItem keeps its stale
+                        // value so drop-after is NOT updated here.
+                        root.drop-row =
+                            root.rows.length > 0
+                            && root.rows[h].selected ? -1 : h;
+                        if (root.drop-row >= 0) {
+                            // DragOver midpoint rule:
+                            // AppearsAfterItem when
+                            // point.Y > itemRect.Top + Height/2.
+                            root.drop-after =
+                                cy - h * root.row-h
+                                    > root.row-h / 2;
+                        }
+                        // Edge auto-scroll while dragging.
+                        if (vy < 24px) {
+                            flick.content-y =
+                                min(flick.content-y + 8px, 0px);
+                        } else if (vy > root.view-h - 24px) {
+                            flick.content-y =
+                                max(flick.content-y - 8px,
+                                    -root.max-scroll);
+                        }
+                    }
+                }
+            } else if (ev.kind == PointerEventKind.up
+                       && ev.button == PointerEventButton.left
+                       && root.press-row >= 0) {
+                if (root.drag-started) {
+                    // WinForms DragDrop only fires when the drop lands on
+                    // the ListView. list-ta keeps pointer capture, so `up`
+                    // arrives even over other chrome — check list-local
+                    // coords. The header is a separate HWND in C# —
+                    // DragDrop can't fire above `header-h`.
+                    let ly = root.header-h + list-ta.mouse-y;
+                    if (list-ta.mouse-x >= 0px
+                        && list-ta.mouse-x <= root.width
+                        && ly >= root.header-h && ly <= root.height) {
+                        root.drag-drop(root.drop-row, root.drop-after);
+                        // A completed drag-drop is still a click on the
+                        // list — WinForms focuses it.
+                        fs.focus();
+                    }
+                    root.drag-started = false;
+                    root.drop-row = -1;
+                } else if (root.drag-cancelled) {
+                    // Escape/pointer-cancel aborted the drag — swallow
+                    // this release without a click either.
+                    root.drag-cancelled = false;
+                } else {
+                    // Release on the ORIGIN row (press-row), not the row
+                    // under the cursor — matches the old captured `i`.
+                    root.current-index = root.press-row;
+                    fs.focus();
+                    // `press-changed-selection == false` means a PLAIN
+                    // press (no Ctrl/Shift) on an already-selected row.
+                    // On release without a drag the ListView collapses
+                    // the multi-selection to the clicked row (comctl32
+                    // button-up) — `selection-changed` with no modifiers
+                    // does exactly that and also moves
+                    // FocusedItem/anchor, so `focus-changed` alone would
+                    // leave the stale multi-selection behind.
+                    if (!root.press-changed-selection) {
+                        root.selection-changed(root.press-row, false, false);
+                    }
+                }
+                root.press-row = -1;
+            } else if (ev.kind == PointerEventKind.cancel) {
+                root.drag-started = false;
+                root.drop-row = -1;
+                root.drag-cancelled = true;
+                root.press-row = -1;
+            }
+        }
+
+        double-clicked => {
+            // Row under the cursor -> activate(i) (ListView.DoubleClick
+            // semantics); empty client area -> activate-selection().
+            let cy = list-ta.mouse-y - flick.content-y;
+            if (cy >= 0px && cy < root.content-h && root.rows.length > 0) {
+                let i = max(min(floor(cy / root.row-h),
+                                root.rows.length - 1), 0);
+                root.current-index = i;
+                fs.focus();
+                root.activate(i);
+            } else {
+                fs.focus();
+                root.activate-selection();
+            }
         }
     }
 

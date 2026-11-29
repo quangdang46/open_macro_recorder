@@ -819,7 +819,7 @@ fn needle_units(needle: &str) -> Vec<char> {
 /// matched char (leading ignorables are not part of the match).
 /// `None` when no match. An effectively-empty needle matches at 0,
 /// like .NET `IndexOf("")`.
-pub(crate) fn culture_index_of(haystack: &str, needle: &str) -> Option<usize> {
+pub fn culture_index_of(haystack: &str, needle: &str) -> Option<usize> {
     let needle = needle_units(needle);
     if needle.is_empty() {
         return Some(0);
@@ -841,14 +841,14 @@ pub(crate) fn culture_index_of(haystack: &str, needle: &str) -> Option<usize> {
 
 /// `String.IndexOf(needle) > -1` — the `IfClipboardCommand` Contains and
 /// `KeyboardCommand.GetCodeByKey` `KeyCode` checks.
-pub(crate) fn culture_contains(haystack: &str, needle: &str) -> bool {
+pub fn culture_contains(haystack: &str, needle: &str) -> bool {
     culture_index_of(haystack, needle).is_some()
 }
 
 /// `String.StartsWith(string)` (CurrentCulture): the first
 /// non-ignorable chars of `haystack` must match `needle` in order
 /// (collation-ignorables on either side skipped; Kelvin == 'K').
-pub(crate) fn culture_starts_with(haystack: &str, needle: &str) -> bool {
+pub fn culture_starts_with(haystack: &str, needle: &str) -> bool {
     let needle = needle_units(needle);
     if needle.is_empty() {
         return true;
@@ -865,7 +865,7 @@ pub(crate) fn culture_starts_with(haystack: &str, needle: &str) -> bool {
 
 /// `String.EndsWith(string)` (CurrentCulture): the last
 /// non-ignorable chars of `haystack` must match `needle` in order.
-pub(crate) fn culture_ends_with(haystack: &str, needle: &str) -> bool {
+pub fn culture_ends_with(haystack: &str, needle: &str) -> bool {
     let needle = needle_units(needle);
     if needle.is_empty() {
         return true;
@@ -1192,5 +1192,149 @@ mod tests {
         );
         // i64-overflow element still propagates OverflowException.
         assert!(MouseEventCodes::from_event_name("Click, 99999999999999999999999").is_err());
+    }
+
+    // ---- keys_enum_name / keys_representation (Hotkey.GetStringRepresentation)
+    // ---- Reference: `Enum.GetName(typeof(Keys), vk)` + `Substring(1)` iff
+    // `(uint)(vk - 48) <= 9` (IL `bgt.un`, verified in all 3 binaries —
+    // analysis/il-verification-w3.md §1 + addendum). Member names below are
+    // the .NET Framework `System.Windows.Forms.Keys` spellings, including
+    // the real `IMEAceept` misspelling and `Oem*` casing.
+
+    #[test]
+    fn keys_enum_name_contiguous_ranges_are_exhaustive() {
+        // Every vk in a contiguous Keys range must return its member name —
+        // catches a dropped/renamed entry in the table.
+        for vk in 48..=57 {
+            assert_eq!(
+                keys_enum_name(vk).unwrap(),
+                format!("D{}", vk - 48),
+                "vk {vk}"
+            );
+        }
+        for vk in 65..=90 {
+            let expected = char::from_u32(vk as u32).unwrap().to_string();
+            assert_eq!(keys_enum_name(vk).unwrap(), expected, "vk {vk}");
+        }
+        for vk in 96..=105 {
+            assert_eq!(
+                keys_enum_name(vk).unwrap(),
+                format!("NumPad{}", vk - 96),
+                "vk {vk}"
+            );
+        }
+        for vk in 112..=135 {
+            assert_eq!(
+                keys_enum_name(vk).unwrap(),
+                format!("F{}", vk - 111),
+                "vk {vk}"
+            );
+        }
+    }
+
+    #[test]
+    fn keys_enum_name_gaps_and_out_of_range_return_none() {
+        // vks with NO `Keys` member -> `Enum.GetName` returns null -> None.
+        // Includes the gaps between every contiguous block plus
+        // negative/out-of-range values.
+        for vk in [
+            -1, -48, 7, 11, 14, 15, 22, 26, 58, 59, 60, 61, 62, 63, 64, 94, 136, 137, 138, 139, 140,
+            141, 142, 143, 146, 147, 148, 159, 185, 194, 195, 200, 210, 218, 224, 225, 227, 228, 230,
+            232, 240, 245, 255, 256, 1000, 65535,
+        ] {
+            assert_eq!(keys_enum_name(vk), None, "vk {vk}");
+        }
+    }
+
+    #[test]
+    fn keys_representation_digit_strip_uses_unsigned_bound() {
+        // The IL is `bgt.un`: Substring(1) fires iff (uint)(vk-48) <= 9,
+        // i.e. vk in 48..=57 (D0..D9 -> "0".."9"). The reference signed
+        // `(int)keyCode - 48 <= 9` is an ILSpy artifact that would strip
+        // EVERY vk <= 57 — this table pins the real bound.
+        for vk in 48..=57 {
+            assert_eq!(
+                keys_representation(vk, HotkeyModifiers::NONE),
+                char::from(b'0' + (vk - 48) as u8).to_string(),
+                "vk {vk}"
+            );
+        }
+        // Boundary keys BELOW 48 keep their FULL enum name — the signed
+        // bug would render "ack"/"enu"/"ageUp"/"ab"/"eturn"/"MEAceept".
+        assert_eq!(keys_representation(8, HotkeyModifiers::NONE), "Back");
+        assert_eq!(keys_representation(9, HotkeyModifiers::NONE), "Tab");
+        assert_eq!(keys_representation(13, HotkeyModifiers::NONE), "Return");
+        assert_eq!(keys_representation(18, HotkeyModifiers::NONE), "Menu");
+        assert_eq!(keys_representation(30, HotkeyModifiers::NONE), "IMEAceept");
+        assert_eq!(keys_representation(32, HotkeyModifiers::NONE), "Space");
+        assert_eq!(keys_representation(33, HotkeyModifiers::NONE), "PageUp");
+        assert_eq!(keys_representation(34, HotkeyModifiers::NONE), "Next");
+        assert_eq!(keys_representation(47, HotkeyModifiers::NONE), "Help");
+        // vk == 0 is Keys.None -> "None" (NO "(none)" shortcut here — that
+        // lives in Hotkey.ToString/hotkey_string only).
+        assert_eq!(keys_representation(0, HotkeyModifiers::NONE), "None");
+        // Above 57: no strip — NumPad0/F1/LWin/OemBackslash render whole.
+        assert_eq!(keys_representation(58, HotkeyModifiers::NONE), "");
+        assert_eq!(keys_representation(64, HotkeyModifiers::NONE), "");
+        assert_eq!(keys_representation(65, HotkeyModifiers::NONE), "A");
+        assert_eq!(keys_representation(91, HotkeyModifiers::NONE), "LWin");
+        assert_eq!(keys_representation(96, HotkeyModifiers::NONE), "NumPad0");
+        assert_eq!(keys_representation(112, HotkeyModifiers::NONE), "F1");
+        assert_eq!(keys_representation(226, HotkeyModifiers::NONE), "OemBackslash");
+        // Negative / unmapped vk: Enum.GetName -> null -> "" (+ mods only).
+        assert_eq!(keys_representation(-1, HotkeyModifiers::NONE), "");
+        assert_eq!(keys_representation(-48, HotkeyModifiers::NONE), "");
+        assert_eq!(keys_representation(0xFFFF, HotkeyModifiers::NONE), "");
+    }
+
+    #[test]
+    fn keys_representation_modifier_prefix_order_is_fixed() {
+        // C# appends Shift+, Ctrl+, Alt+, Windows+ in THAT order regardless
+        // of flag combination order (bits, so order can't vary anyway —
+        // the pin guards a future reorder).
+        let all = HotkeyModifiers::SHIFT
+            | HotkeyModifiers::CONTROL
+            | HotkeyModifiers::ALT
+            | HotkeyModifiers::WIN;
+        assert_eq!(
+            keys_representation(80, all),
+            "Shift+Ctrl+Alt+Windows+P"
+        );
+        assert_eq!(
+            keys_representation(88, HotkeyModifiers::WIN),
+            "Windows+X"
+        );
+        assert_eq!(
+            keys_representation(123, HotkeyModifiers::WIN),
+            "Windows+F12"
+        );
+        assert_eq!(
+            keys_representation(91, HotkeyModifiers::WIN),
+            "Windows+LWin"
+        );
+        assert_eq!(
+            keys_representation(92, HotkeyModifiers::WIN),
+            "Windows+RWin"
+        );
+        assert_eq!(
+            keys_representation(88, HotkeyModifiers::ALT | HotkeyModifiers::CONTROL),
+            "Ctrl+Alt+X"
+        );
+        assert_eq!(
+            keys_representation(49, HotkeyModifiers::CONTROL | HotkeyModifiers::SHIFT),
+            "Shift+Ctrl+1"
+        );
+        // Unmapped vk still emits the modifier prefixes (GetName null -> "").
+        assert_eq!(
+            keys_representation(300, HotkeyModifiers::CONTROL),
+            "Ctrl+"
+        );
+        // Out-of-range modifier bits (the .mcr parser stores the raw int)
+        // still drive HasFlag semantics on the defined flags: 271 =
+        // Shift|Ctrl|Alt|Win|0x100.
+        assert_eq!(
+            keys_representation(81, HotkeyModifiers(271)),
+            "Shift+Ctrl+Alt+Windows+Q"
+        );
     }
 }

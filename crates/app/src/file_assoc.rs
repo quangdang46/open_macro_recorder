@@ -31,7 +31,7 @@ pub const MCR_EXTENSION: &str = ".mcr";
 /// formatted into registry values.
 fn registry_exe_path(exe: &Path) -> String {
     let s = exe.display().to_string();
-    s.strip_prefix("\\?\\").map(str::to_string).unwrap_or(s)
+    s.strip_prefix("\\\\?\\").map(str::to_string).unwrap_or(s)
 }
 
 /// `DefaultIcon` value: `location + ",0"` — the exe path followed by the
@@ -98,6 +98,30 @@ mod tests {
             open_command_value(exe),
             "C:\\Program Files\\OpenRecorder\\openrecorder.exe \"%1\""
         );
+    }
+
+    /// `std::env::current_exe()` on Windows can return a verbatim `\\?\`
+    /// path; C# `Assembly.GetExecutingAssembly().Location` never does, so
+    /// the port strips the prefix before writing registry values
+    /// (internal notes AC17). NOTE: `\\?\UNC\server\share` also starts with
+    /// the prefix and strips to `UNC\server\share` (not the canonical
+    /// `\\server\share`) — acceptable because `current_exe` does not
+    /// produce verbatim UNC paths for normal installs.
+    #[test]
+    fn registry_values_strip_verbatim_prefix() {
+        let exe = Path::new("\\\\?\\C:\\Program Files\\OpenRecorder\\openrecorder.exe");
+        assert_eq!(
+            icon_value(exe),
+            "C:\\Program Files\\OpenRecorder\\openrecorder.exe,0"
+        );
+        assert_eq!(
+            open_command_value(exe),
+            "C:\\Program Files\\OpenRecorder\\openrecorder.exe \"%1\""
+        );
+        // A path that merely CONTAINS `\\?\` is not stripped — only the
+        // leading prefix is.
+        let exe2 = Path::new("C:\\dir\\\\?\\file.exe");
+        assert_eq!(icon_value(exe2), "C:\\dir\\\\?\\file.exe,0");
     }
 
     #[cfg(not(windows))]

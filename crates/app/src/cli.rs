@@ -8,8 +8,10 @@
 //! - C# sees `Environment.GetCommandLineArgs()` where index 0 is the exe;
 //!   [`parse_cli_args`] takes the arguments *after* argv[0], so C#'
 //!   `CmdArgsList[1]` is our `raw[0]`.
-//! - `CmdArgsList[1].EndsWith(".mcr")` is **ordinal and case-sensitive**
-//!   and inspects ONLY the first argument — `FILE.MCR`, `/A`, `/SCHED` do
+//! - `CmdArgsList[1].EndsWith(".mcr")` is **culture-sensitive
+//!   (CurrentCulture) and case-sensitive** — collation-ignorable chars
+//!   are skipped, so `"x.m\u{AD}cr"` matches while `"X.MCR"` does not —
+//!   and inspects ONLY the first argument. `/A`, `/SCHED` do
 //!   NOT match in the original. (The xplat C# port relaxed `.mcr` to
 //!   `OrdinalIgnoreCase`; the Rust port keeps the original's stricter
 //!   semantics — documented divergence from reference-design, compatibility with
@@ -42,8 +44,8 @@ use openrecorder_engine as eng;
 /// Parsed view of the process command line with the C# semantics above.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliArgs {
-    /// `CmdArgsList[1]` when it ends with `".mcr"` (ordinal,
-    /// case-sensitive), with all `"` characters removed — mirrors
+    /// `CmdArgsList[1]` when it ends with `".mcr"` (culture-aware
+    /// `EndsWith`, case-sensitive), with all `"` characters removed — mirrors
     /// `LoadFile(CmdArgsList[1].Replace("\"", ""))`. `None` when the first
     /// argument is absent or does not end in `.mcr`.
     pub file: Option<String>,
@@ -69,7 +71,7 @@ impl CliArgs {
     /// C# applies that strip only at the FIRST-instance `LoadFile` call
     /// site (`MainForm.cs` ctor), while `ShowMe` loads the forwarded
     /// value verbatim. `Some` under exactly the same condition as
-    /// [`CliArgs::file`] (first arg ends with `.mcr`, ordinal).
+    /// [`CliArgs::file`] (first arg ends with `.mcr`, culture-aware).
     pub fn forwarded_file_arg(&self) -> Option<&str> {
         self.file.as_ref()?;
         self.raw.first().map(String::as_str)
@@ -93,12 +95,14 @@ where
 {
     let raw: Vec<String> = args.into_iter().map(|a| a.as_ref().to_string()).collect();
 
-    // C# `CmdArgsList[1].EndsWith(".mcr")` — first arg only, case-sensitive.
+    // C# `CmdArgsList[1].EndsWith(".mcr")` — first arg only,
+    // case-sensitive, culture-aware (CurrentCulture: collation-ignorable
+    // chars are skipped, so `"x.m\u{AD}cr"` matches).
     // `Replace("\"", "")` happens at the LoadFile call site, so the raw arg
     // keeps its quotes for the EndsWith check.
     let file = raw
         .first()
-        .filter(|a| a.ends_with(".mcr"))
+        .filter(|a| eng::primitives::culture_ends_with(a, ".mcr"))
         .map(|a| a.replace('"', ""));
 
     // Headless: `args[0] == "--play"` and a second argument exists
@@ -328,11 +332,28 @@ mod tests {
         let a = parse_cli_args(["/a", "x.mcr"]);
         assert_eq!(a.file, None);
         assert!(a.autoplay_flag);
-        // Uppercase suffix does NOT match (ordinal EndsWith).
+        // Uppercase suffix does NOT match (case-sensitive EndsWith).
         let a = parse_cli_args(["X.MCR"]);
         assert_eq!(a.file, None);
         // Non-.mcr first arg.
         let a = parse_cli_args(["notes.txt"]);
+        assert_eq!(a.file, None);
+    }
+
+    #[test]
+    fn parse_mcr_endswith_is_culture_aware() {
+        // `EndsWith(".mcr")` is culture-sensitive: the soft hyphen
+        // (U+00AD, a collation-ignorable) inside the suffix is skipped,
+        // so `"x.m\u{AD}cr"` still ends with `".mcr"`. An ordinal
+        // `ends_with` would reject it.
+        let a = parse_cli_args(["x.m\u{AD}cr"]);
+        assert_eq!(a.file.as_deref(), Some("x.m\u{AD}cr"));
+        // Ignorables at the boundary are not part of the match either:
+        // `"x.mcr\u{AD}"` ends with `.mcr` under the culture rules.
+        let a = parse_cli_args(["x.mcr\u{AD}"]);
+        assert_eq!(a.file.as_deref(), Some("x.mcr\u{AD}"));
+        // Still case-sensitive: `"x.McR"` does not match.
+        let a = parse_cli_args(["x.McR"]);
         assert_eq!(a.file, None);
     }
 

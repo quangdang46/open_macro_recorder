@@ -2645,4 +2645,89 @@ mod tests {
         assert_eq!(if_test_result_text(true), "True");
         assert_eq!(if_test_result_text(false), "False");
     }
+
+    // -- T4 (audit w4 §4.4 / w3-edit-flow-e2e F1): out-of-range stored
+    // numerics ---------------------------------------------------------
+    //
+    // Same C# `NumericUpDown.Value`-throws-on-out-of-range divergence as
+    // dialogs_edit1 — see the comment block at the end of that file's
+    // tests. These tests pin the CURRENT behavior; replicating the C#
+    // open-failure is an open fix decision (audit w4 T4).
+
+    #[test]
+    fn move_wnd_out_of_range_rect_loads_raw_and_apply_clamps() {
+        // C# EditMoveWndForm is the EXCEPTION to the throw-on-load
+        // pattern: LoadTextboxesFromRect wraps the four `.Value` writes
+        // in try/catch, so an out-of-range stored rect does NOT fail
+        // the dialog — the first bad write aborts the rest and the
+        // remaining fields keep their designer defaults. Rust load
+        // shows the RAW stored values (no clamp guard) and OK's
+        // updown_i32 clamps each field independently — yet another
+        // write-back shape. Pinned as current behavior.
+        //
+        // left=-100 fails FIRST (numX is written first) -> C# catch
+        // leaves ALL four fields at their defaults (0).
+        let cmd = shared(MoveWindowCommand {
+            window_caption: "w".into(),
+            treat_as_regex: false,
+            state: 0, // stored normal -> dialog normal radio
+            rect: Rect::new(-100, 20_000, 50, 20_100),
+        });
+        let d = MoveWndDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.x_text, "-100"); // raw — NO load clamp
+        assert_eq!(d.y_text, "20000");
+        assert_eq!(d.width_text, "150");
+        assert_eq!(d.height_text, "100");
+        d.commit(&cmd).unwrap();
+        // OK clamps each field: x -100->0, y 20000->10000.
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::MoveWindow(ref f)
+                if f.rect == Rect::new(0, 10_000, 150, 10_100)
+        ));
+
+        // Only width out of range: C# writes numX/numY then aborts on
+        // numWidth -> numHeight keeps its default; Rust still shows all
+        // four raw and clamps each on OK.
+        let cmd2 = shared(MoveWindowCommand {
+            window_caption: "w".into(),
+            treat_as_regex: false,
+            state: 0,
+            rect: Rect::new(10, 20, 20_010, 120), // width = 20000
+        });
+        let d2 = MoveWndDraft::load(&*lock_command(&cmd2).unwrap()).unwrap();
+        assert_eq!(d2.x_text, "10");
+        assert_eq!(d2.y_text, "20");
+        assert_eq!(d2.width_text, "20000");
+        assert_eq!(d2.height_text, "100");
+        d2.commit(&cmd2).unwrap();
+        assert!(matches!(
+            fields(&cmd2),
+            EditDialogFields::MoveWindow(ref f)
+                if f.rect == Rect::new(10, 20, 10_010, 120)
+        ));
+    }
+
+    #[test]
+    fn incr_clip_out_of_range_value_loads_raw_and_ok_clamps() {
+        // C# EditIncrClipForm_Load: nValue.Value = Value
+        // (designer -100000..=100000) throws on the stored values ->
+        // dialog fails to open. NOTE: unlike the other drafts,
+        // IncrClipDraft::load has NO clamp guard — the raw out-of-range
+        // text is displayed; only OK's updown_i32 clamps (the !=0
+        // check still passes) and writes the clamped value back.
+        for (stored, shown, saved) in [
+            (200_000, "200000", 100_000),
+            (-250_000, "-250000", -100_000),
+        ] {
+            let cmd = shared(IncrementClipboardCommand { value: stored });
+            let d = IncrClipDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            assert_eq!(d.value_text, shown);
+            d.commit(&cmd).unwrap();
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::IncrementClipboard(ref f) if f.value == saved
+            ));
+        }
+    }
 }

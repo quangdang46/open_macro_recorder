@@ -35,7 +35,7 @@ use std::io;
 use std::path::Path;
 
 use crate::command::SharedCommand;
-use crate::primitives::HotkeyModifiers;
+use crate::primitives::{culture_starts_with, HotkeyModifiers};
 use crate::settings::Settings;
 
 /// Serialize commands to `.mcr` text: `to_line()` + `'\n'` per command,
@@ -194,15 +194,17 @@ impl CompiledExeSettings {
 /// `Substring == "1"` string compare (only the exact byte `1` is true —
 /// `hideplaybox=01`, `hideplaybox= 1`, `hideplaybox=2` are all false),
 /// and the `*mod` values cast to [`HotkeyModifiers`]. Missing keys keep
-/// [`CompiledExeSettings::default`]. Returns `None` unless the trimmed line
-/// starts with `"abortkey="` (the runner's `StartsWith` gate).
+/// [`CompiledExeSettings::default`]. Returns `None` unless the raw line
+/// starts with `"abortkey="` under the runner's culture-aware
+/// `StartsWith` gate (collation-ignorables skipped, e.g.
+/// `"abortk\u{AD}ey="` still matches).
 pub fn parse_compiled_exe_trailer(line: &str) -> Option<CompiledExeSettings> {
     // NO trim — extp_etl `Program.cs` passes the raw `Split("\n")` line
     // (a trailing `\r` survives) to `ReadSettings`, whose
     // `Substring == "1"` bool compares see it: `blockinput=1\r` is
     // FALSE in the original. Only the numeric keys tolerate whitespace
     // (`int.Parse`/`TryParse` allow it).
-    if !line.starts_with("abortkey=") {
+    if !culture_starts_with(line, "abortkey=") {
         return None;
     }
     let mut s = CompiledExeSettings::default();
@@ -242,12 +244,12 @@ pub fn parse_compiled_exe_trailer(line: &str) -> Option<CompiledExeSettings> {
 }
 
 /// The raw trailer line of a compiled-EXE payload — the last `'\n'`-split
-/// line starting with `"abortkey="` — or `None` (same gate as
-/// [`extract_compiled_exe_trailer`]).
+/// line starting with `"abortkey="` (same culture-aware `StartsWith`
+/// gate as [`parse_compiled_exe_trailer`]) — or `None`.
 pub fn compiled_exe_trailer_line(payload: &str) -> Option<String> {
     payload
         .split('\n')
-        .rfind(|l| l.starts_with("abortkey="))
+        .rfind(|l| culture_starts_with(l, "abortkey="))
         .map(str::to_string)
 }
 
@@ -259,7 +261,7 @@ pub fn compiled_exe_trailer_line(payload: &str) -> Option<String> {
 pub fn apply_compiled_exe_trailer(settings: &mut Settings, line: &str) {
     // Same no-trim rule as `parse_compiled_exe_trailer` — the original's
     // `Substring == "1"` sees the raw line including any `\r`.
-    if !line.starts_with("abortkey=") {
+    if !culture_starts_with(line, "abortkey=") {
         return;
     }
     for part in line.split(';').filter(|p| !p.is_empty()) {
@@ -305,7 +307,7 @@ pub fn extract_compiled_exe_trailer(payload: &str) -> (String, Option<CompiledEx
     let mut last_trailer = None;
     let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
     for (i, line) in lines.iter().enumerate() {
-        if line.starts_with("abortkey=") {
+        if culture_starts_with(line, "abortkey=") {
             last_trailer = Some(i);
         } else {
             kept.push(line);
@@ -551,6 +553,33 @@ mod tests {
                                              // Value containing '=' fails int.TryParse like the C#.
         let s = parse_compiled_exe_trailer("abortkey=1=2").unwrap();
         assert_eq!(s.abort_play_key, Settings::default().abort_play_key);
+    }
+
+    #[test]
+    fn trailer_gate_is_culture_aware_starts_with() {
+        // `StartsWith` is culture-sensitive: collation-ignorable chars
+        // (soft hyphen U+00AD) are skipped on both sides, so
+        // `"abortk\u{AD}ey="` still opens the trailer — an ordinal
+        // `starts_with` would reject it. (The corrupted first key then
+        // fails the keyed match like any unknown key; later keys still
+        // parse.)
+        let s = parse_compiled_exe_trailer("abortk\u{AD}ey=9;pausekey=80;hideplaybox=1").unwrap();
+        assert_eq!(s.pause_play_key, 80);
+        assert_eq!(s.abort_play_key, Settings::default().abort_play_key);
+        assert!(s.hide_play_wnd);
+        // The same gate drives the other three call sites.
+        assert_eq!(
+            compiled_exe_trailer_line("DELAY : 5\nabortk\u{AD}ey=1"),
+            Some("abortk\u{AD}ey=1".to_string())
+        );
+        let mut settings = Settings::default();
+        settings.hide_play_wnd = false;
+        apply_compiled_exe_trailer(&mut settings, "abortk\u{AD}ey=1;hideplaybox=1");
+        assert!(settings.hide_play_wnd);
+        let (text, parsed) =
+            extract_compiled_exe_trailer("abortk\u{AD}ey=x;pausekey=80\nENDIF\n");
+        assert_eq!(text, "ENDIF\n");
+        assert_eq!(parsed.unwrap().pause_play_key, 80);
     }
 
     #[test]

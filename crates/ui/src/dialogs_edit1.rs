@@ -49,8 +49,8 @@ use openrecorder_engine::command::{
     SharedCommand, WaitForProcessDialogFields, WaitForUserDialogFields, WaitForWindowDialogFields,
 };
 use openrecorder_engine::primitives::{
-    key_name_by_vk, vk_by_key_name, CoordinatesMode, HotkeyModifiers, KeyboardEventType,
-    MouseEventCodes,
+    culture_contains, key_name_by_vk, vk_by_key_name, CoordinatesMode, HotkeyModifiers,
+    KeyboardEventType, MouseEventCodes,
 };
 use openrecorder_engine::PlatformHost;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -650,7 +650,7 @@ impl KeyboardDraft {
             return None;
         };
         let name = key_name_by_vk(f.key_code);
-        let (key_text, key_index, keycode_text) = if name.contains("KeyCode") {
+        let (key_text, key_index, keycode_text) = if culture_contains(&name, "KeyCode") {
             (
                 KEY_NAMES[KEYCODE_ENTRY_INDEX as usize].to_string(),
                 KEYCODE_ENTRY_INDEX,
@@ -2117,5 +2117,138 @@ mod tests {
         let host = HeadlessHost::new();
         assert!(host.process_names().is_empty());
         assert!(host.window_titles().is_empty());
+    }
+
+    // ----- T4 (audit w4 §4.4 / w3-edit-flow-e2e F1): out-of-range stored
+    // numerics ---------------------------------------------------------
+    //
+    // C# `*Form_Load` assigns stored values to `NumericUpDown.Value`
+    // UNGUARDED: an out-of-range `.mcr` value throws
+    // `ArgumentOutOfRangeException` and the dialog fails to open. The
+    // Rust drafts `clamp()` on load and `parse_clamped` on OK, so the
+    // clamped value is silently written back — a rewrite the C# never
+    // performs. These tests pin the CURRENT clamp behavior; whether to
+    // replicate the C# open-failure is an open fix decision (audit w4
+    // T4), deliberately not decided here.
+
+    #[test]
+    fn mouse_out_of_range_stored_values_clamp_on_load_and_ok() {
+        // C# EditMouseForm_Load: textX/textY.Value = MouseX/MouseY
+        // (designer ±10000), txWheelDelta.Value = WheelDelta (±1000),
+        // numRandomize.Value = RandomizeCoordinatesBy (default 0..=100)
+        // — each `.Value` throws on the stored values below.
+        let mut cmd = MouseCommand {
+            mouse_x: 20_000,
+            mouse_y: -20_000,
+            wheel_delta: 5_000,
+            randomize_coordinates_by: 250,
+            ..Default::default()
+        };
+        let mut draft = MouseDraft::load(&cmd).unwrap();
+        assert_eq!(draft.x_text, "10000");
+        assert_eq!(draft.y_text, "-10000");
+        assert_eq!(draft.wheel_delta_text, "1000");
+        assert_eq!(draft.randomize_text, "100");
+        // WheelDelta only saves when the event text is "Wheel" (C#).
+        draft.event_text = "Wheel".to_string();
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.mouse_x, 10_000);
+        assert_eq!(cmd.mouse_y, -10_000);
+        assert_eq!(cmd.wheel_delta, 1_000);
+        assert_eq!(cmd.randomize_coordinates_by, 100);
+    }
+
+    #[test]
+    fn keyboard_keycode_out_of_range_clamps_on_load_and_ok() {
+        // C# EditKeyboardForm_Load: textKeyCode.Value = KeyCode
+        // (designer 0..=1000) on the "KeyCode*" path — stored 5000 and
+        // -5 both throw in C# (dialog fails to open).
+        for (stored, shown, saved) in [(5_000, "1000", 1_000), (-5, "0", 0)] {
+            let mut cmd = KeyboardCommand {
+                key_code: stored,
+                ..Default::default()
+            };
+            let draft = KeyboardDraft::load(&cmd).unwrap();
+            assert_eq!(draft.key_index, 0, "KeyCode{stored} name path");
+            assert_eq!(draft.keycode_text, shown);
+            draft.apply(&mut cmd).unwrap();
+            assert_eq!(cmd.key_code, saved);
+        }
+    }
+
+    #[test]
+    fn delay_out_of_range_stored_values_clamp_on_load_and_ok() {
+        // C# EditDelayForm_Load: tbMilliseconds.Value =
+        // PauseInMilliseconds (0..=1e9) throws for i32::MAX;
+        // tbRandomizeMS.Value = RandomizeMilliseconds (0..=1e8) throws
+        // when Randomize is checked — dialog fails to open in C#.
+        let mut cmd = DelayCommand {
+            pause_in_milliseconds: i32::MAX,
+            randomize: true,
+            randomize_milliseconds: 200_000_000,
+        };
+        let draft = DelayDraft::load(&cmd).unwrap();
+        assert_eq!(draft.ms_text, "1000000000");
+        assert_eq!(draft.randomize_ms_text, "100000000");
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.pause_in_milliseconds, 1_000_000_000);
+        assert_eq!(cmd.randomize_milliseconds, 100_000_000);
+    }
+
+    #[test]
+    fn delay_over_100_hours_clamps_hh_display_but_keeps_ms() {
+        // 400000000 ms = 111h6m40s: in C# GetHHMMSSStringFromMilliseconds
+        // assigns tbHH.Value = 111 > Maximum 100 -> throws -> the dialog
+        // FAILS TO OPEN. Rust clamps the display to "100"; the ms field
+        // itself is in range so OK round-trips it unchanged — a
+        // display-only divergence, no data rewrite.
+        let mut cmd = DelayCommand {
+            pause_in_milliseconds: 400_000_000,
+            randomize: false,
+            randomize_milliseconds: 0,
+        };
+        let draft = DelayDraft::load(&cmd).unwrap();
+        assert_eq!(draft.ms_text, "400000000");
+        assert_eq!(draft.hh_text, "100");
+        assert_eq!(draft.mm_text, "6");
+        assert_eq!(draft.ss_text, "40");
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.pause_in_milliseconds, 400_000_000);
+    }
+
+    #[test]
+    fn wait_window_out_of_range_timeout_clamps_on_load_and_ok() {
+        // C# EditWaitForWindowForm_Load: ntxPause.Value =
+        // PauseInMilliseconds (designer 0..=1000000) throws above max.
+        let mut cmd = WaitForWindowCommand::new();
+        cmd.window_caption = "x".to_string();
+        cmd.pause_in_milliseconds = 5_000_000;
+        let draft = WaitForWindowDraft::load(&cmd).unwrap();
+        assert_eq!(draft.timeout_text, "1000000");
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.pause_in_milliseconds, 1_000_000);
+    }
+
+    #[test]
+    fn wait_process_out_of_range_timeout_clamps_on_load_and_ok() {
+        // C# EditWaitProcessForm_Load: same ntxPause.Value throw.
+        let mut cmd = WaitForProcessCommand::new();
+        cmd.process_name = "proc".to_string();
+        cmd.pause_in_milliseconds = 5_000_000;
+        let draft = WaitForProcessDraft::load(&cmd).unwrap();
+        assert_eq!(draft.timeout_text, "1000000");
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.pause_in_milliseconds, 1_000_000);
+    }
+
+    #[test]
+    fn wait_user_out_of_range_timeout_clamps_on_load_and_ok() {
+        // C# EditWaitForUserForm_Load: same ntxPause.Value throw.
+        let mut cmd = WaitForUserCommand::new();
+        cmd.pause_in_milliseconds = 5_000_000;
+        let draft = WaitForUserDraft::load(&cmd).unwrap();
+        assert_eq!(draft.timeout_text, "1000000");
+        draft.apply(&mut cmd).unwrap();
+        assert_eq!(cmd.pause_in_milliseconds, 1_000_000);
     }
 }

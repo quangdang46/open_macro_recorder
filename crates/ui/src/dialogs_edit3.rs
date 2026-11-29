@@ -2979,6 +2979,54 @@ mod tests {
     }
 
     #[test]
+    fn updown_value_numericupdown_semantics() {
+        // `updown_value` = NumericUpDown.Value read-back: `decimal.Parse`
+        // (`,` group separators ok, exponent/NaN rejected), `.trunc()`
+        // toward zero like `(int)numX.Value`, then Minimum/Maximum clamp.
+        assert_eq!(updown_value("42", 0, 100), 42);
+        assert_eq!(updown_value("12.9", 0, 100), 12);
+        assert_eq!(updown_value("-12.9", -100, 100), -12);
+        assert_eq!(updown_value("1,234", 0, 10_000), 1234);
+        assert_eq!(updown_value("abc", 0, 100), 0); // unparseable -> 0
+        assert_eq!(updown_value("", 0, 100), 0);
+        assert_eq!(updown_value("1e3", 0, 10_000), 0); // decimal.Parse rejects exponents
+        assert_eq!(updown_value("999", 0, 100), 100);
+        assert_eq!(updown_value("-999", -100, 100), -100);
+    }
+
+    #[test]
+    fn pixel_search_out_of_range_load_verbatim_ok_clamps() {
+        // T4 clamp sweep (audit w4 §4.4 / w3-edit-flow-e2e F1): the C#
+        // `NumericUpDown.Value = <stored>` setter THROWS on out-of-range
+        // `.mcr` rect values and the dialog fails to open; the port keeps
+        // the raw text on load and silently clamps on OK write-back.
+        // Rect file/edge order: Rect::new(left, top, right, bottom).
+        let cmd = FindPixelCommand {
+            color: 0xFF8000,
+            foreground_window_only: false,
+            search_in_rect: true,
+            rectangle_to_search_in: Rect::new(-5, 20_000, 50, 30_000),
+        };
+        let d = PixelSearchDraft::load_find_pixel(&cmd);
+        // Load is verbatim — no clamp until `rect()` runs on OK.
+        assert_eq!(d.left_text, "-5");
+        assert_eq!(d.top_text, "20000");
+        assert_eq!(d.right_text, "50");
+        assert_eq!(d.bottom_text, "30000");
+
+        let mut out = FindPixelCommand {
+            color: 0,
+            foreground_window_only: false,
+            search_in_rect: false,
+            rectangle_to_search_in: Rect::EMPTY,
+        };
+        d.apply_to_find_pixel(&mut out).unwrap();
+        // OK writes the CLAMPED rect back — silent .mcr rewrite of the
+        // stored -5/20000/30000 (designer range 0..=10000 per edge).
+        assert_eq!(out.rectangle_to_search_in, Rect::new(0, 10_000, 50, 10_000));
+    }
+
+    #[test]
     fn pixel_search_rect_capture_writeback() {
         let mut d = PixelSearchDraft::default();
         // C# writes Top/Bottom/Left/Right — Bottom/Right are exclusive.
@@ -3090,6 +3138,123 @@ mod tests {
         assert_eq!(d.rgb_text, "102030");
     }
 
+    #[test]
+    fn if_pixel_color_xy_clamp_pm_10000_on_apply() {
+        // T4 clamp sweep: `tbX`/`tbY` designer range is -10000..=10000.
+        // C# `numericUpDown.Value = <stored>` throws on out-of-range
+        // `.mcr` coords (dialog fails to open); the port stores the raw
+        // text on load and clamps silently on OK (`dialog_fields`).
+        let cmd = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 50_000,
+            y: -50_000,
+            color: 0,
+            not_equals: false,
+        };
+        let d = IfPixelColorDraft::load(&cmd);
+        assert_eq!(d.x_text, "50000"); // verbatim on load
+        assert_eq!(d.y_text, "-50000");
+
+        let mut out = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 0,
+            y: 0,
+            color: 0,
+            not_equals: false,
+        };
+        d.apply_to(&mut out).unwrap();
+        assert_eq!(out.x, 10_000);
+        assert_eq!(out.y, -10_000);
+
+        // Free-text edges through the same read-back.
+        let mut d2 = IfPixelColorDraft {
+            rgb_text: "0000FF".into(),
+            ..Default::default()
+        };
+        d2.x_text = "20000.9".into(); // trunc -> 20000 -> clamp
+        d2.y_text = "abc".into(); // unparseable -> 0
+        let mut out2 = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 0,
+            y: 0,
+            color: 0,
+            not_equals: false,
+        };
+        d2.apply_to(&mut out2).unwrap();
+        assert_eq!((out2.x, out2.y), (10_000, 0));
+    }
+
+    #[test]
+    fn if_pixel_color_draft_r_prefix_divergence_from_engine() {
+        // T9 / audit w4 §4.8: `if_pixel_color_draft_from_line` accepts an
+        // `R` prefix on EITHER coordinate and ORs the flags, but the
+        // engine parser honours `R` on X ONLY — C#
+        // `MacroCommand.cs:449-462` checks `xs.StartsWith("R")` and then
+        // blindly `Substring(1)`s BOTH fields (`command_parsers.rs::
+        // pixel_xy`). Divergent inputs:
+        //
+        //  * `10 : R20` — draft parses (y=20, relative); the ENGINE
+        //    rejects the line outright (`int.Parse("R20")` throws), so
+        //    such a command can never reach the dialog via `.mcr` load.
+        //  * `R10 : 20` — draft shows y=20; the engine's blind
+        //    `ys.Substring(1)` parses y as `"0"` -> y=0. The draft is
+        //    only ever fed `to_line()` output (which writes `R` on BOTH
+        //    coords when relative), so this asymmetry is unreachable in
+        //    the real open path — pinned here so it can't silently
+        //    worsen.
+        let d = if_pixel_color_draft_from_line(
+            "IF PIXEL COLOR EQUALS : 10 : R20 : 255 : 0",
+        )
+        .expect("draft accepts R on Y");
+        assert_eq!(d.x_text, "10");
+        assert_eq!(d.y_text, "20");
+        assert!(d.relative_coords);
+        // Engine side: the same line FAILS to parse as a command.
+        assert!(mcr::parse_command_string_auto(
+            "IF PIXEL COLOR EQUALS : 10 : R20 : 255 : 0"
+        )
+        .is_err());
+
+        let d2 = if_pixel_color_draft_from_line(
+            "IF PIXEL COLOR EQUALS : R10 : 20 : 255 : 0",
+        )
+        .unwrap();
+        assert_eq!((d2.x_text.as_str(), d2.y_text.as_str()), ("10", "20"));
+        assert!(d2.relative_coords);
+        // Engine side: X loses `R`, Y loses its first char blindly ->
+        // y parses "0".
+        let parsed = mcr::parse_command_string_auto(
+            "IF PIXEL COLOR EQUALS : R10 : 20 : 255 : 0",
+        )
+        .unwrap()
+        .expect("engine parses the X-prefixed line");
+        let guard = parsed.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(EditDialogFields::IfPixelColor(f)) = guard.edit_dialog_fields() else {
+            panic!("expected IF PIXEL COLOR EQUALS");
+        };
+        assert!(f.relative_coordinates);
+        assert_eq!((f.x, f.y), (10, 0)); // NOT (10, 20) like the draft shows
+        drop(guard);
+
+        // Canonical both-prefixed form agrees on both sides.
+        let d3 = if_pixel_color_draft_from_line(
+            "IF PIXEL COLOR EQUALS : R10 : R20 : 255 : 0",
+        )
+        .unwrap();
+        assert_eq!((d3.x_text.as_str(), d3.y_text.as_str()), ("10", "20"));
+        assert!(d3.relative_coords);
+        let parsed3 = mcr::parse_command_string_auto(
+            "IF PIXEL COLOR EQUALS : R10 : R20 : 255 : 0",
+        )
+        .unwrap()
+        .unwrap();
+        let guard3 = parsed3.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(EditDialogFields::IfPixelColor(f3)) = guard3.edit_dialog_fields() else {
+            panic!("expected IF PIXEL COLOR EQUALS");
+        };
+        assert_eq!((f3.x, f3.y), (10, 20));
+    }
+
     // -- image drafts ---------------------------------------------------------
 
     fn test_bmp() -> Vec<u8> {
@@ -3118,6 +3283,71 @@ mod tests {
             "10;20;30;40"
         );
         assert_eq!(ImageRegionFields::to_region_field(None), "");
+    }
+
+    #[test]
+    fn image_region_and_similarity_clamp_on_apply() {
+        // T4 clamp sweep: the `L;T;W;H` NumericUpDowns share the
+        // 0..=10000 designer range and `numSimilarity` is 0..=100.
+        // C# throws on out-of-range stored values at Load; the port
+        // keeps verbatim text and clamps on OK (`rect()`/`updown_value`).
+        let region = ImageRegionFields {
+            left_text: "-10".into(),
+            top_text: "5".into(),
+            width_text: "60".into(),
+            height_text: "19995".into(), // > 10000 -> clamp
+            ..Default::default()
+        };
+        // rect() = Rect(left, top, left+w, top+h) with each field clamped.
+        assert_eq!(region.rect(), Rect::new(0, 5, 60, 10_005));
+
+        // FIND IMAGE: stored out-of-range similarity + region round-trip
+        // through load (verbatim text) into the clamped OK write-back.
+        let bytes = test_bmp();
+        let cmd = FindImageCommand {
+            image_bytes: Some(bytes.clone()),
+            foreground_window_only: false,
+            similarity: 150, // > numSimilarity max 100
+            search_region: Some(Rect::new(-10, 5, 50, 20_000)),
+        };
+        let mut d = FindImageDraft::load(&cmd);
+        assert_eq!(d.region_index, 2);
+        assert_eq!(d.similarity_text, "150"); // verbatim on load
+        assert_eq!(d.region.left_text, "-10");
+        assert_eq!(d.region.height_text, "19995"); // 20000 - 5
+        let mut out = FindImageCommand::default();
+        d.apply_to(&mut out).unwrap();
+        assert_eq!(out.similarity, 100);
+        assert_eq!(out.search_region, Some(Rect::new(0, 5, 60, 10_005)));
+
+        // Negative similarity clamps to 0 on the same path.
+        d.similarity_text = "-7".into();
+        let mut out2 = FindImageCommand::default();
+        d.apply_to(&mut out2).unwrap();
+        assert_eq!(out2.similarity, 0);
+
+        // IF IMAGE shares `ImageRegionFields` + `numSimilarity`.
+        let cmd = IfImageCommand {
+            image_bytes: Some(bytes),
+            position_mouse_to_img: false,
+            similarity: -3,
+            not_found: false,
+            search_region: Some(Rect::new(0, 0, 99_999, 5)),
+        };
+        let d = IfImageDraft::load(&cmd);
+        assert_eq!(d.region_index, 1);
+        assert_eq!(d.similarity_text, "-3");
+        assert_eq!(d.region.width_text, "99999");
+        let mut out = IfImageCommand {
+            image_bytes: None,
+            position_mouse_to_img: false,
+            similarity: 0,
+            not_found: false,
+            search_region: None,
+        };
+        d.apply_to(&mut out).unwrap();
+        assert_eq!(out.similarity, 0);
+        assert_eq!(out.search_region, Some(Rect::new(0, 0, 10_000, 5)));
     }
 
     #[test]

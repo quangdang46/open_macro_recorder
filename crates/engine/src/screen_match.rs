@@ -344,12 +344,17 @@ pub fn capture_with_cursor_park(
 /// builds: the foreground-window rect (`Right`/`Bottom` inclusive edges
 /// widened by +1 exactly like the C# `Width = Right - Left + 1`), else
 /// `SearchRegion` or the full primary screen. `None` mirrors the ONLY
-/// C# early `return null`: no foreground window — the original still
-/// runs `GetScreenshotFromRect` (cursor park + 200 ms + capture attempt)
-/// when the region merely falls outside the screen, so callers needing
-/// those side-effects must pair this with [`clamp_image_search_region`]
-/// and capture the unclamped rect on `None`. Right/bottom are exclusive
-/// bounds matching `Rect.Width`/`Height`.
+/// C# early `return null`: no foreground window. Right/bottom are
+/// exclusive bounds matching `Rect.Width`/`Height`.
+///
+/// The original NEVER clamps this rect — `GetScreenshotFromRect` hands
+/// it straight to `Graphics.CopyFromScreen`, which operates in
+/// virtual-screen coordinates (negative origins and secondary monitors
+/// included), and the bitmap search runs over the whole capture.
+/// FIND IMAGE therefore uses this raw rect end-to-end; the
+/// [`clamp_image_search_region`] helper below is retained only for its
+/// unit tests (it models the FIND PIXEL primary-screen clamp, which the
+/// original DOES apply — `FindPixelCommand.FindPixel`).
 pub fn image_search_region_raw(
     foreground_window_only: bool,
     search_region: Option<Rect>,
@@ -375,10 +380,11 @@ pub fn image_search_region_raw(
     }
 }
 
-/// The clamp half of [`image_search_region`]: `[0, screen]` on all four
-/// edges exactly like the reference (`Math.Max(0, …)`/`Math.Min(…,
-/// ScreenWidth/Height)`); `None` when nothing of `region` remains
-/// on-screen.
+/// `[0, screen]` clamp on all four edges — the FIND PIXEL semantics
+/// (`FindPixelCommand.FindPixel`'s `Math.Max(0, …)`/`Math.Min(…,
+/// ScreenWidth/Height)`), NOT the image path: the reference
+/// `FindImageCommand`/`IfImageCommand` never clamp (audit w8-multimonitor
+/// F1). `None` when nothing of `region` remains on-screen.
 pub fn clamp_image_search_region(region: Rect, host: &dyn PlatformHost) -> Option<Rect> {
     let left = region.left.max(0);
     let top = region.top.max(0);
@@ -392,14 +398,12 @@ pub fn clamp_image_search_region(region: Rect, host: &dyn PlatformHost) -> Optio
 
 /// Port of the `FindImageCommand.ProcessCommand` region selection:
 /// foreground-window rect, else `SearchRegion` or the full primary
-/// screen — then CLAMPED to `[0, screen]` for both paths exactly like
-/// the reference. `None` mirrors the C# early `return null`: no foreground
+/// screen — then CLAMPED to `[0, screen]`. This is NOT what FIND IMAGE
+/// does anymore (the reference leaves the image region unclamped — see
+/// [`image_search_region_raw`]); kept for API compatibility and its
+/// unit tests. `None` mirrors a C# early `return null`: no foreground
 /// window, or a region that clamps to empty. Right/bottom are exclusive
 /// bounds matching `Rect.Width`/`Height`.
-///
-/// NOTE: a `None` from an empty clamp does NOT mean the original skipped
-/// the capture — C# hands the UNCLAMPED rect to `GetScreenshotFromRect`
-/// regardless (see [`image_search_region_raw`]).
 pub fn image_search_region(
     foreground_window_only: bool,
     search_region: Option<Rect>,

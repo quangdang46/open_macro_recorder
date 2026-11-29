@@ -170,6 +170,22 @@ fn parse_settings_lenient(text: &str) -> Settings {
     serde_json::from_value(serde_json::Value::Object(clean)).unwrap_or_default()
 }
 
+/// Shared `WindowTop`/`WindowLeft` stored-value normalization for BOTH
+/// persistence paths (JSON via [`normalize_stored_window_origin`], HKCU
+/// via `import_windows_registry_settings` — audit w4 §4.8). `None` = key
+/// absent -> the `-1` "never stored" sentinel that triggers the centred
+/// screen-relative default at apply time; `Some(-1)` = a stored -1,
+/// which is NOT unset — the C# `WindowTop`/`WindowLeft` getters clamp
+/// any stored `<0` to 0 (`Settings.cs:117-149`) — so it normalizes to
+/// 0. Other values pass through verbatim.
+fn stored_window_origin(value: Option<i32>) -> i32 {
+    match value {
+        Some(-1) => 0,
+        Some(v) => v,
+        None => -1,
+    }
+}
+
 /// audit/runtime-settings.md F1: `-1` is the port's "never stored"
 /// sentinel for `WindowTop`/`WindowLeft` (the C# registry `GetValue`
 /// defaults are screen-relative and computed at apply time), but serde's
@@ -191,8 +207,12 @@ fn normalize_stored_window_origin(text: &str, settings: &mut Settings) {
         ("WindowTop", &mut settings.window_top),
         ("WindowLeft", &mut settings.window_left),
     ] {
+        // Only a stored -1 is rewritten; every other value (including
+        // other negatives and absent keys) keeps what the lenient parse
+        // produced — identical to [`stored_window_origin`] on the
+        // registry path.
         if map.get(key).and_then(serde_json::Value::as_i64) == Some(-1) {
-            *slot = 0;
+            *slot = stored_window_origin(Some(-1));
         }
     }
 }
@@ -713,13 +733,10 @@ fn import_windows_registry_settings() -> Option<Settings> {
         // Registry keeps the original "Confimation" typo; JSON does not.
         hide_recording_confirmation: reg_bool(&key, "HideRecordingConfimation", false),
         // Stored -1 clamps to 0 like every other negative (C# getter);
-        // only a MISSING value keeps the -1 unset sentinel (audit F1).
-        window_top: reg_i32_opt(&key, "WindowTop")
-            .map(|v| if v == -1 { 0 } else { v })
-            .unwrap_or(-1),
-        window_left: reg_i32_opt(&key, "WindowLeft")
-            .map(|v| if v == -1 { 0 } else { v })
-            .unwrap_or(-1),
+        // only a MISSING value keeps the -1 unset sentinel (audit F1) —
+        // same rule as the JSON path via [`stored_window_origin`].
+        window_top: stored_window_origin(reg_i32_opt(&key, "WindowTop")),
+        window_left: stored_window_origin(reg_i32_opt(&key, "WindowLeft")),
         window_width: reg_i32_opt(&key, "WindowWidth").unwrap_or(-1),
         window_height: reg_i32_opt(&key, "WindowHeight").unwrap_or(-1),
         ..Settings::default()
@@ -1020,6 +1037,22 @@ mod tests {
         let loaded = load_settings_from(&path);
         assert_eq!(loaded.window_top, 0);
         assert_eq!(loaded.window_left, 0);
+    }
+
+    /// audit w4 §4.8: [`stored_window_origin`] is the SINGLE rule both
+    /// persistence paths use — the JSON path above (via
+    /// `normalize_stored_window_origin`, exercised end-to-end by
+    /// `stored_window_origin_minus_one_clamps_to_zero`) and the HKCU
+    /// `import_windows_registry_settings` path (cfg(windows), verified
+    /// manually against the real registry). Pin the truth table here so
+    /// the Windows-only call site can't silently diverge.
+    #[test]
+    fn stored_window_origin_truth_table_both_paths() {
+        assert_eq!(stored_window_origin(None), -1); // missing -> unset sentinel
+        assert_eq!(stored_window_origin(Some(-1)), 0); // stored -1 -> C# clamp
+        assert_eq!(stored_window_origin(Some(-5)), -5); // other negatives raw
+        assert_eq!(stored_window_origin(Some(0)), 0);
+        assert_eq!(stored_window_origin(Some(640)), 640);
     }
 
     #[test]

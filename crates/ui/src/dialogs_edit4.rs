@@ -80,7 +80,7 @@ use openrecorder_engine::command::{
     RunCSharpDialogFields, SharedCommand, ShutdownDialogFields, UrlDialogFields,
 };
 use openrecorder_engine::commands_if::{IfClipboardCommand, IfCurIterCommand, IfMessageCommand};
-use openrecorder_engine::primitives::ClipboardCompareType;
+use openrecorder_engine::primitives::{culture_contains, ClipboardCompareType};
 use openrecorder_engine::{MacroCommandsCollection, PlatformHost, PlaybackHost};
 use slint::ComponentHandle;
 
@@ -362,8 +362,8 @@ impl CSharpDraft {
             return Err(DialogReject::WrongCommand);
         }
         if self.code.trim().is_empty()
-            || !self.code.contains("Program")
-            || !self.code.contains("Main()")
+            || !culture_contains(&self.code, "Program")
+            || !culture_contains(&self.code, "Main()")
         {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_CSHARP_MESSAGE,
@@ -1331,7 +1331,7 @@ impl UrlDraft {
         if !matches!(cmd.edit_dialog_fields(), Some(EditDialogFields::Url(_))) {
             return Err(DialogReject::WrongCommand);
         }
-        if self.url.trim().is_empty() || !self.url.contains("http") {
+        if self.url.trim().is_empty() || !culture_contains(&self.url, "http") {
             return Err(DialogReject::MessageFocused {
                 text: INVALID_URL_MESSAGE,
                 focus: "url",
@@ -3011,6 +3011,47 @@ mod tests {
     }
 
     #[test]
+    fn if_cur_iter_lower_bound_clamp_and_ok_writeback() {
+        // T4 clamp sweep (audit w4 §4.4 / w3-edit-flow-e2e F1): the C#
+        // `numericUpDown1.Value = IterationNumber` setter THROWS on
+        // stored values outside 1..=100000 and the dialog fails to open;
+        // the port clamps on load and a later OK writes the CLAMPED
+        // value back — a silent .mcr rewrite.
+        for stored in [0_i64, -5] {
+            let cmd = shared(IfCurIterCommand {
+                iteration_number: stored,
+                mod_flag: false,
+            });
+            let d = IfCurIterDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+            assert_eq!(d.iteration, IF_ITER_MIN, "stored {stored} clamps to min");
+            // OK commits the clamped draft verbatim (`apply` does not
+            // re-clamp — the draft IS the already-clamped control value).
+            d.commit(&cmd).unwrap();
+            assert!(matches!(
+                fields(&cmd),
+                EditDialogFields::IfCurIter(ref f) if f.iteration_number == IF_ITER_MIN
+            ));
+        }
+        // Upper bound write-back (the 500_000 -> 100_000 direction is
+        // pinned by `if_cur_iter_load_clamps_and_apply_writes_both`).
+        let cmd = shared(IfCurIterCommand {
+            iteration_number: 500_000,
+            mod_flag: false,
+        });
+        let d = IfCurIterDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.iteration, IF_ITER_MAX);
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::IfCurIter(ref f) if f.iteration_number == IF_ITER_MAX
+        ));
+        assert_eq!(
+            lock_command(&cmd).unwrap().to_line(),
+            "IF ITERATION EQUALS : 100000 : 0"
+        );
+    }
+
+    #[test]
     fn if_cur_iter_eval_condition_semantics() {
         let eq = IfCurIterCommand {
             iteration_number: 3,
@@ -3180,6 +3221,42 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn ras_empty_phonebook_list_pins_w3_m1() {
+        // T10 / audit w4 §4.7 (w3-edit-flow-e2e M1): `open_edit_ras`
+        // fills `lstRASConnections` from its `ras_values` argument —
+        // `dialog_shell` feeds it `ras_phonebook_connections()`, the
+        // `RASHelper.GetRASConnectionsFromFile` port (`ras_pbk` module).
+        // When no `rasphone.pbk` exists at the resolved locations —
+        // the norm on non-Windows hosts — the list is EMPTY: the combo
+        // model is empty, the stored name never matches so
+        // `connection_index` stays -1, and `SaveCommand` still stores
+        // the combo text verbatim (no validation in the C# either).
+        // This pins that empty-list behaviour so the green `ras_pbk_*`
+        // helper tests can't mask a regression in the wiring.
+        assert!(sorted_combo_values(Vec::new()).is_empty());
+        // The preselection scan `open_edit_ras` runs
+        // (`values.iter().position(...) -> None -> -1`) on an empty
+        // list; `RasDraft::load` itself never sees the list.
+        let cmd = shared(RasCommand {
+            connection_name: "VPN".into(),
+        });
+        let d = RasDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.connection_name, "VPN");
+        assert_eq!(d.connection_index, -1);
+        // OK on the empty-list dialog still round-trips the stored name.
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Ras(ref f) if f.connection_name == "VPN"
+        ));
+        // Enumeration degrades to empty for a missing pbk file.
+        assert!(ras_pbk::enum_sections_file(std::path::Path::new(
+            "/nonexistent/definitely/missing/rasphone.pbk"
+        ))
+        .is_empty());
+    }
+
     // -- REPEAT ---------------------------------------------------------------
 
     #[test]
@@ -3285,6 +3362,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn repeat_load_clamps_and_ok_writes_back() {
+        // T4 clamp sweep (audit w4 §4.4 / w3-edit-flow-e2e F1):
+        // `txtRepeatCount` designer range is 0..=100000 and
+        // `txtRandomRepeatNumberUpperLimit` 0..=100 (NumericUpDown
+        // default Maximum). C# `*.Value = <stored>` THROWS on out-of-
+        // range `.mcr` values and the dialog fails to open; the port
+        // clamps on load and a later OK writes the CLAMPED values back —
+        // a silent .mcr rewrite (`apply` itself stores the draft
+        // verbatim; the draft is already the clamped control value).
+
+        // Fixed-count mode: stored 200000 -> 100000.
+        let mut cmd = RepeatCommand::new();
+        cmd.repeat_count = 200_000;
+        let shared_cmd = shared(cmd);
+        let d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+        assert_eq!(d.repeat_mode, 0);
+        assert_eq!(d.repeat_count, REPEAT_COUNT_MAX);
+        d.commit(&shared_cmd).unwrap();
+        assert!(matches!(
+            fields(&shared_cmd),
+            EditDialogFields::Repeat(ref f) if f.repeat_count == REPEAT_COUNT_MAX
+        ));
+        assert_eq!(
+            lock_command(&shared_cmd).unwrap().to_line(),
+            "REPEAT : 100000 : 0 : 0 : Enter the number of iterations: : 0 : 0"
+        );
+
+        // Random mode: stored upper 500 -> 100 (repeat_count stays 0 —
+        // the mode setter zeroes it like the C#).
+        let mut cmd = RepeatCommand::new();
+        cmd.set_random_number_repeats(true);
+        cmd.random_repeats_upper_limit = 500;
+        let shared_cmd = shared(cmd);
+        let d = RepeatDraft::load(&*lock_command(&shared_cmd).unwrap()).unwrap();
+        assert_eq!(d.repeat_mode, 3);
+        assert_eq!(d.random_upper_limit, REPEAT_UPPER_MAX);
+        d.commit(&shared_cmd).unwrap();
+        assert!(matches!(
+            fields(&shared_cmd),
+            EditDialogFields::Repeat(ref f)
+                if f.random_number_repeats && f.random_repeats_upper_limit == REPEAT_UPPER_MAX
+        ));
+    }
+
     // -- SHUTDOWN ---------------------------------------------------------------
 
     #[test]
@@ -3305,6 +3427,33 @@ mod tests {
         assert_eq!(d.shut_index, SHUTDOWN_INDEX_MAX);
         // Index -1 stores ShutType 0 like the C# SelectedIndex arithmetic.
         ShutdownDraft { shut_index: -1 }.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Shutdown(ref f) if f.shut_type == 0
+        ));
+    }
+
+    #[test]
+    fn shutdown_clamped_load_writes_back_on_ok() {
+        // T4 clamp sweep (audit w4 §4.4 / w3-edit-flow-e2e F1): the C#
+        // `cmbShutdownType.SelectedIndex = ShutType - 1` THROWS for a
+        // stored ShutType outside 0..=4 and the dialog fails to open;
+        // the port clamps to -1..=3 on load and a later OK writes
+        // `index + 1` back — a silent .mcr rewrite.
+        // Stored 9 -> index clamps to 3 -> OK stores ShutType 4.
+        let cmd = shared(ShutdownCommand { shut_type: 9 });
+        let d = ShutdownDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.shut_index, SHUTDOWN_INDEX_MAX);
+        d.commit(&cmd).unwrap();
+        assert!(matches!(
+            fields(&cmd),
+            EditDialogFields::Shutdown(ref f) if f.shut_type == 4
+        ));
+        // Stored 0 -> index -1 (empty selection) -> OK stores 0 back.
+        let cmd = shared(ShutdownCommand { shut_type: 0 });
+        let d = ShutdownDraft::load(&*lock_command(&cmd).unwrap()).unwrap();
+        assert_eq!(d.shut_index, -1);
+        d.commit(&cmd).unwrap();
         assert!(matches!(
             fields(&cmd),
             EditDialogFields::Shutdown(ref f) if f.shut_type == 0

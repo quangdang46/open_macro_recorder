@@ -1,16 +1,19 @@
 //! Regression test for the FIND IMAGE empty/off-screen region fix:
 //! C# `FindImageCommand.ProcessCommand` hands the UNCLAMPED region
 //! rectangle to `GetScreenshotFromRect` unconditionally — the cursor-park
-//! check, the possible 200 ms pause and the capture attempt all run even
-//! when the region falls completely outside the screen (the original's
-//! `CopyFromScreen` then yields nothing searchable). Only a missing
-//! foreground window (`ForegroundWindowOnly` with no fg window) skips the
-//! capture entirely.
+//! check, the possible 200 ms pause, the capture attempt AND the bitmap
+//! search all run on the raw rect (the original's `CopyFromScreen`
+//! operates in virtual-screen coordinates, so secondary-monitor regions
+//! are searchable — w8-multimonitor F1 removed the port's primary-screen
+//! clamp). Only a missing foreground window (`ForegroundWindowOnly` with
+//! no fg window) skips the capture entirely.
 //!
 //! Before the fix, `image_search_region` returning `None` for an empty
 //! clamped region early-returned BEFORE `capture_with_cursor_park`, so
 //! FIND IMAGE skipped the park/capture side-effects that IF IMAGE (which
-//! never clamps) already performed.
+//! never clamps) already performed. The mock host's
+//! `capture_screen_rgb24` returns `None`, so `process` still exits via
+//! the `?` on the capture result — the assertions below are unchanged.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -82,7 +85,7 @@ impl PlaybackHost for CaptureLog {
 /// FIND IMAGE with a search region fully outside the 100x100 screen:
 /// the unclamped rect still drives the cursor-park check (cursor inside
 /// it -> park + 200 ms pause + restore) and the capture attempt runs —
-/// only the bitmap search is skipped.
+/// the failed capture (`None`) ends `process` before the bitmap search.
 #[test]
 fn find_image_offscreen_region_still_parks_and_captures() {
     let host = CaptureLog::new(Some((550, 550))); // inside raw (500,500)-(600,600)

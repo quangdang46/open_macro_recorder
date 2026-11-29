@@ -15,8 +15,12 @@
 //   display-text   - what the box shows ("None", "Control, Alt + X", ...)
 //   hotkey-string  - same chord text without the transient override label
 //
-export component HotkeyControl inherits TextInput {
+export component HotkeyControl inherits Rectangle {
 
+    /// `Control.Enabled` — forwarded to the inner edit field (Rectangle
+    /// has no `enabled` of its own); disabling greys the face/border
+    /// exactly like DlgEdit.
+    in property <bool> enabled: true;
     in-out property <int> vk-code: 0;
     in-out property <int> modifier-flags: 0;
 
@@ -29,8 +33,21 @@ export component HotkeyControl inherits TextInput {
     }
     out property <string> hotkey-string: root.display-chord();
 
-    selection-background-color: #3e89f3;
-    selection-foreground-color: #ffffff;
+    /// `Control.HasFocus` — true while the inner TextInput owns the
+    /// keyboard focus (DialogKeyScope's `hotkey-focused` binding).
+    out property <bool> has-focus: ti.has-focus;
+
+    // WinForms TextBox chrome — the same sunken-field approximation
+    // DlgEdit uses for every other EDIT control (edit_dialog_base.slint):
+    // white face, 1px #7a7a7a border, 3px text inset on each side, text
+    // vertically centred. The C# HotkeyControl is a plain `TextBox`
+    // (BorderStyle.Fixed3D default; never ReadOnly — it simply swallows
+    // every keystroke in KeyPress/KeyDown), so it gets the identical
+    // EDIT treatment rather than the bare-TextInput look it had before.
+    background: root.enabled ? #ffffff : #f0f0f0;
+    border-width: 1px;
+    border-color: root.enabled ? #7a7a7a : #a0a0a0;
+    clip: true;
 
     // Internal state -------------------------------------------------------
     // override-label shows a transient capture-time message ("... + Invalid key"
@@ -94,140 +111,167 @@ export component HotkeyControl inherits TextInput {
         root.chord-changed(0, 0);
     }
 
-    // Read-only single-line display; `text` shows display-text.
-    read-only: true;
-    single-line: true;
-    text: display-text;
-
     // ------------------------------------------------------------------
-    // Key handling
+    // Inner edit field — all chord state/callbacks live on `root`; this
+    // TextInput is the WinForms EDIT face (3px inset each side, like
+    // DlgEdit). NOT read-only: C#'s TextBox is an enabled EDIT — the
+    // blinking caret is its focus cue. Every keystroke is swallowed by
+    // `key-pressed` below and `text` is one-way bound to display-text,
+    // so nothing can ever be typed.
     // ------------------------------------------------------------------
 
-    key-pressed(event) => {
-        let vk = root.vk-for-text(event.text);
-        if (vk == 9 && !event.modifiers.control && !event.modifiers.alt) {
-            // Bare Tab / Shift+Tab: let focus traversal happen (WinForms
-            // moves focus too). Ctrl/Alt+Tab fail the original's
-            // `ProcessDialogKey` modifier check and reach KeyDown, so
-            // they are captured as chords like "Control + Tab".
-            return reject;
-        }
-        if (vk == 45
-            && event.modifiers.shift
-            && !event.modifiers.control
-            && !event.modifiers.alt
-            && !event.modifiers.meta) {
-            // ProcessCmdKey swallows Shift+Insert (keyData 65581) before
-            // KeyDown: the chord state is left completely unchanged.
-            return accept;
-        }
-        if (vk == 8 || vk == 46) {
-            // Backspace (VK 8) / Delete (VK 46): reset the chord.
-            // (ProcessCmdKey also resets on bare Delete and Ctrl+Delete;
-            // KeyDown resets on KeyCode 46 regardless of modifiers, so any
-            // Delete here lands on the same reset.)
-            root.vk-code = 0;
-            root.modifier-flags = 0;
-            root.mods-keys-valid = false;
-            root.override-label = "";
-            root.chord-changed(0, 0);
-            return accept;
-        }
-        if (vk < 0) {
-            // Unmapped key (e.g. non-ASCII char, IME): swallow but keep state.
-            return accept;
-        }
+    ti := TextInput {
+        x: 3px;
+        y: 0px;
+        width: parent.width - 6px;
+        height: parent.height;
+        enabled <=> root.enabled;
+        single-line: true;
+        wrap: TextWrap.no-wrap;
+        text: root.display-text;
+        font-size: 11px;
+        color: #000000;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        selection-background-color: #3e89f3;
+        selection-foreground-color: #ffffff;
 
-        // `_modifiers = e.Modifiers` — the Keys HIGH flag bits. Win is
-        // never part of `KeyData & Keys.Modifiers`, so meta is dropped
-        // even on platforms exposing Meta (the C# control has no
-        // Win path at all).
-        root.mods-keys = (event.modifiers.shift ? 65536 : 0)
-            + (event.modifiers.control ? 131072 : 0)
-            + (event.modifiers.alt ? 262144 : 0);
-        root.mods-keys-valid = true;
-        root.vk-code = vk;
+        // ------------------------------------------------------------------
+        // Key handling
+        // ------------------------------------------------------------------
 
-        // Port of HotkeyControl.Redraw() capture-time validation — the
-        // comparisons run against the Keys-space `_modifiers` value.
-        let emods = root.mods-keys;
-        if (vk == 91 || vk == 92) {
-            // LWin/RWin: `_hotkey` keeps 91/92 (the Hotkey property returns
-            // and persists them) while Redraw shows "None".
-        } else {
-            if ((emods == 65536 || emods == 0) && root.need-non-shift(vk)) {
-                if (emods != 0) {
-                    // Shift + a key that needs a non-shift modifier: invalid.
-                    root.vk-code = 0;
-                    root.set-override(
-                        root.mods-keys-name(emods) + " + Invalid key");
-                } else {
-                    // Bare special key: assign default modifiers like the
-                    // original. C# Redraw: keys NOT in needNonAltGrModifier
-                    // (i.e. non-digits) get Keys 393216 = Ctrl+Alt; digits
-                    // get 327680 = Shift+Alt. (Both the recorder and the
-                    // launcher HotkeyControl share this identical code.)
-                    if (root.need-non-altgr(vk)) {
-                        root.mods-keys = 327680;   // Shift+Alt (327680)
+        key-pressed(event) => {
+            let vk = root.vk-for-text(event.text);
+            if (vk == 9 && !event.modifiers.control && !event.modifiers.alt) {
+                // Bare Tab / Shift+Tab: let focus traversal happen (WinForms
+                // moves focus too). Ctrl/Alt+Tab fail the original's
+                // `ProcessDialogKey` modifier check and reach KeyDown, so
+                // they are captured as chords like "Control + Tab".
+                return reject;
+            }
+            if (vk == 45
+                && event.modifiers.shift
+                && !event.modifiers.control
+                && !event.modifiers.alt
+                && !event.modifiers.meta) {
+                // ProcessCmdKey swallows Shift+Insert (keyData 65581) before
+                // KeyDown: the chord state is left completely unchanged.
+                return accept;
+            }
+            if (vk == 8 || vk == 46) {
+                // Backspace (VK 8) / Delete (VK 46): reset the chord.
+                // (ProcessCmdKey also resets on bare Delete and Ctrl+Delete;
+                // KeyDown resets on KeyCode 46 regardless of modifiers, so any
+                // Delete here lands on the same reset.)
+                root.vk-code = 0;
+                root.modifier-flags = 0;
+                root.mods-keys-valid = false;
+                root.override-label = "";
+                root.chord-changed(0, 0);
+                return accept;
+            }
+            if (vk < 0) {
+                // Unmapped key (e.g. non-ASCII char, IME): swallow but keep state.
+                return accept;
+            }
+
+            // `_modifiers = e.Modifiers` — the Keys HIGH flag bits. Win is
+            // never part of `KeyData & Keys.Modifiers`, so meta is dropped
+            // even on platforms exposing Meta (the C# control has no
+            // Win path at all).
+            root.mods-keys = (event.modifiers.shift ? 65536 : 0)
+                + (event.modifiers.control ? 131072 : 0)
+                + (event.modifiers.alt ? 262144 : 0);
+            root.mods-keys-valid = true;
+            root.vk-code = vk;
+
+            // Port of HotkeyControl.Redraw() capture-time validation — the
+            // comparisons run against the Keys-space `_modifiers` value.
+            let emods = root.mods-keys;
+            if (vk == 91 || vk == 92) {
+                // LWin/RWin: `_hotkey` keeps 91/92 (the Hotkey property returns
+                // and persists them) while Redraw shows "None".
+            } else {
+                if ((emods == 65536 || emods == 0) && root.need-non-shift(vk)) {
+                    if (emods != 0) {
+                        // Shift + a key that needs a non-shift modifier: invalid.
+                        root.vk-code = 0;
+                        root.set-override(
+                            root.mods-keys-name(emods) + " + Invalid key");
                     } else {
-                        root.mods-keys = 393216;   // Ctrl+Alt  (393216)
+                        // Bare special key: assign default modifiers like the
+                        // original. C# Redraw: keys NOT in needNonAltGrModifier
+                        // (i.e. non-digits) get Keys 393216 = Ctrl+Alt; digits
+                        // get 327680 = Shift+Alt. (Both the recorder and the
+                        // launcher HotkeyControl share this identical code.)
+                        if (root.need-non-altgr(vk)) {
+                            root.mods-keys = 327680;   // Shift+Alt (327680)
+                        } else {
+                            root.mods-keys = 393216;   // Ctrl+Alt  (393216)
+                        }
                     }
                 }
+                if (root.mods-keys == 393216 && root.need-non-altgr(vk)) {
+                    // AltGr (Ctrl+Alt) + digit is invalid on layouts that use
+                    // AltGr for character input.
+                    root.vk-code = 0;
+                    root.set-override(
+                        root.mods-keys-name(root.mods-keys) + " + Invalid key");
+                }
+                if (root.vk-code == 16 || root.vk-code == 17 || root.vk-code == 18) {
+                    // Pressing a modifier key alone: drop it from the chord but
+                    // keep showing the held modifiers like the original
+                    // (`_hotkey = 0`, then Text = mods + " + " + "None").
+                    root.vk-code = 0;
+                    root.set-override(
+                        root.mods-keys-name(root.mods-keys) + " + None");
+                }
             }
-            if (root.mods-keys == 393216 && root.need-non-altgr(vk)) {
-                // AltGr (Ctrl+Alt) + digit is invalid on layouts that use
-                // AltGr for character input.
-                root.vk-code = 0;
-                root.set-override(
-                    root.mods-keys-name(root.mods-keys) + " + Invalid key");
+
+            // `HotkeyModifiersNative` getter: mask the high Keys flag bits
+            // (Win is never part of `KeyData & Keys.Modifiers`). Committed
+            // after the Redraw validation above may have replaced
+            // `mods-keys` with default modifier combos.
+            root.modifier-flags = root.decode-mods(root.mods-keys);
+            root.chord-changed(root.vk-code, root.modifier-flags);
+            if (vk == 13
+                && !event.modifiers.control && !event.modifiers.alt
+                && !event.modifiers.shift) {
+                // Bare Enter: the chord is stored (C# HotkeyControl_KeyDown
+                // runs before ProcessDialogKey), but the key is left
+                // unhandled so the dialog's AcceptButton logic still fires —
+                // the port's DialogKeyScope rejects Enter in its capture
+                // phase while `hotkey-focused` is set, and this reject lets
+                // the event bubble back up to its `key-pressed`, which calls
+                // ok() with the chord already committed. `meta` is NOT
+                // excluded: Win is not a `Keys` modifier, so Win+Enter still
+                // hits keyData == Enter -> AcceptButton (same reasoning as
+                // the Escape branch). Modified Enter (Ctrl/Alt/Shift) is not
+                // a WinForms dialog key, so it stays swallowed here.
+                return reject;
             }
-            if (root.vk-code == 16 || root.vk-code == 17 || root.vk-code == 18) {
-                // Pressing a modifier key alone: drop it from the chord but
-                // keep showing the held modifiers like the original
-                // (`_hotkey = 0`, then Text = mods + " + " + "None").
-                root.vk-code = 0;
-                root.set-override(
-                    root.mods-keys-name(root.mods-keys) + " + None");
-            }
+            return accept;
         }
 
-        // `HotkeyModifiersNative` getter: mask the high Keys flag bits
-        // (Win is never part of `KeyData & Keys.Modifiers`). Committed
-        // after the Redraw validation above may have replaced
-        // `mods-keys` with default modifier combos.
-        root.modifier-flags = root.decode-mods(root.mods-keys);
-        root.chord-changed(root.vk-code, root.modifier-flags);
-        if (vk == 13
-            && !event.modifiers.control && !event.modifiers.alt
-            && !event.modifiers.shift) {
-            // Bare Enter: the chord is stored (C# HotkeyControl_KeyDown
-            // runs before ProcessDialogKey), but the key is left
-            // unhandled so the dialog's AcceptButton logic still fires —
-            // the port's DialogKeyScope rejects Enter in its capture
-            // phase while `hotkey-focused` is set, and this reject lets
-            // the event bubble back up to its `key-pressed`, which calls
-            // ok() with the chord already committed. `meta` is NOT
-            // excluded: Win is not a `Keys` modifier, so Win+Enter still
-            // hits keyData == Enter -> AcceptButton (same reasoning as
-            // the Escape branch). Modified Enter (Ctrl/Alt/Shift) is not
-            // a WinForms dialog key, so it stays swallowed here.
+        key-released(event) => {
+            // Port of HotkeyControl_KeyUp: once nothing is held and no chord was
+            // captured, go back to "None". `Control.ModifierKeys` only covers
+            // Shift/Control/Alt — Win is not part of the mask.
+            if (root.vk-code == 0
+                && !event.modifiers.control && !event.modifiers.alt
+                && !event.modifiers.shift) {
+                root.modifier-flags = 0;
+                root.mods-keys-valid = false;
+                root.override-label = "";
+            }
             return reject;
         }
-        return accept;
     }
 
-    key-released(event) => {
-        // Port of HotkeyControl_KeyUp: once nothing is held and no chord was
-        // captured, go back to "None". `Control.ModifierKeys` only covers
-        // Shift/Control/Alt — Win is not part of the mask.
-        if (root.vk-code == 0
-            && !event.modifiers.control && !event.modifiers.alt
-            && !event.modifiers.shift) {
-            root.modifier-flags = 0;
-            root.mods-keys-valid = false;
-            root.override-label = "";
-        }
-        return reject;
+    /// Moves keyboard focus to the inner edit field (WinForms
+    /// `Control.Focus()`), like `DlgEdit.focus-input`.
+    public function focus-input() {
+        ti.focus();
     }
 
     // ------------------------------------------------------------------

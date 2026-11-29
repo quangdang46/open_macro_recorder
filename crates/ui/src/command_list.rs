@@ -131,6 +131,8 @@ fn icon_for(command_name: &str) -> slint::Image {
             .borrow_mut()
             .entry(index)
             .or_insert_with(|| {
+                #[cfg(test)]
+                ICON_LOADS.with(|n| n.set(n.get() + 1));
                 slint::Image::load_from_path(&icon_path(&format!("icon{index:02}")))
                     .unwrap_or_default()
             })
@@ -143,6 +145,13 @@ thread_local! {
     /// `imgListCmd` `ImageList` (bounded: 36 slots, 16x16 px each).
     /// `slint::Image` clones share the same decoded buffer.
     static ICON_CACHE: RefCell<HashMap<i32, slint::Image>> = RefCell::new(HashMap::new());
+
+    /// Test-only decode counter: `load_from_path` calls actually served by
+    /// [`icon_for`] (cache misses only). The scale regression guard
+    /// (w3-perf-scale F1 / T6) asserts a refresh over N rows decodes each
+    /// `ImageIndex` at most once — the pre-cache code decoded per row.
+    #[cfg(test)]
+    static ICON_LOADS: std::cell::Cell<usize> = std::cell::Cell::new(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -954,5 +963,94 @@ mod tests {
         assert_eq!(selected_indices(&rows), vec![0, 2]);
         apply_selection(&mut rows, &[]);
         assert!(selected_indices(&rows).is_empty());
+    }
+
+    // ---- T6 / w3-perf-scale F1: command-list scale regression guard ----
+
+    /// `load_from_path` decodes served by `icon_for` on this thread.
+    /// `thread_local!` state is per-test-thread, so each test starts at 0.
+    fn icon_decode_count() -> usize {
+        ICON_LOADS.with(|n| n.get())
+    }
+
+    /// `pairs * 2`-line `.mcr` text alternating DELAY (icon index 28) and
+    /// TYPE TEXT (icon index 12) — generated in-test like the parser
+    /// fixtures; only two distinct icon indices appear.
+    fn large_macro_text(pairs: usize) -> String {
+        let mut text = String::with_capacity(pairs * 40);
+        for i in 0..pairs {
+            text.push_str(&format!("DELAY : {}\n", 5 + (i % 200)));
+            text.push_str(&format!("TYPE TEXT : step {i}\n"));
+        }
+        text
+    }
+
+    #[test]
+    fn large_refresh_decodes_each_icon_index_once() {
+        // Regression guard for the per-row `Image::load_from_path` bug:
+        // `RefreshGrid`-equivalent `rows_from_collection` must behave like
+        // the C# `imgListCmd` ImageList — one decode per ImageIndex, shared
+        // by every row — not one file decode per row per refresh. The
+        // pre-cache code issued ~N `load_from_path` calls for N rows.
+        let commands = openrecorder_engine::mcr::parse_commands(&large_macro_text(1000)).unwrap();
+        assert_eq!(commands.len(), 2000);
+        let coll = openrecorder_engine::collection::playback_collection(commands);
+
+        let before = icon_decode_count();
+        let rows = rows_from_collection(&coll);
+        let first_refresh_loads = icon_decode_count() - before;
+        assert_eq!(rows.len(), 2000);
+        // Exactly the two distinct indices in the fixture (DELAY -> 28,
+        // TYPE TEXT -> 12); per-row decode would be ~2000.
+        assert!(
+            first_refresh_loads <= 2,
+            "first refresh decoded {first_refresh_loads} icons for 2 distinct indices"
+        );
+        assert!(rows[0].icon.path().is_some());
+        assert!(rows[1].icon.path().is_some());
+
+        // The key guard: repeat refreshes are pure cache hits — zero new
+        // `load_from_path` calls regardless of row count.
+        for refresh in 0..2 {
+            let before = icon_decode_count();
+            let rows = rows_from_collection(&coll);
+            assert_eq!(rows.len(), 2000);
+            assert_eq!(
+                icon_decode_count() - before,
+                0,
+                "refresh {refresh} re-decoded icons — ICON_CACHE regression"
+            );
+        }
+        // Still bounded by the 36-slot ImageList index space overall.
+        ICON_CACHE.with(|c| assert!(c.borrow().len() <= 36));
+    }
+
+    #[test]
+    fn large_refresh_row_model_cost_is_bounded() {
+        // Pin the row-model build cost the virtualized ListView repeater
+        // relies on: `rows_from_collection` is O(n) in commands — one
+        // `try_lock` + `describe()` + cached `slint::Image` clone per row.
+        // The bound is deliberately loose (2s for 2000 rows): it only needs
+        // to catch super-linear rebuilds or per-row I/O regressions, not
+        // microbenchmark the host.
+        let commands = openrecorder_engine::mcr::parse_commands(&large_macro_text(1000)).unwrap();
+        let coll = openrecorder_engine::collection::playback_collection(commands);
+
+        // Warm the icon cache + indent book, then time a steady-state
+        // refresh — the path every UI tick takes.
+        let _ = rows_from_collection(&coll);
+        let start = std::time::Instant::now();
+        let rows = rows_from_collection(&coll);
+        let elapsed = start.elapsed();
+        assert_eq!(rows.len(), 2000);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "rows_from_collection took {elapsed:?} for 2000 rows"
+        );
+        // Row fields are fully populated at scale (describe split intact).
+        assert_eq!(rows[0].name, "DELAY");
+        assert_eq!(rows[0].col2, "5");
+        assert_eq!(rows[1].name, "TYPE TEXT");
+        assert_eq!(rows[1].col2, "step 0");
     }
 }

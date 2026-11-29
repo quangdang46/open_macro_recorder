@@ -73,36 +73,47 @@ export component WinFocusRect inherits Rectangle {
         background: transparent;
 
         // 2px dash + 2px gap period, matching DrawFocusRect's dot spacing.
-        // `parent` here is this component's own bounds.
+        // `parent` here is this container's bounds (= the control's bounds
+        // since `dashes` fills the component). All four edges are drawn as
+        // sibling dash elements — an earlier version nested the bottom/right
+        // dashes inside the top/left dashes, where `parent` resolved to the
+        // 1-2px dash itself and the edges never rendered.
+        //
+        // `inset` is the gap from the control edge to the OUTER edge of the
+        // 1px-thick dash line, so a line at `inset: 1px` occupies
+        // [1px, 2px) inside the bounds on every side.
+        //
+        // Top edge.
         for i in Math.max(1, Math.round((parent.width - root.inset * 2) / 4px)) : Rectangle {
             x: root.inset + i * 4px;
             y: root.inset;
             width: 2px;
             height: 1px;
             background: root.line-color;
-            // Matching dash on the bottom edge.
-            Rectangle {
-                x: 0px;
-                y: parent.height - root.inset * 2 - 1px;
-                width: 100%;
-                height: 1px;
-                background: root.line-color;
-            }
         }
+        // Bottom edge (same dash positions as the top edge).
+        for i in Math.max(1, Math.round((parent.width - root.inset * 2) / 4px)) : Rectangle {
+            x: root.inset + i * 4px;
+            y: parent.height - root.inset - 1px;
+            width: 2px;
+            height: 1px;
+            background: root.line-color;
+        }
+        // Left edge.
         for i in Math.max(1, Math.round((parent.height - root.inset * 2) / 4px)) : Rectangle {
             x: root.inset;
             y: root.inset + i * 4px;
             width: 1px;
             height: 2px;
             background: root.line-color;
-            // Matching dash on the right edge.
-            Rectangle {
-                x: parent.width - root.inset * 2 - 1px;
-                y: 0px;
-                width: 1px;
-                height: 100%;
-                background: root.line-color;
-            }
+        }
+        // Right edge (same dash positions as the left edge).
+        for i in Math.max(1, Math.round((parent.height - root.inset * 2) / 4px)) : Rectangle {
+            x: parent.width - root.inset - 1px;
+            y: root.inset + i * 4px;
+            width: 1px;
+            height: 2px;
+            background: root.line-color;
         }
     }
 }

@@ -1598,6 +1598,102 @@ mod tests {
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
     }
 
+    /// CLR_INVALID sentinel pin (internal notes I26/AC30, audit w4 §4.8):
+    /// the reference's `GetPixel` NEVER fails — off-screen/invalid reads
+    /// yield `CLR_INVALID` (`0xFFFFFFFF`), which
+    /// `SwitchColorFormatBGRRGB` swaps unchecked to `0x00FF00FF`, and
+    /// THAT value feeds the EQUALS/NOTEquals comparison. The port feeds
+    /// `get_pixel_color(...).unwrap_or(0x00FF00FF)`: when BOTH the
+    /// `get_pixel_rgb` fast path and the 1x1-capture fallback fail, the
+    /// sentinel is compared exactly like the reference. The Windows backend
+    /// itself now returns `Some(0x00FF00FF)` for `CLR_INVALID`
+    /// (backends/windows/screen.rs:289-313) — cfg(windows), so this
+    /// engine-level pin covers the portable half.
+    #[test]
+    fn if_pixel_color_failed_read_compares_clr_invalid_sentinel() {
+        let commands = if_layout();
+        let labels = HashMap::new();
+        let settings = Settings::default();
+
+        // Host declines BOTH reads (pixel: None, capture: None) ->
+        // `get_pixel_color` is None -> the 0x00FF00FF sentinel is used.
+        // EQUALS 16711935 (0x00FF00FF) therefore MATCHES a failed read,
+        // exactly like the reference's CLR_INVALID swap.
+        let host = MockHost::default();
+        let mut playback = MockPlayback {
+            stopped: AtomicBool::new(false),
+            confirm: false,
+        };
+        let mut c = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 9999,
+            y: 9999,
+            color: 0x00FF00FF,
+            not_equals: false,
+        };
+        let mut repeaters = Vec::new();
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        // NOTEquals on the sentinel is FALSE for a failed read.
+        let mut repeaters = Vec::new();
+        let mut c = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 9999,
+            y: 9999,
+            color: 0x00FF00FF,
+            not_equals: true,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+
+        // DOCUMENTED RESIDUAL (do not "fix"): when `get_pixel_rgb`
+        // declines but the 1x1-capture fallback SUCCEEDS (e.g. a black
+        // pixel), `get_pixel_color` returns Some(0x000000) — the
+        // sentinel is masked. The reference has no such fallback (failed
+        // GetPixel still yields 0x00FF00FF), so EQUALS 0x00FF00FF does
+        // NOT match here. Pinned so the divergence can't silently widen.
+        let host = MockHost {
+            capture: Some(ScreenCaptureRgb24 {
+                width: 1,
+                height: 1,
+                rgb24: vec![0, 0, 0],
+            }),
+            ..Default::default()
+        };
+        let mut repeaters = Vec::new();
+        let mut c = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 0,
+            y: 0,
+            color: 0x00FF00FF,
+            not_equals: false,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+    }
+
     #[test]
     fn if_pixel_found_scans_capture() {
         let commands = if_layout();

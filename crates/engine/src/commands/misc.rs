@@ -14,8 +14,8 @@ use crate::command::{escape_text, CommandContext, CommandKind, MacroCommand, Sha
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
 use crate::screen_match::{
-    capture_with_cursor_park, clamp_image_search_region, decode_to_rgb24, find_pixel,
-    get_bitmap_as_base64, image_search_region_raw, search_bitmap, set_cursor_to_match,
+    capture_with_cursor_park, decode_to_rgb24, find_pixel, get_bitmap_as_base64,
+    image_search_region_raw, search_bitmap, set_cursor_to_match,
 };
 
 /// Window-title escape used by CLOSE/SWITCH/MOVE WINDOW — only `" : "` is
@@ -687,21 +687,20 @@ impl MacroCommand for FindImageCommand {
         // Region per `FindImageCommand.ProcessCommand`: foreground-window
         // rect or explicit region/full screen. The UNCLAMPED rect is what
         // C# hands to `GetScreenshotFromRect` — the cursor-park check, the
-        // possible 200 ms pause and the capture attempt run even when the
-        // screen-clamped region is empty/off-screen; only the bitmap
-        // search is skipped then (the original's `CopyFromScreen` of an
-        // off-screen rect yields nothing searchable). `image_search_region_raw`'s
+        // possible 200 ms pause, the capture AND the bitmap search all run
+        // on the raw rect, including secondary-monitor and negative-origin
+        // regions: `Graphics.CopyFromScreen` operates in virtual-screen
+        // coordinates, so `BitBlt`/`CGWindowListCreateImage` capture them
+        // natively (audit w8-multimonitor F1 — the old primary-screen
+        // clamp made secondary-monitor searches unmatchable and diverged
+        // from the unclamped `IF IMAGE` path). `image_search_region_raw`'s
         // `None` is the real C# early-out (no foreground window).
-        let raw =
+        let region =
             image_search_region_raw(self.foreground_window_only, self.search_region, ctx.host)?;
-        let region = clamp_image_search_region(raw, ctx.host);
         // C# captures via `CaptureWithCursorPark` BEFORE checking the
         // decoded payload — an undecodable image still parks the cursor,
         // waits 200 ms and captures, then no-ops.
-        let cap = capture_with_cursor_park(region.unwrap_or(raw), ctx.host)?;
-        let Some(region) = region else {
-            return None;
-        };
+        let cap = capture_with_cursor_park(region, ctx.host)?;
         let small = decode_to_rgb24(bytes)?;
         if let Some(found) = search_bitmap(&small, &cap, self.similarity, Some(&*ctx.playback)) {
             set_cursor_to_match(found, region, ctx.host);
