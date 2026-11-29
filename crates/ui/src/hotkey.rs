@@ -953,4 +953,294 @@ mod tests {
         // VKs with no Keys member leave a trailing '+' after modifiers.
         assert_eq!(menu_label(0x07, MOD_CTRL), "Ctrl+");
     }
+
+    // ------------------------------------------------------------------
+    // T11 (audit w4 §5): hotkey VK coverage table.
+    //
+    // AC31 / AZ18 (docs/internal notes.md): Slint's `Key` enum cannot express
+    // numpad VKs 96-111, media/volume/browser VKs 166-183 (except the single
+    // `Back` alias -> 166), launch keys, IME/OEM extras, etc. Those chords
+    // are bindable in the original HotkeyControl but can NEVER arrive as
+    // `event.text` through the Slint control — the tests below pin exactly
+    // which text keys DO map and which return -1, so the platform gap is
+    // documented in code, not folklore.
+    // ------------------------------------------------------------------
+
+    /// Every named `Key` arm of `vk_for_text` (the string-name half; the
+    /// char/printable half is covered separately). Kept as an explicit
+    /// table so adding/removing a Slint `Key` mapping is a deliberate
+    /// diff, not a silent drift.
+    #[test]
+    fn vk_for_text_named_key_table() {
+        let cases: &[(&str, i32)] = &[
+            ("Backspace", 8),
+            ("Tab", 9),
+            ("Backtab", 9),
+            ("Return", 13),
+            ("Escape", 27),
+            ("Delete", 46),
+            // Generic modifier VKs (reference-verified: L and R physical keys
+            // both report 16/17/18; only AltGr keeps VK_RMENU 165).
+            ("Shift", 16),
+            ("ShiftR", 16),
+            ("Control", 17),
+            ("ControlR", 17),
+            ("Alt", 18),
+            ("AltGr", 165),
+            ("CapsLock", 20),
+            ("Meta", 91),   // VK_LWIN
+            ("MetaR", 92),  // VK_RWIN
+            ("Space", 32),
+            ("UpArrow", 38),
+            ("DownArrow", 40),
+            ("LeftArrow", 37),
+            ("RightArrow", 39),
+            ("Insert", 45),
+            ("Home", 36),
+            ("End", 35),
+            ("PageUp", 33),
+            ("PageDown", 34),
+            ("ScrollLock", 145),
+            ("Pause", 19),
+            ("SysReq", 44), // PrintScreen
+            ("Menu", 93),   // Apps / ContextMenu
+            ("Back", 166),  // Slint's only browser/media-ish Key -> BrowserBack
+        ];
+        for &(text, vk) in cases {
+            assert_eq!(vk_for_text(text), vk, "vk_for_text({text:?})");
+        }
+        // F1..F24 -> VK 112..135 (Slint PUA range U+F704..=U+F71B).
+        for f in 1..=24 {
+            assert_eq!(vk_for_text(&format!("F{f}")), 111 + f, "F{f}");
+        }
+    }
+
+    /// Printable-key half of `vk_for_text`: US-layout VKs for letters,
+    /// digits and shifted punctuation variants.
+    #[test]
+    fn vk_for_text_printable_table() {
+        // Letters map case-insensitively (winit reports the unshifted
+        // char; the shifted variant is accepted as a fallback).
+        for (i, c) in (b'a'..=b'z').enumerate() {
+            assert_eq!(vk_for_text(&(c as char).to_string()), 65 + i as i32);
+            assert_eq!(vk_for_text(&(c.to_ascii_uppercase() as char).to_string()), 65 + i as i32);
+        }
+        // Top-row digits, unshifted and shifted.
+        let digit_cases: &[(char, i32)] = &[
+            ('0', 48), (')', 48), ('1', 49), ('!', 49), ('2', 50), ('@', 50),
+            ('3', 51), ('#', 51), ('4', 52), ('$', 52), ('5', 53), ('%', 53),
+            ('6', 54), ('^', 54), ('7', 55), ('&', 55), ('8', 56), ('*', 56),
+            ('9', 57), ('(', 57),
+        ];
+        for &(c, vk) in digit_cases {
+            assert_eq!(vk_for_text(&c.to_string()), vk, "char {c:?}");
+        }
+        // US punctuation, unshifted + shifted pair -> OEM VK.
+        let punct_cases: &[(char, i32)] = &[
+            ('`', 192), ('~', 192),
+            ('-', 189), ('_', 189),
+            ('=', 187), ('+', 187),
+            ('[', 219), ('{', 219),
+            (']', 221), ('}', 221),
+            ('\\', 220), ('|', 220),
+            (';', 186), (':', 186),
+            ('\'', 222), ('"', 222),
+            (',', 188), ('<', 188),
+            ('.', 190), ('>', 190),
+            ('/', 191), ('?', 191),
+        ];
+        for &(c, vk) in punct_cases {
+            assert_eq!(vk_for_text(&c.to_string()), vk, "char {c:?}");
+        }
+        // Non-ASCII / multi-byte input: `t.as_bytes().len() == 1` fails
+        // -> -1. Layout-mapped chars outside the US table are unmapped.
+        assert_eq!(vk_for_text("é"), -1);
+        assert_eq!(vk_for_text("€"), -1);
+        assert_eq!(vk_for_text("😀"), -1);
+    }
+
+    /// AC31/AZ18 pin: VKs the original HotkeyControl can bind but Slint's
+    /// `Key` enum cannot express. `vk_for_text` MUST return -1 for every
+    /// one of these name spellings (no such `Key` variant exists), and no
+    /// single char maps to their VKs — they are undeliverable through the
+    /// capture control even though `key_name`/`menu_label` can still
+    /// RENDER them for `.mcr`-loaded bindings.
+    #[test]
+    fn vk_for_text_undeliverable_vks_ac31() {
+        // Numpad 96-111: Slint has no NumPad Key names; winit delivers
+        // numpad digits as the same '0'..'9' chars as top-row keys, so a
+        // physical numpad press binds VK 48-57, never 96-105.
+        for name in [
+            "NumPad0", "NumPad1", "NumPad2", "NumPad3", "NumPad4",
+            "NumPad5", "NumPad6", "NumPad7", "NumPad8", "NumPad9",
+            "Multiply", "Add", "Separator", "Subtract", "Decimal", "Divide",
+        ] {
+            assert_eq!(vk_for_text(name), -1, "{name} must be undeliverable");
+        }
+        // Media / volume / browser / launch VKs 166-183. Only `Back`
+        // (166 BrowserBack) survives — every other name has no Key variant.
+        for name in [
+            "BrowserForward", "BrowserRefresh", "BrowserStop",
+            "BrowserSearch", "BrowserFavorites", "BrowserHome",
+            "VolumeMute", "VolumeDown", "VolumeUp",
+            "MediaNextTrack", "MediaPreviousTrack", "MediaStop",
+            "MediaPlayPause", "LaunchMail", "SelectMedia",
+            "LaunchApplication1", "LaunchApplication2",
+        ] {
+            assert_eq!(vk_for_text(name), -1, "{name} must be undeliverable");
+        }
+        // OEM / IME / legacy VKs with no Slint Key variant.
+        for name in [
+            "NumLock", "PrintScreen", "ContextMenu", // Slint names: none / SysReq / Menu
+            "Oem1", "Oem5", "OemBackslash", "ProcessKey", "Packet",
+            "Attn", "Crsel", "Exsel", "EraseEof", "Play", "Zoom",
+            "NoName", "Pa1", "OemClear", "Sleep", "Select", "Execute",
+            "Help", "LineFeed", "Clear", "KanaMode", "JunjaMode",
+            "FinalMode", "HanjaMode", "IMEConvert", "IMENonconvert",
+            "IMEAceept", "IMEModeChange", "LShiftKey", "RShiftKey",
+            "LControlKey", "RControlKey", "LMenu", "RMenu",
+        ] {
+            assert_eq!(vk_for_text(name), -1, "{name} must be undeliverable");
+        }
+        // Alias spellings that exist in .NET (`KeysConverter`,
+        // `Keys.ToString`) but NOT as Slint Key names -> -1. This is the
+        // capture-side counterpart of the converter aliases pinned in
+        // `menu_label_converter_alias_spellings` below.
+        assert_eq!(vk_for_text("Enter"), -1); // Slint calls it "Return"
+        assert_eq!(vk_for_text("PgUp"), -1); // Slint calls it "PageUp"
+        assert_eq!(vk_for_text("Ins"), -1); // Slint calls it "Insert"
+        assert_eq!(vk_for_text("Del"), -1); // Slint calls it "Delete"
+        // Renderable-but-undeliverable proof: the engine-side tables know
+        // these VKs; the capture path can never produce them.
+        assert_eq!(key_name(0x61), "NumPad1");
+        assert_eq!(key_name(0xAF), "VolumeUp");
+        assert_eq!(key_name(0xB7), "LaunchApplication2");
+        assert_eq!(menu_label(0x61, 0), "NumPad1");
+        assert_eq!(menu_label(0xAF, 0), "VolumeUp");
+    }
+
+    /// `slint_key_char_vk` boundary pins — the production `event.text`
+    /// delivers key CHARS, not `Key` names. Covers the PUA ranges at both
+    /// ends (F1=U+F704 .. F24=U+F71B; F25=U+F71C is commented out in
+    /// i-slint-common key_codes.rs -> None) and every control-code arm.
+    #[test]
+    fn slint_key_char_vk_boundaries() {
+        // Control-code arms (editing + modifier chars).
+        assert_eq!(slint_key_char_vk('\u{0008}'), Some(8)); // Backspace
+        assert_eq!(slint_key_char_vk('\u{0009}'), Some(9)); // Tab
+        assert_eq!(slint_key_char_vk('\u{0019}'), Some(9)); // Backtab -> Tab VK
+        assert_eq!(slint_key_char_vk('\u{000a}'), Some(13)); // Return
+        assert_eq!(slint_key_char_vk('\u{001b}'), Some(27)); // Escape
+        assert_eq!(slint_key_char_vk('\u{007f}'), Some(46)); // Delete
+        assert_eq!(slint_key_char_vk('\u{0010}'), Some(16)); // Shift -> ShiftKey
+        assert_eq!(slint_key_char_vk('\u{0015}'), Some(16)); // ShiftR -> ShiftKey
+        assert_eq!(slint_key_char_vk('\u{0011}'), Some(17)); // Control -> ControlKey
+        assert_eq!(slint_key_char_vk('\u{0016}'), Some(17)); // ControlR -> ControlKey
+        assert_eq!(slint_key_char_vk('\u{0012}'), Some(18)); // Alt -> Menu
+        assert_eq!(slint_key_char_vk('\u{0013}'), Some(165)); // AltGr -> RMenu
+        assert_eq!(slint_key_char_vk('\u{0014}'), Some(20)); // CapsLock
+        assert_eq!(slint_key_char_vk('\u{0017}'), Some(91)); // Meta -> LWin
+        assert_eq!(slint_key_char_vk('\u{0018}'), Some(92)); // MetaR -> RWin
+        assert_eq!(slint_key_char_vk('\u{0020}'), Some(32)); // Space
+        // PUA navigation/editing arms.
+        assert_eq!(slint_key_char_vk('\u{f700}'), Some(38)); // UpArrow
+        assert_eq!(slint_key_char_vk('\u{f701}'), Some(40)); // DownArrow
+        assert_eq!(slint_key_char_vk('\u{f702}'), Some(37)); // LeftArrow
+        assert_eq!(slint_key_char_vk('\u{f703}'), Some(39)); // RightArrow
+        assert_eq!(slint_key_char_vk('\u{f727}'), Some(45)); // Insert
+        assert_eq!(slint_key_char_vk('\u{f729}'), Some(36)); // Home
+        assert_eq!(slint_key_char_vk('\u{f72b}'), Some(35)); // End
+        assert_eq!(slint_key_char_vk('\u{f72c}'), Some(33)); // PageUp
+        assert_eq!(slint_key_char_vk('\u{f72d}'), Some(34)); // PageDown
+        assert_eq!(slint_key_char_vk('\u{f72f}'), Some(145)); // ScrollLock
+        assert_eq!(slint_key_char_vk('\u{f730}'), Some(19)); // Pause
+        assert_eq!(slint_key_char_vk('\u{f731}'), Some(44)); // SysReq -> PrintScreen
+        assert_eq!(slint_key_char_vk('\u{f735}'), Some(93)); // Menu -> Apps
+        assert_eq!(slint_key_char_vk('\u{f748}'), Some(166)); // Back -> BrowserBack
+        // F-key PUA range boundaries: F1..F24 map 112..135.
+        assert_eq!(slint_key_char_vk('\u{f704}'), Some(112)); // F1
+        assert_eq!(slint_key_char_vk('\u{f70d}'), Some(121)); // F10
+        assert_eq!(slint_key_char_vk('\u{f71b}'), Some(135)); // F24
+        assert_eq!(slint_key_char_vk('\u{f71c}'), None); // F25: not in Slint table
+        assert_eq!(slint_key_char_vk('\u{f6ff}'), None); // below F1
+        // PUA slots commented out in key_codes.rs (Begin, PrintScreen
+        // direct, Stop, Select, Execute, Help, ...) deliver no event.
+        assert_eq!(slint_key_char_vk('\u{f72a}'), None); // Begin
+        assert_eq!(slint_key_char_vk('\u{f72e}'), None); // PrintScreen (use SysReq)
+        assert_eq!(slint_key_char_vk('\u{f734}'), None); // Stop
+        assert_eq!(slint_key_char_vk('\u{f741}'), None); // Select
+        assert_eq!(slint_key_char_vk('\u{f746}'), None); // Help
+        // Printable chars return None here — the ASCII table in
+        // `vk_for_text` handles them.
+        assert_eq!(slint_key_char_vk('a'), None);
+        assert_eq!(slint_key_char_vk('A'), None);
+        assert_eq!(slint_key_char_vk('5'), None);
+    }
+
+    /// `push_keys_converter_name`/`menu_label` alias spellings — the
+    /// `KeysConverter.ConvertToString` names differ from BOTH
+    /// `Keys.ToString` (`key_name`) and the Slint `Key` names. Spot-check
+    /// the divergent spellings plus the no-member VKs that append nothing.
+    #[test]
+    fn menu_label_converter_alias_spellings() {
+        // Return key: converter says "Enter", Keys.ToString says
+        // "Return", Slint Key name is "Return". Three spellings, one VK.
+        assert_eq!(menu_label(0x0D, 0), "Enter");
+        assert_eq!(key_name(0x0D), "Return");
+        assert_eq!(vk_for_text("Return"), 13);
+        assert_eq!(vk_for_text("Enter"), -1); // not a Slint Key name
+        // Navigation/editing aliases: PgUp/PgDn/Ins/Del vs
+        // PageUp/Next/Insert/Delete in the other two tables.
+        assert_eq!(menu_label(0x21, 0), "PgUp");
+        assert_eq!(key_name(0x21), "PageUp");
+        assert_eq!(menu_label(0x22, 0), "PgDn");
+        assert_eq!(key_name(0x22), "Next"); // not "PageDown"!
+        assert_eq!(menu_label(0x2D, 0), "Ins");
+        assert_eq!(key_name(0x2D), "Insert");
+        assert_eq!(menu_label(0x2E, 0), "Del");
+        assert_eq!(key_name(0x2E), "Delete");
+        // Modifier-as-key names: converter uses the *Key suffixes.
+        assert_eq!(menu_label(0x10, 0), "ShiftKey");
+        assert_eq!(menu_label(0x11, 0), "ControlKey");
+        assert_eq!(menu_label(0x12, 0), "Menu");
+        assert_eq!(menu_label(0xA0, 0), "LShiftKey");
+        assert_eq!(menu_label(0xA4, 0), "LMenu");
+        assert_eq!(menu_label(0xA5, 0), "RMenu"); // AltGr's VK
+        // OEM names: converter mixes "Oem1/Oemplus/...(lowercase m)"
+        // with "OemOpenBrackets/OemBackslash" — pinned verbatim.
+        assert_eq!(menu_label(0xBA, 0), "Oem1");
+        assert_eq!(menu_label(0xBB, 0), "Oemplus");
+        assert_eq!(menu_label(0xBC, 0), "Oemcomma");
+        assert_eq!(menu_label(0xBD, 0), "OemMinus");
+        assert_eq!(menu_label(0xBE, 0), "OemPeriod");
+        assert_eq!(menu_label(0xBF, 0), "OemQuestion");
+        assert_eq!(menu_label(0xC0, 0), "Oemtilde");
+        assert_eq!(menu_label(0xDB, 0), "OemOpenBrackets");
+        assert_eq!(menu_label(0xDC, 0), "Oem5");
+        assert_eq!(menu_label(0xDD, 0), "Oem6");
+        assert_eq!(menu_label(0xDE, 0), "Oem7");
+        assert_eq!(menu_label(0xDF, 0), "Oem8");
+        assert_eq!(menu_label(0xE2, 0), "OemBackslash");
+        // Numpad + F-range + media names render fine even though the
+        // capture path can never produce them (AC31).
+        assert_eq!(menu_label(0x60, 0), "NumPad0");
+        assert_eq!(menu_label(0x69, 0), "NumPad9");
+        assert_eq!(menu_label(0x6F, 0), "Divide");
+        assert_eq!(menu_label(0x7C, 0), "F13"); // 0x70..=0x87 -> F1..F24
+        assert_eq!(menu_label(0x87, 0), "F24");
+        assert_eq!(menu_label(0xAF, 0), "VolumeUp");
+        assert_eq!(menu_label(0xB3, 0), "MediaPlayPause");
+        assert_eq!(menu_label(0xAC, 0), "BrowserHome");
+        assert_eq!(menu_label(0xB7, 0), "LaunchApplication2");
+        // VKs with NO Keys member: converter appends nothing, so a bare
+        // chord renders "" and a modified one keeps the trailing '+'.
+        // (0x07 unassigned; 0x16 sits between KanaMode 0x15 and
+        // JunjaMode 0x17 with no member of its own.)
+        assert_eq!(menu_label(0x07, 0), "");
+        assert_eq!(menu_label(0x16, 0), "");
+        assert_eq!(menu_label(0x16, MOD_CTRL), "Ctrl+");
+        // Modifier order stays Ctrl, Alt, Shift regardless of input order.
+        assert_eq!(menu_label(0x2D, MOD_SHIFT | MOD_ALT), "Alt+Shift+Ins");
+        assert_eq!(menu_label(0x0D, MOD_CTRL | MOD_SHIFT), "Ctrl+Shift+Enter");
+    }
 }
