@@ -11,3 +11,6 @@ __pycache__/
 # literal filenames on unix and land in the test cwd (crates/engine/)
 C:*
 D:*
+
+# peer audit scratch harnesses (not for commit)
+crates/engine/tests/zz_*.rs
