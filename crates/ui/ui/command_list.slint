@@ -54,6 +54,22 @@ export struct CommandRow {
     selected: bool,
 }
 
+// Virtualized row viewport. The name "ListView" is load-bearing: the Slint
+// compiler treats a `for` whose parent element type is `ListView` (and which
+// exposes content-y/content-height/content-width/visible-height/
+// visible-width as lengths) as a virtualized list — only the rows inside the
+// viewport (+ ~half a screen overscan) get component instances, like comctl32
+// painting only visible ListView items. A custom component named `ListView` is
+// explicitly supported ("Custom ListView is OK" — object_tree.rs). The
+// std-widgets `ListView` would drag in the fluent style + its own scrollbars,
+// so we inherit Flickable directly and keep the hand-rolled Win32 scrollbar.
+component ListView inherits Flickable {
+    /// Viewport height/width handed to the virtualization pass — the same
+    /// role std-widgets ScrollView's `visible-*` properties play.
+    out property <length> visible-height: self.height;
+    out property <length> visible-width: self.width;
+}
+
 export component CommandList inherits Rectangle {
     background: white;
 
@@ -264,18 +280,28 @@ export component CommandList inherits Rectangle {
 
     // ------------------------- rows ------------------------------------
     // x:0px required — see `header` (Slint auto-centers width-set elements).
-    flick := Flickable {
+    // `ListView` (not `Flickable`) is what makes the `for` below virtualized:
+    // only viewport rows (+ overscan) are instantiated. The compiler only
+    // accepts a SINGLE `for` child here — the insertion mark and other
+    // overlays must live outside this element.
+    flick := ListView {
         x: 0px;
         y: root.header-h;
         width: root.list-w;
         height: parent.height - root.header-h;
         content-width: root.list-w;
-        content-height: root.content-h;
+        // content-height is deliberately NOT bound: the ListView runtime
+        // computes it from the rows (rows.length * row-h — every row is a
+        // fixed row-h tall), matching how comctl32 derives the scrollbar
+        // range from the item count. `root.content-h` stays the same value
+        // for the hand-rolled scrollbar math.
 
         for row[i] in root.rows : row-view := Rectangle {
             // x:0px — Slint auto-centers width-set elements lacking x.
+            // y is assigned by the ListView layout pass (content-space
+            // offset = instance order * row-h); an explicit `y:` binding
+            // would fight it.
             x: 0px;
-            y: i * root.row-h;
             width: root.list-w;
             height: root.row-h;
             // FullRowSelect: highlight spans the whole client width.
@@ -542,17 +568,6 @@ export component CommandList inherits Rectangle {
             }
         }
 
-        // InsertionMark: 2px bar on the drop boundary while dragging.
-        if root.drag-started && root.drop-row >= 0 : Rectangle {
-            y: min(
-                (root.drop-row + (root.drop-after ? 1 : 0)) * root.row-h
-                    - 1px,
-                root.content-h - 2px);
-            width: root.list-w;
-            height: 2px;
-            background: #0078d7;
-        }
-
         // EnsureVisible (WinForms scrolls the MINIMUM amount, unlike the
         // launcher's centre-on-row). `scroll-req` mirrors the root
         // property so `changed` fires in this element's id scope.
@@ -574,6 +589,28 @@ export component CommandList inherits Rectangle {
             } else if (scroll-req >= 0) {
                 root.scroll-request = -1;
             }
+        }
+    }
+
+    // InsertionMark: 2px bar on the drop boundary while dragging. Lives
+    // OUTSIDE the ListView (it accepts a single `for` child only) inside a
+    // clip box matching the flick viewport — the content-space y gains
+    // `flick.content-y` (<= 0) plus the header offset, exactly what the
+    // Flickable transform did when this rect was a content child.
+    mark-clip := Rectangle {
+        x: 0px;
+        y: root.header-h;
+        width: root.list-w;
+        height: root.view-h;
+        clip: true;
+        if root.drag-started && root.drop-row >= 0 : Rectangle {
+            y: min(
+                (root.drop-row + (root.drop-after ? 1 : 0)) * root.row-h
+                    - 1px,
+                root.content-h - 2px) + flick.content-y;
+            width: root.list-w;
+            height: 2px;
+            background: #0078d7;
         }
     }
 

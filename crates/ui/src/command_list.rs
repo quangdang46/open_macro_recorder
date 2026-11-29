@@ -110,12 +110,39 @@ fn icon_index_for(command_name: &str) -> i32 {
 /// `CmdImageIndex` + `ImgIndex`: `icon{idx:D2}.png` from
 /// `assets/recorder/Icons`, 16x16. Missing file -> empty image (C# `ImgIndex`
 /// returns -1 and the item simply shows no icon).
+///
+/// The reference never re-reads icon files per row: `MainForm` embeds all 36
+/// images ONCE in the `imgListCmd` `ImageList` (`imgListCmd.ImageStream` in
+/// `InitializeComponent`, MainForm.cs:3709) and each `ListViewItem` only
+/// stores an integer `ImageIndex` — comctl32 paints from the already-decoded
+/// image list. The Rust port's `CommandRow.icon` is an `slint::Image`, so the
+/// equivalent is a decoded-image cache keyed by the SAME index the C#
+/// `ImageIndex` uses. Without it every `rows_from_collection` pass called
+/// `Image::load_from_path` per row — Slint's own `IMAGE_CACHE` still stats
+/// the file (`CachedPath::new` -> `fs::metadata`) on every call, i.e. ~N
+/// syscalls per refresh at N rows.
 fn icon_for(command_name: &str) -> slint::Image {
     let index = icon_index_for(command_name);
     if index < 0 {
         return slint::Image::default();
     }
-    slint::Image::load_from_path(&icon_path(&format!("icon{index:02}"))).unwrap_or_default()
+    ICON_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry(index)
+            .or_insert_with(|| {
+                slint::Image::load_from_path(&icon_path(&format!("icon{index:02}")))
+                    .unwrap_or_default()
+            })
+            .clone()
+    })
+}
+
+thread_local! {
+    /// Decoded command icons keyed by `ImageIndex` — the port of the
+    /// `imgListCmd` `ImageList` (bounded: 36 slots, 16x16 px each).
+    /// `slint::Image` clones share the same decoded buffer.
+    static ICON_CACHE: RefCell<HashMap<i32, slint::Image>> = RefCell::new(HashMap::new());
 }
 
 // ---------------------------------------------------------------------------
@@ -838,6 +865,25 @@ mod tests {
                 "missing icon{idx:02}.png"
             );
         }
+    }
+
+    #[test]
+    fn icons_are_cached_per_image_index() {
+        // Reference `imgListCmd` ImageList: one decoded image per ImageIndex,
+        // shared by every row that maps to it. Commands sharing an index
+        // (DELAY + WAIT FOR CURSOR -> 28, the IF* family -> 25, ...) must
+        // hand out the SAME cached `slint::Image`, and repeat lookups must
+        // not re-decode (no per-row `load_from_path`).
+        assert_eq!(icon_for("DELAY"), icon_for("WAIT FOR CURSOR"));
+        assert_eq!(icon_for("IF MESSAGE"), icon_for("IF WINDOW EXISTS"));
+        assert_eq!(icon_for("COPY FILE"), icon_for("PASTE"));
+        // Distinct indices -> distinct images.
+        assert_ne!(icon_for("DELAY"), icon_for("COMMENT"));
+        // Unmapped commands keep the empty image and never touch the cache.
+        // (`ImageInner::None` is never `==` itself — Slint's PartialEq
+        // returns false for the `_` arm — so check pathlessness instead.)
+        assert!(icon_for("STUB").path().is_none());
+        ICON_CACHE.with(|c| assert!(c.borrow().len() <= 36));
     }
 
     #[test]
