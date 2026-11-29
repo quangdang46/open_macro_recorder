@@ -2321,10 +2321,27 @@ impl AppState {
     /// (Unix absolute paths are exempt — they contain no `:` either but
     /// are already absolute).
     pub fn open_file(&mut self, path: &str) -> FileOutcome {
-        // The file-watch "Reload?" and second-instance `ShowMe` paths
-        // call this directly, bypassing menu dispatch — same modal
-        // (`pending_dialog_blocks`) guard as `menu_action`/`import_file`
-        // (a reload would orphan the pending dialog's row references).
+        // NO modality guard — `LoadFile` has none in the C#. `WM_SHOWME`
+        // is dispatched inside whatever nested message loop is active,
+        // including a command edit/insert form's `ShowDialog`
+        // (`MacroCommand.OpenCommandEditForm`, MacroCommand.cs:648) or
+        // the Settings `ShowDialog`, so `ShowMe -> OpenFile -> LoadFile`
+        // (MainForm.cs:510-524,1229-1241) and the FileSystemWatcher
+        // `Changed -> LoadFile` handler (MainForm.cs:469-474, itself on
+        // a threadpool thread) both mutate `_commands` while a dialog
+        // is up. `LoadFile`'s `Items.Clear()` detaches the pending
+        // dialog's `ListViewItem`/`Command`; the still-open form's
+        // OK/Cancel then writes into orphaned objects — `load_file`
+        // mirrors that by clearing `pending_dialog`, after which the
+        // shell's stale `dialog_id` check drops the dialog's
+        // confirm/cancel (W3-M5: the forwarded open must NOT be
+        // dropped here).
+        //
+        // Menu-driven opens can't reach this ungated: `dispatch`
+        // refuses every action while `pending_dialog_blocks()` —
+        // only the programmatic callers (ShowMe, file-watch reload,
+        // welcome-recent pick, argv startup) land here directly, and
+        // all of them are ungated in the C# too.
         //
         // DELIBERATE difference: unlike `menu_action`/`dispatch` (which
         // refuse every action while `transport_live`), this does NOT
@@ -2334,9 +2351,6 @@ impl AppState {
         // during playback mutates `_commands` there too (the hidden
         // owner only blocks user input, not these programmatic
         // callers).
-        if self.pending_dialog_blocks() {
-            return FileOutcome::NotFound;
-        }
         self.load_file(path, false)
     }
 
@@ -4356,6 +4370,174 @@ mod tests {
         state2.select_none();
         let _ = state2.import_file(&inc_str);
         assert_eq!(names(&state2), vec!["COMMENT", "DELAY"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------- W3-M5: forwarded/programmatic open vs pending dialog ----
+    //
+    // C# `WM_SHOWME` is dispatched inside whatever nested message loop
+    // is active — including a command edit/insert form's `ShowDialog`
+    // (MacroCommand.cs:648) — so `ShowMe -> OpenFile -> LoadFile`
+    // (MainForm.cs:510-524,1229-1241) and the FileSystemWatcher
+    // `Changed -> LoadFile` handler (MainForm.cs:469-474) run
+    // UNGATED while a dialog is up. `LoadFile`'s `Items.Clear()`
+    // detaches the pending dialog's row; `load_file` mirrors that by
+    // clearing `pending_dialog`, and the shell's stale `dialog_id`
+    // check then drops the orphaned dialog's confirm/cancel.
+
+    #[test]
+    fn open_file_loads_while_edit_dialog_pending() {
+        let dir = std::env::temp_dir().join(format!("orr-ef-w3m5e-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other.mcr");
+        fs::write(&other, "COMMENT : forwarded\n").unwrap();
+        let other_str = other.to_str().unwrap().to_string();
+
+        let mut state = state_with_commands(&["DELAY : 5"]);
+        assert!(matches!(
+            state.edit_command(0),
+            MenuOutcome::ShowEditDialog { .. }
+        ));
+        assert!(state.pending_dialog_blocks());
+
+        // The forwarded open must NOT be dropped as NotFound — C#
+        // `LoadFile` runs inside the modal's nested message loop.
+        assert!(matches!(
+            state.open_file(&other_str),
+            FileOutcome::Loaded { count: 1 }
+        ));
+        assert_eq!(names(&state), vec!["COMMENT"]);
+        assert!(!state.dirty());
+        // `Items.Clear()` detached the pending dialog's row — the
+        // pending state is consumed so the still-open dialog's
+        // OK/Cancel become stale no-ops (C# writes into orphaned
+        // objects; nothing reaches the new document).
+        assert!(state.pending_dialog_id().is_none());
+        assert!(matches!(state.confirm_dialog(), MenuOutcome::Unhandled));
+        assert!(matches!(state.cancel_dialog(), MenuOutcome::Unhandled));
+        assert_eq!(names(&state), vec!["COMMENT"]);
+        assert!(!state.dirty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_file_loads_while_insert_dialog_pending() {
+        let dir = std::env::temp_dir().join(format!("orr-ef-w3m5i-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other.mcr");
+        fs::write(&other, "COMMENT : forwarded\nDELAY : 9\n").unwrap();
+        let other_str = other.to_str().unwrap().to_string();
+
+        let mut state = AppState::new();
+        assert!(matches!(
+            state.insert_command("DelayCommand"),
+            MenuOutcome::ShowEditDialog { .. }
+        ));
+        assert_eq!(state.collection().len(), 1); // phantom insert row
+
+        // C# `Items.Clear()` removes the phantom `ListViewItem` too —
+        // the still-open insert form's OK does NOT re-add it.
+        assert!(matches!(
+            state.open_file(&other_str),
+            FileOutcome::Loaded { count: 2 }
+        ));
+        assert_eq!(names(&state), vec!["COMMENT", "DELAY"]);
+        assert!(!state.dirty());
+        assert!(state.pending_dialog_id().is_none());
+        // Orphaned-dialog OK/Cancel: no row resurrected, no undo entry.
+        // (C# still sets `WasChanged` on the form's OK click via
+        // `BaseEditForm.btnOk_Click` — `note_dialog_ok_attempt` covers
+        // that independently of pending state.)
+        assert!(matches!(state.confirm_dialog(), MenuOutcome::Unhandled));
+        assert_eq!(names(&state), vec!["COMMENT", "DELAY"]);
+        assert!(matches!(state.cancel_dialog(), MenuOutcome::Unhandled));
+        assert_eq!(names(&state), vec!["COMMENT", "DELAY"]);
+        assert!(!state.dirty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_file_loads_while_modal_dialog_open() {
+        // `modal_dialogs_open` counts the MiscDialog `ShowDialog`s —
+        // C# `WM_SHOWME` reaches `WndProc` inside those nested loops
+        // too, so the forwarded open proceeds there as well.
+        let dir = std::env::temp_dir().join(format!("orr-ef-w3m5m-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other.mcr");
+        fs::write(&other, "COMMENT : forwarded\n").unwrap();
+        let other_str = other.to_str().unwrap().to_string();
+
+        let mut state = state_with_commands(&["DELAY : 5"]);
+        state.modal_dialog_opened();
+        assert!(state.pending_dialog_blocks());
+        assert!(matches!(
+            state.open_file(&other_str),
+            FileOutcome::Loaded { count: 1 }
+        ));
+        assert_eq!(names(&state), vec!["COMMENT"]);
+        // The counted modal is untouched — its own close path still
+        // releases the count normally.
+        state.modal_dialog_closed();
+        assert!(!state.pending_dialog_blocks());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_file_failure_keeps_pending_dialog() {
+        // A failed forwarded open must leave the pending edit dialog
+        // fully intact — only a SUCCESSFUL `LoadFile` detaches it
+        // (C# `Items.Clear()` runs after the exists/read checks).
+        let mut state = state_with_commands(&["DELAY : 5"]);
+        assert!(matches!(
+            state.edit_command(0),
+            MenuOutcome::ShowEditDialog { .. }
+        ));
+        let dialog_id = state.pending_dialog_id();
+        assert!(matches!(
+            state.open_file("/nonexistent/dir/x.mcr"),
+            FileOutcome::NotFound
+        ));
+        assert_eq!(state.pending_dialog_id(), dialog_id);
+        assert!(state.pending_dialog_blocks());
+        // The dialog can still confirm normally.
+        assert!(matches!(state.confirm_dialog(), MenuOutcome::Handled));
+        assert_eq!(names(&state), vec!["DELAY"]);
+        assert!(state.dirty());
+    }
+
+    #[test]
+    fn menu_open_still_blocked_while_dialog_pending() {
+        // Removing `open_file`'s guard must NOT open a menu bypass —
+        // `menu_action`/`dispatch` still refuse while a dialog pends
+        // (C# owner-disabled), including the dirty-confirm re-dispatch.
+        let dir = std::env::temp_dir().join(format!("orr-ef-w3m5g-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other.mcr");
+        fs::write(&other, "COMMENT : forwarded\n").unwrap();
+        let other_str = other.to_str().unwrap().to_string();
+
+        let mut state = state_with_commands(&["DELAY : 5"]);
+        state.touch(); // dirty -> file.open would hit ConfirmDiscard
+        assert!(matches!(
+            state.edit_command(0),
+            MenuOutcome::ShowEditDialog { .. }
+        ));
+        assert!(matches!(
+            state.menu_action("file.open"),
+            MenuOutcome::Unhandled
+        ));
+        assert!(matches!(
+            state.menu_action_confirmed("file.new"),
+            MenuOutcome::Unhandled
+        ));
+        assert_eq!(names(&state), vec!["DELAY"]);
+        assert!(state.dirty());
+        // Recent-file opens funnel through `dispatch` — same guard.
+        assert!(matches!(
+            state.menu_action(&format!("file.open-recent:{other_str}")),
+            MenuOutcome::Unhandled
+        ));
+        assert_eq!(names(&state), vec!["DELAY"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
