@@ -424,9 +424,14 @@ pub fn forward_to_instance(kind: InstanceKind, request: &ShowMeRequest) -> io::R
 /// instances on a background thread.
 ///
 /// C# equivalent: `MainForm.WndProc` handling `WM_SHOWME` -> `ShowMe()`.
+///
 /// The UI layer should translate each request into "un-minimise,
-/// foreground, then load `path` if present (with the dirty-confirm),
-/// honouring `autoplay`/`autoclose`/`scheduler`".
+/// foreground, then load `path` if present (with the dirty-confirm)".
+/// The `autoplay`/`autoclose`/`scheduler` flag fields are carried on the
+/// wire for forward compatibility but are DELIBERATELY ignored by the
+/// receiver: C# `LastOpenFile` forwards only the path and `ShowMe()`
+/// never autoplays or opens the scheduler — matching that is compatibility,
+/// not an omission (see docs/internal notes.md U8).
 pub struct InstanceServer {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
@@ -594,9 +599,24 @@ fn handle_client(mut stream: TcpStream, on_request: &impl Fn(ShowMeRequest)) -> 
     }
     // Decode on the raw bytes — the v2 length prefix counts bytes, so a
     // lossy UTF-8 pass here could shift offsets before parsing.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        on_request(ShowMeRequest::decode(&buf))
-    }));
+    let request = ShowMeRequest::decode(&buf);
+    // C# `ShowMe` only fires on an actual `WM_SHOWME` message — there is
+    // no payload-less trigger. This port's trigger surface is any local
+    // process that can TCP-connect to the fixed loopback port, so a bare
+    // connect+close (port scan, health check, stray probe) must not
+    // produce a phantom bring-to-front pulse. Require the received bytes
+    // to be a canonical `ShowMeRequest::encode` output: an empty buffer
+    // decodes to `Default` but `Default::encode()` is `"\n\n"`, and
+    // truncated/malformed/non-canonical payloads likewise fail the
+    // round-trip. Every legitimate second instance sends exactly the
+    // encoder's output — including `Default` (`"\n\n"`), which is the
+    // launcher's entire `WM_SHOWME2` equivalent and the recorder's
+    // no-arg relaunch — so real bring-to-front requests still dispatch.
+    if request.encode() == buf {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            on_request(request)
+        }));
+    }
     Ok(())
 }
 
@@ -1043,6 +1063,96 @@ mod tests {
         assert_eq!(got.path.as_deref(), Some("/tmp/behind-stalled.mcr"));
 
         drop(stalled);
+        server.shutdown();
+    }
+
+    /// w9 file-assoc F1: a bare TCP connect+close to the instance port
+    /// must NOT pulse the window — C# `ShowMe` only fires on an actual
+    /// `WM_SHOWME` message. The empty payload decodes to `Default`, but
+    /// `Default::encode()` is `"\n\n"`, so the canonical-payload guard
+    /// drops it before dispatch.
+    #[test]
+    fn connect_and_close_does_not_dispatch() {
+        let (tx, rx) = mpsc::channel();
+        let server = InstanceServer::bind_at(SocketAddr::from(([127, 0, 0, 1], 0)), move |req| {
+            tx.send(req).unwrap();
+        })
+        .unwrap();
+
+        // Probe 1: connect and immediately drop — the port-scan shape.
+        drop(TcpStream::connect(server.addr()).unwrap());
+        // Probe 2: read the greeting like a real client, then close
+        // without ever writing a request.
+        let mut polite = TcpStream::connect(server.addr()).unwrap();
+        polite
+            .set_read_timeout(Some(StdDuration::from_secs(5)))
+            .unwrap();
+        let mut greeting = vec![0u8; INSTANCE_GREETING.len()];
+        polite.read_exact(&mut greeting).unwrap();
+        drop(polite);
+
+        // Give both handler threads time to run their read loops to EOF.
+        std::thread::sleep(StdDuration::from_millis(500));
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected)
+            ),
+            "connect+close produced a phantom ShowMe dispatch"
+        );
+        server.shutdown();
+    }
+
+    /// Same guard against non-canonical payloads: bytes that decode to
+    /// a request but could not have come from `ShowMeRequest::encode`
+    /// (here: a bare path with no flags line / trailing newline) are
+    /// dropped rather than dispatched.
+    #[test]
+    fn noncanonical_payload_does_not_dispatch() {
+        let (tx, rx) = mpsc::channel();
+        let server = InstanceServer::bind_at(SocketAddr::from(([127, 0, 0, 1], 0)), move |req| {
+            tx.send(req).unwrap();
+        })
+        .unwrap();
+
+        let mut client = TcpStream::connect(server.addr()).unwrap();
+        client
+            .set_read_timeout(Some(StdDuration::from_secs(5)))
+            .unwrap();
+        let mut greeting = vec![0u8; INSTANCE_GREETING.len()];
+        client.read_exact(&mut greeting).unwrap();
+        // "x.mcr" with no `\nflags\n` tail — decodes to path=Some but is
+        // not a canonical encoding.
+        client.write_all(b"x.mcr").unwrap();
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+
+        std::thread::sleep(StdDuration::from_millis(500));
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected)
+            ),
+            "non-canonical payload was dispatched"
+        );
+        server.shutdown();
+    }
+
+    /// Compatibility guard for the canonical check: `ShowMeRequest::default()`
+    /// is a REAL request — the launcher's whole `WM_SHOWME2` equivalent
+    /// (`forward_show_me`) and the recorder's no-arg second-instance
+    /// relaunch (C# posts `WM_SHOWME` even with `LastOpenFile=""`). Its
+    /// encoding `"\n\n"` is canonical, so it MUST still dispatch; only
+    /// payloads no encoder could have produced are dropped.
+    #[test]
+    fn default_request_still_dispatches() {
+        let (tx, rx) = mpsc::channel();
+        let server = InstanceServer::bind_at(SocketAddr::from(([127, 0, 0, 1], 0)), move |req| {
+            tx.send(req).unwrap();
+        })
+        .unwrap();
+        send_request(server.addr(), &ShowMeRequest::default()).unwrap();
+        let got = rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
+        assert_eq!(got, ShowMeRequest::default());
         server.shutdown();
     }
 }
