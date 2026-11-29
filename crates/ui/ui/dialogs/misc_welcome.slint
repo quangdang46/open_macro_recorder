@@ -209,10 +209,11 @@ export component WelcomeForm inherits DialogWindow {
             width: 100%;
             height: 14px;
             // Selected row gets the WinForms highlight colour; keyboard
-            // navigation needs a visible selection.
+            // navigation needs a visible selection. WinForms ListBox has
+            // no HotTracking — no hover paint (w8-keyboard-mouse F5).
             background: root.has-recent && i == root.sel-index
                 ? #316ac5
-                : (item-touch.has-hover && root.has-recent ? #dbe9f9 : transparent);
+                : transparent;
 
             Text {
                 x: 4px;

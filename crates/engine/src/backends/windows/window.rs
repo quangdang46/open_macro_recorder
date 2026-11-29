@@ -410,17 +410,21 @@ fn switch_to_window(hwnd: HWND) {
 /// window — reproduced here: `rect.is_some()` is exactly the State==0
 /// gate (the command layer only passes `Some` for state 0).
 pub fn set_window_rect_by_title(title: &str, treat_as_regex: bool, state: i32, rect: Option<Rect>) {
-    let Some(hwnd) = find_window_by_title(title, treat_as_regex) else {
-        return;
-    };
-    // SAFETY: valid window handle.
-    unsafe {
-        // State codes 2=Maximized / 1=Minimized / else Normal — the
-        // mapping lives in windows_pure (unit-tested off-Windows).
-        let sw = windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD(
-            window_state_show_cmd(state),
-        );
-        let _ = ShowWindow(hwnd, sw);
+    // Pass 1 (`SetWindowStateWindowByCaption`): a `None` here only skips
+    // the `ShowWindow` — C# still falls through to `ResizeWindowByCaption`,
+    // whose own `GetHWndByCaption` is pass 2 below (w8-window-ops F1: it
+    // runs unconditionally, so a window appearing in the µs-gap between
+    // the two enums still gets `SetWindowPos` with no state change).
+    if let Some(hwnd) = find_window_by_title(title, treat_as_regex) {
+        // SAFETY: valid window handle.
+        unsafe {
+            // State codes 2=Maximized / 1=Minimized / else Normal — the
+            // mapping lives in windows_pure (unit-tested off-Windows).
+            let sw = windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD(
+                window_state_show_cmd(state),
+            );
+            let _ = ShowWindow(hwnd, sw);
+        }
     }
     if let Some(r) = rect {
         // Second `EnumDesktopWindows` pass — see the doc comment.

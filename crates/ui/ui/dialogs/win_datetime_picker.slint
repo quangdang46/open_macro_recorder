@@ -468,7 +468,8 @@ export component WinDateTimePicker inherits Rectangle {
 
                 cell-touch := TouchArea {
                     enabled: root.enabled;
-                    mouse-cursor: pointer;
+                    // No `mouse-cursor`: C# has zero `Cursors.Hand` —
+                    // calendar day cells show the default arrow.
                     clicked => {
                         // Commit the clicked cell's real y/m/d — spill
                         // cells navigate to their month first, like

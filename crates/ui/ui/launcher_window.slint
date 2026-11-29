@@ -426,9 +426,9 @@ export component LauncherWindow inherits DialogWindow {
                     // ListView has no hover highlight (HotTracking is a
                     // ListBox property). HideSelection=false (the net48
                     // default MainForm.cs leaves unset): an unfocused
-                    // selection shows the "3D" grey, not #0078d7.
+                    // selection shows the "3D" grey, not #3e89f3.
                     background: row.selected
-                        ? (list-fs.has-focus ? #0078d7 : #f0f0f0)
+                        ? (list-fs.has-focus ? #3e89f3 : #f0f0f0)
                         : transparent;
 
                     // State-image checkbox (CheckBoxes = true). 13x13 box,
@@ -445,9 +445,9 @@ export component LauncherWindow inherits DialogWindow {
                             ? white : #404040;
                         background: row.enabled
                             ? (row.selected && list-fs.has-focus
-                                ? white : #0078d7)
+                                ? white : #3e89f3)
                             : (row.selected && list-fs.has-focus
-                                ? #0078d7 : white);
+                                ? #3e89f3 : white);
 
                         if row.enabled : Path {
                             width: 9px;
@@ -455,7 +455,7 @@ export component LauncherWindow inherits DialogWindow {
                             x: 2px;
                             y: 3px;
                             stroke: row.selected && list-fs.has-focus
-                                ? #0078d7 : #ffffff;
+                                ? #3e89f3 : #ffffff;
                             stroke-width: 1.6px;
                             MoveTo { x: 0; y: 3; }
                             LineTo { x: 3; y: 6; }
@@ -516,11 +516,24 @@ export component LauncherWindow inherits DialogWindow {
                         width: 16px;
                         height: parent.height;
                         pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down
+                                && ev.button == PointerEventButton.right) {
+                                // WinForms ListView right-button-down
+                                // selects/focuses like a left press but
+                                // never fires ItemChecked — the state
+                                // image is a left-button-only target.
+                                list-fs.focus();
+                                if (!row.selected) {
+                                    root.selection-changed(i,
+                                        ev.modifiers.control,
+                                        ev.modifiers.shift);
+                                }
+                            }
                             if (ev.kind == PointerEventKind.up
                                 && ev.button == PointerEventButton.left) {
                                 // Clicking the list focuses it (C#
                                 // lstHotKeys gets focus on click) so the
-                                // selection paints #0078d7, not the
+                                // selection paints #3e89f3, not the
                                 // unfocused grey.
                                 list-fs.focus();
                                 root.row-toggled(i, !row.enabled);
@@ -542,6 +555,25 @@ export component LauncherWindow inherits DialogWindow {
                         width: parent.width - 16px;
                         height: parent.height;
                         pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down
+                                && ev.button == PointerEventButton.right) {
+                                // WinForms ListView default: right-click
+                                // on an unselected row selects it first
+                                // (Ctrl toggles it into the selection,
+                                // Shift ranges) and focuses the list; an
+                                // already-selected row keeps the
+                                // multi-selection (same rule as
+                                // command_list.slint). The FocusedItem
+                                // move on an already-selected row has no
+                                // launcher callback — the anchor stays,
+                                // matching the port's no-focus-rect model.
+                                list-fs.focus();
+                                if (!row.selected) {
+                                    root.selection-changed(i,
+                                        ev.modifiers.control,
+                                        ev.modifiers.shift);
+                                }
+                            }
                             if (ev.kind == PointerEventKind.up
                                 && ev.button == PointerEventButton.left) {
                                 list-fs.focus();

@@ -816,9 +816,10 @@ export component MenuDropPanel inherits Rectangle {
 /// The MenuStrip itself: 24px tall (AutoSize re-measure of menuStrip1 —
 /// designer `Size.Height=35` is stale; real render y33-56 under caption),
 /// titles
-/// left-aligned from x=9 (`Padding.Left`), ~29px item height centred,
-/// WinForms hover/open highlight approximated with the app's #316ac5
-/// dropdown-highlight language (white text on #316ac5).
+/// left-aligned from x=9 (`Padding.Left`), ~29px item height centred.
+/// Top-level hover/open highlight is the lighter MenuStrip-title colour —
+/// #bedbfc fill inside a 1px #3e89f3 frame (w8-ui-rendering F9) — NOT the
+/// dropdown item highlight #316ac5; text stays black.
 export component MenuStrip inherits Rectangle {
     width: 100%;
     // menuStrip1 `Size.Height` says 35, but `AutoSize` re-measures the
@@ -920,13 +921,21 @@ export component MenuStrip inherits Rectangle {
             // Keyboard highlight (menu mode) renders like hover/open.
             property <bool> lit: ta.has-hover || root.open-index == i
                 || (root.menu-kb && root.sel-top == i);
-            background: lit ? #316ac5 : transparent;
+            // Top-level MenuStrip item highlight (ToolStripProfessionalRenderer
+            // MenuItemPressedGradient / msocbvcrCBGradMenuTitleBkgd): a light
+            // #bedbfc fill framed by 1px #3e89f3 — measured on the Wine reference
+            // (screenshots/reference_main_with_menu.png, open "File" title) and
+            // distinct from the dropdown item highlight #316ac5.
+            background: lit ? #bedbfc : transparent;
+            border-width: lit ? 1px : 0px;
+            border-color: #3e89f3;
 
             lbl := Text {
                 x: 6px;
                 y: (parent.height - 14px) / 2;
                 text: t;
-                color: lit ? #ffffff : #000000;
+                // Light-blue title fill keeps the black menu text.
+                color: #000000;
                 font-size: 11px;
             }
 

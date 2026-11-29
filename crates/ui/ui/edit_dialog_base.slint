@@ -160,6 +160,15 @@ export component DlgButton inherits Rectangle {
     // C# `FontStyle.Bold` buttons (TrialForm Evaluate, expired-state
     // Purchase).
     in property <bool> bold: false;
+    // WinForms `Form.AcceptButton`: the default pushbutton is drawn with
+    // the themed *default* border — a visibly darker outline than sibling
+    // buttons so keyboard users can see which button Enter hits. The
+    // exact uxtheme metrics aren't recoverable from the reference
+    // source (the border is theme-drawn, not a managed color), so this
+    // uses the standard Win7 look: same 1px border, darker colour while
+    // enabled — #6d6d6d vs the normal #a6a6a6. Disabled buttons show no
+    // default distinction, matching WinForms.
+    in property <bool> default-button: false;
     height: 23px;
 
     // Win7-themed push button: rounded corners, subtle vertical face
@@ -168,7 +177,8 @@ export component DlgButton inherits Rectangle {
     // the flat grey plate WinForms draws.
     border-radius: 3px;
     border-width: 1px;
-    border-color: root.enabled ? #a6a6a6 : #c8c8c8;
+    border-color: !root.enabled ? #c8c8c8
+        : (root.default-button ? #6d6d6d : #a6a6a6);
     background: !root.enabled
         ? #e1e1e1
         : (ta.pressed
@@ -866,24 +876,29 @@ export component QuestionLink inherits Rectangle {
         enabled: root.enabled;
         space-pressed => { root.clicked(); }
 
-        Text {
+        link-text := Text {
             width: 100%;
             height: 100%;
             text: "?";
-            // WinForms LinkLabel defaults: LinkColor #0000EE,
-            // ActiveLinkColor #FF0000 on hover.
-            color: root.enabled ? (ta.has-hover ? #ff0000 : #0000ee)
+            // WinForms LinkLabel defaults: LinkColor = Color.Blue
+            // (#0000FF), ActiveLinkColor = Color.Red (#FF0000) on hover.
+            // VisitedLinkColor (#800080) is never reached — the help
+            // link doesn't navigate.
+            color: root.enabled ? (ta.has-hover ? #ff0000 : #0000ff)
                 : #6d6d6d;
             horizontal-alignment: center;
             vertical-alignment: center;
             font-size: 11px;
         }
-        // LinkLabel default LinkBehavior underlines the text.
+        // LinkLabel default LinkBehavior underlines the link TEXT only —
+        // the "?" glyph's width, centred in the 13px control, not the
+        // full control width.
         Rectangle {
             y: parent.height - 3px;
-            width: 100%;
+            x: (parent.width - link-text.preferred-width) / 2;
+            width: link-text.preferred-width;
             height: 1px;
-            background: root.enabled ? (ta.has-hover ? #ff0000 : #0000ee)
+            background: root.enabled ? (ta.has-hover ? #ff0000 : #0000ff)
                 : #6d6d6d;
         }
 
@@ -1109,6 +1124,9 @@ export component EditDialogBase inherits DialogWindow {
             width: 75px;
             height: 23px;
             text: "OK";
+            // C# `AcceptButton = btnOk` on every BaseEditForm — the
+            // themed default-button border marks which button Enter hits.
+            default-button: true;
             clicked => { root.ok(); }
         }
 
