@@ -395,12 +395,27 @@ impl Recorder {
     /// time); `None` samples `host.tick_count()` at dispatch like before.
     /// Always advances the clock; never fires `CommandsChanged`, exactly
     /// like the C#.
+    ///
+    /// Clock reads mirror the C# `SysHook_*Event` handlers, which call
+    /// `TimeGetTime()` TWICE per recorded event (reference
+    /// `RecordForm.SysHook_KeyboardEvent` rva=0x28930 / `SysHook_MouseEvent`
+    /// rva=0x28a78): `num = TimeGetTime() - _timeHolder` uses the FIRST
+    /// sample, then `_timeHolder` is re-armed with the SECOND sample.
+    /// Storing the delta's own timestamp instead would measure the next
+    /// delta from an earlier baseline and inflate every subsequent DELAY
+    /// by the inter-sample gap (~1 tick). On the hook-channel feed the
+    /// first sample is the proc's event-time stamp (`event_ms`); the
+    /// second is read here at dispatch — slightly later than the
+    /// original's in-proc second read, same role. `.max(now)` keeps the
+    /// baseline monotonic and above `ready_floor_ms` even if a backend's
+    /// clock reads backwards.
     fn add_delay(&mut self, host: &dyn PlatformHost, event_ms: Option<i64>) {
         let now = event_ms
             .unwrap_or_else(|| host.tick_count())
             .max(self.ready_floor_ms);
+        let now2 = host.tick_count().max(now);
         let delta = now - self.last_event_ms;
-        self.last_event_ms = now;
+        self.last_event_ms = now2;
         if delta > 1 {
             self.commands.push(shared(DelayCommand {
                 pause_in_milliseconds: delta.min(i32::MAX as i64) as i32,
@@ -1151,6 +1166,57 @@ mod tests {
         assert_eq!(rec.commands()[1].lock().unwrap().command_name(), "DELAY");
         let d = rec.commands()[1].lock().unwrap();
         assert!(d.describe()[1] == "9");
+    }
+
+    /// Scripted clock for the `TimeGetTime` double-read test: each
+    /// `tick_count()` pops the next queued value; the last value repeats.
+    struct SeqTickHost {
+        ticks: std::sync::Mutex<std::collections::VecDeque<i64>>,
+    }
+
+    impl SeqTickHost {
+        fn new(ticks: &[i64]) -> Self {
+            Self {
+                ticks: std::sync::Mutex::new(ticks.iter().copied().collect()),
+            }
+        }
+    }
+
+    impl PlatformHost for SeqTickHost {
+        fn tick_count(&self) -> i64 {
+            let mut q = self.ticks.lock().unwrap();
+            if q.len() > 1 {
+                q.pop_front().unwrap()
+            } else {
+                *q.front().unwrap_or(&0)
+            }
+        }
+    }
+
+    /// C# `SysHook_*Event` samples `TimeGetTime()` twice per event: the
+    /// DELAY delta uses the FIRST sample, `_timeHolder` is re-armed with
+    /// the SECOND. The next event's delta must therefore be measured
+    /// from the second sample of the previous event — NOT from the
+    /// timestamp that produced its own DELAY (that would inflate every
+    /// DELAY by the inter-sample gap).
+    #[test]
+    fn delay_baseline_uses_second_clock_sample() {
+        // start() consumes 1000; event1 reads 1010 (delta sample) then
+        // 1015 (baseline re-arm); event2 reads 1030 then 1032.
+        let host = SeqTickHost::new(&[1000, 1010, 1015, 1030, 1032]);
+        let settings = Settings::default();
+        let mut rec = Recorder::new();
+        assert!(rec.start(&host));
+
+        rec.on_key_event(0x41, KeyboardEventType::KeyDown, &host, &settings);
+        // delta = 1010 - 1000 = 10 -> DELAY 10; baseline re-armed to 1015.
+        rec.on_key_event(0x42, KeyboardEventType::KeyDown, &host, &settings);
+        // delta = 1030 - 1015 = 15 (single-sample code would give 20).
+        assert_eq!(rec.command_count(), 4);
+        assert_eq!(rec.commands()[0].lock().unwrap().command_name(), "DELAY");
+        assert_eq!(rec.commands()[0].lock().unwrap().describe()[1], "10");
+        assert_eq!(rec.commands()[2].lock().unwrap().command_name(), "DELAY");
+        assert_eq!(rec.commands()[2].lock().unwrap().describe()[1], "15");
     }
 
     #[test]
