@@ -102,8 +102,9 @@ impl Default for HotkeyEntry {
 
 impl HotkeyEntry {
     /// `MacroHotkey.TextRepresentation` -> `Hotkey.GetStringRepresentation`
-    /// (NOT `Hotkey.ToString`): no `"(none)"` shortcut, and `keyCode <= 57`
-    /// loses its first char — an empty chord displays as `"one"`.
+    /// (NOT `Hotkey.ToString`): no `"(none)"` shortcut, and vk 48-57
+    /// (D0-D9, IL-verified `bgt.un` bound) loses its first char — an
+    /// empty chord displays as `"None"`.
     pub fn hotkey_display(&self) -> String {
         keys_representation(self.vk, HotkeyModifiers(self.modifier))
     }
