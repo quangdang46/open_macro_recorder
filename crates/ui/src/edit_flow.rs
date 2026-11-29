@@ -4676,6 +4676,35 @@ mod tests {
         }
     }
 
+    /// W4-M12 / BG19: C# `playXTimesToolStripMenuItem_Click` has NO
+    /// empty-list guard — the "Enter the number of playbacks" prompt is
+    /// shown even on an empty list, `NumberOfPlaybacks` is persisted on
+    /// OK, `_tmpXTimesPlayback` stays latched until the NEXT
+    /// `PlaybackFinished`, and `Replay()` no-ops on `IsListEmpty()`.
+    /// The Ctrl+Shift+F5 shortcut reaches the handler because the child
+    /// item's `Enabled` is never cleared (only the "Play special" parent
+    /// is). The port pins the same bug-for-bug behaviour.
+    #[test]
+    fn play_x_times_on_empty_list_still_prompts_and_persists() {
+        let mut state = AppState::new();
+        state.settings.number_of_playbacks = 4;
+        // The prompt fires unconditionally — C# shows it on empty lists.
+        assert!(matches!(
+            state.menu_action("actions.play.x-times"),
+            MenuOutcome::PromptInteger(IntegerPrompt::PlayCount)
+        ));
+        // Apply step: latches restore + persists the count, then the
+        // playback request no-ops (C# `Replay()` `IsListEmpty` guard).
+        assert!(matches!(state.play_x_times(9), MenuOutcome::Handled));
+        assert_eq!(state.settings.number_of_playbacks, 9);
+        // The latched restore is released by the NEXT playback finish —
+        // even one belonging to a later, unrelated play (C#
+        // `_tmpXTimesPlayback` survives until `PlaybackFinished`).
+        let done = state.playback_finished(0, 0, false);
+        assert_eq!(state.settings.number_of_playbacks, 4);
+        assert_eq!(done.selected, None);
+    }
+
     // ---------- recording merge ----------
 
     #[test]

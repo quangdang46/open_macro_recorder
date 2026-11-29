@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::command::{parse_integer, parse_numeric, pause_execution};
 use crate::host::{PlatformHost, PlaybackHost};
-use crate::primitives::{ClipboardCompareType, KeyboardEventType};
+use crate::primitives::{culture_contains, ClipboardCompareType, KeyboardEventType};
 
 /// `Clipboard.SetDataObject(value, copy, 20, 150)` (`ClipboardHelper.cs:126`):
 /// WinForms retries the WRITE up to 20 times at 150 ms intervals (~3 s)
@@ -209,7 +209,10 @@ pub fn clipboard_value_matches(
     };
     match compare_type {
         ClipboardCompareType::Equals => t == compared_text,
-        ClipboardCompareType::Contains => t.contains(compared_text),
+        // C# `text.IndexOf(ComparedText) > -1` — culture-sensitive
+        // (CurrentCulture): collation-ignorable chars are skipped on both
+        // sides, so `"a\u{AD}b"` contains `"ab"` and vice versa.
+        ClipboardCompareType::Contains => culture_contains(t, compared_text),
         ClipboardCompareType::GreaterThan => {
             // `text.IsNumeric() && ComparedText.IsNumeric()` then `double.Parse` compare.
             match (parse_numeric(t), parse_numeric(compared_text)) {

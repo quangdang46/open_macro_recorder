@@ -710,18 +710,240 @@ pub fn keys_representation(vk: i32, mods: HotkeyModifiers) -> String {
     s + &name
 }
 
+// ---------------------------------------------------------------------------
+// Culture-sensitive string ops (`StringComparison.CurrentCulture`)
+// ---------------------------------------------------------------------------
+//
+// The C# `StartsWith(string)`/`IndexOf(string)`/`EndsWith(string)` overloads
+// used by `MacroCommand.CreateFromCommandString`, `ReadCommandsFromFile`,
+// `KeyboardCommand.GetCodeByKey` and `IfClipboardCommand.EvaluateCondition`
+// compare with the CURRENT CULTURE's linguistic rules, not ordinally.
+// Under en-US (and .NET 8/ICU — verified empirically against `dotnet run`,
+// see audit/w4-mcr-fuzz-proposals C1) that means:
+//
+// * "Collation-ignorable" chars in EITHER string are SKIPPED during the
+//   comparison: U+00AD soft hyphen, U+2060 word joiner, U+200B zero-width
+//   space, U+FEFF, tag chars, variation selectors, U+0000 NUL, etc. So
+//   `"LA\u{AD}BEL".StartsWith("LABEL")` is TRUE and
+//   `"Key\u{AD}Code5".IndexOf("KeyCode")` is 0 in C#.
+// * Whitespace (NBSP U+00A0, all Unicode spaces, controls) is NOT
+//   ignorable — it has a real sort weight.
+// * One equivalence class exists for our surface: U+212A KELVIN SIGN
+//   compares EQUAL to 'K' (both directions, case-sensitively — 'k' does
+//   NOT match). No other probed char equalled an ASCII letter; ligatures
+//   (U+FB00 "ff") and fullwidth forms do NOT expand/match.
+// * `IndexOf` returns the UTF-16 index of the first NON-IGNORABLE matched
+//   char, and callers then do blind `Substring(num + 3)`/`Substring(7)`
+//   UTF-16 slices — the port reproduces that arithmetic exactly.
+//
+// `String.op_Equality`/`switch` dispatch stays ordinal (C# string equality
+// is ordinal) — only the four comparison entry points below are
+// culture-aware.
+
+/// Chars .NET CurrentCulture comparison treats as ignorable (skipped).
+/// Empirically probed set (en-US, .NET 8 ICU): every probed
+/// default-ignorable format/control char EXCEPT the Hangul fillers
+/// U+115F/U+1160/U+3164/U+FFA0 and unassigned tag/variation-selector
+/// code points, which keep real weights. NBSP and all whitespace are
+/// deliberately absent.
+///
+/// U+0000 NUL is DELIBERATELY EXCLUDED: ICU treats it as zero-weight
+/// (verified: `"a\0b".IndexOf("ab") == 0`), but .NET Framework NLS —
+/// the reference's runtime — gives it a real weight
+/// (`"a\0b".IndexOf("\0") == 1` there; Microsoft ICU-vs-NLS doc notes
+/// .NET Framework prints 3 where .NET 5+/ICU prints 0). Keeping NUL
+/// ordinal preserves the UTF-16LE-no-BOM decode behaviour (fixture
+/// `52-utf16le-no-bom.mcr` -> every line unknown).
+pub(crate) fn is_collation_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{070F}'
+            | '\u{08E2}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{13438}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+/// Per-char comparison under en-US linguistic rules: ordinal equality
+/// plus the probed U+212A KELVIN SIGN == 'K' equivalence (symmetric).
+fn culture_char_eq(hay: char, needle: char) -> bool {
+    fn canon(c: char) -> char {
+        if c == '\u{212A}' {
+            'K'
+        } else {
+            c
+        }
+    }
+    canon(hay) == canon(needle)
+}
+
+/// Non-ignorable chars of `s` paired with their UTF-16 unit offset.
+fn significant_units(s: &str) -> Vec<(usize, char)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    for c in s.chars() {
+        if !is_collation_ignorable(c) {
+            out.push((pos, c));
+        }
+        pos += c.len_utf16();
+    }
+    out
+}
+
+/// `needle`'s significant chars (ignorable chars skipped — matching
+/// .NET, which ignores them on BOTH sides of the comparison).
+fn needle_units(needle: &str) -> Vec<char> {
+    needle.chars().filter(|&c| !is_collation_ignorable(c)).collect()
+}
+
+/// Port of `String.IndexOf(string)` (CurrentCulture): returns the
+/// UTF-16 unit index of the match start — the first NON-IGNORABLE
+/// matched char (leading ignorables are not part of the match).
+/// `None` when no match. An effectively-empty needle matches at 0,
+/// like .NET `IndexOf("")`.
+pub(crate) fn culture_index_of(haystack: &str, needle: &str) -> Option<usize> {
+    let needle = needle_units(needle);
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay = significant_units(haystack);
+    if hay.len() < needle.len() {
+        return None;
+    }
+    'outer: for i in 0..=(hay.len() - needle.len()) {
+        for (j, &nc) in needle.iter().enumerate() {
+            if !culture_char_eq(hay[i + j].1, nc) {
+                continue 'outer;
+            }
+        }
+        return Some(hay[i].0);
+    }
+    None
+}
+
+/// `String.IndexOf(needle) > -1` — the `IfClipboardCommand` Contains and
+/// `KeyboardCommand.GetCodeByKey` `KeyCode` checks.
+pub(crate) fn culture_contains(haystack: &str, needle: &str) -> bool {
+    culture_index_of(haystack, needle).is_some()
+}
+
+/// `String.StartsWith(string)` (CurrentCulture): the first
+/// non-ignorable chars of `haystack` must match `needle` in order
+/// (collation-ignorables on either side skipped; Kelvin == 'K').
+pub(crate) fn culture_starts_with(haystack: &str, needle: &str) -> bool {
+    let needle = needle_units(needle);
+    if needle.is_empty() {
+        return true;
+    }
+    let hay = significant_units(haystack);
+    if hay.len() < needle.len() {
+        return false;
+    }
+    needle
+        .iter()
+        .enumerate()
+        .all(|(j, &nc)| culture_char_eq(hay[j].1, nc))
+}
+
+/// `String.EndsWith(string)` (CurrentCulture): the last
+/// non-ignorable chars of `haystack` must match `needle` in order.
+pub(crate) fn culture_ends_with(haystack: &str, needle: &str) -> bool {
+    let needle = needle_units(needle);
+    if needle.is_empty() {
+        return true;
+    }
+    let hay = significant_units(haystack);
+    if hay.len() < needle.len() {
+        return false;
+    }
+    let off = hay.len() - needle.len();
+    needle
+        .iter()
+        .enumerate()
+        .all(|(j, &nc)| culture_char_eq(hay[off + j].1, nc))
+}
+
+/// Byte offset of UTF-16 unit `unit` in `s` — the inverse of
+/// `len_utf16` accumulation used by C# `Substring(n)` callers. A unit
+/// landing strictly inside an astral (surrogate-pair) char maps to that
+/// char's START: C# would emit a lone surrogate there (unrepresentable
+/// in `&str`), and keeping the whole char preserves the downstream
+/// "first char is non-ASCII" outcome. `unit` past the end clamps to
+/// `s.len()`.
+pub(crate) fn utf16_unit_to_byte(s: &str, unit: usize) -> usize {
+    let mut pos = 0usize;
+    for (byte, c) in s.char_indices() {
+        let units = c.len_utf16();
+        if unit < pos + units {
+            // `unit` inside this char -> its start boundary (exact for
+            // BMP where units == 1; char-start for a surrogate's
+            // second half, per the doc policy).
+            return byte;
+        }
+        pos += units;
+    }
+    s.len()
+}
+
+/// Byte length of the first `units` UTF-16 code units of `s` (a
+/// `Substring(0, n)` boundary). Same surrogate-split policy as
+/// [`utf16_unit_to_byte`]: a boundary inside an astral char resolves to
+/// that char's start, so the returned slice is always valid UTF-8.
+pub(crate) fn utf16_units_prefix_len(s: &str, units: usize) -> usize {
+    let mut pos = 0usize;
+    for (byte, c) in s.char_indices() {
+        let next = pos + c.len_utf16();
+        if units <= pos {
+            return byte;
+        }
+        if units < next {
+            return byte; // inside this char -> char start
+        }
+        pos = next;
+    }
+    s.len()
+}
+
+/// `key.Substring(7)` shared by [`vk_by_key_name`] and the strict
+/// `.mcr` path: drops the first 7 UTF-16 code units unconditionally
+/// (C# `Substring(7)` after the `IndexOf("KeyCode")` hit — NOT the match
+/// position). Surrogate-split tails go through `from_utf16_lossy`,
+/// matching [`crate::mcr::substring_utf16`].
+pub(crate) fn keycode_tail(key: &str) -> String {
+    String::from_utf16_lossy(&key.encode_utf16().skip(7).collect::<Vec<u16>>())
+}
+
 /// Port of `KeyboardCommand.GetCodeByKey` — inverse of `key_name_by_vk`,
 /// including the `"KeyCode<n>"` escape and the Return/Enter and
 /// Prior/PageUP / Next/PageDOWN aliases. Unknown names return 0.
 pub fn vk_by_key_name(key: &str) -> i32 {
     // C# `GetCodeByKey`: `key.IndexOf("KeyCode") > -1` (ANY position, not
-    // a prefix) then `int.Parse(key.Substring(7))` — an absolute UTF-16
+    // a prefix; culture-sensitive — `Key\u{AD}Code` and `\u{212A}eyCode`
+    // match) then `int.Parse(key.Substring(7))` — an absolute UTF-16
     // offset, whitespace-tolerant, and a FormatException on garbage that
     // aborts the .mcr read. This helper is the non-throwing variant used
     // by UI/CLI callers; the strict parse path lives in
     // `command_parsers::key_vk`. Out-of-range/invalid input yields 0.
-    if key.contains("KeyCode") {
-        let tail = String::from_utf16_lossy(&key.encode_utf16().skip(7).collect::<Vec<u16>>());
+    if culture_contains(key, "KeyCode") {
+        let tail = keycode_tail(key);
         if let Ok(parsed) = tail.trim().parse::<i32>() {
             return parsed;
         }

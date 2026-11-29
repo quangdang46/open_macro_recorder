@@ -15,9 +15,9 @@
 //! * [`parse_multiline`] / [`parse_multiline_with`] — multiline-string port
 //!   (`ReadCommandsFromMultilineString`): `Split('\n')`, skip
 //!   `IsNullOrWhiteSpace`, segment into [`parse_command_string`] — **no
-//!   delay-prefix handling**. `TrimEnd('\r')` IS applied, matching the
-//!   verified C# port (`reference-design`); the reference original passes the
-//!   raw segment, a documented CRLF divergence.
+//!   delay-prefix handling** and **no `\r` trim**: the reference original
+//!   passes the raw segment (trailing `\r` included) to
+//!   `CreateFromCommandString`.
 //! * [`parse_line`] — one raw line including the optional `<int> : ` delay
 //!   prefix; may produce 0, 1 or 2 commands (a synthesized `DELAY` plus the
 //!   real command).
@@ -72,6 +72,10 @@ use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::command::{MacroCommand, SharedCommand};
+use crate::primitives::{
+    culture_ends_with, culture_index_of, culture_starts_with, utf16_unit_to_byte,
+    utf16_units_prefix_len,
+};
 
 /// Parse error carrying the 1-based source line number and the raw
 /// (untrimmed) line text, mirroring where the C# `CreateFromCommandString`
@@ -234,14 +238,25 @@ pub fn register_command_parser(parser: Box<dyn CommandParser>) {
 // Line-level parsing
 // ---------------------------------------------------------------------------
 
-/// The `<int> : ` delay prefix: returns `(byte_end_of_prefix, value)` where
-/// `byte_end_of_prefix` is the index just past `" : "`. Mirrors
-/// `IndexOf(" : ")` + `int.TryParse(Substring(0, num))` — surrounding
-/// whitespace and a sign are allowed, overflow and non-numeric fail.
+/// The `<int> : ` delay prefix: returns `(byte_end_of_prefix, value)`.
+/// Mirrors `IndexOf(" : ")` + `int.TryParse(Substring(0, num))` —
+/// surrounding whitespace and a sign are allowed, overflow and
+/// non-numeric fail.
+///
+/// `IndexOf` is culture-sensitive (CurrentCulture): collation-ignorable
+/// chars inside the separator span are skipped (`"5 :\u{AD} DELAY"`
+/// still finds the prefix), and the returned index is the first
+/// NON-IGNORABLE matched UTF-16 unit. `Substring(num + 3)` is then a
+/// blind +3-unit slice — NOT the end of the ignorable-extended match —
+/// reproduced via [`utf16_unit_to_byte`].
 fn delay_prefix(text: &str) -> Option<(usize, i32)> {
-    let idx = text.find(" : ")?;
-    let ms = text[..idx].trim().parse::<i32>().ok()?;
-    Some((idx + " : ".len(), ms))
+    let num = culture_index_of(text, " : ")?;
+    // `Substring(0, num)` — `num` is always a char boundary (it is the
+    // UTF-16 offset of a significant char).
+    let byte_start = utf16_unit_to_byte(text, num);
+    let ms = text[..byte_start].trim().parse::<i32>().ok()?;
+    let end = utf16_unit_to_byte(text, num + " : ".len());
+    Some((end, ms))
 }
 
 /// `Substring(start)` counting UTF-16 code units, like the C#
@@ -316,10 +331,13 @@ fn command_from_string(
             return build_matched(&**f, MatchedLine::Bare { keyword: text }, ctx).map(Some);
         }
     }
-    // C# `StartsWith("LABEL")` / `StartsWith("COMMENT")` + `Substring`.
+    // C# `StartsWith("LABEL")` / `StartsWith("COMMENT")` + `Substring` —
+    // culture-sensitive (CurrentCulture): collation-ignorable chars are
+    // skipped, so `LA\u{AD}BEL` matches `LABEL`. The payload offset is
+    // still the absolute UTF-16 `Substring(8)`/`Substring(10)`.
     for f in factories {
         for &(prefix, offset) in f.line_prefixes() {
-            if text.starts_with(prefix) {
+            if culture_starts_with(text, prefix) {
                 let payload = substring_utf16(text, offset).ok_or_else(|| {
                     ParseError::new(
                         ctx,
@@ -340,9 +358,17 @@ fn command_from_string(
             }
         }
     }
-    // Trailing `" :"` stripped once (C# `EndsWith(" :")` + `Substring`), then
-    // split on the literal `" : "` keeping empty fields.
-    let stripped = text.strip_suffix(" :").unwrap_or(text);
+    // Trailing `" :"` stripped once — `EndsWith(" :")` is culture-sensitive
+    // (CurrentCulture), so `"X : Y :\u{AD}"` still strips; the strip is the
+    // blind `Substring(0, Length - 2)` UTF-16 slice, removing the LAST TWO
+    // UNITS regardless of where the match sat. Then split on the literal
+    // `" : "` keeping empty fields.
+    let stripped = if culture_ends_with(text, " :") {
+        let total_units: usize = text.chars().map(char::len_utf16).sum();
+        &text[..utf16_units_prefix_len(text, total_units.saturating_sub(2))]
+    } else {
+        text
+    };
     let fields: Vec<&str> = stripped.split(" : ").collect();
     let keyword = fields[0];
     for f in factories {
@@ -653,11 +679,13 @@ pub fn parse_commands_lossy(text: &str) -> Vec<SharedCommand> {
     out
 }
 
-/// `ReadCommandsFromMultilineString` port: `Split('\n')`, skip
-/// `IsNullOrWhiteSpace` segments, then
-/// [`parse_command_string`] — **no `<int> : ` delay prefix**.
-/// `TrimEnd('\r')` IS applied (verified-C#-port behaviour; the reference
-/// original does not trim — see module docs).
+/// `ReadCommandsFromMultilineString` port: `Split('\n')` with
+/// `RemoveEmptyEntries`, skip `IsNullOrWhiteSpace` segments, then
+/// [`parse_command_string`] — **no `<int> : ` delay prefix** and **no
+/// `\r` trim**: the reference original passes the raw segment
+/// (trailing `\r` included) to `CreateFromCommandString`, so bare
+/// keywords keep their `\r` and miss the switch while `int.Parse`
+/// fields still accept it as trailing whitespace.
 /// Uses the global [`register_command_parser`] registry.
 pub fn parse_multiline(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
     crate::command_parsers::register_all();
@@ -671,8 +699,10 @@ pub fn parse_multiline(text: &str) -> Result<Vec<SharedCommand>, ParseError> {
 /// [`parse_multiline`] with an explicit factory table, returning
 /// [`ParsedCommand`]s (keeps `play_macro_file`).
 ///
-/// `TrimEnd('\r')` is applied to each segment (verified-C#-port behaviour;
-/// the reference original does not trim — see module docs).
+/// Segments are passed RAW (no `TrimEnd('\r')`) — the reference
+/// `ReadCommandsFromMultilineString` does not trim; the earlier trim was
+/// the verified-C#-port (`reference-design`) approximation and has been
+/// reverted for 1:1 fidelity with the reference original.
 pub fn parse_multiline_with(
     text: &str,
     factories: &[Box<dyn CommandParser>],
@@ -681,17 +711,16 @@ pub fn parse_multiline_with(
     for (i, segment) in text.split('\n').enumerate() {
         // C# `ReadCommandsFromMultilineString`: `IsNullOrWhiteSpace`
         // segment check on the RAW segment, then
-        // `CreateFromCommandString(text.TrimEnd('\r'))` — trailing `\r`
-        // IS stripped before the keyword switch.
+        // `CreateFromCommandString(text)` on the UNTRIMMED segment —
+        // a trailing `\r` stays in `vData`.
         if segment.trim().is_empty() {
             continue;
         }
-        let line = segment.trim_end_matches('\r');
         let ctx = LineCtx {
             number: i + 1,
-            raw: line,
+            raw: segment,
         };
-        if let Some(parsed) = command_from_string(line, factories, &ctx)? {
+        if let Some(parsed) = command_from_string(segment, factories, &ctx)? {
             out.push(parsed);
         }
     }
@@ -1104,28 +1133,34 @@ mod tests {
     // -- multiline variant ----------------------------------------------------
 
     #[test]
-    fn multiline_trims_cr_and_has_no_delay_prefix() {
+    fn multiline_keeps_cr_and_has_no_delay_prefix() {
         let log = new_log();
         let f = std_factories(&log);
         // `100 : GOTO : x` stays a single unknown line (no prefix strip);
-        // C# `TrimEnd('\r')` strips the segment's trailing `\r` before the
-        // keyword switch; `DELAY : 5` still parses as a field command.
+        // The reference `ReadCommandsFromMultilineString` does NOT trim:
+        // the `GOTO : y\r` segment keeps its `\r` inside `array[1]`
+        // (fields payload `y\r`), while `DELAY : 5` (LF-terminated, no
+        // `\r`) still parses as a field command — `int.Parse` accepts
+        // trailing whitespace either way.
         let cmds = parse_multiline_with("100 : GOTO : x\nGOTO : y\r\nDELAY : 5\n", &f).unwrap();
         assert_eq!(cmds.len(), 2);
         assert_eq!(
             dump(&log),
-            vec!["fields:GOTO:GOTO|y", "fields:DELAY:DELAY|5"]
+            vec!["fields:GOTO:GOTO|y\r", "fields:DELAY:DELAY|5"]
         );
     }
 
     #[test]
-    fn multiline_skips_whitespace_segments() {
+    fn multiline_keeps_cr_so_bare_keywords_miss() {
         let log = new_log();
         let f = std_factories(&log);
-        // `ENDIF\r` parses after `TrimEnd('\r')` — both segments match.
+        // `ENDIF\r` is NOT the bare keyword `ENDIF` (the reference
+        // original passes the raw `\n`-split segment) — it falls through
+        // to the field split as unknown `ENDIF\r` and is skipped; the
+        // LF-terminated `ENDIF` still matches.
         let cmds = parse_multiline_with("\n   \nENDIF\r\nENDIF\n", &f).unwrap();
-        assert_eq!(cmds.len(), 2);
-        assert_eq!(dump(&log), vec!["bare:ENDIF", "bare:ENDIF"]);
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(dump(&log), vec!["bare:ENDIF"]);
     }
 
     // -- fixture corpus smoke tests -------------------------------------------

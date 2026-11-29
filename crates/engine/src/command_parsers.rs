@@ -29,8 +29,8 @@ use crate::commands_wait::{
 };
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{
-    vk_by_key_name, ClipboardCompareType, CoordinatesMode, HotkeyModifiers, KeyboardEventType,
-    MouseEventCodes, Rect,
+    culture_contains, culture_starts_with, keycode_tail, vk_by_key_name, ClipboardCompareType,
+    CoordinatesMode, HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect,
 };
 
 /// Shared `fields[0]`-dispatch prelude: every parser here only handles the
@@ -47,9 +47,11 @@ fn fields<'a>(matched: MatchedLine<'a>) -> Result<(&'a str, Vec<&'a str>), Strin
 /// 7-char skip, `int.Parse` allows surrounding whitespace and throws on
 /// malformed/overflow input. Otherwise the key-name table, unknown → 0.
 fn key_code_strict(key: &str) -> Result<i32, String> {
-    if key.contains("KeyCode") {
+    // `IndexOf("KeyCode")` is culture-sensitive: collation-ignorable
+    // chars are skipped (`Key\u{AD}Code5` hits) and U+212A == 'K'.
+    if culture_contains(key, "KeyCode") {
         // C# `key.Substring(7)` counts UTF-16 code units.
-        let tail = String::from_utf16_lossy(&key.encode_utf16().skip(7).collect::<Vec<u16>>());
+        let tail = keycode_tail(key);
         return tail
             .trim()
             .parse::<i32>()
@@ -193,20 +195,25 @@ fn substring1(s: &str) -> Result<String, String> {
 fn parse_mouse(fields: &[&str]) -> Result<MouseCommand, String> {
     let xs = field(fields, 1)?;
     let ys = field(fields, 2)?;
-    let (x_text, y_text, coordinates_mode) = if let Some(rest) = xs.strip_prefix('R') {
+    // `xs.StartsWith("R")`/`("C")` is culture-sensitive (CurrentCulture):
+    // leading collation-ignorable chars are skipped (`\u{AD}R10` matches
+    // `R`), then BOTH fields lose their first UTF-16 unit blindly via
+    // `Substring(1)` — including the ignorable itself, which is why
+    // `\u{AD}R10` then fails `int.Parse("R10")` exactly like C#.
+    let (x_text, y_text, coordinates_mode) = if culture_starts_with(xs, "R") {
         (
-            rest,
+            substring1(xs)?,
             substring1(ys)?,
             CoordinatesMode::RelativeToForegroundWnd,
         )
-    } else if let Some(rest) = xs.strip_prefix('C') {
+    } else if culture_starts_with(xs, "C") {
         (
-            rest,
+            substring1(xs)?,
             substring1(ys)?,
             CoordinatesMode::RelativeToCurrentMousePosition,
         )
     } else {
-        (xs, ys.to_string(), CoordinatesMode::Absolute)
+        (xs.to_string(), ys.to_string(), CoordinatesMode::Absolute)
     };
     let event = MouseEventCodes::from_event_name(field(fields, 3)?)?;
     // `if (MouseEventCode == Wheel) WheelDelta = int.Parse(array[4])` —
@@ -217,7 +224,7 @@ fn parse_mouse(fields: &[&str]) -> Result<MouseCommand, String> {
         0
     };
     Ok(MouseCommand {
-        mouse_x: parse_int(x_text)?,
+        mouse_x: parse_int(&x_text)?,
         mouse_y: parse_int(&y_text)?,
         mouse_event_code: event,
         wheel_delta,
@@ -426,8 +433,15 @@ pub struct IfParser;
 fn pixel_xy(fields: &[&str]) -> Result<(i32, i32, bool), String> {
     let xs = field(fields, 1)?;
     let ys = field(fields, 2)?;
-    if let Some(stripped) = xs.strip_prefix('R') {
-        Ok((parse_int(stripped)?, parse_int(&substring1(ys)?)?, true))
+    // `xs.StartsWith("R")` — culture-sensitive like `Mouse`'s prefix
+    // (collation-ignorables skipped); `Substring(1)` drops the first
+    // UTF-16 unit of BOTH fields blindly.
+    if culture_starts_with(xs, "R") {
+        Ok((
+            parse_int(&substring1(xs)?)?,
+            parse_int(&substring1(ys)?)?,
+            true,
+        ))
     } else {
         Ok((parse_int(xs)?, parse_int(ys)?, false))
     }

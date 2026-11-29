@@ -120,7 +120,7 @@ fn assert_file_aborts_at(name: &str, line: usize) {
 #[test]
 fn fuzz_abort_fixtures_fail_at_pinned_first_line() {
     for (name, line) in [
-        ("70-fuzz-culture-ignorable.mcr", 9),
+        ("70-fuzz-culture-ignorable.mcr", 8),
         ("71-fuzz-enumparse-events.mcr", 2),
         ("72-fuzz-image-payloads.mcr", 1),
         ("75-fuzz-int-forms.mcr", 9),
@@ -140,32 +140,38 @@ fn fuzz_abort_fixtures_fail_at_pinned_first_line() {
 // 70 — culture-ignorable characters in keyword/separator positions.
 // ---------------------------------------------------------------------------
 
-/// `StartsWith`/`IndexOf`/`EndsWith` are ordinal in the port: U+00AD soft
-/// hyphen, U+2060 word joiner and U+00A0 NBSP break the matches Rust-side.
-/// VERIFY: if .NET's linguistic comparison treats these as ignorable the
-/// C# results differ (proposal 70 is explicitly [VERIFY] unknown).
+/// RESOLVED (W4-M11): .NET `StartsWith`/`IndexOf`/`EndsWith` use
+/// CurrentCulture linguistic comparison — collation-ignorable chars
+/// (U+00AD soft hyphen, U+2060 word joiner, verified empirically against
+/// .NET 8/ICU en-US) are SKIPPED on both sides, while NBSP U+00A0 has a
+/// real weight and does NOT match. The port now replicates this via
+/// `primitives::culture_*` (`LA\u{AD}BEL` parses as `LABEL`,
+/// `Key\u{AD}Code5` hits the `KeyCode` escape then fails
+/// `int.Parse("e5")` -> line 8 aborts the file, matching C#).
 #[test]
 fn fuzz70_culture_ignorable_per_line() {
     assert_line_outcomes(
         "70-fuzz-culture-ignorable.mcr",
         &[
-            Outcome::Skip, // LA\u{ad}BEL : x — soft hyphen inside keyword
-            // LABEL\u{2060} : x — WORD JOINER eaten by Substring(8) -> " x"
+            // LA\u{ad}BEL : x — soft hyphen ignored -> StartsWith("LABEL")
+            // hits; Substring(8) drops L,A,\u{ad},B,E,L,' ',':' -> " x".
             Outcome::Ok(&["LABEL :  x"]),
-            Outcome::Skip, // MOU\u{ad}SE
+            // LABEL\u{2060} : x — WORD JOINER after the prefix; same
+            // Substring(8) -> " x".
+            Outcome::Ok(&["LABEL :  x"]),
+            Outcome::Skip, // MOU\u{ad}SE — field keywords are ordinal `switch`
             Outcome::Skip, // 5\u{ad} : DELAY — soft hyphen inside int prefix
-            Outcome::Skip, // ENDIF\u{a0}:
+            Outcome::Skip, // ENDIF\u{a0}: — NBSP is NOT ignorable/whitespace-eq
             // "Click\u{a0}:" has no trailing " : " strip; event name
             // "Click\u{a0}:" is unknown -> default LeftButtonDown.
-            // VERIFY: .NET Enum.Parse/trim semantics for the NBSP tail.
             Outcome::Ok(&["Mouse : 1 : 2 : LeftButtonDown : 0 : 0 : 0"]),
             Outcome::Skip, // DELAY\u{a0}:\u{a0}5 — NBSP is not " : "
-            // VERIFY: C# `IndexOf("KeyCode")` uses linguistic comparison —
-            // U+00AD inside "Key\u{ad}Code5" MAY match there (-> keycode 5)
-            // while Rust `contains` cannot (-> key "none", code 0).
-            Outcome::Ok(&["Keyboard : none : KeyPress"]),
-            // \u{ad}R10 coord -> int.Parse fails (VERIFY: .NET may ignore
-            // the soft hyphen and parse R10 -> X=10).
+            // Key\u{ad}Code5 — IndexOf("KeyCode") ignores the soft hyphen
+            // -> Substring(7) = "e5" -> int.Parse fails -> ABORT (line 8).
+            Outcome::Err,
+            // \u{ad}R10 coord: StartsWith("R") ignores the soft hyphen ->
+            // Substring(1) = "R10" -> int.Parse fails -> ABORT (unreached
+            // per-line; the file dies at line 8 first, like C#).
             Outcome::Err,
         ],
     );
@@ -298,36 +304,62 @@ fn fuzz72_image_payloads_per_line() {
 // 73 — multiline CRLF entry (KNOWN divergence, proposal 73).
 // ---------------------------------------------------------------------------
 
-/// The fixture is CRLF-terminated. FILE entry (`csharp_lines`/`ReadLine`)
-/// consumes `\r\n` so lines carry no `\r`; MULTILINE entry
-/// (`parse_multiline`) strips a trailing `\r` per segment
-/// (`trim_end_matches('\\r')`, verified-C#-port behaviour). The REFERENCE
-/// original does NOT strip `\r` in `ReadCommandsFromMultilineString` —
-/// bare keywords would keep `\r` and miss the switch (SKIP), `appear\r`
-/// != `appear`, and payloads would retain `\r`. This is a DOCUMENTED
-/// divergence (mcr.rs module docs / docs/internal notes.md); this test pins
-/// the PORT's actual behaviour: both entries yield the SAME 23 commands.
+/// RESOLVED (W4-M11): the REFERENCE `ReadCommandsFromMultilineString`
+/// does NOT trim — it passes each raw `Split('\n')` segment (trailing
+/// `\r` included) to `CreateFromCommandString`. The port's earlier
+/// `TrimEnd('\r')` was the verified-C#-port (`reference-design`)
+/// approximation and has been reverted. Consequences, all pinned here:
+/// the nine bare keywords keep their `\r`, miss the ordinal switch and
+/// are SKIPPED (14 of 23 lines produce commands); field commands keep
+/// `\r` inside payloads (`GOTO : lbl\r` -> label `lbl\r`,
+/// `SET CLIPBOARD`/`TYPE TEXT`/`RUN CSHARP` texts retain `\r`);
+/// `int.Parse` fields still parse (`5\r` trims as whitespace);
+/// `WAIT FOR : t : appear\r` mismatches `== "appear"` -> `disappear`.
 #[test]
-fn fuzz73_multiline_crlf_file_and_multiline_agree() {
+fn fuzz73_multiline_crlf_file_and_multiline_diverge() {
     openrecorder_engine::register_command_parsers();
     let text = fixture_text("73-fuzz-multiline-crlf.mcr");
     let file_cmds = mcr::parse_commands(&text).unwrap();
     let multi_cmds = mcr::parse_multiline(&text).unwrap();
     assert_eq!(file_cmds.len(), 23);
-    assert_eq!(to_lines(&file_cmds), to_lines(&multi_cmds));
-    let got = to_lines(&file_cmds);
-    // Spot pins: bare keywords parse (reference would SKIP them on the
-    // multiline entry because of the retained `\r`), `DELAY : -3` is a
-    // real negative delay, and `SET CLIPBOARD : a :: b` unescapes ` :: `.
-    assert!(got.contains(&"DELAY : -3".to_string()), "{got:?}");
+    // 9 bare-keyword lines (`...\r`) are unknown on the multiline entry;
+    // the 14 field-command lines still parse (with `\r` in payloads).
+    assert_eq!(multi_cmds.len(), 14);
+    let file_lines = to_lines(&file_cmds);
+    let multi_lines = to_lines(&multi_cmds);
+    // No bare-keyword command survives on the multiline entry.
+    for bare in [
+        "BREAKPOINT",
+        "ENDIF",
+        "ELSE",
+        "ENDREPEAT",
+        "EXIT LOOP",
+        "PAUSE PLAYBACK",
+        "PASTE",
+        "CLEAR CLIPBOARD",
+        "WAIT FOR CURSOR",
+    ] {
+        assert!(
+            !multi_lines.iter().any(|l| l == bare),
+            "multiline kept bare {bare}: {multi_lines:?}"
+        );
+    }
+    // `DELAY : -3\r` still parses (int.Parse trims `\r`).
+    assert!(multi_lines.contains(&"DELAY : -3".to_string()), "{multi_lines:?}");
+    // `appear\r` != `appear` -> Exists=false -> disappear; the missing
+    // `array[3]` tail leaves the C# try{} defaults (ms=0, regex=0).
     assert!(
-        got.contains(&"SET CLIPBOARD : a : b : 0 : Please enter the text to store in clipboard:".to_string()),
-        "{got:?}"
+        multi_lines.contains(&"WAIT FOR : t : disappear : 0 : 0".to_string()),
+        "{multi_lines:?}"
     );
-    assert!(got.contains(&"WAIT FOR : t : disappear : 5 : 0".to_string()));
-    assert!(got.contains(&"Mouse : 1 : 2 : Wheel : 10 : 0 : 0".to_string()));
-    // No command's serialized line retains a `\r`.
-    assert!(got.iter().all(|l| !l.contains('\r')), "{got:?}");
+    // Payloads retain the trailing `\r` verbatim.
+    assert!(multi_lines.iter().any(|l| l == "GOTO : lbl\r"), "{multi_lines:?}");
+    assert!(
+        multi_lines.iter().any(|l| l.contains('\r')),
+        "expected \r-bearing payloads: {multi_lines:?}"
+    );
+    // File entry is unaffected (ReadLine consumes \r\n).
+    assert!(file_lines.iter().all(|l| !l.contains('\r')), "{file_lines:?}");
 }
 
 // ---------------------------------------------------------------------------
