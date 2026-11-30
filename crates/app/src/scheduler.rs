@@ -21,15 +21,23 @@
 //!   entries whose plist is absent, so a user-deleted LaunchAgent is
 //!   not resurrected every launch — matching the reference original,
 //!   which never re-registers at startup (Task Scheduler owns
-//!   persistence) and the Windows side, where unelevated
-//!   `schtasks /create /f` silently fails (W3-M8/F3). OneTime entries
-//!   whose picked start has passed are skipped entirely — re-arming a
-//!   fired "once" task is the w10-registry-equiv re-fire bug.
+//!   persistence). OneTime entries whose picked start has passed are
+//!   skipped entirely — re-arming a fired "once" task is the
+//!   w10-registry-equiv re-fire bug.
 //! - **Windows**: `schtasks /create /tn "<file> - Macro" /tr ... /f
 //!   /rl HIGHEST /it` — the xplat argument strings (lowercase `/sc`,
 //!   `/sd yyyy/MM/dd`) plus `/rl HIGHEST` and `/it`, matching the
 //!   original WinForms `RunLevel.Highest` + `LogonType.InteractiveToken`
-//!   (xplat itself drops both; we follow the original reference).
+//!   (xplat itself drops both; we follow the original reference). Two
+//!   deviations from the xplat `WriteSchtasks` shell-out, both toward
+//!   the original's `RegisterTaskDefinition` semantics (b2q):
+//!   `apply_all` skips entries whose recorded spec fingerprint
+//!   (`scheduled.applied.json` sidecar) is unchanged — no per-launch
+//!   `/create /f`, so deleted tasks stay deleted and repetition
+//!   anchors survive restarts — and a reported nonzero schtasks exit
+//!   surfaces as [`ApplyOutcome::Failed`] instead of an unconditional
+//!   `Applied` (runners without a status channel keep the old
+//!   best-effort `Applied`).
 //! - **other platforms**: [`ApplyOutcome::UnsupportedPlatform`]; the C#
 //!   `OperatingSystem.IsMacOS()/IsWindows()` chain silently no-ops there,
 //!   we surface the outcome so callers can report it.
@@ -49,9 +57,11 @@
 //!   variant *did* `Clear()`; the Avalonia one is our reference).
 //! - `Save` swallows I/O errors; `save()` here returns `io::Result` so
 //!   callers can log, matching `settings_store::save_settings`.
-//! - The plist `<string>` values are interpolated unescaped, exactly like
-//!   the C# interpolated raw string (a file path containing `&` or `<`
-//!   would produce invalid XML — same bug, documented).
+//! - The plist `<string>` values ARE XML-escaped ([`xml_escape`]): the
+//!   xplat reference interpolated them raw, so a file path containing
+//!   `&`/`<`/`>` produced invalid XML that launchd refuses to load.
+//!   The original WinForms product has no plist at all, so there is no
+//!   reference bug to preserve — escaping is the strict fix (xv3).
 //! - `launchctl` is invoked as `unload "<plist>" 2>/dev/null; load "<plist>"`
 //!   — the C# passes that whole string to `ProcessStartInfo.Arguments`
 //!   where no shell interprets it; our [`CommandRunner`] runs it through
@@ -293,6 +303,21 @@ pub trait CommandRunner {
             .join(" ");
         self.run(program, &quoted);
     }
+
+    /// [`run_argv`] plus the child's exit status: `Some(true)` on a zero
+    /// exit, `Some(false)` on a nonzero exit or a killed/timed-out
+    /// child, `None` when the status cannot be determined (spawn
+    /// failure is `Some(false)` — the command definitively did not
+    /// run). The default forwards to [`run_argv`] and reports `None`,
+    /// preserving the C# `Run` swallow-everything contract for runners
+    /// that cannot report status; [`ProcessRunner`] overrides with a
+    /// real status so `schtasks /create` failures surface as
+    /// [`ApplyOutcome::Failed`] (the `RegisterTaskDefinition` throw
+    /// analogue — b2q/K13).
+    fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
+        self.run_argv(program, args);
+        None
+    }
 }
 
 /// `ProcessStartInfo.WaitForExit(10000)` — wait up to 10s, then kill so a
@@ -343,6 +368,22 @@ impl CommandRunner for ProcessRunner {
         if let Ok(mut child) = std::process::Command::new(program).args(args).spawn() {
             wait_exit_timeout(&mut child);
         }
+    }
+
+    fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
+        // Same direct-spawn shape as `run_argv` (C# `ProcessStartInfo`
+        // argv form — no shell), but keep the exit status instead of
+        // discarding it. A spawn failure means the command never ran:
+        // report `Some(false)` so callers see a definitive failure.
+        let mut child = match std::process::Command::new(program).args(args).spawn() {
+            Ok(c) => c,
+            // Spawn failure = the command definitively never ran.
+            Err(_) => return Some(false),
+        };
+        wait_exit_timeout(&mut child);
+        // After `wait_exit_timeout` the child has exited (or been
+        // killed); `try_wait` reaps the status without blocking.
+        child.try_wait().ok()?.map(|s| s.success())
     }
 }
 
@@ -430,9 +471,9 @@ impl ScheduledMacros {
     }
 
     /// `SchedulerDialog` OK click: apply the OS task, then upsert the
-    /// entry (same `.mcr` file replaces the previous one — the OS task
-    /// name is identical so the original overwrites too) and save.
-    /// Returns what [`apply`] reported.
+    /// entry (same task name — the file's basename — replaces the
+    /// previous one; the OS task name is identical so the original
+    /// overwrites too) and save. Returns what [`apply`] reported.
     pub fn register(&mut self, entry: &ScheduledMacro, env: &SchedulerEnv) -> ApplyOutcome {
         let outcome = self.apply(entry, env);
         // C# `btnOK_Click` -> `Apply(m)` THROWS on a plist write failure,
@@ -442,7 +483,16 @@ impl ScheduledMacros {
         if matches!(outcome, ApplyOutcome::Failed(_)) {
             return outcome;
         }
-        match self.all.iter().position(|m| m.file == entry.file) {
+        // Upsert key is the OS task name (file basename), NOT the full
+        // path: two `.mcr` files sharing a basename map to ONE schtasks
+        // task / launchd plist (`Path.GetFileName(file) + " - Macro"`),
+        // so keeping both entries would leave a permanent phantom whose
+        // registration is always overwritten by the other (F5/b2q).
+        // Keying by task name keeps `scheduled.json` 1:1 with the OS
+        // tasks — the store is a port invention (the original has no
+        // list), so there is no C# upsert semantics to contradict.
+        let new_task_name = task_name(entry);
+        match self.all.iter().position(|e| task_name(e) == new_task_name) {
             Some(i) => self.all[i] = entry.clone(),
             None => self.all.push(entry.clone()),
         }
@@ -464,17 +514,49 @@ impl ScheduledMacros {
         Some(store)
     }
 
+    /// apply_all gate: should `apply` run for this entry at startup?
+    ///
+    /// - **macOS**: the LaunchAgent plist IS the registration, so the
+    ///   gate is "plist exists" — a user-deleted agent is NOT
+    ///   resurrected; an existing-but-changed plist is healed
+    ///   ([`write_launchd`] itself skips byte-identical rewrites).
+    /// - **Windows**: `schtasks` has no cheap unelevated existence probe
+    ///   (the runner cannot capture `/query` output), so the gate is a
+    ///   spec-marker check — [`schtasks_spec_is_current`] compares the
+    ///   entry+exe fingerprint recorded at the last successful
+    ///   `/create` ([`record_schtasks_marker`]). An unchanged spec is
+    ///   skipped entirely: no per-launch `/create /f`, so the schtasks
+    ///   repetition anchor is not reset on every app start / `/a /c`
+    ///   firing, and a user-deleted task stays deleted (b2q — the
+    ///   Windows analogue of the macOS plist probe + identical-plist
+    ///   skip). A changed entry (edited `scheduled.json`, moved exe)
+    ///   still re-registers — the heal path is preserved.
+    /// - **other platforms**: always `true`; `apply` reports
+    ///   [`ApplyOutcome::UnsupportedPlatform` anyway.
+    fn apply_all_gate(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+        if cfg!(target_os = "macos") {
+            Self::plist_path(m, &env.launchd_dir).exists()
+        } else if cfg!(windows) {
+            !self.schtasks_spec_is_current(m, env)
+        } else {
+            true
+        }
+    }
+
     /// C# `ApplyAll()` — the startup heal path (`load_and_apply_all`).
     ///
     /// The reference original has NO startup re-registration at all:
     /// scheduled tasks live in Windows Task Scheduler and persist (or
     /// stay deleted) without the app's involvement. The xplat port's
     /// `ApplyAll` exists to heal drift (moved exe, edited entry), so we
-    /// keep it — but only for registrations that still exist. On macOS
-    /// a missing plist means the user deleted the LaunchAgent (or it
-    /// was never written); recreating it every launch would resurrect
-    /// deleted schedules, an asymmetry vs Windows where the same
-    /// unelevated `schtasks /create /f` fails silently (W3-M8/F3).
+    /// keep it — gated per-platform by [`apply_all_gate`]. On macOS a
+    /// missing plist means the user deleted the LaunchAgent (or it was
+    /// never written); on Windows the recorded-spec marker means an
+    /// unchanged `/create` is not re-emitted at all, so a user-deleted
+    /// task stays deleted AND the schtasks repetition anchor survives
+    /// every app start (b2q — pre-fix every launch re-`/create /f`-ed
+    /// every entry, resurrecting deletions when elevated and resetting
+    /// `/st`/`/sd` clocks).
     /// Explicit (re)scheduling via [`ScheduledMacros::register`] /
     /// [`ScheduledMacros::apply`] is unaffected and still writes.
     ///
@@ -490,7 +572,7 @@ impl ScheduledMacros {
     /// future produces a byte-identical spec and is unaffected.
     pub fn apply_all(&self, env: &SchedulerEnv) {
         for m in &self.all {
-            if !self.os_registration_present(m, env) {
+            if !self.apply_all_gate(m, env) {
                 continue;
             }
             if m.frequency == Frequency::OneTime && onetime_pick_passed(m) {
@@ -498,23 +580,6 @@ impl ScheduledMacros {
             }
             self.apply(m, env);
         }
-    }
-
-    /// Whether the OS-side registration for `m` still exists — the
-    /// "was this schedule deleted?" probe for [`apply_all`]. macOS: the
-    /// LaunchAgent plist IS the registration, so its absence means
-    /// deleted/never-created. Windows has no cheap unelevated probe
-    /// (`schtasks /query` needs output capture the runner lacks), and
-    /// the re-`/create` there fails silently anyway — always `true`,
-    /// preserving the xplat heal attempt.
-    #[cfg(target_os = "macos")]
-    fn os_registration_present(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
-        Self::plist_path(m, &env.launchd_dir).exists()
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn os_registration_present(&self, _m: &ScheduledMacro, _env: &SchedulerEnv) -> bool {
-        true
     }
 
     /// C# `Apply(m)`: skip missing files, then dispatch per-OS.
@@ -532,11 +597,21 @@ impl ScheduledMacros {
                 Err(e) => ApplyOutcome::Failed(format!("cannot write launchd plist: {e}")),
             }
         } else if cfg!(windows) {
-            // schtasks reports failure only via its exit code, which
-            // `CommandRunner` swallows like the C# `Run` — there is no
-            // file write here to fail, so `Applied` stays best-effort.
-            self.write_schtasks(m, hh, mm, env);
-            ApplyOutcome::Applied
+            match self.write_schtasks(m, hh, mm, env) {
+                // schtasks reported failure (nonzero exit / spawn
+                // error) — the `RegisterTaskDefinition` throw analogue:
+                // `register` must NOT persist the entry (b2q/K13). A
+                // runner without a status channel reports `None` and
+                // stays best-effort `Applied`, matching the C# `Run`
+                // swallow.
+                Some(false) => {
+                    ApplyOutcome::Failed("schtasks /create failed".to_string())
+                }
+                _ => {
+                    self.record_schtasks_marker(m, env);
+                    ApplyOutcome::Applied
+                }
+            }
         } else {
             ApplyOutcome::UnsupportedPlatform
         }
@@ -557,6 +632,7 @@ impl ScheduledMacros {
                     "/f".to_string(),
                 ],
             );
+            self.remove_schtasks_marker(m);
         }
     }
 
@@ -625,10 +701,101 @@ impl ScheduledMacros {
     /// `/it` + `/rl HIGHEST` are the schtasks equivalents (xplat drops
     /// both; we follow the original reference like `/rl HIGHEST` already
     /// does). `hh`/`mm` come from [`parse_time`].
-    fn write_schtasks(&self, m: &ScheduledMacro, hh: i32, mm: i32, env: &SchedulerEnv) {
+    ///
+    /// Returns the child's exit status when the runner can report one
+    /// ([`CommandRunner::try_run_argv`]); `None` means "unknown" and
+    /// the caller treats it like the C# `Run` swallow — `Applied`.
+    fn write_schtasks(
+        &self,
+        m: &ScheduledMacro,
+        hh: i32,
+        mm: i32,
+        env: &SchedulerEnv,
+    ) -> Option<bool> {
         let args = schtasks_create_argv(m, &env.exe, hh, mm);
-        env.runner.run_argv("schtasks", &args);
+        env.runner.try_run_argv("schtasks", &args)
     }
+
+    // ---------------- Windows: applied-spec marker ----------------
+    //
+    // `schtasks /query` cannot be probed for existence without output
+    // capture the runner lacks, so `apply_all` dedup is driven by a
+    // sidecar file recording WHICH spec each task name was last
+    // `/create`-d with — the Windows analogue of the macOS
+    // identical-plist skip (b2q). It lives next to `scheduled.json` as
+    // `scheduled.applied.json` (`{ "<task name>": "<spec fingerprint>" }`)
+    // so it never pollutes the C#-shaped store schema.
+
+    /// Sidecar path: `scheduled.json` -> `scheduled.applied.json`.
+    fn applied_markers_path(&self) -> PathBuf {
+        self.store_path.with_extension("applied.json")
+    }
+
+    /// task-name -> spec-fingerprint map; missing/corrupt -> empty
+    /// (same swallow-everything policy as [`ScheduledMacros::load`]).
+    fn load_applied_markers(&self) -> std::collections::HashMap<String, String> {
+        fs::read_to_string(self.applied_markers_path())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    /// Persist `m`'s current spec fingerprint under its task name —
+    /// called after a `/create` that did not report failure, so the
+    /// next `apply_all` skips the identical re-registration.
+    fn record_schtasks_marker(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
+        let path = self.applied_markers_path();
+        let mut map = self.load_applied_markers();
+        map.insert(task_name(m), schtasks_spec_key(m, &env.exe));
+        if let Ok(json) = serde_json::to_string(&map) {
+            if let Some(dir) = path.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            let _ = eng::write_json_atomic(&path, &json);
+        }
+    }
+
+    /// Drop `m`'s marker on `remove` — a re-added identical entry must
+    /// not look "already applied" to the next `apply_all`.
+    fn remove_schtasks_marker(&self, m: &ScheduledMacro) {
+        let path = self.applied_markers_path();
+        let mut map = self.load_applied_markers();
+        if map.remove(&task_name(m)).is_none() {
+            return;
+        }
+        if map.is_empty() {
+            let _ = fs::remove_file(&path);
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(&map) {
+            let _ = eng::write_json_atomic(&path, &json);
+        }
+    }
+
+    /// Whether the recorded marker already covers `m`'s CURRENT spec —
+    /// i.e. `/create` was already emitted for exactly this entry+exe and
+    /// `apply_all` can skip it. A missing/corrupt marker file or a
+    /// changed entry/exe reports `false` (register again — the heal
+    /// path).
+    fn schtasks_spec_is_current(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+        self.load_applied_markers()
+            .get(&task_name(m))
+            .is_some_and(|k| k == &schtasks_spec_key(m, &env.exe))
+    }
+}
+
+/// Stable fingerprint of everything `schtasks_create_argv` derives from
+/// the entry + exe — deliberately NOT the argv itself: the `/sd` date is
+/// clamped to "today" for recurring entries whose `FirstRun` is past,
+/// which would make an argv fingerprint drift daily and defeat the
+/// apply_all dedup. The raw entry fields capture every user-visible
+/// change (schedule edits, moved exe) while staying stable across
+/// launches.
+fn schtasks_spec_key(m: &ScheduledMacro, exe: &str) -> String {
+    // `ScheduledMacro` is `Serialize` with the C# PascalCase names;
+    // serializing the (exe, entry) tuple yields a deterministic,
+    // collision-free fingerprint for the marker map.
+    serde_json::to_string(&(exe, m)).unwrap_or_default()
 }
 
 // ---------------- shared helpers (C# private statics) ----------------
@@ -908,14 +1075,24 @@ fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
         s
     };
     match m.frequency {
-        Frequency::Weekly => cal(&[
-            // Hand-edited scheduled.json can carry out-of-range values;
-            // clamp to the launchd domains (Weekday 0-6, Day 1-31) so a
-            // garbage integer can't produce an invalid plist.
-            ("Weekday", m.day_of_week.clamp(0, 6).to_string()),
-            ("Hour", hh.to_string()),
-            ("Minute", mm.to_string()),
-        ]),
+        Frequency::Weekly => {
+            // Reference `ScheduleForm.ConvertDayOfWeek`: a `DayOfWeek`
+            // outside the seven known values maps to
+            // `DaysOfTheWeek.AllDays` (127) — EVERY day of the week.
+            // Crafted `scheduled.json` only (the UI picker can't
+            // produce it). launchd expresses "every day" by OMITTING
+            // the `Weekday` key — `StartCalendarInterval` with only
+            // Hour/Minute fires daily, matching AllDays.
+            if (0..=6).contains(&m.day_of_week) {
+                cal(&[
+                    ("Weekday", m.day_of_week.to_string()),
+                    ("Hour", hh.to_string()),
+                    ("Minute", mm.to_string()),
+                ])
+            } else {
+                cal(&[("Hour", hh.to_string()), ("Minute", mm.to_string())])
+            }
+        }
         Frequency::Monthly => cal(&[
             ("Day", m.day_of_month.clamp(1, 31).to_string()),
             ("Hour", hh.to_string()),
@@ -950,10 +1127,24 @@ fn schedule_keys(m: &ScheduledMacro, hh: i32, mm: i32) -> String {
     }
 }
 
+/// Minimal XML escaping for plist `<string>` element text (`&`, `<`,
+/// `>` — the only chars that can break element content; `"`/`'` are
+/// literal in element text). The xplat reference interpolated values raw,
+/// so a path containing `&` produced a plist `plutil`/launchd rejects;
+/// the WinForms original has no plist, so escaping is a strict fix.
+fn xml_escape(s: &str) -> String {
+    // `&` must be replaced FIRST so the entities we introduce are not
+    // re-escaped.
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// C# `WriteLaunchd` plist body. `ProgramArguments` =
 /// `[exe, file, "/a", "/c"]` — the xplat `DotnetHost`+`AppDll` pair
 /// collapses to our single binary. No `RunAtLoad`/`KeepAlive` keys (the
-/// C# omits them; absent means false).
+/// C# omits them; absent means false). `<string>` element text is
+/// [`xml_escape`]d — see the module docs.
 pub fn launchd_plist(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -968,9 +1159,9 @@ pub fn launchd_plist(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> String 
          \x20 </array>\n\
          \x20 {keys}\n\
          </dict></plist>",
-        label = task_name(m),
-        exe = exe,
-        file = m.file,
+        label = xml_escape(&task_name(m)),
+        exe = xml_escape(exe),
+        file = xml_escape(&m.file),
         keys = schedule_keys(m, hh, mm),
     )
 }
@@ -1014,7 +1205,15 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
             "/sc".into(),
             "weekly".into(),
             "/d".into(),
-            day_name(m.day_of_week)[..3].to_uppercase(),
+            // Reference `ConvertDayOfWeek(_) => DaysOfTheWeek.AllDays`:
+            // an out-of-range crafted `DayOfWeek` means EVERY day —
+            // schtasks spells that as the full day list (a single
+            // `/d SUN` fallback would silently narrow it to Sundays).
+            if (0..=6).contains(&m.day_of_week) {
+                day_name(m.day_of_week)[..3].to_uppercase()
+            } else {
+                "SUN,MON,TUE,WED,THU,FRI,SAT".to_string()
+            },
             "/st".into(),
             st,
             "/sd".into(),
@@ -1174,7 +1373,42 @@ mod tests {
         }
     }
 
-    fn test_env(rec: Rec, launchd_dir: PathBuf) -> SchedulerEnv {
+    /// Runner that records calls like [`Rec`] AND reports a scripted
+    /// exit status from [`CommandRunner::try_run_argv`] — the b2q
+    /// schtasks failure-channel tests. Only the `cfg(windows)` tests
+    /// consume it (the status channel only affects the schtasks
+    /// branch), so it is gated to avoid dead code elsewhere.
+    #[cfg(windows)]
+    #[derive(Clone, Default)]
+    struct StatusRec {
+        rec: Rec,
+        /// `None` = status unknown (default `try_run_argv` behaviour);
+        /// `Some(false)` = nonzero exit / spawn failure.
+        status: Option<bool>,
+    }
+
+    #[cfg(windows)]
+    impl StatusRec {
+        fn calls(&self) -> Vec<(String, String)> {
+            self.rec.calls()
+        }
+    }
+
+    #[cfg(windows)]
+    impl CommandRunner for StatusRec {
+        fn run(&self, program: &str, args: &str) {
+            self.rec.run(program, args);
+        }
+
+        fn try_run_argv(&self, program: &str, args: &[String]) -> Option<bool> {
+            // Record the call exactly like the default `run_argv`
+            // path (naive quoting -> `run`), then report the status.
+            self.run_argv(program, args);
+            self.status
+        }
+    }
+
+    fn test_env<R: CommandRunner + 'static>(rec: R, launchd_dir: PathBuf) -> SchedulerEnv {
         SchedulerEnv {
             exe: "/usr/local/bin/openrecorder".into(),
             launchd_dir,
@@ -1494,6 +1728,22 @@ mod tests {
         assert!(plist.contains("<key>Day</key><integer>10</integer>"));
         assert!(plist.contains("<key>Hour</key><integer>9</integer>"));
         assert!(plist.contains("<key>Minute</key><integer>5</integer>"));
+    }
+
+    /// xv3: `<string>` element text must be XML-escaped — a path with
+    /// `&`/`<`/`>` produced invalid XML the xplat reference wrote raw.
+    #[test]
+    fn plist_xml_escapes_string_values() {
+        let mut m = entry(Frequency::Daily);
+        m.file = "/tmp/a&b<c>.mcr".into();
+        let plist = launchd_plist(&m, "/opt/open&rec", 9, 5);
+        assert!(plist.contains("<string>/tmp/a&amp;b&lt;c&gt;.mcr</string>"), "{plist}");
+        assert!(plist.contains("<string>/opt/open&amp;rec</string>"), "{plist}");
+        // The Label derives from the same file name -> also escaped.
+        assert!(plist.contains("<string>a&amp;b&lt;c&gt;.mcr - Macro</string>"), "{plist}");
+        // `&` is escaped before the entities it introduces are seen.
+        assert!(!plist.contains("&amp;lt;"), "{plist}");
+        assert!(!plist.contains("a&b"), "{plist}");
     }
 
     #[test]
@@ -1964,11 +2214,12 @@ mod tests {
         .unwrap();
         assert_eq!(entries.len(), 4);
 
-        // Weekly day_of_week=9 -> launchd Weekday clamps 0..=6 -> 6.
+        // Weekly day_of_week=9 -> reference AllDays: the Weekday key is
+        // OMITTED entirely (fires daily), not clamped to a day (b2q).
         let plist = launchd_plist(&entries[0], "exe", 9, 5);
         assert!(
-            plist.contains("<key>Weekday</key><integer>6</integer>"),
-            "{plist}"
+            !plist.contains("<key>Weekday</key>"),
+            "out-of-range DayOfWeek must omit Weekday: {plist}"
         );
 
         // Monthly day_of_month=0 -> Day 1; =40 -> Day 31.
@@ -2082,17 +2333,21 @@ mod tests {
     //
     // Audit refs: audit/w3-scheduler-deep.md findings F2/F3/F4/F5/F7/F8/
     // F9/F13 and audit/w4-test-gap-round2.md §4.2 + §5 bead T2. These
-    // tests pin CURRENT behavior — they are NOT a fix. Note the header
-    // doc (lines 12-33): the W3-M8 batch already landed partial fixes —
-    // `apply_all` probes `os_registration_present` (macOS: plist must
-    // exist, so a user-deleted LaunchAgent is NOT resurrected) and
-    // `write_launchd` skips `unload;load` when the plist is unchanged
-    // (so the Hourly `StartInterval` clock survives). Where the audit
-    // bug is already fixed the tests assert the fix and cite the
-    // finding; where it still reproduces (Windows no-dedup re-/create,
-    // schtasks failure swallow, basename phantoms, crafted-edge backend
-    // disagreement, Linux persist) the tests pin the buggy behavior so
-    // a later fix cannot change it silently.
+    // tests pin behavior — they are NOT a fix. Note the header
+    // doc (lines 12-44): the W3-M8 batch already landed partial fixes —
+    // `apply_all` probes per-entry (macOS: plist must exist; Windows:
+    // recorded-spec marker must be stale, b2q) and `write_launchd`
+    // skips `unload;load` when the plist is unchanged (so the Hourly
+    // `StartInterval` clock survives). The b2q batch additionally
+    // landed: Windows schtasks exit-status -> `ApplyOutcome::Failed`,
+    // task-name (basename) upsert so colliding files can't leave
+    // phantom store entries, and `ConvertDayOfWeek(_) => AllDays`
+    // fidelity for crafted `DayOfWeek` values. Still pinned as
+    // documented residuals: the 0h0m Hourly floor (the reference's
+    // `TimeSpan(0,0,0)` repetition is degenerate — Task Scheduler
+    // behavior undefined) and Linux `UnsupportedPlatform` persisting
+    // the entry (xplat store semantics; the platform is unsupported
+    // anyway).
 
     /// F3 (partial fix, macOS side): `load_and_apply_all` (main.rs:477)
     /// -> `load()` + `apply_all(env)` runs at every UI start — including
@@ -2203,16 +2458,18 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// F3/F4 (Windows side — bug NOT fixed): `os_registration_present`
-    /// is unconditionally `true` off-macOS (no cheap unelevated probe),
-    /// so EVERY `apply_all` re-emits `schtasks /create /f` for EVERY
-    /// entry — every app start AND every `/a /c` firing. `/f` overwrites,
-    /// so an elevated run resurrects user-deleted tasks while an
-    /// unelevated run fails silently (F2). There is NO plist-style dedup:
-    /// call count grows linearly with apply_all rounds.
+    /// F3/F4 (Windows side — FIXED by b2q): `apply_all` no longer
+    /// re-emits `schtasks /create /f` for every entry on every launch.
+    /// The gate is the recorded-spec marker (`scheduled.applied.json`
+    /// sidecar): the FIRST apply_all `/create`s each entry and records
+    /// its fingerprint; subsequent apply_alls skip unchanged specs —
+    /// so the schtasks repetition anchor is not reset on every app
+    /// start / `/a /c` firing, and a user-deleted task stays deleted
+    /// (the marker does not resurrect it). A changed entry (edited
+    /// `scheduled.json`, moved exe) re-registers — the heal path.
     #[cfg(windows)]
     #[test]
-    fn apply_all_windows_reregisters_every_entry_each_launch() {
+    fn apply_all_windows_dedups_unchanged_specs() {
         let dir = tmpdir("apply_all_win");
         fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.mcr");
@@ -2238,9 +2495,22 @@ mod tests {
         assert!(calls[0].1.contains("a.mcr - Macro"), "{:?}", calls[0]);
         assert!(calls[1].1.contains("b.mcr - Macro"), "{:?}", calls[1]);
 
-        // No dedup: the next launch / firing re-creates BOTH tasks.
+        // Spec markers recorded -> next launch/firing emits NOTHING.
         store.apply_all(&env);
-        assert_eq!(rec.calls().len(), 4, "Windows apply_all has no unchanged-check");
+        assert_eq!(
+            rec.calls().len(),
+            2,
+            "unchanged specs must not be re-/create /f'd (b2q)"
+        );
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 2);
+
+        // A changed entry heals: new spec -> one new /create.
+        store.all[0].time = "10:00".into();
+        store.apply_all(&env);
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 3, "changed spec must re-register");
+        assert!(calls[2].1.contains("a.mcr - Macro"), "{:?}", calls[2]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2279,56 +2549,87 @@ mod tests {
         );
         assert!(!calls[0].1.contains("past.mcr"), "{:?}", calls[0]);
 
-        // Repeat launches keep skipping the past entry.
+        // Repeat launches: the past entry stays skipped AND the future
+        // entry's unchanged spec is deduped by the applied-marker
+        // (b2q) — no second /create at all.
         store.apply_all(&env);
-        assert_eq!(rec.calls().len(), 2, "past OneTime re-armed on 2nd launch");
+        assert_eq!(rec.calls().len(), 1, "past OneTime re-armed / spec not deduped");
+
+        // Heal path preserved: editing the future entry's schedule
+        // changes its spec fingerprint -> one re-/create.
+        store.all[1].time = "12:00".into();
+        store.apply_all(&env);
+        assert_eq!(rec.calls().len(), 2, "changed future OneTime lost its heal path");
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// F2 (K13/L60 — bug NOT fixed, pinned): on Windows `apply` returns
-    /// `Applied` UNCONDITIONALLY after `write_schtasks`. `CommandRunner::
-    /// run`/`run_argv` return `()` — there is no failure channel, so a
-    /// rejected schtasks exit code (access denied on `/rl HIGHEST`
-    /// unelevated, bad args) is indistinguishable from success and the
-    /// `scheduled.json` entry persists anyway, retried every launch.
-    /// Needs a real Windows smoke test (w4 T12) — until then this pins
-    /// that the outcome cannot reflect runner failure.
+    /// F2/K13 (FIXED by b2q): `CommandRunner::try_run_argv` now carries
+    /// the child exit status. A runner reporting `Some(false)` (nonzero
+    /// schtasks exit — e.g. access denied on `/rl HIGHEST` unelevated —
+    /// or a spawn failure) makes `apply` return
+    /// [`ApplyOutcome::Failed`], the `RegisterTaskDefinition` throw
+    /// analogue: `register` early-returns BEFORE upsert+save so the
+    /// entry is NOT persisted, and no applied-marker is recorded so the
+    /// next `apply_all` retries the heal. Runners without a status
+    /// channel (`Rec`, status `None`) keep the old best-effort `Applied`
+    /// — matching the C# `Run` swallow for unverifiable outcomes.
+    /// schtasks `/st`+`/sd` acceptance on `/sc minute` remains
+    /// unverified (needs a real Windows smoke test — w4 T12).
     #[cfg(windows)]
     #[test]
-    fn apply_windows_applied_is_unconditional_no_failure_channel() {
-        let dir = tmpdir("apply_win_swallow");
+    fn apply_windows_failed_schtasks_surfaces_failed_and_skips_marker() {
+        let dir = tmpdir("apply_win_fail");
         fs::create_dir_all(&dir).unwrap();
         let mcr = dir.join("test.mcr");
         fs::write(&mcr, "DELAY : 1\n").unwrap();
         let pm = mcr.to_string_lossy().into_owned();
 
-        let rec = Rec::default();
+        // Status-reporting runner whose schtasks exits nonzero.
+        let rec = StatusRec {
+            status: Some(false),
+            ..StatusRec::default()
+        };
         let env = test_env(rec.clone(), dir.join("LaunchAgents"));
         let store_path = dir.join("scheduled.json");
         let mut store = ScheduledMacros::at_path(store_path.clone());
 
-        // `register` -> apply -> Applied even though `Rec` cannot report
-        // whether schtasks succeeded; the entry upserts + saves anyway.
         let outcome = store.register(&file_entry(&pm, Frequency::Hourly), &env);
-        assert_eq!(outcome, ApplyOutcome::Applied);
+        assert!(
+            matches!(outcome, ApplyOutcome::Failed(_)),
+            "schtasks failure must surface Failed, got {outcome:?}"
+        );
         assert_eq!(rec.calls().len(), 1);
         assert_eq!(rec.calls()[0].0, "schtasks");
-        assert_eq!(store.all.len(), 1);
-        assert!(store_path.exists(), "entry persisted despite unverifiable schtasks");
+        // C# `RegisterTaskDefinition` throws BEFORE the entry is added —
+        // nothing persisted, no marker recorded.
+        assert!(store.all.is_empty(), "failed apply must not persist the entry");
+        assert!(!store_path.exists());
+        assert!(!dir.join("scheduled.applied.json").exists());
+
+        // Status-unknown runner (default `try_run_argv` -> None): the
+        // old best-effort `Applied` + persist + marker path.
+        let rec2 = Rec::default();
+        let env2 = test_env(rec2.clone(), dir.join("LaunchAgents"));
+        let mut store2 = ScheduledMacros::at_path(store_path.clone());
+        let outcome = store2.register(&file_entry(&pm, Frequency::Hourly), &env2);
+        assert_eq!(outcome, ApplyOutcome::Applied);
+        assert_eq!(store2.all.len(), 1);
+        assert!(store_path.exists());
+        assert!(dir.join("scheduled.applied.json").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// F5 (bug NOT fixed, pinned — store side, all platforms): `task_name`
-    /// uses only the basename (`Path.GetFileName(file) + " - Macro"`)
-    /// but `register` upserts by FULL path. Two `.mcr` files sharing a
-    /// filename in different directories map to ONE OS task/plist while
-    /// BOTH stay in `scheduled.json`; each `apply_all` re-registers both
-    /// so the later Vec entry deterministically wins and the loser is a
-    /// permanent phantom entry. `register` persists on every platform
-    /// (only `Failed` early-returns; `SkippedMissingFile` /
-    /// `UnsupportedPlatform` / `Applied` all save).
+    /// F5 (FIXED by b2q — store side, all platforms): `task_name` uses
+    /// only the basename (`Path.GetFileName(file) + " - Macro"`), so
+    /// `register` now upserts by TASK NAME, not full path. Two `.mcr`
+    /// files sharing a filename in different directories map to ONE OS
+    /// task/plist — the second registration replaces the first entry
+    /// instead of leaving a permanent phantom whose registration is
+    /// always overwritten by the other. `scheduled.json` stays 1:1
+    /// with the OS tasks (the store itself is a port invention; the
+    /// original WinForms product keeps no list at all).
     #[test]
-    fn basename_collision_keeps_phantom_entries_in_store() {
+    fn basename_collision_upserts_single_store_entry() {
         let dir = tmpdir("basename_collision");
         let da = dir.join("dirA");
         let db = dir.join("dirB");
@@ -2347,21 +2648,22 @@ mod tests {
         store.register(&file_entry(&pa, Frequency::Daily), &env);
         store.register(&file_entry(&pb, Frequency::Weekly), &env);
 
-        // Upsert key is the full path -> both entries survive.
-        assert_eq!(store.all.len(), 2, "phantom entry must persist (F5)");
-        assert_ne!(store.all[0].file, store.all[1].file);
-        // ...but they share ONE OS-level task name.
-        assert_eq!(task_name(&store.all[0]), task_name(&store.all[1]));
+        // Same task name -> the second register REPLACES the first
+        // entry: one store row pointing at the last-registered file.
+        assert_eq!(store.all.len(), 1, "colliding basename must not leave a phantom");
         assert_eq!(task_name(&store.all[0]), "x.mcr - Macro");
+        assert_eq!(store.all[0].file, pb);
+        assert_eq!(store.all[0].frequency, Frequency::Weekly);
         let disk = fs::read_to_string(&store_path).unwrap();
-        assert!(disk.contains(&pa) && disk.contains(&pb), "{disk}");
+        assert!(disk.contains(&pb), "{disk}");
+        assert!(!disk.contains(&pa), "stale path must be gone: {disk}");
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// F5 (macOS side — bug NOT fixed, pinned): both colliding entries
-    /// write the SAME plist path `<basename> - Macro.plist`; the second
-    /// `register` overwrites the first's plist (last-in-Vec wins each
-    /// `apply_all`), while `scheduled.json` keeps both entries forever.
+    /// F5 (macOS side — FIXED by b2q): both colliding files share the
+    /// SAME plist path `<basename> - Macro.plist`; the second `register`
+    /// overwrites the first's plist AND now replaces the store entry
+    /// (task-name upsert), so `scheduled.json` no longer keeps a phantom.
     #[cfg(target_os = "macos")]
     #[test]
     fn basename_collision_macos_single_plist_last_wins() {
@@ -2398,14 +2700,18 @@ mod tests {
         assert!(!plist.contains(&pa), "{plist}");
         // Each register still ran its own unload;load.
         assert_eq!(rec.calls().len(), 2);
-        // ...while the store keeps BOTH phantom entries.
-        assert_eq!(store.all.len(), 2);
+        // The store keeps only the last-registered entry (task-name
+        // upsert, b2q) — no phantom.
+        assert_eq!(store.all.len(), 1);
+        assert_eq!(store.all[0].file, pb);
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// F5 (Windows side — bug NOT fixed, pinned): colliding entries emit
-    /// two `schtasks /create` calls with the SAME `/tn` task name — the
-    /// second `/f`-overwrite wins OS-side while both stay in JSON.
+    /// F5 (Windows side — FIXED by b2q): colliding entries emit two
+    /// `schtasks /create` calls with the SAME `/tn` task name — the
+    /// second `/f`-overwrite wins OS-side — but the store now keeps a
+    /// SINGLE entry (task-name upsert), so `apply_all` no longer
+    /// re-registers a phantom pair every launch.
     #[cfg(windows)]
     #[test]
     fn basename_collision_windows_same_tn() {
@@ -2439,7 +2745,8 @@ mod tests {
             assert!(args.contains("\"x.mcr - Macro\""), "{args}");
             assert!(args.contains("/f"), "{args}");
         }
-        assert_eq!(store.all.len(), 2, "phantom entries persist (F5)");
+        assert_eq!(store.all.len(), 1, "phantom entries must not persist (F5)");
+        assert_eq!(store.all[0].file, fb.to_string_lossy().into_owned());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2474,37 +2781,43 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// F8/BA28 (bug NOT fixed, pinned): crafted `DayOfWeek` outside
-    /// 0..=6 — the two backends disagree AND both differ from the
-    /// reference. Reference `ScheduleForm.ConvertDayOfWeek`: `_ => AllDays(127)`
-    /// = EVERY day of the week. CURRENT: launchd `Weekday` clamps into
-    /// 0..=6 (7 -> 6 = Saturday, -1 -> 0 = Sunday); schtasks `day_name`
-    /// falls through to "Sunday" -> `/d SUN`. Crafted `scheduled.json`
-    /// only — the UI picker can't produce it.
+    /// F8/BA28 (FIXED by b2q): crafted `DayOfWeek` outside 0..=6 now
+    /// matches the reference. `ScheduleForm.ConvertDayOfWeek`: `_ =>
+    /// DaysOfTheWeek.AllDays` (127) = EVERY day of the week. schtasks
+    /// spells AllDays as the full `/d` day list; launchd omits the
+    /// `Weekday` key so `StartCalendarInterval` fires daily. Crafted
+    /// `scheduled.json` only — the UI picker can't produce it.
     #[test]
-    fn crafted_day_of_week_backends_disagree_with_reference_alldays() {
-        // schtasks side: day_name(7)/(-1)/(42) all hit `_` -> Sunday.
+    fn crafted_day_of_week_out_of_range_maps_to_alldays() {
+        const ALL_DAYS: &str = "SUN,MON,TUE,WED,THU,FRI,SAT";
+        // schtasks side: out-of-range -> the full day list.
         for dow in [7, -1, 42] {
             let mut m = entry(Frequency::Weekly);
             m.day_of_week = dow;
             let args = schtasks_create_argv(&m, "exe", 14, 30);
             let d = args.iter().position(|a| a == "/d").unwrap();
-            assert_eq!(args[d + 1], "SUN", "day_of_week={dow}: {args:?}");
+            assert_eq!(args[d + 1], ALL_DAYS, "day_of_week={dow}: {args:?}");
         }
         // launchd side (plist text is platform-independent — assertable
-        // on every OS): 7 -> Weekday 6 (Saturday), -1 -> 0 (Sunday),
-        // 42 -> 6 (Saturday).
-        for (dow, want) in [(7, 6), (-1, 0), (42, 6)] {
+        // on every OS): out-of-range -> NO Weekday key (fires daily).
+        for dow in [7, -1, 42] {
             let mut m = entry(Frequency::Weekly);
             m.day_of_week = dow;
             let plist = launchd_plist(&m, "exe", 14, 30);
             assert!(
-                plist.contains(&format!("<key>Weekday</key><integer>{want}</integer>")),
-                "day_of_week={dow}: {plist}"
+                !plist.contains("<key>Weekday</key>"),
+                "day_of_week={dow} must omit Weekday (AllDays): {plist}"
             );
+            assert!(plist.contains("<key>Hour</key><integer>14</integer>"), "{plist}");
         }
-        // Reference note: `ConvertDayOfWeek(_) => AllDays(127)` — the
-        // original would schedule EVERY day; neither backend does.
+        // In-range values are unchanged: single day on both backends.
+        let mut m = entry(Frequency::Weekly);
+        m.day_of_week = 3;
+        let args = schtasks_create_argv(&m, "exe", 14, 30);
+        let d = args.iter().position(|a| a == "/d").unwrap();
+        assert_eq!(args[d + 1], "WED", "{args:?}");
+        let plist = launchd_plist(&m, "exe", 14, 30);
+        assert!(plist.contains("<key>Weekday</key><integer>3</integer>"), "{plist}");
     }
 
     /// F7 (bug NOT fixed, pinned): crafted `IntervalHours=0,
@@ -2567,5 +2880,90 @@ mod tests {
         // entirely — Daily emits no date keys; pinned by
         // plist_daily_has_calendar_interval + schtasks_recurring_past_
         // first_run_clamps_sd_but_keeps_time above.)
+    }
+
+    // ---------- applied-spec marker (b2q) — platform-independent ----------
+    //
+    // The helpers are pure file/serde logic (no OS commands), so the
+    // dedup contract is testable on every platform even though the
+    // `apply_all` gate only consults it under `cfg!(windows)`.
+
+    #[test]
+    fn schtasks_marker_round_trip_and_staleness() {
+        let dir = tmpdir("marker_rt");
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        let m = file_entry("/tmp/x.mcr", Frequency::Daily);
+
+        // No marker -> spec is stale -> apply_all would register.
+        assert!(!store.schtasks_spec_is_current(&m, &env));
+        store.record_schtasks_marker(&m, &env);
+        assert!(dir.join("scheduled.applied.json").exists());
+        assert!(store.schtasks_spec_is_current(&m, &env));
+
+        // Edited schedule -> stale again (heal path).
+        let mut changed = m.clone();
+        changed.time = "10:00".into();
+        assert!(!store.schtasks_spec_is_current(&changed, &env));
+
+        // Moved exe -> stale (the drift apply_all exists to heal).
+        let env_moved = SchedulerEnv {
+            exe: "/other/openrecorder".into(),
+            launchd_dir: env.launchd_dir.clone(),
+            runner: Box::new(Rec::default()),
+        };
+        assert!(!store.schtasks_spec_is_current(&m, &env_moved));
+
+        // Corrupt marker file -> treated as empty (stale), never panic.
+        fs::write(dir.join("scheduled.applied.json"), "{not json").unwrap();
+        assert!(!store.schtasks_spec_is_current(&m, &env));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schtasks_marker_keyed_by_task_name_and_removed() {
+        let dir = tmpdir("marker_rm");
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        let env = test_env(Rec::default(), dir.join("LaunchAgents"));
+        // Two DIFFERENT files sharing a basename share one task name —
+        // the marker must follow the task name, not the full path.
+        let a = file_entry("/tmp/dirA/x.mcr", Frequency::Daily);
+        let b = file_entry("/tmp/dirB/x.mcr", Frequency::Weekly);
+        assert_eq!(task_name(&a), task_name(&b));
+
+        store.record_schtasks_marker(&a, &env);
+        // B has a different spec but the SAME task name -> the recorded
+        // fingerprint is A's, so B looks stale until applied.
+        assert!(!store.schtasks_spec_is_current(&b, &env));
+        store.record_schtasks_marker(&b, &env);
+        assert!(store.schtasks_spec_is_current(&b, &env));
+        // ...and A now looks stale (its fingerprint was overwritten) —
+        // matching the OS reality that only ONE task exists.
+        assert!(!store.schtasks_spec_is_current(&a, &env));
+
+        // remove() drops the marker; removing the last entry deletes
+        // the sidecar file entirely.
+        store.remove_schtasks_marker(&b);
+        assert!(!dir.join("scheduled.applied.json").exists());
+        assert!(!store.schtasks_spec_is_current(&b, &env));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schtasks_spec_key_is_stable_and_sensitive() {
+        let m = entry(Frequency::Daily);
+        // Deterministic: same inputs -> same fingerprint.
+        assert_eq!(schtasks_spec_key(&m, "exe"), schtasks_spec_key(&m, "exe"));
+        // Any spec-relevant change moves the fingerprint.
+        let mut changed = m.clone();
+        changed.interval_minutes = 45;
+        assert_ne!(schtasks_spec_key(&m, "exe"), schtasks_spec_key(&changed, "exe"));
+        assert_ne!(schtasks_spec_key(&m, "exe"), schtasks_spec_key(&m, "other-exe"));
+        // A past-FirstRun recurring entry keeps a STABLE key even though
+        // the emitted `/sd` clamps to "today" — that is the whole point
+        // of fingerprinting the entry, not the argv.
+        let mut past = entry(Frequency::Daily);
+        past.first_run = "2020-01-01T00:00:00".into();
+        assert_eq!(schtasks_spec_key(&past, "exe"), schtasks_spec_key(&past, "exe"));
     }
 }

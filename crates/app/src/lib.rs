@@ -28,6 +28,7 @@ use openrecorder_engine as eng;
 pub mod cli;
 pub mod file_assoc;
 mod playback_strip;
+pub(crate) mod runner_prompt;
 pub mod scheduler;
 
 /// Separator between the runner template bytes and the appended payload.
@@ -331,9 +332,16 @@ pub fn compile_macro(
     licensed: bool,
 ) -> Result<CompileReport> {
     // `File.OpenText` semantics: BOM sniff (UTF-32/16/8) + lossy UTF-8 —
-    // `read_to_string` would reject UTF-16 .mcr files outright.
-    let text = eng::mcr::read_text_csharp(&input.to_string_lossy())
+    // `read_to_string` would reject UTF-16 .mcr files outright. Read the
+    // BYTES and decode via `decode_csharp_bytes` (the same
+    // `decode_stream_reader` `read_text_csharp` uses) instead of
+    // `read_text_csharp(&path.to_string_lossy())`: a non-UTF-8 path
+    // (legal on Unix, possible via WTF-8 on Windows) would otherwise
+    // get U+FFFD baked into the path and fail to open the real file
+    // (zmp). `fs::read` takes the `Path` verbatim — no lossy hop.
+    let bytes = std::fs::read(input)
         .with_context(|| format!("cannot read {}", input.display()))?;
+    let text = eng::mcr::decode_csharp_bytes(&bytes);
     // `ReadCommandsFromFile` semantics (delay prefix honoured, first bad
     // line aborts) — the compile input is a `.mcr` document, not a
     // runner payload.
@@ -544,6 +552,17 @@ fn play_payload_impl(
     platform_host: Box<dyn eng::PlatformHost>,
     ui: bool,
 ) -> i32 {
+    // On OSes without a real backend `create_host()` returns
+    // `HeadlessHost` (engine `backends/mod.rs`): input injection,
+    // screen capture, window ops and clipboard are all trait-default
+    // no-ops, so a compiled exe/`--play` run "succeeds" having done
+    // nothing. The original never shipped on these OSes, so this is a
+    // port-extension warning, not a C# behavior.
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    eprintln!(
+        "openrecorder-run: warning: no OS backend on this platform — \
+         input, screen, window and clipboard commands will be no-ops"
+    );
     // Only compiled-exe and `.mcrpack` payloads carry the `abortkey=`
     // trailer section; a plain `.mcr` file argument is parsed whole.
     let (macro_text, trailer_line) = match source {
@@ -624,7 +643,16 @@ fn play_payload_impl(
     // C# `host.IsStoppedFunc = () => engine.IsStopped`: the playback proxy
     // already ORs the engine stop flag, so a constant-false predicate gives
     // identical `is_stopped` semantics.
-    let mut playback_host = eng::HeadlessHost::new();
+    //
+    // `RunnerPlaybackHost` adds the compiled-runner prompt channel
+    // (`runner_prompt.rs`): MESSAGE BOX / IF MESSAGE / REPEAT /
+    // SET CLIPBOARD prompts get real dialogs on the Slint event loop
+    // instead of the bare `HeadlessHost` auto-answers. When no event
+    // loop runs the receiver is dropped and every prompt falls back to
+    // the headless answers — identical to before.
+    let (prompt_tx, prompt_rx) =
+        std::sync::mpsc::channel::<runner_prompt::RunnerPromptRequest>();
+    let mut playback_host = runner_prompt::RunnerPlaybackHost::new(prompt_tx);
     playback_host.set_is_stopped_func(|| false);
 
     // Same PLAY MACRO inlining as the UI playback path — see cli.rs.
@@ -669,15 +697,54 @@ fn play_payload_impl(
 
     match strip {
         Some(strip_ui) => {
-            strip_ui.run(std::sync::Arc::new(std::sync::Mutex::new(rx)), &engine);
+            strip_ui.run(
+                std::sync::Arc::new(std::sync::Mutex::new(rx)),
+                &engine,
+                prompt_rx,
+            );
         }
         None => {
-            // Headless path — block on `Finished` like `MacroRunner`'s
-            // `ManualResetEventSlim` (the channel now carries all event
-            // kinds, so skip to Finished).
-            while let Ok(event) = rx.recv() {
-                if matches!(event, eng::PlaybackEvent::Finished { .. }) {
-                    break;
+            // `hideplaybox=1` suppresses the strip but NOT the prompts —
+            // the C# PlaybackForm stays `Visible=false` while its
+            // `TopMostMessageBox`/`PromptForm` dialogs still appear, so
+            // run a prompt-only event loop (same `OPENRECORDER_RUN_NO_UI`
+            // escape hatch applies). When UI is off entirely the channel
+            // is dropped and the host auto-answers like before.
+            let prompt_loop =
+                ui && std::env::var_os(playback_strip::NO_UI_ENV).is_none();
+            if prompt_loop {
+                let events =
+                    std::sync::Arc::new(std::sync::Mutex::new(rx));
+                match runner_prompt::run_prompt_only_loop(
+                    prompt_rx,
+                    std::sync::Arc::clone(&events),
+                ) {
+                    Some(finished_seen) => {
+                        playback_strip::wait_playback_finished(
+                            events, &engine, &finished_seen,
+                        );
+                    }
+                    // No event loop could start — the prompt receiver
+                    // died with the attempt, so the host already falls
+                    // back to headless answers; just wait for Finished.
+                    None => {
+                        playback_strip::wait_playback_finished(
+                            events,
+                            &engine,
+                            &std::sync::atomic::AtomicBool::new(false),
+                        );
+                    }
+                }
+            } else {
+                // Headless path — close the prompt channel so the host
+                // auto-answers, then block on `Finished` like
+                // `MacroRunner`'s `ManualResetEventSlim` (the channel
+                // now carries all event kinds, so skip to Finished).
+                drop(prompt_rx);
+                while let Ok(event) = rx.recv() {
+                    if matches!(event, eng::PlaybackEvent::Finished { .. }) {
+                        break;
+                    }
                 }
             }
         }
@@ -758,10 +825,38 @@ fn normalized_absolute(path: &Path) -> std::path::PathBuf {
 /// (one side missing) the deepest EXISTING ancestor is canonicalized
 /// first so a symlinked parent directory can't hide an overwrite of the
 /// real target.
+///
+/// On Windows the final comparison is case-INSENSITIVE (zh5): NTFS is
+/// case-insensitive by default, so `foo.mcr` and `FOO.MCR` name the
+/// same file — a lexical `==` (and `canonicalize`, which preserves the
+/// caller's casing) would let `compile -o FOO.MCR in.mcr`-style guards
+/// miss and overwrite the source. Case folding uses Unicode
+/// `to_lowercase`, which covers the ASCII case pairs NTFS folds plus
+/// the common non-ASCII ones; it can only differ from the OS's own
+/// case table on exotic code points, where erring toward "same" is the
+/// safe direction for an overwrite guard.
 pub fn paths_same(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => normalized_symlink_aware(a) == normalized_symlink_aware(b),
+        (Ok(x), Ok(y)) => paths_eq(&x, &y),
+        _ => paths_eq(&normalized_symlink_aware(a), &normalized_symlink_aware(b)),
+    }
+}
+
+/// PathBuf equality with the platform's filesystem case rules: exact
+/// on case-sensitive filesystems, case-folded on Windows (see
+/// [`paths_same`]).
+fn paths_eq(x: &Path, y: &Path) -> bool {
+    if x == y {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        x.as_os_str().to_string_lossy().to_lowercase()
+            == y.as_os_str().to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -1172,6 +1267,35 @@ mod tests {
         // Distinct targets stay distinct.
         assert!(!paths_same(&file, &dir.join("y.mcr")));
         assert!(!paths_same(Path::new("a.mcr"), Path::new("b.mcr")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// zh5: on Windows NTFS is case-insensitive, so `foo.mcr` and
+    /// `FOO.MCR` are the same file — the overwrite guards
+    /// (`ensure_output_differs`, `compile_commands`' runner-template
+    /// check) must treat case-only differences as identical or
+    /// `compile -o FOO.MCR foo.mcr`-style spellings could clobber the
+    /// source. `canonicalize` preserves caller casing, so the folded
+    /// compare in [`paths_eq`] is what catches it.
+    #[cfg(windows)]
+    #[test]
+    fn paths_same_is_case_insensitive_on_windows() {
+        let dir = std::env::temp_dir().join(format!("or_paths_case_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lower = dir.join("foo.mcr");
+        std::fs::write(&lower, b"x").unwrap();
+        let upper = dir.join("FOO.MCR");
+        let mixed = dir.join("Foo.Mcr");
+
+        // Both exist-check spellings resolve to the same NTFS file.
+        assert!(paths_same(&lower, &upper));
+        assert!(paths_same(&lower, &mixed));
+        assert!(ensure_output_differs(&lower, &upper).is_err());
+        // Nonexistent output spelled with different case still guards.
+        let ghost_upper = dir.join("GHOST.mcr");
+        let ghost_lower = dir.join("ghost.MCR");
+        assert!(paths_same(&ghost_upper, &ghost_lower));
+        assert!(ensure_output_differs(&lower, &ghost_upper).is_ok());
         std::fs::remove_dir_all(&dir).ok();
     }
 

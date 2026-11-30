@@ -213,11 +213,21 @@ fn run() -> Result<()> {
     let input = args.input;
     let requested = args.output.clone().expect("checked in parse_args");
     // `saveFileDialog1.DefaultExt = "exe"` — the UI path appends `.exe`
-    // to an extension-less name; the CLI matches it.
-    // `Path::extension` returns `Some("")` for a trailing-dot name
-    // ("foo.") — WinForms `DefaultExt` appends whenever no real
-    // extension is present, so treat empty as missing.
-    let output = if requested.extension().map_or(true, |e| e.is_empty()) {
+    // to an extension-less name; the CLI matches it. `Path.HasExtension`
+    // compatibility: a leading-dot name like `.exe` HAS an extension (no
+    // append -> `.exe.exe` would diverge), while a trailing-dot `foo.`
+    // gets `.exe` appended (`foo..exe`, the WinForms quirk).
+    let has_extension = {
+        let name = requested
+            .file_name()
+            .unwrap_or_else(|| requested.as_os_str());
+        let bytes = name.as_encoded_bytes();
+        bytes
+            .iter()
+            .rposition(|&b| b == b'.')
+            .map_or(false, |i| i + 1 < bytes.len())
+    };
+    let output = if !has_extension {
         let mut name = requested
             .file_name()
             .unwrap_or_else(|| std::ffi::OsStr::new(""))
@@ -240,8 +250,12 @@ fn run() -> Result<()> {
     // import) the UI uses.
     let record = eng::load_license();
     let licensed = eng::verify_credentials(&record.email, &record.code) == eng::VerifyResult::Ok;
-    let text = eng::mcr::read_text_csharp(&input.to_string_lossy())
+    // Bytes + `decode_csharp_bytes` (same StreamReader decode
+    // `read_text_csharp` performs) — avoids `to_string_lossy` baking
+    // U+FFFD into a non-UTF-8 input path before the open (zmp).
+    let bytes = std::fs::read(&input)
         .with_context(|| format!("cannot read {}", input.display()))?;
+    let text = eng::mcr::decode_csharp_bytes(&bytes);
     let commands = eng::mcr::parse_commands(&text)
         .with_context(|| format!("cannot parse {}", input.display()))?;
     if !licensed && commands.len() > app::TRIAL_COMMAND_LIMIT {

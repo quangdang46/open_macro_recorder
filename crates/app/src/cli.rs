@@ -83,6 +83,14 @@ impl CliArgs {
 /// `args_os` + `to_string_lossy` (unpaired surrogates become U+FFFD —
 /// the closest a Rust `String` can get) so a weird filename arg can't
 /// crash the process before any handling.
+///
+/// Residual (zmp): argv stays `String`-typed end-to-end (`CliArgs`,
+/// the engine's command model and every downstream consumer), so a
+/// genuinely non-UTF-8 argument still degrades to U+FFFD. Lossless
+/// argv would need `OsString`-typed APIs through the whole stack —
+/// out of scope; the FILE-CONTENT paths (`--play`, `compile_macro`,
+/// `openrecorder-compile`) no longer lossy-convert the path itself
+/// (they `fs::read` the `Path` verbatim + `decode_csharp_bytes`).
 pub fn env_args_lossy() -> impl Iterator<Item = String> {
     std::env::args_os().map(|a| a.to_string_lossy().into_owned())
 }
@@ -256,6 +264,15 @@ fn play_text_headless_platform(
         return 1;
     }
 
+    // Same headless-fallback caveat as `play_payload_impl`: on OSes
+    // where `create_host()` is `HeadlessHost` every OS service the
+    // macro uses is a no-op, so the run exits 0 having done nothing.
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    eprintln!(
+        "openrecorder: warning: no OS backend on this platform — \
+         input, screen, window and clipboard commands will be no-ops"
+    );
+
     // C# `host.IsStoppedFunc = () => engine.IsStopped`: the playback proxy
     // already ORs the engine stop flag, so a constant-false predicate gives
     // identical `is_stopped` semantics (same wiring as `play_payload`).
@@ -289,8 +306,15 @@ fn play_file_headless_platform(
     make_platform: impl FnOnce() -> Box<dyn eng::PlatformHost>,
 ) -> i32 {
     // `File.OpenText` semantics (BOM sniff + lone-\r line splitting).
-    match eng::mcr::read_text_csharp(&path.to_string_lossy()) {
-        Ok(text) => play_text_headless_platform(&text, make_platform),
+    // Read bytes + `decode_csharp_bytes` rather than
+    // `read_text_csharp(&path.to_string_lossy())` so a non-UTF-8 path
+    // doesn't get U+FFFD baked in before the open (zmp) — `fs::read`
+    // takes the `Path` verbatim and the decode is identical.
+    match std::fs::read(path) {
+        Ok(bytes) => play_text_headless_platform(
+            &eng::mcr::decode_csharp_bytes(&bytes),
+            make_platform,
+        ),
         Err(e) => {
             eprintln!("openrecorder: cannot read {}: {e}", path.display());
             1

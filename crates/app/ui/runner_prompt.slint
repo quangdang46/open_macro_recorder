@@ -1,0 +1,195 @@
+import { TextEdit } from "std-widgets.slint";
+
+// RunnerPromptDialog — the compiled runner's (`openrecorder-run` /
+// extp_etl) interactive-prompt surface, ported from
+// src-reference/ExeTemplate/MacroRecorder/{PromptForm.cs,Extensions.cs}:
+//
+//   MESSAGE BOX command -> Extensions.TopMostMessageBox(text, owner,
+//       "Message", OK, icon 64)          -> mode 0
+//   IF MESSAGE command  -> TopMostMessageBox(text, owner,
+//       "Question", YesNo, icon 32)      -> mode 1
+//   REPEAT prompt-for-count -> PromptForm Integer mode -> mode 2
+//   SET CLIPBOARD prompt    -> PromptForm StringMultiLine -> mode 4
+//   (mode 3 = PromptForm String, single-line — kept for completeness)
+//
+// PromptForm geometry (client 292x120, PromptForm.cs InitializeComponent):
+//   lblPrompt (12,14) = PromptText verbatim (ALSO the window title —
+//   PromptText setter writes both); numericUpDown1 (15,43,75x20,
+//   Min=0 Max=100000 Value=1); textBox1 (13,31,267x48, Multiline only
+//   in StringMultiLine mode); btnOK (205,85,75x23) is the AcceptButton
+//   and there is NO CancelButton — the caption X still closes and the
+//   callers read the current values regardless of DialogResult.
+//
+// internal notes vs WinForms (Slint cannot express these):
+//  * MessageBox/PromptForm are real OS-modal; here the dialog is a
+//    separate top-level window while the strip keeps running (the C#
+//    MessageBox is modal to PlaybackForm — input to the strip is NOT
+//    blocked in the port).
+//  * numericUpDown1's up/down spinner is a plain TextInput; the value
+//    is parsed+clamped Rust-side (0..=100000, fallback = default).
+//  * MessageBox icon glyphs (64=Info / 32=Question) are not drawn.
+
+export component RunnerPromptDialog inherits Window {
+    // ---- configuration (set by runner_prompt.rs before show()) ----------
+    in property <string> dialog-title: "";
+    in property <string> prompt-text: "";
+    // 0 = message OK ("Message"), 1 = Yes/No ("Question"),
+    // 2 = integer prompt, 3 = string prompt, 4 = multiline string prompt.
+    in property <int> mode: 0;
+    // PromptForm `IntValue` opens at the designer Value=1; the Rust side
+    // passes the engine default (REPEAT uses 1).
+    in-out property <string> int-text: "1";
+    in-out property <string> string-value: "";
+
+    // affirmative=true -> OK / Yes / prompt-accepted; false -> No.
+    // The caption X is routed through `close-requested` in Rust with the
+    // same affirmative rule C# yields (prompt/message modes return their
+    // current values; the Yes/No question resolves to No).
+    callback answered(bool);
+
+    title: root.dialog-title;
+    width: 292px;
+    height: root.mode >= 2 ? 152px : 96px;
+    background: #f0f0f0;
+    default-font-size: 11px;
+    default-font-family: "Microsoft Sans Serif";
+
+    property <bool> is-prompt: root.mode >= 2;
+
+    // lblPrompt — PromptText verbatim (empty stays empty, like C#).
+    // Only in prompt modes; message/confirm use msg-body below.
+    lbl-prompt := Text {
+        x: 12px;
+        y: 14px;
+        width: parent.width - 24px;
+        text: root.prompt-text;
+        color: #000000;
+        visible: root.is-prompt;
+    }
+
+    // numericUpDown1 analogue — visible only in Integer mode. Plain
+    // TextInput; Rust parses/clamps on answer (C# NumericUpDown can only
+    // produce in-range ints, so an unparsable entry falls back to the
+    // engine default, never a crash).
+    int-edit := TextInput {
+        x: 15px;
+        y: 43px;
+        width: 75px;
+        height: 20px;
+        text <=> root.int-text;
+        visible: root.mode == 2;
+    }
+
+    // textBox1 analogue — String mode is single-line at font height
+    // (PromptForm_Shown only sets Multiline for StringMultiLine);
+    // StringMultiLine gets the designer 267x48.
+    string-edit := TextInput {
+        x: 13px;
+        y: 31px;
+        width: 267px;
+        height: 20px;
+        text <=> root.string-value;
+        visible: root.mode == 3;
+    }
+    string-edit-multi := TextEdit {
+        x: 13px;
+        y: 31px;
+        width: 267px;
+        height: 48px;
+        text <=> root.string-value;
+        visible: root.mode == 4;
+    }
+
+    // Message/confirm body — the MessageBox text area (modes 0/1 reuse
+    // lbl-prompt's slot but the text can be long; give it room).
+    msg-body := Text {
+        x: 12px;
+        y: 14px;
+        width: parent.width - 24px;
+        height: parent.height - 60px;
+        text: root.prompt-text;
+        color: #000000;
+        visible: !root.is-prompt;
+    }
+
+    // btnOK — AcceptButton position (205,85,75x23) in prompt modes;
+    // centred-ish for the message dialogs.
+    btn-ok := Rectangle {
+        x: root.is-prompt ? 205px : (parent.width - 75px) / 2;
+        y: root.is-prompt ? 85px : parent.height - 34px;
+        width: 75px;
+        height: 23px;
+        background: ok-touch.has-hover ? #d6e7fb : #e1e1e1;
+        border-width: 1px;
+        border-color: #adadad;
+        Text {
+            text: "OK";
+            color: #000000;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        ok-touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.answered(true); }
+        }
+    }
+
+    // IF MESSAGE Yes/No — WinForms MessageBoxButtons.YesNo order
+    // (Yes left, No right), same button metrics as btn-ok.
+    btn-yes := Rectangle {
+        x: 110px;
+        y: parent.height - 34px;
+        width: 75px;
+        height: 23px;
+        visible: root.mode == 1;
+        background: yes-touch.has-hover ? #d6e7fb : #e1e1e1;
+        border-width: 1px;
+        border-color: #adadad;
+        Text {
+            text: "Yes";
+            color: #000000;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        yes-touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.answered(true); }
+        }
+    }
+    btn-no := Rectangle {
+        x: 205px;
+        y: parent.height - 34px;
+        width: 75px;
+        height: 23px;
+        visible: root.mode == 1;
+        background: no-touch.has-hover ? #d6e7fb : #e1e1e1;
+        border-width: 1px;
+        border-color: #adadad;
+        Text {
+            text: "No";
+            color: #000000;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        no-touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            clicked => { root.answered(false); }
+        }
+    }
+}
+
+// PromptLoopAnchor — invisible 1x1 window that keeps the Slint event loop
+// alive for the prompt-only path (`hideplaybox=1` compiled exes still
+// show prompts in C# even though the PlaybackForm strip is hidden).
+// The Rust side shows then immediately hides it (`window().hide()` —
+// `visible` can't be set on the root Window); it exists only so
+// `run_event_loop` has a window and the repeated drain timer keeps
+// firing.
+export component PromptLoopAnchor inherits Window {
+    width: 1px;
+    height: 1px;
+    title: "";
+}

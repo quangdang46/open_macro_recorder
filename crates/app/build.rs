@@ -6,6 +6,13 @@ fn main() {
     println!("cargo:rerun-if-changed=../ui/ui/playback_strip.slint");
     slint_build::compile("../ui/ui/playback_strip.slint").unwrap();
 
+    // Compiled-runner prompt dialogs (MESSAGE BOX / IF MESSAGE / REPEAT /
+    // SET CLIPBOARD prompts — extp_etl PromptForm + TopMostMessageBox
+    // port). Lives in this crate because crates/ui cannot be a
+    // dependency of crates/app.
+    println!("cargo:rerun-if-changed=ui/runner_prompt.slint");
+    slint_build::compile("ui/runner_prompt.slint").unwrap();
+
     // Windows icon for compiled macro exes: `openrecorder-run` IS
     // the extp.etl template (compile embeds its bytes into outputs),
     // and the original embeds `app.ico` as its
@@ -13,35 +20,56 @@ fn main() {
     // `openrecorder-compile` is a build tool, not the shipped runner.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=../../assets/recorder/app.ico");
+        println!("cargo:rerun-if-changed=extp.manifest");
         let mut res = winresource::WindowsResource::new();
         res.set_icon(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../assets/recorder/app.ico"
         ));
-        // VS_VERSIONINFO mirroring extp.etl's AssemblyInfo.cs:
-        // FileVersion/AssemblyVersion 0.1.0.0, Company "OpenMacroRecorder Macro
-        // Recorder", Product/Title "MacroRecorder", Copyright
-        // "Copyright © OpenMacroRecorder 2010-2021".
+        // VS_VERSIONINFO mirroring extp.etl's VERSIONINFO resource
+        // (byte-extracted from the reference binary — all three reference
+        // binaries carry identical strings, only InternalName/
+        // OriginalFilename differ): FileVersion/AssemblyVersion
+        // 0.1.0.0, Company "OpenMacroRecorder", Product/Title
+        // "MacroRecorder", Copyright "Copyright © OpenMacroRecorder 2010-2021".
+        // extp_etl compiles as assembly "ExeTemplate" and the reference's
+        // InternalName/OriginalFilename are the EXE names
+        // ("ExeTemplate.exe"), NOT managed ".dll" names — verified
+        // against the extracted RT_VERSION blob.
         let version_5_9_0_0: u64 = (5u64 << 48) | (9u64 << 32) | (0u64 << 16) | 0u64;
-        res.set("CompanyName", "OpenMacroRecorder")
+        res.set("Comments", "Macro Recorder")
+            .set("CompanyName", "OpenMacroRecorder")
             .set("FileDescription", "MacroRecorder")
-            // extp_etl compiles as assembly "ExeTemplate" — Cecil's
-            // asm.Write preserves that identity in the template's
-            // version resource, so compiled exes carry it too.
-            .set("InternalName", "ExeTemplate")
+            .set("InternalName", "ExeTemplate.exe")
             .set("LegalCopyright", "Copyright © OpenMacroRecorder 2010-2021")
+            // Reference StringFileInfo has "LegalTrademarks" with an EMPTY
+            // value — winresource skips empty strings, so it cannot be
+            // emitted (documented residual, docs/internal notes.md BJ5).
             .set("OriginalFilename", "ExeTemplate.exe")
             .set("ProductName", "MacroRecorder")
             .set_version_info(winresource::VersionInfo::FILEVERSION, version_5_9_0_0)
             .set_version_info(winresource::VersionInfo::PRODUCTVERSION, version_5_9_0_0)
             .set_version_info(winresource::VersionInfo::FILEFLAGSMASK, 0x3F)
-            .set_version_info(winresource::VersionInfo::FILEOS, 0x00040004)
+            // Reference dwFileOS = 0x00000004 (VOS__WINDOWS32 only — the
+            // .NET apphost does NOT set the VOS_NT high word).
+            .set_version_info(winresource::VersionInfo::FILEOS, 0x00000004)
             .set_version_info(winresource::VersionInfo::FILETYPE, 1)
             .set_version_info(winresource::VersionInfo::FILESUBTYPE, 0)
             // .NET emits both the fixed-fileinfo fields AND the
-            // StringFileInfo "FileVersion"/"ProductVersion" strings.
+            // StringFileInfo "FileVersion"/"ProductVersion" strings,
+            // plus an "Assembly Version" string from AssemblyInfo.
             .set("FileVersion", "0.1.0.0")
-            .set("ProductVersion", "0.1.0.0");
+            .set("ProductVersion", "0.1.0.0")
+            .set("Assembly Version", "0.1.0.0");
+        // extp.etl ships the 490-byte .NET SDK DEFAULT apphost manifest
+        // (asInvoker, uiAccess=false, no dpiAware) as RT_MANIFEST id 1 —
+        // embed the byte-verbatim extraction so compiled exes match.
+        // winresource only emits the manifest block when FILETYPE is
+        // set (it doubles as the manifest resource id).
+        res.set_manifest_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/extp.manifest"
+        ));
         // Same cross-compile caveat as crates/ui/build.rs — warn, don't
         // fail, when no rc toolchain is available off-Windows.
         let result = res.compile_for("openrecorder-run");

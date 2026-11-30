@@ -27,7 +27,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 
 use openrecorder_engine as eng;
@@ -45,14 +45,16 @@ const PLAYBACK_PROGRESS_MAX: i32 = 50;
 
 /// How often the strip drains the engine-event channel — the C# form
 /// updates via `Control.Invoke` per command; 50 ms is imperceptible for a
-/// 31 px strip and keeps DELAY-heavy macros cheap.
-const STRIP_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+/// 31 px strip and keeps DELAY-heavy macros cheap. Also the prompt
+/// channel's drain period (`runner_prompt.rs`).
+pub(crate) const STRIP_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// `OPENRECORDER_RUN_NO_UI` — set to any value to force the runner
 /// headless (CI, SSH, screenshot harnesses). Mirrors the
 /// `OPENRECORDER_RUN_SKIP_PERMISSIONS` escape hatch in
-/// `bin/openrecorder-run.rs`.
-const NO_UI_ENV: &str = "OPENRECORDER_RUN_NO_UI";
+/// `bin/openrecorder-run.rs`. `pub(crate)` — the prompt-only path in
+/// `runner_prompt.rs` honours the same escape hatch.
+pub(crate) const NO_UI_ENV: &str = "OPENRECORDER_RUN_NO_UI";
 
 // ---------- PlaybackForm progress / count math (strips.rs ports) ----------
 
@@ -225,9 +227,10 @@ const PLAYBACK_STRIP_DESIGNER_WIDTH: i32 = 547;
 
 /// `Screen.PrimaryScreen.WorkingArea` — `(left, top, width, height)` in
 /// top-left-origin coordinates. `None` on unsupported platforms; callers
-/// fall back to the full screen width.
+/// fall back to the full screen width. `pub(crate)` for the runner's
+/// prompt-dialog centering (`runner_prompt.rs`).
 #[cfg(target_os = "macos")]
-fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSScreen;
     // `screens[0]` is the primary display — `mainScreen` would return the
@@ -250,7 +253,7 @@ fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
 /// `SystemParametersInfo(SPI_GETWORKAREA)` — primary-monitor work area
 /// (excludes the taskbar), top-left origin.
 #[cfg(windows)]
-fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
     let mut rc = RECT::default();
@@ -262,7 +265,7 @@ fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn primary_working_area() -> Option<(i32, i32, i32, i32)> {
     None
 }
 
@@ -318,14 +321,15 @@ fn designer_width_px(width: i32) -> i32 {
 /// Windows origins are already physical px (PER_MONITOR_AWARE); elsewhere
 /// the working-area values are logical units scaled by the strip
 /// window's OWN scale factor (mixed-DPI correctness — strips.rs
-/// `strip_position_pixels`).
+/// `strip_position_pixels`). `pub(crate)` for the runner's prompt
+/// dialog centering (`runner_prompt.rs`).
 #[cfg(windows)]
-fn strip_position_pixels(x: i32, y: i32, _scale_factor: f32) -> (i32, i32) {
+pub(crate) fn strip_position_pixels_pub(x: i32, y: i32, _scale_factor: f32) -> (i32, i32) {
     (x, y)
 }
 
 #[cfg(not(windows))]
-fn strip_position_pixels(x: i32, y: i32, scale_factor: f32) -> (i32, i32) {
+pub(crate) fn strip_position_pixels_pub(x: i32, y: i32, scale_factor: f32) -> (i32, i32) {
     (
         (x as f32 * scale_factor) as i32,
         (y as f32 * scale_factor) as i32,
@@ -557,19 +561,28 @@ impl PlaybackStripUi {
     /// Block until playback finishes (or the strip is closed), driving
     /// the Slint event loop. `events` is the shared receiver half of the
     /// engine-event channel; the repeated timer drains it onto the strip.
-    /// When the loop returns (Finished -> quit, Close -> quit, or an
-    /// abnormal loop exit), wait for the engine's `Finished` exactly like
-    /// the headless path so the exit code stays 0-on-completion.
+    /// `prompt_rx` carries the compiled-runner prompt requests
+    /// (`runner_prompt.rs`) — drained on the same tick so `MESSAGE BOX`/
+    /// `IF MESSAGE`/`REPEAT`/`SET CLIPBOARD` prompts get real dialogs
+    /// instead of the headless auto-answers. When the loop returns
+    /// (Finished -> quit, Close -> quit, or an abnormal loop exit),
+    /// wait for the engine's `Finished` exactly like the headless path
+    /// so the exit code stays 0-on-completion.
     pub(crate) fn run(
         self,
         events: Arc<Mutex<Receiver<PlaybackEvent>>>,
         engine: &Arc<PlaybackEngine>,
+        prompt_rx: mpsc::Receiver<crate::runner_prompt::RunnerPromptRequest>,
     ) {
         let weak = self.strip.as_weak();
         let state = Rc::new(RefCell::new(StripState::started(engine.as_ref())));
         let origin = Rc::new(std::cell::Cell::new(self.origin));
         let pause_tip_suffix = self.pause_tip_suffix.clone();
         let engine_for_tick = Arc::clone(engine);
+        // Prompt channel -> modal dialogs on this same event loop. The
+        // worker blocks on each reply, so at most one dialog is ever
+        // outstanding (the C# `ShowDialog` serialisation).
+        let prompt_service = crate::runner_prompt::PromptService::new(prompt_rx);
 
         let tick_events = Arc::clone(&events);
         let tick_state = Rc::clone(&state);
@@ -582,9 +595,14 @@ impl PlaybackStripUi {
         // was already drained (it would hang forever).
         let finished_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tick_finished = Arc::clone(&finished_flag);
+        let tick_prompts = Rc::clone(&prompt_service);
         let timer = slint::Timer::default();
         timer.start(slint::TimerMode::Repeated, STRIP_TICK, move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Prompt drain first — a queued MESSAGE BOX/IF MESSAGE/
+                // PromptForm request gets its dialog even on the tick
+                // that also consumes Finished.
+                tick_prompts.drain();
                 let Some(strip) = tick_weak.upgrade() else {
                     return;
                 };
@@ -637,19 +655,54 @@ impl PlaybackStripUi {
             let _ = slint::run_event_loop();
         }));
 
+        // Loop exited: answer any prompt dialog still open (and flush
+        // requests that arrived too late) — the playback worker may be
+        // blocked on a reply and must not wedge.
+        prompt_service.shutdown();
+
         // Loop exited: either Finished/Close already quit it (the
         // `Finished` event is queued or was consumed by the tick —
         // `finished_flag` tells which) or the loop died abnormally.
         // Either way block for the engine's `Finished` like the headless
-        // path so the exit code and cleanup ordering match. Skipped when
-        // the tick already drained `Finished` — re-waiting would hang.
-        if !finished_flag.load(std::sync::atomic::Ordering::SeqCst) {
-            let rx = events.lock().unwrap_or_else(|e| e.into_inner());
-            while let Ok(event) = rx.recv() {
-                if matches!(event, PlaybackEvent::Finished { .. }) {
-                    break;
-                }
-            }
+        // path so the exit code and cleanup ordering match.
+        wait_playback_finished(events, engine, &finished_flag);
+    }
+}
+
+/// Post-event-loop wait shared by the strip path and the prompt-only
+/// path (`runner_prompt::run_prompt_only_loop`): block for the engine's
+/// `Finished` like the headless `rx.recv()` path so the exit code and
+/// cleanup ordering match. Skipped entirely when `finished_seen` is set
+/// — the loop already consumed `Finished` and re-waiting would hang.
+pub(crate) fn wait_playback_finished(
+    events: Arc<Mutex<Receiver<PlaybackEvent>>>,
+    engine: &Arc<PlaybackEngine>,
+    finished_seen: &std::sync::atomic::AtomicBool,
+) {
+    if finished_seen.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let rx = events.lock().unwrap_or_else(|e| e.into_inner());
+    // Bounded wait: `recv_timeout` + engine liveness so a worker
+    // that exits without emitting `Finished` (or drops the
+    // sender) can't wedge the runner forever. `finished()` flips
+    // at the top of `finish()` — before the event is necessarily
+    // drained — and `!worker_alive()` covers a worker that died
+    // mid-teardown; a live worker still gets its full playback
+    // wait, matching the headless `rx.recv()` path.
+    loop {
+        if engine.finished() {
+            break;
+        }
+        if !engine.worker_alive() {
+            eprintln!("openrecorder-run: playback worker exited without Finished");
+            break;
+        }
+        match rx.recv_timeout(STRIP_TICK) {
+            Ok(PlaybackEvent::Finished { .. }) => break,
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }
@@ -677,7 +730,7 @@ fn push_state(strip: &PlaybackStrip, s: &StripState, pause_tip_suffix: &str) {
 /// `Window::set_position` in physical pixels — re-applied while shown
 /// because pre-realisation calls are dropped.
 fn apply_origin(strip: &PlaybackStrip, origin: (i32, i32)) {
-    let (px, py) = strip_position_pixels(origin.0, origin.1, strip.window().scale_factor());
+    let (px, py) = strip_position_pixels_pub(origin.0, origin.1, strip.window().scale_factor());
     strip.window().set_position(slint::PhysicalPosition::new(px, py));
 }
 
