@@ -18,9 +18,8 @@ use crate::primitives::{culture_contains, ClipboardCompareType, KeyboardEventTyp
 
 /// `Clipboard.SetDataObject(value, copy, 20, 150)` (`ClipboardHelper.cs:126`):
 /// WinForms retries the WRITE up to 20 times at 150 ms intervals (~3 s)
-/// when the set fails. The port detects a failed write via read-back
-/// (the trait has no fallible set), so these constants bound the
-/// write-retry loop — NOT a read-only verify poll (the original has none).
+/// when `OleSetClipboard` fails. These constants bound that write-retry
+/// loop — there is NO read-back verify anywhere in the original.
 const SET_CLIPBOARD_RETRIES: u32 = 20;
 const SET_CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(150);
 
@@ -59,47 +58,47 @@ pub fn restore(snapshot: ClipboardSnapshot, host: &dyn PlatformHost) {
 }
 
 /// Port of `ClipboardHelper.SetClipboardValue`
-/// (`ClipboardHelper.cs:109-132`): the C# first waits out clipboard
-/// contention (the `GetOpenClipboardWindow` gate — `Thread.Sleep(50)` +
-/// `DoEvents` up to 20 rounds, ~1 s, then gives up WITHOUT writing) and
-/// then marshals `Clipboard.SetDataObject(value, copy, 20, 150)` onto the
-/// UI thread via `Control.Invoke`. WinForms' `SetDataObject` retries the
-/// WRITE itself — up to 20 attempts at 150 ms intervals (~3 s) — when a
-/// set fails, and returns as soon as one lands. There is NO read-back
-/// verify anywhere in the original.
+/// (`ClipboardHelper.cs:109-132`). The C# first waits out clipboard
+/// contention — the `GetOpenClipboardWindow` gate, `Thread.Sleep(50)` +
+/// `DoEvents` up to 20 rounds (~1 s) — and RETURNS WITHOUT WRITING when
+/// the clipboard stays busy (`num > 20 -> return`, a terminal outcome,
+/// no retry). It then marshals
+/// `Clipboard.SetDataObject(value, copy, 20, 150)` onto the UI thread;
+/// WinForms retries a FAILED `OleSetClipboard` up to 20×150 ms (~3 s)
+/// and returns as soon as one lands. There is NO read-back anywhere —
+/// a clipboard change made by another app after a successful write is
+/// never detected and never overwritten.
 ///
-/// The port's `PlatformHost` exposes neither the open-clipboard-window
-/// query nor a fallible set (`clipboard_set_text` returns `()`; the
-/// backends already burn their own `open_clipboard` retries inside each
-/// call), so the write-retry is driven by a read-back check: after each
-/// `clipboard_set_text`, a clipboard that reads back but doesn't reflect
-/// `text` means the write didn't land and is re-issued — the observable
-/// equivalent of WinForms' retry-on-failure. A host that can't read the
-/// clipboard back at all (`None`, e.g. the headless default) returns
-/// right after the first set, like the original's fire-and-forget
-/// `SetDataObject`; real backends return `Some("")` on failure so the
-/// retry loop still runs (C# `ClipboardGet` never yields null on the
-/// read side either — `GetText` returns null only when the format is
-/// absent, which the trait maps to `Some("")`/`None` per backend).
+/// The port mirrors that two-phase shape through the host:
+/// [`PlatformHost::clipboard_wait_for_free`] is the contention gate
+/// (terminal give-up, exactly like the C# `return`), and
+/// [`PlatformHost::clipboard_try_set_text`] is ONE `SetDataObject`
+/// attempt whose `false` maps to `OleSetClipboard` failing to even
+/// issue the write (clipboard would not open) — the only failure
+/// WinForms can observe, since per-format `SetClipboardData` results
+/// are ignored on both sides. A host whose set cannot fail reports
+/// `true` and gets the original's fire-and-forget single write; the
+/// headless default never even opens a clipboard.
 pub fn set_clipboard_value(text: &str, host: &dyn PlatformHost) {
-    host.clipboard_set_text(text);
-    if host.clipboard_get_text().is_none() {
+    // `ClipboardHelper.cs:111-121` — ~1 s contention gate; a clipboard
+    // that stays open is left untouched and the function returns.
+    if !host.clipboard_wait_for_free() {
         return;
     }
-    // `SetDataObject(value, copy, 20, 150)`: up to 20 write retries at
-    // 150 ms. Each iteration re-checks the read-back FIRST (a reflecting
-    // clipboard ends the loop like WinForms' success path), then sleeps
-    // and re-issues the write.
+    // `ClipboardHelper.cs:126` — `SetDataObject(value, copy, 20, 150)`:
+    // initial attempt, then up to 20 write retries at 150 ms, stopping
+    // at the first success. No read-back, no verify poll.
+    if host.clipboard_try_set_text(text) {
+        return;
+    }
     for _ in 0..SET_CLIPBOARD_RETRIES {
-        // `(GetText() ?? "") == (text ?? "")`
-        if host.clipboard_get_text().unwrap_or_default() == text {
+        std::thread::sleep(SET_CLIPBOARD_RETRY_DELAY);
+        if host.clipboard_try_set_text(text) {
             return;
         }
-        std::thread::sleep(SET_CLIPBOARD_RETRY_DELAY);
-        host.clipboard_set_text(text);
     }
     // WinForms returns after the last retry regardless of outcome — the
-    // port does the same (no trailing read-back check).
+    // port does the same (silent give-up, like the C#'s empty catch).
 }
 
 /// Port of `MacroCommand.SendControlV` for callers that don't have a
@@ -252,14 +251,19 @@ mod tests {
         log: Mutex<Vec<String>>,
         text: Mutex<String>,
         formats_supported: bool,
-        /// When false, `clipboard_set_text` does NOT update `text`, so
-        /// every write "fails" and the SetDataObject(20,150) retry loop
-        /// runs to its full ~3 s budget.
-        set_updates_text: bool,
-        /// Number of upcoming `clipboard_set_text` calls that log but do
-        /// NOT update `text` — models a transiently-failing write so the
-        /// retry loop's stop-on-success is observable.
-        fail_sets: AtomicUsize,
+        /// Number of upcoming `clipboard_try_set_text` calls that report
+        /// `false` (the write could not be issued — OleSetClipboard
+        /// analogue) without touching `text`.
+        try_fails: AtomicUsize,
+        /// `clipboard_wait_for_free` result — `false` models a clipboard
+        /// that stays contended past the ~1 s `GetOpenClipboardWindow`
+        /// gate (terminal give-up, no write).
+        gate_free: AtomicBool,
+        /// When set, a successful `clipboard_try_set_text` flips `text`
+        /// to this value AFTER storing the write — models another app
+        /// overwriting the clipboard between our write and any
+        /// (nonexistent) read-back.
+        concurrent_overwrite: Mutex<Option<String>>,
         reads: AtomicU64,
     }
 
@@ -269,8 +273,9 @@ mod tests {
                 log: Mutex::new(Vec::new()),
                 text: Mutex::new(String::new()),
                 formats_supported,
-                set_updates_text: true,
-                fail_sets: AtomicUsize::new(0),
+                try_fails: AtomicUsize::new(0),
+                gate_free: AtomicBool::new(true),
+                concurrent_overwrite: Mutex::new(None),
                 reads: AtomicU64::new(0),
             }
         }
@@ -278,16 +283,26 @@ mod tests {
             *self.text.lock().unwrap() = text.to_string();
             self
         }
-        fn not_updating(mut self) -> Self {
-            self.set_updates_text = false;
+        fn failing_try_sets(self, n: usize) -> Self {
+            self.try_fails.store(n, Ordering::Relaxed);
             self
         }
-        fn failing_sets(self, n: usize) -> Self {
-            self.fail_sets.store(n, Ordering::Relaxed);
+        fn contended(self) -> Self {
+            self.gate_free.store(false, Ordering::Relaxed);
+            self
+        }
+        fn overwrite_after_write(self, text: &str) -> Self {
+            *self.concurrent_overwrite.lock().unwrap() = Some(text.to_string());
             self
         }
         fn entries(&self) -> Vec<String> {
             self.log.lock().unwrap().clone()
+        }
+        fn set_count(&self) -> usize {
+            self.entries()
+                .iter()
+                .filter(|e| e.starts_with("set_text("))
+                .count()
         }
     }
 
@@ -298,13 +313,26 @@ mod tests {
         }
         fn clipboard_set_text(&self, text: &str) {
             self.log.lock().unwrap().push(format!("set_text({text})"));
-            if self.set_updates_text {
-                if self.fail_sets.load(Ordering::Relaxed) > 0 {
-                    self.fail_sets.fetch_sub(1, Ordering::Relaxed);
-                } else {
-                    *self.text.lock().unwrap() = text.to_string();
-                }
+            *self.text.lock().unwrap() = text.to_string();
+        }
+        /// `SetDataObject` attempt: logs like `clipboard_set_text` (the
+        /// dance tests pin that tag), returns `false` for the next
+        /// `try_fails` calls, and applies `concurrent_overwrite` after a
+        /// successful write.
+        fn clipboard_try_set_text(&self, text: &str) -> bool {
+            self.log.lock().unwrap().push(format!("set_text({text})"));
+            if self.try_fails.load(Ordering::Relaxed) > 0 {
+                self.try_fails.fetch_sub(1, Ordering::Relaxed);
+                return false;
             }
+            *self.text.lock().unwrap() = text.to_string();
+            if let Some(other) = self.concurrent_overwrite.lock().unwrap().clone() {
+                *self.text.lock().unwrap() = other;
+            }
+            true
+        }
+        fn clipboard_wait_for_free(&self) -> bool {
+            self.gate_free.load(Ordering::Relaxed)
         }
         fn clipboard_clear(&self) {
             self.log.lock().unwrap().push("clear".to_string());
@@ -468,38 +496,52 @@ mod tests {
     }
 
     #[test]
-    fn set_clipboard_value_returns_fast_when_reflected() {
+    fn set_clipboard_value_single_write_no_readback() {
+        // Happy path: gate passes, first `SetDataObject` attempt lands —
+        // ONE write, ZERO clipboard reads (the original has no read-back
+        // anywhere in `SetClipboardValue`).
         let host = MockHost::new(false);
         let start = Instant::now();
         set_clipboard_value("abc", &host);
         assert!(start.elapsed() < Duration::from_millis(500));
         assert_eq!(host.text.lock().unwrap().clone(), "abc");
-        // One set + at least one confirming read.
-        assert!(host.reads.load(Ordering::Relaxed) >= 1);
+        assert_eq!(host.set_count(), 1);
+        assert_eq!(host.reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn set_clipboard_value_gives_up_when_contended() {
+        // `ClipboardHelper.cs:111-121` — a clipboard that stays open past
+        // the ~1 s `GetOpenClipboardWindow` gate returns WITHOUT writing:
+        // terminal, no retry, no write attempt at all.
+        let host = MockHost::new(false).contended();
+        let start = Instant::now();
+        set_clipboard_value("abc", &host);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert_eq!(host.set_count(), 0, "contended gate must not write");
+        assert_eq!(host.text.lock().unwrap().clone(), "");
     }
 
     #[test]
     fn set_clipboard_value_retries_the_write_like_setdataobject() {
         // Reference `Clipboard.SetDataObject(value, copy, 20, 150)`
-        // (`ClipboardHelper.cs:126`): when every set fails the WRITE is
-        // retried 20×150 ms (~3 s) — there is no read-back-only verify
-        // poll and no 1 s give-up in the original.
-        let host = MockHost::new(false).not_updating();
+        // (`ClipboardHelper.cs:126`): when every write attempt fails the
+        // WRITE is retried 20×150 ms (~3 s) — keyed on the write's own
+        // failure, never on a read-back.
+        let host = MockHost::new(false).failing_try_sets(usize::MAX);
         let start = Instant::now();
         set_clipboard_value("never lands", &host);
         let elapsed = start.elapsed();
-        assert!(elapsed >= Duration::from_millis(2900), "elapsed {elapsed:?}");
+        assert!(
+            elapsed >= Duration::from_millis(2900),
+            "elapsed {elapsed:?}"
+        );
         assert!(elapsed < Duration::from_millis(4500), "elapsed {elapsed:?}");
-        // 1 initial set + 20 retries = 21 set attempts, each preceded by
-        // a read-back check — NOT a single write + read-only poll.
-        let sets = host
-            .entries()
-            .iter()
-            .filter(|e| e.starts_with("set_text("))
-            .count();
-        assert_eq!(sets, 21, "set attempts {sets}");
-        // 1 unsupported-read probe + 20 in-loop read-back checks.
-        assert_eq!(host.reads.load(Ordering::Relaxed), 21);
+        // 1 initial attempt + 20 retries = 21 write attempts.
+        assert_eq!(host.set_count(), 21, "write attempts");
+        // No read-back anywhere — the original never reads the clipboard
+        // back in `SetClipboardValue`.
+        assert_eq!(host.reads.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -507,27 +549,41 @@ mod tests {
         // `SetDataObject` returns as soon as a set succeeds — a write
         // that lands on the 3rd attempt ends the loop (~2×150 ms of
         // retries), it does not burn the whole budget.
-        let host = MockHost::new(false).failing_sets(2);
+        let host = MockHost::new(false).failing_try_sets(2);
         let start = Instant::now();
         set_clipboard_value("late", &host);
         let elapsed = start.elapsed();
-        let sets = host
-            .entries()
-            .iter()
-            .filter(|e| e.starts_with("set_text("))
-            .count();
-        assert_eq!(sets, 3, "set attempts {sets}");
+        assert_eq!(host.set_count(), 3, "write attempts");
         assert!(elapsed >= Duration::from_millis(250), "elapsed {elapsed:?}");
         assert!(elapsed < Duration::from_millis(1500), "elapsed {elapsed:?}");
         assert_eq!(host.text.lock().unwrap().clone(), "late");
     }
 
     #[test]
-    fn set_clipboard_value_returns_after_set_when_readback_unsupported() {
-        // `clipboard_get_text` -> None (headless default): read-back is
-        // impossible so the write can't be verified — single fire-and-
-        // forget set, like the original's `SetDataObject` call which has
-        // no verify step of its own either.
+    fn set_clipboard_value_never_overwrites_concurrent_change() {
+        // w8-clipboard-cmds F1: the old read-back retry misread a
+        // concurrent clipboard change as a failed write and overwrote
+        // it. With no read-back, another app's write that lands right
+        // after ours is left alone — exactly like the original's
+        // fire-and-forget `SetDataObject`.
+        let host = MockHost::new(false).overwrite_after_write("other app");
+        set_clipboard_value("ours", &host);
+        assert_eq!(host.set_count(), 1, "single write, no rewrite");
+        assert_eq!(
+            host.text.lock().unwrap().clone(),
+            "other app",
+            "concurrent clipboard change must NOT be overwritten"
+        );
+    }
+
+    #[test]
+    fn set_clipboard_value_fire_and_forget_when_set_cannot_fail() {
+        // A host whose write cannot report failure (the trait default:
+        // `clipboard_try_set_text` delegates to `clipboard_set_text` +
+        // `true`) gets the original's single fire-and-forget write —
+        // like `SetDataObject` with no observable `OleSetClipboard`
+        // error. `clipboard_get_text` -> None (headless default) changes
+        // nothing: there is no read-back to skip.
         struct WriteOnly;
         impl PlatformHost for WriteOnly {
             fn clipboard_set_text(&self, _text: &str) {}

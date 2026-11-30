@@ -576,8 +576,7 @@ mod tests {
         settings.hide_play_wnd = false;
         apply_compiled_exe_trailer(&mut settings, "abortk\u{AD}ey=1;hideplaybox=1");
         assert!(settings.hide_play_wnd);
-        let (text, parsed) =
-            extract_compiled_exe_trailer("abortk\u{AD}ey=x;pausekey=80\nENDIF\n");
+        let (text, parsed) = extract_compiled_exe_trailer("abortk\u{AD}ey=x;pausekey=80\nENDIF\n");
         assert_eq!(text, "ENDIF\n");
         assert_eq!(parsed.unwrap().pause_play_key, 80);
     }

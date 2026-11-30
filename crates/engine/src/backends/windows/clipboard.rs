@@ -51,10 +51,10 @@ fn close_clipboard() {
 }
 
 /// `ClipboardGet` — CF_UNICODETEXT as a Rust String. The C# returns
-/// `""` on EVERY failure path (open fail, no CF_UNICODETEXT, lock
-/// fail), so this never returns `None`: an unreadable clipboard reads
-/// as empty text, which also makes `SetClipboardValue`'s 1 s verify
-/// poll run to the deadline under contention like the original.
+/// `""` on EVERY failure path (format absent, open fail, lock fail),
+/// so this never returns `None`: an unreadable clipboard reads as
+/// empty text (`Some("")`), matching `ClipboardHelper.GetText`'s
+/// null→empty mapping for all engine consumers.
 pub fn clipboard_get_text() -> Option<String> {
     if !open_clipboard() {
         return Some(String::new());
@@ -101,8 +101,9 @@ pub fn clipboard_get_text() -> Option<String> {
 /// then re-checks — up to 21 checks and 21 sleeps (~1050 ms) — so this
 /// is a check-then-sleep loop, not a bounded `for _ in 0..20`. Returns
 /// `false` when the clipboard stayed contended so the caller skips the
-/// write entirely.
-fn wait_for_clipboard_free() -> bool {
+/// write entirely. Exposed to the engine as
+/// `PlatformHost::clipboard_wait_for_free`.
+pub fn wait_for_clipboard_free() -> bool {
     let mut num = 0;
     loop {
         // SAFETY: plain user32 query, no state. Error → treat as free.
@@ -175,37 +176,37 @@ fn keyboard_layout_lcid() -> u32 {
     (hkl.0 as usize as u32) & 0xffff
 }
 
-/// `ClipboardSet` — EmptyClipboard once, then SetClipboardData for the
-/// full text-format family .NET's `Clipboard.SetDataObject(string)`
-/// publishes through the OLE clipboard: CF_UNICODETEXT (NUL-terminated
-/// UTF-16), CF_TEXT (NUL-terminated ANSI/CP_ACP), CF_OEMTEXT (NUL-
-/// terminated OEM/CP_OEMCP) and CF_LOCALE (DWORD input-language id).
-/// Without CF_LOCALE/CF_OEMTEXT, consumers that ask for them explicitly
-/// (legacy ANSI apps) see the format missing — audit
-/// `audit/w6-windows-backend-deep.md` item 4.2 / AC29.
-pub fn clipboard_set_text(text: &str) {
-    // C# `SetClipboardValue` returns without writing when the
-    // clipboard stays contended past the ~1 s poll — under sustained
-    // contention the original leaves the clipboard untouched.
-    if !wait_for_clipboard_free() {
-        return;
-    }
-    if !open_clipboard() {
-        return;
-    }
+/// `EmptyClipboard` + publish the full text-format family .NET's
+/// `Clipboard.SetDataObject(string)` produces through the OLE clipboard:
+/// CF_UNICODETEXT (NUL-terminated UTF-16), CF_TEXT (NUL-terminated
+/// ANSI/CP_ACP), CF_OEMTEXT (NUL-terminated OEM/CP_OEMCP) and CF_LOCALE
+/// (DWORD input-language id). Without CF_LOCALE/CF_OEMTEXT, consumers
+/// that ask for them explicitly (legacy ANSI apps) see the format
+/// missing — audit `audit/w6-windows-backend-deep.md` item 4.2 / AC29.
+///
+/// Returns the `EmptyClipboard` result: `ClipboardHelper.SetClipboard`
+/// ignores it (fire-and-forget), but the `SetDataObject` path treats a
+/// failed empty as a failed `OleSetClipboard` (retryable).
+///
+/// # Safety
+/// The caller must hold the clipboard open (`OpenClipboard`).
+unsafe fn publish_text_formats(text: &str) -> bool {
     // SAFETY: clipboard is open for the whole block.
     unsafe {
-        let _ = EmptyClipboard();
+        if EmptyClipboard().is_err() {
+            return false;
+        }
 
         // Build every payload first, then emit in the canonical
         // `CLIPBOARD_TEXT_FORMATS` order (the list the unit tests pin
         // down). The codepage conversions can fail independently — a
         // `None` simply skips that format, like the C#'s silent
-        // marshaling gaps.
+        // marshaling gaps. Per-format `SetClipboardData` results are
+        // ignored on both sides (the original's `SetClipboard` and
+        // WinForms' OLE publish swallow them too).
         let mut units: Vec<u16> = text.encode_utf16().collect();
         units.push(0); // NUL terminator
-        let wide_bytes =
-            std::slice::from_raw_parts(units.as_ptr() as *const u8, units.len() * 2);
+        let wide_bytes = std::slice::from_raw_parts(units.as_ptr() as *const u8, units.len() * 2);
         let ansi = super::ansi_c_string(text);
         let oem = super::oem_c_string(text);
         let locale = clipboard_locale_payload(keyboard_layout_lcid());
@@ -223,7 +224,46 @@ pub fn clipboard_set_text(text: &str) {
             }
         }
     }
+    true
+}
+
+/// `ClipboardSet` — the plain single-shot write used by the snapshot
+/// restore path and other non-`SetClipboardValue` callers. Port of
+/// `ClipboardHelper.SetClipboard` (`ClipboardHelper.cs:24-43`): open
+/// once (the `open_clipboard` ~100 ms retry is the documented Open-
+/// ClipboardSafe divergence, w8 F3), EmptyClipboard, publish the text
+/// family, close. NO `GetOpenClipboardWindow` gate and NO write retry —
+/// those belong to `SetClipboardValue` alone.
+pub fn clipboard_set_text(text: &str) {
+    if !open_clipboard() {
+        return;
+    }
+    // SAFETY: clipboard is open for the whole block; the C# ignores
+    // EmptyClipboard's result here too.
+    unsafe {
+        let _ = publish_text_formats(text);
+    }
     close_clipboard();
+}
+
+/// ONE `Clipboard.SetDataObject` attempt for `SetClipboardValue`
+/// (`PlatformHost::clipboard_try_set_text`). `OleSetClipboard` fails
+/// fast when it cannot open the clipboard — the 20×150 ms retry lives
+/// in the caller (`clipboard::set_clipboard_value`), so this uses a
+/// SINGLE `OpenClipboard` attempt, not `open_clipboard`'s inner retry.
+/// `false` = the write could not be issued (open failed, or
+/// `EmptyClipboard` failed — both are `OleSetClipboard` error returns
+/// WinForms retries); `true` = published (per-format results are
+/// unobservable, like the original).
+pub fn clipboard_try_set_text(text: &str) -> bool {
+    // SAFETY: plain user32 call; failure just means "retry later".
+    if unsafe { OpenClipboard(None) }.is_err() {
+        return false;
+    }
+    // SAFETY: clipboard is open for the whole block.
+    let ok = unsafe { publish_text_formats(text) };
+    close_clipboard();
+    ok
 }
 
 /// `ClipboardClear` — open + EmptyClipboard + close.

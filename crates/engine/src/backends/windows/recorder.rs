@@ -214,14 +214,9 @@ fn dispatch_event(shared: &Shared, ev: RecordedInput, event_ms: i64) {
             mouse_data,
         } => match recorded_mouse_dispatch(msg) {
             RecordedMouseDispatch::Move => rec.on_mouse_move_at(x, y, event_ms, host, &settings),
-            RecordedMouseDispatch::Button(code) => rec.on_mouse_button_at(
-                x,
-                y,
-                code,
-                event_ms,
-                host,
-                &settings,
-            ),
+            RecordedMouseDispatch::Button(code) => {
+                rec.on_mouse_button_at(x, y, code, event_ms, host, &settings)
+            }
             RecordedMouseDispatch::Wheel(code) => {
                 // `(int)mouseData / 65536` — signed division of the WHOLE
                 // DWORD per reference SystemHook.cs:147, so the low MK_*

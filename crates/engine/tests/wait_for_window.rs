@@ -85,7 +85,10 @@ fn wait_for_window_match_fixture_parses_and_serializes() {
         ]
     );
     // The delay prefix folds into its own DelayCommand BEFORE the wait.
-    assert_eq!(lines(&cmds)[11], ("DELAY".to_string(), "DELAY : 100".to_string()));
+    assert_eq!(
+        lines(&cmds)[11],
+        ("DELAY".to_string(), "DELAY : 100".to_string())
+    );
 }
 
 /// `85-wait-for-window-modes.mcr`: appear-vs-disappear modes and the
@@ -115,7 +118,10 @@ fn wait_for_window_modes_fixture_parses_and_serializes() {
             "WAIT FOR : PrefixedDisappear : disappear : 100 : 0".to_string(),
         ]
     );
-    assert_eq!(lines(&cmds)[9], ("DELAY".to_string(), "DELAY : 50".to_string()));
+    assert_eq!(
+        lines(&cmds)[9],
+        ("DELAY".to_string(), "DELAY : 50".to_string())
+    );
 }
 
 /// The `WAIT FOR` tail's try-block semantics, pinned at the string level
@@ -131,13 +137,19 @@ fn wait_for_tail_sequential_try_semantics() {
     assert_eq!(wait_for_lines(&cmds), vec!["WAIT FOR : t : appear : 0 : 0"]);
     // Good ms + missing regex -> ms kept, regex=false.
     let cmds = mcr::parse_commands("WAIT FOR : t : appear : 5000").unwrap();
-    assert_eq!(wait_for_lines(&cmds), vec!["WAIT FOR : t : appear : 5000 : 0"]);
+    assert_eq!(
+        wait_for_lines(&cmds),
+        vec!["WAIT FOR : t : appear : 5000 : 0"]
+    );
     // int.MinValue -> Math.Abs throws inside the try -> defaults.
     let cmds = mcr::parse_commands("WAIT FOR : t : appear : -2147483648 : 1").unwrap();
     assert_eq!(wait_for_lines(&cmds), vec!["WAIT FOR : t : appear : 0 : 0"]);
     // Negative ms -> Math.Abs.
     let cmds = mcr::parse_commands("WAIT FOR : t : disappear : -42 : 1").unwrap();
-    assert_eq!(wait_for_lines(&cmds), vec!["WAIT FOR : t : disappear : 42 : 1"]);
+    assert_eq!(
+        wait_for_lines(&cmds),
+        vec!["WAIT FOR : t : disappear : 42 : 1"]
+    );
     // Extra trailing fields are ignored (C# reads fixed indices only).
     let cmds = mcr::parse_commands("WAIT FOR : t : appear : 0 : 0 : extra : tail").unwrap();
     assert_eq!(wait_for_lines(&cmds), vec!["WAIT FOR : t : appear : 0 : 0"]);
@@ -169,7 +181,11 @@ fn window_exists_matching_case_sensitivity_per_reference() {
     assert!(window_exists_item_match("  Notepad  ", "Notepad", None));
     assert!(window_exists_item_match("Notepad", "  Notepad  ", None));
     // Wildcards through the plain arm.
-    assert!(window_exists_item_match("Untitled - Notepad", "*notepad*", None));
+    assert!(window_exists_item_match(
+        "Untitled - Notepad",
+        "*notepad*",
+        None
+    ));
     assert!(window_exists_item_match("axbxc", "a*b*c", None));
     // `?` matches exactly one UTF-16 unit (unanchored — `axbyc` itself
     // satisfies `a?b?c`: a-x-b-y-c).

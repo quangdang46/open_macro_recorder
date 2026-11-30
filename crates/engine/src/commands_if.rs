@@ -17,8 +17,8 @@ use crate::command::{escape_text, like, CommandContext, CommandKind, MacroComman
 use crate::commands::flow::skip_to_else_or_endif;
 use crate::primitives::{ClipboardCompareType, Rect};
 use crate::screen_match::{
-    capture_with_cursor_park, decode_to_rgb24, find_pixel, get_bitmap_as_base64, get_pixel_color,
-    search_bitmap, set_cursor_to_match,
+    capture_with_cursor_park_located, decode_needle_cached, find_pixel, get_bitmap_as_base64,
+    get_pixel_color, search_bitmap, set_cursor_to_match,
 };
 
 /// Shared `IfMacroCommand.ProcessCommand`: `None` (continue) when the
@@ -856,26 +856,33 @@ impl IfImageCommand {
         // NRE-crashes the process AFTER the park/capture side-effects.
         // The port keeps the side-effects and takes `not_found` instead
         // of crashing (documented H1 robustness policy).
-        let region = self.search_region.unwrap_or(Rect::new(
-            0,
-            0,
-            ctx.host.screen_width(),
-            ctx.host.screen_height(),
-        ));
-        let Some(cap) = capture_with_cursor_park(region, ctx.host) else {
+        // C# `SearchRegion ?? new Rectangle(0,0,PrimaryScreen.W/H)` —
+        // `screen_bounds` is the port's union-aware equivalent (bead
+        // open-recorder-rs-0uv; negative origins included on macOS).
+        let region = self
+            .search_region
+            .unwrap_or_else(|| ctx.host.screen_bounds());
+        // Origin-aware capture (bead open-recorder-rs-74h) + cached needle
+        // decode (bead open-recorder-rs-fci) — same rationale as FIND IMAGE.
+        let Some(cap) = capture_with_cursor_park_located(region, ctx.host) else {
             return self.not_found;
         };
         let Some(bytes) = &self.image_bytes else {
             return self.not_found;
         };
-        let Some(small) = decode_to_rgb24(bytes) else {
+        let Some(small) = decode_needle_cached(bytes) else {
             return self.not_found;
         };
-        let found = search_bitmap(&small, &cap, self.similarity, Some(&*ctx.playback));
+        let found = search_bitmap(
+            small.as_ref(),
+            &cap.image,
+            self.similarity,
+            Some(&*ctx.playback),
+        );
         let flag = found.is_some();
         if flag && self.position_mouse_to_img {
             if let Some(f) = found {
-                set_cursor_to_match(f, region, ctx.host);
+                set_cursor_to_match(f, (cap.origin_x, cap.origin_y), ctx.host);
             }
         }
         if self.not_found {
@@ -985,30 +992,28 @@ impl IfImageCommand {
         // first and returns `NOTFound` — an intentional robustness fix;
         // we match the original/reference ordering instead). This mirrors
         // the private `evaluate` above.
-        let region = self.search_region.unwrap_or(Rect::new(
-            0,
-            0,
-            host.screen_width(),
-            host.screen_height(),
-        ));
+        let region = self
+            .search_region
+            .unwrap_or_else(|| host.screen_bounds());
         // Same capture-before-decode ordering as `evaluate` above (the
         // C# `EvaluateCondition` still calls `CaptureWithCursorPark` even
-        // when the stored image cannot be decoded).
-        let Some(cap) = capture_with_cursor_park(region, host) else {
+        // when the stored image cannot be decoded). Origin-aware capture
+        // + cached needle decode, same as `evaluate` (beads 74h/fci).
+        let Some(cap) = capture_with_cursor_park_located(region, host) else {
             return self.not_found;
         };
         let Some(bytes) = &self.image_bytes else {
             return self.not_found;
         };
-        let Some(small) = decode_to_rgb24(bytes) else {
+        let Some(small) = decode_needle_cached(bytes) else {
             return self.not_found;
         };
         // btnTest path: C# `playbackForm` is null here — no stop check.
-        let found = search_bitmap(&small, &cap, self.similarity, None);
+        let found = search_bitmap(small.as_ref(), &cap.image, self.similarity, None);
         let flag = found.is_some();
         if flag && self.position_mouse_to_img {
             if let Some(f) = found {
-                set_cursor_to_match(f, region, host);
+                set_cursor_to_match(f, (cap.origin_x, cap.origin_y), host);
             }
         }
         if self.not_found {

@@ -995,15 +995,19 @@ mod tests {
             (44, "PrintScreen"),
             (48, "0"),
             (57, "9"),
-            (58, ""),   // no Keys member -> GetName null -> ""
-            (64, ""),   // gap between D9 and A
+            (58, ""), // no Keys member -> GetName null -> ""
+            (64, ""), // gap between D9 and A
             (91, "LWin"),
             (92, "RWin"),
             (226, "OemBackslash"),
-            (300, ""),  // out of enum range
-            (-1, ""),   // negative vk
+            (300, ""), // out of enum range
+            (-1, ""),  // negative vk
         ] {
-            assert_eq!(hotkey_string(vk, HotkeyModifiers::NONE), expected, "vk {vk}");
+            assert_eq!(
+                hotkey_string(vk, HotkeyModifiers::NONE),
+                expected,
+                "vk {vk}"
+            );
         }
         // "(none)" short-circuits on vk == 0 EVEN with modifiers set —
         // C# `Hotkey.Empty => keyCode == 0` ignores Modifiers.
@@ -1023,19 +1027,13 @@ mod tests {
             | HotkeyModifiers::CONTROL
             | HotkeyModifiers::ALT
             | HotkeyModifiers::WIN;
-        assert_eq!(
-            hotkey_string(80, all),
-            "Shift+Ctrl+Alt+Windows+P"
-        );
+        assert_eq!(hotkey_string(80, all), "Shift+Ctrl+Alt+Windows+P");
         assert_eq!(
             hotkey_string(49, HotkeyModifiers::CONTROL | HotkeyModifiers::SHIFT),
             "Shift+Ctrl+1"
         );
         // Digit strip composes with modifiers.
-        assert_eq!(
-            hotkey_string(57, HotkeyModifiers::ALT),
-            "Alt+9"
-        );
+        assert_eq!(hotkey_string(57, HotkeyModifiers::ALT), "Alt+9");
     }
 
     #[test]

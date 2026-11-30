@@ -194,10 +194,25 @@ impl PlaybackHost for PlaybackProxy<'_> {
         // hosts (which never install a UI-side poller) from pausing
         // mid-wait on stray mouse moves.
         self.shared.stop_mouse_pause_polling();
+        // C# disables `tbtnPlayPause` for the whole wait — arm the
+        // engine-side shadow so `pause()` drops requests like clicks on
+        // the disabled button (the runner strip's button stays
+        // clickable; the playback chords are already unregistered).
+        self.shared.waiting_for_user.store(true, Ordering::SeqCst);
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pause_play_wait_for_user();
+        // C# `PlaybackForm.PausePlayWaitForUser` sets
+        // `StatusText = "Waiting for user..."` inside the same Invoke
+        // (PlaybackForm.cs:436). UI hosts set that text through their
+        // `pause_play_wait_for_user` callback; headless hosts (compiled
+        // runner strip, `--play`) have no such channel, so emit the
+        // `StatusChanged` event engine-side — idempotent for the UI,
+        // which applies the same literal.
+        self.shared.emit(PlaybackEvent::StatusChanged(
+            "Waiting for user...".to_string(),
+        ));
     }
     fn resume_play_wait_for_user(&mut self) {
         // C# `WaitForUserCommand.ProcessCommand` tail order:
@@ -235,6 +250,17 @@ impl PlaybackHost for PlaybackProxy<'_> {
         // `RestartMousePausePolling`.
         self.shared.resume_play_wait_for_user_hotkeys();
         Shared::restart_mouse_pause_polling(self.shared);
+        // C# `tbtnPlayPause.Enabled = true` again — drop the wait
+        // shadow BEFORE the status emit so a pause landing between the
+        // two is honored like a click on the re-enabled button.
+        self.shared.waiting_for_user.store(false, Ordering::SeqCst);
+        // C# `PlaybackForm.ResumePlayWaitForUser` restores
+        // `StatusText = _playStatus` in the same Invoke
+        // (PlaybackForm.cs:458). Same engine-side emit rationale as
+        // `pause_play_wait_for_user` — the compiled-runner strip only
+        // sees `PlaybackEvent`s.
+        let status = self.shared.play_status();
+        self.shared.emit(PlaybackEvent::StatusChanged(status));
     }
     fn show_message(&self, text: &str) {
         self.inner
@@ -297,6 +323,13 @@ struct Shared {
 
     is_stopped: AtomicBool,
     is_paused: AtomicBool,
+    /// `true` while a WAIT FOR USER command holds the playback thread —
+    /// the engine-side shadow of C# `tbtnPlayPause.Enabled = false`
+    /// (`PlaybackForm.PausePlayWaitForUser`, PlaybackForm.cs:434). Pause
+    /// requests in this window are dropped like clicks on the disabled
+    /// button; the strip still shows "Waiting for user..." via the
+    /// `StatusChanged` event emitted alongside.
+    waiting_for_user: AtomicBool,
     finished: AtomicBool,
     /// `true` once `start()` has spawned a worker — gates `stop()` so a
     /// stop on a never-played engine can't emit a spurious `Finished`
@@ -654,6 +687,15 @@ impl Shared {
     /// next command boundary and RETURNS (the thread ends); `resume` spawns
     /// a fresh worker continuing at `curr_cmd_number`.
     fn pause(&self) {
+        // C# `tbtnPlayPause.Enabled = false` during WAIT FOR USER
+        // (PlaybackForm.cs:434) — the button can't be clicked, so a pause
+        // request in this window is dropped. This matters for the
+        // compiled-runner strip, whose button stays enabled; without the
+        // guard a click mid-wait flips the status to "Paused..." where
+        // the original ignores it.
+        if self.waiting_for_user.load(Ordering::SeqCst) {
+            return;
+        }
         self.is_paused.store(true, Ordering::SeqCst);
         // Original PausePlayback releases the input block while paused —
         // `BlockInput(false)` unconditionally, like `StopPlayback`.
@@ -985,6 +1027,10 @@ impl Shared {
         // `is_paused` boundary check) used to leave the flag set on a
         // finished run, where `stop()`'s own clear never runs.
         self.is_paused.store(false, Ordering::SeqCst);
+        // A run ending mid-WAIT FOR USER (abort/close while the wait
+        // loop observes `is_stopped`) must not leave the pause guard
+        // armed into the next play.
+        self.waiting_for_user.store(false, Ordering::SeqCst);
         self.mouse_poll_stop.store(true, Ordering::SeqCst);
         self.finish_tail();
     }
@@ -1017,8 +1063,10 @@ impl Shared {
                 self.is_stopped.store(true, Ordering::SeqCst);
                 // Same `_bPause = false` as `finish()`/`stop()` — this
                 // claim also ends the run, so a stale pause flag must
-                // not survive it.
+                // not survive it. Same for the WAIT FOR USER pause
+                // guard.
                 self.is_paused.store(false, Ordering::SeqCst);
+                self.waiting_for_user.store(false, Ordering::SeqCst);
                 self.mouse_poll_stop.store(true, Ordering::SeqCst);
                 true
             }
@@ -1314,10 +1362,19 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
         let num_playbacks = this.number_of_playbacks();
         if num_playbacks > 0 {
             let mut count = this.count_playbacks.load(Ordering::SeqCst);
-            while count < i64::from(num_playbacks) && !this.is_stopped.load(Ordering::SeqCst) {
+            // C# `ProcessCommandChain` re-reads `Settings.NumberOfPlaybacks`
+            // live in BOTH the outer `while` condition (PlaybackForm.cs:182)
+            // and the pass-wrap `if` (:220); with an empty command list the
+            // inner loop never runs, so each outer iteration is one
+            // lblPlayCount emit + `_countPlaybacks++` gated on the live read.
+            loop {
+                let n = this.number_of_playbacks();
+                if (count >= i64::from(n) && n != 0) || this.is_stopped.load(Ordering::SeqCst) {
+                    break;
+                }
                 this.emit(PlaybackEvent::IterationChanged {
                     iteration: (count + 1) as usize,
-                    total_playbacks: num_playbacks,
+                    total_playbacks: n,
                 });
                 count += 1;
                 this.count_playbacks.store(count, Ordering::SeqCst);
@@ -1335,15 +1392,12 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
         // while ((_countPlaybacks < N || N == 0) && !IsStopped)
         // C# `PlaybackForm.ProcessCommandChain` reads the STATIC
         // `Settings.NumberOfPlaybacks` live at EVERY while-condition
-        // check AND again at the pass-wrap `if` (PlaybackForm.cs:182,
-        // :220) and inside the `lblPlayCount` Invoke (:187-190). The
-        // port snapshots it ONCE per pass here: a mid-pass settings
-        // change is observed at the next pass boundary for the loop
-        // bound, but the wrap decision below (:1494) and the
-        // `IterationChanged` payload reuse THIS pass's snapshot —
-        // see the pinned divergence test
-        // `number_of_playbacks_change_mid_pass_uses_pass_snapshot`
-        // (audit w4 §4.8 AK15d / T8).
+        // check (PlaybackForm.cs:182), inside the `lblPlayCount` Invoke
+        // (:187-190), and AGAIN at the pass-wrap `if` (:220). The port
+        // reads it live here for the loop bound / `IterationChanged`
+        // payload (matching the Invoke's timing) and once more at the
+        // wrap decision below — see
+        // `number_of_playbacks_change_mid_pass_replays_commands`.
         let num_playbacks = this.number_of_playbacks();
         if (count >= i64::from(num_playbacks) && num_playbacks != 0)
             || this.is_stopped.load(Ordering::SeqCst)
@@ -1504,16 +1558,15 @@ fn worker_main_inner(this: Arc<Shared>, gen: u64) {
 
         count += 1;
         this.count_playbacks.store(count, Ordering::SeqCst);
-        // C# re-reads `Settings.NumberOfPlaybacks` live here
+        // C# re-reads `Settings.NumberOfPlaybacks` live HERE too
         // (PlaybackForm.cs:220 `_countPlaybacks < Settings.NumberOfPlaybacks
-        // || Settings.NumberOfPlaybacks == 0`); the port reuses the
-        // per-pass `num_playbacks` snapshot taken at the top of this
-        // iteration. Observable divergence when the setting changes
-        // mid-pass: the port can emit `IterationChanged` for a pass
-        // whose commands never re-run because `curr` wasn't reset —
-        // pinned by `number_of_playbacks_change_mid_pass_uses_pass_snapshot`
-        // (audit w4 §4.8 AK15d / T8).
-        if count < i64::from(num_playbacks) || num_playbacks == 0 {
+        // || Settings.NumberOfPlaybacks == 0` decides `_currCmdNumber = 0`).
+        // Re-reading at the wrap — not reusing the pass-top snapshot — is
+        // what makes a mid-pass settings change take effect on THIS wrap:
+        // raising 1 -> 2 during pass 1 resets `curr` immediately so pass 2
+        // replays the commands (no phantom empty pass), matching the C#.
+        let wrap_num_playbacks = this.number_of_playbacks();
+        if count < i64::from(wrap_num_playbacks) || wrap_num_playbacks == 0 {
             curr = 0;
             this.curr_cmd_number.store(0, Ordering::SeqCst);
         }
@@ -1625,6 +1678,7 @@ impl PlaybackEngine {
             loaded: Mutex::new(None),
             is_stopped: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
+            waiting_for_user: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             has_started: AtomicBool::new(false),
             curr_cmd_number: AtomicUsize::new(0),
@@ -2660,6 +2714,90 @@ mod tests {
         assert_eq!(finished_events(&f.events).len(), 1);
     }
 
+    /// C# `PlaybackForm.PausePlayWaitForUser`/`ResumePlayWaitForUser`
+    /// set `StatusText` to `"Waiting for user..."` then restore
+    /// `_playStatus` (PlaybackForm.cs:436/:458). The port emits those
+    /// transitions as `StatusChanged` events engine-side so headless
+    /// consumers — the compiled-runner strip, which only sees
+    /// `PlaybackEvent`s — get the same status text the UI host sets
+    /// through its `PlaybackHost` callback (bead `-kg5`).
+    #[test]
+    fn wait_for_user_emits_waiting_then_play_status() {
+        let mut s = settings();
+        s.number_of_playbacks = 1;
+        let f = fixture(
+            s,
+            vec![sc(WaitForUserCommand {
+                wait_for_anything: true,
+                key: 88,
+                modifiers: HotkeyModifiers::ALT | HotkeyModifiers::CONTROL,
+                // `TestHost::tick_count` is a manual atomic, so the
+                // timeout branch can't release the wait — user input
+                // (the watch callback) does, like the sibling test.
+                pause_in_milliseconds: 0,
+            })],
+        );
+        f.engine.start();
+        // Wait until the wait actually engages ("Waiting for user..."
+        // status emitted) before exercising the pause drop — the wait
+        // can't end without a watch fire or stop, so this is
+        // deterministic.
+        assert!(wait_for(
+            || f
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, PlaybackEvent::StatusChanged(t) if t == "Waiting for user...")),
+            3000
+        ));
+        // C# `tbtnPlayPause.Enabled = false` during the wait
+        // (PlaybackForm.cs:434) — a pause request in this window is
+        // dropped, not honored. The compiled-runner strip's button
+        // stays clickable, so the engine guards it.
+        f.engine.pause();
+        assert!(!f.engine.is_paused(), "pause during WAIT FOR USER must be dropped");
+        // Now release the wait with user input — retry until the watch
+        // is registered (the status emit precedes `watch_any_input`).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if f.host.fire_watch() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            5000
+        ));
+        let statuses: Vec<String> = f
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                PlaybackEvent::StatusChanged(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        let waiting = statuses
+            .iter()
+            .position(|t| t == "Waiting for user...")
+            .unwrap_or_else(|| panic!("missing 'Waiting for user...' status in {statuses:?}"));
+        // C# `ResumePlayWaitForUser` restores `_playStatus` — the
+        // "Playing... <abort> to abort, <pause> to pause" text.
+        assert!(
+            statuses[waiting + 1..]
+                .iter()
+                .any(|t| t.starts_with("Playing...")),
+            "expected play-status restore after the wait, got {statuses:?}"
+        );
+        assert!(
+            !statuses.iter().any(|t| t.starts_with("Paused")),
+            "dropped pause must not emit a Paused status, got {statuses:?}"
+        );
+    }
+
     #[test]
     fn multiple_playbacks_repeat_the_list() {
         let mut s = settings();
@@ -3143,10 +3281,11 @@ mod tests {
                         .iter()
                         .any(|(k, _, _)| *k == vk)
                 };
-                samples2
-                    .lock()
-                    .unwrap()
-                    .push((start.elapsed().as_millis(), armed(88), armed(0x51)));
+                samples2.lock().unwrap().push((
+                    start.elapsed().as_millis(),
+                    armed(88),
+                    armed(0x51),
+                ));
                 if shared.finished.load(Ordering::SeqCst) {
                     break;
                 }
@@ -3237,17 +3376,16 @@ mod tests {
         );
     }
 
-    /// Pin (audit w4 §4.8 AK15d / T8): `NumberOfPlaybacks` is read ONCE
-    /// per pass into `num_playbacks`; the wrap decision reuses that
-    /// snapshot while the C# re-reads `Settings.NumberOfPlaybacks` live
-    /// at PlaybackForm.cs:220. Observable divergence: raising the
-    /// setting 1 -> 2 DURING pass 1 makes the port emit
-    /// `IterationChanged { iteration: 2 }` but NOT re-run the commands
-    /// (`curr` was never reset), where the C# would reset `curr` and
-    /// replay the list. `set_settings` mid-playback is the existing
-    /// seam; the 500 ms delay gives a wide deterministic window.
+    /// Pin (audit w4 §4.8 AK15d / T8, bead `-89k`): `NumberOfPlaybacks`
+    /// is re-read LIVE at the pass-wrap `if` (PlaybackForm.cs:220), not
+    /// from the pass-top snapshot. Raising the setting 1 -> 2 DURING
+    /// pass 1 makes the wrap reset `curr` immediately, so pass 2 replays
+    /// the command list — matching the C#, which would NOT emit a phantom
+    /// `IterationChanged` for a pass whose commands never re-run.
+    /// `set_settings` mid-playback is the existing seam; the 500 ms
+    /// delay gives a wide deterministic window.
     #[test]
-    fn number_of_playbacks_change_mid_pass_uses_pass_snapshot() {
+    fn number_of_playbacks_change_mid_pass_replays_commands() {
         let mut s = settings();
         s.number_of_playbacks = 1;
         let f = fixture(s, vec![delay(500), kb(65)]);
@@ -3275,14 +3413,17 @@ mod tests {
                 _ => None,
             })
             .collect();
+        // The bumped count IS observed at the wrap: the live re-read at
+        // PlaybackForm.cs:220 reset `curr`, so pass 2 replays the command
+        // list — send_key:65 fired exactly twice, like the C#.
         assert_eq!(iterations, vec![1, 2]);
         assert_eq!(f.engine.playback_count(), 2);
-        // ...but the pass-2 snapshot kept `curr == cmd_len`, so the
-        // command list did NOT replay — send_key:65 fired exactly once.
-        // The C# live re-read would have reset curr and fired it twice.
         assert_eq!(
             f.host.calls("send_key:65:KeyDown"),
-            vec!["send_key:65:KeyDown".to_string()]
+            vec![
+                "send_key:65:KeyDown".to_string(),
+                "send_key:65:KeyDown".to_string()
+            ]
         );
     }
 
@@ -3302,13 +3443,7 @@ mod tests {
         repeat.repeat_count = 3;
         let f = fixture(
             settings(),
-            vec![
-                sc(repeat),
-                delay(400),
-                kb(65),
-                sc(EndRepeatCommand),
-                kb(66),
-            ],
+            vec![sc(repeat), delay(400), kb(65), sc(EndRepeatCommand), kb(66)],
         );
         f.engine.start();
         // Abort while inside the REPEAT body — the repeater stack holds

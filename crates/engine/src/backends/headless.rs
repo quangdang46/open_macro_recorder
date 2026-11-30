@@ -20,6 +20,7 @@ pub struct HeadlessHost {
 
 impl HeadlessHost {
     pub fn new() -> Self {
+        warn_no_os_backend_once();
         Self {
             is_stopped_func: None,
         }
@@ -42,6 +43,31 @@ impl HeadlessHost {
         host
     }
 }
+
+/// W10-linux decision (docs/internal notes.md BJ1): the original never
+/// shipped off Windows, so on OSes where `create_host()` falls back to
+/// `HeadlessHost` every OS-effecting `PlatformHost` method is a
+/// trait-default no-op — playback "succeeds" having injected nothing.
+/// Emit ONE stderr notice per process so UI/`--play`/compiled-exe runs
+/// disclose the dead platform instead of looking like they worked.
+/// `--play` (`cli.rs`) and `openrecorder-run` (`app/lib.rs`) already
+/// warn at their entry points; this covers the recorder/launcher UI
+/// construction path (`create_host()` -> `HeadlessHost::new()`).
+/// Port-extension warning — the C# has no equivalent because the
+/// binary cannot run there at all.
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+fn warn_no_os_backend_once() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!(
+            "openrecorder: warning: no OS backend on this platform — \
+             input, screen, window and clipboard commands will be no-ops"
+        );
+    });
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn warn_no_os_backend_once() {}
 
 impl Default for HeadlessHost {
     fn default() -> Self {

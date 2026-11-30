@@ -14,7 +14,7 @@ use crate::command::{escape_text, CommandContext, CommandKind, MacroCommand, Sha
 use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
 use crate::screen_match::{
-    capture_with_cursor_park, decode_to_rgb24, find_pixel, get_bitmap_as_base64,
+    capture_with_cursor_park_located, decode_needle_cached, find_pixel, get_bitmap_as_base64,
     image_search_region_raw, search_bitmap, set_cursor_to_match,
 };
 
@@ -694,16 +694,35 @@ impl MacroCommand for FindImageCommand {
         // natively (audit w8-multimonitor F1 — the old primary-screen
         // clamp made secondary-monitor searches unmatchable and diverged
         // from the unclamped `IF IMAGE` path). `image_search_region_raw`'s
-        // `None` is the real C# early-out (no foreground window).
+        // `None` is the PORT's deliberate no-foreground-window early-out
+        // (internal notes BI1) — the reference original has no such check;
+        // a failed `GetWindowRect` still yields a 1×1 capture+search.
         let region =
             image_search_region_raw(self.foreground_window_only, self.search_region, ctx.host)?;
-        // C# captures via `CaptureWithCursorPark` BEFORE checking the
-        // decoded payload — an undecodable image still parks the cursor,
-        // waits 200 ms and captures, then no-ops.
-        let cap = capture_with_cursor_park(region, ctx.host)?;
-        let small = decode_to_rgb24(bytes)?;
-        if let Some(found) = search_bitmap(&small, &cap, self.similarity, Some(&*ctx.playback)) {
-            set_cursor_to_match(found, region, ctx.host);
+        // The port captures via `CaptureWithCursorPark` BEFORE decoding
+        // the payload — for a `Some`-but-undecodable `image_bytes` (only
+        // reachable via the lenient UI-draft path; the parse path rejects
+        // it) the cursor still parks, waits 200 ms and captures, then
+        // no-ops. NOTE: the C# checks `ImageToFind == null` FIRST and
+        // returns before any capture (`FindImageCommand.cs:55-58`) — the
+        // capture-first ordering here is a port artifact, not reference
+        // behavior (w8-screen-image finding #6).
+        // Origin-aware capture (bead open-recorder-rs-74h): the located
+        // variant reports the buffer's true global origin so a backend
+        // that clamps/shifts (macOS monitor-union) still lands the
+        // cursor on the match — internal notes BH1(a) residual closed.
+        let cap = capture_with_cursor_park_located(region, ctx.host)?;
+        // Cached needle decode (bead open-recorder-rs-fci): the C# ctor
+        // decodes `ImageToFind` once; `decode_needle_cached` keys the
+        // RGB24 decode by payload bytes.
+        let small = decode_needle_cached(bytes)?;
+        if let Some(found) = search_bitmap(
+            small.as_ref(),
+            &cap.image,
+            self.similarity,
+            Some(&*ctx.playback),
+        ) {
+            set_cursor_to_match(found, (cap.origin_x, cap.origin_y), ctx.host);
         }
         None
     }
@@ -993,7 +1012,8 @@ pub fn register_misc_parser() {
 mod tests {
     use super::*;
     use crate::command::RepeatState;
-    use crate::host::{PlatformHost, PlaybackHost, ScreenCaptureRgb24};
+    use crate::host::{PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24};
+    use crate::screen_match::decode_to_rgb24;
     use crate::settings::Settings;
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
     use std::collections::HashMap;
@@ -1016,6 +1036,43 @@ mod tests {
         pub window_ops: Mutex<Vec<String>>,
     }
 
+    impl MockHost {
+        /// Crop `rect` out of the full-screen `pixels` buffer; returns the
+        /// capture plus the buffer's true origin — the crop clamps
+        /// negative edges to 0, so `(0,0)` of the buffer is
+        /// `(rect.left.max(0), rect.top.max(0))`, not necessarily the
+        /// requested top-left (bead open-recorder-rs-74h).
+        fn crop(&self, rect: Rect) -> Option<ScreenCapture> {
+            let w = rect.width().max(0);
+            let h = rect.height().max(0);
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            let sw = self.screen_w.max(0) as usize;
+            let ox = rect.left.max(0);
+            let oy = rect.top.max(0);
+            let mut rgb24 = Vec::with_capacity((w * h * 3) as usize);
+            for y in oy..oy + h {
+                for x in ox..ox + w {
+                    let i = (y as usize * sw + x as usize) * 3;
+                    if i + 2 >= self.pixels.len() {
+                        return None;
+                    }
+                    rgb24.extend_from_slice(&self.pixels[i..i + 3]);
+                }
+            }
+            Some(ScreenCapture {
+                origin_x: ox,
+                origin_y: oy,
+                image: ScreenCaptureRgb24 {
+                    width: w,
+                    height: h,
+                    rgb24,
+                },
+            })
+        }
+    }
+
     impl PlatformHost for MockHost {
         fn set_cursor_pos(&self, x: i32, y: i32) {
             *self.cursor.lock().unwrap() = Some((x, y));
@@ -1031,29 +1088,12 @@ mod tests {
             self.screen_h
         }
         fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
-            // Crop the requested rect out of the full-screen buffer.
-            let w = rect.width().max(0);
-            let h = rect.height().max(0);
-            if w <= 0 || h <= 0 {
-                return None;
-            }
-            let sw = self.screen_w.max(0) as usize;
-            let mut rgb24 = Vec::with_capacity((w * h * 3) as usize);
-            for y in rect.top.max(0)..rect.top.max(0) + h {
-                for x in rect.left.max(0)..rect.left.max(0) + w {
-                    let i = (y as usize * sw + x as usize) * 3;
-                    if i + 2 >= self.pixels.len() {
-                        return None;
-                    }
-                    rgb24.extend_from_slice(&self.pixels[i..i + 3]);
-                }
-            }
-            Some(ScreenCaptureRgb24 {
-                width: w,
-                height: h,
-                rgb24,
-            })
+            self.crop(rect).map(|cap| cap.image)
         }
+        fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {
+            self.crop(rect)
+        }
+
         fn open_url(&self, url: &str) {
             self.opened_urls.lock().unwrap().push(url.to_string());
         }

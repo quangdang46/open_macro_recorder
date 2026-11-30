@@ -169,8 +169,7 @@ pub const CF_LOCALE: u32 = 16;
 /// The formats `clipboard_set_text` publishes, in write order — kept as
 /// data (not scattered literals) so the list itself is unit-testable
 /// off-Windows.
-pub const CLIPBOARD_TEXT_FORMATS: [u32; 4] =
-    [CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT, CF_LOCALE];
+pub const CLIPBOARD_TEXT_FORMATS: [u32; 4] = [CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT, CF_LOCALE];
 
 /// CF_LOCALE payload — a little-endian DWORD holding the locale /
 /// input-language id. The clipboard HGLOBAL is exactly `sizeof(DWORD)`
@@ -909,7 +908,10 @@ mod tests {
             assert_eq!(window_state_show_cmd(state), SW_SHOWNORMAL, "state {state}");
         }
         // SW_* values match winuser.h.
-        assert_eq!((SW_SHOWNORMAL, SW_SHOWMINIMIZED, SW_SHOWMAXIMIZED), (1, 2, 3));
+        assert_eq!(
+            (SW_SHOWNORMAL, SW_SHOWMINIMIZED, SW_SHOWMAXIMIZED),
+            (1, 2, 3)
+        );
     }
 
     // ---- shutdown / shell / rasdlg decisions (mod.rs) ----
@@ -981,7 +983,10 @@ mod tests {
         assert_eq!(process_name_from_sz_exe_file(&raw).as_deref(), Some("calc"));
         // .NET strips the LAST extension of any kind, not just .exe.
         let dotnet: Vec<u16> = "foo.com".encode_utf16().collect();
-        assert_eq!(process_name_from_sz_exe_file(&dotnet).as_deref(), Some("foo"));
+        assert_eq!(
+            process_name_from_sz_exe_file(&dotnet).as_deref(),
+            Some("foo")
+        );
         // Empty szExeFile (synthesized System/Idle) -> dropped.
         assert_eq!(process_name_from_sz_exe_file(&[]), None);
         let zeros = [0u16; 4];
@@ -991,7 +996,10 @@ mod tests {
         assert_eq!(process_name_from_sz_exe_file(&hidden), None);
         // Trailing dot is not an extension ("foo." keeps its dot).
         let trail: Vec<u16> = "foo.".encode_utf16().collect();
-        assert_eq!(process_name_from_sz_exe_file(&trail).as_deref(), Some("foo."));
+        assert_eq!(
+            process_name_from_sz_exe_file(&trail).as_deref(),
+            Some("foo.")
+        );
     }
 
     // ---- recorder dispatch decisions (recorder.rs) ----
@@ -1008,7 +1016,14 @@ mod tests {
         for up in [false, true] {
             let sys = recorded_key_dispatch(0x12, up, true);
             assert!(sys.sys);
-            assert_eq!(sys.event, if up { KeyboardEventType::KeyUp } else { KeyboardEventType::KeyDown });
+            assert_eq!(
+                sys.event,
+                if up {
+                    KeyboardEventType::KeyUp
+                } else {
+                    KeyboardEventType::KeyDown
+                }
+            );
         }
         // vk is passed through as i32 verbatim (u32 -> i32 cast like the C#).
         assert_eq!(recorded_key_dispatch(0xFFFF_FFFF, false, false).vk, -1);
@@ -1034,9 +1049,13 @@ mod tests {
     fn pending_unregister_matches_chord_and_all() {
         let vk = 0x12; // VK_MENU/ALT
         let mods = HotkeyModifiers(1 | 2); // Alt|Ctrl — same bit values as MOD_*
-        // UnregisterAll is extracted for ANY target chord.
+                                           // UnregisterAll is extracted for ANY target chord.
         assert!(pending_unregister_matches(HotkeyUnregister::All, vk, mods));
-        assert!(pending_unregister_matches(HotkeyUnregister::All, 0x41, HotkeyModifiers(0)));
+        assert!(pending_unregister_matches(
+            HotkeyUnregister::All,
+            0x41,
+            HotkeyModifiers(0)
+        ));
         // Chord unregister only matches the SAME vk+mods.
         assert!(pending_unregister_matches(
             HotkeyUnregister::Chord(vk, mods),
@@ -1054,7 +1073,11 @@ mod tests {
             HotkeyModifiers(mods.0 | 4) // extra Shift bit -> different chord
         ));
         // Register/CancelRegister/Shutdown stay queued.
-        assert!(!pending_unregister_matches(HotkeyUnregister::NotUnregister, vk, mods));
+        assert!(!pending_unregister_matches(
+            HotkeyUnregister::NotUnregister,
+            vk,
+            mods
+        ));
     }
 
     // ---- GetDIBits completeness (screen.rs) ----

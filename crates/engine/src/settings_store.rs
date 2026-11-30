@@ -155,8 +155,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
 /// top level still yields pure defaults, matching the old corrupt-file
 /// fallback.
 fn parse_settings_lenient(text: &str) -> Settings {
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text)
-    else {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
         return Settings::default();
     };
     let mut clean = serde_json::Map::with_capacity(map.len());
@@ -199,8 +198,7 @@ fn stored_window_origin(value: Option<i32>) -> i32 {
 /// branch as any other stored value. Other negatives pass through raw
 /// and clamp downstream identically.
 fn normalize_stored_window_origin(text: &str, settings: &mut Settings) {
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text)
-    else {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
         return;
     };
     for (key, slot) in [
@@ -303,11 +301,10 @@ pub fn write_json_atomic(path: &Path, json: &str) -> io::Result<()> {
 
 type SettingsDocument = serde_json::Map<String, serde_json::Value>;
 
-static SETTINGS_SNAPSHOTS: Mutex<Option<HashMap<PathBuf, SettingsDocument>>> =
-    Mutex::new(None);
+static SETTINGS_SNAPSHOTS: Mutex<Option<HashMap<PathBuf, SettingsDocument>>> = Mutex::new(None);
 
-fn settings_snapshots(
-) -> std::sync::MutexGuard<'static, Option<HashMap<PathBuf, SettingsDocument>>> {
+fn settings_snapshots() -> std::sync::MutexGuard<'static, Option<HashMap<PathBuf, SettingsDocument>>>
+{
     // A poisoned lock just means a previous holder panicked mid-update;
     // the map contents stay valid, so recover rather than propagate.
     SETTINGS_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner())
@@ -483,9 +480,15 @@ pub fn load_recent_files() -> Vec<String> {
             // Same shadowing guard as `load_settings`/`load_license`: a
             // present-but-corrupt recent.json must not hide valid HKCU
             // `RecentFile1..5` values forever.
+            // Lenient-parse aware (ftx): element-level damage no longer
+            // makes the file "corrupt" — only a missing file or a
+            // non-array top level does, matching what
+            // `load_recent_files_from` can actually recover.
             #[cfg(windows)]
             let registry_shadowed = match fs::read_to_string(&path) {
-                Ok(text) => serde_json::from_str::<Vec<String>>(&text).is_err(),
+                Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .map_or(true, |v| !v.is_array()),
                 Err(_) => true,
             };
             #[cfg(windows)]
@@ -506,7 +509,20 @@ pub fn load_recent_files_from(path: &Path) -> Vec<String> {
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
     };
-    let mut files: Vec<String> = serde_json::from_str(&text).unwrap_or_default();
+    // Lenient per-element parse: the previous whole-document
+    // `Vec<String>` deserialize let ONE non-string element drop the
+    // entire list (`unwrap_or_default` -> empty). Keep the string
+    // elements instead — the same blast-radius fix as
+    // `parse_settings_lenient` (w10-settings-lenient-siblings-ftx).
+    let mut files: Vec<String> = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
     // C# `RecentFiles()` skips `IsNullOrEmpty` entries — a hand-edited
     // `[""]` must not produce a phantom menu row.
     files.retain(|f| !f.is_empty());
@@ -515,6 +531,11 @@ pub fn load_recent_files_from(path: &Path) -> Vec<String> {
 }
 
 pub fn save_recent_files(files: &[String]) -> io::Result<()> {
+    // `RecentFiles.SaveToRegistry` runs on EVERY Add/Clear in C# — the
+    // HKCU write-through is unconditional like the hotkeys/license
+    // exports, independent of the JSON write's outcome (the two stores
+    // are peers, not layers).
+    export_windows_recent_files(files);
     match recent_path() {
         Some(path) => save_recent_files_to(&path, files),
         None => Err(io::Error::new(
@@ -588,9 +609,15 @@ pub fn load_license() -> LicenseRecord {
             // Same shadowing guard as `load_settings`: a present-but-
             // CORRUPT license.json would otherwise hide valid HKCU
             // `Email`/`Code` values forever.
+            // Lenient-parse aware (ftx): a wrong-typed field drops only
+            // that field now, so "corrupt" means missing file or a
+            // non-object top level — the only shapes
+            // `load_license_from`/`parse_record_lenient` can't recover.
             #[cfg(windows)]
             let registry_shadowed = match fs::read_to_string(&path) {
-                Ok(text) => serde_json::from_str::<LicenseRecord>(&text).is_err(),
+                Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .map_or(true, |v| !v.is_object()),
                 Err(_) => true,
             };
             #[cfg(windows)]
@@ -610,10 +637,42 @@ pub fn load_license_from(path: &Path) -> LicenseRecord {
     let Ok(text) = fs::read_to_string(path) else {
         return LicenseRecord::default();
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    parse_record_lenient(&text)
+}
+
+/// Per-field tolerant record parse — the same isolation strategy as
+/// [`parse_settings_lenient`], generalized for the sibling JSON stores
+/// (license.json). `T` must use a container-level `#[serde(default)]`
+/// so each field's own default fills in when its key is dropped.
+/// A wrong-typed field is dropped (its `serde(default)` applies on the
+/// final pass) while sibling fields still load; a non-object top level
+/// yields pure defaults, matching the old corrupt-file fallback.
+/// `pub` so sibling stores (ui `launcher_settings.json`) share it.
+pub fn parse_record_lenient<T>(text: &str) -> T
+where
+    T: serde::de::DeserializeOwned + Default,
+{
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text)
+    else {
+        return T::default();
+    };
+    let mut clean = serde_json::Map::with_capacity(map.len());
+    for (key, value) in map {
+        let mut probe = serde_json::Map::new();
+        probe.insert(key.clone(), value.clone());
+        if serde_json::from_value::<T>(serde_json::Value::Object(probe)).is_ok() {
+            clean.insert(key, value);
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(clean)).unwrap_or_default()
 }
 
 pub fn save_license(record: &LicenseRecord) -> io::Result<()> {
+    // `LicenseChecker.Register` writes `Email`/`Code` under
+    // `HKCU\Software\OpenMacroRecorder\Macro Recorder` on every OK — the write-
+    // through keeps the installed original's stored credentials in
+    // sync (same policy as the hotkeys/recent-files exports).
+    export_windows_license(record);
     match license_path() {
         Some(path) => save_license_to(&path, record),
         None => Err(io::Error::new(
@@ -622,6 +681,25 @@ pub fn save_license(record: &LicenseRecord) -> io::Result<()> {
         )),
     }
 }
+
+/// `LicenseChecker.Register`'s `regKey.SetValue("Email", ...)` /
+/// `SetValue("Code", ...)` — REG_SZ writes under the same HKCU key the
+/// E1 import reads. Best-effort like the other exports: the C# would
+/// propagate a `SetValue` failure as an exception, but our callers
+/// already treat persistence as log-and-continue.
+#[cfg(windows)]
+pub fn export_windows_license(record: &LicenseRecord) {
+    let Ok((key, _)) =
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(REGISTRY_SUBKEY)
+    else {
+        return;
+    };
+    let _ = key.set_value("Email", &record.email);
+    let _ = key.set_value("Code", &record.code);
+}
+
+#[cfg(not(windows))]
+pub fn export_windows_license(_record: &LicenseRecord) {}
 
 pub fn save_license_to(path: &Path, record: &LicenseRecord) -> io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -898,6 +976,30 @@ fn import_windows_registry_license() -> Option<LicenseRecord> {
     Some(rec)
 }
 
+/// `RecentFiles.SaveToRegistry` — deletes `RecentFile1..5` then writes
+/// the current entries in order (C# `SetValue(name, string)` -> REG_SZ).
+/// The C# body deletes-then-sets each slot inside one loop and then
+/// sets them all again; the net effect is exactly "clear all five,
+/// write the list". No-op off Windows or when the key can't be created
+/// (same best-effort policy as `export_windows_launcher_hotkeys`).
+#[cfg(windows)]
+pub fn export_windows_recent_files(files: &[String]) {
+    let Ok((key, _)) =
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(REGISTRY_SUBKEY)
+    else {
+        return;
+    };
+    for i in 1..=MAX_RECENT_FILES as u32 {
+        let _ = key.delete_value(format!("RecentFile{i}"));
+    }
+    for (i, file) in files.iter().take(MAX_RECENT_FILES).enumerate() {
+        let _ = key.set_value(format!("RecentFile{}", i + 1), file);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn export_windows_recent_files(_files: &[String]) {}
+
 /// `RecentFiles.LoadFromRegistry` — `RecentFile1..5` in order, empties
 /// skipped, cap [`MAX_RECENT_FILES`].
 #[cfg(windows)]
@@ -1148,8 +1250,11 @@ mod tests {
         assert_eq!(ours.playback_speed, 5);
 
         // "Other process" edits the file directly.
-        fs::write(&path, br#"{"PlaybackSpeed":9,"PauseOnMouse":false,"FutureKey":"keep"}"#)
-            .unwrap();
+        fs::write(
+            &path,
+            br#"{"PlaybackSpeed":9,"PauseOnMouse":false,"FutureKey":"keep"}"#,
+        )
+        .unwrap();
 
         // We change ONE key and save our (stale) in-memory copy.
         ours.pause_on_mouse = true;
@@ -1272,6 +1377,25 @@ mod tests {
         assert_eq!(load_license_from(&path), LicenseRecord::default());
     }
 
+    /// w10-settings-lenient-siblings-ftx: a wrong-typed field drops only
+    /// THAT field — the sibling field still loads (previously the whole
+    /// document fell back to default).
+    #[test]
+    fn license_record_lenient_per_field() {
+        let path = temp_file("license-lenient");
+        fs::write(
+            &path,
+            br#"{"Email":"jane@example.com","Code":12345,"Extra":"ignored"}"#,
+        )
+        .unwrap();
+        let rec = load_license_from(&path);
+        assert_eq!(rec.email, "jane@example.com");
+        assert_eq!(rec.code, "");
+        // Non-object top level -> pure defaults, same as corrupt.
+        fs::write(&path, br#"["Email"]"#).unwrap();
+        assert_eq!(load_license_from(&path), LicenseRecord::default());
+    }
+
     #[test]
     fn recent_files_swap_to_front_quirk() {
         let mut files = vec![
@@ -1311,6 +1435,25 @@ mod tests {
         let many: Vec<String> = (0..8).map(|i| format!("f{i}")).collect();
         save_recent_files_to(&path, &many).unwrap();
         assert_eq!(load_recent_files_from(&path).len(), MAX_RECENT_FILES);
+    }
+
+    /// w10-settings-lenient-siblings-ftx: one non-string element must not
+    /// drop the whole list — string elements survive, non-strings are
+    /// filtered out per element.
+    #[test]
+    fn recent_files_lenient_per_element() {
+        let path = temp_file("recent-lenient");
+        fs::write(
+            &path,
+            br#"["/a.mcr", 42, null, "/b.mcr", {"x":1}, ""]"#,
+        )
+        .unwrap();
+        // `42`/`null`/`{...}` dropped per element; `""` dropped by the
+        // C# IsNullOrEmpty skip; strings keep order.
+        assert_eq!(load_recent_files_from(&path), vec!["/a.mcr", "/b.mcr"]);
+        // Non-array top level -> empty (same as before).
+        fs::write(&path, br#"{"not":"an array"}"#).unwrap();
+        assert!(load_recent_files_from(&path).is_empty());
     }
 
     #[test]

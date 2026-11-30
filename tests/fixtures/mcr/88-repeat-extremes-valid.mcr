@@ -1,0 +1,24 @@
+COMMENT : REPEAT negative/zero/extreme counts and random-limit edges in a VALID file (88-repeat-extremes-valid)
+REPEAT : -5
+MESSAGE BOX : neg count
+ENDREPEAT
+REPEAT : 0
+ENDREPEAT
+REPEAT : 2147483647
+ENDREPEAT
+REPEAT : -2147483648
+ENDREPEAT
+REPEAT : 3 : 0 : 0 :  : 1 : -1
+ENDREPEAT
+REPEAT : 3 : 0 : 0 :  : 1 : 0
+ENDREPEAT
+REPEAT : 3 : 0 : 0 :  : 1 : 2147483647
+ENDREPEAT
+REPEAT : 0 : 0 : 0 :  : 1 : 5
+ENDREPEAT
+REPEAT : 2 : 1 : 1 : both flags : yes : -9
+ENDREPEAT
+IF ITERATION EQUALS : -1 : 1
+ENDIF
+IF ITERATION EQUALS : 2147483647 : 0
+ENDIF

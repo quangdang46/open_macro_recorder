@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
+use crate::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
 /// One recorded host call, in call order.
@@ -70,11 +70,16 @@ pub struct MockHost {
     /// edges exclusive, negative origins clamped, `None` on an empty
     /// intersection — the same bounds rules as the fixture Rig in
     /// `tests/playback_fixtures.rs`. `get_pixel_rgb` then samples `capture`
-    /// (after the `pixel_rgb` override) with bounds checks.
+    /// (after the `pixel_rgb` override) with bounds checks. The crop can
+    /// SHIFT the origin for partially off-fixture rects, so
+    /// `capture_screen_rgb24_located` reports the clamped `(x0, y0)`
+    /// (bead open-recorder-rs-74h).
     ///
     /// When `false` (default) `capture` is returned verbatim for any rect
     /// — the legacy "scripted return value" behaviour existing tests rely
-    /// on (they store a ready-made region image, not a full-screen buffer).
+    /// on (they store a ready-made region image, not a full-screen buffer);
+    /// the reported origin is the requested rect's top-left, matching the
+    /// "capture IS the region image" semantics.
     pub capture_is_fullscreen: bool,
     pub pixel_rgb: Option<u32>,
     pub foreground_rect: Option<Rect>,
@@ -456,7 +461,15 @@ impl PlatformHost for MockHost {
 
     fn clipboard_clear(&self) {
         self.record("clipboard_clear", "()".into());
-        *self.clipboard_text.lock().unwrap() = None;
+        // Real backends (`ClipboardClear` = open + EmptyClipboard +
+        // close) leave an EMPTY-but-readable clipboard: the next
+        // `clipboard_get_text` returns `Some("")`, never `None` —
+        // `None` is reserved for hosts that can't read back at all
+        // (headless default). Setting `None` here made mock
+        // clipboard-dance tests observe the "can't read" path the real
+        // backends never take (w2-backend-semantics 4.1 / bead
+        // `open-recorder-rs-qa3`).
+        *self.clipboard_text.lock().unwrap() = Some(String::new());
     }
 
     fn clipboard_snapshot_formats(&self) -> Option<Box<dyn Any + Send>> {
@@ -493,11 +506,19 @@ impl PlatformHost for MockHost {
     }
 
     fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
+        self.capture_screen_rgb24_located(rect).map(|cap| cap.image)
+    }
+
+    fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {
         self.record("capture_screen_rgb24", format!("({rect:?})"));
         let full = self.capture.clone()?;
         if !self.capture_is_fullscreen {
             // Legacy scripted-return mode: `capture` IS the region image.
-            return Some(full);
+            return Some(ScreenCapture {
+                origin_x: rect.left,
+                origin_y: rect.top,
+                image: full,
+            });
         }
         // Fixture-Rig bounds rules: `rect` edges are exclusive on
         // right/bottom (callers pass `x1 + 1` / `y1 + 1`); crops the
@@ -516,10 +537,17 @@ impl PlatformHost for MockHost {
             let row_end = ((y as usize) * w + x1 as usize) * 3;
             rgb24.extend_from_slice(&full.rgb24[row..row_end]);
         }
-        Some(ScreenCaptureRgb24 {
-            width: x1 - x0,
-            height: y1 - y0,
-            rgb24,
+        Some(ScreenCapture {
+            // The crop clamps negative edges to the fixture origin —
+            // buffer pixel (0,0) is global (x0, y0), which can differ
+            // from the requested rect's top-left (bead 74h).
+            origin_x: x0,
+            origin_y: y0,
+            image: ScreenCaptureRgb24 {
+                width: x1 - x0,
+                height: y1 - y0,
+                rgb24,
+            },
         })
     }
 
@@ -804,7 +832,9 @@ mod tests {
         host.clipboard_set_text("hello");
         assert_eq!(host.clipboard_get_text().as_deref(), Some("hello"));
         host.clipboard_clear();
-        assert_eq!(host.clipboard_get_text(), None);
+        // Real backends read an emptied clipboard as `Some("")`, not
+        // `None` (w2 4.1) — `None` means "can't read back".
+        assert_eq!(host.clipboard_get_text().as_deref(), Some(""));
     }
 
     #[test]
@@ -949,9 +979,7 @@ mod tests {
                 // Win32: the chord is still held while its callback runs,
                 // so RegisterHotKey fails with
                 // ERROR_HOTKEY_ALREADY_REGISTERED.
-                if h
-                    .try_register_hotkey(0x41, HotkeyModifiers::NONE, Box::new(|| {}))
-                {
+                if h.try_register_hotkey(0x41, HotkeyModifiers::NONE, Box::new(|| {})) {
                     r.store(true, Ordering::SeqCst);
                 }
             }),
@@ -1009,7 +1037,9 @@ mod tests {
         assert_eq!((cap.width, cap.height), (2, 2));
         assert_eq!(cap.rgb24.len(), 2 * 2 * 3);
         // Out-of-bounds / empty intersection -> None.
-        assert!(host.capture_screen_rgb24(Rect::new(10, 10, 12, 12)).is_none());
+        assert!(host
+            .capture_screen_rgb24(Rect::new(10, 10, 12, 12))
+            .is_none());
         // Negative origin clamps to the capture edge.
         let cap = host.capture_screen_rgb24(Rect::new(-2, -1, 1, 1)).unwrap();
         assert_eq!((cap.width, cap.height), (1, 1));
@@ -1034,7 +1064,9 @@ mod tests {
             height: 4,
             rgb24: vec![9u8; 4 * 4 * 3],
         });
-        let cap = host.capture_screen_rgb24(Rect::new(10, 10, 14, 14)).unwrap();
+        let cap = host
+            .capture_screen_rgb24(Rect::new(10, 10, 14, 14))
+            .unwrap();
         assert_eq!((cap.width, cap.height), (4, 4));
         // get_pixel_rgb stays coordinate-blind without the flag.
         assert_eq!(host.get_pixel_rgb(7, 8), None);
@@ -1064,7 +1096,13 @@ mod tests {
             Err("no handler".to_string())
         );
         // The attempt is still logged under the open_url name.
-        assert_eq!(host.call_names().iter().filter(|&&n| n == "open_url").count(), 2);
+        assert_eq!(
+            host.call_names()
+                .iter()
+                .filter(|&&n| n == "open_url")
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -1074,8 +1112,14 @@ mod tests {
         assert!(host.process_names().is_empty());
         host.window_info_by_title_result = Some((2, Rect::new(1, 2, 3, 4)));
         host.process_names = vec!["notepad".into(), "chrome".into()];
-        assert_eq!(host.window_info_by_title("x"), Some((2, Rect::new(1, 2, 3, 4))));
-        assert_eq!(host.process_names(), vec!["notepad".to_string(), "chrome".to_string()]);
+        assert_eq!(
+            host.window_info_by_title("x"),
+            Some((2, Rect::new(1, 2, 3, 4)))
+        );
+        assert_eq!(
+            host.process_names(),
+            vec!["notepad".to_string(), "chrome".to_string()]
+        );
     }
 
     #[test]

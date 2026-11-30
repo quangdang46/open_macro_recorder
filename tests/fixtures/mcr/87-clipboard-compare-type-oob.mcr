@@ -1,0 +1,9 @@
+COMMENT : IF CLIPBOARD EQUALS compare_type out-of-range discriminants (87-clipboard-compare-type-oob)
+IF CLIPBOARD EQUALS : t : 0 : 9
+IF CLIPBOARD EQUALS : t : 0 : -1
+IF CLIPBOARD EQUALS : t : 0 : yes
+IF CLIPBOARD EQUALS : t : 0 : 01
+IF CLIPBOARD EQUALS : t : 1 : 2x
+IF CLIPBOARD EQUALS : t : yes : 1
+IF CLIPBOARD EQUALS : t : 1 : 3
+IF CLIPBOARD EQUALS : t : 0 : 4

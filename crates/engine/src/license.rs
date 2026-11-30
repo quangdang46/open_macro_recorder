@@ -32,15 +32,16 @@
 //! for N months after purchase" semantics.
 //!
 //! Trial marker (`LicenseChecker.GetTrialDaysLeft`): the C# hides a
-//! `config.ini` under `%LocalAppData%\Microsoft\Windows\Installer\<guid>`
+//! `config.ini` under
+//! `%LocalAppData%\Microsoft.Windows\Installer\<app-guid>\` (the literal
+//! reference path — note `Microsoft.Windows`, not `Microsoft\Windows`)
 //! and uses `min(file creation, dir creation)` as the trial start. The
-//! port keeps the same shape under the JSON config dir:
-//! `<config>/OpenMacroRecorder/.trial/config.ini`. Divergence: the
-//! C# path is a fixed obfuscated location shared with other OpenMacroRecorder
-//! apps; ours lives with the rest of the port's state. Installs that
-//! already ran the licensing stub have no marker, so their trial
-//! starts at first run after this change (accepted — the stub never
-//! expired anyway).
+//! port mirrors that tail under the platform local-data dir:
+//! `<data_local>/Microsoft.Windows/Installer/2d520a8f-af8a-4cfa-9798-e65cb5b6631e/config.ini`
+//! (`BaseDirs::data_local_dir` ≈ `SpecialFolder.LocalApplicationData`).
+//! Installs that ran the port while the marker lived at the legacy
+//! `<config>/OpenMacroRecorder/.trial/config.ini` keep that marker —
+//! it is adopted rather than silently restarting the clock.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -96,10 +97,19 @@ const NO_EXPIRATION: NaiveDate = match NaiveDate::from_ymd_opt(1, 1, 1) {
 /// faithful default.
 const REFERENCE_PE_TIMESTAMP: i64 = 1_670_058_832;
 
-/// Hidden-ish trial marker dir under the app config dir — the port of
-/// `%LocalAppData%\Microsoft\Windows\Installer\2d520a8f-…\`.
-const TRIAL_DIR_NAME: &str = ".trial";
+/// Reference trial marker tail — `LicenseChecker.GetTrialDaysLeft` builds
+/// `Path.Combine(LocalApplicationData, "Microsoft.Windows\\Installer\\"
+/// + _appGuid)` where `_appGuid` is the literal passed to every
+/// `LicenseChecker` ctor (`"2d520a8f-af8a-4cfa-9798-e65cb5b6631e"`,
+/// e.g. `Program.cs:48`, `TrialForm.cs:44`). `data_local_dir` maps to
+/// `%LOCALAPPDATA%` on Windows / `~/.local/share` on Linux /
+/// `~/Library/Application Support` on macOS.
+const TRIAL_APP_GUID: &str = "2d520a8f-af8a-4cfa-9798-e65cb5b6631e";
 const TRIAL_MARKER_NAME: &str = "config.ini";
+/// Legacy port marker dir (`<config>/OpenMacroRecorder/.trial`) —
+/// kept ONLY so pre-fix installs adopt their existing marker instead
+/// of restarting the trial clock. Not an reference path.
+const TRIAL_DIR_NAME: &str = ".trial";
 /// Verbatim C# marker content (obfuscated; only creation timestamps are
 /// ever read).
 const TRIAL_MARKER_CONTENT: &str = "[AuthSection]\r\nRGF0ZT1GRjMyU0FDMTI0MTI0RjtUaW1lPUYyMzcyMUY3MTI2NDIzNEYyMTM0RUFDRDMzMjRFODc2QUM7\r\n";
@@ -287,24 +297,17 @@ pub fn serial_expiration_date(email: &str, code: &str) -> Option<NaiveDateTime> 
 
 /// The C# anchors release-limited serials to the PE linker timestamp of
 /// the calling assembly (`SerialGenerator.RetrieveLinkerTimestamp`).
-/// The port has no PE timestamp, so it reproduces the reference binary's
-/// anchor: [`REFERENCE_PE_TIMESTAMP`] converted to local time with the
-/// original's whole-hours-offset quirk — see
-/// [`reference_linker_timestamp_local`]. `OPENRECORDER_BUILD_DATE` at
-/// compile time overrides it (`YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`,
-/// interpreted as local) for builds that must diverge.
+/// The port reproduces the reference binary's anchor:
+/// [`REFERENCE_PE_TIMESTAMP`] converted to local time with the original's
+/// whole-hours-offset quirk — see [`reference_linker_timestamp_local`].
+/// The anchor is deliberately a fixed constant, NOT the port's own
+/// build time: the shipped product IS MacroRecorder 0.1.0, whose
+/// assembly timestamp is exactly this value, so pinning it reproduces
+/// the original's verdicts bit-for-bit. (A previous
+/// `OPENRECORDER_BUILD_DATE` compile-time override was removed — the
+/// C# has no such knob and it let a pre-2014 build date resurrect the
+/// bypass serial.)
 pub fn build_date_time() -> NaiveDateTime {
-    if let Some(raw) = option_env!("OPENRECORDER_BUILD_DATE") {
-        let raw = raw.trim();
-        if let Ok(dt) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S") {
-            return dt;
-        }
-        if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
-            if let Some(dt) = date.and_hms_opt(0, 0, 0) {
-                return dt;
-            }
-        }
-    }
     reference_linker_timestamp_local()
 }
 
@@ -319,9 +322,7 @@ fn reference_linker_timestamp_local() -> NaiveDateTime {
         .map(|epoch| epoch + Duration::seconds(REFERENCE_PE_TIMESTAMP))
         .unwrap_or(NaiveDateTime::MIN);
     let offset_seconds = match Local.from_local_datetime(&utc_wall) {
-        LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => {
-            dt.offset().local_minus_utc()
-        }
+        LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => dt.offset().local_minus_utc(),
         // Local time skipped by a DST transition: the C# still returns
         // some offset; fall back to the offset at the true instant
         // (sub-hour difference at worst, and `.Hours` truncates anyway).
@@ -544,6 +545,17 @@ fn days_in_month(year: i32, month: u32) -> Option<u32> {
 // ===========================================================================
 
 fn trial_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|b| {
+        b.data_local_dir()
+            .join("Microsoft.Windows")
+            .join("Installer")
+            .join(TRIAL_APP_GUID)
+    })
+}
+
+/// Legacy marker dir used by port builds before the reference-path fix
+/// (`<config>/OpenMacroRecorder/.trial`).
+fn legacy_trial_dir() -> Option<PathBuf> {
     settings_store::config_dir().map(|d| d.join(TRIAL_DIR_NAME))
 }
 
@@ -558,7 +570,22 @@ fn trial_dir() -> Option<PathBuf> {
 /// unwritable config dir bypass expiry entirely.
 pub fn trial_days_left(trial_days: i32) -> i32 {
     match trial_dir() {
-        Some(dir) => trial_days_left_in(&dir, trial_days, Local::now().naive_local()),
+        Some(dir) => {
+            // Port-migration continuity: an install whose marker still
+            // lives at the legacy `<config>/.../.trial/config.ini`
+            // keeps it (the reference path never existed for it). Only
+            // consulted while the reference-path marker is absent.
+            let dir = match legacy_trial_dir() {
+                Some(legacy)
+                    if !dir.join(TRIAL_MARKER_NAME).is_file()
+                        && legacy.join(TRIAL_MARKER_NAME).is_file() =>
+                {
+                    legacy
+                }
+                _ => dir,
+            };
+            trial_days_left_in(&dir, trial_days, Local::now().naive_local())
+        }
         // `Environment.GetFolderPath(LocalApplicationData)` failure
         // leaves the C# with a relative path whose CreateDirectory
         // throws; with no config location at all there is no honest
@@ -568,7 +595,8 @@ pub fn trial_days_left(trial_days: i32) -> i32 {
 }
 
 /// `DirectoryInfo.Attributes = Hidden | Directory` — Windows-only;
-/// the `.trial` name is already hidden-by-dot elsewhere.
+/// off Windows the marker dir simply isn't dot-hidden (accepted —
+/// `GetTrialDaysLeft`'s `Attributes` set is itself Windows-only).
 #[cfg(windows)]
 fn mark_dir_hidden(dir: &Path) {
     use std::os::windows::ffi::OsStrExt;
@@ -632,10 +660,7 @@ fn trial_days_left_in(dir: &Path, trial_days: i32, now: NaiveDateTime) -> i32 {
             mark_dir_hidden(dir);
         }
         fs::write(&file, TRIAL_MARKER_CONTENT).unwrap_or_else(|e| {
-            panic!(
-                "GetTrialDaysLeft: File.CreateText({}): {e}",
-                file.display()
-            )
+            panic!("GetTrialDaysLeft: File.CreateText({}): {e}", file.display())
         });
     }
     let file_ct = creation_local_or_floor(&file);
@@ -1052,7 +1077,9 @@ mod tests {
 
     #[test]
     fn build_date_matches_reference_linker_timestamp() {
-        // `OPENRECORDER_BUILD_DATE` is unset for tests -> reference path.
+        // The anchor is always the reference PE timestamp path (the old
+        // `OPENRECORDER_BUILD_DATE` override was removed — see
+        // `build_date_time`).
         // The anchor must be the reference PE TimeDateStamp expressed in
         // local time: UTC wall 2022-12-03 09:13:52 plus a whole-hours
         // offset (the C# `.Hours` truncation).

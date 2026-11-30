@@ -143,7 +143,9 @@ fn wrong_field_types_fall_back_per_field() {
             "PauseOnMouse" => assert!(!s.pause_on_mouse, "case {name}"),
             "SpyMode" => assert!(!s.spy_mode, "case {name}"),
             "HidePlayWnd" => assert!(!s.hide_play_wnd, "case {name}"),
-            "AbortPlayKeyMod" => assert_eq!(s.abort_play_key_mod, d.abort_play_key_mod, "case {name}"),
+            "AbortPlayKeyMod" => {
+                assert_eq!(s.abort_play_key_mod, d.abort_play_key_mod, "case {name}")
+            }
             "RecordKeyMod" => assert_eq!(s.record_key_mod, d.record_key_mod, "case {name}"),
             "WindowTop" => assert_eq!(s.window_top, d.window_top, "case {name}"),
             _ => unreachable!("unlisted key {key}"),

@@ -137,8 +137,14 @@ pub fn post_mouse_button(code: MouseEventCodes, delta: i32) -> bool {
 }
 
 /// Inject a key event. `vk` is a Windows virtual-key code; unmapped codes
-/// are ignored (C# `VkToMacKeyCode < 0 -> return`). `KeyPress` maps to a
-/// key-down, matching `MacOSBackend.SendKey` (`down = type != KeyUp`).
+/// are ignored (C# `VkToMacKeyCode < 0 -> return`).
+///
+/// `KeyPress` is expanded to a down+up CGEvent pair: the engine's
+/// `KeyboardCommand` port already expands KeyPress before calling, so
+/// this is unreachable today — but `event_type != KeyUp` mapping it to
+/// key-DOWN only would leave the key stuck (w2-backend-semantics 1.2 /
+/// bead `open-recorder-rs-qa3`). No delay between the pair; the command
+/// layer owns the C# `PauseExecution(100)` gap.
 pub fn post_key(vk: i32, event_type: KeyboardEventType) -> bool {
     let Some(keycode) = vk_to_mac_keycode(vk) else {
         return false;
@@ -146,6 +152,16 @@ pub fn post_key(vk: i32, event_type: KeyboardEventType) -> bool {
     let Some(source) = event_source() else {
         return false;
     };
+    if event_type == KeyboardEventType::KeyPress {
+        for down in [true, false] {
+            let Ok(event) = CGEvent::new_keyboard_event(source.clone(), keycode, down) else {
+                return false;
+            };
+            stamp_injected(&event);
+            event.post(CGEventTapLocation::HID);
+        }
+        return true;
+    }
     let Ok(event) =
         CGEvent::new_keyboard_event(source, keycode, event_type != KeyboardEventType::KeyUp)
     else {

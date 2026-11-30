@@ -276,6 +276,22 @@ impl MacroCommand for WaitForUserCommand {
             watch = ctx.host.watch_any_input(Box::new(move || {
                 flag.store(true, Ordering::SeqCst);
             }));
+            if watch.is_none() {
+                // The host can't watch for input (e.g. the headless
+                // fallback `create_host()` returns off macOS/Windows):
+                // no user event can ever resume the wait, so
+                // `pause_in_milliseconds == 0` blocks until the engine
+                // stops — a silent hang the C# original (which assumes a
+                // working input hook) would also hit, only loudly. Warn
+                // once per process; the wait itself is unchanged.
+                static WARNED_NO_INPUT_WATCH: AtomicBool = AtomicBool::new(false);
+                if !WARNED_NO_INPUT_WATCH.swap(true, Ordering::SeqCst) {
+                    eprintln!(
+                        "WAIT FOR USER: this host cannot watch for input — \
+                         the wait can only end via its timeout or playback stop"
+                    );
+                }
+            }
         } else {
             // Original skips the wait entirely when the hotkey can't register.
             // `key <= 0` can never register (C# `Hotkey.Empty`/`Register`
@@ -870,9 +886,8 @@ mod tests {
                     }
                     last_pos = pos;
                     if hit {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                            || on_input(),
-                        ));
+                        let _ =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_input()));
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(25));
@@ -1347,9 +1362,8 @@ mod tests {
         // `on_input`. The reference's WH_MOUSE_LL sees WM_MOUSEWHEEL and
         // resumes (`SystemHook.cs:145-148` decodes the delta).
         let mut f = Fixture::new();
-        *f.host.poll_events.lock().unwrap() = (0..30)
-            .map(|i| (5 + i * 10, PollEvent::Wheel))
-            .collect();
+        *f.host.poll_events.lock().unwrap() =
+            (0..30).map(|i| (5 + i * 10, PollEvent::Wheel)).collect();
         let mut cmd = WaitForUserCommand::new();
         cmd.pause_in_milliseconds = 400;
         let start = Instant::now();

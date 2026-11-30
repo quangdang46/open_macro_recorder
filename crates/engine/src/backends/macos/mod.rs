@@ -49,7 +49,7 @@ use core_graphics::window::{
 use xcap::Monitor;
 
 use crate::command::like;
-use crate::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
+use crate::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
 /// Millisecond tick count — monotonic like `GetTickCount64`, NOT the
@@ -115,31 +115,40 @@ impl MacosHost {
         }
     }
 
-    /// C6 improvement: union of ALL active displays, not just the main
-    /// one — `ScreenWidth`/`ScreenHeight` feed screen-relative commands
-    /// (`FIND PIXEL` full-screen default, `IF PIXEL` clamps) which must
-    /// cover secondary monitors. Returns the union's absolute right /
-    /// bottom edge: equal to width/height whenever the union origin is
-    /// (0,0) — the common case — and the correct clamp bound
-    /// (`region.right.min(screen_width)`) otherwise. Negative-origin
-    /// monitors still aren't reachable through the 0-origin default
-    /// rect; that needs rect-with-origin support, out of scope. Falls
-    /// back to the main display when enumeration fails.
-    fn screen_union_edges(&self) -> Option<(i64, i64)> {
-        let mut x1 = i64::MIN;
-        let mut y1 = i64::MIN;
+    /// C6 improvement: union of ALL active displays as an absolute rect
+    /// `(left, top, right, bottom)` — right/bottom EXCLUSIVE — in global
+    /// screen coords (bead open-recorder-rs-0uv). `left`/`top` can be
+    /// NEGATIVE (displays left of / above the primary); `right`/`bottom`
+    /// are what [`screen_width`](PlatformHost::screen_width) /
+    /// `screen_height` report. `None` when enumeration fails or yields
+    /// an empty union — callers fall back to the main display.
+    fn screen_union_rect(&self) -> Option<(i64, i64, i64, i64)> {
+        let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
         for m in Monitor::all().ok()? {
             let (Ok(mx), Ok(my), Ok(mw), Ok(mh)) = (m.x(), m.y(), m.width(), m.height()) else {
                 continue;
             };
-            x1 = x1.max(mx as i64 + mw as i64);
-            y1 = y1.max(my as i64 + mh as i64);
+            let (mx, my) = (mx as i64, my as i64);
+            let (mw, mh) = (mw as i64, mh as i64);
+            x0 = x0.min(mx);
+            y0 = y0.min(my);
+            x1 = x1.max(mx + mw);
+            y1 = y1.max(my + mh);
         }
-        // A union lying entirely at negative coordinates (e.g. lid-
-        // closed MacBook with only a left-positioned external active)
-        // would report a non-positive "size" while capture still works
-        // — fall back to the main display dims instead.
-        (x1 > i64::MIN && y1 > i64::MIN && x1 > 0 && y1 > 0).then_some((x1, y1))
+        (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+    }
+
+    /// Right/bottom edges of [`screen_union_rect`](Self::screen_union_rect)
+    /// for the `screen_width`/`screen_height` clamp-bound accessors.
+    /// A union lying entirely at negative coordinates (e.g. lid-closed
+    /// MacBook with only a left-positioned external active) would report
+    /// a non-positive "size" while capture still works — fall back to
+    /// the main display dims instead. `screen_bounds` does NOT apply
+    /// this guard: a negative-origin union is a perfectly valid search
+    /// rect once the origin is carried through.
+    fn screen_union_edges(&self) -> Option<(i64, i64)> {
+        let (_, _, x1, y1) = self.screen_union_rect()?;
+        (x1 > 0 && y1 > 0).then_some((x1, y1))
     }
 
     /// C# `Screen.PrimaryScreen.Bounds` — the main display's own
@@ -436,9 +445,18 @@ impl PlatformHost for MacosHost {
     }
 
     fn clipboard_set_text(&self, text: &str) {
-        if let Ok(mut cb) = Clipboard::new() {
-            let _ = cb.set_text(text.to_string());
-        }
+        let _ = self.clipboard_try_set_text(text);
+    }
+
+    /// `Clipboard.SetDataObject` attempt: `false` only when the pasteboard
+    /// write itself failed (arboard `Err`) — the engine retries those
+    /// 20×150 ms like WinForms' `OleSetClipboard` loop. macOS has no
+    /// `GetOpenClipboardWindow` contention gate, so
+    /// `clipboard_wait_for_free` keeps the `true` default.
+    fn clipboard_try_set_text(&self, text: &str) -> bool {
+        Clipboard::new()
+            .and_then(|mut cb| cb.set_text(text.to_string()))
+            .is_ok()
     }
 
     /// C# `ClipboardClear = () => ClipboardSet("")`.
@@ -470,6 +488,27 @@ impl PlatformHost for MacosHost {
         self.primary_display_size().1
     }
 
+    /// `PlatformHost::screen_bounds` — the FULL monitor-union rect,
+    /// including a possibly-negative origin (bead open-recorder-rs-0uv).
+    /// This is what makes displays left of / above the primary
+    /// reachable by FIND PIXEL / IF PIXEL clamps, the FIND IMAGE /
+    /// IF IMAGE default regions and cursor parking — the C6 union
+    /// improvement completed (internal notes BJ3 residual). Falls back to
+    /// the main display bounds (origin included) when enumeration
+    /// fails, mirroring [`capture_screen_rgb24_located`].
+    fn screen_bounds(&self) -> Rect {
+        if let Some((x0, y0, x1, y1)) = self.screen_union_rect() {
+            return Rect::new(x0 as i32, y0 as i32, x1 as i32, y1 as i32);
+        }
+        let b = CGDisplay::main().bounds();
+        Rect::new(
+            b.origin.x as i32,
+            b.origin.y as i32,
+            (b.origin.x + b.size.width) as i32,
+            (b.origin.y + b.size.height) as i32,
+        )
+    }
+
     /// Capture `rect` (global points, exclusive right/bottom) to RGB24 —
     /// a port of xplat `MacOSBackend.CaptureRegion`: one
     /// `CGWindowListCreateImage` call with `kCGWindowListOptionOnScreenOnly`
@@ -491,7 +530,17 @@ impl PlatformHost for MacosHost {
     /// to real monitor extents — a crafted huge SEARCH AREA cannot
     /// inflate `w*h` the way an unclamped path could, so unlike the
     /// Windows capture there is no explicit pixel ceiling here.
+    ///
+    /// The located variant reports the CLAMPED `(left, top)` as the
+    /// capture origin (bead open-recorder-rs-74h): for a region only
+    /// partially inside the monitor union the buffer's pixel (0,0) is
+    /// NOT `rect.left`/`rect.top`, and FIND IMAGE / IF IMAGE cursor
+    /// math must use the true origin (internal notes BH1(a) residual).
     fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
+        self.capture_screen_rgb24_located(rect).map(|cap| cap.image)
+    }
+
+    fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {
         if rect.width() <= 0 || rect.height() <= 0 {
             return None;
         }
@@ -571,10 +620,14 @@ impl PlatformHost for MacosHost {
         for px in rgba.as_chunks::<4>().0 {
             rgb24.extend_from_slice(&[px[0], px[1], px[2]]);
         }
-        Some(ScreenCaptureRgb24 {
-            width: w as i32,
-            height: h as i32,
-            rgb24,
+        Some(ScreenCapture {
+            origin_x: left as i32,
+            origin_y: top as i32,
+            image: ScreenCaptureRgb24 {
+                width: w as i32,
+                height: h as i32,
+                rgb24,
+            },
         })
     }
 
@@ -599,19 +652,21 @@ impl PlatformHost for MacosHost {
     }
 
     /// C# `IsForegroundWindowSpecial`: no front window, or the front
-    /// window belongs to this process.
+    /// window belongs to this process. The Windows reference compares the
+    /// foreground HWND against the record strip's own `this.Handle`
+    /// (`RecordForm.cs:179,285`); macOS has no per-window HWND, so the
+    /// analogue is `kCGWindowOwnerPID == our pid` — process identity,
+    /// NOT the `kCGWindowOwnerName`≈exe-stem string match this used to
+    /// do (a renamed binary or localized app name broke it, and any
+    /// same-named foreign process could spoof it — w2 6.3 / bead
+    /// `open-recorder-rs-qa3`). Residual: like the old check this still
+    /// treats ANY own-process window as special where the C# counts
+    /// only the strip HWND — narrowing to the strip's
+    /// `kCGWindowNumber` needs UI↔engine plumbing that doesn't exist.
     fn is_foreground_window_special(&self) -> bool {
         match window_list::front_window() {
             None => true,
-            Some(w) => {
-                let self_name = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
-                match (Some(w.owner), self_name) {
-                    (Some(owner), Some(me)) => owner.eq_ignore_ascii_case(&me),
-                    _ => false,
-                }
-            }
+            Some(w) => w.owner_pid == std::process::id() as i32,
         }
     }
 
@@ -958,7 +1013,11 @@ fn window_state_script(owner: &str, name: &str, state: i32) -> String {
         // SW_SHOWMAXIMIZED.
         2 => set("AXFullScreen", "true"),
         // SW_SHOWNORMAL — restore from minimized AND fullscreen.
-        _ => format!("{}\n{}", set("AXMinimized", "false"), set("AXFullScreen", "false")),
+        _ => format!(
+            "{}\n{}",
+            set("AXMinimized", "false"),
+            set("AXFullScreen", "false")
+        ),
     };
     format!(
         "tell application \"System Events\" to tell {process} to tell {target}\n{body}\nend tell"

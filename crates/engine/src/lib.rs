@@ -36,7 +36,7 @@ pub use command::{
     pause_execution, unescape_text, CommandContext, CommandKind, ItemColor, MacroCommand,
     RepeatState, SharedCommand,
 };
-pub use host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
+pub use host::{InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24};
 pub use license::{
     serial_expiration_date, trial_days_left, verify_credentials, VerifyResult, PUBLIC_KEY_XML,
 };
@@ -56,9 +56,9 @@ pub use recording::{
     WINDOWS_WHEEL_DELTA,
 };
 pub use screen_match::{
-    capture_with_cursor_park, decode_base64_image, decode_to_rgb24, find_pixel,
-    get_bitmap_as_base64, get_pixel_color, image_search_region, match_center_screen_pos,
-    search_bitmap, set_cursor_to_match, Rgb24Image,
+    capture_with_cursor_park, capture_with_cursor_park_located, decode_base64_image,
+    decode_to_rgb24, find_pixel, get_bitmap_as_base64, get_pixel_color, image_search_region,
+    match_center_screen_pos, search_bitmap, set_cursor_to_match, Rgb24Image,
 };
 pub use settings::Settings;
 pub use settings_store::{

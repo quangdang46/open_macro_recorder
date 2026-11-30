@@ -6,20 +6,40 @@ use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rec
 /// 3 bytes per pixel R,G,B, row-major, top-left origin (mirrors the C#
 /// `(int Width, int Height, byte[] Rgb24)` tuple).
 ///
-/// ORIGIN CONTRACT: pixel (0,0) of `rgb24` MUST be the top-left pixel of
-/// the `Rect` passed to [`PlatformHost::capture_screen_rgb24`] — the
-/// buffer carries no origin field, so `find_pixel`/`search_bitmap` label
-/// matches as `requested_origin + index` and backends that cannot honor
-/// the exact rect MUST return `None` rather than a clamped/shifted image
-/// (a shifted capture would place the cursor at wrong coordinates with
-/// no error). w9-low-triage screen-image F3: documented contract only —
-/// chosen over adding an origin field or debug_assert (cheapest faithful
-/// option; all engine call sites already pass regions the backends honor).
+/// ORIGIN CONTRACT: pixel (0,0) of `rgb24` SHOULD be the top-left pixel
+/// of the `Rect` passed to [`PlatformHost::capture_screen_rgb24`]. This
+/// struct carries no origin field, so consumers that need absolute
+/// coordinates must go through
+/// [`PlatformHost::capture_screen_rgb24_located`] (bead
+/// open-recorder-rs-74h): backends that cannot honor the exact rect
+/// either return `None` or override the located variant to report the
+/// true (possibly clamped/shifted) origin — the macOS monitor-union
+/// clamp is the live example (internal notes C6/BH1). w9-low-triage
+/// screen-image F3 chose a documented contract over a struct field;
+/// BL1 added the reporting path without changing this struct (its
+/// literal construction sites are frozen).
 #[derive(Debug, Clone)]
 pub struct ScreenCaptureRgb24 {
     pub width: i32,
     pub height: i32,
     pub rgb24: Vec<u8>,
+}
+
+/// A [`ScreenCaptureRgb24`] plus the global-screen coordinates of its
+/// pixel (0,0) — the capture ORIGIN (bead open-recorder-rs-74h /
+/// internal notes BH1(a)). `capture_screen_rgb24`'s contract says the
+/// buffer's (0,0) is the requested rect's top-left, but backends that
+/// legitimately clamp/shift (the macOS monitor-union clamp, the test
+/// mock's fixture crop) cannot honor that for partially off-screen
+/// regions; this type lets them report where the pixels actually came
+/// from so match->cursor math stays correct.
+#[derive(Debug, Clone)]
+pub struct ScreenCapture {
+    /// Global-screen x of `image`'s pixel (0,0).
+    pub origin_x: i32,
+    /// Global-screen y of `image`'s pixel (0,0).
+    pub origin_y: i32,
+    pub image: ScreenCaptureRgb24,
 }
 
 /// RAII handle returned by `PlatformHost::watch_any_input`. Dropping it must
@@ -104,6 +124,41 @@ pub trait PlatformHost: Send + Sync {
     }
     fn clipboard_set_text(&self, _text: &str) {}
     fn clipboard_clear(&self) {}
+    /// The `GetOpenClipboardWindow` contention gate inside
+    /// `ClipboardHelper.SetClipboardValue` (`ClipboardHelper.cs:111-121`):
+    /// poll until no process has the clipboard open, giving up after
+    /// ~1 s (21 × 50 ms). `false` = the clipboard stayed contended —
+    /// the C# `return`s WITHOUT writing, a terminal outcome with NO
+    /// retry (`set_clipboard_value` must not re-enter the write path).
+    /// Only meaningful for `set_clipboard_value`; the plain
+    /// `ClipboardHelper.SetClipboard`/`EmptyClipboard` paths open the
+    /// clipboard once with no gate. Default `true` = no contention
+    /// concept (macOS NSPasteboard, headless, mock).
+    fn clipboard_wait_for_free(&self) -> bool {
+        true
+    }
+    /// ONE write attempt of `Clipboard.SetDataObject(value, copy, 20,
+    /// 150)` (`ClipboardHelper.cs:126`) — the OleSetClipboard-equivalent
+    /// publish. Returns `false` ONLY when the backend knows the write
+    /// could not be issued at all (the clipboard would not open —
+    /// OleSetClipboard's `CLIPBRD_E_CANT_OPEN`); `set_clipboard_value`
+    /// then retries up to 20×150 ms exactly like WinForms'
+    /// `retryTimes`/`retryDelay`. `true` = the write was issued;
+    /// per-format `SetClipboardData` results are unobservable, matching
+    /// the original which ignores them (and WinForms, whose OLE publish
+    /// swallows per-format failures). There is deliberately NO read-back
+    /// anywhere in this path — a concurrent clipboard change is never
+    /// detected or overwritten (w8-clipboard-cmds F1).
+    ///
+    /// The default delegates to [`clipboard_set_text`](Self::clipboard_set_text)
+    /// and reports success — backends without a fallible set (macOS
+    /// arboard callers that ignore the `Result`, headless, mock) keep
+    /// fire-and-forget behavior. Real backends override to surface the
+    /// open/write failure.
+    fn clipboard_try_set_text(&self, text: &str) -> bool {
+        self.clipboard_set_text(text);
+        true
+    }
     /// Snapshot/restore of ALL clipboard formats (opaque payload). `None`
     /// means unsupported; ClipboardHelper falls back to text-only.
     fn clipboard_snapshot_formats(&self) -> Option<Box<dyn Any + Send>> {
@@ -124,6 +179,25 @@ pub trait PlatformHost: Send + Sync {
     fn screen_height(&self) -> i32 {
         0
     }
+    /// Absolute bounds `(left, top, right, bottom)` — right/bottom
+    /// EXCLUSIVE — of the region engine screen searches may cover, in
+    /// global screen coords (bead open-recorder-rs-0uv / internal notes
+    /// BJ3). The C# reference only ever sees `Screen.PrimaryScreen.Bounds`
+    /// at origin (0,0); the macOS C6/AE2 monitor-union improvement
+    /// exposes a union whose origin can be NEGATIVE (displays left of /
+    /// above the primary), so `screen_width`/`screen_height` alone —
+    /// right/bottom edges under an assumed 0 origin — cannot express it.
+    /// FIND PIXEL / IF PIXEL clamps, FIND IMAGE / IF IMAGE default
+    /// regions and cursor parking consume THIS rect; single-pixel reads
+    /// (`get_pixel_rgb`) stay unclamped like the original.
+    ///
+    /// Default `(0, 0, screen_width(), screen_height())` — exact for
+    /// backends whose searchable area is the 0-origin primary display
+    /// (Windows `GetSystemMetrics`, headless, mock). The macOS backend
+    /// overrides with the true monitor-union rect.
+    fn screen_bounds(&self) -> Rect {
+        Rect::new(0, 0, self.screen_width(), self.screen_height())
+    }
     /// C# `Screen.PrimaryScreen.Bounds` width/height — the MAIN display
     /// only, 0-origin. Window centering, strip placement and overlay
     /// sizing use these; they must NOT see secondary-monitor extents.
@@ -142,6 +216,23 @@ pub trait PlatformHost: Send + Sync {
     /// partial/unhonorable captures return `None`, never a shifted image.
     fn capture_screen_rgb24(&self, _rect: Rect) -> Option<ScreenCaptureRgb24> {
         None
+    }
+    /// Origin-aware variant of [`capture_screen_rgb24`](Self::capture_screen_rgb24)
+    /// (bead open-recorder-rs-74h): returns the capture AND the
+    /// global-screen coordinates of its pixel (0,0). The default reports
+    /// the requested rect's top-left corner — exact for every backend
+    /// that honors the no-shift contract. Backends that legitimately
+    /// clamp or shift the capture (macOS monitor-union clamp, the test
+    /// mock's fixture crop) MUST override this so consumers can map
+    /// buffer indices back to absolute screen coordinates; overriding
+    /// only `capture_screen_rgb24` while shifting would silently
+    /// misplace FIND IMAGE / IF IMAGE cursor targets.
+    fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {
+        self.capture_screen_rgb24(rect).map(|image| ScreenCapture {
+            origin_x: rect.left,
+            origin_y: rect.top,
+            image,
+        })
     }
     /// Single pixel as 0xRRGGBB.
     fn get_pixel_rgb(&self, _x: i32, _y: i32) -> Option<u32> {

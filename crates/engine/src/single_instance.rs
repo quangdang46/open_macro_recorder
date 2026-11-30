@@ -14,20 +14,33 @@
 //!   dirty). The value is cleared at startup.
 //!
 //! internal notes (cross-platform port, see docs/internal notes.md):
-//! - Mutex -> advisory file lock at
+//! - On **Windows** the original protocol is reproduced verbatim
+//!   (internal notes.md E3 / bead ujr): the guard holds the SAME named
+//!   mutex the C# binaries use (`CreateMutexW` + `WaitForSingleObject(0)`)
+//!   so a co-installed `MacroRecorder.exe`/`MacroLauncher.exe` and this
+//!   port see each other, a second instance writes `LastOpenFile` to
+//!   `HKCU\Software\OpenMacroRecorder\Macro Recorder` and broadcasts the registered
+//!   `WM_SHOWME`/`WM_SHOWME2` message via `PostMessage(HWND_BROADCAST)`,
+//!   and the first instance receives it on a hidden top-level window
+//!   whose `WndProc` mirrors `MainForm.WndProc`. The fd-lock file is
+//!   still taken on Windows so port builds predating the mutex (which
+//!   only hold the file lock) are still detected.
+//! - On **macOS/Linux** (and as the Windows TCP fallback): mutex ->
+//!   advisory file lock at
 //!   `<config dir>/OpenMacroRecorder/<kind>.instance.lock`. Like the
 //!   named mutex the lock is released automatically when the process
 //!   dies, so a crashed instance never leaves a stale lock. It is NOT
-//!   interoperable with the original Windows binary's mutex; that only
-//!   matters if both are run on the same machine, which the port does
-//!   not support anyway.
+//!   interoperable with the original Windows binary's mutex.
 //! - `LastOpenFile` registry value + `WM_SHOWME` broadcast -> a localhost
 //!   TCP handshake on a fixed port derived from the mutex name. The
 //!   payload is a small line-based [`ShowMeRequest`]; the first instance
 //!   runs [`InstanceServer`] on a background thread and dispatches each
 //!   request to a UI callback (un-minimise/foreground + load file).
 //!   Windows `RegisterWindowMessage`/`PostMessage` cannot be reproduced
-//!   portably from Rust, so the socket is the documented equivalent.
+//!   portably from Rust, so the socket is the documented equivalent —
+//!   on Windows it remains as the Rust<->Rust fast path (and for older
+//!   port builds), while the broadcast path carries original<->port
+//!   traffic.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -105,8 +118,16 @@ impl From<io::Error> for AcquireError {
 /// The inner [`RwLock`] is intentionally leaked: fd-lock guards borrow
 /// their lock, and the guard must be `'static` to live inside this
 /// self-contained handle. At most one leak happens per acquire.
+///
+/// On Windows the guard ALSO holds the original named mutex handle
+/// (`_mutex`) — see the module docs and [`win32`]. `try_acquire_at` /
+/// `try_acquire_in` (the test-oriented explicit-path APIs) only take the
+/// file lock; the production [`SingleInstanceGuard::try_acquire`] adds
+/// the mutex on top.
 pub struct SingleInstanceGuard {
     _lock: fd_lock::RwLockWriteGuard<'static, std::fs::File>,
+    #[cfg(windows)]
+    _mutex: Option<windows::Win32::Foundation::HANDLE>,
     path: PathBuf,
 }
 
@@ -114,14 +135,59 @@ impl SingleInstanceGuard {
     /// Acquire the single-instance lock for `kind` in the platform config
     /// dir (`settings_store::config_dir`). Equivalent to the C#
     /// `Mutex.WaitOne(0)` check in `Program.Main`.
+    ///
+    /// On Windows this first takes the ORIGINAL named mutex
+    /// (`{F30BEA7B-...}` / `{41758B52-...}`) so a co-installed original
+    /// and this port exclude each other, then the fd-lock file so port
+    /// builds that predate the mutex are still detected. A mutex held
+    /// by the original short-circuits to `AlreadyRunning` without
+    /// touching the file lock (the original never takes it).
     pub fn try_acquire(kind: InstanceKind) -> Result<Self, AcquireError> {
-        let dir = config_dir().ok_or_else(|| {
-            AcquireError::Io(io::Error::new(
-                io::ErrorKind::NotFound,
-                "platform config dir unavailable",
-            ))
-        })?;
-        Self::try_acquire_in(kind, &dir)
+        #[cfg(windows)]
+        {
+            // Named mutex — interop with the installed original AND with
+            // current port builds. `Err(Io)` degrades to the file lock
+            // only (same end state as the pre-mutex port).
+            let mutex = match win32::acquire_mutex(kind) {
+                Ok(h) => Some(h),
+                Err(AcquireError::AlreadyRunning) => return Err(AcquireError::AlreadyRunning),
+                Err(AcquireError::Io(e)) => {
+                    eprintln!("openrecorder: named mutex unavailable ({e}); file lock only");
+                    None
+                }
+            };
+            let dir = config_dir().ok_or_else(|| {
+                AcquireError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "platform config dir unavailable",
+                ))
+            })?;
+            return match Self::try_acquire_in(kind, &dir) {
+                Ok(mut guard) => {
+                    guard._mutex = mutex;
+                    Ok(guard)
+                }
+                Err(e) => {
+                    // File lock held by a pre-mutex port build (or an I/O
+                    // failure) — release the mutex so we don't squat it
+                    // while reporting AlreadyRunning/Io.
+                    if let Some(h) = mutex {
+                        win32::release_mutex(h);
+                    }
+                    Err(e)
+                }
+            };
+        }
+        #[cfg(not(windows))]
+        {
+            let dir = config_dir().ok_or_else(|| {
+                AcquireError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "platform config dir unavailable",
+                ))
+            })?;
+            Self::try_acquire_in(kind, &dir)
+        }
     }
 
     /// Acquire the lock with the lock file placed directly at `dir`
@@ -152,6 +218,8 @@ impl SingleInstanceGuard {
         match lock.try_write() {
             Ok(guard) => Ok(SingleInstanceGuard {
                 _lock: guard,
+                #[cfg(windows)]
+                _mutex: None,
                 path: path.to_path_buf(),
             }),
             Err(e) => {
@@ -179,6 +247,15 @@ impl SingleInstanceGuard {
     /// Path of the lock file this guard holds.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self._mutex.take() {
+            win32::release_mutex(h);
+        }
     }
 }
 
@@ -416,8 +493,26 @@ pub fn send_request(addr: SocketAddr, request: &ShowMeRequest) -> io::Result<()>
 
 /// Convenience wrapper: forward `request` to the running instance of
 /// `kind` (the C# `LastOpenFile` + `WM_SHOWME` broadcast equivalent).
+///
+/// On Windows the TCP socket is tried FIRST: a port build answers it,
+/// the installed original does not (its `Program.Main` second-instance
+/// path is `LastOpenFile` + `PostMessage(HWND_BROADCAST, WM_SHOWME)`),
+/// so a failed socket send falls back to that exact Win32 protocol —
+/// see [`win32::broadcast_showme`]. The fallback also covers a port
+/// first-instance whose TCP server failed to bind but whose broadcast
+/// listener is alive.
 pub fn forward_to_instance(kind: InstanceKind, request: &ShowMeRequest) -> io::Result<()> {
-    send_request(instance_addr(kind), request)
+    #[cfg(windows)]
+    {
+        match send_request(instance_addr(kind), request) {
+            Ok(()) => Ok(()),
+            Err(_) => win32::broadcast_showme(kind, request),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        send_request(instance_addr(kind), request)
+    }
 }
 
 /// First-instance side: accepts [`ShowMeRequest`]s from second
@@ -432,27 +527,81 @@ pub fn forward_to_instance(kind: InstanceKind, request: &ShowMeRequest) -> io::R
 /// receiver: C# `LastOpenFile` forwards only the path and `ShowMe()`
 /// never autoplays or opens the scheduler — matching that is compatibility,
 /// not an omission (see docs/internal notes.md U8).
+
+/// Shared request handler — boxed so the TCP accept loop and the
+/// Windows broadcast listener can dispatch into the same UI callback.
+type RequestHandler = Arc<Mutex<Box<dyn Fn(ShowMeRequest) + Send>>>;
+
+fn boxed_handler(
+    on_request: impl Fn(ShowMeRequest) + Send + 'static,
+) -> RequestHandler {
+    Arc::new(Mutex::new(Box::new(on_request)))
+}
+
+/// Dispatch one request through a [`RequestHandler`], recovering from a
+/// poisoned mutex (a panicking earlier callback must not wedge every
+/// later request — same policy as the TCP path's `catch_unwind`).
+/// Windows-only: the broadcast listener's WndProc calls this directly.
+#[cfg(windows)]
+fn dispatch_request(handler: &RequestHandler, request: ShowMeRequest) {
+    let guard = handler.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (*guard)(request)));
+}
+
 pub struct InstanceServer {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// Windows-only `WM_SHOWME`/`WM_SHOWME2` broadcast receiver — the
+    /// `MainForm.WndProc` equivalent for original<->port interop.
+    #[cfg(windows)]
+    broadcast: Option<win32::BroadcastListener>,
 }
 
 impl InstanceServer {
     /// Bind the fixed loopback port for `kind` and start the accept loop.
     /// Call after [`SingleInstanceGuard::try_acquire`] succeeds.
+    ///
+    /// On Windows this ALSO starts the `WM_SHOWME`/`WM_SHOWME2` broadcast
+    /// listener (and clears `LastOpenFile`, like `Program.Main` does on
+    /// first-instance start). Listener failure is degraded, not fatal:
+    /// the TCP server still serves port<->port traffic.
     pub fn bind(
         kind: InstanceKind,
         on_request: impl Fn(ShowMeRequest) + Send + 'static,
     ) -> io::Result<Self> {
-        Self::bind_at(instance_addr(kind), on_request)
+        let handler = boxed_handler(on_request);
+        // `mut` only matters on Windows (the broadcast listener slot).
+        #[allow(unused_mut)]
+        let mut server = Self::bind_handler(instance_addr(kind), handler.clone())?;
+        #[cfg(windows)]
+        {
+            // `Program.Main:41` — the first instance clears
+            // `LastOpenFile` at startup so a stale hand-off from a dead
+            // second instance can't replay on the next WM_SHOWME.
+            if kind == InstanceKind::Recorder {
+                win32::write_last_open_file("");
+            }
+            match win32::BroadcastListener::start(kind, handler) {
+                Ok(listener) => server.broadcast = Some(listener),
+                Err(e) => {
+                    eprintln!("openrecorder: instance broadcast listener unavailable: {e}");
+                }
+            }
+        }
+        Ok(server)
     }
 
     /// Bind an explicit address — used by tests to get an ephemeral port.
+    /// TCP only on every platform (no broadcast listener).
     pub fn bind_at(
         addr: SocketAddr,
         on_request: impl Fn(ShowMeRequest) + Send + 'static,
     ) -> io::Result<Self> {
+        Self::bind_handler(addr, boxed_handler(on_request))
+    }
+
+    fn bind_handler(addr: SocketAddr, on_request: RequestHandler) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let actual = listener.local_addr()?;
@@ -465,6 +614,8 @@ impl InstanceServer {
             addr: actual,
             shutdown,
             thread: Some(thread),
+            #[cfg(windows)]
+            broadcast: None,
         })
     }
 
@@ -479,6 +630,17 @@ impl InstanceServer {
     /// also runs on drop, though [`InstanceServer::shutdown`] is
     /// preferred so join errors surface during tests.
     pub fn shutdown(mut self) {
+        self.stop_accept();
+        #[cfg(windows)]
+        if let Some(listener) = self.broadcast.take() {
+            listener.shutdown();
+        }
+    }
+
+    /// TCP half of [`InstanceServer::shutdown`] — factored so `Drop`
+    /// can run it without consuming `self` (the broadcast listener's
+    /// own `Drop` covers the Windows half).
+    fn stop_accept(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         // Nudge the loop: connect and immediately close so a blocking-free
         // poll cycle observes the flag promptly even mid-accept.
@@ -491,24 +653,15 @@ impl InstanceServer {
 
 impl Drop for InstanceServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(self.addr);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.stop_accept();
     }
 }
 
 fn accept_loop(
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
-    on_request: impl Fn(ShowMeRequest) + Send + 'static,
+    on_request: RequestHandler,
 ) {
-    // `Mutex` rather than a bare `Arc<F>`: `Arc<F>` is only `Send` when
-    // `F: Sync`, but the public `bind` bound is `Send + 'static` — the
-    // mutex keeps callbacks serialized across handler threads without
-    // tightening that bound.
-    let on_request = Arc::new(Mutex::new(on_request));
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _peer)) => {
@@ -532,8 +685,9 @@ fn accept_loop(
                     .name("instance-client".into())
                     .spawn(move || {
                         let dispatch = |req: ShowMeRequest| {
-                            let guard = on_request.lock().unwrap_or_else(|e| e.into_inner());
-                            guard(req);
+                            let guard =
+                                on_request.lock().unwrap_or_else(|e| e.into_inner());
+                            (*guard)(req);
                         };
                         // A malformed or truncated request is dropped;
                         // the original broadcast has no error channel
@@ -613,11 +767,433 @@ fn handle_client(mut stream: TcpStream, on_request: &impl Fn(ShowMeRequest)) -> 
     // launcher's entire `WM_SHOWME2` equivalent and the recorder's
     // no-arg relaunch — so real bring-to-front requests still dispatch.
     if request.encode() == buf {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            on_request(request)
-        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_request(request)));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Windows interop — named mutex + LastOpenFile/WM_SHOWME broadcast
+// ---------------------------------------------------------------------------
+//
+// Reference (`src-reference/MacroRecorder/MacroRecorder/Program.cs:19-93`,
+// `MainForm.cs:499-524`, `WinApi.cs:73-75`, and the MacroLauncher twins):
+//
+// - First instance: `new Mutex(true, "{GUID}")` + `WaitOne(0)`; on
+//   success it clears `LastOpenFile` and runs the message loop.
+// - Second instance: mutex busy -> write `LastOpenFile` =
+//   `CmdArgsList[1]` (the raw `.mcr` arg, `""` otherwise) under
+//   `HKCU\Software\OpenMacroRecorder\Macro Recorder`, then
+//   `PostMessage(HWND_BROADCAST, WM_SHOWME)` (recorder) /
+//   `WM_SHOWME2` (launcher, no registry payload) and exit 0.
+// - First instance `WndProc`: on the registered message -> `ShowMe()`
+//   reads `LastOpenFile` and `OpenFile`s it when non-empty.
+//
+// This module reproduces that protocol so the port and an installed
+// original exclude each other AND hand files off. The port keeps its
+// TCP [`InstanceServer`] as well: `forward_to_instance` tries the
+// socket first (port<->port is one round-trip, no broadcast storm) and
+// falls back to the Win32 broadcast when no port peer answers — which
+// is exactly the original-vs-port case.
+
+#[cfg(windows)]
+mod win32 {
+    use std::io;
+    use std::sync::mpsc::{channel, Sender};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    use windows::Win32::Foundation::{
+        CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WAIT_ABANDONED, WAIT_OBJECT_0,
+        WAIT_TIMEOUT, WPARAM,
+    };
+    use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        GetWindowLongPtrW, GWLP_USERDATA, HWND_BROADCAST, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassW, RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage, WM_CLOSE,
+        WM_DESTROY, WM_NCCREATE, WNDCLASSW, WNDCLASS_STYLES, WINDOW_EX_STYLE, WS_OVERLAPPED,
+    };
+    use windows::core::PCWSTR;
+
+    use super::{dispatch_request, AcquireError, InstanceKind, RequestHandler, ShowMeRequest};
+
+    /// `HKCU\Software\OpenMacroRecorder\Macro Recorder` — same subkey
+    /// `settings_store` uses for the E1 import/export.
+    const REGISTRY_SUBKEY: &str = r"Software\OpenMacroRecorder\Macro Recorder";
+    const LAST_OPEN_FILE: &str = "LastOpenFile";
+
+    /// Window class for the hidden broadcast-receiver window. One per
+    /// process is enough — a process is either the recorder or the
+    /// launcher, never both.
+    const LISTENER_CLASS: &str = "OpenRecorderInstanceListener";
+
+    // `Marshal.GetHINSTANCE(Assembly.GetExecutingAssembly()...)` —
+    // `GetModuleHandleW(NULL)` returns the exe's own HMODULE. The
+    // engine's `windows` feature set does not include
+    // `Win32::System::LibraryLoader`, so kernel32 is declared directly
+    // (same pattern as `backends/windows/mod.rs`).
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lpmodulename: PCWSTR) -> isize;
+    }
+
+    fn exe_hinstance() -> HINSTANCE {
+        // SAFETY: NULL module name = the process's own executable module.
+        unsafe { HINSTANCE(GetModuleHandleW(PCWSTR::null()) as *mut _) }
+    }
+
+    /// NUL-terminated UTF-16 for Win32 string parameters (`PCWSTR`).
+    fn widez(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    // ---------------- named mutex ----------------
+
+    /// `new Mutex(initiallyOwned: true, name)` + `WaitOne(0)` —
+    /// `Ok(handle)` when this process now owns the ORIGINAL named mutex
+    /// (C# `Program.mutex`), `AlreadyRunning` when the original or
+    /// another port instance holds it, `Io` on API failure.
+    pub fn acquire_mutex(kind: InstanceKind) -> Result<HANDLE, AcquireError> {
+        let name = widez(kind.mutex_name());
+        // SAFETY: `name` is NUL-terminated and outlives the call; the
+        // kernel copies the name. `bInitialOwner=true` mirrors the C#
+        // `new Mutex(true, ...)` — combined with the immediate
+        // `WaitForSingleObject(0)` it is equivalent to `WaitOne(0)`.
+        let handle = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) }
+            .map_err(|e| AcquireError::Io(io::Error::other(e)))?;
+        // SAFETY: `handle` is a live mutex handle.
+        let wait = unsafe { WaitForSingleObject(handle, 0) };
+        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+            // WAIT_ABANDONED = previous owner died without releasing —
+            // .NET surfaces the same as a successful WaitOne.
+            Ok(handle)
+        } else {
+            // SAFETY: we close the handle we just created; we never
+            // owned the mutex in either failure case.
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            if wait == WAIT_TIMEOUT {
+                Err(AcquireError::AlreadyRunning)
+            } else {
+                Err(AcquireError::Io(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("WaitForSingleObject returned unexpected status {wait:?}"),
+                )))
+            }
+        }
+    }
+
+    /// `mutex.ReleaseMutex()` + `CloseHandle` — the Drop half of
+    /// [`acquire_mutex`]. Release failure is ignored: process exit
+    /// releases the mutex anyway (same abandonment semantics as C#).
+    pub fn release_mutex(handle: HANDLE) {
+        // SAFETY: `handle` came from `acquire_mutex` and is closed once.
+        unsafe {
+            let _ = ReleaseMutex(handle);
+            let _ = CloseHandle(handle);
+        }
+    }
+
+    // ---------------- LastOpenFile registry hand-off ----------------
+
+    /// `Registry.CurrentUser.CreateSubKey(...).SetValue("LastOpenFile",
+    /// value)` — C# writes a REG_SZ; an empty string clears the slot
+    /// (the first-instance startup clear in `Program.Main`).
+    pub fn write_last_open_file(value: &str) {
+        let Ok((key, _)) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .create_subkey(REGISTRY_SUBKEY)
+        else {
+            return;
+        };
+        let _ = key.set_value(LAST_OPEN_FILE, &value.to_string());
+    }
+
+    /// `MainForm.ShowMe`'s `GetValue("LastOpenFile", "")` read —
+    /// `None` for missing/empty (C# `string.IsNullOrEmpty` -> no open).
+    fn read_last_open_file() -> Option<String> {
+        let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .open_subkey(REGISTRY_SUBKEY)
+            .ok()?;
+        let value: String = key.get_value(LAST_OPEN_FILE).unwrap_or_default();
+        if value.is_empty() {
+            None
+        } else {
+            Some(value)
+        }
+    }
+
+    // ---------------- second-instance broadcast ----------------
+
+    /// The C# second-instance tail (`Program.Main`): write
+    /// `LastOpenFile` (recorder only — the launcher posts a bare
+    /// `WM_SHOWME2`) then `PostMessage(HWND_BROADCAST, registered_msg)`.
+    pub fn broadcast_showme(kind: InstanceKind, request: &ShowMeRequest) -> io::Result<()> {
+        if kind == InstanceKind::Recorder {
+            // C# stores `CmdArgsList[1]` verbatim — our `request.path`
+            // is already that raw arg (or absent -> `""`).
+            write_last_open_file(request.path.as_deref().unwrap_or(""));
+        }
+        let name = match kind {
+            InstanceKind::Recorder => "WM_SHOWME",
+            InstanceKind::Launcher => "WM_SHOWME2",
+        };
+        let wide = widez(name);
+        // SAFETY: `wide` is NUL-terminated and outlives the call.
+        // `RegisterWindowMessage` returns the same id every process in
+        // the session gets for the same string — that IS the protocol.
+        let msg = unsafe { RegisterWindowMessageW(PCWSTR(wide.as_ptr())) };
+        if msg == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `HWND_BROADCAST` (0xFFFF) is the documented broadcast
+        // target; wParam/lParam are unused by both WndProc handlers.
+        unsafe { PostMessageW(Some(HWND_BROADCAST), msg, WPARAM(0), LPARAM(0)) }
+            .map_err(io::Error::other)
+    }
+
+    // ---------------- first-instance broadcast listener ----------------
+
+    /// Per-window context stored in `GWLP_USERDATA` — mirrors what the
+    /// C# `WndProc` closure captures (the message id + app kind).
+    struct ListenerCtx {
+        show_msg: u32,
+        kind: InstanceKind,
+        on_request: RequestHandler,
+    }
+
+    impl ListenerCtx {
+        /// `MainForm.ShowMe` / launcher `ShowMe` reduced to a request:
+        /// recorder reads `LastOpenFile` (empty -> plain bring-to-front,
+        /// exactly the C# `IsNullOrEmpty` branch); the launcher carries
+        /// no payload (`WM_SHOWME2` has none either).
+        fn make_request(&self) -> ShowMeRequest {
+            match self.kind {
+                InstanceKind::Recorder => ShowMeRequest {
+                    path: read_last_open_file(),
+                    ..ShowMeRequest::default()
+                },
+                InstanceKind::Launcher => ShowMeRequest::default(),
+            }
+        }
+    }
+
+    /// Hidden top-level window + message loop on a dedicated thread —
+    /// the port of `MainForm.WndProc`'s `WM_SHOWME`/`WM_SHOWME2` branch.
+    /// A *top-level* (never shown) window is required: `HWND_BROADCAST`
+    /// does not reach `HWND_MESSAGE`-parented message-only windows.
+    pub struct BroadcastListener {
+        /// `HWND` as `usize` — raw pointers are `!Send`, and the handle
+        /// only crosses the thread boundary once at startup.
+        hwnd: usize,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl BroadcastListener {
+        /// Register the window class (once per process), create the
+        /// hidden window on a new thread and hand its `HWND` back.
+        pub fn start(kind: InstanceKind, on_request: RequestHandler) -> io::Result<Self> {
+            let (tx, rx) = channel::<io::Result<usize>>();
+            let thread = std::thread::Builder::new()
+                .name("instance-broadcast".into())
+                .spawn(move || listener_main(kind, on_request, tx))
+                .map_err(io::Error::other)?;
+            // The window is created before the message loop starts, so
+            // the sender resolves quickly; the timeout only guards a
+            // wedged thread (class registration cannot block).
+            let hwnd = rx
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e))??;
+            Ok(BroadcastListener {
+                hwnd,
+                thread: Some(thread),
+            })
+        }
+
+        /// `WM_CLOSE` -> `DestroyWindow` -> `WM_DESTROY` -> `PostQuitMessage`
+        /// ends the message loop; then join the thread.
+        pub fn shutdown(mut self) {
+            // SAFETY: `hwnd` was created by `start` and the listener
+            // thread owns it; posting WM_CLOSE is the standard close.
+            unsafe {
+                let _ =
+                    PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    impl Drop for BroadcastListener {
+        fn drop(&mut self) {
+            unsafe {
+                let _ =
+                    PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    fn listener_main(
+        kind: InstanceKind,
+        on_request: RequestHandler,
+        tx: Sender<io::Result<usize>>,
+    ) {
+        let result = create_listener_window(kind, on_request);
+        // `io::Error` is not `Clone`, so split the outcome: the parent
+        // gets the error verbatim, the loop still gets the `HWND`.
+        let (send, hwnd) = match result {
+            Ok(hwnd) => (Ok(hwnd.0 as usize), Some(hwnd)),
+            Err(e) => (Err(e), None),
+        };
+        let _ = tx.send(send);
+        if let Some(hwnd) = hwnd {
+            message_loop(hwnd);
+        }
+    }
+
+    fn create_listener_window(
+        kind: InstanceKind,
+        on_request: RequestHandler,
+    ) -> io::Result<HWND> {
+        static REGISTER_CLASS: std::sync::Once = std::sync::Once::new();
+        REGISTER_CLASS.call_once(|| unsafe {
+            let class_w = widez(LISTENER_CLASS);
+            let wc = WNDCLASSW {
+                style: WNDCLASS_STYLES(0),
+                lpfnWndProc: Some(listener_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: exe_hinstance(),
+                hIcon: Default::default(),
+                hCursor: Default::default(),
+                hbrBackground: Default::default(),
+                lpszMenuName: PCWSTR::null(),
+                lpszClassName: PCWSTR(class_w.as_ptr()),
+            };
+            // Atom 0 + ERROR_CLASS_ALREADY_EXISTS is fine (a second
+            // listener kind in tests); any other failure surfaces when
+            // CreateWindowExW can't find the class.
+            let _ = RegisterClassW(&wc);
+        });
+
+        let show_msg = {
+            let name = match kind {
+                InstanceKind::Recorder => "WM_SHOWME",
+                InstanceKind::Launcher => "WM_SHOWME2",
+            };
+            let wide = widez(name);
+            // SAFETY: `wide` is NUL-terminated and outlives the call.
+            unsafe { RegisterWindowMessageW(PCWSTR(wide.as_ptr())) }
+        };
+        if show_msg == 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let ctx_ptr = Box::into_raw(Box::new(ListenerCtx {
+            show_msg,
+            kind,
+            on_request,
+        }));
+        let class_w = widez(LISTENER_CLASS);
+        let title_w = widez("openrecorder instance listener");
+        // SAFETY: all strings NUL-terminated and alive for the call;
+        // `ctx_ptr` ownership moves into GWLP_USERDATA via lpCreateParams
+        // on success, or is reclaimed below on failure.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_w.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None, // top-level (not HWND_MESSAGE) so broadcasts arrive
+                None,
+                Some(exe_hinstance()),
+                Some(ctx_ptr as *const core::ffi::c_void),
+            )
+        };
+        match hwnd {
+            Ok(hwnd) => Ok(hwnd),
+            Err(e) => {
+                // Reclaim the context — no window will ever reference it.
+                unsafe {
+                    drop(Box::from_raw(ctx_ptr));
+                }
+                Err(io::Error::other(e))
+            }
+        }
+    }
+
+    /// `GetMessageW`/`DispatchMessageW` pump until `WM_QUIT`
+    /// (`PostQuitMessage` from `WM_DESTROY`).
+    fn message_loop(hwnd: HWND) {
+        let mut msg = MSG::default();
+        loop {
+            // SAFETY: `msg` is a valid out-pointer; 0 = WM_QUIT, <0 =
+            // API error — both end the loop.
+            let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if r.0 <= 0 {
+                break;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        // Reclaim the listener context and destroy the window.
+        // SAFETY: userdata was set exactly once from lpCreateParams.
+        unsafe {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if ptr != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr as *mut ListenerCtx));
+            }
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// `MainForm.WndProc` — the registered `WM_SHOWME`/`WM_SHOWME2`
+    /// arrives here via `DispatchMessageW`; everything else goes to
+    /// `DefWindowProcW` (which turns `WM_CLOSE` into `DestroyWindow`).
+    unsafe extern "system" fn listener_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_NCCREATE {
+            // SAFETY: lParam is a valid CREATESTRUCTW during NCCREATE.
+            let cs = lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+            if !cs.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
+            }
+        } else if msg == WM_DESTROY {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        } else {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if ptr != 0 {
+                // SAFETY: userdata is the ListenerCtx boxed in
+                // create_listener_window; it lives until message_loop
+                // reclaims it after WM_QUIT.
+                let ctx = &*(ptr as *const ListenerCtx);
+                if msg == ctx.show_msg {
+                    let request = ctx.make_request();
+                    dispatch_request(&ctx.on_request, request);
+                    return LRESULT(0);
+                }
+            }
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
 }
 
 // ---------------------------------------------------------------------------

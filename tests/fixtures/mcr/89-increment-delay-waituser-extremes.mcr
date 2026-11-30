@@ -1,0 +1,21 @@
+COMMENT : INCREMENT CLIPBOARD i32 bounds, DELAY randomize flag/rand-ms combos, WAIT FOR USER modifier bitmask walk (89-increment-delay-waituser-extremes)
+INCREMENT CLIPBOARD : 2147483647
+INCREMENT CLIPBOARD : -2147483647
+DELAY : -1 : 1 : 2147483647
+DELAY : 0 : yes : -5
+DELAY : 5 : 2 : -1
+DELAY : -2147483648 : 1 : -2147483648
+WAIT FOR USER : 65 : 1 : 0 : 0
+WAIT FOR USER : 65 : 4 : 0 : 0
+WAIT FOR USER : 65 : 5 : 0 : 0
+WAIT FOR USER : 65 : 7 : 0 : 0
+WAIT FOR USER : 65 : 8 : 0 : 0
+WAIT FOR USER : 65 : 12 : 0 : 0
+WAIT FOR USER : 65 : 16 : 0 : 0
+WAIT FOR USER : 65 : 32 : 0 : 0
+WAIT FOR USER : 65 : 64 : 0 : 0
+WAIT FOR USER : 65 : 100 : 0 : 0
+WAIT FOR USER : 65 : 255 : 0 : 0
+WAIT FOR USER : 65 : 4096 : 0 : 0
+WAIT FOR USER : 0 : 0 : 0 : 0
+WAIT FOR USER : -1 : -2147483648 : 0 : 0

@@ -33,17 +33,17 @@ const ABORT_FIXTURES: &[&str] = &[
     // first unparseable line aborts the whole-file parse — each is covered
     // by a dedicated per-line/abort test in `mcr_parse.rs` /
     // `fuzz_fixtures.rs`.
-    "70-fuzz-culture-ignorable.mcr",   // line 9: int.Parse on U+00AD coord
-    "71-fuzz-enumparse-events.mcr",   // line 2: Wheel event missing tail
-    "72-fuzz-image-payloads.mcr",     // line 1: FIND IMAGE field arity
-    "75-fuzz-int-forms.mcr",          // line 9: `DELAY : ++5`
-    "76-fuzz-field-counts.mcr",       // line 1: bare `DELAY`
-    "77-fuzz-coord-prefixes.mcr",     // line 1: `Mouse : R :  : ...`
-    "78-fuzz-separators.mcr",         // line 8: `GOTO :`
-    "80-fuzz-keywords.mcr",           // line 26: bare `LABEL`
-    "81-fuzz-unknowns.mcr",           // line 11: bare `DELAY`
-    "82-fuzz-huge.mcr",               // line 4: 1MB FIND IMAGE decode
-    "83-fuzz-roundtrip.mcr",          // line 22: `FIND PIXEL : FF0000` hex color
+    "70-fuzz-culture-ignorable.mcr", // line 9: int.Parse on U+00AD coord
+    "71-fuzz-enumparse-events.mcr",  // line 2: Wheel event missing tail
+    "72-fuzz-image-payloads.mcr",    // line 1: FIND IMAGE field arity
+    "75-fuzz-int-forms.mcr",         // line 9: `DELAY : ++5`
+    "76-fuzz-field-counts.mcr",      // line 1: bare `DELAY`
+    "77-fuzz-coord-prefixes.mcr",    // line 1: `Mouse : R :  : ...`
+    "78-fuzz-separators.mcr",        // line 8: `GOTO :`
+    "80-fuzz-keywords.mcr",          // line 26: bare `LABEL`
+    "81-fuzz-unknowns.mcr",          // line 11: bare `DELAY`
+    "82-fuzz-huge.mcr",              // line 4: 1MB FIND IMAGE decode
+    "83-fuzz-roundtrip.mcr",         // line 22: `FIND PIXEL : FF0000` hex color
 ];
 
 /// Fixtures that legitimately parse to ZERO commands — every line is
@@ -162,9 +162,7 @@ fn every_fixture_round_trips_through_both_serializers() {
     openrecorder_engine::register_command_parsers();
     let mut checked = 0;
     for name in fixture_names() {
-        if ABORT_FIXTURES.contains(&name.as_str())
-            || EMPTY_OK_FIXTURES.contains(&name.as_str())
-        {
+        if ABORT_FIXTURES.contains(&name.as_str()) || EMPTY_OK_FIXTURES.contains(&name.as_str()) {
             continue; // covered by the abort / empty-ok dedicated tests
         }
         let cmds = parse_fixture(&name);
@@ -553,6 +551,15 @@ fn every_fixture_command_count_is_pinned() {
         // T7 dedicated WAIT FOR window fixtures (audit w4-test-gap-round2).
         ("84-wait-for-window-match.mcr", 13),
         ("85-wait-for-window-modes.mcr", 11),
+        // W10 flag/extreme-value fixtures (audit/w10-fixtures-gap.md).
+        ("86-non1-flag-values.mcr", 25),
+        ("87-clipboard-compare-type-oob.mcr", 9),
+        ("88-repeat-extremes-valid.mcr", 24),
+        ("89-increment-delay-waituser-extremes.mcr", 21),
+        ("90-image-similarity-region-edges.mcr", 12),
+        ("91-run-csharp-degenerate.mcr", 8),
+        ("92-open-file-args-split.mcr", 9),
+        ("93-if-window-flag-discriminants.mcr", 13),
     ];
     for (name, expected) in EXPECTED {
         let actual = parse_fixture(name).len();
@@ -562,9 +569,7 @@ fn every_fixture_command_count_is_pinned() {
     // list so a newly added .mcr fails here until pinned.
     let pinned: std::collections::HashSet<&str> = EXPECTED.iter().map(|(n, _)| *n).collect();
     for name in fixture_names() {
-        if ABORT_FIXTURES.contains(&name.as_str())
-            || EMPTY_OK_FIXTURES.contains(&name.as_str())
-        {
+        if ABORT_FIXTURES.contains(&name.as_str()) || EMPTY_OK_FIXTURES.contains(&name.as_str()) {
             continue; // abort/empty fixtures, covered by dedicated tests
         }
         assert!(

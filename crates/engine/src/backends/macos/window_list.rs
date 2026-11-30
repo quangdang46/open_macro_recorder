@@ -13,8 +13,8 @@ use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
 use core_graphics::display::CGDisplay;
 use core_graphics::window::{
-    kCGWindowListExcludeDesktopElements, CGWindowListOption, kCGWindowListOptionAll,
-    kCGWindowListOptionOnScreenOnly,
+    kCGWindowListExcludeDesktopElements, kCGWindowListOptionAll, kCGWindowListOptionOnScreenOnly,
+    CGWindowListOption,
 };
 
 /// One `CGWindowListCopyWindowInfo` row — xplat `WindowInfo`.
@@ -22,6 +22,13 @@ use core_graphics::window::{
 pub struct WindowEntry {
     /// `kCGWindowOwnerName` (the app name used by activate/AppleScript).
     pub owner: String,
+    /// `kCGWindowOwnerPID` — the owning process id. The process-identity
+    /// analogue of the C# `foregroundWindow == this.Handle` /
+    /// own-process checks: robust where `owner` (a display name) is not
+    /// — a renamed binary or localized app name cannot spoof it
+    /// (w2-backend-semantics 6.3 / bead `open-recorder-rs-qa3`). `-1`
+    /// when the key is absent (never happens for real windows).
+    pub owner_pid: i32,
     /// `kCGWindowName` — may be empty.
     pub name: String,
     /// `kCGWindowLayer` — 0 for ordinary app windows.
@@ -56,6 +63,16 @@ fn number_f64(dict: &CFDictionary, key: &str) -> Option<f64> {
     // SAFETY: window-info values for these keys are always CFNumber.
     let n = unsafe { CFNumber::wrap_under_get_rule(ptr as _) };
     n.to_f64()
+}
+
+fn number_i32(dict: &CFDictionary, key: &str) -> Option<i32> {
+    let ptr = dict_value(dict, key)?;
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: pid/layer-style values are CFNumber.
+    let n = unsafe { CFNumber::wrap_under_get_rule(ptr as _) };
+    n.to_i32()
 }
 
 fn string_value(dict: &CFDictionary, key: &str) -> String {
@@ -96,6 +113,7 @@ fn parse_entry(dict: &CFDictionary) -> WindowEntry {
     });
     WindowEntry {
         owner: string_value(dict, "kCGWindowOwnerName"),
+        owner_pid: number_i32(dict, "kCGWindowOwnerPID").unwrap_or(-1),
         name: string_value(dict, "kCGWindowName"),
         // C# `(int)CFDictGetDouble(...)` — truncate like `as i32`.
         layer: number_f64(dict, "kCGWindowLayer").unwrap_or(0.0) as i32,

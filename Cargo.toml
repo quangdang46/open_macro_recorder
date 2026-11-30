@@ -51,3 +51,16 @@ objc2-app-kit = "0.3"
 # MainThreadMarker for NSApplication activation in the ShowMe foreground
 # pulse (crates/ui/src/strips.rs).
 objc2 = "0.6"
+
+# Release packaging (bead open-recorder-rs-k0e): the unstripped release
+# binaries total ~150MB (openrecorder 79M, launcher 39M, run 28M,
+# compile 4.6M). Strip the symbol table + debuginfo from shipped
+# artifacts. This is symbol-level stripping only — `.rodata` is
+# untouched, so `openrecorder-run`'s RUNNER_TEMPLATE_MARKER bytes and the
+# appended PAYLOAD_MAGIC payload section (the compiled-exe layout)
+# survive verbatim; `crates/app/tests/compile_run.rs` exercises the
+# compile->run path end-to-end as the regression check. LTO/codegen
+# flags are deliberately NOT enabled here (build-time cost, no size
+# requirement).
+[profile.release]
+strip = true

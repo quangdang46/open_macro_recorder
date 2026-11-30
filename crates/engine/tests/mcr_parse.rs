@@ -203,10 +203,7 @@ fn parse_error_edge_lines_all_error() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 29);
     for line in lines {
-        assert!(
-            mcr::parse_commands(line).is_err(),
-            "{line} should error"
-        );
+        assert!(mcr::parse_commands(line).is_err(), "{line} should error");
     }
 }
 
@@ -231,7 +228,10 @@ fn encoding_matrix_fixtures_decode_and_parse() {
         ("49-utf16be-bom.mcr", vec!["LABEL", "DELAY", "TYPE TEXT"]),
         ("50-utf32le-bom.mcr", vec!["LABEL", "DELAY", "TYPE TEXT"]),
         ("51-utf32be-bom.mcr", vec!["LABEL", "DELAY", "TYPE TEXT"]),
-        ("53-invalid-utf8.mcr", vec!["LABEL", "TYPE TEXT", "MESSAGE BOX"]),
+        (
+            "53-invalid-utf8.mcr",
+            vec!["LABEL", "TYPE TEXT", "MESSAGE BOX"],
+        ),
     ] {
         let cmds = parse(&format!("{FIXTURE_DIR}/{name}")).unwrap();
         let got = names(&cmds);

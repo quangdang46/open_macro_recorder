@@ -344,6 +344,18 @@ impl PlatformHost for WindowsHost {
     fn clipboard_set_text(&self, text: &str) {
         clipboard::clipboard_set_text(text);
     }
+    /// `ClipboardHelper.SetClipboardValue`'s `GetOpenClipboardWindow`
+    /// gate (`ClipboardHelper.cs:111-121`) — `false` = stayed contended
+    /// past ~1 s, a terminal give-up with no write and no retry.
+    fn clipboard_wait_for_free(&self) -> bool {
+        clipboard::wait_for_clipboard_free()
+    }
+    /// ONE `Clipboard.SetDataObject` attempt — `false` only when the
+    /// write could not be issued (clipboard would not open / empty
+    /// failed); the engine owns the 20×150 ms retry.
+    fn clipboard_try_set_text(&self, text: &str) -> bool {
+        clipboard::clipboard_try_set_text(text)
+    }
     fn clipboard_clear(&self) {
         clipboard::clipboard_clear();
     }

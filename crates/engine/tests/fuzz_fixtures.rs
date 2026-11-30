@@ -37,9 +37,7 @@ fn lines(name: &str) -> Vec<String> {
 }
 
 fn to_lines(cmds: &[SharedCommand]) -> Vec<String> {
-    cmds.iter()
-        .map(|c| c.lock().unwrap().to_line())
-        .collect()
+    cmds.iter().map(|c| c.lock().unwrap().to_line()).collect()
 }
 
 /// One line's outcome under the FILE entry point.
@@ -90,7 +88,12 @@ fn assert_line_outcomes(name: &str, expected: &[Outcome]) {
                 }
             }
             Err(e) => {
-                assert_eq!(*want, Outcome::Err, "{name}:{} {line:?} unexpected {e}", i + 1)
+                assert_eq!(
+                    *want,
+                    Outcome::Err,
+                    "{name}:{} {line:?} unexpected {e}",
+                    i + 1
+                )
             }
         }
     }
@@ -101,7 +104,9 @@ fn assert_file_aborts_at(name: &str, line: usize) {
     openrecorder_engine::register_command_parsers();
     match mcr::parse_commands(&fixture_text(name)) {
         Err(ParseError {
-            line: got, line_text, ..
+            line: got,
+            line_text,
+            ..
         }) => {
             assert_eq!(got, line, "{name} abort line drifted");
             assert!(!line_text.is_empty(), "{name} abort line_text empty");
@@ -344,7 +349,10 @@ fn fuzz73_multiline_crlf_file_and_multiline_diverge() {
         );
     }
     // `DELAY : -3\r` still parses (int.Parse trims `\r`).
-    assert!(multi_lines.contains(&"DELAY : -3".to_string()), "{multi_lines:?}");
+    assert!(
+        multi_lines.contains(&"DELAY : -3".to_string()),
+        "{multi_lines:?}"
+    );
     // `appear\r` != `appear` -> Exists=false -> disappear; the missing
     // `array[3]` tail leaves the C# try{} defaults (ms=0, regex=0).
     assert!(
@@ -352,13 +360,19 @@ fn fuzz73_multiline_crlf_file_and_multiline_diverge() {
         "{multi_lines:?}"
     );
     // Payloads retain the trailing `\r` verbatim.
-    assert!(multi_lines.iter().any(|l| l == "GOTO : lbl\r"), "{multi_lines:?}");
+    assert!(
+        multi_lines.iter().any(|l| l == "GOTO : lbl\r"),
+        "{multi_lines:?}"
+    );
     assert!(
         multi_lines.iter().any(|l| l.contains('\r')),
         "expected \r-bearing payloads: {multi_lines:?}"
     );
     // File entry is unaffected (ReadLine consumes \r\n).
-    assert!(file_lines.iter().all(|l| !l.contains('\r')), "{file_lines:?}");
+    assert!(
+        file_lines.iter().all(|l| !l.contains('\r')),
+        "{file_lines:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -515,12 +529,12 @@ fn fuzz75_int_forms_per_line_spot_checks() {
     assert_eq!(outcome(1), r#"OK ["DELAY : 5"]"#); // +5
     assert_eq!(outcome(3), r#"OK ["DELAY : 0"]"#); // -0
     assert_eq!(outcome(17), r#"OK ["DELAY : -42"]"#); // tab + -42
-    // i32 boundaries.
+                                                      // i32 boundaries.
     assert_eq!(outcome(19), r#"OK ["DELAY : 2147483647"]"#);
     assert_eq!(outcome(23), r#"OK ["DELAY : -2147483648"]"#);
     assert_eq!(outcome(21), "ERR"); // 2147483648
     assert_eq!(outcome(25), "ERR"); // -2147483649
-    // Double signs / sign-space / overflow all fail int.Parse.
+                                    // Double signs / sign-space / overflow all fail int.Parse.
     for i in [9, 10, 11, 12, 13, 14, 15, 16, 27, 28] {
         assert_eq!(outcome(i), "ERR", "75:{i}");
     }
@@ -533,7 +547,7 @@ fn fuzz75_int_forms_per_line_spot_checks() {
     // Embedded VT/FF are trimmed like .NET white space -> parse as 5.
     assert_eq!(outcome(33), r#"OK ["DELAY : 5"]"#); // 5\x0b
     assert_eq!(outcome(35), r#"OK ["DELAY : 5"]"#); // 5\x0c
-    // uint.Parse color: u32::MAX ok, +1/-1/-0001/native digits fail.
+                                                    // uint.Parse color: u32::MAX ok, +1/-1/-0001/native digits fail.
     assert_eq!(
         outcome(41),
         r#"OK ["IF PIXEL COLOR EQUALS : 10 : 20 : 4294967295 : 0"]"#
@@ -561,23 +575,17 @@ fn fuzz75_int_forms_per_line_spot_checks() {
     assert_eq!(outcome(58), r#"OK ["DELAY : 2147483647"]"#);
     assert_eq!(outcome(59), r#"OK []"#); // "++5 : DELAY"
     assert_eq!(outcome(60), r#"OK ["DELAY : 5"]"#); // "5  : DELAY"
-    // Math.Abs(int.MinValue): swallowed -> ms=0 in WAIT FOR /
-    // WAIT FOR PROCESS; FATAL in WAIT FOR USER.
-    assert_eq!(
-        outcome(61),
-        r#"OK ["WAIT FOR : t : appear : 0 : 0"]"#
-    );
+                                                    // Math.Abs(int.MinValue): swallowed -> ms=0 in WAIT FOR /
+                                                    // WAIT FOR PROCESS; FATAL in WAIT FOR USER.
+    assert_eq!(outcome(61), r#"OK ["WAIT FOR : t : appear : 0 : 0"]"#);
     assert_eq!(
         outcome(62),
         r#"OK ["WAIT FOR PROCESS : p : disappear : 0 : 0"]"#
     );
     assert_eq!(outcome(63), "ERR"); // WAIT FOR USER ... : -2147483648
-    // Partial WAIT FOR tails: ms kept when array[3] parses, both fields
-    // discarded on bad ms.
-    assert_eq!(
-        outcome(64),
-        r#"OK ["WAIT FOR : t : appear : 500 : 0"]"#
-    );
+                                    // Partial WAIT FOR tails: ms kept when array[3] parses, both fields
+                                    // discarded on bad ms.
+    assert_eq!(outcome(64), r#"OK ["WAIT FOR : t : appear : 500 : 0"]"#);
     assert_eq!(outcome(65), r#"OK ["WAIT FOR : t : appear : 0 : 0"]"#);
 }
 
@@ -618,10 +626,7 @@ fn fuzz76_field_counts_per_line_aggregates() {
     assert_eq!(ls.len(), 358);
     // Every BARE field keyword (k=0 — the line contains no `" : "` at
     // all) aborts on the first missing `array[n]`.
-    let bare = ls
-        .iter()
-        .filter(|l| !l.contains(" : "))
-        .count();
+    let bare = ls.iter().filter(|l| !l.contains(" : ")).count();
     assert_eq!(bare, 37, "expected 37 bare-keyword lines");
     for line in ls.iter().filter(|l| !l.contains(" : ")) {
         assert!(mcr::parse_commands(line).is_err(), "{line:?} should abort");
@@ -673,9 +678,7 @@ fn fuzz77_coord_prefixes_per_line_aggregates() {
     assert_eq!((ok, err), (12, 128));
 
     // The load-bearing quirks, pinned by line content.
-    let find = |needle: &str| -> usize {
-        ls.iter().position(|l| l.contains(needle)).unwrap() + 1
-    };
+    let find = |needle: &str| -> usize { ls.iter().position(|l| l.contains(needle)).unwrap() + 1 };
     let outcome = |i: usize| -> Vec<String> {
         match mcr::parse_commands(&ls[i - 1]) {
             Ok(cmds) => to_lines(&cmds),
@@ -727,9 +730,9 @@ fn fuzz77_coord_prefixes_per_line_aggregates() {
     // line aborts (VERIFY: C# `uint.Parse("FF0000")` also throws —
     // consistent, but the coord-prefix matrix for this command is
     // therefore unobservable in this fixture).
-    assert!(ls.iter().all(|l| {
-        !l.starts_with("IF PIXEL COLOR EQUALS") || mcr::parse_commands(l).is_err()
-    }));
+    assert!(ls
+        .iter()
+        .all(|l| { !l.starts_with("IF PIXEL COLOR EQUALS") || mcr::parse_commands(l).is_err() }));
 }
 
 // ---------------------------------------------------------------------------
@@ -748,51 +751,51 @@ fn fuzz78_separators_per_line() {
     assert_line_outcomes(
         "78-fuzz-separators.mcr",
         &[
-            Outcome::Skip, // "DELAY  :  5" double space
-            Outcome::Skip, // "DELAY\t:\t5" tabs
-            Outcome::Skip, // "DELAY :5"
-            Outcome::Skip, // "DELAY: 5"
-            Outcome::Skip, // "DELAY :: 5"
-            Outcome::Skip, // "DELAY\u{a0}:\u{a0}5" NBSP
-            Outcome::Skip, // "DELAY：：5" fullwidth colon
-            Outcome::Err,  // "GOTO :" -> strip -> bare GOTO
+            Outcome::Skip,              // "DELAY  :  5" double space
+            Outcome::Skip,              // "DELAY\t:\t5" tabs
+            Outcome::Skip,              // "DELAY :5"
+            Outcome::Skip,              // "DELAY: 5"
+            Outcome::Skip,              // "DELAY :: 5"
+            Outcome::Skip,              // "DELAY\u{a0}:\u{a0}5" NBSP
+            Outcome::Skip,              // "DELAY：：5" fullwidth colon
+            Outcome::Err,               // "GOTO :" -> strip -> bare GOTO
             Outcome::Ok(&["GOTO : "]),  // "GOTO : " -> empty label ""
             Outcome::Ok(&["GOTO :  "]), // "GOTO :  " -> label " "
-            Outcome::Skip, // "X : Y : :" unknown keyword
-            Outcome::Skip, // "ENDIF :"
-            Outcome::Skip, // "ENDIF ::"
-            Outcome::Skip, // "PASTE :"
-            Outcome::Skip, // "PASTE : "
-            Outcome::Skip, // "ENDIF : "
-            Outcome::Skip, // " : x" empty fields[0]
-            Outcome::Skip, // " :"
-            Outcome::Skip, // " : "
-            Outcome::Skip, // " :  " (trims to ":" — still a line)
-            Outcome::Skip, // " : : "
-            Outcome::Skip, // " : : :"
-            Outcome::Skip, // " Mouse : ..." leading space -> no match
-            Outcome::Skip, // "\tDELAY : 5" leading tab -> no match
+            Outcome::Skip,              // "X : Y : :" unknown keyword
+            Outcome::Skip,              // "ENDIF :"
+            Outcome::Skip,              // "ENDIF ::"
+            Outcome::Skip,              // "PASTE :"
+            Outcome::Skip,              // "PASTE : "
+            Outcome::Skip,              // "ENDIF : "
+            Outcome::Skip,              // " : x" empty fields[0]
+            Outcome::Skip,              // " :"
+            Outcome::Skip,              // " : "
+            Outcome::Skip,              // " :  " (trims to ":" — still a line)
+            Outcome::Skip,              // " : : "
+            Outcome::Skip,              // " : : :"
+            Outcome::Skip,              // " Mouse : ..." leading space -> no match
+            Outcome::Skip,              // "\tDELAY : 5" leading tab -> no match
             // "  5 : Mouse : ..." -> delay prefix TryParse trims ->
             // DELAY : 5 + Mouse.
             Outcome::Ok(&["DELAY : 5", "Mouse : 1 : 2 : Click : 0 : 0 : 0"]),
-            Outcome::Blank, // "\u{a0}" NBSP-only
-            Outcome::Skip,  // "\u{200b}" ZWSP is NOT whitespace -> unknown
-            Outcome::Blank, // "\u{2007}"
-            Outcome::Blank, // "\u{3000}"
-            Outcome::Blank, // "\u{85}"
-            Outcome::Blank, // "\u{2028}"
-            Outcome::Blank, // "\u{2029}"
-            Outcome::Err,   // "DELAY : 5\0" NUL inside int field
-            Outcome::Skip,  // "DELAY\0 : 5" NUL inside keyword
+            Outcome::Blank,                        // "\u{a0}" NBSP-only
+            Outcome::Skip,                         // "\u{200b}" ZWSP is NOT whitespace -> unknown
+            Outcome::Blank,                        // "\u{2007}"
+            Outcome::Blank,                        // "\u{3000}"
+            Outcome::Blank,                        // "\u{85}"
+            Outcome::Blank,                        // "\u{2028}"
+            Outcome::Blank,                        // "\u{2029}"
+            Outcome::Err,                          // "DELAY : 5\0" NUL inside int field
+            Outcome::Skip,                         // "DELAY\0 : 5" NUL inside keyword
             Outcome::Ok(&["TYPE TEXT : a\u{b}b"]), // VT survives in payload
             Outcome::Ok(&["TYPE TEXT : a\u{c}b"]), // FF survives in payload
-            Outcome::Blank, // "\u{b}"
-            Outcome::Blank, // "\u{c}"
-            Outcome::Skip,  // "WAIT FOR CURSOR : x" fields[0] mismatch
-            Outcome::Skip,  // "WAIT FOR CURSOR :"
-            Outcome::Ok(&["DELAY : 5"]), // "DELAY : 5 :" trailing " :" strip
-            Outcome::Err,               // "DELAY : 5 : :" -> int.Parse("5 :")
-            Outcome::Err,               // "DELAY : 5 :  :  " -> int.Parse(" ")
+            Outcome::Blank,                        // "\u{b}"
+            Outcome::Blank,                        // "\u{c}"
+            Outcome::Skip,                         // "WAIT FOR CURSOR : x" fields[0] mismatch
+            Outcome::Skip,                         // "WAIT FOR CURSOR :"
+            Outcome::Ok(&["DELAY : 5"]),           // "DELAY : 5 :" trailing " :" strip
+            Outcome::Err,                          // "DELAY : 5 : :" -> int.Parse("5 :")
+            Outcome::Err,                          // "DELAY : 5 :  :  " -> int.Parse(" ")
         ],
     );
 }
@@ -808,7 +811,10 @@ fn fuzz78_separators_per_line() {
 fn fuzz78_paste_entry_trims_and_has_no_delay_prefix() {
     openrecorder_engine::register_command_parsers();
     for (input, want) in [
-        (" Mouse : 1 : 2 : Click", Some("Mouse : 1 : 2 : Click : 0 : 0 : 0")),
+        (
+            " Mouse : 1 : 2 : Click",
+            Some("Mouse : 1 : 2 : Click : 0 : 0 : 0"),
+        ),
         ("\tDELAY : 5", Some("DELAY : 5")),
         ("  5 : Mouse : 1 : 2 : Click", None), // no delay prefix in paste
         ("\u{a0}", None),
@@ -912,7 +918,9 @@ fn fuzz80_keywords_bare_and_offsets() {
     // forms, 54-65 bare field keywords (all abort).
     // Bare keywords with ANY suffix/colon parse to nothing — the bare
     // match precedes the `" :"` strip.
-    for i in [1usize, 2, 3, 4, 5, 6, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24] {
+    for i in [
+        1usize, 2, 3, 4, 5, 6, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+    ] {
         assert!(
             mcr::parse_commands(&ls[i]).unwrap().is_empty(),
             "80:{} {:?} should skip",
@@ -931,8 +939,8 @@ fn fuzz80_keywords_bare_and_offsets() {
     assert!(mcr::parse_commands(&ls[25]).is_err()); // "LABEL"
     assert!(mcr::parse_commands(&ls[26]).is_err()); // "LABELX"
     assert!(mcr::parse_commands(&ls[27]).is_err()); // "LABELXX"
-    // Boundary-eaten payloads — VERIFY against C# `Substring(8)` on the
-    // non-BMP `LABEL😀` line (UTF-16 units vs chars).
+                                                    // Boundary-eaten payloads — VERIFY against C# `Substring(8)` on the
+                                                    // non-BMP `LABEL😀` line (UTF-16 units vs chars).
     assert_eq!(
         to_lines(&mcr::parse_commands(&ls[28]).unwrap()),
         ["LABEL : "] // "LABELXXX"
@@ -1063,15 +1071,15 @@ fn fuzz81_unknowns_per_line() {
     assert_line_outcomes(
         "81-fuzz-unknowns.mcr",
         &[
-            Outcome::Skip, // NOTACOMMAND
-            Outcome::Skip, // notacommand (case)
-            Outcome::Skip, // abortkey=Esc compiled-EXE trailer
-            Outcome::Skip, // FUTURE COMMAND : x
-            Outcome::Skip, // OPENRECORDER v2
-            Outcome::Skip, // DELAYX : 5 (prefix but not keyword)
-            Outcome::Skip, // " : x" empty fields[0]
-            Outcome::Skip, // " :"
-            Outcome::Skip, // " : "
+            Outcome::Skip,  // NOTACOMMAND
+            Outcome::Skip,  // notacommand (case)
+            Outcome::Skip,  // abortkey=Esc compiled-EXE trailer
+            Outcome::Skip,  // FUTURE COMMAND : x
+            Outcome::Skip,  // OPENRECORDER v2
+            Outcome::Skip,  // DELAYX : 5 (prefix but not keyword)
+            Outcome::Skip,  // " : x" empty fields[0]
+            Outcome::Skip,  // " :"
+            Outcome::Skip,  // " : "
             Outcome::Blank, // ""
             Outcome::Err,   // bare DELAY
             Outcome::Err,   // bare Mouse
@@ -1146,7 +1154,10 @@ fn fuzz82_huge_lines_parse_individually() {
     assert_eq!(cmds.len(), 1);
     assert!(to_lines(&cmds)[0].len() > 500_000);
     // The 100k `DELAY : 1` tail lines each parse (spot check).
-    assert_eq!(to_lines(&mcr::parse_commands(&ls[8]).unwrap()), ["DELAY : 1"]);
+    assert_eq!(
+        to_lines(&mcr::parse_commands(&ls[8]).unwrap()),
+        ["DELAY : 1"]
+    );
     assert_eq!(
         to_lines(&mcr::parse_commands(&ls[ls.len() - 1]).unwrap()),
         ["DELAY : 1"]
@@ -1205,8 +1216,8 @@ fn fuzz83_roundtrip_per_line_quirks() {
         outcome(21),
         vec!["MOVE WINDOW : cap : 0 : 0 : 1 : 2 : 3 : 4"]
     ); // state -1 -> 0
-    // REPEAT: bare/minimal forms fill defaults; prompt flag (field 3 = 1)
-    // ZEROES the count via the C# setter ordering quirk.
+       // REPEAT: bare/minimal forms fill defaults; prompt flag (field 3 = 1)
+       // ZEROES the count via the C# setter ordering quirk.
     assert_eq!(
         outcome(24),
         vec!["REPEAT : 5 : 0 : 0 : Enter the number of iterations: : 0 : 0"]
@@ -1228,14 +1239,8 @@ fn fuzz83_roundtrip_per_line_quirks() {
     assert_eq!(outcome(30), vec!["REPEAT : 0 : 1 : 1 : neg : 0 : 0"]);
     // Numeric mouse discriminants: 999/-3 stay Other(n) decimal,
     // 526 -> HorizontalWheel named event.
-    assert_eq!(
-        outcome(31),
-        vec!["Mouse : 1 : 2 : 999 : 0 : 0 : 0"]
-    );
-    assert_eq!(
-        outcome(32),
-        vec!["Mouse : 1 : 2 : -3 : 0 : 0 : 0"]
-    );
+    assert_eq!(outcome(31), vec!["Mouse : 1 : 2 : 999 : 0 : 0 : 0"]);
+    assert_eq!(outcome(32), vec!["Mouse : 1 : 2 : -3 : 0 : 0 : 0"]);
     assert_eq!(
         outcome(33),
         vec!["Mouse : 1 : 2 : HorizontalWheel : 0 : 0 : 0"]

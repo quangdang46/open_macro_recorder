@@ -32,7 +32,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use openrecorder_engine::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCaptureRgb24};
+use openrecorder_engine::host::{
+    InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24,
+};
 use openrecorder_engine::mcr;
 use openrecorder_engine::playback::{PlaybackEngine, PlaybackEvent};
 use openrecorder_engine::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
@@ -245,6 +247,13 @@ impl PlatformHost for Rig {
     /// `rect` edges are exclusive on right/bottom (callers pass `x1 + 1` /
     /// `y1 + 1`); crops the stored full-screen image.
     fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
+        self.capture_screen_rgb24_located(rect).map(|cap| cap.image)
+    }
+
+    /// Located variant (bead open-recorder-rs-74h): the crop clamps
+    /// negative/off-fixture edges, so the buffer's pixel (0,0) is the
+    /// clamped `(x0, y0)`, not necessarily `rect.left`/`rect.top`.
+    fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {
         self.rec("capture_screen_rgb24", format!("({rect:?})"));
         let full = self.capture.lock().unwrap().clone()?;
         let x0 = rect.left.max(0);
@@ -261,10 +270,14 @@ impl PlatformHost for Rig {
             let row_end = ((y as usize) * w + x1 as usize) * 3;
             rgb24.extend_from_slice(&full.rgb24[row..row_end]);
         }
-        Some(ScreenCaptureRgb24 {
-            width: x1 - x0,
-            height: y1 - y0,
-            rgb24,
+        Some(ScreenCapture {
+            origin_x: x0,
+            origin_y: y0,
+            image: ScreenCaptureRgb24 {
+                width: x1 - x0,
+                height: y1 - y0,
+                rgb24,
+            },
         })
     }
     fn get_pixel_rgb(&self, x: i32, y: i32) -> Option<u32> {

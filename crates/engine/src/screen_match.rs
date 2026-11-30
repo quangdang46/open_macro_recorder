@@ -4,6 +4,8 @@
 //! `SearchBitmap` plus the cursor-to-match formula shared by FIND IMAGE and
 //! IF IMAGE. All coordinates are global screen pixels, top-left origin.
 
+use std::sync::{Arc, Mutex, OnceLock};
+
 use base64::{
     alphabet,
     engine::general_purpose::STANDARD as BASE64,
@@ -15,7 +17,7 @@ use base64::{
 use image::{DynamicImage, ImageFormat};
 
 use crate::command::pause_execution;
-use crate::host::{PlatformHost, ScreenCaptureRgb24};
+use crate::host::{PlatformHost, ScreenCapture, ScreenCaptureRgb24};
 use crate::primitives::Rect;
 
 /// Packed 24bpp RGB image: 3 bytes per pixel R,G,B, row-major, top-down —
@@ -118,6 +120,44 @@ pub fn decode_base64_image(base64_image: &str) -> Option<Rgb24Image> {
     decode_to_rgb24(&bytes)
 }
 
+/// Decoded-needle cache for the FIND IMAGE / IF IMAGE execution paths
+/// (bead open-recorder-rs-fci / W8-M13). The C# commands decode
+/// `ImageToFind` ONCE in the ctor (`Image.FromStream`) and reuse the
+/// `Bitmap` for every execution; the port stores `image_bytes` on the
+/// command (the struct shape is fixed by `.mcr`/UI literals) and would
+/// otherwise pay `image::load_from_memory` + the RGB conversion on EVERY
+/// `process`/`EvaluateCondition`. Keyed by the encoded payload bytes so
+/// distinct commands sharing a needle share one decode — a superset of
+/// the C# per-command caching that yields identical pixels. Failures
+/// (`None`) are cached too, so a lenient-path undecodable payload isn't
+/// re-attempted every execution.
+///
+/// Bounded: past [`NEEDLE_CACHE_CAP`] entries the whole map is cleared —
+/// a `.mcr` full of unique payloads can't grow it without limit, and a
+/// wholesale clear is simpler than LRU bookkeeping for a cache this
+/// cheap to repopulate. `Arc` keeps cache hits allocation-free.
+const NEEDLE_CACHE_CAP: usize = 32;
+
+fn needle_cache() -> &'static Mutex<std::collections::HashMap<Vec<u8>, Option<Arc<Rgb24Image>>>> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<Vec<u8>, Option<Arc<Rgb24Image>>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// [`decode_to_rgb24`] with the per-payload cache described above.
+pub(crate) fn decode_needle_cached(encoded: &[u8]) -> Option<Arc<Rgb24Image>> {
+    let mut map = needle_cache().lock().unwrap();
+    if let Some(hit) = map.get(encoded) {
+        return hit.clone();
+    }
+    let decoded = decode_to_rgb24(encoded).map(Arc::new);
+    if map.len() >= NEEDLE_CACHE_CAP {
+        map.clear();
+    }
+    map.insert(encoded.to_vec(), decoded.clone());
+    decoded
+}
+
 /// `.NET Convert.FromBase64String` silently ignores non-canonical
 /// trailing bits in the final quantum (forgiving-base64 style), while
 /// the strict `STANDARD` engine rejects them with
@@ -143,25 +183,43 @@ pub(crate) fn decode_base64_payload(base64_image: &str) -> Option<Vec<u8>> {
 
 /// Port of `FindPixelCommand.GetPixelColor`: 0xRRGGBB of one pixel via
 /// `get_pixel_rgb`, falling back to a 1x1 capture when unsupported.
+/// The fallback reads the pixel at `(x - origin_x, y - origin_y)` inside
+/// the located capture — `(0,0)` for backends honoring the exact-rect
+/// contract, and still correct if a backend ever returns a larger
+/// shifted capture containing the point (bead open-recorder-rs-74h).
 pub fn get_pixel_color(x: i32, y: i32, host: &dyn PlatformHost) -> Option<u32> {
     if let Some(c) = host.get_pixel_rgb(x, y) {
         return Some(c);
     }
     // `x + 1`/`y + 1` would overflow-panic in debug builds on i32::MAX
     // coords from crafted .mcr files — wrap like the C# unchecked math.
-    let cap = host.capture_screen_rgb24(Rect::new(x, y, x.wrapping_add(1), y.wrapping_add(1)))?;
-    let b = cap.rgb24;
-    if b.len() < 3 {
+    let cap =
+        host.capture_screen_rgb24_located(Rect::new(x, y, x.wrapping_add(1), y.wrapping_add(1)))?;
+    let px = x.wrapping_sub(cap.origin_x);
+    let py = y.wrapping_sub(cap.origin_y);
+    let (w, h) = (i64::from(cap.image.width), i64::from(cap.image.height));
+    if px < 0 || py < 0 || i64::from(px) >= w || i64::from(py) >= h {
         return None;
     }
-    Some(((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32)
+    // i64 index math — a hostile backend could report dims whose
+    // w*h*3 overflows i32; the byte-length check below still gates.
+    let i = (i64::from(py) * w + i64::from(px)) * 3;
+    let b = &cap.image.rgb24;
+    if i + 3 > b.len() as i64 {
+        return None;
+    }
+    let i = i as usize;
+    Some(((b[i] as u32) << 16) | ((b[i + 1] as u32) << 8) | b[i + 2] as u32)
 }
 
 /// Port of `FindPixelCommand.FindPixel`: scan row-major for the first pixel
 /// exactly equal to `color` (0xRRGGBB) and return absolute screen coords.
 /// Region: foreground-window rect when `foreground_window_only`, else the
-/// explicit `search_rect` when `search_in_rect`, else the whole screen
-/// (clamped to `screen_width`/`screen_height`).
+/// explicit `search_rect` when `search_in_rect`, else the whole searchable
+/// screen — [`PlatformHost::screen_bounds`], which on macOS is the
+/// monitor-union rect and can have a NEGATIVE origin (bead
+/// open-recorder-rs-0uv / internal notes BJ3; the reference's
+/// `Screen.PrimaryScreen.Bounds` is always 0-origin primary-only).
 pub fn find_pixel(
     color: u32,
     foreground_window_only: bool,
@@ -169,11 +227,17 @@ pub fn find_pixel(
     search_rect: Rect,
     host: &dyn PlatformHost,
 ) -> Option<(i32, i32)> {
-    let w = host.screen_width();
-    let h = host.screen_height();
-    if w <= 0 || h <= 0 {
+    // `screen_bounds` is the C6 union rect: `right`/`bottom` are the
+    // same absolute edges `screen_width`/`screen_height` report, but
+    // `left`/`top` carry the true (possibly negative) origin the old
+    // `max(0)` clamps used to discard.
+    let bounds = host.screen_bounds();
+    if bounds.width() <= 0 || bounds.height() <= 0 {
         return None;
     }
+    let (bx0, by0) = (bounds.left, bounds.top);
+    // Inclusive last-scanned pixel on each axis.
+    let (bx1, by1) = (bounds.right - 1, bounds.bottom - 1);
 
     // Inclusive edge semantics exactly like the C# (x1/y1 are the last
     // scanned pixel; the capture rect is x1+1/y1+1).
@@ -191,19 +255,26 @@ pub fn find_pixel(
             search_rect.bottom,
         )
     } else {
-        (0, 0, w - 1, h - 1)
+        (bx0, by0, bx1, by1)
     };
 
-    x0 = x0.max(0);
-    y0 = y0.max(0);
-    x1 = x1.min(w - 1);
-    y1 = y1.min(h - 1);
+    // C# `Math.Max(0, …)`/`Math.Min(…, Width-1)` generalized to the
+    // union bounds: on Windows/macOS-single-display `bounds` is
+    // `(0,0,w,h)` so this is byte-identical to the reference's clamps;
+    // on a negative-origin union the clamp edges move with it.
+    x0 = x0.max(bx0);
+    y0 = y0.max(by0);
+    x1 = x1.min(bx1);
+    y1 = y1.min(by1);
     if x1 < x0 || y1 < y0 {
         return None;
     }
 
-    let cap = host.capture_screen_rgb24(Rect::new(x0, y0, x1 + 1, y1 + 1))?;
-    let (cw, ch, rgb) = (cap.width, cap.height, cap.rgb24);
+    // The located capture reports where its pixel (0,0) actually is —
+    // `x0`/`y0` for backends honoring the exact-rect contract, the true
+    // clamped origin for shifting backends (bead open-recorder-rs-74h).
+    let cap = host.capture_screen_rgb24_located(Rect::new(x0, y0, x1 + 1, y1 + 1))?;
+    let (cw, ch, rgb) = (cap.image.width, cap.image.height, &cap.image.rgb24);
     // i128 math: crafted regions can carry absurd capture dims where the
     // i32 `cw * ch * 3` would overflow-panic in debug builds (the C#
     // unchecked int wraps; either way the length check fails safely).
@@ -216,7 +287,7 @@ pub fn find_pixel(
             let i = ((y as i64 * cw as i64 + x as i64) * 3) as usize;
             let c = ((rgb[i] as u32) << 16) | ((rgb[i + 1] as u32) << 8) | rgb[i + 2] as u32;
             if c == color {
-                return Some((x0 + x, y0 + y));
+                return Some((cap.origin_x.wrapping_add(x), cap.origin_y.wrapping_add(y)));
             }
         }
     }
@@ -299,18 +370,42 @@ pub fn capture_with_cursor_park(
     region: Rect,
     host: &dyn PlatformHost,
 ) -> Option<ScreenCaptureRgb24> {
+    capture_with_cursor_park_located(region, host).map(|cap| cap.image)
+}
+
+/// Origin-aware variant of [`capture_with_cursor_park`] (bead
+/// open-recorder-rs-74h): identical park/capture/restore behavior, but
+/// the returned [`ScreenCapture`] also reports the global-screen
+/// coordinates of the buffer's pixel (0,0), so FIND IMAGE / IF IMAGE
+/// can offset a `search_bitmap` hit by the TRUE capture origin instead
+/// of assuming it equals `region.left`/`region.top` (which a clamping
+/// backend like the macOS monitor-union path violates for
+/// partially off-screen regions — internal notes BH1(a)).
+pub fn capture_with_cursor_park_located(
+    region: Rect,
+    host: &dyn PlatformHost,
+) -> Option<ScreenCapture> {
     let cursor = host.get_cursor_pos();
     let parked = cursor.is_some_and(|(cx, cy)| region.contains(cx, cy));
     if parked {
         // wrapping like the C# unchecked int math — an unclamped parsed
         // region can carry i32::MIN/huge edges that would overflow-panic
         // in debug builds.
+        //
+        // The C# off-screen tests are `num < 0` / `num2 < 0` against the
+        // primary display's 0 origin. The port generalizes them to
+        // `screen_bounds().left`/`.top` (bead open-recorder-rs-0uv): on a
+        // negative-origin monitor union a park target inside the union
+        // but left of x=0 is still ON screen, so `region.left - 100`
+        // should not trigger the `right + 100` fallback there. For
+        // 0-origin bounds this is byte-identical to the C#.
+        let bounds = host.screen_bounds();
         let mut nx = region.left.wrapping_sub(100);
         let mut ny = region.top;
-        if nx < 0 {
+        if nx < bounds.left {
             nx = region.right.wrapping_add(100);
         }
-        if ny < 0 {
+        if ny < bounds.top {
             ny = region.bottom / 2;
         }
         host.set_cursor_pos(nx, ny);
@@ -321,7 +416,7 @@ pub fn capture_with_cursor_park(
     // `finally`), then propagate — `resume_unwind` keeps the panic
     // payload intact so the engine's `catch_unwind` sees it unchanged.
     let cap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        host.capture_screen_rgb24(region)
+        host.capture_screen_rgb24_located(region)
     }));
     // Original restores unconditionally after the capture. The restore
     // itself is best-effort: a panicking host `set_cursor_pos` must not
@@ -343,8 +438,14 @@ pub fn capture_with_cursor_park(
 /// Port of the UNCLAMPED region `FindImageCommand.ProcessCommand`
 /// builds: the foreground-window rect (`Right`/`Bottom` inclusive edges
 /// widened by +1 exactly like the C# `Width = Right - Left + 1`), else
-/// `SearchRegion` or the full primary screen. `None` mirrors the ONLY
-/// C# early `return null`: no foreground window. Right/bottom are
+/// `SearchRegion` or the full primary screen. `None` is a PORT
+/// divergence, NOT a C# early-out (internal notes BI1): the reference
+/// `ProcessCommand` calls `GetWindowRect` unconditionally and ignores
+/// its return — a NULL/failed foreground window leaves
+/// `lpRect=(0,0,0,0)` → `rectangle=(0,0,1,1)` and the cursor-park
+/// check, 1×1 capture and `SearchBitmap` all still run. The port
+/// no-ops instead (deliberate robustness choice, same class as the
+/// FIND PIXEL "reference fixed it" divergence). Right/bottom are
 /// exclusive bounds matching `Rect.Width`/`Height`.
 ///
 /// The original NEVER clamps this rect — `GetScreenshotFromRect` hands
@@ -361,8 +462,10 @@ pub fn image_search_region_raw(
     host: &dyn PlatformHost,
 ) -> Option<Rect> {
     if foreground_window_only {
-        // C# `if (!fg.HasValue) return null` — no foreground window means
-        // the command no-ops before any capture.
+        // PORT divergence (internal notes BI1): the reference original has
+        // NO early-out here — `GetWindowRect`'s failure still produces a
+        // degenerate 1×1 rect that gets parked/captured/searched. The
+        // port treats "no foreground window" as a no-op instead.
         let r = host.get_foreground_window_rect()?;
         // wrapping like the C# unchecked `+1` — a host returning i32::MAX
         // edges wraps identically instead of debug-panicking.
@@ -373,23 +476,25 @@ pub fn image_search_region_raw(
             r.bottom.wrapping_add(1),
         ))
     } else {
-        Some(
-            search_region
-                .unwrap_or_else(|| Rect::new(0, 0, host.screen_width(), host.screen_height())),
-        )
+        // C# `new Rectangle(0, 0, PrimaryScreen.Bounds.W/H)` — the port's
+        // C6 union equivalent is `screen_bounds`, whose origin can be
+        // negative on multi-monitor macOS (bead open-recorder-rs-0uv).
+        Some(search_region.unwrap_or_else(|| host.screen_bounds()))
     }
 }
 
-/// `[0, screen]` clamp on all four edges — the FIND PIXEL semantics
-/// (`FindPixelCommand.FindPixel`'s `Math.Max(0, …)`/`Math.Min(…,
-/// ScreenWidth/Height)`), NOT the image path: the reference
+/// Clamp on all four edges against [`PlatformHost::screen_bounds`] — the
+/// FIND PIXEL semantics generalized to the union rect (`FindPixelCommand.
+/// FindPixel`'s `Math.Max(0, …)`/`Math.Min(…, ScreenWidth/Height)` on a
+/// 0-origin primary), NOT the image path: the reference
 /// `FindImageCommand`/`IfImageCommand` never clamp (audit w8-multimonitor
-/// F1). `None` when nothing of `region` remains on-screen.
+/// F1). `None` when nothing of `region` remains inside the bounds.
 pub fn clamp_image_search_region(region: Rect, host: &dyn PlatformHost) -> Option<Rect> {
-    let left = region.left.max(0);
-    let top = region.top.max(0);
-    let right = region.right.min(host.screen_width());
-    let bottom = region.bottom.min(host.screen_height());
+    let b = host.screen_bounds();
+    let left = region.left.max(b.left);
+    let top = region.top.max(b.top);
+    let right = region.right.min(b.right);
+    let bottom = region.bottom.min(b.bottom);
     if right <= left || bottom <= top {
         return None;
     }
@@ -401,9 +506,10 @@ pub fn clamp_image_search_region(region: Rect, host: &dyn PlatformHost) -> Optio
 /// screen — then CLAMPED to `[0, screen]`. This is NOT what FIND IMAGE
 /// does anymore (the reference leaves the image region unclamped — see
 /// [`image_search_region_raw`]); kept for API compatibility and its
-/// unit tests. `None` mirrors a C# early `return null`: no foreground
-/// window, or a region that clamps to empty. Right/bottom are exclusive
-/// bounds matching `Rect.Width`/`Height`.
+/// unit tests. `None` mirrors a PORT early-out (no foreground window —
+/// internal notes BI1, the original has no such check) or a region that
+/// clamps to empty. Right/bottom are exclusive bounds matching
+/// `Rect.Width`/`Height`.
 pub fn image_search_region(
     foreground_window_only: bool,
     search_region: Option<Rect>,
@@ -414,30 +520,40 @@ pub fn image_search_region(
 }
 
 /// Absolute screen position for the cursor-to-match move shared by FIND
-/// IMAGE and IF IMAGE (`PositionMouseToImg`): match centre plus the region
-/// offset, i.e. C# `found.X + found.Width / 2 + region.Left` (and same for Y).
+/// IMAGE and IF IMAGE (`PositionMouseToImg`): match centre plus the
+/// CAPTURE origin, i.e. C# `found.X + found.Width / 2 + rectangle.X`
+/// (and same for Y) where `rectangle.X/Y` is the region's top-left —
+/// which equals the capture origin for every backend honoring the
+/// exact-rect contract. `capture_origin` is the located capture's
+/// `(origin_x, origin_y)` (bead open-recorder-rs-74h): on a backend
+/// that clamps/shifts the capture (macOS monitor-union) the true origin
+/// — not `region.left`/`region.top` — is what maps buffer coords to
+/// screen coords, fixing the BH1(a) off-union offset residual.
 /// `found` is in capture/haystack coordinates.
-pub fn match_center_screen_pos(found: Rect, region: Rect) -> (i32, i32) {
-    // wrapping like the C# unchecked int math — `region` is unclamped
+pub fn match_center_screen_pos(found: Rect, capture_origin: (i32, i32)) -> (i32, i32) {
+    // wrapping like the C# unchecked int math — the region is unclamped
     // for IF IMAGE, so crafted .mcr edges can overflow i32 (debug panic
     // vs C# wrap; release already wraps).
     (
         found
             .left
             .wrapping_add(found.width() / 2)
-            .wrapping_add(region.left),
+            .wrapping_add(capture_origin.0),
         found
             .top
             .wrapping_add(found.height() / 2)
-            .wrapping_add(region.top),
+            .wrapping_add(capture_origin.1),
     )
 }
 
 /// Move the cursor to the centre of a `search_bitmap` hit (see
-/// `match_center_screen_pos`). No-op-safe: hosts without cursor support
-/// simply ignore `set_cursor_pos`.
-pub fn set_cursor_to_match(found: Rect, region: Rect, host: &dyn PlatformHost) {
-    let (x, y) = match_center_screen_pos(found, region);
+/// `match_center_screen_pos`). `capture_origin` is the located
+/// capture's `(origin_x, origin_y)` — pass `(region.left, region.top)`
+/// equivalently when the backend honors the exact-rect contract.
+/// No-op-safe: hosts without cursor support simply ignore
+/// `set_cursor_pos`.
+pub fn set_cursor_to_match(found: Rect, capture_origin: (i32, i32), host: &dyn PlatformHost) {
+    let (x, y) = match_center_screen_pos(found, capture_origin);
     host.set_cursor_pos(x, y);
 }
 
@@ -762,15 +878,111 @@ mod tests {
 
     #[test]
     fn match_center_and_cursor_to_match() {
-        // found (10,20)-(14,24) in a region at (100,200):
+        // found (10,20)-(14,24) in a capture whose origin is (100,200):
         // x = 10 + 4/2 + 100 = 112, y = 20 + 4/2 + 200 = 222.
         let found = Rect::new(10, 20, 14, 24);
-        let region = Rect::new(100, 200, 300, 300);
-        assert_eq!(match_center_screen_pos(found, region), (112, 222));
+        assert_eq!(match_center_screen_pos(found, (100, 200)), (112, 222));
 
         let host = MockHost::new(400, 400, 0);
-        set_cursor_to_match(found, region, &host);
+        set_cursor_to_match(found, (100, 200), &host);
         assert_eq!(*host.cursor.lock().unwrap(), Some((112, 222)));
+    }
+
+    /// Backend that honors `capture_screen_rgb24_located` by reporting a
+    /// SHIFTED origin — models the macOS monitor-union clamp (bead
+    /// open-recorder-rs-74h): the requested rect's top-left is off the
+    /// capturable union, so the returned buffer starts further right/
+    /// down. Match coordinates must be labeled from the TRUE origin,
+    /// not the requested rect.
+    struct ShiftedCapture {
+        inner: MockHost,
+        shift: (i32, i32),
+    }
+
+    impl PlatformHost for ShiftedCapture {
+        fn screen_width(&self) -> i32 {
+            self.inner.width
+        }
+        fn screen_height(&self) -> i32 {
+            self.inner.height
+        }
+        fn get_cursor_pos(&self) -> Option<(i32, i32)> {
+            self.inner.get_cursor_pos()
+        }
+        fn set_cursor_pos(&self, x: i32, y: i32) {
+            self.inner.set_cursor_pos(x, y);
+        }
+        fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {
+            // Simulate a clamp: the buffer covers rect shifted by `shift`,
+            // i.e. its pixel (0,0) is global (rect.left + shift.0, ...).
+            let origin_x = rect.left.wrapping_add(self.shift.0);
+            let origin_y = rect.top.wrapping_add(self.shift.1);
+            let w = rect.width();
+            let h = rect.height();
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            Some(ScreenCapture {
+                origin_x,
+                origin_y,
+                image: ScreenCaptureRgb24 {
+                    width: w,
+                    height: h,
+                    rgb24: vec![0; (w * h * 3) as usize],
+                },
+            })
+        }
+    }
+
+    #[test]
+    fn find_pixel_labels_from_true_capture_origin() {
+        // Requested region (10,10)-(20,20) but the backend's buffer
+        // actually starts at (15,18) — a hit at buffer (0,0) is global
+        // (15,18), NOT (10,10).
+        let host = ShiftedCapture {
+            inner: MockHost::new(100, 100, 0),
+            shift: (5, 8),
+        };
+        // color 0 matches the zeroed buffer's first pixel.
+        assert_eq!(
+            find_pixel(0, false, true, Rect::new(10, 10, 20, 20), &host),
+            Some((15, 18))
+        );
+    }
+
+    #[test]
+    fn get_pixel_color_reads_at_capture_origin_offset() {
+        // 4x1 capture whose origin is shifted +2 in x: global (10,0)
+        // sits at buffer index 2.
+        struct OffsetHost {
+            inner: MockHost,
+        }
+        impl PlatformHost for OffsetHost {
+            fn screen_width(&self) -> i32 {
+                self.inner.width
+            }
+            fn screen_height(&self) -> i32 {
+                self.inner.height
+            }
+            fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {
+                let _ = rect;
+                Some(ScreenCapture {
+                    origin_x: 8, // requested x=10 -> buffer x=2
+                    origin_y: 0,
+                    image: ScreenCaptureRgb24 {
+                        width: 4,
+                        height: 1,
+                        rgb24: vec![0, 0, 0, 0, 0, 0, 0xAA, 0xBB, 0xCC, 0, 0, 0],
+                    },
+                })
+            }
+        }
+        let host = OffsetHost {
+            inner: MockHost::new(4, 1, 0),
+        };
+        assert_eq!(get_pixel_color(10, 0, &host), Some(0xAABBCC));
+        // A point outside the shifted buffer's coverage -> None.
+        assert_eq!(get_pixel_color(7, 0, &host), None);
     }
 
     #[test]
@@ -975,5 +1187,194 @@ mod tests {
         // Two-byte tail: "QUJ=" decodes to b"AB" — canonical is "QUI=";
         // the stray low bit in 'J' is likewise ignored.
         assert_eq!(decode_base64_payload("QUJ="), Some(b"AB".to_vec()));
+    }
+
+    // ---- negative-origin monitor union (bead open-recorder-rs-0uv) ----
+
+    /// Simulates the macOS C6 monitor union with a NEGATIVE origin:
+    /// displays span global `(-200,-100)..(300,200)`. Like `MacosHost`,
+    /// `screen_width`/`screen_height` report the union's right/bottom
+    /// EDGES (300/200) while `screen_bounds` carries the true origin —
+    /// the exact shape that used to make left-of/above-primary displays
+    /// unreachable through the 0-origin clamps.
+    struct UnionHost {
+        /// Backing buffer covering the whole union; pixel (gx,gy) lives
+        /// at `((gy - UY0) * UW + (gx - UX0)) * 3`.
+        pixels: Vec<u8>,
+        cursor: Mutex<Option<(i32, i32)>>,
+        events: Mutex<Vec<String>>,
+    }
+
+    const UX0: i32 = -200;
+    const UY0: i32 = -100;
+    const UX1: i32 = 300;
+    const UY1: i32 = 200;
+    const UW: usize = (UX1 - UX0) as usize;
+    const UH: usize = (UY1 - UY0) as usize;
+
+    impl UnionHost {
+        fn new() -> Self {
+            Self {
+                pixels: vec![0; UW * UH * 3],
+                cursor: Mutex::new(None),
+                events: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn set_pixel(&mut self, gx: i32, gy: i32, r: u8, g: u8, b: u8) {
+            let i = (((gy - UY0) as usize) * UW + (gx - UX0) as usize) * 3;
+            self.pixels[i] = r;
+            self.pixels[i + 1] = g;
+            self.pixels[i + 2] = b;
+        }
+    }
+
+    impl PlatformHost for UnionHost {
+        fn set_cursor_pos(&self, x: i32, y: i32) {
+            *self.cursor.lock().unwrap() = Some((x, y));
+            self.events.lock().unwrap().push(format!("cursor:{x},{y}"));
+        }
+        fn get_cursor_pos(&self) -> Option<(i32, i32)> {
+            *self.cursor.lock().unwrap()
+        }
+        fn screen_width(&self) -> i32 {
+            UX1 // right edge, like MacosHost::screen_width
+        }
+        fn screen_height(&self) -> i32 {
+            UY1
+        }
+        fn screen_bounds(&self) -> Rect {
+            Rect::new(UX0, UY0, UX1, UY1)
+        }
+        fn capture_screen_rgb24(&self, rect: Rect) -> Option<ScreenCaptureRgb24> {
+            self.capture_screen_rgb24_located(rect).map(|c| c.image)
+        }
+        fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {
+            // macOS-style clamp: intersect the request with the union
+            // and report the clamped top-left as the true origin.
+            let left = rect.left.max(UX0);
+            let top = rect.top.max(UY0);
+            let right = rect.right.min(UX1);
+            let bottom = rect.bottom.min(UY1);
+            if right <= left || bottom <= top {
+                return None;
+            }
+            let (w, h) = ((right - left) as usize, (bottom - top) as usize);
+            let mut rgb24 = Vec::with_capacity(w * h * 3);
+            for gy in top..bottom {
+                let row = ((gy - UY0) as usize) * UW + (left - UX0) as usize;
+                rgb24.extend_from_slice(&self.pixels[row * 3..(row + w) * 3]);
+            }
+            Some(ScreenCapture {
+                origin_x: left,
+                origin_y: top,
+                image: ScreenCaptureRgb24 {
+                    width: w as i32,
+                    height: h as i32,
+                    rgb24,
+                },
+            })
+        }
+    }
+
+    #[test]
+    fn find_pixel_full_scan_reaches_negative_origin() {
+        let mut host = UnionHost::new();
+        host.set_pixel(-150, -50, 0x12, 0x34, 0x56);
+        // Default (no rect) scan must cover the WHOLE union, including
+        // the negative-origin monitor — the old `(0,0,w,h)` default
+        // could never see it.
+        assert_eq!(
+            find_pixel(0x123456, false, false, Rect::EMPTY, &host),
+            Some((-150, -50))
+        );
+    }
+
+    #[test]
+    fn find_pixel_explicit_rect_clamps_to_union_edges() {
+        let mut host = UnionHost::new();
+        host.set_pixel(-190, 10, 1, 2, 3);
+        // Rect straddling the union's left edge: the negative part is
+        // searched (old `max(0)` clamp would have missed it) and the
+        // right edge clamps at UX1.
+        assert_eq!(
+            find_pixel(0x010203, false, true, Rect::new(-500, 0, 9999, 50), &host),
+            Some((-190, 10))
+        );
+        // Region entirely left of the union -> nothing to scan.
+        assert_eq!(
+            find_pixel(0x010203, false, true, Rect::new(-900, 0, -300, 50), &host),
+            None
+        );
+    }
+
+    #[test]
+    fn image_search_region_raw_default_is_union_bounds() {
+        let host = UnionHost::new();
+        assert_eq!(
+            image_search_region_raw(false, None, &host),
+            Some(Rect::new(UX0, UY0, UX1, UY1))
+        );
+        // Explicit negative-origin region passes through unclamped,
+        // like the C# `SearchRegion`/`GetScreenshotFromRect` path.
+        assert_eq!(
+            image_search_region_raw(false, Some(Rect::new(-150, -60, 100, 100)), &host),
+            Some(Rect::new(-150, -60, 100, 100))
+        );
+    }
+
+    #[test]
+    fn clamp_image_search_region_uses_union_edges() {
+        let host = UnionHost::new();
+        assert_eq!(
+            clamp_image_search_region(Rect::new(-500, -500, 9999, 9999), &host),
+            Some(Rect::new(UX0, UY0, UX1, UY1))
+        );
+        assert_eq!(
+            clamp_image_search_region(Rect::new(-900, 0, -300, 50), &host),
+            None
+        );
+    }
+
+    #[test]
+    fn cursor_park_uses_union_origin_not_zero() {
+        let host = UnionHost::new();
+        // Cursor inside region (-50,0)-(50,50): park target
+        // left-100 = -150 is INSIDE the union (>= UX0=-200) even though
+        // it's < 0 — the C# `< 0` test would have fallen back to
+        // right+100 = 150; the union-aware test keeps -150.
+        *host.cursor.lock().unwrap() = Some((0, 25));
+        let region = Rect::new(-50, 0, 50, 50);
+        let cap = capture_with_cursor_park_located(region, &host).unwrap();
+        assert_eq!((cap.origin_x, cap.origin_y), (-50, 0));
+        let events = host.events.lock().unwrap();
+        assert_eq!(events[0], "cursor:-150,0");
+        assert_eq!(events[1], "cursor:0,25"); // restore
+    }
+
+    #[test]
+    fn cursor_park_top_edge_uses_union_top() {
+        let host = UnionHost::new();
+        // Region near the union's top: ny = top = -90 >= UY0=-100 stays
+        // (old `ny < 0` would have jumped to bottom/2 = -5).
+        *host.cursor.lock().unwrap() = Some((-20, -80));
+        let region = Rect::new(-50, -90, 50, -10);
+        capture_with_cursor_park_located(region, &host).unwrap();
+        let events = host.events.lock().unwrap();
+        assert_eq!(events[0], "cursor:-150,-90");
+        assert_eq!(events[1], "cursor:-20,-80");
+    }
+
+    #[test]
+    fn cursor_park_still_falls_back_beyond_union_edge() {
+        let host = UnionHost::new();
+        // Region at the union's left edge: left-100 = -300 < UX0=-200
+        // -> fallback right+100, exactly like the C# `num < 0` branch.
+        *host.cursor.lock().unwrap() = Some((UX0 + 10, 0));
+        let region = Rect::new(UX0, 0, UX0 + 40, 40);
+        capture_with_cursor_park_located(region, &host).unwrap();
+        let events = host.events.lock().unwrap();
+        assert_eq!(events[0], format!("cursor:{},0", UX0 + 140));
+        assert_eq!(events[1], format!("cursor:{},0", UX0 + 10));
     }
 }

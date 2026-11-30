@@ -176,6 +176,21 @@ mod win {
 /// Returns `None` for empty/inverted rects, allocation failure, or any GDI
 /// error — the C# `catch { return null; }` equivalent. Like the original,
 /// out-of-bounds edges are clipped by `BitBlt`, not pre-clamped.
+///
+/// UNVERIFIED on real Windows hardware (bead open-recorder-rs-jun /
+/// docs/WINDOWS-SMOKE.md §10):
+/// - Whether `BitBlt(SRCCOPY)` from `GetDC(NULL)` composites identically
+///   to the reference's `Graphics.CopyFromScreen` for the cursor sprite,
+///   layered/transparent windows and hardware-accelerated surfaces
+///   (expected: yes — `CopyFromScreen` lowers to the same `BitBlt`, and
+///   neither captures the cursor layer).
+/// - Whether `BitBlt` returns NONZERO for a source rect fully outside
+///   the virtual screen: a "successful" empty-intersection blit would
+///   leave the fresh compatible bitmap's pixels undefined (the C#
+///   `new Bitmap` + `CopyFromScreen` path has the same exposure —
+///   internal notes BH1(b)); a failed blit returns `None` here, which is
+///   what routes `get_pixel_color`'s fallback to the `0x00FF00FF`
+///   `CLR_INVALID`-swapped sentinel.
 #[cfg(windows)]
 pub fn capture_screen_rgb24(rect: Rect) -> Option<ScreenCaptureRgb24> {
     // Guard BEFORE normalize_rect: an inverted SEARCH AREA/REGION must
@@ -298,6 +313,13 @@ pub fn capture_screen_rgb24(rect: Rect) -> Option<ScreenCaptureRgb24> {
 /// against for invalid reads (IfPixelColorCommand.cs:47). This
 /// function therefore always returns `Some`; `None` is reserved for the
 /// trait contract (non-Windows/mock backends may still decline).
+///
+/// UNVERIFIED on real Windows hardware (bead open-recorder-rs-jun /
+/// docs/WINDOWS-SMOKE.md §10.2): whether the `get_pixel_color` 1×1
+/// capture fallback sees `0x000000` (a BitBlt that "succeeds" on a
+/// fully-clipped rect leaves the destination bitmap undefined/zeroed)
+/// or `0x00FF00FF` (BitBlt fails → `None` → the `CLR_INVALID`-swapped
+/// sentinel) for off-screen coordinates.
 #[cfg(windows)]
 pub fn get_pixel_rgb(x: i32, y: i32) -> Option<u32> {
     unsafe {

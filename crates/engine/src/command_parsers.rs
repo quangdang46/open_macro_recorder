@@ -645,10 +645,10 @@ mod tests {
         assert!(key_code_strict("KeyCode").is_err()); // empty tail
         assert!(key_code_strict("KeyCode5x").is_err()); // trailing junk
         assert!(key_code_strict("KeyCode99999999999").is_err()); // i32 overflow
-        // Culture-sensitive contains edges (en-US CurrentCulture):
-        // U+00AD soft hyphen is collation-ignorable so `IndexOf` still
-        // hits — but `Substring(7)` counts it as a real unit, leaving
-        // "e5" -> Err (same arithmetic as C#).
+                                                                 // Culture-sensitive contains edges (en-US CurrentCulture):
+                                                                 // U+00AD soft hyphen is collation-ignorable so `IndexOf` still
+                                                                 // hits — but `Substring(7)` counts it as a real unit, leaving
+                                                                 // "e5" -> Err (same arithmetic as C#).
         assert!(key_code_strict("Key\u{AD}Code5").is_err());
         // U+212A KELVIN SIGN compares equal to 'K' — the contains hits
         // and Substring(7) lands exactly on the digit.

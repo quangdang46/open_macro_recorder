@@ -24,8 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
     PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
     KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_QUIT,
-    WM_USER,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_QUIT, WM_USER,
 };
 
 use crate::backends::windows_pure as pure;
@@ -121,12 +120,30 @@ pub fn send_mouse_button(code: MouseEventCodes, delta: i32) {
 
 /// `Host.SendKey` — VK quirk + MapVirtualKey scan code + extended-key flag,
 /// sent as one `INPUT_KEYBOARD` via `SendInput`.
+///
+/// `KeyboardEventType::KeyPress` is expanded here to a down+up pair in a
+/// single `SendInput` batch: the engine's `KeyboardCommand` port already
+/// expands KeyPress before calling (`commands/input.rs`), so this is
+/// unreachable today — but a bare `send_key(KeyPress)` emitting down-only
+/// would leave the key stuck down (w2-backend-semantics 1.2 / bead
+/// `open-recorder-rs-qa3`). No inter-event delay: the command layer owns
+/// the C# `PauseExecution(100)` gap.
 pub fn send_key(vk: i32, event: KeyboardEventType) {
     let num = pure::keyboard_send_vk(vk);
     // SAFETY: MapVirtualKeyW is a pure lookup; MAPVK_VK_TO_VSC = 0.
     let scan = unsafe { MapVirtualKeyW((num & 0xFF) as u32, MAP_VIRTUAL_KEY_TYPE(0)) } as u16;
-    let flags = pure::keyboard_event_flags(num, event == KeyboardEventType::KeyUp);
-    send_inputs(&[keyboard_input(num as u16, scan, flags)]);
+    match event {
+        KeyboardEventType::KeyPress => {
+            send_inputs(&[
+                keyboard_input(num as u16, scan, pure::keyboard_event_flags(num, false)),
+                keyboard_input(num as u16, scan, pure::keyboard_event_flags(num, true)),
+            ]);
+        }
+        _ => {
+            let flags = pure::keyboard_event_flags(num, event == KeyboardEventType::KeyUp);
+            send_inputs(&[keyboard_input(num as u16, scan, flags)]);
+        }
+    }
 }
 
 /// `keybd_event` port for the `MacroCommand.SendControlV` path —
@@ -137,8 +154,21 @@ pub fn send_key(vk: i32, event: KeyboardEventType) {
 /// no `MapVirtualKey` (unlike [`send_key`]); with no
 /// `KEYEVENTF_SCANCODE` the system derives the scan itself.
 pub fn send_keybd_event(vk: i32, event: KeyboardEventType) {
-    let flags = pure::keybd_event_flags(event == KeyboardEventType::KeyUp);
-    send_inputs(&[keyboard_input(vk as u16, 0, flags)]);
+    // Same KeyPress hazard as `send_key` — expand to down+up rather than
+    // leave the key held (unreachable via SendControlV, which only ever
+    // passes KeyDown/KeyUp).
+    match event {
+        KeyboardEventType::KeyPress => {
+            send_inputs(&[
+                keyboard_input(vk as u16, 0, pure::keybd_event_flags(false)),
+                keyboard_input(vk as u16, 0, pure::keybd_event_flags(true)),
+            ]);
+        }
+        _ => {
+            let flags = pure::keybd_event_flags(event == KeyboardEventType::KeyUp);
+            send_inputs(&[keyboard_input(vk as u16, 0, flags)]);
+        }
+    }
 }
 
 /// Extra surface (not in `PlatformHost`): type `text` as UTF-16

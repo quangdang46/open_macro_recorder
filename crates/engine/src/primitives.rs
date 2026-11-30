@@ -811,7 +811,10 @@ fn significant_units(s: &str) -> Vec<(usize, char)> {
 /// `needle`'s significant chars (ignorable chars skipped — matching
 /// .NET, which ignores them on BOTH sides of the comparison).
 fn needle_units(needle: &str) -> Vec<char> {
-    needle.chars().filter(|&c| !is_collation_ignorable(c)).collect()
+    needle
+        .chars()
+        .filter(|&c| !is_collation_ignorable(c))
+        .collect()
 }
 
 /// Port of `String.IndexOf(string)` (CurrentCulture): returns the
@@ -1238,9 +1241,9 @@ mod tests {
         // Includes the gaps between every contiguous block plus
         // negative/out-of-range values.
         for vk in [
-            -1, -48, 7, 11, 14, 15, 22, 26, 58, 59, 60, 61, 62, 63, 64, 94, 136, 137, 138, 139, 140,
-            141, 142, 143, 146, 147, 148, 159, 185, 194, 195, 200, 210, 218, 224, 225, 227, 228, 230,
-            232, 240, 245, 255, 256, 1000, 65535,
+            -1, -48, 7, 11, 14, 15, 22, 26, 58, 59, 60, 61, 62, 63, 64, 94, 136, 137, 138, 139,
+            140, 141, 142, 143, 146, 147, 148, 159, 185, 194, 195, 200, 210, 218, 224, 225, 227,
+            228, 230, 232, 240, 245, 255, 256, 1000, 65535,
         ] {
             assert_eq!(keys_enum_name(vk), None, "vk {vk}");
         }
@@ -1280,7 +1283,10 @@ mod tests {
         assert_eq!(keys_representation(91, HotkeyModifiers::NONE), "LWin");
         assert_eq!(keys_representation(96, HotkeyModifiers::NONE), "NumPad0");
         assert_eq!(keys_representation(112, HotkeyModifiers::NONE), "F1");
-        assert_eq!(keys_representation(226, HotkeyModifiers::NONE), "OemBackslash");
+        assert_eq!(
+            keys_representation(226, HotkeyModifiers::NONE),
+            "OemBackslash"
+        );
         // Negative / unmapped vk: Enum.GetName -> null -> "" (+ mods only).
         assert_eq!(keys_representation(-1, HotkeyModifiers::NONE), "");
         assert_eq!(keys_representation(-48, HotkeyModifiers::NONE), "");
@@ -1296,14 +1302,8 @@ mod tests {
             | HotkeyModifiers::CONTROL
             | HotkeyModifiers::ALT
             | HotkeyModifiers::WIN;
-        assert_eq!(
-            keys_representation(80, all),
-            "Shift+Ctrl+Alt+Windows+P"
-        );
-        assert_eq!(
-            keys_representation(88, HotkeyModifiers::WIN),
-            "Windows+X"
-        );
+        assert_eq!(keys_representation(80, all), "Shift+Ctrl+Alt+Windows+P");
+        assert_eq!(keys_representation(88, HotkeyModifiers::WIN), "Windows+X");
         assert_eq!(
             keys_representation(123, HotkeyModifiers::WIN),
             "Windows+F12"
@@ -1325,10 +1325,7 @@ mod tests {
             "Shift+Ctrl+1"
         );
         // Unmapped vk still emits the modifier prefixes (GetName null -> "").
-        assert_eq!(
-            keys_representation(300, HotkeyModifiers::CONTROL),
-            "Ctrl+"
-        );
+        assert_eq!(keys_representation(300, HotkeyModifiers::CONTROL), "Ctrl+");
         // Out-of-range modifier bits (the .mcr parser stores the raw int)
         // still drive HasFlag semantics on the defined flags: 271 =
         // Shift|Ctrl|Alt|Win|0x100.

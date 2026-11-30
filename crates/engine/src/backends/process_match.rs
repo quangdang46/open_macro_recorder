@@ -67,7 +67,8 @@ pub(crate) fn process_name_matches(
         // -> the engine's catch_unwind shows "Error executing command
         // ..." and continues (see `dotnet_format_exception`, the
         // IF ITERATION `% 0` panic).
-        let re = Regex::new(stripped.as_ref()).unwrap_or_else(|e| panic!("parsing \"{stripped}\": {e}"));
+        let re =
+            Regex::new(stripped.as_ref()).unwrap_or_else(|e| panic!("parsing \"{stripped}\": {e}"));
         names.iter().any(|n| re.is_match(n))
     } else {
         names.iter().any(|n| like(n, stripped.as_ref()))

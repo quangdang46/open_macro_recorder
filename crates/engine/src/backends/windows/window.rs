@@ -10,17 +10,17 @@ use windows::core::{BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Threading::AttachThreadInput;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, GetDesktopWindow, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    ShowWindowAsync, SystemParametersInfoW, GWLP_HWNDPARENT, SPIF_SENDCHANGE,
-    SPI_GETFOREGROUNDLOCKTIMEOUT, SPI_SETFOREGROUNDLOCKTIMEOUT, SWP_SHOWWINDOW, SW_RESTORE,
-    SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT,
+    BringWindowToTop, FindWindowW, GetDesktopWindow, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync,
+    SystemParametersInfoW, GWLP_HWNDPARENT, SPIF_SENDCHANGE, SPI_GETFOREGROUNDLOCKTIMEOUT,
+    SPI_SETFOREGROUNDLOCKTIMEOUT, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT,
 };
 
 use crate::backends::windows_pure::{
-    build_case_insensitive_regex, build_matcher, show_cmd_to_window_state,
-    window_state_show_cmd, TitleMatcher,
+    build_case_insensitive_regex, build_matcher, show_cmd_to_window_state, window_state_show_cmd,
+    TitleMatcher,
 };
 use crate::primitives::Rect;
 
