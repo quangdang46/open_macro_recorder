@@ -1402,8 +1402,11 @@ impl Inner {
         // empty for the whole session. The menu/confirm paths already
         // re-sync the document up front; this covers the hotkey and
         // no-confirm paths so `Inner.collection` isn't stale mid-record.
-        // End state is identical either way (Replace discards `existing`
-        // in `merge_recorded`). This runs AFTER the tap install: a tap
+        // With no mid-record `LoadFile` the finish merge appends into an
+        // empty collection, so clearing here IS the "replace" — the
+        // finish path never clears (C# `BulkAddCommands` appends at
+        // `Items.Count`; see `finish_recording_trimmed_inner`, W9-N1).
+        // This runs AFTER the tap install: a tap
         // failure must leave the recorder-side collection untouched —
         // clearing it earlier desynced it from the Slint document,
         // which still showed the commands until a later sync.
@@ -1485,7 +1488,25 @@ impl Inner {
         // matching `BulkAddCommands`'s `commandCollection` loop.
         let existing: Vec<SharedCommand> = self.with_collection(|c| c.commands().to_vec());
         let selected: Vec<usize> = at.into_iter().collect();
-        let outcome = merge_recorded(&existing, recorded.clone(), mode, &selected);
+        // C# `RecordForm.StopRecording` -> `BulkAddCommands(_cmdCollection,
+        // RecordAt)` (RecordForm.cs:253): the finish merge is ALWAYS an
+        // insert — there is no Replace at stop. `RecordAt` -1 (plain
+        // `Record()`) resolves to `Items.Count`, Append/PlayThenRecord
+        // pass `Items.Count` explicitly, and only InsertAtCursor lands
+        // mid-list. A `LoadFile` during the session (`ShowMe`/FSW —
+        // ungated in the C#, MainForm.cs:1020-1045) repopulates `Items`,
+        // so the recorded commands must be APPENDED after whatever rows
+        // survived; treating Replace as clear+add here silently dropped
+        // the loaded file (audit W9-N1). `merge_recorded` gets the
+        // effective C# index semantics: append for every mode except a
+        // selection-anchored InsertAtCursor.
+        let merge_mode = match mode {
+            RecordMergeMode::InsertAtCursor if !selected.is_empty() => {
+                RecordMergeMode::InsertAtCursor
+            }
+            _ => RecordMergeMode::Append,
+        };
+        let outcome = merge_recorded(&existing, recorded.clone(), merge_mode, &selected);
         let undo_payload = recorded
             .iter()
             .map(|cmd| cmd.lock().unwrap_or_else(|e| e.into_inner()).to_line())
@@ -1499,14 +1520,20 @@ impl Inner {
             undo_payload,
         });
 
-        // Merge into the live collection — mirrors the C# switch:
-        // Replace -> `_commands = recorded`; InsertAtCursor ->
-        // `InsertRange(clamp(pendingRecordAt + 1))`; Append/PlayThenRecord
-        // -> `AddRange`.
+        // Merge into the live collection — mirrors the C#
+        // `BulkAddCommands(_cmdCollection, RecordAt)` call, which is an
+        // INSERT at `RecordAt` for every mode: -1/Items.Count append at
+        // the end (Replace included — the "replace" already happened as
+        // `Items.Clear()` at record START), only InsertAtCursor lands
+        // mid-list. Appending — never clearing — is what preserves a
+        // `LoadFile` that repopulated the list mid-recording (W9-N1);
+        // with no mid-record load the collection is empty here anyway,
+        // so the end state is identical to the old clear+add.
         match mode {
-            RecordMergeMode::Replace => {
+            RecordMergeMode::Replace
+            | RecordMergeMode::Append
+            | RecordMergeMode::PlayThenRecord => {
                 self.with_collection_mut(|c| {
-                    c.clear();
                     for cmd in recorded {
                         c.add(cmd);
                     }
@@ -1523,15 +1550,9 @@ impl Inner {
                 });
             }
             RecordMergeMode::InsertAtCursor => {
-                // No selection -> Replace fallback (C# `RecordAt`).
-                self.with_collection_mut(|c| {
-                    c.clear();
-                    for cmd in recorded {
-                        c.add(cmd);
-                    }
-                });
-            }
-            RecordMergeMode::Append | RecordMergeMode::PlayThenRecord => {
+                // No selection -> C# `Record()` ran the Replace path with
+                // `RecordAt == -1` — append at the end like every other
+                // non-cursor mode.
                 self.with_collection_mut(|c| {
                     for cmd in recorded {
                         c.add(cmd);
@@ -2759,6 +2780,52 @@ mod tests {
         assert!(app.main_window_visible());
         assert!(!app.record_strip_visible());
         assert!(!app.record_state().paused);
+    }
+
+    #[test]
+    fn replace_record_appends_after_mid_record_load() {
+        // W9-N1: C# `RecordForm.StopRecording` -> `BulkAddCommands(..,
+        // RecordAt == -1)` appends the recorded commands at
+        // `Items.Count` — a `LoadFile` during the session repopulates
+        // `Items` and its rows must SURVIVE the stop merge. The port
+        // used to clear+add for Replace, silently dropping them.
+        let (app, _host) = test_app();
+        assert_eq!(app.record_start_replace(), RecordStartOutcome::Started);
+        // Simulate `ShowMe`/`LoadFile` mid-record: the document (and
+        // `sync_recorder_collection`) pushes the loaded rows in while
+        // the session is live.
+        app.with_collection_mut(|c| {
+            c.add(key_cmd(0x20)); // "loaded file" command
+            c.add(delay_cmd(5));
+        });
+        app.record_key_event(0x41, KeyboardEventType::KeyDown);
+        app.record_key_event(0x41, KeyboardEventType::KeyUp);
+        app.record_stop_from_strip();
+        // Loaded rows first, recorded commands appended after — never
+        // dropped.
+        assert_eq!(app.command_count(), 4);
+        let vks: Vec<i32> = app.with_collection(|c| {
+            c.commands()
+                .iter()
+                .map(|cmd| {
+                    cmd.lock()
+                        .unwrap()
+                        .keyboard_key_info()
+                        .map(|(vk, _)| vk)
+                        .unwrap_or(-1)
+                })
+                .collect()
+        });
+        // key_cmd(0x20) -> 0x20, delay -> -1, recorded keydown/keyup ->
+        // 0x41 each (keyup may be trimmed; assert prefix + tail).
+        assert_eq!(vks[0], 0x20);
+        assert_eq!(vks[1], -1);
+        assert!(vks.iter().skip(2).all(|&v| v == 0x41 || v == -1));
+        let merge = app.last_record_merge().unwrap();
+        // C# `LogAction(AddCommands, index = Items.Count)` — the
+        // append point, not 0.
+        assert_eq!(merge.undo_index, 2);
+        assert_eq!(merge.recorded_count, 2);
     }
 
     #[test]

@@ -49,6 +49,10 @@ export component EditMouseForm inherits EditDialogBase {
     // timer1_Tick (100ms) refreshes lblX/lblY; Rust answers `poll` with
     // host.get_cursor_pos() and writes cursor-x/cursor-y.
     callback poll();
+    // Rust clears this once the window is hidden (`Window::hide()` keeps
+    // the component — and this timer — alive) so a closed dialog can't
+    // keep a 100ms timer firing forever.
+    in property <bool> poll-active: true;
 
     // EditMouseForm_KeyUp (KeyPreview): F2 captures the cursor position
     // into X/Y, F3 hides the main recorder window.
@@ -57,6 +61,7 @@ export component EditMouseForm inherits EditDialogBase {
 
     poll-timer := Timer {
         interval: 100ms;
+        running: root.poll-active;
         triggered => { root.poll(); }
     }
 

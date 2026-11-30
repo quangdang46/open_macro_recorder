@@ -760,8 +760,11 @@ pub struct DelayDraft {
 }
 
 /// `GetHHMMSSStringFromMilliseconds` — `(hh, mm, ss, mss)` from a
-/// millisecond total. `hh` clamps to the NumericUpDown max (100) exactly
-/// like `tbHH.Value = num3` does for delays over ~100 hours.
+/// millisecond total. NOTE: the real `tbHH.Value = num3` THROWS when
+/// hours exceed the default Maximum=100 — `DelayDraft::load` rejects
+/// those stored values up front so this clamp only survives on the
+/// interactive resync path (typing >100h into tbMilliseconds crashes
+/// the original; the port clamps instead — documented divergence).
 pub fn delay_hms_from_ms(ms: i64) -> (i64, i64, i64, i64) {
     let ms = ms.clamp(0, DELAY_MS_MAX);
     let total_s = ms / 1000;
@@ -856,11 +859,31 @@ impl DelayDraft {
     /// then `GetHHMMSSStringFromMilliseconds`. `tbRandomizeMS` is only
     /// assigned when `Randomize` is checked — an unchecked dialog shows
     /// (and saves) 0, the C# quirk.
+    ///
+    /// None of the C# `.Value` writes is wrapped in try/catch, so an
+    /// out-of-range stored value throws out of `Form.Load` and the
+    /// dialog fails to open. Mirrored by refusing the draft:
+    /// `tbMilliseconds` (0..=1e9), `tbRandomizeMS` (0..=1e8, only when
+    /// Randomize is checked), and `tbHH.Value = hours` where tbHH keeps
+    /// the default Maximum=100 — i.e. `ms >= 363_600_000` (101h) throws.
     pub fn load(cmd: &dyn MacroCommand) -> Option<Self> {
         let EditDialogFields::Delay(f) = cmd.edit_dialog_fields()? else {
             return None;
         };
-        let (hh, mm, ss, mss) = delay_hms_from_ms(f.pause_in_milliseconds as i64);
+        let ms = f.pause_in_milliseconds as i64;
+        if !(0..=DELAY_MS_MAX).contains(&ms) {
+            return None;
+        }
+        if f.randomize
+            && !(0..=DELAY_RAND_MAX).contains(&(f.randomize_milliseconds as i64))
+        {
+            return None;
+        }
+        // `(int)tbMilliseconds.Value / 1000 / 3600` — C# int division.
+        if (ms / 1000) / 3600 > DELAY_HH_MAX {
+            return None;
+        }
+        let (hh, mm, ss, mss) = delay_hms_from_ms(ms);
         Some(Self {
             ms_text: (f.pause_in_milliseconds as i64)
                 .clamp(0, DELAY_MS_MAX)
@@ -1234,6 +1257,13 @@ pub fn open_edit_mouse(
         form.on_poll(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
+                    // `hide()` keeps the component (and its Slint poll
+                    // timer) alive — disarm the timer once the window
+                    // is gone so a closed dialog can't poll forever.
+                    if !f.window().is_visible() {
+                        f.set_poll_active(false);
+                        return;
+                    }
                     mouse_poll_cursor(&f, &*host);
                 }
             })
@@ -1429,6 +1459,12 @@ pub fn open_edit_delay(
         form.on_poll(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
+                    // Same lifetime gate as the mouse form's poll —
+                    // disarm the timer once the window is hidden.
+                    if !f.window().is_visible() {
+                        f.set_poll_active(false);
+                        return;
+                    }
                     delay_poll_sync(&f, &baseline);
                 }
             })
@@ -2177,43 +2213,74 @@ mod tests {
     }
 
     #[test]
-    fn delay_out_of_range_stored_values_clamp_on_load_and_ok() {
-        // C# EditDelayForm_Load: tbMilliseconds.Value =
+    fn delay_out_of_range_stored_values_fail_to_open() {
+        // C# EditDelayForm_Load has no try/catch: tbMilliseconds.Value =
         // PauseInMilliseconds (0..=1e9) throws for i32::MAX;
         // tbRandomizeMS.Value = RandomizeMilliseconds (0..=1e8) throws
-        // when Randomize is checked — dialog fails to open in C#.
-        let mut cmd = DelayCommand {
-            pause_in_milliseconds: i32::MAX,
-            randomize: true,
+        // when Randomize is checked — either way the dialog fails to
+        // open. Mirrored: load returns None.
+        let cases = [
+            // ms out of range (tbMilliseconds.Value throws first).
+            DelayCommand {
+                pause_in_milliseconds: i32::MAX,
+                randomize: false,
+                randomize_milliseconds: 0,
+            },
+            DelayCommand {
+                pause_in_milliseconds: -1,
+                randomize: false,
+                randomize_milliseconds: 0,
+            },
+            // ms in range but RandomizeMS out of range.
+            DelayCommand {
+                pause_in_milliseconds: 1_000,
+                randomize: true,
+                randomize_milliseconds: 200_000_000,
+            },
+            // RandomizeMS out of range is IGNORED when unchecked (C# only
+            // assigns tbRandomizeMS.Value under `if (Randomize)`).
+        ];
+        for cmd in &cases[..3] {
+            assert!(DelayDraft::load(cmd).is_none());
+        }
+        let unchecked = DelayCommand {
+            pause_in_milliseconds: 1_000,
+            randomize: false,
             randomize_milliseconds: 200_000_000,
         };
-        let draft = DelayDraft::load(&cmd).unwrap();
-        assert_eq!(draft.ms_text, "1000000000");
-        assert_eq!(draft.randomize_ms_text, "100000000");
-        draft.apply(&mut cmd).unwrap();
-        assert_eq!(cmd.pause_in_milliseconds, 1_000_000_000);
-        assert_eq!(cmd.randomize_milliseconds, 100_000_000);
+        assert!(DelayDraft::load(&unchecked).is_some());
     }
 
     #[test]
-    fn delay_over_100_hours_clamps_hh_display_but_keeps_ms() {
+    fn delay_over_100_hours_fails_to_open() {
         // 400000000 ms = 111h6m40s: in C# GetHHMMSSStringFromMilliseconds
         // assigns tbHH.Value = 111 > Maximum 100 -> throws -> the dialog
-        // FAILS TO OPEN. Rust clamps the display to "100"; the ms field
-        // itself is in range so OK round-trips it unchanged — a
-        // display-only divergence, no data rewrite.
-        let mut cmd = DelayCommand {
+        // FAILS TO OPEN. Mirrored: load returns None for any ms whose
+        // hour component exceeds 100 (ms >= 363_600_000); the boundary
+        // 363_599_999 ms = 100h59m59s still opens with hh "100".
+        let cmd = DelayCommand {
             pause_in_milliseconds: 400_000_000,
             randomize: false,
             randomize_milliseconds: 0,
         };
-        let draft = DelayDraft::load(&cmd).unwrap();
-        assert_eq!(draft.ms_text, "400000000");
+        assert!(DelayDraft::load(&cmd).is_none());
+        let boundary = DelayCommand {
+            pause_in_milliseconds: 363_600_000,
+            randomize: false,
+            randomize_milliseconds: 0,
+        };
+        assert!(DelayDraft::load(&boundary).is_none());
+        let ok = DelayCommand {
+            pause_in_milliseconds: 363_599_999,
+            randomize: false,
+            randomize_milliseconds: 0,
+        };
+        let draft = DelayDraft::load(&ok).unwrap();
+        assert_eq!(draft.ms_text, "363599999");
         assert_eq!(draft.hh_text, "100");
-        assert_eq!(draft.mm_text, "6");
-        assert_eq!(draft.ss_text, "40");
-        draft.apply(&mut cmd).unwrap();
-        assert_eq!(cmd.pause_in_milliseconds, 400_000_000);
+        assert_eq!(draft.mm_text, "59");
+        assert_eq!(draft.ss_text, "59");
+        assert_eq!(draft.mss_text, "999");
     }
 
     #[test]

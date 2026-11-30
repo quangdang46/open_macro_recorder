@@ -73,6 +73,13 @@ export component HotkeyControl inherits Rectangle {
     private property <string> override-label: "";
     private property <int> override-vk: -1;
     private property <int> override-emods: -1;
+    // Bumped by `ti.edited` whenever the inner TextInput's text changes
+    // through ANY internal path. The `ti.text` binding below references
+    // it so the one-way binding re-evaluates and re-asserts display-text
+    // after every edit — the port of C# HotkeyControl_KeyPress's
+    // unconditional `e.Handled = true` (the TextBox text can never
+    // change). See the comment on `ti.text` for details.
+    private property <int> edit-guard: 0;
     private property <bool> override-active:
         root.override-label != ""
         && root.vk-code == root.override-vk
@@ -114,10 +121,14 @@ export component HotkeyControl inherits Rectangle {
     // ------------------------------------------------------------------
     // Inner edit field — all chord state/callbacks live on `root`; this
     // TextInput is the WinForms EDIT face (3px inset each side, like
-    // DlgEdit). NOT read-only: C#'s TextBox is an enabled EDIT — the
-    // blinking caret is its focus cue. Every keystroke is swallowed by
-    // `key-pressed` below and `text` is one-way bound to display-text,
-    // so nothing can ever be typed.
+    // DlgEdit). `read-only: true` matches the C# observable behaviour —
+    // HotkeyControl_KeyPress sets `e.Handled = true` unconditionally so
+    // the TextBox text can NEVER change — while the blinking caret is
+    // preserved: Slint draws the caret whenever `cursor_visible &&
+    // enabled`, independent of `read-only` (verified in i-slint-core
+    // items/text.rs `visual_representation`). read-only also disables
+    // IME enablement for this input, closing the CommitComposition
+    // insert path that bypasses `key-pressed` entirely.
     // ------------------------------------------------------------------
 
     ti := TextInput {
@@ -128,7 +139,16 @@ export component HotkeyControl inherits Rectangle {
         enabled <=> root.enabled;
         single-line: true;
         wrap: TextWrap.no-wrap;
-        text: root.display-text;
+        read-only: true;
+        // One-way bound to display-text, but also depends on edit-guard
+        // (always-true ternary keeps it a live dependency). `edited`
+        // bumps the guard, forcing re-evaluation back to display-text —
+        // covering the mutation paths `read-only` does NOT gate in Slint
+        // 1.18.1 (e.g. middle-click selection paste -> paste_clipboard ->
+        // insert, items/text.rs input_event/paste_clipboard). External
+        // re-asserts via this binding do not fire `edited`, so there is
+        // no feedback loop.
+        text: root.edit-guard >= 0 ? root.display-text : "";
         font-size: 11px;
         color: #000000;
         horizontal-alignment: left;
@@ -251,6 +271,15 @@ export component HotkeyControl inherits Rectangle {
                 return reject;
             }
             return accept;
+        }
+
+        // Fires after ANY internal text mutation (insert/delete/paste/
+        // composition). read-only already prevents every keyboard- and
+        // IME-driven edit; this is the restore path for the residual
+        // unguarded ones — bumping edit-guard makes the `text` binding
+        // re-evaluate and write display-text back over the stray edit.
+        edited => {
+            root.edit-guard += 1;
         }
 
         key-released(event) => {

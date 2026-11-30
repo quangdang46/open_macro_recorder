@@ -1949,7 +1949,19 @@ fn edit_dialog_modal(
                     dialog = dialog.set_directory(dir);
                 }
                 if let Some(path) = dialog.pick_file() {
-                    form.set_path_text(path.to_string_lossy().as_ref().into());
+                    // `path_text` feeds `File.OpenText` on OK — a
+                    // non-UTF-8 name would mangle to U+FFFD and fail to
+                    // open anyway; keep the field unchanged instead of
+                    // writing a path that can't resolve (String-typed
+                    // residual, internal notes BD44).
+                    if let Some(s) = path.to_str() {
+                        form.set_path_text(s.into());
+                    } else {
+                        eprintln!(
+                            "openrecorder-launcher: picked path {:?} is not valid UTF-8",
+                            path
+                        );
+                    }
                 }
             });
         });

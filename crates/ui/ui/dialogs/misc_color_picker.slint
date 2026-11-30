@@ -39,6 +39,10 @@ export component ColorPickerForm inherits DialogWindow {
     callback maximize-toggle();
     // 100ms poll tick — Rust samples cursor pixel and writes the props above.
     callback poll();
+    // Rust clears this once the window is hidden (`Window::hide()` keeps
+    // the component — and this timer — alive) so a closed picker can't
+    // keep a 100ms timer firing forever.
+    in property <bool> poll-active: true;
     // F2 pressed (or Rust-driven confirm).
     callback confirm();
     // Caption X — C# FormClosing with no pick (PickColor returns null).
@@ -54,6 +58,7 @@ export component ColorPickerForm inherits DialogWindow {
         // C# `timer1 = new Timer(components)` never sets Interval —
         // WinForms Timer default is 100ms.
         interval: 100ms;
+        running: root.poll-active;
         triggered => { root.poll(); }
     }
 

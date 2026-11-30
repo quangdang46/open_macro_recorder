@@ -163,10 +163,16 @@ export component CommandList inherits Rectangle {
     private property <length> view-h: flick.height;
     private property <length> max-scroll: max(root.content-h - root.view-h, 0px);
     private property <length> arrow-h: 17px;   // Win32 scrollbar arrow button
-    private property <length> thumb-h: max(
-        root.view-h * root.view-h / max(root.content-h, root.view-h), 24px);
-    private property <length> thumb-range: max(
-        root.view-h - root.arrow-h * 2 - root.thumb-h, 0px);
+    // Track height between the two arrow buttons. The proportional thumb
+    // must be clamped to it: when content only slightly exceeds the view
+    // the ratio thumb approaches view-h and would overflow the
+    // arrow-reduced track (thumb-range clamps to 0 and the thumb paints
+    // over the arrows, undraggable while scroll-enabled).
+    private property <length> track-h: max(root.view-h - root.arrow-h * 2, 0px);
+    private property <length> thumb-h: max(min(
+        max(root.view-h * root.view-h / max(root.content-h, root.view-h), 24px),
+        root.track-h), 0px);
+    private property <length> thumb-range: max(root.track-h - root.thumb-h, 0px);
     private property <length> thumb-y: root.thumb-range == 0px ? 0px :
         (-flick.content-y / root.max-scroll) * root.thumb-range;
 
@@ -177,6 +183,11 @@ export component CommandList inherits Rectangle {
     // Row drag-reorder state (listCommands_ItemDrag/DragOver/DragDrop).
     private property <length> press-x: 0px;
     private property <length> press-y: 0px;
+    // Last pointer position (list-ta-local) while a drag is active —
+    // refreshed by every drag `move` so the auto-scroll Timer below can
+    // keep scrolling while the pointer rests in an edge zone.
+    private property <length> drag-mx: 0px;
+    private property <length> drag-my: 0px;
     private property <bool> drag-started: false;
     private property <int> drop-row: -1;
     private property <bool> drop-after: false;
@@ -257,7 +268,12 @@ export component CommandList inherits Rectangle {
     flick := ListView {
         x: 0px;
         y: root.header-h;
-        width: root.list-w;
+        // Width covers the scrollbar strip too so the Flickable's native
+        // wheel handling also fires over it (the scrollbar's TouchAreas
+        // reject wheel events and they fall through to the flick below).
+        // The header band above stays a wheel dead zone — see audit
+        // w10-scroll-virtual.md finding #3.
+        width: root.width;
         height: parent.height - root.header-h;
         content-width: root.list-w;
         // content-height is deliberately NOT bound: the ListView runtime
@@ -319,7 +335,7 @@ export component CommandList inherits Rectangle {
                 text: row.name;
                 color: row.selected && fs.has-focus ? white : row.color;
                 font-size: 11px;
-                overflow: elide;
+                overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
             }
 
             // Columns 1-3: describe()[1..3] — NOT indented (WinForms
@@ -331,7 +347,7 @@ export component CommandList inherits Rectangle {
                 text: row.col2;
                 color: row.selected && fs.has-focus ? white : row.detail-color;
                 font-size: 11px;
-                overflow: elide;
+                overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
             }
             Text {
                 x: 2 * root.col-w + 4px;
@@ -340,7 +356,7 @@ export component CommandList inherits Rectangle {
                 text: row.col3;
                 color: row.selected && fs.has-focus ? white : row.detail-color;
                 font-size: 11px;
-                overflow: elide;
+                overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
             }
             Text {
                 x: 3 * root.col-w + 4px;
@@ -349,7 +365,7 @@ export component CommandList inherits Rectangle {
                 text: row.col4;
                 color: row.selected && fs.has-focus ? white : row.detail-color;
                 font-size: 11px;
-                overflow: elide;
+                overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
             }
         }
 
@@ -522,6 +538,10 @@ export component CommandList inherits Rectangle {
                     // rows and survives row splicing.
                     let cy = list-ta.mouse-y - flick.content-y;
                     let vy = list-ta.mouse-y;
+                    // Feed the auto-scroll Timer the live pointer pos —
+                    // it keeps scrolling while the pointer rests still.
+                    root.drag-mx = list-ta.mouse-x;
+                    root.drag-my = vy;
                     // DragLeave equivalent: the pointer left the
                     // ListView (header included) — hide the mark.
                     // x bound matches the drop check below: the
@@ -627,6 +647,47 @@ export component CommandList inherits Rectangle {
             } else {
                 fs.focus();
                 root.activate-selection();
+            }
+        }
+    }
+
+    // Continuous edge auto-scroll while a row drag is held within 24px
+    // of a viewport edge — WinForms DoDragDrop keeps scrolling on a
+    // timer even when the pointer is perfectly still (the move handler
+    // above only fires on pointer motion). `drag-mx`/`drag-my` hold the
+    // last pointer position (list-ta-local) because a Timer can't read
+    // mouse coordinates. 40ms x 8px ~= the per-move step rate.
+    drag-scroll-timer := Timer {
+        interval: 40ms;
+        running: root.drag-started && list-ta.pressed && root.press-row >= 0;
+        triggered => {
+            let vx = root.drag-mx;
+            let vy = root.drag-my;
+            // Same in-control bounds as the move handler's DragLeave
+            // check — outside them the mark is already hidden.
+            if (vy < -root.header-h || vy > root.view-h
+                || vx < 0px || vx > root.width) {
+                return;
+            }
+            if (vy < 24px) {
+                flick.content-y = min(flick.content-y + 8px, 0px);
+            } else if (vy > root.view-h - 24px) {
+                flick.content-y = max(flick.content-y - 8px,
+                                      -root.max-scroll);
+            } else {
+                return;   // not in an edge zone — nothing to do
+            }
+            // The rows moved under a stationary pointer — re-run the
+            // insertion-mark hit test with the same math as the move
+            // handler so the mark tracks the auto-scroll.
+            let cy = vy - flick.content-y;
+            let h = max(min(floor(cy / root.row-h),
+                            root.rows.length - 1), 0);
+            root.drop-row =
+                root.rows.length > 0 && root.rows[h].selected ? -1 : h;
+            if (root.drop-row >= 0) {
+                root.drop-after =
+                    cy - h * root.row-h > root.row-h / 2;
             }
         }
     }

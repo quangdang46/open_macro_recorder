@@ -64,10 +64,11 @@ export component WelcomeForm inherits DialogWindow {
         width: 100%;
         height: parent.height;
         // The ListBox owns Enter while focused (opens the highlighted
-        // file); everywhere else Enter stays the dialog's ok() no-op —
-        // WelcomeForm has no AcceptButton (WelcomeForm.cs:140 sets only
-        // CancelButton = btnClose).
-        enter-commits: !list-kb.has-focus;
+        // file); rec-kb owns it while the Record button is focused
+        // (enter-activates). Everywhere else Enter stays the dialog's
+        // ok() no-op — WelcomeForm has no AcceptButton
+        // (WelcomeForm.cs:140 sets only CancelButton = btnClose).
+        enter-commits: !list-kb.has-focus && !rec-kb.has-focus;
         cancel => { root.closed(); }
     rec-btn := Rectangle {
         x: 12px;
@@ -86,11 +87,13 @@ export component WelcomeForm inherits DialogWindow {
                 : #ffffff);
 
         // C# btnRecord is a Button, TabIndex 0 (WelcomeForm.cs:106):
-        // Tab stops here, Space activates like a click, dotted focus
-        // rectangle while focused.
+        // Tab stops here, Space/Enter activate like a click (WinForms
+        // activates the FOCUSED Button on Enter even with no
+        // AcceptButton), dotted focus rectangle while focused.
         rec-kb := WinKeyScope {
             width: 100%;
             height: 100%;
+            enter-activates: true;
             space-pressed => { root.record(); }
 
         // btnRecord.Image is 48x48 at ImageAlign=MiddleLeft — natural
@@ -109,7 +112,7 @@ export component WelcomeForm inherits DialogWindow {
             text: "Record a new macro";
             color: #000000;
             font-size: 11px;
-            overflow: elide;
+            overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
         }
         rec-touch := TouchArea {
             // WinForms gives a control focus on mouse-down, not on click.
@@ -211,7 +214,11 @@ export component WelcomeForm inherits DialogWindow {
             // Selected row gets the WinForms highlight colour; keyboard
             // navigation needs a visible selection. WinForms ListBox has
             // no HotTracking — no hover paint (w8-keyboard-mouse F5).
-            background: root.has-recent && i == root.sel-index
+            // WelcomeForm does NOT set HideSelection, so the ListBox
+            // default (true) applies: the selection is only painted
+            // while the list owns keyboard focus.
+            background: root.has-recent && list-kb.has-focus
+                && i == root.sel-index
                 ? #316ac5
                 : transparent;
 
@@ -220,11 +227,12 @@ export component WelcomeForm inherits DialogWindow {
                 y: (parent.height - self.height) / 2;
                 width: parent.width - 8px;
                 text: item;
-                color: root.has-recent && i == root.sel-index
+                color: root.has-recent && list-kb.has-focus
+                    && i == root.sel-index
                     ? #ffffff
                     : (root.has-recent ? #000000 : #6D6D6D);
                 font-size: 11px;
-                overflow: elide;
+                overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
             }
             item-touch := TouchArea {
                 enabled: root.has-recent;
@@ -264,9 +272,10 @@ export component WelcomeForm inherits DialogWindow {
     } // dlg-keys
 
     /// WinForms focuses the lowest-TabIndex control on open —
-    /// btnRecord (TabIndex 0, WelcomeForm.cs:106). Space activates it;
-    /// the dotted focus rect shows. Enter stays a no-op (the form has
-    /// no AcceptButton — only CancelButton = btnClose).
+    /// btnRecord (TabIndex 0, WelcomeForm.cs:106). Space or Enter
+    /// activates it (focused-Button Enter rule); the dotted focus rect
+    /// shows. Enter elsewhere stays a no-op (the form has no
+    /// AcceptButton — only CancelButton = btnClose).
     public function focus-primary() {
         dlg-keys.field-focus-claimed = true;
         rec-kb.focus();

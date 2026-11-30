@@ -162,8 +162,18 @@ impl LauncherStore {
                 // original's ONLY store) once and persist to JSON so
                 // later loads stay file-backed. Off Windows the
                 // import returns `None` and this is a plain load.
+                // "Corrupt" for the registry-import shadow check means
+                // the file is absent OR its top level is not a JSON
+                // object. Entry-level damage no longer counts —
+                // `load_from`'s per-element lenient parse (53i) keeps
+                // the valid `Hotkeys[]` rows and
+                // `StartLauncherMinimized`, matching the C#
+                // per-registry-value reads where one bad value never
+                // wipes its siblings.
                 let shadowed = match fs::read_to_string(&path) {
-                    Ok(text) => serde_json::from_str::<LauncherStore>(&text).is_err(),
+                    Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .map_or(true, |v| !v.is_object()),
                     Err(_) => true,
                 };
                 if shadowed {
@@ -208,7 +218,7 @@ impl LauncherStore {
 
     pub fn load_from(path: &Path) -> Self {
         match fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str::<LauncherStore>(&text).unwrap_or_default(),
+            Ok(text) => parse_store_lenient(&text),
             Err(_) => LauncherStore::default(),
         }
     }
@@ -270,6 +280,49 @@ impl LauncherStore {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         openrecorder_engine::write_json_atomic(path, &json)
     }
+}
+
+/// Per-element tolerant `launcher.json` parse (open-recorder-rs-53i).
+/// The previous whole-document `serde_json::from_str::<LauncherStore>`
+/// let ONE malformed `Hotkeys[]` entry — or a wrong-typed
+/// `StartLauncherMinimized` — reset the ENTIRE store via
+/// `unwrap_or_default()`, wiping every binding. The C# original reads
+/// each `Hotkey{n}*` registry value independently, so one bad value
+/// never affects its siblings; mirror that blast radius here:
+///   * top level must be a JSON object, else pure defaults (same as the
+///     old corrupt-file fallback);
+///   * `Hotkeys` must be an array — each ELEMENT is probe-parsed as a
+///     `HotkeyEntry` and malformed elements are dropped individually;
+///   * `StartLauncherMinimized` survives a damaged `Hotkeys` array and
+///     vice versa;
+///   * unknown keys are ignored, exactly as serde did.
+fn parse_store_lenient(text: &str) -> LauncherStore {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text)
+    else {
+        return LauncherStore::default();
+    };
+    let mut store = LauncherStore::default();
+    for (key, value) in map {
+        match key.as_str() {
+            "Hotkeys" => {
+                if let Some(arr) = value.as_array() {
+                    store.entries = arr
+                        .iter()
+                        .filter_map(|v| serde_json::from_value::<HotkeyEntry>(v.clone()).ok())
+                        .collect();
+                }
+                // Non-array `Hotkeys` -> field default (empty list),
+                // same as serde's per-field `#[serde(default)]`.
+            }
+            "StartLauncherMinimized" => {
+                if let Some(b) = value.as_bool() {
+                    store.start_minimized = b;
+                }
+            }
+            _ => {}
+        }
+    }
+    store
 }
 
 /// `MainForm_Load`/`MainForm_Shown`: `Settings.StartMinimized &&
@@ -472,6 +525,54 @@ mod tests {
         assert_eq!(e.vk, 0);
         assert_eq!(e.path, "x.mcr");
         assert!(e.enabled); // field default
+    }
+
+    /// open-recorder-rs-53i: one malformed `Hotkeys[]` element must not
+    /// wipe the whole store — valid entries and
+    /// `StartLauncherMinimized` survive (previously the whole-document
+    /// parse fell back to `unwrap_or_default()`).
+    #[test]
+    fn lenient_parse_keeps_valid_entries_and_minimized() {
+        let dir = std::env::temp_dir().join(format!("launcher-53i-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("launcher.json");
+        fs::write(
+            &path,
+            r#"{
+                "Hotkeys": [
+                    {"Key": 88, "Modifier": 2, "Path": "a.mcr", "Enabled": true},
+                    {"Key": "not-a-number", "Path": "bad.mcr"},
+                    42,
+                    {"Key": 89, "Path": "b.mcr"}
+                ],
+                "StartLauncherMinimized": false
+            }"#,
+        )
+        .unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert_eq!(store.entries.len(), 2);
+        assert_eq!(store.entries[0].vk, 88);
+        assert_eq!(store.entries[0].modifier, 2);
+        assert_eq!(store.entries[1].vk, 89);
+        assert!(store.entries[1].enabled); // serde field default
+        assert!(!store.start_minimized);
+
+        // Damage confined to `Hotkeys` must not reset
+        // `StartLauncherMinimized`, and vice versa.
+        fs::write(&path, r#"{"Hotkeys": "oops", "StartLauncherMinimized": true}"#).unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert!(store.entries.is_empty());
+        assert!(store.start_minimized);
+        fs::write(&path, r#"{"Hotkeys": [], "StartLauncherMinimized": "yes"}"#).unwrap();
+        let store = LauncherStore::load_from(&path);
+        assert!(store.entries.is_empty());
+        assert!(store.start_minimized); // field default is true
+
+        // Non-object top level still yields pure defaults.
+        fs::write(&path, r#"["Hotkeys"]"#).unwrap();
+        assert_eq!(LauncherStore::load_from(&path), LauncherStore::default());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

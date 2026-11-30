@@ -492,6 +492,19 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
     let license = ui::licensing::LicenseState::load();
     state.is_licensed = license.is_licensed();
     state.license_title_suffix = license.title_suffix();
+    // C# `Program.Main` shows `TrialForm` for every unlicensed launch
+    // and its ctor calls `GetTrialDaysLeft(40)` unconditionally —
+    // THAT call is what creates the trial marker, i.e. the 40-day
+    // clock starts at first launch, not at first Register-dialog open
+    // (w8-update-license F4 / Z19). The port keeps the H22 no-gate
+    // decision, but the marker must still be created here or a user
+    // who never opens Help->Register would never start the clock.
+    // IO failure panics like the C# `CreateDirectory`/`CreateText`
+    // throw -> `Program.Main` catch -> ExceptionForm (the panic hook +
+    // catch_unwind net in `main` already routes it there).
+    if !license.is_licensed() {
+        let _ = eng::trial_days_left(ui::dialogs_misc::TRIAL_LENGTH_DAYS);
+    }
     if let Some(file) = &launch.file {
         match state.open_file_startup(file) {
             // C# `LoadFile` returns silently on a missing file.
@@ -647,6 +660,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
 
     let refresh = Rc::new(Cell::new(true));
     let rows_sync = Rc::new(RefCell::new(RowsSync::default()));
+    // Set by every mutation-capable action so `refresh_window` knows the
+    // O(n) row rebuild is required (see `refresh_window` / zau).
+    let rows_stale = Rc::new(Cell::new(true));
 
     // Dialog context shared by every shell closure — see
     // `dialog_shell.rs` for the full `MenuOutcome` dispatch.
@@ -656,6 +672,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         Rc::clone(&refresh),
         &window,
         launch.autoclose,
+        Rc::clone(&rows_stale),
     );
     ctx.pending_autoplay.set(autoplay_launched);
 
@@ -1391,12 +1408,14 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let state = Rc::clone(&state);
         let recorder = recorder.clone();
         let refresh = Rc::clone(&refresh);
+        let rows_stale = Rc::clone(&rows_stale);
         let weak = window.as_weak();
         window.on_command_delete_request(move || {
             guard_ui_action(|| {
                 let Some(_win) = weak.upgrade() else { return };
                 state.borrow_mut().delete_selected(false);
                 dialog_shell::sync_recorder_collection(&state, &recorder);
+                rows_stale.set(true);
                 refresh.set(true);
             });
         });
@@ -1407,12 +1426,14 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let state = Rc::clone(&state);
         let recorder = recorder.clone();
         let refresh = Rc::clone(&refresh);
+        let rows_stale = Rc::clone(&rows_stale);
         let weak = window.as_weak();
         window.on_command_drag_drop(move |row, after| {
             guard_ui_action(|| {
                 let Some(_win) = weak.upgrade() else { return };
                 state.borrow_mut().reorder_drag(row, after);
                 dialog_shell::sync_recorder_collection(&state, &recorder);
+                rows_stale.set(true);
                 refresh.set(true);
             });
         });
@@ -1427,26 +1448,36 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let state = Rc::clone(&state);
         let weak = window.as_weak();
         let ctx = ctx.clone();
-        let timer = slint::Timer::default();
         // C# `MainForm_Shown`: the modal `WelcomeForm.ShowDialog` returns
         // BEFORE `shedulerToolStripMenuItem_Click` runs — a repeated
         // timer waits for the (modeless) Welcome dialog to close, then
-        // fires exactly once.
-        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        timer.start(slint::TimerMode::Repeated, SHELL_TICK * 4, move || {
-            guard_ui_action(|| {
-                if fired.load(std::sync::atomic::Ordering::SeqCst)
-                    || dialog_shell::welcome_dialog_open()
-                {
-                    return;
-                }
-                fired.store(true, std::sync::atomic::Ordering::SeqCst);
-                let Some(_win) = weak.upgrade() else { return };
-                let outcome = state.borrow_mut().menu_action("tools.schedule");
-                dialog_shell::handle_menu_outcome(&ctx, outcome, "tools.schedule");
+        // fires exactly once and DISARMS itself — the C# click handler
+        // is a one-shot, not a perpetual poll.
+        let slot = Rc::new(std::cell::RefCell::new(None::<slint::Timer>));
+        {
+            let slot_cb = Rc::clone(&slot);
+            let timer = slint::Timer::default();
+            timer.start(slint::TimerMode::Repeated, SHELL_TICK * 4, move || {
+                guard_ui_action(|| {
+                    if dialog_shell::welcome_dialog_open() {
+                        return;
+                    }
+                    // Disarm before running the action so a re-entrant
+                    // tick can't double-fire. `stop()` (not `take()`)
+                    // keeps the `Timer` handle alive — dropping a timer
+                    // from inside its own callback is not guaranteed
+                    // safe by i-slint.
+                    if let Some(t) = slot_cb.borrow().as_ref() {
+                        t.stop();
+                    }
+                    let Some(_win) = weak.upgrade() else { return };
+                    let outcome = state.borrow_mut().menu_action("tools.schedule");
+                    dialog_shell::handle_menu_outcome(&ctx, outcome, "tools.schedule");
+                });
             });
-        });
-        timer
+            *slot.borrow_mut() = Some(timer);
+        }
+        slot
     });
 
     // Shell tick: drain second-instance requests + playback UiRequests,
@@ -1457,6 +1488,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
         let recorder = recorder.clone();
         let refresh = Rc::clone(&refresh);
         let rows_sync = Rc::clone(&rows_sync);
+        let rows_stale = Rc::clone(&rows_stale);
         let weak = window.as_weak();
         let ctx = ctx.clone();
         let autoclose = launch.autoclose;
@@ -1714,6 +1746,9 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                             }
                         }
                     }
+                    // External reload swapped the collection — flag the
+                    // rebuild even though the `Arc` fingerprint catches it.
+                    rows_stale.set(true);
                     refresh.set(true);
                 }
 
@@ -1793,6 +1828,10 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                             }
                         });
                         finish_in_progress.set(false);
+                        // Playback resolves command fields in place on
+                        // the shared `Arc`s — the row fingerprint can't
+                        // see those writes (zau fast path).
+                        rows_stale.set(true);
                         refresh.set(true);
                     }
                 }
@@ -1811,6 +1850,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                         info.mode,
                         info.recorded_count,
                     );
+                    rows_stale.set(true);
                     refresh.set(true);
                 }
 
@@ -2050,7 +2090,7 @@ fn run_ui(launch: app::cli::UiLaunch, pending: Arc<Mutex<Vec<eng::ShowMeRequest>
                 }
 
                 if refresh.replace(false) {
-                    refresh_window(&win, &state.borrow(), &rows_sync);
+                    refresh_window(&win, &state.borrow(), &rows_sync, &rows_stale);
                 }
                 // WinForms `EnsureVisible`: navigation / Find / post-playback /
                 // bulk-insert queue a row index on the state; scroll it into
@@ -2110,12 +2150,36 @@ struct RowsSync {
     /// `RecentFiles.LoadMenu` dropdown items, so an open recent submenu
     /// must drop its highlight (the items it pointed at are gone).
     recent: Vec<String>,
+    /// `Arc` identities of the commands the published rows were built
+    /// from — the cheap structural fingerprint for the selection-only
+    /// fast path (W8-perf `open-recorder-rs-zau`). Keeping the clones
+    /// alive makes `Arc::ptr_eq` ABA-safe: a removed command's
+    /// allocation can't be recycled by a new command while we hold it.
+    /// In-place field mutations keep the same `Arc`, so this alone
+    /// can't see dialog/bulk/playback edits — those are covered by
+    /// [`RowsSync::dialog_was_pending`] + the `rows_stale` flag.
+    command_idents: Vec<openrecorder_engine::command::SharedCommand>,
+    /// `pending_dialog` was observed open on the previous refresh —
+    /// its close may have applied an in-place edit (batch-1/4 dialogs
+    /// mutate the `SharedCommand` through the trait object, so the
+    /// fingerprint can't see it).
+    dialog_was_pending: bool,
 }
 
 /// Push [`AppState::menu_state`] + the command rows into the Slint shell.
 /// Palette rail rows are plain Rust data until the ui-shell bead maps them
 /// onto the generated `PaletteEntry` types — left at defaults here.
-fn refresh_window(window: &ui::MainWindow, state: &AppState, rows_sync: &RefCell<RowsSync>) {
+/// `rows_stale` is set by every mutation-capable shell action (menu /
+/// insert / activate / delete / drag / transport finishes / dialog-shell
+/// bulk edits). Selection-only refreshes (click / arrows / type-ahead)
+/// leave it clear, which lets [`refresh_window`] skip the O(n)
+/// `describe()` row rebuild — the W8-perf `open-recorder-rs-zau` fix.
+fn refresh_window(
+    window: &ui::MainWindow,
+    state: &AppState,
+    rows_sync: &RefCell<RowsSync>,
+    rows_stale: &Cell<bool>,
+) {
     let ms = state.menu_state();
     window.set_undo_enabled(ms.undo_enabled);
     window.set_redo_enabled(ms.redo_enabled);
@@ -2133,18 +2197,16 @@ fn refresh_window(window: &ui::MainWindow, state: &AppState, rows_sync: &RefCell
     window.set_menu_hk_record(ms.hk_record.as_str().into());
     window.set_menu_hk_play(ms.hk_play.as_str().into());
     window.set_menu_hk_step(ms.hk_step.as_str().into());
-    window.set_recent_files(slint::ModelRc::new(slint::VecModel::from(
-        ms.recent_files
-            .iter()
-            .map(|s| s.as_str().into())
-            .collect::<Vec<slint::SharedString>>(),
-    )));
-    window.set_recent_popup_width(ui::strips::recent_popup_width(&ms.recent_files));
-    let mut rows = ui::command_list::rows_from_collection(state.collection());
-    ui::command_list::apply_selection(&mut rows, state.selection());
     let mut sync = rows_sync.borrow_mut();
     if sync.recent != ms.recent_files {
         sync.recent = ms.recent_files.clone();
+        window.set_recent_files(slint::ModelRc::new(slint::VecModel::from(
+            ms.recent_files
+                .iter()
+                .map(|s| s.as_str().into())
+                .collect::<Vec<slint::SharedString>>(),
+        )));
+        window.set_recent_popup_width(ui::strips::recent_popup_width(&ms.recent_files));
         // C# `RecentFiles.LoadMenu` removes + re-inserts the RECENTFILE
         // `ToolStripMenuItem`s — when the recent submenu is open its
         // highlight dies with the old items. Mirror by clearing the
@@ -2174,23 +2236,114 @@ fn refresh_window(window: &ui::MainWindow, state: &AppState, rows_sync: &RefCell
             }
         }
     }
-    match &sync.model {
-        Some(model) if model.row_count() == rows.len() => {
-            for (i, row) in rows.iter().enumerate() {
-                if sync.rows.get(i) != Some(row) {
-                    model.set_row_data(i, row.clone());
+
+    // ---- row-model decision (zau) -------------------------------------
+    // Rebuild the O(n) `describe()` rows ONLY when the collection's
+    // command identities changed (add/remove/replace/reorder), an
+    // edit/insert dialog closed since the last refresh (its OK path
+    // mutates the `SharedCommand` in place — same `Arc`, new text), or
+    // a mutation path flagged `rows_stale` (bulk delay/coord edits,
+    // playback-time field writes). Everything else — selection clicks,
+    // arrow/Page nav, Space, type-ahead, focus moves — reuses the
+    // published rows and patches just the `selected` flags.
+    let cmds = state.collection().commands();
+    let pending_now = state.pending_dialog_id().is_some();
+    let rebuild = rows_rebuild_needed(
+        sync.model.is_some(),
+        &sync.command_idents,
+        cmds,
+        sync.dialog_was_pending,
+        pending_now,
+        rows_stale.replace(false),
+    );
+    sync.dialog_was_pending = pending_now;
+    if rebuild {
+        let mut rows = ui::command_list::rows_from_collection(state.collection());
+        ui::command_list::apply_selection(&mut rows, state.selection());
+        match &sync.model {
+            Some(model) if model.row_count() == rows.len() => {
+                for (i, row) in rows.iter().enumerate() {
+                    if sync.rows.get(i) != Some(row) {
+                        model.set_row_data(i, row.clone());
+                    }
                 }
             }
+            _ => {
+                let model = slint::ModelRc::new(slint::VecModel::from(rows.clone()));
+                window.set_command_rows(model.clone());
+                sync.model = Some(model);
+            }
         }
-        _ => {
-            let model = slint::ModelRc::new(slint::VecModel::from(rows.clone()));
-            window.set_command_rows(model.clone());
-            sync.model = Some(model);
-        }
+        sync.rows = rows;
+        sync.command_idents = cmds.to_vec();
+    } else {
+        // Selection-only fast path: flip `selected` on the rows that
+        // actually changed — O(n) bool scan + O(changed) `set_row_data`,
+        // no `describe()`/String allocs. `sync.rows` stays the source
+        // of truth for what the model displays.
+        let model = sync.model.clone();
+        patch_row_selection(&mut sync.rows, state.selection(), |i, row| {
+            if let Some(model) = &model {
+                model.set_row_data(i, row.clone());
+            }
+        });
     }
-    sync.rows = rows;
     window.set_command_current_index(state.current_index().map(|i| i as i32).unwrap_or(-1));
     window.set_command_has_selection(!state.selection().is_empty());
+}
+
+/// The `refresh_window` row-rebuild decision (zau): `true` means the
+/// O(n) `rows_from_collection` pass must run; `false` means the
+/// published rows are still accurate and only `selected` flags need
+/// patching. See the decision comment inside [`refresh_window`].
+fn rows_rebuild_needed(
+    model_present: bool,
+    command_idents: &[openrecorder_engine::command::SharedCommand],
+    cmds: &[openrecorder_engine::command::SharedCommand],
+    dialog_was_pending: bool,
+    pending_now: bool,
+    rows_stale: bool,
+) -> bool {
+    if !model_present || rows_stale {
+        return true;
+    }
+    // An edit/insert dialog observed open last refresh may have applied
+    // an in-place command mutation on close (same `Arc`, new `describe`).
+    if dialog_was_pending && !pending_now {
+        return true;
+    }
+    // Structural fingerprint: length or any `Arc` identity differs.
+    command_idents.len() != cmds.len()
+        || !command_idents
+            .iter()
+            .zip(cmds.iter())
+            .all(|(a, b)| Arc::ptr_eq(a, b))
+}
+
+/// Selection-only row patch for the [`refresh_window`] fast path:
+/// rewrite each row's `selected` flag from `selection` (sorted merge,
+/// O(n + s)) and report every changed row to `publish` so the caller
+/// can push it through `Model::set_row_data` — no `describe()` pass.
+fn patch_row_selection(
+    rows: &mut [ui::CommandRow],
+    selection: &[usize],
+    mut publish: impl FnMut(usize, &ui::CommandRow),
+) {
+    let mut sel = selection.to_vec();
+    sel.sort_unstable();
+    sel.dedup();
+    sel.retain(|&i| i < rows.len());
+    let mut si = 0usize;
+    for (i, row) in rows.iter_mut().enumerate() {
+        while si < sel.len() && sel[si] < i {
+            si += 1;
+        }
+        let want = si < sel.len() && sel[si] == i;
+        if row.selected != want {
+            row.selected = want;
+            publish(i, row);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2346,5 +2499,159 @@ fn csharp_window_origin(stored: i32, bounds: i32, working: i32, default_size: i3
         raw
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openrecorder_engine::command::SharedCommand;
+    use openrecorder_engine::commands::input::DelayCommand;
+
+    fn delay(ms: i32) -> SharedCommand {
+        Arc::new(Mutex::new(DelayCommand {
+            pause_in_milliseconds: ms,
+            randomize: false,
+            randomize_milliseconds: 0,
+        }))
+    }
+
+    fn row(selected: bool) -> ui::CommandRow {
+        ui::CommandRow {
+            name: "x".into(),
+            col2: "".into(),
+            col3: "".into(),
+            col4: "".into(),
+            icon: slint::Image::default(),
+            color: slint::Color::default(),
+            detail_color: slint::Color::default(),
+            indent: 0,
+            selected,
+        }
+    }
+
+    // ---- zau: refresh_window rebuild decision ---------------------------
+
+    #[test]
+    fn rebuild_first_build_has_no_model() {
+        let cmds = vec![delay(1)];
+        assert!(rows_rebuild_needed(false, &[], &cmds, false, false, false));
+    }
+
+    #[test]
+    fn rebuild_skipped_when_idents_match() {
+        let a = delay(1);
+        let b = delay(2);
+        let cmds = vec![a.clone(), b.clone()];
+        let idents = vec![a, b];
+        assert!(!rows_rebuild_needed(
+            true, &idents, &cmds, false, false, false
+        ));
+    }
+
+    #[test]
+    fn rebuild_on_insert_middle_same_len() {
+        // Same length, one Arc swapped -> structural change detected.
+        let a = delay(1);
+        let b = delay(2);
+        let c = delay(3);
+        let idents = vec![a.clone(), b.clone(), c.clone()];
+        let cmds = vec![a.clone(), c.clone(), b.clone()]; // reorder
+        assert!(rows_rebuild_needed(
+            true, &idents, &cmds, false, false, false
+        ));
+        let cmds2 = vec![a.clone(), delay(9), c.clone()]; // replace
+        assert!(rows_rebuild_needed(
+            true, &idents, &cmds2, false, false, false
+        ));
+    }
+
+    #[test]
+    fn rebuild_on_length_change() {
+        let a = delay(1);
+        let idents = vec![a.clone()];
+        assert!(rows_rebuild_needed(
+            true, &idents, &[], false, false, false
+        ));
+    }
+
+    #[test]
+    fn rebuild_on_dialog_close_edge() {
+        let a = delay(1);
+        let cmds = vec![a.clone()];
+        let idents = vec![a];
+        // Dialog was pending last refresh, closed since -> rebuild even
+        // though Arcs are unchanged (in-place describe() mutation).
+        assert!(rows_rebuild_needed(
+            true, &idents, &cmds, true, false, false
+        ));
+        // Dialog still open -> no rebuild.
+        assert!(!rows_rebuild_needed(
+            true, &idents, &cmds, true, true, false
+        ));
+        // Dialog was not pending -> no rebuild.
+        assert!(!rows_rebuild_needed(
+            true, &idents, &cmds, false, false, false
+        ));
+    }
+
+    #[test]
+    fn rebuild_on_rows_stale_flag() {
+        let a = delay(1);
+        let cmds = vec![a.clone()];
+        let idents = vec![a];
+        assert!(rows_rebuild_needed(
+            true, &idents, &cmds, false, false, true
+        ));
+    }
+
+    // ---- zau: selection-only patch --------------------------------------
+
+    #[test]
+    fn patch_selection_flips_only_changed_rows() {
+        let mut rows = vec![row(false), row(true), row(false), row(false)];
+        let mut published: Vec<usize> = Vec::new();
+        patch_row_selection(&mut rows, &[1, 3], |i, _| published.push(i));
+        // row1 stays selected (already true) -> no publish; row3 flips.
+        assert_eq!(published, vec![3]);
+        assert_eq!(
+            rows.iter().map(|r| r.selected).collect::<Vec<_>>(),
+            vec![false, true, false, true]
+        );
+    }
+
+    #[test]
+    fn patch_selection_clears_previous_selection() {
+        let mut rows = vec![row(true), row(true), row(false)];
+        let mut published: Vec<usize> = Vec::new();
+        patch_row_selection(&mut rows, &[2], |i, _| published.push(i));
+        assert_eq!(published, vec![0, 1, 2]);
+        assert_eq!(
+            rows.iter().map(|r| r.selected).collect::<Vec<_>>(),
+            vec![false, false, true]
+        );
+    }
+
+    #[test]
+    fn patch_selection_empty_clears_all() {
+        let mut rows = vec![row(true), row(true)];
+        let mut published: Vec<usize> = Vec::new();
+        patch_row_selection(&mut rows, &[], |i, _| published.push(i));
+        assert_eq!(published, vec![0, 1]);
+        assert!(rows.iter().all(|r| !r.selected));
+    }
+
+    #[test]
+    fn patch_selection_dedups_and_clamps() {
+        // Duplicate/out-of-range selection indices must not panic and
+        // must behave like the sorted-merge the C# RefreshGrid implies.
+        let mut rows = vec![row(false), row(false), row(false)];
+        let mut published: Vec<usize> = Vec::new();
+        patch_row_selection(&mut rows, &[2, 2, 99, 0], |i, _| published.push(i));
+        assert_eq!(published, vec![0, 2]);
+        assert_eq!(
+            rows.iter().map(|r| r.selected).collect::<Vec<_>>(),
+            vec![true, false, true]
+        );
     }
 }

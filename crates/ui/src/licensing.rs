@@ -157,7 +157,13 @@ impl LicenseState {
     /// verifies, and on `OK` persists `Email`/`Code` (the C# then shows
     /// the thank-you MessageBox and exits — the caller performs those
     /// UI steps via [`RegisterFeedback`]).
-    pub fn register(&self, username: &str, serial: &str) -> LicenseVerify {
+    ///
+    /// Returns `Err` when the credential write fails — the C#
+    /// `regKey.SetValue`/`File.WriteAllText` throw propagates out of the
+    /// click handler as an unhandled exception, so the caller surfaces
+    /// it instead of reporting `Ok` for a registration that was never
+    /// persisted.
+    pub fn register(&self, username: &str, serial: &str) -> std::io::Result<LicenseVerify> {
         let username = username.trim();
         let serial = serial.trim();
         // C# `VerifySerialNumber(user, serial)` rejects empty credentials
@@ -168,14 +174,11 @@ impl LicenseState {
                     email: username.to_string(),
                     code: serial.to_string(),
                 };
-                // C# `regKey.SetValue` — best-effort like the rest of the
-                // store; a failed write still reports OK (the C# would
-                // have thrown only when the key itself was missing).
-                let _ = settings_store::save_license(&record);
-                LicenseVerify::Ok
+                settings_store::save_license(&record)?;
+                Ok(LicenseVerify::Ok)
             }
-            eng::VerifyResult::Expired => LicenseVerify::Expired,
-            eng::VerifyResult::Wrong => LicenseVerify::Invalid,
+            eng::VerifyResult::Expired => Ok(LicenseVerify::Expired),
+            eng::VerifyResult::Wrong => Ok(LicenseVerify::Invalid),
         }
     }
 
@@ -365,7 +368,10 @@ pub fn apply_update_prompt(choice: UpdatePromptChoice, settings: &mut Settings) 
 /// value**, but `Register`'s own side effects still run: `OK` persists +
 /// thank-you box + `Application.Exit`, `Wrong` shows the invalid box.
 /// The shell applies [`trial_register_feedback`] for those.
-pub fn update_fail_serial_attempt(username: &str, serial: &str) -> LicenseVerify {
+pub fn update_fail_serial_attempt(
+    username: &str,
+    serial: &str,
+) -> std::io::Result<LicenseVerify> {
     // `Register` only uses its arguments; stored creds are irrelevant.
     LicenseState::default().register(username, serial)
 }
@@ -415,17 +421,20 @@ mod tests {
     fn register_rejects_bad_serials_without_persisting() {
         let lic = LicenseState::new("", "");
         // Wrong -> Invalid (the "This serial number is invalid" path).
-        assert_eq!(lic.register("jane", "bogus"), LicenseVerify::Invalid);
+        assert_eq!(
+            lic.register("jane", "bogus").unwrap(),
+            LicenseVerify::Invalid
+        );
         // Bypass serial -> Expired, NOT persisted either.
         assert_eq!(
-            lic.register("jane", "AAAA-BBBB-CCCC-DDDD"),
+            lic.register("jane", "AAAA-BBBB-CCCC-DDDD").unwrap(),
             LicenseVerify::Expired
         );
         // Empty (post-trim) username -> Invalid: C# VerifySerialNumber
         // rejects empty credentials before the bypass regex can match
         // the serial alone.
         assert_eq!(
-            lic.register("  ", "AAAA-BBBB-CCCC-DDDD"),
+            lic.register("  ", "AAAA-BBBB-CCCC-DDDD").unwrap(),
             LicenseVerify::Invalid
         );
         // Nothing was written — the in-memory state stays empty.

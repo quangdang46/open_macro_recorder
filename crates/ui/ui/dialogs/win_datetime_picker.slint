@@ -377,7 +377,7 @@ export component WinDateTimePicker inherits Rectangle {
                 font-size: 11px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
-                overflow: elide;
+                overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
             }
         }
 

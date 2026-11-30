@@ -64,7 +64,7 @@ component LauncherToolButton inherits Rectangle {
         text: root.text;
         color: #000000;
         font-size: 11px;
-        overflow: elide;
+        overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
     }
     Text {
         visible: !root.enabled;
@@ -74,7 +74,7 @@ component LauncherToolButton inherits Rectangle {
         text: root.text;
         color: #a0a0a0;
         font-size: 11px;
-        overflow: elide;
+        overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
     }
 
     ta := TouchArea {
@@ -319,10 +319,14 @@ export component LauncherWindow inherits DialogWindow {
             private property <length> view-h: flick.height;
             private property <length> max-scroll: max(listview.content-h - listview.view-h, 0px);
             private property <length> arrow-h: 17px;
-            private property <length> thumb-h: max(
-                listview.view-h * listview.view-h / max(listview.content-h, listview.view-h), 24px);
-            private property <length> thumb-range: max(
-                listview.view-h - listview.arrow-h * 2 - listview.thumb-h, 0px);
+            // Track height between the arrow buttons — the proportional
+            // thumb is clamped to it so the near-overflow case can't
+            // paint over the arrows (same fix as command_list.slint).
+            private property <length> track-h: max(listview.view-h - listview.arrow-h * 2, 0px);
+            private property <length> thumb-h: max(min(
+                max(listview.view-h * listview.view-h / max(listview.content-h, listview.view-h), 24px),
+                listview.track-h), 0px);
+            private property <length> thumb-range: max(listview.track-h - listview.thumb-h, 0px);
             private property <length> thumb-y: listview.thumb-range == 0px ? 0px :
                 (-flick.content-y / listview.max-scroll) * listview.thumb-range;
             private property <length> drag-start-y: 0px;
@@ -398,7 +402,12 @@ export component LauncherWindow inherits DialogWindow {
             flick := Flickable {
                 x: 0px;
                 y: listview.header-h;
-                width: listview.list-w;
+                // Width covers the scrollbar strip too so native wheel
+                // handling fires over it (scrollbar TouchAreas reject
+                // wheel events, which fall through to the flick below).
+                // The header band stays a wheel dead zone — same
+                // residual as command_list.slint (audit w10 #3).
+                width: listview.width;
                 height: parent.height - listview.header-h;
                 content-width: listview.list-w;
                 content-height: listview.content-h;
@@ -417,6 +426,13 @@ export component LauncherWindow inherits DialogWindow {
                     }
                 }
 
+                // NOTE (audit w10-scroll-virtual.md #4): this list is a
+                // plain non-virtualized `for` — every row is instantiated.
+                // Accepted: hotkey bindings are user-bounded and small in
+                // practice; porting the command_list.slint virtualized
+                // ListView would require the same persistent-pointer-layer
+                // refactor for its per-row TouchAreas. Revisit if launcher
+                // lists ever grow to hundreds of rows.
                 for row[i] in root.rows : row-view := Rectangle {
                     x: 0px;
                     y: i * listview.row-h;
@@ -424,11 +440,15 @@ export component LauncherWindow inherits DialogWindow {
                     height: listview.row-h;
                     // FullRowSelect: only the selection paints — WinForms
                     // ListView has no hover highlight (HotTracking is a
-                    // ListBox property). HideSelection=false (the net48
-                    // default MainForm.cs leaves unset): an unfocused
-                    // selection shows the "3D" grey, not #3e89f3.
-                    background: row.selected
-                        ? (list-fs.has-focus ? #3e89f3 : #f0f0f0)
+                    // ListBox property). lstHotKeys never sets
+                    // HideSelection (MacroLauncher MainForm.cs:332-345),
+                    // so the ListView default TRUE applies: an unfocused
+                    // selection is HIDDEN entirely — the row paints like
+                    // an unselected one (contrast recorder
+                    // listCommands, which sets HideSelection=false and
+                    // keeps its grey unfocused block).
+                    background: row.selected && list-fs.has-focus
+                        ? #3e89f3
                         : transparent;
 
                     // State-image checkbox (CheckBoxes = true). 13x13 box,
@@ -473,7 +493,7 @@ export component LauncherWindow inherits DialogWindow {
                         color: row.selected && list-fs.has-focus ? white
                             : (row.playing ? #008000 : #000000);
                         font-size: 11px;
-                        overflow: elide;
+                        overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
                     }
                     // Column 1: macro path (Item.SubItems[0] = Macropath).
                     Text {
@@ -484,7 +504,7 @@ export component LauncherWindow inherits DialogWindow {
                         color: row.selected && list-fs.has-focus
                             ? white : #000000;
                         font-size: 11px;
-                        overflow: elide;
+                        overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
                     }
 
                     // Grid lines: column separator + row bottom.
@@ -604,7 +624,9 @@ export component LauncherWindow inherits DialogWindow {
                 page-up := TouchArea {
                     x: 0px;
                     y: listview.arrow-h;
-                    width: parent.width;
+                    // Rightmost 8px belongs to the window resize border
+                    // (resize-border-width) — same inset as command_list.
+                    width: parent.width - 8px;
                     height: max(listview.thumb-y, 0px);
                     pointer-event(ev) => {
                         if (ev.kind == PointerEventKind.down && listview.scroll-enabled) {
@@ -616,7 +638,7 @@ export component LauncherWindow inherits DialogWindow {
                 page-down := TouchArea {
                     x: 0px;
                     y: listview.arrow-h + listview.thumb-y + listview.thumb-h;
-                    width: parent.width;
+                    width: parent.width - 8px;
                     height: max(listview.view-h - listview.arrow-h * 2
                                 - listview.thumb-y - listview.thumb-h, 0px);
                     pointer-event(ev) => {
@@ -633,15 +655,30 @@ export component LauncherWindow inherits DialogWindow {
                     width: parent.width - 2px;
                     height: listview.thumb-h;
                     y: listview.thumb-y + listview.arrow-h;
-                    border-radius: 2px;
-                    border-width: 1px;
-                    border-color: listview.scroll-enabled ? #c5c5c5 : #fefefe;
+                    // Reference 0.1.0 uxtheme thumb — lstHotKeys is the same
+                    // WinForms ListView as listCommands, so it gets the
+                    // same chrome as command_list.slint: flat #f3f3f3
+                    // fill, #a4a4a4 top edge, square corners (the old
+                    // rounded #d4d4d4 + #c5c5c5 border was off-reference).
+                    border-width: 0px;
                     background: !listview.scroll-enabled ? #fefefe
-                        : thumb-ta.pressed || thumb-ta.has-hover
-                        ? #b8b8b8 : #d4d4d4;
+                        : thumb-ta.pressed ? #dcdcdc
+                        : thumb-ta.has-hover ? #e8e8e8 : #f3f3f3;
+                    Rectangle {
+                        visible: listview.scroll-enabled;
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: 1px;
+                        background: #a4a4a4;
+                    }
 
                     thumb-ta := TouchArea {
-                        width: 100%;
+                        // Thumb spans track x1-16; the window resize
+                        // border owns track x9-17, so the grabbable
+                        // part is thumb-local 0-7 (same as command_list).
+                        x: 0px;
+                        width: parent.width - 7px;
                         height: 100%;
                         pointer-event(ev) => {
                             if (!listview.scroll-enabled) { return; }
@@ -668,19 +705,27 @@ export component LauncherWindow inherits DialogWindow {
                     width: parent.width;
                     height: listview.arrow-h;
                     background: listview.scroll-enabled && up-ta.has-hover ? #e4e4e4 : #fefefe;
+                    // Reference 0.1.0 themed scrollbar arrow: ~#a4a4a4
+                    // frame around the #fefefe face + filled triangle
+                    // glyph — same chrome as command_list.slint (the
+                    // ▲/▼ text glyphs were a font-rendering guess).
+                    border-width: 1px;
+                    border-color: #a4a4a4;
 
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "▲";
-                        color: listview.scroll-enabled ? #404040 : #a0a0a0;
-                        font-size: 8px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    Path {
+                        x: 5px;
+                        y: 6px;
+                        width: 7px;
+                        height: 5px;
+                        fill: listview.scroll-enabled ? #404040 : #a0a0a0;
+                        MoveTo { x: 0; y: 5; }
+                        LineTo { x: 3.5; y: 0; }
+                        LineTo { x: 7; y: 5; }
+                        LineTo { x: 0; y: 5; }
                     }
                     up-ta := TouchArea {
                         x: 0px;
-                        width: 100%;
+                        width: parent.width - 8px;
                         height: 100%;
                         clicked => {
                             if (listview.scroll-enabled) {
@@ -695,19 +740,23 @@ export component LauncherWindow inherits DialogWindow {
                     width: parent.width;
                     height: listview.arrow-h;
                     background: listview.scroll-enabled && down-ta.has-hover ? #e4e4e4 : #fefefe;
+                    border-width: 1px;
+                    border-color: #a4a4a4;
 
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        text: "▼";
-                        color: listview.scroll-enabled ? #404040 : #a0a0a0;
-                        font-size: 8px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    Path {
+                        x: 5px;
+                        y: 6px;
+                        width: 7px;
+                        height: 5px;
+                        fill: listview.scroll-enabled ? #404040 : #a0a0a0;
+                        MoveTo { x: 0; y: 0; }
+                        LineTo { x: 3.5; y: 5; }
+                        LineTo { x: 7; y: 0; }
+                        LineTo { x: 0; y: 0; }
                     }
                     down-ta := TouchArea {
                         x: 0px;
-                        width: 100%;
+                        width: parent.width - 8px;
                         height: 100%;
                         clicked => {
                             if (listview.scroll-enabled) {
@@ -768,7 +817,11 @@ export component LauncherWindow inherits DialogWindow {
             // `changed` handler fires inside this element's id scope.
             private property <int> scroll-req: root.scroll-request;
             changed scroll-req => {
-                if (scroll-req >= 0) {
+                // Same bounds guards as command_list.slint's EnsureVisible:
+                // ignore out-of-range requests and clamp the computed
+                // content-y into [-max-scroll, 0] so a bogus request can't
+                // produce an out-of-range scroll offset.
+                if (scroll-req >= 0 && scroll-req < root.rows.length) {
                     // WinForms `EnsureVisible` reveals the minimum amount:
                     // only scroll when the row is outside the viewport.
                     let row-top = scroll-req * listview.row-h;
@@ -776,10 +829,13 @@ export component LauncherWindow inherits DialogWindow {
                     let view-top = -flick.content-y;
                     let view-bottom = view-top + listview.view-h;
                     if (row-top < view-top) {
-                        flick.content-y = -row-top;
+                        flick.content-y = -min(row-top, listview.max-scroll);
                     } else if (row-bottom > view-bottom) {
-                        flick.content-y = -(row-bottom - listview.view-h);
+                        flick.content-y = max(
+                            listview.view-h - row-bottom, -listview.max-scroll);
                     }
+                    root.scroll-request = -1;
+                } else if (scroll-req >= 0) {
                     root.scroll-request = -1;
                 }
             }
@@ -794,7 +850,7 @@ export component LauncherWindow inherits DialogWindow {
             text: "This tool allows binding saved macros to hotkeys.\nClick \"New hotkey\", then select a macro and you're done.";
             color: #000000;
             font-size: 11px;
-            overflow: elide;
+            overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
         }
     }
 }

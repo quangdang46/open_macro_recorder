@@ -64,7 +64,7 @@ export component DialogCaption inherits Rectangle {
             width: parent.width - 90px;
             height: 100%;
             vertical-alignment: center;
-            overflow: elide;
+            overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
         }
     }
 

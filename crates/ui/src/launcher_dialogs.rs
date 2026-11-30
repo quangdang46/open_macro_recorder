@@ -430,12 +430,17 @@ fn apply_auto_start_platform(enabled: bool) -> io::Result<()> {
     }
     std::fs::create_dir_all(&dir)?;
     let exe = std::env::current_exe()?;
+    // XML text-node escaping — `&` first so the entities aren't
+    // double-escaped; `"`/`'` are legal unescaped in text but quoting
+    // them keeps the `<string>` payload unambiguous for plist readers.
     let escaped = exe
         .display()
         .to_string()
         .replace('&', "&amp;")
         .replace('<', "&lt;")
-        .replace('>', "&gt;");
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;");
     let body = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -552,7 +557,11 @@ pub fn load_launcher_settings() -> LauncherSettingsStore {
 
 pub fn load_launcher_settings_from(path: &Path) -> LauncherSettingsStore {
     match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str::<LauncherSettingsStore>(&text).unwrap_or_default(),
+        // Per-field tolerant parse (w10-settings-lenient-siblings-ftx):
+        // a wrong-typed field falls back to its `serde(default)` while
+        // siblings still load — same blast-radius fix as
+        // `settings_store::parse_settings_lenient`.
+        Ok(text) => settings_store::parse_record_lenient(&text),
         Err(_) => LauncherSettingsStore::default(),
     }
 }
@@ -807,6 +816,30 @@ mod tests {
             LauncherSettingsStore::default()
         );
         fs::write(&path, "{bad").unwrap();
+        assert_eq!(
+            load_launcher_settings_from(&path),
+            LauncherSettingsStore::default()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// w10-settings-lenient-siblings-ftx: a wrong-typed field drops only
+    /// that field (`serde(default)` fills it) instead of resetting the
+    /// whole document — same per-field isolation as
+    /// `settings_store::parse_settings_lenient`.
+    #[test]
+    fn launcher_settings_lenient_per_field() {
+        let dir = temp_dir("lenient");
+        let path = dir.join("launcher_settings.json");
+        // AutoStart wrong-typed -> default(false); a hypothetical sibling
+        // field would still load (only one field exists today).
+        fs::write(&path, r#"{"AutoStart":"yes-please"}"#).unwrap();
+        assert_eq!(
+            load_launcher_settings_from(&path),
+            LauncherSettingsStore::default()
+        );
+        // Non-object top level -> default.
+        fs::write(&path, r#"["AutoStart"]"#).unwrap();
         assert_eq!(
             load_launcher_settings_from(&path),
             LauncherSettingsStore::default()

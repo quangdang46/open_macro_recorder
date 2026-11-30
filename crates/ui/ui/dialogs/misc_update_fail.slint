@@ -16,7 +16,10 @@ export component UpdateFailForm inherits DialogWindow {
     min-height: 424px;
     max-height: 424px;
     default-font-size: 11px;
-    icon: @image-url("../../../../assets/recorder/Icons/app_icon.png");
+    // C# `UpdateFailForm.$this.Icon` — the dedicated small form icon
+    // (32+16 BMPs in the .resources), NOT the app icon.
+    icon: @image-url("../../../../assets/recorder/Icons/form_icon.png");
+    caption-icon: @image-url("../../../../assets/recorder/Icons/form_icon.png");
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Updates expired";
@@ -142,6 +145,8 @@ export component UpdateFailForm inherits DialogWindow {
         width: 75px;
         height: 23px;
         text: "OK";
+        // C# `AcceptButton` — themed default-button border.
+        default-button: true;
         clicked => { root.ok(); }
     }
 

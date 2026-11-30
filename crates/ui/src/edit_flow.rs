@@ -1670,7 +1670,10 @@ impl AppState {
         {
             if let Some(pos) = self.index_of_command(&command) {
                 // The cancelled `ListViewItem` leaves with its
-                // `IndentCount`; C# does NOT redraw followers here.
+                // `IndentCount`; followers keep their stored indents —
+                // UNLESS the cancelled command is a flow type, in which
+                // case C#'s unconditional `AddNewCommandToList` tail
+                // still runs `RedrawListViewIndent` (handled below).
                 indent_note_remove(&self.collection, pos, &command);
                 self.collection.remove_at(pos);
                 // The removed row simply isn't re-selected; later rows
@@ -2882,7 +2885,13 @@ impl AppState {
             // C# `Items.Clear()` drops every `ListViewItem`'s
             // `IndentCount` with it.
             indent_note_clear(&self.collection);
-            self.dirty = true;
+            // C# `Items.Clear()` does NOT set `WasChanged` — the dirty
+            // flag flips only inside `BulkAddCommands` at record STOP
+            // (MainForm.cs:739), so a quit mid-record exits silently
+            // exactly like the original. A failed record start also
+            // leaves a clean (empty) document, matching the C#'s
+            // clear-then-crash-or-close ambiguity (audit w9-low-triage
+            // `dirty` item).
             // C# `Items.Clear()` wipes ListView selection/focus too —
             // without this a failed record start leaves stale indices
             // that a later `delete_selected` would phantom-delete.
@@ -2932,45 +2941,50 @@ impl AppState {
         // right via `record_play`'s `pending_record_at`).
         let sel: Vec<usize> = self.pending_record_at.take().into_iter().collect();
         let recorded_len = recorded.len();
-        let outcome = merge_recorded(&existing, recorded.clone(), mode, &sel);
+        // C# `RecordForm.StopRecording` -> `BulkAddCommands(_cmdCollection,
+        // RecordAt)` (RecordForm.cs:253): the finish merge is ALWAYS an
+        // insert — Replace already happened as `Items.Clear()` at record
+        // START, so at stop every mode appends at `Items.Count` except a
+        // selection-anchored InsertAtCursor. A `LoadFile` during the
+        // session repopulates the list (ungated in the C#), so the
+        // recorded commands must land AFTER the surviving rows — the old
+        // clear+add here silently dropped them (audit W9-N1).
+        let cursor_insert = mode == RecordMergeMode::InsertAtCursor && !sel.is_empty();
+        let merge_mode = if cursor_insert {
+            RecordMergeMode::InsertAtCursor
+        } else {
+            RecordMergeMode::Append
+        };
+        let outcome = merge_recorded(&existing, recorded.clone(), merge_mode, &sel);
         let payload = Self::serialize_commands(&recorded);
 
-        // Apply the merge. InsertAtCursor with an empty selection already
-        // collapsed to Replace inside merge_recorded.
-        let effective_replace = mode == RecordMergeMode::Replace
-            || (mode == RecordMergeMode::InsertAtCursor && sel.is_empty());
-        if effective_replace {
-            self.collection.clear();
-            for cmd in recorded {
-                self.collection.add(cmd);
-            }
-            // C# `Items.Clear()` + `BulkAddCommands(.., 0)` — fresh
-            // `ListViewItem`s; next book access rebuilds structurally.
-            indent_note_clear(&self.collection);
-        } else {
+        // Apply the merge. Only a selection-anchored InsertAtCursor
+        // inserts mid-list; every other mode appends at the end —
+        // `BulkAddCommands(.., -1|Items.Count)` fresh `ListViewItem`s then
+        // `RedrawListViewIndent(insert index)`; existing rows keep their
+        // stored indents before the insert index.
+        if cursor_insert {
             // C# `RecordForm` -> `BulkAddCommands(_cmdCollection, RecordAt)`:
             // fresh `ListViewItem`s at the merge point, then
             // `RedrawListViewIndent(RecordAt)` — existing rows keep their
             // stored indents before the insert index.
-            let book_at = match mode {
-                RecordMergeMode::InsertAtCursor => outcome.undo_index.min(self.collection.len()),
-                // Append / PlayThenRecord — `Record(Items.Count)`.
-                _ => self.collection.len(),
-            };
+            let book_at = outcome.undo_index.min(self.collection.len());
             indent_note_insert(&self.collection, book_at, &recorded);
-            match mode {
-                RecordMergeMode::InsertAtCursor => {
-                    let at = outcome.undo_index.min(self.collection.len());
-                    for (offset, cmd) in recorded.into_iter().enumerate() {
-                        self.collection.insert_at(at + offset, cmd);
-                    }
-                }
-                // Append / PlayThenRecord.
-                _ => {
-                    for cmd in recorded {
-                        self.collection.add(cmd);
-                    }
-                }
+            let at = outcome.undo_index.min(self.collection.len());
+            for (offset, cmd) in recorded.into_iter().enumerate() {
+                self.collection.insert_at(at + offset, cmd);
+            }
+            indent_redraw_from(&self.collection, book_at);
+        } else {
+            // Append / PlayThenRecord — `Record(Items.Count)`; Replace —
+            // `RecordAt == -1` resolves to `Items.Count`. The recorded
+            // rows append after whatever the collection holds NOW (a
+            // mid-record `LoadFile`'s rows included); with no mid-record
+            // load it is empty, identical to the old clear+add.
+            let book_at = self.collection.len();
+            indent_note_insert(&self.collection, book_at, &recorded);
+            for cmd in recorded {
+                self.collection.add(cmd);
             }
             indent_redraw_from(&self.collection, book_at);
         }
@@ -2982,7 +2996,13 @@ impl AppState {
         // edit/insert dialog is open and the dialog's OK/Cancel must
         // still run (`finish_insert`/`cancel_dialog` resolve the
         // possibly-absent command via `index_of_command`).
-        let sel_mode = if effective_replace {
+        // Selection bookkeeping keeps the C# `Items.Clear()`-at-start
+        // semantics: Replace (and the collapsed InsertAtCursor) wipes
+        // selection; a real cursor insert shifts indices at/past the
+        // point; Append/PlayThenRecord leave them untouched.
+        let sel_mode = if mode == RecordMergeMode::Replace
+            || (mode == RecordMergeMode::InsertAtCursor && sel.is_empty())
+        {
             RecordMergeMode::Replace
         } else {
             mode
@@ -4741,6 +4761,62 @@ mod tests {
         let _ = state.finish_recording(recorded);
         assert_eq!(names(&state), vec!["DELAY"]);
         assert!(state.dirty());
+    }
+
+    #[test]
+    fn replace_clear_does_not_dirty_until_record_stop() {
+        // w9-low-triage `dirty`: C# `Items.Clear()` in `Record()` does
+        // NOT set `WasChanged` — only `BulkAddCommands` at stop does
+        // (MainForm.cs:739). A quit mid-record must exit silently like
+        // the original, and a failed record start leaves a clean empty
+        // document.
+        // Clean loaded document: commands present, WasChanged=false —
+        // `state_with_commands` can't be used (it touches → dirty).
+        let mut state = AppState::new();
+        for cmd in mcr::parse_multiline("DELAY : 1\nDELAY : 2").unwrap() {
+            state.collection_mut().add(cmd);
+        }
+        assert!(!state.dirty());
+        let _ = state.begin_record_confirmed(RecordMergeMode::Replace);
+        assert!(state.collection().is_empty());
+        // Still clean mid-record — the quit prompt must NOT fire.
+        assert!(!state.dirty());
+        // Stop marks dirty via the `BulkAddCommands` equivalent — even
+        // for an empty recording (C# `WasChanged = true` first line).
+        let _ = state.finish_recording(Vec::new());
+        assert!(state.dirty());
+        assert!(state.collection().is_empty());
+    }
+
+    #[test]
+    fn finish_recording_replace_appends_after_mid_record_load() {
+        // W9-N1 (AppState side): a `LoadFile` during the session
+        // repopulates the document; the stop merge must APPEND the
+        // recorded commands after the surviving rows — C#
+        // `BulkAddCommands(.., RecordAt == -1)` — not clear+add.
+        let mut state = state_with_commands(&["DELAY : 1"]);
+        state.settings.hide_recording_confirmation = true;
+        let _ = state.begin_record(RecordMergeMode::Replace);
+        assert!(state.collection().is_empty());
+        // Simulate the mid-record `open_file` repopulating the doc.
+        let loaded = mcr::parse_multiline("COMMENT : loaded\nDELAY : 7").unwrap();
+        for cmd in loaded {
+            state.collection_mut().add(cmd);
+        }
+        // Dirty flag isn't under test here (helper already left it
+        // set); undo reset etc. handled inside open_file — we only
+        // need the rows present at finish.
+        let recorded = mcr::parse_multiline("COMMENT : rec").unwrap();
+        let _ = state.finish_recording(recorded);
+        assert_eq!(
+            names(&state),
+            vec!["COMMENT", "DELAY", "COMMENT"],
+            "loaded rows must survive; recorded command appends at end"
+        );
+        assert!(state.dirty());
+        // Undo removes ONLY the recorded tail at the append index.
+        state.undo();
+        assert_eq!(names(&state), vec!["COMMENT", "DELAY"]);
     }
 
     #[test]

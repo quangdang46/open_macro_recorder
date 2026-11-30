@@ -53,7 +53,9 @@ export component RecordStrip inherits Window {
     // (the 243 edge pixels are a screenshot border artifact).
     background: @linear-gradient(180deg, #fdfdfd 0%, #f9f9f9 50%, #f6f6f6 100%);
     title: "RecordForm";
-    icon: @image-url("../../../assets/recorder/Icons/app_icon.png");
+    // C# `RecordForm.$this.Icon` — dedicated small form icon (borderless
+    // window, so never painted, but the asset is the faithful one).
+    icon: @image-url("../../../assets/recorder/Icons/form_icon.png");
 
     // ---- dynamic state (fed by strips.rs `RecordStripState`) -------------
     // _btnPause.Text — "Pause recording" / "Resume recording" per

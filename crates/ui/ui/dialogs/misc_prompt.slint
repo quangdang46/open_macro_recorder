@@ -91,6 +91,8 @@ export component PromptForm inherits DialogWindow {
         width: 75px;
         height: 23px;
         text: root.ok-button-text;
+        // C# `AcceptButton` — themed default-button border.
+        default-button: true;
         clicked => { root.ok(); }
     }
     } // dlg-keys

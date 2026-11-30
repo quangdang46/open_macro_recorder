@@ -43,8 +43,9 @@ export component LauncherSettingsForm inherits DialogWindow {
     default-font-family: "Microsoft Sans Serif";
     background: #f0f0f0;
     title: "Settings";
-    // C# `$this.Icon` — the launcher app icon, not the recorder's.
-    caption-icon: @image-url("../../../../assets/launcher/Icons/app_icon.png");
+    // C# `$this.Icon` — the launcher form's dedicated 16px icon
+    // (EditHotkeyForm/SettingsForm share it), not the app icon.
+    caption-icon: @image-url("../../../../assets/launcher/Icons/form_icon.png");
 
     caption-close => { root.cancel(); }
 
@@ -122,6 +123,8 @@ export component LauncherSettingsForm inherits DialogWindow {
         y: 235px;
         width: 75px;
         text: "OK";
+        // C# `AcceptButton` — themed default-button border.
+        default-button: true;
         clicked => { root.ok(); }
     }
 

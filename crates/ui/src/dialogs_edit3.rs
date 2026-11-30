@@ -1523,6 +1523,13 @@ fn open_color_picker(
         picker.on_poll(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
+                    // `hide()` keeps the component (and its Slint poll
+                    // timer) alive — disarm the timer once the window
+                    // is gone so a closed picker can't poll forever.
+                    if !f.window().is_visible() {
+                        f.set_poll_active(false);
+                        return;
+                    }
                     color_picker_poll(&f, &*host);
                 }
             })
@@ -1794,34 +1801,51 @@ fn overlay_apply_drag_anchor(form: &ImageOverlayForm, host: &dyn PlatformHost) -
 /// window-relative and stop at the window edge. Polling the global
 /// cursor while `dragging` reproduces the C# coordinates — the rubber
 /// band clips at the window edge like the C# `Graphics` drawing does,
-/// but `region-selected` reports the full global rect. Re-chains
-/// itself each tick and dies with the overlay (weak upgrade fails).
+/// but `region-selected` reports the full global rect.
+///
+/// Lifetime: the chain re-arms ONLY while a drag is live on a visible
+/// overlay (`dragging && window().is_visible()`). `hide()` keeps the
+/// winit window — and empirically the component — alive, so the old
+/// unconditional re-arm became a perpetual 100 Hz timer after the
+/// overlay closed (the playback-hang spin). An idle overlay needs no
+/// cursor polling at all; `on_drag_begin` restarts the chain on the
+/// next press, and `running` keeps at most one chain alive.
 fn overlay_drag_poll(
     weak: slint::Weak<ImageOverlayForm>,
     host: Arc<dyn PlatformHost>,
     last: Rc<Cell<Option<(i32, i32)>>>,
+    running: Rc<Cell<bool>>,
 ) {
+    if running.replace(true) {
+        // A chain is already scheduled/running — `drag-begin` can fire
+        // while a stale chain is still winding down (e.g. a release
+        // delivered off-window left `dragging` set, then a second
+        // press). The live chain picks the new drag up on its own.
+        return;
+    }
     slint::Timer::single_shot(OVERLAY_DRAG_POLL, move || {
         crate::dialog_shell::guard_dialog_action(|| {
+            running.set(false);
             let Some(f) = weak.upgrade() else {
                 return;
             };
-            if f.get_dragging() {
-                if let Some((cx, cy)) = host.get_cursor_pos() {
-                    if last.get() != Some((cx, cy)) {
-                        last.set(Some((cx, cy)));
-                        if let Some((lx, ly)) = overlay_cursor_logical(host.as_ref(), &f) {
-                            f.set_drag_cur_x(lx);
-                            f.set_drag_cur_y(ly);
-                            // Any cursor move while the button is down
-                            // is a C# MouseMove — mark the drag as moved
-                            // even when it happens off-window.
-                            f.set_moved(true);
-                        }
+            if !(f.get_dragging() && f.window().is_visible()) {
+                return;
+            }
+            if let Some((cx, cy)) = host.get_cursor_pos() {
+                if last.get() != Some((cx, cy)) {
+                    last.set(Some((cx, cy)));
+                    if let Some((lx, ly)) = overlay_cursor_logical(host.as_ref(), &f) {
+                        f.set_drag_cur_x(lx);
+                        f.set_drag_cur_y(ly);
+                        // Any cursor move while the button is down
+                        // is a C# MouseMove — mark the drag as moved
+                        // even when it happens off-window.
+                        f.set_moved(true);
                     }
                 }
             }
-            overlay_drag_poll(weak, host, last);
+            overlay_drag_poll(weak, host, last, running);
         })
     });
 }
@@ -1892,10 +1916,13 @@ fn open_region_overlay(
     // drag poll — `None` means "no sample yet", so the first poll after
     // MouseDown always registers a move like the C# MouseMove stream.
     let last_cursor: Rc<Cell<Option<(i32, i32)>>> = Rc::new(Cell::new(None));
+    // Single-chain guard for `overlay_drag_poll` — see its doc comment.
+    let drag_poll_running: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     {
         let weak = overlay.as_weak();
         let host = host.clone();
         let last = last_cursor.clone();
+        let running = drag_poll_running.clone();
         overlay.on_drag_begin(move || {
             crate::dialog_shell::guard_dialog_action(|| {
                 if let Some(f) = weak.upgrade() {
@@ -1905,10 +1932,24 @@ fn open_region_overlay(
                     last.set(host.get_cursor_pos());
                     overlay_apply_drag_anchor(&f, host.as_ref());
                 }
+                // The poll chain only runs while a drag is live, so
+                // each press (re)arms it; `running` dedups against a
+                // still-winding-down chain.
+                overlay_drag_poll(
+                    weak.clone(),
+                    host.clone(),
+                    last.clone(),
+                    running.clone(),
+                );
             })
         });
     }
-    overlay_drag_poll(overlay.as_weak(), host.clone(), last_cursor);
+    overlay_drag_poll(
+        overlay.as_weak(),
+        host.clone(),
+        last_cursor,
+        drag_poll_running,
+    );
     {
         let weak = overlay.as_weak();
         let on_region = on_region.clone();

@@ -97,6 +97,12 @@ pub struct ShellCtx {
     pub state: Rc<RefCell<AppState>>,
     pub recorder: RecorderApp,
     pub refresh: Rc<Cell<bool>>,
+    /// Mirrors the shell's `rows_stale` flag (see `refresh_window` in
+    /// `main.rs`): dialog-applied in-place command mutations — the
+    /// bulk delay/coord edits and every edit-dialog OK — keep the same
+    /// `Arc`s, so the row-model fingerprint can't see them; this flag
+    /// forces the O(n) rebuild on the next refresh.
+    pub rows_stale: Rc<Cell<bool>>,
     /// Weak main-window handle — the mouse dialog's F3
     /// (`WinApi.HideMacroRecorder`) and window hide/show helpers.
     window: slint::Weak<MainWindow>,
@@ -127,6 +133,7 @@ impl ShellCtx {
         refresh: Rc<Cell<bool>>,
         window: &MainWindow,
         autoclose: bool,
+        rows_stale: Rc<Cell<bool>>,
     ) -> Self {
         // Register the `CenterParent` anchor — idempotent.
         set_main_dialog_parent(window);
@@ -138,6 +145,7 @@ impl ShellCtx {
             state,
             recorder,
             refresh,
+            rows_stale,
             window: window.as_weak(),
             playback: Arc::new(ShellPlaybackHost),
             pending_autoplay: Rc::new(Cell::new(false)),
@@ -254,6 +262,10 @@ fn post_dialog(ctx: &ShellCtx) {
     ctx.recorder.set_dialog_main_hidden(false);
     sync_recorder_collection(&ctx.state, &ctx.recorder);
     sync_settings(ctx);
+    // A dialog close may have applied an in-place command mutation
+    // (edit OK, bulk delay/coord apply) — the `Arc` fingerprint can't
+    // see those, so force the row rebuild (zau fast path).
+    ctx.rows_stale.set(true);
     ctx.refresh.set(true);
 }
 
@@ -771,6 +783,29 @@ fn pick_open_file() -> Option<PathBuf> {
         .pick_file()
 }
 
+/// WinForms `FileDialog` `DefaultExt` compatibility: `ProcessFileNames` calls
+/// `Path.HasExtension(fileName)` on the typed name and appends
+/// `"." + DefaultExt` only when it returns false. In that branch
+/// `GetExtension` is always empty, so the append is unconditional.
+///
+/// .NET `Path.HasExtension` scans the last path component from the end
+/// and reports an extension for the FIRST '.' it meets — unless that
+/// dot is the final character, in which case it returns false. Rust's
+/// `Path::extension` diverges on the leading-dot edge:
+///   * `.mcr` -> Rust `None` (would append -> `.mcr.mcr`); .NET TRUE
+///     (the dot is not the last char) -> NO append.
+///   * `foo.` -> Rust `Some("")`; .NET false -> append -> `foo..mcr`
+///     (the double-extension quirk is faithful WinForms behavior and
+///     stays).
+fn dotnet_has_extension(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_else(|| path.as_os_str());
+    let bytes = name.as_encoded_bytes();
+    match bytes.iter().rposition(|&b| b == b'.') {
+        Some(i) => i + 1 < bytes.len(),
+        None => false,
+    }
+}
+
 fn pick_save_file() -> Option<PathBuf> {
     loop {
         let path = rfd::FileDialog::new()
@@ -778,9 +813,10 @@ fn pick_save_file() -> Option<PathBuf> {
             .save_file()?;
         // C# `saveMacroDialog.DefaultExt = "mcr"` appends the extension when
         // the typed name has none (same emulation as compile_to_exe/.exe).
-        // `Path::extension` returns `Some("")` for a trailing-dot name —
-        // treat it as missing like WinForms `DefaultExt` does.
-        let path = if path.extension().map_or(true, |e| e.is_empty()) {
+        // `dotnet_has_extension` mirrors `Path.HasExtension`, including the
+        // trailing-dot (`foo.` -> `foo..mcr`) and leading-dot (`.mcr` -> no
+        // append) edges.
+        let path = if !dotnet_has_extension(&path) {
             let mut s = path.into_os_string();
             s.push(".mcr");
             PathBuf::from(s)
@@ -807,7 +843,29 @@ fn pick_browse_file(target: BrowseTarget) -> Option<String> {
         if matches!(target, BrowseTarget::CopyFileTo) && !confirm_save_overwrite(&path) {
             continue;
         }
-        return Some(path.to_string_lossy().into_owned());
+        // The picked path lands in a `String` command field that is
+        // written back into the `.mcr` verbatim — a non-UTF-8 name
+        // would bake U+FFFD into the file (C#'s UTF-16 strings keep it
+        // lossless; our model is UTF-8 `String` end-to-end, documented
+        // residual BD44). Reject loudly and re-show the picker rather
+        // than silently corrupt the macro.
+        match path.to_str() {
+            Some(s) => return Some(s.to_string()),
+            None => {
+                eprintln!(
+                    "openrecorder: picked path {:?} is not valid UTF-8; cannot store in a .mcr field",
+                    path
+                );
+                message_dialog()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_description(
+                        "The selected path is not valid UTF-8 and cannot be \
+                         stored in a macro file. Please choose a different file.",
+                    )
+                    .show();
+                continue;
+            }
+        }
     }
 }
 
@@ -1486,8 +1544,11 @@ fn open_edit_dialog(ctx: &ShellCtx, index: usize, kind: DialogKind, dialog_id: u
             edit14!(|cb| { dialogs_edit4::open_edit_message_box(cmd.clone(), hooks1.clone(), cb) })
         }
         DialogKind::EditPlayMacro => {
-            let browse: Rc<dyn Fn() -> Option<String>> =
-                Rc::new(|| pick_open_file().map(|p| p.to_string_lossy().into_owned()));
+            // Same non-UTF-8 guard as `pick_browse_file` — the result is
+            // stored in a `String` command field written back to `.mcr`.
+            let browse: Rc<dyn Fn() -> Option<String>> = Rc::new(|| {
+                pick_open_file().and_then(|p| p.to_str().map(str::to_string))
+            });
             edit14!(|cb| {
                 dialogs_edit4::open_edit_play_macro(
                     cmd.clone(),
@@ -1864,9 +1925,10 @@ fn compile_to_exe(ctx: &ShellCtx) {
         };
         // `saveFileDialog1.DefaultExt = "exe"` — WinForms appends it when
         // the typed name has no extension; rfd does not.
-        // `Path::extension` returns `Some("")` for a trailing-dot name —
-        // treat it as missing like WinForms `DefaultExt` does.
-        let output = if path.extension().map_or(true, |e| e.is_empty()) {
+        // `dotnet_has_extension` mirrors `Path.HasExtension`: `foo.` gets
+        // `.exe` appended (`foo..exe`, the WinForms quirk) while `.exe`
+        // does NOT (`.exe.exe` would diverge).
+        let output = if !dotnet_has_extension(&path) {
             let mut name = path
                 .file_name()
                 .unwrap_or_else(|| std::ffi::OsStr::new(""))
@@ -2152,7 +2214,16 @@ fn open_register_dialog(ctx: &ShellCtx) {
                             .register(&draft.username, &draft.serial)
                     }),
                 ) {
-                    Ok(r) => r,
+                    Ok(Ok(r)) => r,
+                    // C# `regKey.SetValue`/`File.WriteAllText` throw —
+                    // the unhandled exception surfaces as the
+                    // ExceptionForm, same as a handler panic.
+                    Ok(Err(e)) => {
+                        show_exception_dialog_in_loop(&format!(
+                            "LicenseChecker.Register failed to persist credentials: {e}"
+                        ));
+                        return;
+                    }
                     Err(e) => {
                         report_dialog_panic(&*e);
                         return;
@@ -2406,9 +2477,20 @@ fn open_update_fail_dialog(ctx: &ShellCtx) {
                             if choice == UpdateFailChoice::EnterSerial {
                                 // `Ok` exits via `close_app` — the modal count
                                 // is already released above.
-                                let result =
-                                    crate::licensing::LicenseState::load().register(&username, &serial);
-                                apply_register_result(&ctx3, result, false);
+                                match crate::licensing::LicenseState::load()
+                                    .register(&username, &serial)
+                                {
+                                    Ok(result) => {
+                                        apply_register_result(&ctx3, result, false);
+                                    }
+                                    // Same unhandled-exception surface as
+                                    // the C# `SetValue`/`WriteAllText` throw.
+                                    Err(e) => {
+                                        show_exception_dialog_in_loop(&format!(
+                                            "LicenseChecker.Register failed to persist credentials: {e}"
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -3015,6 +3097,9 @@ fn open_integer_prompt(ctx: &ShellCtx, prompt: IntegerPrompt) {
                     ctx.state
                         .borrow_mut()
                         .bulk_shift_coords(is_x, spec.int_result());
+                    // In-place command mutation — same `Arc`s, so the
+                    // row fingerprint can't see it (zau fast path).
+                    ctx.rows_stale.set(true);
                     ctx.refresh.set(true);
                 }
             });
@@ -3461,6 +3546,12 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
             // clone would clobber direct `Settings` writes (toolbar
             // toggles, X-times, CheckForUpdates).
             sync_settings(ctx);
+            // `Handled` covers every collection-mutating menu/toolbar/
+            // context action (insert placeholder, delete, undo/redo,
+            // paste, reorder, bulk ops) — flag the row rebuild even
+            // though the `Arc` fingerprint catches most of them, so
+            // in-place writes can't slip through (zau fast path).
+            ctx.rows_stale.set(true);
             ctx.refresh.set(true);
         }
         MenuOutcome::Unhandled => {}
@@ -3486,7 +3577,14 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
         }
         MenuOutcome::PickOpenFile => {
             if let Some(path) = pick_open_file() {
-                let outcome = ctx.state.borrow_mut().open_file(&path.to_string_lossy());
+                // Non-UTF-8 names can't round-trip through the
+                // `String`-typed file API — skip rather than show a
+                // "Cannot load" dialog for a U+FFFD-mangled path.
+                let Some(name) = path.to_str() else {
+                    eprintln!("openrecorder: picked path {path:?} is not valid UTF-8");
+                    return;
+                };
+                let outcome = ctx.state.borrow_mut().open_file(name);
                 match outcome {
                     FileOutcome::Loaded { .. } => post_dialog(ctx),
                     FileOutcome::NotFound => ctx.refresh.set(true),
@@ -3517,9 +3615,15 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
         }
         MenuOutcome::PickSaveFile => {
             if let Some(path) = pick_save_file() {
+                // Same non-UTF-8 guard — `save_as_file` would otherwise
+                // create a NEW file under the U+FFFD-mangled name.
+                let Some(name) = path.to_str() else {
+                    eprintln!("openrecorder: picked path {path:?} is not valid UTF-8");
+                    return;
+                };
                 // C# `SaveAS` tail — rewrites `Text` (drops the license
                 // suffix) before `SaveFile` writes the bytes.
-                match ctx.state.borrow_mut().save_as_file(&path.to_string_lossy()) {
+                match ctx.state.borrow_mut().save_as_file(name) {
                     Ok(()) => post_dialog(ctx),
                     // Reference `SaveFile` catch -> `MessageBox.Show(ex.Message,
                     // "Error")`; the original crashes (no try/catch). Surface
@@ -3537,7 +3641,11 @@ fn handle_menu_outcome_inner(ctx: &ShellCtx, outcome: MenuOutcome, _action: &str
         }
         MenuOutcome::PickImportFile => {
             if let Some(path) = pick_open_file() {
-                let outcome = ctx.state.borrow_mut().import_file(&path.to_string_lossy());
+                let Some(name) = path.to_str() else {
+                    eprintln!("openrecorder: picked path {path:?} is not valid UTF-8");
+                    return;
+                };
+                let outcome = ctx.state.borrow_mut().import_file(name);
                 match outcome {
                     FileOutcome::Loaded { .. } => post_dialog(ctx),
                     FileOutcome::NotFound => ctx.refresh.set(true),
@@ -3690,7 +3798,11 @@ fn save_for_close(ctx: &ShellCtx) {
         // Untitled `Save()` routes through C# `SaveAS` — the picked
         // path rewrites `Text`, dropping the license suffix.
         if let Some(path) = pick_save_file() {
-            if let Err(e) = ctx.state.borrow_mut().save_as_file(&path.to_string_lossy()) {
+            let Some(name) = path.to_str() else {
+                eprintln!("openrecorder: picked path {path:?} is not valid UTF-8");
+                return;
+            };
+            if let Err(e) = ctx.state.borrow_mut().save_as_file(name) {
                 eprintln!("openrecorder: cannot save {}: {e}", path.display());
                 message_dialog()
                     .set_level(rfd::MessageLevel::Error)
@@ -3894,15 +4006,11 @@ fn start_record(ctx: &ShellCtx, mode: eng::RecordMergeMode) {
 /// best-effort `osascript`/`pkexec` relaunch there).
 #[cfg(windows)]
 pub fn platform_is_admin() -> bool {
-    // `net session` only succeeds for an elevated token — the same
-    // Administrator-role check `WindowsPrincipal.IsInRole` performs.
-    std::process::Command::new("net")
-        .args(["session"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    // `VistaSecurity.IsAdmin()` = `WindowsPrincipal(current).IsInRole(
+    // Administrator)` — advapi32's `IsUserAnAdmin` performs the same
+    // enabled-Administrators-group check on the process token, in
+    // process (no `net.exe` spawn, no locale-dependent output parse).
+    unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
 }
 
 #[cfg(not(windows))]
@@ -4107,6 +4215,10 @@ pub fn on_playback_finished(
     // hotkeys — push without re-arming.
     ctx.recorder
         .push_settings_no_hotkeys(ctx.state.borrow().settings().clone());
+    // Playback mutates shared `SharedCommand`s in place (e.g. REPEAT
+    // resolves its count during `process`) — same `Arc`s, so the row
+    // fingerprint can't see it; force the rebuild (zau fast path).
+    ctx.rows_stale.set(true);
     ctx.refresh.set(true);
     // C# `frmPlay_PlaybackFinished` selects the last-played row and calls
     // `listCommands.EnsureVisible` (:627). PlayThenRecord never reaches
@@ -4242,5 +4354,36 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<i32>();
         guarded_reply_rfd(tx, -1, || -> i32 { panic!("boom") });
         assert_eq!(rx.recv().unwrap(), -1);
+    }
+
+    /// `dotnet_has_extension` mirrors `Path.HasExtension`: any '.' in the
+    /// last component that is NOT the final character counts — including a
+    /// leading dot (`.mcr` HAS an extension; WinForms does not append
+    /// `.mcr` -> no `.mcr.mcr`).
+    #[test]
+    fn dotnet_has_extension_leading_dot_counts() {
+        assert!(dotnet_has_extension(Path::new(".mcr")));
+        assert!(dotnet_has_extension(Path::new("dir/.mcr")));
+        assert!(dotnet_has_extension(Path::new("foo.mcr")));
+        assert!(dotnet_has_extension(Path::new("foo.tar.mcr")));
+    }
+
+    /// A trailing-dot name has NO extension per .NET (the scan hits the
+    /// final '.' first and bails) — WinForms appends, producing the
+    /// documented `foo..mcr` double-extension.
+    #[test]
+    fn dotnet_has_extension_trailing_dot_does_not() {
+        assert!(!dotnet_has_extension(Path::new("foo.")));
+        assert!(!dotnet_has_extension(Path::new("foo.bar.")));
+        assert!(!dotnet_has_extension(Path::new(".")));
+        assert!(!dotnet_has_extension(Path::new("..")));
+    }
+
+    /// No '.' in the last component -> no extension, regardless of dots
+    /// in parent directories (`dir.name/foo`).
+    #[test]
+    fn dotnet_has_extension_scans_last_component_only() {
+        assert!(!dotnet_has_extension(Path::new("foo")));
+        assert!(!dotnet_has_extension(Path::new("dir.name/foo")));
     }
 }

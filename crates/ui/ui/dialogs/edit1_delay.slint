@@ -33,6 +33,10 @@ export component EditDelayForm inherits EditDialogBase {
     // Slint text fields have no change events, so a 50ms poll asks Rust to
     // detect which field the user edited and rewrite the derived ones.
     callback poll();
+    // Rust clears this once the window is hidden (`Window::hide()` keeps
+    // the component — and this timer — alive) so a closed dialog can't
+    // keep a 50ms timer firing forever.
+    in property <bool> poll-active: true;
 
     private property <bool> rand-enabled: root.randomize;
 
@@ -43,6 +47,7 @@ export component EditDelayForm inherits EditDialogBase {
         cancel => { root.cancel-pressed(); }
     poll-timer := Timer {
         interval: 50ms;
+        running: root.poll-active;
         triggered => { root.poll(); }
     }
 

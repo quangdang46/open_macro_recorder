@@ -121,7 +121,7 @@ export component HotkeyBindDialog inherits DialogWindow {
                     width: 280px;
                     text: row.file;
                     color: #000000;
-                    overflow: elide;
+                    overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
                 }
                 Text {
                     x: 288px;
@@ -129,7 +129,7 @@ export component HotkeyBindDialog inherits DialogWindow {
                     width: 90px;
                     text: row.hotkey;
                     color: #000000;
-                    overflow: elide;
+                    overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
                 }
                 Text {
                     x: 382px;
@@ -137,7 +137,7 @@ export component HotkeyBindDialog inherits DialogWindow {
                     width: 110px;
                     text: row.modifiers;
                     color: #000000;
-                    overflow: elide;
+                    overflow: clip;  // WinForms has no AutoEllipsis: text clips, no "…"
                 }
             }
         }
