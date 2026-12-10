@@ -941,6 +941,16 @@ export component CommandList inherits Rectangle {
         }
     }
 
+    /// C# `listCommands` is the default-focused control at startup —
+    /// arrows/Space/type-ahead work before the first click (AL15a).
+    /// Called by the shell after the main window's first show (same
+    /// pattern as the launcher's `focus-list`); a Welcome dialog
+    /// opening right after focuses its own primary control while it
+    /// is up.
+    public function focus-list() {
+        fs.focus();
+    }
+
     /// Right-button press forwarded by MainWindow's popup catcher —
     /// while a ToolStripDropDown popup is open the catcher sits above
     /// this list and a TouchArea can't pass the press through, so the

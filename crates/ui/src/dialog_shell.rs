@@ -2544,6 +2544,12 @@ fn release_main_window(ctx: &ShellCtx) {
     ctx.refresh.set(true);
     if let Some(win) = ctx.window.upgrade() {
         let _ = win.window().show();
+        // C# `listCommands` is the default-focused control at startup
+        // (AL15a) — arrows/Space/type-ahead work before the first click.
+        // Same pattern as the launcher's `invoke_focus_list` after show;
+        // a Welcome dialog opening right after focuses its own primary
+        // control while it is up.
+        win.invoke_focus_command_list();
     }
 }
 

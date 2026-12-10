@@ -703,6 +703,13 @@ export component MainWindow inherits Window {
         }
     }
 
+    /// C# `listCommands` is the default-focused control at startup —
+    /// arrows/Space/type-ahead work before the first click (AL15a).
+    /// Called by the shell after the main window's first show.
+    public function focus-command-list() {
+        command-list.focus-list();
+    }
+
     // Keyboard accelerators — the custom MenuStrip lost the native
     // MenuBar's ShortcutKeys handling, so menu shortcuts are rebound
     // here as KeyBindings. This FocusScope wraps the whole body so any
@@ -1596,11 +1603,14 @@ export component MainWindow inherits Window {
         // Toolbar caret dropdowns (RECORD/PLAY specials): hoisted to body
         // level like PalettePopup — as toolbar children they extended into
         // the mid row but were painted over by the CommandList sibling.
-        // x tracks the caret buttons; y = caption + menu strip + toolbar
+        // x tracks the caret buttons, clamped to the window's right edge
+        // (WinForms ToolStripDropDown never overflows the screen edge;
+        // below ~817px the 614/627px dropdown would otherwise stick out
+        // past the window — AL15c); y = caption + menu strip + toolbar
         // height (56px = 32 caption + 24 strip, body coords).
         if root.open-menu == 0 : DropDownMenu {
             popup-width: 627px; // recordSpecial dropdown designer width
-            x: rec-caret.x;
+            x: max(0px, min(rec-caret.x, root.width - 627px));
             y: 56px + (root.standard-toolbar-visible ? 34px : 0px);
             items: root.caret-rec-items;
             highlight <=> root.caret-hl;
@@ -1616,7 +1626,7 @@ export component MainWindow inherits Window {
         }
         if root.open-menu == 1 : DropDownMenu {
             popup-width: 614px; // playPartial dropdown designer width
-            x: play-caret.x;
+            x: max(0px, min(play-caret.x, root.width - 614px));
             y: 56px + (root.standard-toolbar-visible ? 34px : 0px);
             items: root.caret-play-items;
             highlight <=> root.caret-hl;
