@@ -1147,8 +1147,10 @@ fn apply_welcome_dialog_chrome_window(window: &slint::Window) -> bool {
 }
 
 /// `ColorPickerForm` chrome — `FormBorderStyle.FixedToolWindow` (5):
-/// fixed size, toolwindow, modal raise, min/max/close caption buttons
-/// (`MinimizeBox`/`MaximizeBox` default true in C#).
+/// fixed size, toolwindow, modal raise, close-only caption: the style
+/// never shows min/max buttons (`MinimizeBox`/`MaximizeBox` are ignored
+/// by FixedToolWindow in WinForms), matching the Slint caption, which
+/// draws the close button only.
 pub fn install_fixed_toolwindow_dialog_chrome<T: slint::ComponentHandle + 'static>(form: &T) {
     schedule_chrome_attempt(
         form.as_weak(),
@@ -1212,8 +1214,8 @@ enum DialogChrome {
     /// taskbar entry (`WS_EX_TOOLWINDOW`).
     CSharpEditor,
     /// `ColorPickerForm` — `FormBorderStyle.FixedToolWindow` (5):
-    /// fixed size, tool caption, `MinimizeBox`/`MaximizeBox` default
-    /// true -> min/max/close buttons.
+    /// fixed size, tool caption, close-only: the style ignores
+    /// `MinimizeBox`/`MaximizeBox`, so no min/max buttons ever show.
     FixedToolWindow,
     /// `FormBorderStyle.SizableToolWindow` (6) — resizable tool
     /// window. No 0.1.0 form uses it.
@@ -1397,7 +1399,12 @@ fn chrome_dialog_appkit(ns_view: *mut core::ffi::c_void, mode: DialogChrome) -> 
                 // EditCSharpForm: MaximizeBox=true, MinimizeBox=false.
                 DialogChrome::CSharpEditor => (false, true, true),
                 DialogChrome::Resizable | DialogChrome::SizableToolWindow => (true, true, true),
-                DialogChrome::FixedToolWindow => (true, true, false),
+                // FixedToolWindow (ColorPickerForm): close-only caption —
+                // the style ignores MinimizeBox/MaximizeBox and the Slint
+                // caption draws no min/max buttons. (true, true) widened
+                // the monitor's no-drag button band to 138pt and left a
+                // 92pt dead strip where caption drags never armed.
+                DialogChrome::FixedToolWindow => (false, false, false),
                 DialogChrome::Welcome => (false, false, true),
                 _ => (false, false, false),
             };

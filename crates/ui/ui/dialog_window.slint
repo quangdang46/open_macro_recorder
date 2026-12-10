@@ -18,7 +18,9 @@ export component DialogWindow inherits Window {
     // caption icon; the title shifts left.
     in property <bool> caption-show-icon: true;
     // C# MinimizeBox/MaximizeBox — only the sizable top-level forms
-    // (launcher MainForm, EditCSharpForm, ColorPickerForm) show them.
+    // (launcher MainForm, EditCSharpForm) show them. FixedToolWindow
+    // (ColorPickerForm) never shows min/max: the style ignores both
+    // box properties, so its caption is close-only.
     in property <bool> caption-show-min: false;
     in property <bool> caption-show-max: false;
     // Restore-glyph state while the window is zoomed.
