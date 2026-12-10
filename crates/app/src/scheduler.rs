@@ -38,6 +38,25 @@
 //!   surfaces as [`ApplyOutcome::Failed`] instead of an unconditional
 //!   `Applied` (runners without a status channel keep the old
 //!   best-effort `Applied`).
+//! - **Linux**: a marker-delimited block in the user's crontab
+//!   (`# openrecorder-begin/end: <task>`), installed via
+//!   `(crontab -l | sed .../d; printf ... ) | crontab -` — the cron
+//!   analogue of the launchd plist / schtasks task. Daily/Weekly/
+//!   Monthly/OneTime map to one cron line; Hourly maps to `*/N`,
+//!   `MM */H`, or an anchored daily line-set when the interval divides
+//!   the 24-hour day. Intervals cron cannot express at all (e.g. every
+//!   70 minutes — neither sub-hour, whole-hour, nor a divisor of 1440)
+//!   report [`ApplyOutcome::Failed`] rather than silently running at
+//!   the wrong cadence. OneTime lines self-delete after firing
+//!   (`; crontab -l | grep -v -F '<marker>' | crontab -` — a
+//!   bare-marker filter, not the `sed` range, so the embedded marker
+//!   text cannot cut the range short), since a date-specific
+//!   cron line would otherwise re-fire every year. Like the Windows
+//!   backend, `apply_all` dedups through the `scheduled.applied.json`
+//!   sidecar fingerprint — a user-deleted block is not resurrected
+//!   (the recorded spec no longer matches once the entry is edited,
+//!   so the heal path still works). `crontab` missing (no cron
+//!   installed) surfaces as `Failed`, not a silent no-op.
 //! - **other platforms**: [`ApplyOutcome::UnsupportedPlatform`]; the C#
 //!   `OperatingSystem.IsMacOS()/IsWindows()` chain silently no-ops there,
 //!   we surface the outcome so callers can report it.
@@ -531,6 +550,10 @@ impl ScheduledMacros {
     ///   Windows analogue of the macOS plist probe + identical-plist
     ///   skip). A changed entry (edited `scheduled.json`, moved exe)
     ///   still re-registers — the heal path is preserved.
+    /// - **Linux**: same shape as Windows — the gate is the cron-spec
+    ///   marker ([`cron_spec_is_current`]); the crontab itself cannot
+    ///   be probed without output capture, so an unchanged spec is
+    ///   skipped and a user-deleted block stays deleted.
     /// - **other platforms**: always `true`; `apply` reports
     ///   [`ApplyOutcome::UnsupportedPlatform` anyway.
     fn apply_all_gate(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
@@ -538,6 +561,8 @@ impl ScheduledMacros {
             Self::plist_path(m, &env.launchd_dir).exists()
         } else if cfg!(windows) {
             !self.schtasks_spec_is_current(m, env)
+        } else if cfg!(target_os = "linux") {
+            !self.cron_spec_is_current(m, env)
         } else {
             true
         }
@@ -604,11 +629,29 @@ impl ScheduledMacros {
                 // runner without a status channel reports `None` and
                 // stays best-effort `Applied`, matching the C# `Run`
                 // swallow.
-                Some(false) => {
-                    ApplyOutcome::Failed("schtasks /create failed".to_string())
-                }
+                Some(false) => ApplyOutcome::Failed("schtasks /create failed".to_string()),
                 _ => {
                     self.record_schtasks_marker(m, env);
+                    ApplyOutcome::Applied
+                }
+            }
+        } else if cfg!(target_os = "linux") {
+            match self.write_crontab(m, hh, mm, env) {
+                // The interval cannot be expressed as a cron schedule
+                // at all — fail loudly (and, via `register`, do NOT
+                // persist a phantom entry) instead of running the
+                // macro at the wrong cadence.
+                Err(e) => ApplyOutcome::Failed(e),
+                // `crontab` reported failure (nonzero exit / spawn
+                // error — e.g. no cron installed): same
+                // `RegisterTaskDefinition` throw analogue as the
+                // schtasks arm. `None` (status unknown) stays
+                // best-effort `Applied` like the C# `Run` swallow.
+                Ok(Some(false)) => ApplyOutcome::Failed(
+                    "crontab failed to install the scheduled task (is cron installed?)".to_string(),
+                ),
+                Ok(_) => {
+                    self.record_cron_marker(m, env);
                     ApplyOutcome::Applied
                 }
             }
@@ -633,6 +676,14 @@ impl ScheduledMacros {
                 ],
             );
             self.remove_schtasks_marker(m);
+        } else if cfg!(target_os = "linux") {
+            // Fire-and-forget like the other backends: a missing
+            // `crontab` binary or an already-absent block is not an
+            // error worth surfacing (there is no unschedule UI).
+            let _ = env
+                .runner
+                .try_run_argv("sh", &["-c".to_string(), cron_remove_script(m)]);
+            self.remove_cron_marker(m);
         }
     }
 
@@ -716,6 +767,33 @@ impl ScheduledMacros {
         env.runner.try_run_argv("schtasks", &args)
     }
 
+    // ---------------- Linux: crontab ----------------
+    //
+    // The cron analogue of `write_launchd` / `write_schtasks`: the
+    // entry becomes a marker-delimited block in the user's crontab
+    // (see [`cron_upsert_script`]). `crontab` has no cheap existence
+    // probe without output capture, so `apply_all` dedup reuses the
+    // same `scheduled.applied.json` sidecar as the schtasks backend
+    // ([`record_cron_marker`] / [`cron_spec_is_current`]).
+    //
+    // Returns the child's exit status when the runner can report one
+    // ([`CommandRunner::try_run_argv`]); `None` means "unknown" and
+    // the caller treats it like the C# `Run` swallow — `Applied`.
+    // `Err` means the interval cannot be expressed as a cron schedule
+    // at all ([`cron_schedule_exprs`]) — nothing is run, so the
+    // caller can report `Failed` instead of installing a wrong
+    // cadence.
+    fn write_crontab(
+        &self,
+        m: &ScheduledMacro,
+        hh: i32,
+        mm: i32,
+        env: &SchedulerEnv,
+    ) -> Result<Option<bool>, String> {
+        let script = cron_upsert_script(m, &env.exe, hh, mm)?;
+        Ok(env.runner.try_run_argv("sh", &["-c".to_string(), script]))
+    }
+
     // ---------------- Windows: applied-spec marker ----------------
     //
     // `schtasks /query` cannot be probed for existence without output
@@ -740,13 +818,11 @@ impl ScheduledMacros {
             .unwrap_or_default()
     }
 
-    /// Persist `m`'s current spec fingerprint under its task name —
-    /// called after a `/create` that did not report failure, so the
-    /// next `apply_all` skips the identical re-registration.
-    fn record_schtasks_marker(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
+    /// Generic sidecar write: record `spec` under `task`.
+    fn record_applied_marker(&self, task: &str, spec: &str) {
         let path = self.applied_markers_path();
         let mut map = self.load_applied_markers();
-        map.insert(task_name(m), schtasks_spec_key(m, &env.exe));
+        map.insert(task.to_string(), spec.to_string());
         if let Ok(json) = serde_json::to_string(&map) {
             if let Some(dir) = path.parent() {
                 let _ = fs::create_dir_all(dir);
@@ -755,12 +831,12 @@ impl ScheduledMacros {
         }
     }
 
-    /// Drop `m`'s marker on `remove` — a re-added identical entry must
-    /// not look "already applied" to the next `apply_all`.
-    fn remove_schtasks_marker(&self, m: &ScheduledMacro) {
+    /// Generic sidecar delete: drop `task`'s marker; remove the file
+    /// when the map empties so no empty sidecar lingers.
+    fn remove_applied_marker(&self, task: &str) {
         let path = self.applied_markers_path();
         let mut map = self.load_applied_markers();
-        if map.remove(&task_name(m)).is_none() {
+        if map.remove(task).is_none() {
             return;
         }
         if map.is_empty() {
@@ -772,15 +848,53 @@ impl ScheduledMacros {
         }
     }
 
+    /// Whether the recorded marker already covers `spec` for `task`.
+    fn applied_spec_is_current(&self, task: &str, spec: &str) -> bool {
+        self.load_applied_markers()
+            .get(task)
+            .is_some_and(|k| k == spec)
+    }
+
+    /// Persist `m`'s current spec fingerprint under its task name —
+    /// called after a `/create` that did not report failure, so the
+    /// next `apply_all` skips the identical re-registration.
+    fn record_schtasks_marker(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
+        self.record_applied_marker(&task_name(m), &schtasks_spec_key(m, &env.exe));
+    }
+
+    /// Drop `m`'s marker on `remove` — a re-added identical entry must
+    /// not look "already applied" to the next `apply_all`.
+    fn remove_schtasks_marker(&self, m: &ScheduledMacro) {
+        self.remove_applied_marker(&task_name(m));
+    }
+
     /// Whether the recorded marker already covers `m`'s CURRENT spec —
     /// i.e. `/create` was already emitted for exactly this entry+exe and
     /// `apply_all` can skip it. A missing/corrupt marker file or a
     /// changed entry/exe reports `false` (register again — the heal
     /// path).
     fn schtasks_spec_is_current(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
-        self.load_applied_markers()
-            .get(&task_name(m))
-            .is_some_and(|k| k == &schtasks_spec_key(m, &env.exe))
+        self.applied_spec_is_current(&task_name(m), &schtasks_spec_key(m, &env.exe))
+    }
+
+    /// Linux analogue of [`record_schtasks_marker`]: persist the cron
+    /// spec fingerprint after a crontab install that did not report
+    /// failure. The fingerprint is prefixed `cron:` so a home
+    /// directory shared across a dual-boot (same `scheduled.json` +
+    /// sidecar, different OS) cannot mistake a schtasks fingerprint
+    /// for a cron one.
+    fn record_cron_marker(&self, m: &ScheduledMacro, env: &SchedulerEnv) {
+        self.record_applied_marker(&task_name(m), &cron_spec_key(m, &env.exe));
+    }
+
+    /// Linux analogue of [`remove_schtasks_marker`].
+    fn remove_cron_marker(&self, m: &ScheduledMacro) {
+        self.remove_applied_marker(&task_name(m));
+    }
+
+    /// Linux analogue of [`schtasks_spec_is_current`].
+    fn cron_spec_is_current(&self, m: &ScheduledMacro, env: &SchedulerEnv) -> bool {
+        self.applied_spec_is_current(&task_name(m), &cron_spec_key(m, &env.exe))
     }
 }
 
@@ -796,6 +910,199 @@ fn schtasks_spec_key(m: &ScheduledMacro, exe: &str) -> String {
     // serializing the (exe, entry) tuple yields a deterministic,
     // collision-free fingerprint for the marker map.
     serde_json::to_string(&(exe, m)).unwrap_or_default()
+}
+
+/// Stable fingerprint of everything the cron block derives from the
+/// entry + exe — same shape as [`schtasks_spec_key`] (the raw entry
+/// fields, so the fingerprint stays stable across launches), prefixed
+/// `cron:` so the shared sidecar map cannot confuse it with a
+/// schtasks fingerprint on a dual-booted home directory.
+fn cron_spec_key(m: &ScheduledMacro, exe: &str) -> String {
+    format!(
+        "cron:{}",
+        serde_json::to_string(&(exe, m)).unwrap_or_default()
+    )
+}
+
+// ---------------- Linux: crontab ----------------
+
+/// Marker-safe task name for the cron block delimiters: only
+/// `[A-Za-z0-9._-]` survive, everything else becomes `_`. The raw
+/// task name can contain spaces, slashes (legal in Unix filenames)
+/// and shell/`sed`-regex metacharacters, none of which may appear in
+/// a `sed '/.../,/.../d'` address or a crontab comment token — and a
+/// newline in a crafted file name must never split the block.
+pub fn cron_marker(m: &ScheduledMacro) -> String {
+    task_name(m)
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// The cron schedule fields (`minute hour dom month dow`) for `m` —
+/// one line per firing pattern. `hh`/`mm` come from [`parse_time`]
+/// (clamped again defensively — this fn is `pub`).
+///
+/// - Daily: `MM HH * * *`; Weekly: `MM HH * * DOW` (0=Sunday, like
+///   the stored `DayOfWeek`; out-of-range means every day, the
+///   `AllDays` fallback the launchd/schtasks arms use); Monthly:
+///   `MM HH DOM * *` (day clamped 1..=31); OneTime: the picked
+///   date+time from [`onetime_start`] (a past pick rolls forward
+///   like the other backends' run-ASAP-once).
+/// - Hourly: total minutes `T = hours*60 + minutes`, clamped to
+///   1..=1439 like the schtasks `/mo` domain. `T <= 59` becomes
+///   `*/T * * * *`; a whole number of hours becomes `MM */H * * *`
+///   (minute anchored to `mm`); when `T` divides the 1440-minute day
+///   it becomes one line per firing minute-of-day anchored at
+///   `hh:mm` (e.g. every 90 minutes from 14:30 -> 16 lines).
+///
+/// `Err` when cron cannot express the interval at all (e.g. every 70
+/// minutes — neither sub-hour, whole-hour, nor a divisor of 1440):
+/// cron has no minute-step past 59 and no multi-day period, so the
+/// caller must fail loudly instead of installing a wrong cadence.
+pub fn cron_schedule_exprs(m: &ScheduledMacro, hh: i32, mm: i32) -> Result<Vec<String>, String> {
+    let (hh, mm) = (hh.clamp(0, 23), mm.clamp(0, 59));
+    match m.frequency {
+        Frequency::Daily => Ok(vec![format!("{mm} {hh} * * *")]),
+        Frequency::Weekly => {
+            let dow = if (0..=6).contains(&m.day_of_week) {
+                m.day_of_week.to_string()
+            } else {
+                "*".to_string()
+            };
+            Ok(vec![format!("{mm} {hh} * * {dow}")])
+        }
+        Frequency::Monthly => Ok(vec![format!(
+            "{mm} {hh} {} * *",
+            m.day_of_month.clamp(1, 31)
+        )]),
+        Frequency::OneTime => {
+            let start = onetime_start(m, hh, mm);
+            Ok(vec![format!(
+                "{} {} {} {} *",
+                start.minute(),
+                start.hour(),
+                start.day(),
+                start.month()
+            )])
+        }
+        Frequency::Hourly => {
+            // Same clamps as the schtasks `/mo` arm and the launchd
+            // `StartInterval`: non-negative operands, total minutes
+            // 1..=1439. i64 math keeps a huge crafted hours value
+            // from wrapping negative before the clamp.
+            let total = (i64::from(m.interval_hours.max(0)) * 60
+                + i64::from(m.interval_minutes.max(0)))
+            .clamp(1, 1439);
+            if total <= 59 {
+                Ok(vec![format!("*/{total} * * * *")])
+            } else if total % 60 == 0 {
+                Ok(vec![format!("{mm} */{} * * *", total / 60)])
+            } else if 1440 % total == 0 {
+                // Anchored daily set: every `total` minutes starting
+                // at `hh:mm`, wrapping past midnight (the pattern
+                // repeats daily exactly because `total` divides 1440).
+                let start = i64::from(hh) * 60 + i64::from(mm);
+                let count = 1440 / total;
+                Ok((0..count)
+                    .map(|k| {
+                        let t = (start + k * total) % 1440;
+                        format!("{} {} * * *", t % 60, t / 60)
+                    })
+                    .collect())
+            } else {
+                Err(format!(
+                    "cron cannot express an every-{total}-minute interval \
+                     (intervals must be sub-hour, a whole number of hours, \
+                     or divide the 24-hour day)"
+                ))
+            }
+        }
+    }
+}
+
+/// The command a cron line runs: `<exe> '<file>' /a /c` — the same
+/// shell-open autoplay+autoclose path the launchd plist and schtasks
+/// `/tr` use. Both paths are single-quote escaped ([`sh_single_quote`])
+/// so spaces/`$`/backticks cannot break or inject.
+///
+/// OneTime appends a self-deletion: a date-specific cron line would
+/// otherwise re-fire every year, but the original fires once — after
+/// the macro plays, the line removes its own block from the crontab.
+/// (The removal runs even if the exe fails to spawn: "once" still
+/// means once.)
+///
+/// The self-deletion is a bare-marker `grep -v -F`, NOT the `sed
+/// '/begin/,/end/d'` range the upsert/remove scripts use: the cron
+/// line itself would contain the `# openrecorder-end:` text, and
+/// `sed` would treat that embedded text as the range end — deleting
+/// only through the cron line and orphaning the real end marker
+/// (caught by the stub-crontab fire simulation). A OneTime block is
+/// exactly three lines and every one contains the bare marker (begin
+/// line, end line, and this line via the removal command itself), so
+/// the fixed-string filter removes the whole block and nothing else.
+fn cron_command(m: &ScheduledMacro, exe: &str, marker: &str) -> String {
+    let base = format!(
+        "{} {} /a /c",
+        sh_single_quote(exe),
+        sh_single_quote(&m.file)
+    );
+    if m.frequency == Frequency::OneTime {
+        format!("{base} ; crontab -l 2>/dev/null | grep -v -F '{marker}' | crontab -")
+    } else {
+        base
+    }
+}
+
+/// The `sh -c` script installing `m`'s crontab block: read the current
+/// crontab (empty when none exists — `crontab -l` fails, stderr
+/// swallowed), delete any previous block for this task (the `sed`
+/// range delete makes the upsert idempotent and lets a re-registered
+/// entry replace the old cadence), append the new block, pipe the
+/// result back into `crontab -`.
+///
+/// The block lines go through `printf '%s\n'` as individually
+/// single-quoted arguments (via [`sh_single_quote`]) rather than a
+/// heredoc, so a `.mcr`/exe path containing quotes or `$` cannot
+/// break out of the script. The script itself contains no double
+/// quotes, so the default [`CommandRunner::run_argv`] naive quoting
+/// round-trips it unchanged for runners without a status channel.
+pub fn cron_upsert_script(
+    m: &ScheduledMacro,
+    exe: &str,
+    hh: i32,
+    mm: i32,
+) -> Result<String, String> {
+    let marker = cron_marker(m);
+    let exprs = cron_schedule_exprs(m, hh, mm)?;
+    let cmd = cron_command(m, exe, &marker);
+    let mut lines = vec![format!("# openrecorder-begin: {marker}")];
+    for expr in exprs {
+        lines.push(format!("{expr} {cmd}"));
+    }
+    lines.push(format!("# openrecorder-end: {marker}"));
+    let quoted: Vec<String> = lines.iter().map(|l| sh_single_quote(l)).collect();
+    Ok(format!(
+        "(crontab -l 2>/dev/null | sed '/# openrecorder-begin: {marker}/,/# openrecorder-end: {marker}/d'; printf '%s\\n' {}) | crontab -",
+        quoted.join(" ")
+    ))
+}
+
+/// The `sh -c` script removing `m`'s crontab block (used by
+/// [`ScheduledMacros::remove`]): same `sed` range delete, piped back
+/// into `crontab -`. Installing an empty crontab when the block was
+/// the only entry is harmless (Vixie cron treats it as "no crontab").
+pub fn cron_remove_script(m: &ScheduledMacro) -> String {
+    let marker = cron_marker(m);
+    format!(
+        "crontab -l 2>/dev/null | sed '/# openrecorder-begin: {marker}/,/# openrecorder-end: {marker}/d' | crontab -"
+    )
 }
 
 // ---------------- shared helpers (C# private statics) ----------------
@@ -974,13 +1281,7 @@ fn onetime_candidate(m: &ScheduledMacro, hh: i32, mm: i32) -> NaiveDateTime {
         return first_run_date(m);
     };
     NaiveDate::from_ymd_opt(first.year(), first.month(), first.day())
-        .and_then(|d| {
-            d.and_hms_opt(
-                hh.clamp(0, 23) as u32,
-                mm.clamp(0, 59) as u32,
-                0,
-            )
-        })
+        .and_then(|d| d.and_hms_opt(hh.clamp(0, 23) as u32, mm.clamp(0, 59) as u32, 0))
         .unwrap_or(first)
 }
 
@@ -1755,10 +2056,19 @@ mod tests {
         let mut m = entry(Frequency::Daily);
         m.file = "/tmp/a&b<c>.mcr".into();
         let plist = launchd_plist(&m, "/opt/open&rec", 9, 5);
-        assert!(plist.contains("<string>/tmp/a&amp;b&lt;c&gt;.mcr</string>"), "{plist}");
-        assert!(plist.contains("<string>/opt/open&amp;rec</string>"), "{plist}");
+        assert!(
+            plist.contains("<string>/tmp/a&amp;b&lt;c&gt;.mcr</string>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<string>/opt/open&amp;rec</string>"),
+            "{plist}"
+        );
         // The Label derives from the same file name -> also escaped.
-        assert!(plist.contains("<string>a&amp;b&lt;c&gt;.mcr - Macro</string>"), "{plist}");
+        assert!(
+            plist.contains("<string>a&amp;b&lt;c&gt;.mcr - Macro</string>"),
+            "{plist}"
+        );
         // `&` is escaped before the entities it introduces are seen.
         assert!(!plist.contains("&amp;lt;"), "{plist}");
         assert!(!plist.contains("a&b"), "{plist}");
@@ -1821,7 +2131,10 @@ mod tests {
         let plist = launchd_plist(&m, "exe", 9, 5);
         let start = plist_onetime_datetime(&plist);
         let now = Local::now().naive_local();
-        assert!(start > now, "rolled start {start} not in future (now {now})");
+        assert!(
+            start > now,
+            "rolled start {start} not in future (now {now})"
+        );
         assert!(
             start <= now + Duration::minutes(2),
             "rolled start {start} too far ahead (now {now})"
@@ -1856,7 +2169,10 @@ mod tests {
             .and_hms_opt(st_parts[0], st_parts[1], 0)
             .unwrap();
         let now = Local::now().naive_local();
-        assert!(start > now, "schtasks /sd//st {start} not in future (now {now})");
+        assert!(
+            start > now,
+            "schtasks /sd//st {start} not in future (now {now})"
+        );
         assert!(
             start <= now + Duration::minutes(2),
             "schtasks start {start} too far ahead (now {now})"
@@ -2195,7 +2511,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     #[test]
     fn apply_other_platform_is_unsupported() {
         let dir = tmpdir("apply_other");
@@ -2211,6 +2527,265 @@ mod tests {
         let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
         assert_eq!(store.apply(&m, &env), ApplyOutcome::UnsupportedPlatform);
         assert!(rec.calls().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------- Linux: crontab backend (APP-2) ----------
+
+    #[test]
+    fn cron_exprs_recurring_frequencies() {
+        let m = entry(Frequency::Daily);
+        assert_eq!(cron_schedule_exprs(&m, 14, 30).unwrap(), ["30 14 * * *"]);
+
+        let m = entry(Frequency::Weekly);
+        assert_eq!(cron_schedule_exprs(&m, 14, 30).unwrap(), ["30 14 * * 3"]);
+
+        let mut m = entry(Frequency::Weekly);
+        m.day_of_week = 9; // out-of-range -> AllDays -> every day
+        assert_eq!(cron_schedule_exprs(&m, 14, 30).unwrap(), ["30 14 * * *"]);
+
+        let m = entry(Frequency::Monthly);
+        assert_eq!(cron_schedule_exprs(&m, 14, 30).unwrap(), ["30 14 15 * *"]);
+    }
+
+    #[test]
+    fn cron_exprs_onetime_uses_picked_date() {
+        // entry() has FirstRun 2099-06-10T09:15; Time 14:30 -> the
+        // OneTime line fires 2099-06-10 14:30.
+        let m = entry(Frequency::OneTime);
+        assert_eq!(cron_schedule_exprs(&m, 14, 30).unwrap(), ["30 14 10 6 *"]);
+    }
+
+    #[test]
+    fn cron_exprs_hourly_arms() {
+        // Sub-hour: */N.
+        let mut m = entry(Frequency::Hourly);
+        m.interval_hours = 0;
+        m.interval_minutes = 30;
+        assert_eq!(cron_schedule_exprs(&m, 14, 30).unwrap(), ["*/30 * * * *"]);
+
+        // Whole hours: minute anchored to `mm`.
+        m.interval_hours = 2;
+        m.interval_minutes = 0;
+        assert_eq!(cron_schedule_exprs(&m, 14, 30).unwrap(), ["30 */2 * * *"]);
+
+        // Divides the day (90 min): one line per firing minute-of-day
+        // anchored at 14:30 — 16 lines, first/last spot-checked.
+        m.interval_hours = 1;
+        m.interval_minutes = 30;
+        let lines = cron_schedule_exprs(&m, 14, 30).unwrap();
+        assert_eq!(lines.len(), 16);
+        assert_eq!(lines[0], "30 14 * * *");
+        assert_eq!(lines[1], "0 16 * * *");
+        assert_eq!(lines[15], "0 13 * * *");
+
+        // Inexpressible (70 min): loud error, no silent wrong cadence.
+        m.interval_hours = 1;
+        m.interval_minutes = 10;
+        assert!(cron_schedule_exprs(&m, 14, 30).is_err());
+    }
+
+    #[test]
+    fn cron_marker_sanitizes_task_name() {
+        let m = file_entry("/tmp/my macro (1).mcr", Frequency::Daily);
+        assert_eq!(cron_marker(&m), "my_macro__1_.mcr_-_Macro");
+    }
+
+    #[test]
+    fn cron_onetime_command_self_removes_after_firing() {
+        let m = entry(Frequency::OneTime);
+        assert_eq!(
+            cron_command(&m, "/usr/local/bin/openrecorder", "test.mcr_-_Macro"),
+            "'/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c ; \
+             crontab -l 2>/dev/null | grep -v -F 'test.mcr_-_Macro' | crontab -"
+        );
+        let m = entry(Frequency::Daily);
+        assert_eq!(
+            cron_command(&m, "/usr/local/bin/openrecorder", "x"),
+            "'/usr/local/bin/openrecorder' '/tmp/macros/test.mcr' /a /c"
+        );
+    }
+
+    #[test]
+    fn cron_upsert_script_installs_marker_block() {
+        let m = entry(Frequency::Daily);
+        let script = cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap();
+        assert!(
+            script.contains("# openrecorder-begin: test.mcr_-_Macro"),
+            "{script}"
+        );
+        assert!(
+            script.contains("# openrecorder-end: test.mcr_-_Macro"),
+            "{script}"
+        );
+        assert!(script.contains("30 14 * * *"), "{script}");
+        assert!(script.contains("/usr/local/bin/openrecorder"), "{script}");
+        assert!(script.contains("/tmp/macros/test.mcr"), "{script}");
+        assert!(script.contains("/a /c"), "{script}");
+        assert!(
+            script.starts_with("(crontab -l 2>/dev/null | sed "),
+            "{script}"
+        );
+        assert!(script.ends_with(" | crontab -"), "{script}");
+        // No double quotes anywhere in the script — the default
+        // `run_argv` naive quoting round-trips it unchanged.
+        assert!(!script.contains('"'), "{script}");
+
+        // OneTime installs the self-removal too (two `crontab -l`s:
+        // the outer upsert pipeline + the firing line's own cleanup).
+        let m = entry(Frequency::OneTime);
+        let script = cron_upsert_script(&m, "/usr/local/bin/openrecorder", 14, 30).unwrap();
+        assert!(script.contains("30 14 10 6 *"), "{script}");
+        assert_eq!(script.matches("crontab -l").count(), 2, "{script}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_linux_registers_crontab_and_records_marker() {
+        let dir = tmpdir("apply_linux");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut m = entry(Frequency::Daily);
+        m.file = mcr.to_string_lossy().into_owned();
+
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, "sh");
+        assert!(calls[0].1.contains("crontab"), "{}", calls[0].1);
+        assert!(calls[0].1.contains("30 14 * * *"), "{}", calls[0].1);
+        // Marker sidecar recorded with the cron: prefix.
+        let markers = fs::read_to_string(dir.join("scheduled.applied.json")).unwrap();
+        assert!(markers.contains("cron:"), "{markers}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_all_linux_skips_unchanged_but_heals_edited() {
+        let dir = tmpdir("apply_all_linux");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut m = entry(Frequency::Daily);
+        m.file = mcr.to_string_lossy().into_owned();
+
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+        assert_eq!(rec.calls().len(), 1);
+
+        // Startup heal path: identical spec is skipped — no second
+        // crontab install, no re-report.
+        let mut loaded = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        loaded.all.push(m.clone());
+        loaded.apply_all(&env);
+        assert_eq!(rec.calls().len(), 1, "unchanged spec must not re-install");
+
+        // An edited entry heals: the marker no longer matches.
+        let mut edited = m.clone();
+        edited.time = "15:30".into();
+        loaded.all[0] = edited;
+        loaded.apply_all(&env);
+        assert_eq!(rec.calls().len(), 2, "edited spec must re-install");
+        assert!(
+            rec.calls()[1].1.contains("30 15 * * *"),
+            "{:?}",
+            rec.calls()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remove_linux_deletes_block_and_marker() {
+        let dir = tmpdir("remove_linux");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let mut m = entry(Frequency::Daily);
+        m.file = mcr.to_string_lossy().into_owned();
+
+        let store = ScheduledMacros::at_path(dir.join("scheduled.json"));
+        assert_eq!(store.apply(&m, &env), ApplyOutcome::Applied);
+        assert!(dir.join("scheduled.applied.json").exists());
+
+        store.remove(&m, &env);
+        let calls = rec.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[1].0, "sh");
+        assert!(
+            calls[1].1.contains(
+                "crontab -l 2>/dev/null | sed '/# openrecorder-begin: test.mcr_-_Macro/,/# openrecorder-end: test.mcr_-_Macro/d' | crontab -"
+            ),
+            "{}",
+            calls[1].1
+        );
+        assert!(
+            !dir.join("scheduled.applied.json").exists(),
+            "marker must be dropped"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn register_linux_applies_and_persists() {
+        // F9 fixed on Linux: the entry now fires (crontab block) instead
+        // of persisting as a never-applied phantom.
+        let dir = tmpdir("register_linux");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let pm = mcr.to_string_lossy().into_owned();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store_path = dir.join("scheduled.json");
+        let mut store = ScheduledMacros::at_path(store_path.clone());
+
+        let outcome = store.register(&file_entry(&pm, Frequency::Daily), &env);
+        assert_eq!(outcome, ApplyOutcome::Applied);
+        assert_eq!(rec.calls().len(), 1, "a crontab install must run");
+        assert_eq!(store.all.len(), 1);
+        assert!(store_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_linux_inexpressible_hourly_fails_without_persisting() {
+        let dir = tmpdir("apply_linux_bad");
+        fs::create_dir_all(&dir).unwrap();
+        let mcr = dir.join("test.mcr");
+        fs::write(&mcr, "DELAY : 1\n").unwrap();
+        let pm = mcr.to_string_lossy().into_owned();
+
+        let rec = Rec::default();
+        let env = test_env(rec.clone(), dir.join("LaunchAgents"));
+        let store_path = dir.join("scheduled.json");
+        let mut store = ScheduledMacros::at_path(store_path.clone());
+
+        let mut m = file_entry(&pm, Frequency::Hourly);
+        m.interval_hours = 1;
+        m.interval_minutes = 10; // every 70 minutes — cron cannot express
+        let outcome = store.register(&m, &env);
+        assert!(matches!(outcome, ApplyOutcome::Failed(_)), "{outcome:?}");
+        assert!(
+            rec.calls().is_empty(),
+            "nothing installed for a bad interval"
+        );
+        assert!(store.all.is_empty(), "Failed must not persist a phantom");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2310,7 +2885,10 @@ mod tests {
         assert_eq!(entries.len(), 2);
         for m in &entries {
             let year = first_run_date(m).year();
-            assert!((2024..=2100).contains(&year), "year {year} — fallback missed");
+            assert!(
+                (2024..=2100).contains(&year),
+                "year {year} — fallback missed"
+            );
         }
     }
 
@@ -2451,7 +3029,10 @@ mod tests {
             1,
             "identical plist must not be unload;loaded (F4 clock reset)"
         );
-        assert!(!plist_b.exists(), "deleted/never-created agent resurrected (F3)");
+        assert!(
+            !plist_b.exists(),
+            "deleted/never-created agent resurrected (F3)"
+        );
 
         // Change A's schedule -> heal path rewrites + reloads A only;
         // B stays dead (per-entry probe, not all-or-nothing).
@@ -2599,7 +3180,11 @@ mod tests {
 
         store.apply_all(&env);
         let calls = rec.calls();
-        assert_eq!(calls.len(), 1, "past OneTime must not be re-created: {calls:?}");
+        assert_eq!(
+            calls.len(),
+            1,
+            "past OneTime must not be re-created: {calls:?}"
+        );
         assert!(calls[0].1.contains("/sc once"), "{:?}", calls[0]);
         assert!(
             calls[0].1.contains("future.mcr"),
@@ -2612,13 +3197,21 @@ mod tests {
         // entry's unchanged spec is deduped by the applied-marker
         // (b2q) — no second /create at all.
         store.apply_all(&env);
-        assert_eq!(rec.calls().len(), 1, "past OneTime re-armed / spec not deduped");
+        assert_eq!(
+            rec.calls().len(),
+            1,
+            "past OneTime re-armed / spec not deduped"
+        );
 
         // Heal path preserved: editing the future entry's schedule
         // changes its spec fingerprint -> one re-/create.
         store.all[1].time = "12:00".into();
         store.apply_all(&env);
-        assert_eq!(rec.calls().len(), 2, "changed future OneTime lost its heal path");
+        assert_eq!(
+            rec.calls().len(),
+            2,
+            "changed future OneTime lost its heal path"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2661,7 +3254,10 @@ mod tests {
         assert_eq!(rec.calls()[0].0, "schtasks");
         // C# `RegisterTaskDefinition` throws BEFORE the entry is added —
         // nothing persisted, no marker recorded.
-        assert!(store.all.is_empty(), "failed apply must not persist the entry");
+        assert!(
+            store.all.is_empty(),
+            "failed apply must not persist the entry"
+        );
         assert!(!store_path.exists());
         assert!(!dir.join("scheduled.applied.json").exists());
 
@@ -2709,7 +3305,11 @@ mod tests {
 
         // Same task name -> the second register REPLACES the first
         // entry: one store row pointing at the last-registered file.
-        assert_eq!(store.all.len(), 1, "colliding basename must not leave a phantom");
+        assert_eq!(
+            store.all.len(),
+            1,
+            "colliding basename must not leave a phantom"
+        );
         assert_eq!(task_name(&store.all[0]), "x.mcr - Macro");
         assert_eq!(store.all[0].file, pb);
         assert_eq!(store.all[0].frequency, Frequency::Weekly);
@@ -2755,7 +3355,10 @@ mod tests {
         assert_eq!(plists.len(), 1, "expected single shared plist: {plists:?}");
         assert_eq!(plists[0].file_name().unwrap(), "x.mcr - Macro.plist");
         let plist = fs::read_to_string(&plists[0]).unwrap();
-        assert!(plist.contains(&pb), "last-registered entry must win: {plist}");
+        assert!(
+            plist.contains(&pb),
+            "last-registered entry must win: {plist}"
+        );
         assert!(!plist.contains(&pa), "{plist}");
         // Each register still ran its own unload;load.
         assert_eq!(rec.calls().len(), 2);
@@ -2809,13 +3412,16 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// F9 (bug NOT fixed, pinned): on Linux `apply` returns
-    /// `UnsupportedPlatform` but `register` still upserts + saves —
-    /// `scheduled.json` accumulates entries that were never applied to
-    /// any OS scheduler, and the UI shows no message (only `Failed`
-    /// gets a dialog; `UnsupportedPlatform` is `eprintln!`-only).
+    /// F9 (bug NOT fixed, pinned — non-Linux/macOS/Windows unix only):
+    /// on those platforms `apply` returns `UnsupportedPlatform` but
+    /// `register` still upserts + saves — `scheduled.json` accumulates
+    /// entries that were never applied to any OS scheduler, and the UI
+    /// shows no message (only `Failed` gets a dialog;
+    /// `UnsupportedPlatform` is `eprintln!`-only). Linux used to share
+    /// this bug; the cron backend fixed it there (see
+    /// `register_linux_applies_and_persists`).
     /// The original is Windows-only; xplat behaviour unverifiable.
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     #[test]
     fn register_unsupported_platform_still_persists_entry() {
         let dir = tmpdir("unsupported_persist");
@@ -2831,7 +3437,10 @@ mod tests {
 
         let outcome = store.register(&file_entry(&pm, Frequency::Daily), &env);
         assert_eq!(outcome, ApplyOutcome::UnsupportedPlatform);
-        assert!(rec.calls().is_empty(), "no OS command on unsupported platform");
+        assert!(
+            rec.calls().is_empty(),
+            "no OS command on unsupported platform"
+        );
         // ...yet the entry IS persisted — a never-applied phantom.
         assert_eq!(store.all.len(), 1);
         assert!(store_path.exists());
@@ -2867,7 +3476,10 @@ mod tests {
                 !plist.contains("<key>Weekday</key>"),
                 "day_of_week={dow} must omit Weekday (AllDays): {plist}"
             );
-            assert!(plist.contains("<key>Hour</key><integer>14</integer>"), "{plist}");
+            assert!(
+                plist.contains("<key>Hour</key><integer>14</integer>"),
+                "{plist}"
+            );
         }
         // In-range values are unchanged: single day on both backends.
         let mut m = entry(Frequency::Weekly);
@@ -2876,7 +3488,10 @@ mod tests {
         let d = args.iter().position(|a| a == "/d").unwrap();
         assert_eq!(args[d + 1], "WED", "{args:?}");
         let plist = launchd_plist(&m, "exe", 14, 30);
-        assert!(plist.contains("<key>Weekday</key><integer>3</integer>"), "{plist}");
+        assert!(
+            plist.contains("<key>Weekday</key><integer>3</integer>"),
+            "{plist}"
+        );
     }
 
     /// F7 (bug NOT fixed, pinned): crafted `IntervalHours=0,
@@ -2923,11 +3538,26 @@ mod tests {
         // launchd: Year/Month/Day from FirstRun's date, Hour/Minute from
         // `Time` — NOT FirstRun's own 09:15.
         let plist = launchd_plist(&m, "exe", 14, 30);
-        assert!(plist.contains("<key>Year</key><integer>2099</integer>"), "{plist}");
-        assert!(plist.contains("<key>Month</key><integer>6</integer>"), "{plist}");
-        assert!(plist.contains("<key>Day</key><integer>10</integer>"), "{plist}");
-        assert!(plist.contains("<key>Hour</key><integer>14</integer>"), "{plist}");
-        assert!(plist.contains("<key>Minute</key><integer>30</integer>"), "{plist}");
+        assert!(
+            plist.contains("<key>Year</key><integer>2099</integer>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<key>Month</key><integer>6</integer>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<key>Day</key><integer>10</integer>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<key>Hour</key><integer>14</integer>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<key>Minute</key><integer>30</integer>"),
+            "{plist}"
+        );
 
         // schtasks agrees: /sd from FirstRun's date, /st from `Time`.
         let args = schtasks_create_argv(&m, "exe", 14, 30);
@@ -3016,13 +3646,22 @@ mod tests {
         // Any spec-relevant change moves the fingerprint.
         let mut changed = m.clone();
         changed.interval_minutes = 45;
-        assert_ne!(schtasks_spec_key(&m, "exe"), schtasks_spec_key(&changed, "exe"));
-        assert_ne!(schtasks_spec_key(&m, "exe"), schtasks_spec_key(&m, "other-exe"));
+        assert_ne!(
+            schtasks_spec_key(&m, "exe"),
+            schtasks_spec_key(&changed, "exe")
+        );
+        assert_ne!(
+            schtasks_spec_key(&m, "exe"),
+            schtasks_spec_key(&m, "other-exe")
+        );
         // A past-FirstRun recurring entry keeps a STABLE key even though
         // the emitted `/sd` clamps to "today" — that is the whole point
         // of fingerprinting the entry, not the argv.
         let mut past = entry(Frequency::Daily);
         past.first_run = "2020-01-01T00:00:00".into();
-        assert_eq!(schtasks_spec_key(&past, "exe"), schtasks_spec_key(&past, "exe"));
+        assert_eq!(
+            schtasks_spec_key(&past, "exe"),
+            schtasks_spec_key(&past, "exe")
+        );
     }
 }
