@@ -6,7 +6,8 @@
 //!     [--runner <path/to/openrecorder-run>]
 //!     [--abortkey <vk|name>] [--abortkeymod <0-15>]
 //!     [--pausekey <vk|name>] [--pausekeymod <0-15>]
-//!     [--hideplaybox] [--blockinput]
+//!     [--hideplaybox[=true|false]] [--blockinput[=true|false]]
+//!     [--licensed[=true|false]] [--force]
 //! ```
 //!
 //! Key arguments accept a Windows VK code or a key name understood by
@@ -17,8 +18,17 @@
 //! Long options also accept the `--name=value` form.
 //! Defaults come from `CompiledExeSettings::default()` (Q+Ctrl abort,
 //! P+Ctrl pause).
+//!
+//! The `--hideplaybox` / `--blockinput` flags default from the live
+//! `settings.json` (the original embeds the live Settings), so a bare
+//! flag only ever SETS them — pass `=false` to unset a seeded value
+//! (e.g. `--hideplaybox=false` when `settings.json` has
+//! `hideplaybox=1`). `--licensed` overrides the persisted licence
+//! check for the 30-command trial cap (bare = licensed); `--force`
+//! skips the overwrite confirmation for an existing `-o` output.
 
-use std::path::PathBuf;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
@@ -31,11 +41,18 @@ struct Args {
     output: Option<PathBuf>,
     runner: Option<PathBuf>,
     settings: eng::CompiledExeSettings,
+    /// `--licensed[=true|false]` — when `Some`, overrides the persisted
+    /// licence check for the trial cap instead of reading the store.
+    licensed_override: Option<bool>,
+    /// `--force` — replace an existing `-o` output without asking.
+    force: bool,
 }
 
 const USAGE: &str = "usage: openrecorder-compile <input.mcr> -o <output.exe> \
      [--runner <path>] [--abortkey <vk|name>] [--abortkeymod <n>] \
-     [--pausekey <vk|name>] [--pausekeymod <n>] [--hideplaybox] [--blockinput]\n\
+     [--pausekey <vk|name>] [--pausekeymod <n>] \
+     [--hideplaybox[=true|false]] [--blockinput[=true|false]] \
+     [--licensed[=true|false]] [--force]\n\
      (long options also accept --name=value; VK codes must be within -65535..=65535)";
 
 fn parse_key(value: &str) -> Result<i32> {
@@ -75,6 +92,47 @@ fn parse_mod(value: &str) -> Result<i32> {
     Ok(v)
 }
 
+/// Parse a `--flag[=true|false]` value. Bare flags are handled by the
+/// caller (they mean `true`); only the `=value` form reaches here, and
+/// only `true`/`false` (any case) are accepted — `--hideplaybox=1`
+/// errors instead of silently meaning something else.
+fn parse_bool_flag(value: &str, flag: &str) -> Result<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => bail!("{flag} expects true or false, got `{value}`\n{USAGE}"),
+    }
+}
+
+/// Ask before replacing an existing `-o` output — the UI compile path
+/// has `confirm_save_overwrite` (`dialog_shell.rs`); the CLI used to
+/// replace silently. Returns `Ok(true)` when the compile may proceed.
+/// `--force` skips the prompt; a non-interactive stdin (EOF) or
+/// anything but `y`/`yes` declines. `stdin`/`stderr` are injected so
+/// tests can drive the prompt without a terminal.
+fn confirm_overwrite<R: BufRead, W: Write>(
+    output: &Path,
+    force: bool,
+    stdin: &mut R,
+    stderr: &mut W,
+) -> Result<bool> {
+    if force || !output.exists() {
+        return Ok(true);
+    }
+    writeln!(
+        stderr,
+        "output {} already exists — overwrite? [y/N] ",
+        output.display()
+    )?;
+    stderr.flush()?;
+    let mut line = String::new();
+    stdin.read_line(&mut line)?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 /// `parse_args_from` outcome: either a `--help` request (print `USAGE`,
 /// exit 0) or fully-parsed arguments.
 #[derive(Debug)]
@@ -93,6 +151,8 @@ fn parse_args() -> Result<Parsed> {
         // seed from the user's settings.json rather than bare defaults —
         // explicit --* flags still override below.
         settings: eng::CompiledExeSettings::from(&eng::load_settings()),
+        licensed_override: None,
+        force: false,
     };
     let argv: Vec<String> = openrecorder_app::cli::env_args_lossy().skip(1).collect();
     parse_args_from(&argv, args)
@@ -178,11 +238,35 @@ fn parse_args_from(argv: &[String], mut args: Args) -> Result<Parsed> {
                 args.settings.pause_play_key_mod =
                     eng::HotkeyModifiers(parse_mod(&opt_value!(inline_val, name, numeric))?);
             }
-            "--hideplaybox" | "--blockinput" | "-h" | "--help" if inline_val.is_some() => {
+            "--hideplaybox" => {
+                // Bare flag sets; `=false` unsets a value seeded from
+                // settings.json (a bare flag could never unset it).
+                args.settings.hide_play_wnd = match inline_val {
+                    Some(v) => parse_bool_flag(v, name)?,
+                    None => true,
+                };
+            }
+            "--blockinput" => {
+                args.settings.block_input_on_playback = match inline_val {
+                    Some(v) => parse_bool_flag(v, name)?,
+                    None => true,
+                };
+            }
+            "--licensed" => {
+                // Bare flag forces licensed; `=false` forces the trial
+                // cap even when the store holds a valid licence.
+                args.licensed_override = Some(match inline_val {
+                    Some(v) => parse_bool_flag(v, name)?,
+                    None => true,
+                });
+            }
+            "--force" if inline_val.is_some() => {
                 bail!("unknown option `{arg}`\n{USAGE}");
             }
-            "--hideplaybox" => args.settings.hide_play_wnd = true,
-            "--blockinput" => args.settings.block_input_on_playback = true,
+            "--force" => args.force = true,
+            "-h" | "--help" if inline_val.is_some() => {
+                bail!("unknown option `{arg}`\n{USAGE}");
+            }
             "-h" | "--help" => return Ok(Parsed::Help),
             _ if name.starts_with('-') => bail!("unknown option `{arg}`\n{USAGE}"),
             _ => positional.push(arg.to_string()),
@@ -247,9 +331,17 @@ fn run() -> Result<()> {
     // command count (and the reminder) are known up front.
     // `verifyResult != VerifyResult.OK` gates the 30-command cap — the
     // CLI reads the same persisted licence (`license.json` / HKCU
-    // import) the UI uses.
+    // import) the UI uses, unless `--licensed[=true|false]` overrides
+    // it (scripted/CI builds where the store isn't the licence to
+    // consult — e.g. `--licensed` on a licensed build machine whose
+    // licence lives outside this VM's store).
     let record = eng::load_license();
-    let licensed = eng::verify_credentials(&record.email, &record.code) == eng::VerifyResult::Ok;
+    let licensed = match args.licensed_override {
+        Some(v) => v,
+        None => {
+            eng::verify_credentials(&record.email, &record.code) == eng::VerifyResult::Ok
+        }
+    };
     // Bytes + `decode_csharp_bytes` (same StreamReader decode
     // `read_text_csharp` performs) — avoids `to_string_lossy` baking
     // U+FFFD into a non-UTF-8 input path before the open (zmp).
@@ -293,6 +385,20 @@ fn run() -> Result<()> {
     if app::paths_same(&output, &runner) {
         bail!("output path is the runner template: {}", output.display());
     }
+    // Overwrite confirmation (UI compatibility: `confirm_save_overwrite`) —
+    // after every validation error above, before any work is done.
+    // A non-interactive stdin (EOF) declines rather than hanging.
+    if !confirm_overwrite(
+        &output,
+        args.force,
+        &mut io::stdin().lock(),
+        &mut io::stderr(),
+    )? {
+        bail!(
+            "aborted: {} already exists (pass --force to overwrite)",
+            output.display()
+        );
+    }
 
     let report = app::compile_commands(&commands, &output, &runner, &args.settings, licensed)?;
     println!(
@@ -327,11 +433,23 @@ mod tests {
             output: None,
             runner: None,
             settings: eng::CompiledExeSettings::default(),
+            licensed_override: None,
+            force: false,
         }
     }
 
     fn parse(parts: &[&str]) -> Result<Parsed> {
         parse_args_from(&argv(parts), fresh_args())
+    }
+
+    /// Parse with `hideplaybox`/`blockinput` SEEDED on, as
+    /// `parse_args` does from a `settings.json` with both set — the
+    /// case a bare flag could never unset before `=false` existed.
+    fn parse_seeded(parts: &[&str]) -> Result<Parsed> {
+        let mut args = fresh_args();
+        args.settings.hide_play_wnd = true;
+        args.settings.block_input_on_playback = true;
+        parse_args_from(&argv(parts), args)
     }
 
     fn args_of(parsed: Parsed) -> Args {
@@ -371,9 +489,116 @@ mod tests {
     }
 
     #[test]
-    fn flag_value_rejected_for_bool_option() {
+    fn bool_flag_value_must_be_true_or_false() {
         let err = parse(&["in.mcr", "-o", "out.exe", "--hideplaybox=1"]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--hideplaybox expects true or false"),
+            "{err:#}"
+        );
+        let err = parse(&["in.mcr", "-o", "out.exe", "--blockinput=yes"]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--blockinput expects true or false"),
+            "{err:#}"
+        );
+        // `-h=...` / `--force=...` are still unknown options.
+        let err = parse(&["in.mcr", "-o", "out.exe", "--force=true"]).unwrap_err();
         assert!(format!("{err:#}").contains("unknown option"), "{err:#}");
+    }
+
+    #[test]
+    fn bool_flag_false_unsets_seeded_flag() {
+        // Seeded on (settings.json) + `=false` -> off: the APP-7 gap
+        // (a bare flag could only ever set).
+        let a = args_of(
+            parse_seeded(&[
+                "in.mcr",
+                "-o",
+                "out.exe",
+                "--hideplaybox=false",
+                "--blockinput=false",
+            ])
+            .unwrap(),
+        );
+        assert!(!a.settings.hide_play_wnd);
+        assert!(!a.settings.block_input_on_playback);
+        // Bare flag still sets, and `=true` is accepted (any case).
+        let a = args_of(parse(&["in.mcr", "-o", "out.exe", "--hideplaybox"]).unwrap());
+        assert!(a.settings.hide_play_wnd);
+        let a = args_of(
+            parse_seeded(&["in.mcr", "-o", "out.exe", "--hideplaybox=TRUE"]).unwrap(),
+        );
+        assert!(a.settings.hide_play_wnd);
+        // Without the flag the seeded value survives untouched.
+        let a = args_of(parse_seeded(&["in.mcr", "-o", "out.exe"]).unwrap());
+        assert!(a.settings.hide_play_wnd);
+        assert!(a.settings.block_input_on_playback);
+    }
+
+    #[test]
+    fn licensed_and_force_flags_parse() {
+        let a = args_of(parse(&["in.mcr", "-o", "out.exe", "--licensed"]).unwrap());
+        assert_eq!(a.licensed_override, Some(true));
+        assert!(!a.force);
+        let a = args_of(
+            parse(&["in.mcr", "-o", "out.exe", "--licensed=false", "--force"]).unwrap(),
+        );
+        assert_eq!(a.licensed_override, Some(false));
+        assert!(a.force);
+        // No flag -> no override (persisted licence decides).
+        let a = args_of(parse(&["in.mcr", "-o", "out.exe"]).unwrap());
+        assert_eq!(a.licensed_override, None);
+    }
+
+    #[test]
+    fn confirm_overwrite_prompts_only_for_existing_output() {
+        use std::io::Cursor;
+        let dir = std::env::temp_dir()
+            .join(format!("or_compile_confirm_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("out.exe");
+        std::fs::write(&existing, b"x").unwrap();
+        let fresh = dir.join("new.exe");
+
+        // Fresh output: no prompt, proceeds.
+        let mut err = Vec::new();
+        assert!(confirm_overwrite(&fresh, false, &mut Cursor::new(b""), &mut err).unwrap());
+        assert!(err.is_empty());
+
+        // Existing + "y" -> proceeds; prompt went to stderr.
+        let mut err = Vec::new();
+        assert!(
+            confirm_overwrite(&existing, false, &mut Cursor::new(b"y\n"), &mut err).unwrap()
+        );
+        assert!(String::from_utf8_lossy(&err).contains("already exists"));
+
+        // Existing + "yes" (any case) -> proceeds; "n" / EOF decline.
+        assert!(confirm_overwrite(
+            &existing,
+            false,
+            &mut Cursor::new(b"YES\n"),
+            &mut Vec::new()
+        )
+        .unwrap());
+        assert!(!confirm_overwrite(
+            &existing,
+            false,
+            &mut Cursor::new(b"n\n"),
+            &mut Vec::new()
+        )
+        .unwrap());
+        assert!(!confirm_overwrite(
+            &existing,
+            false,
+            &mut Cursor::new(b""),
+            &mut Vec::new()
+        )
+        .unwrap());
+        // `--force` skips the prompt entirely, even for existing output.
+        let mut err = Vec::new();
+        assert!(confirm_overwrite(&existing, true, &mut Cursor::new(b""), &mut err).unwrap());
+        assert!(err.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
