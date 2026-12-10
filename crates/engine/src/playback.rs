@@ -344,6 +344,18 @@ struct Shared {
     /// `true` for the compiled-exe (`extp.etl` template) playback path —
     /// see [`crate::command::CommandContext::compiled_runner`].
     compiled_runner: AtomicBool,
+    /// Whether `host.time_begin_period(2)` is currently held for this
+    /// engine. C# pairs `TimeBeginPeriod` in the `PlaybackForm` ctor
+    /// with `TimeEndPeriod` only in `PlaybackForm_FormClosing`, so the
+    /// 2 ms resolution stays up while the strip is open — including
+    /// across a hotkey restart — and `finish()` (C# `StopPlayback`)
+    /// must NOT end it. The UI strip-close path ends it via
+    /// `unregister_playback_hotkeys`; `finish_tail` ends it only for
+    /// the compiled runner, which has no strip close. The flag keeps
+    /// begin/end paired 1:1 (Win32 refcounts, but the restart path
+    /// and the host log need the balance exact) and makes the end
+    /// idempotent across the several strip-close call sites.
+    timer_resolution_held: AtomicBool,
     /// C# `PlayList.RepeatersStack` — lives here (not worker-local) so a
     /// pause/resume keeps the active REPEAT loops, like the C#.
     repeaters: Mutex<Vec<RepeatState>>,
@@ -441,7 +453,8 @@ impl Shared {
             // A panicking subscriber must not unwind through `emit`
             // callers — `finish()` runs inside the worker's outer
             // `catch_unwind` cleanup path where a second panic would
-            // abort the `Finished` emission and skip `time_end_period`.
+            // abort the `Finished` emission (and, on the compiled
+            // runner, skip the `time_end_period` at its tail).
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 handler(event.clone());
             }));
@@ -581,16 +594,22 @@ impl Shared {
             .orig_mouse_pos
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = orig;
-        // WinApi.TimeBeginPeriod(2) for precise delays.
-        this.host.time_begin_period(2);
+        // WinApi.TimeBeginPeriod(2) for precise delays — once per
+        // strip lifetime (see `timer_resolution_held`): C# begins in
+        // the `PlaybackForm` ctor and ends only in `FormClosing`, so a
+        // hotkey restart must not re-begin while the strip is open.
+        this.begin_timer_resolution();
         // Everything below can panic on a host fault (`run_on_ui_thread`,
         // `block_input`, `try_register_hotkey` inside
         // `register_playback_hotkeys`, an inline hotkey callback). Once
         // the timer-resolution request is held, unwinding `start()`
-        // without the `finish()` tail would leak it — `time_end_period`
-        // never runs and `is_stopped` stays false. Catch, run the same
-        // `finish()` the spawn-error path uses, then resume the unwind:
-        // the C# propagates the exception too.
+        // without the `finish()` tail would leak the run state —
+        // `is_stopped` stays false and no worker ever publishes its
+        // completion. Catch, run the same `finish()` the spawn-error
+        // path uses, then resume the unwind: the C# propagates the
+        // exception too. (`finish()` no longer ends the resolution for
+        // a UI run — it stays held until the strip closes, exactly
+        // like C# — so the panic path cannot strand it either.)
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             start_after_time_begin(this, worker_gen);
         }));
@@ -952,6 +971,24 @@ impl Shared {
         self.register_playback_hotkeys_locked();
     }
 
+    /// `WinApi.TimeBeginPeriod(2)` — once per strip lifetime, not per
+    /// run: a hotkey restart re-enters `start()` while the strip is
+    /// still open, and C# never re-begins (the form ctor ran once).
+    fn begin_timer_resolution(&self) {
+        if !self.timer_resolution_held.swap(true, Ordering::SeqCst) {
+            self.host.time_begin_period(2);
+        }
+    }
+
+    /// Idempotent `WinApi.TimeEndPeriod(2)` — the
+    /// `PlaybackForm_FormClosing` half of the pair. Safe to call from
+    /// every strip-close site; a second call is a no-op.
+    fn end_timer_resolution(&self) {
+        if self.timer_resolution_held.swap(false, Ordering::SeqCst) {
+            self.quiet(|| self.host.time_end_period(2));
+        }
+    }
+
     /// Guarded unregister of the tracked playback chords — the
     /// `PlaybackForm_FormClosing` `_hkAbort`/`_hkPause` `Registered`-flag
     /// cleanup. `None` slots (failed registration or already-unregistered
@@ -965,6 +1002,13 @@ impl Shared {
                 self.host.unregister_hotkey(vk, mods);
             }
         }
+        // FormClosing also ends the 2 ms timer resolution — the only
+        // place a UI run releases it (`finish()` is C# `StopPlayback`,
+        // which keeps the resolution while the stopped strip stays
+        // open). Idempotent: the several strip-close sites
+        // (`finish_playback`, autoclose, PlayAllThenRecord) share this
+        // call, and the launcher's own close path funnels here too.
+        self.end_timer_resolution();
     }
 
     /// Port of `PlaybackEngine.PausePlayWaitForUser`'s engine side —
@@ -1131,8 +1175,16 @@ impl Shared {
                                                                            // FormClosing. Headless consumers exit with the process, which
                                                                            // releases host hotkey registrations the same way.
         self.emit(PlaybackEvent::Finished { last_cmd_played });
-        // Original PlaybackForm finish path: WinApi.TimeEndPeriod(2).
-        self.quiet(|| self.host.time_end_period(2));
+        // C# `PlaybackForm` ends the 2 ms timer resolution only in
+        // `FormClosing`, NOT in `StopPlayback` — the stopped form stays
+        // open (status "Stopped.", pause hotkey armed for restart) and
+        // keeps the resolution until the user closes it. The UI strip
+        // close ends it via `unregister_playback_hotkeys`; only the
+        // compiled runner ends it here, since it has no strip close
+        // and its process exits right after `finish()`.
+        if self.compiled_runner.load(Ordering::Relaxed) {
+            self.end_timer_resolution();
+        }
     }
 }
 
@@ -1687,6 +1739,7 @@ impl PlaybackEngine {
             dont_restore_mouse_position: AtomicBool::new(false),
             orig_mouse_pos: Mutex::new(None),
             compiled_runner: AtomicBool::new(false),
+            timer_resolution_held: AtomicBool::new(false),
             repeaters: Mutex::new(Vec::new()),
             playback_abort_chord: Mutex::new(None),
             playback_pause_chord: Mutex::new(None),
@@ -1784,7 +1837,10 @@ impl PlaybackEngine {
     }
     /// Guarded unregister of the tracked playback chords — the
     /// `PlaybackForm_FormClosing` cleanup the launcher needs since it
-    /// has no strip-close path of its own.
+    /// has no strip-close path of its own. Also releases the 2 ms
+    /// timer resolution held since `start()` (C# ends it only in
+    /// `FormClosing`, never in `StopPlayback`); the compiled runner
+    /// ends it in `finish()` instead, so this is a no-op there.
     pub fn unregister_playback_hotkeys(&self) {
         self.shared.unregister_playback_hotkeys();
     }
@@ -2229,7 +2285,57 @@ mod tests {
         assert!(f.host.has_call("try_register_hotkey:80:"));
         assert!(!f.host.has_call("unregister_hotkeys"));
         assert!(f.host.has_call("time_begin_period:2"));
+        // C# keeps the 2 ms resolution until FormClosing — finish
+        // (= StopPlayback) must NOT end it while the strip stays open
+        // for a hotkey restart.
+        assert!(!f.host.has_call("time_end_period:2"));
+        // Strip close (FormClosing) ends it, exactly once.
+        f.engine.unregister_playback_hotkeys();
         assert!(f.host.has_call("time_end_period:2"));
+        assert_eq!(f.host.calls("time_end_period:").len(), 1);
+        f.engine.unregister_playback_hotkeys();
+        assert_eq!(f.host.calls("time_end_period:").len(), 1);
+    }
+
+    #[test]
+    fn compiled_runner_ends_timer_resolution_at_finish() {
+        // No strip close exists on the compiled-runner path, so
+        // finish() itself ends the resolution — exactly once, and a
+        // later strip-close-style unregister is a no-op.
+        let f = fixture(settings(), vec![kb(65)]);
+        f.engine.set_compiled_runner(true);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(f.host.calls("time_end_period:").len(), 1);
+        f.engine.unregister_playback_hotkeys();
+        assert_eq!(f.host.calls("time_end_period:").len(), 1);
+    }
+
+    #[test]
+    fn hotkey_restart_does_not_rebegin_timer_resolution() {
+        // C# begins the 2 ms resolution once per form ctor: a pause
+        // hotkey restart while the strip is still open must neither
+        // re-begin nor end it.
+        let f = fixture(settings(), vec![kb(65)]);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(f.host.calls("time_begin_period:").len(), 1);
+        assert_eq!(f.host.calls("time_end_period:").len(), 0);
+        f.engine.start();
+        assert!(wait_for(
+            || f.engine.is_stopped() && !f.engine.worker_alive(),
+            3000
+        ));
+        assert_eq!(f.host.calls("time_begin_period:").len(), 1);
+        assert_eq!(f.host.calls("time_end_period:").len(), 0);
+        f.engine.unregister_playback_hotkeys();
+        assert_eq!(f.host.calls("time_end_period:").len(), 1);
     }
 
     #[test]
@@ -2455,7 +2561,13 @@ mod tests {
         // HOOK, never the hotkeys — they stay armed until the strip's
         // FormClosing so the pause hotkey can restart playback (H2).
         assert!(!f.host.has_call("unregister_hotkeys"));
+        // C# keeps the 2 ms resolution until FormClosing — stop
+        // (= StopPlayback) must NOT end it while the strip stays open.
+        assert!(!f.host.has_call("time_end_period:2"));
+        // Strip close (FormClosing) ends it, exactly once.
+        f.engine.unregister_playback_hotkeys();
         assert!(f.host.has_call("time_end_period:2"));
+        assert_eq!(f.host.calls("time_end_period:").len(), 1);
     }
 
     #[test]
@@ -3068,8 +3180,11 @@ mod tests {
 
     /// Regression: a panic in the post-`time_begin_period` section of
     /// `start()` (here `try_register_hotkey`) must still run the
-    /// `finish()` tail — `time_end_period` is not leaked, `is_stopped`
-    /// is set, and a later `start()` works normally.
+    /// `finish()` tail — `is_stopped` is set, the run is marked
+    /// finished, and a later `start()` works normally. The 2 ms timer
+    /// resolution is NOT leaked: it stays held until the strip closes
+    /// (C# ends it only in `FormClosing`), and the strip-close
+    /// release is what the counts below pin.
     #[test]
     fn start_panic_after_time_begin_runs_finish_tail() {
         let f = fixture(settings(), vec![kb(65)]);
@@ -3078,12 +3193,16 @@ mod tests {
             .store(true, Ordering::SeqCst);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.engine.start()));
         assert!(result.is_err());
-        // finish() ran exactly once: timer released, engine stopped.
-        assert_eq!(f.host.calls("time_end_period:").len(), 1);
+        // finish() ran exactly once: engine stopped, and the timer
+        // resolution is still HELD (strip open) — not ended, not leaked.
+        assert_eq!(f.host.calls("time_end_period:").len(), 0);
         assert!(f.host.has_call("block_input:false"));
         assert!(f.engine.is_stopped());
         assert!(f.engine.finished());
         assert!(!f.engine.worker_alive());
+        // Strip close releases it exactly once.
+        f.engine.unregister_playback_hotkeys();
+        assert_eq!(f.host.calls("time_end_period:").len(), 1);
         // The unwind still propagated (C# compatibility) and `starting` was
         // released, so a subsequent start() is not vetoed.
         f.host
@@ -3095,8 +3214,12 @@ mod tests {
             3000
         ));
         assert!(f.host.has_call("send_key:65:KeyDown"));
-        assert_eq!(f.host.calls("time_end_period:").len(), 2);
+        // The second run re-began the resolution (held was released
+        // by the strip close above) and finish() again leaves it held.
+        assert_eq!(f.host.calls("time_end_period:").len(), 1);
         assert_eq!(finished_events(&f.events).len(), 2);
+        f.engine.unregister_playback_hotkeys();
+        assert_eq!(f.host.calls("time_end_period:").len(), 2);
     }
 
     /// Regression for the stale-worker epilogue race: a pause-teardown
