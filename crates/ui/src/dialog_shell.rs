@@ -3814,6 +3814,23 @@ fn save_for_close(ctx: &ShellCtx) {
     }
 }
 
+/// C# `Settings.WindowTop`/`WindowLeft` getter clamps any stored `<0`
+/// to 0 — but the port encodes "never stored" as a `-1` sentinel that
+/// is omitted on save (`settings_to_json_map` drops `Window* == -1`),
+/// so a real window position of exactly `-1` would be dropped and
+/// reload centred instead of clamping to 0 (internal notes W9 residual).
+/// Rewrite exactly `-1` to `0` at save time — the exact value the C#
+/// getter yields for it — so the position round-trips. Every other
+/// value (including other negatives) passes through raw and clamps at
+/// apply time (`csharp_window_origin`) like the C# getter.
+fn clamp_saved_window_origin(value: i32) -> i32 {
+    if value == -1 {
+        0
+    } else {
+        value
+    }
+}
+
 /// `MainForm_FormClosing` tail (`MainForm.cs:1103-1112`): `StartMaximized`
 /// reflects `WindowState == Maximized`; otherwise `Top`/`Left`/`Width`/
 /// `Height` are written back. C# stores them in the registry — the port
@@ -3822,6 +3839,7 @@ fn save_for_close(ctx: &ShellCtx) {
 /// `window.is_maximized()` is unreliable on borderless NSWindows, so
 /// every caller ORs it with the flag its maximize paths keep in sync
 /// (same pattern as `main.rs` caption toggles / `strips.rs`).
+
 pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window, component_maximized: bool) {
     let mut state = ctx.state.borrow_mut();
     let mut settings = state.settings().clone();
@@ -3839,8 +3857,8 @@ pub fn save_window_geometry(ctx: &ShellCtx, window: &slint::Window, component_ma
     if !maximized {
         let (ex, ey) = crate::strips::native_frame_extra(window);
         let (emu_w, emu_h) = crate::strips::WIN_FRAME_EMU;
-        settings.window_left = (pos.x as f32 / sf) as i32;
-        settings.window_top = (pos.y as f32 / sf) as i32;
+        settings.window_left = clamp_saved_window_origin((pos.x as f32 / sf) as i32);
+        settings.window_top = clamp_saved_window_origin((pos.y as f32 / sf) as i32);
         settings.window_width = ((size.width as f32 + ex) / sf + emu_w) as i32;
         settings.window_height = (((size.height as f32 + ey) / sf) + emu_h).max(1.0) as i32;
     }
@@ -4310,6 +4328,17 @@ pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DOC-10 / internal notes W9 residual: a real window position of
+    /// exactly -1 must clamp to 0 like the C# getter (not be dropped as
+    /// the unset sentinel); every other value passes through raw.
+    #[test]
+    fn clamp_saved_window_origin_minus_one_is_zero() {
+        assert_eq!(clamp_saved_window_origin(-1), 0);
+        assert_eq!(clamp_saved_window_origin(-5), -5);
+        assert_eq!(clamp_saved_window_origin(0), 0);
+        assert_eq!(clamp_saved_window_origin(640), 640);
+    }
 
     /// The wedge guard's happy path: `show()`'s answer is forwarded on the
     /// reply channel unchanged (the playback worker's `rx.recv()`).
