@@ -324,6 +324,19 @@ pub(crate) struct PromptService {
     pending: Rc<RefCell<Vec<PendingPrompt>>>,
 }
 
+/// Physical dialog size in px for a prompt `mode` — must match
+/// `ui/runner_prompt.slint` (`width: 292px; height: root.mode >= 2 ?
+/// 152px : 96px`). The centring in `spawn_dialog` used to hardcode
+/// 292x152 for every mode, so Message/Confirm dialogs (modes 0/1,
+/// 96px tall) sat (152-96)/2 = 28px below centre.
+fn dialog_size_px(mode: i32) -> (i32, i32) {
+    if mode >= 2 {
+        (292, 152)
+    } else {
+        (292, 96)
+    }
+}
+
 impl PromptService {
     pub(crate) fn new(rx: mpsc::Receiver<RunnerPromptRequest>) -> Rc<Self> {
         Rc::new(Self {
@@ -592,9 +605,10 @@ impl PromptService {
         // the strip — approximated by screen centre).
         if let Some((l, t, w, h)) = crate::playback_strip::primary_working_area() {
             let scale = dlg.window().scale_factor();
+            let (dw, dh) = dialog_size_px(mode);
             let (px, py) = crate::playback_strip::strip_position_pixels_pub(
-                l + (w - 292) / 2,
-                t + (h - 152) / 2,
+                l + (w - dw) / 2,
+                t + (h - dh) / 2,
                 scale,
             );
             dlg.window()
@@ -769,5 +783,24 @@ mod tests {
         // duplicating it is brittle; cover via PromptReply round-trip
         // below. (UI-side parse is exercised manually/e2e.)
         let _ = PromptReply::Int(5);
+    }
+
+    /// APP-10: the centring size must match `runner_prompt.slint`
+    /// (`292px` wide; `152px` tall for prompt modes >= 2, `96px`
+    /// otherwise) — modes 0/1 centred with the old hardcoded 152px
+    /// height sat 28px below centre.
+    #[test]
+    fn dialog_size_matches_slint_per_mode() {
+        // Message (0) / Confirm (1): 96px tall.
+        assert_eq!(dialog_size_px(0), (292, 96));
+        assert_eq!(dialog_size_px(1), (292, 96));
+        // Integer (2) / String (3) / Multiline (4): 152px tall.
+        assert_eq!(dialog_size_px(2), (292, 152));
+        assert_eq!(dialog_size_px(3), (292, 152));
+        assert_eq!(dialog_size_px(4), (292, 152));
+        // Out-of-range modes fall through to the message size, like
+        // the `.slint` `mode >= 2` condition's else branch.
+        assert_eq!(dialog_size_px(-1), (292, 96));
+        assert_eq!(dialog_size_px(99), (292, 152));
     }
 }
