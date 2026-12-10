@@ -18,7 +18,7 @@ use crate::commands::flow::skip_to_else_or_endif;
 use crate::primitives::{ClipboardCompareType, Rect};
 use crate::screen_match::{
     capture_with_cursor_park_located, decode_needle_cached, find_pixel, get_bitmap_as_base64,
-    get_pixel_color, search_bitmap, set_cursor_to_match,
+    get_pixel_color, is_decodable_image, search_bitmap, set_cursor_to_match,
 };
 
 /// Shared `IfMacroCommand.ProcessCommand`: `None` (continue) when the
@@ -771,8 +771,12 @@ impl IfImageCommand {
         }
         let bytes = crate::screen_match::decode_base64_payload(base64_image)
             .ok_or_else(|| format!("invalid base64 image `{base64_image:.32}…`"))?;
-        image::load_from_memory(&bytes)
-            .map_err(|_| "image payload is not a decodable image".to_string())?;
+        // Validation matches the C# ctor's `Image.FromStream`
+        // acceptance (lenient: ICO, truncated BMP) — not the strict
+        // `image`-crate set (ENG-4 remainder, AC27).
+        if !is_decodable_image(&bytes) {
+            return Err("image payload is not a decodable image".to_string());
+        }
         Ok(Self {
             image_bytes: Some(bytes),
             position_mouse_to_img: false,

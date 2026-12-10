@@ -15,7 +15,7 @@ use crate::mcr::{self, CommandParser, MatchedLine};
 use crate::primitives::{Rect, ShutdownType};
 use crate::screen_match::{
     capture_with_cursor_park_located, decode_needle_cached, find_pixel, get_bitmap_as_base64,
-    image_search_region_raw, search_bitmap, set_cursor_to_match,
+    image_search_region_raw, is_decodable_image, search_bitmap, set_cursor_to_match,
 };
 
 /// Window-title escape used by CLOSE/SWITCH/MOVE WINDOW — only `" : "` is
@@ -694,8 +694,12 @@ impl FindImageCommand {
         }
         let bytes = crate::screen_match::decode_base64_payload(base64_image)
             .ok_or_else(|| format!("invalid base64 image `{base64_image:.32}…`"))?;
-        image::load_from_memory(&bytes)
-            .map_err(|_| "image payload is not a decodable image".to_string())?;
+        // Validation matches the C# ctor's `Image.FromStream`
+        // acceptance (lenient: ICO, truncated BMP) — not the strict
+        // `image`-crate set (ENG-4 remainder, AC27).
+        if !is_decodable_image(&bytes) {
+            return Err("image payload is not a decodable image".to_string());
+        }
         Ok(Self {
             image_bytes: Some(bytes),
             ..Self::default()
@@ -1619,6 +1623,51 @@ mod tests {
         };
         run(&mut c, &host, &mut pb);
         assert!(host.set_cursor_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn find_image_parse_accepts_ico_and_truncated_bmp() {
+        // ENG-4 remainder (AC27): the parse path validates with the C#
+        // `Image.FromStream` acceptance set, not the strict image-crate
+        // set — an ICO payload and a header-valid/truncated-raster BMP
+        // must load instead of failing the whole `.mcr` parse, while
+        // garbage still errors (mcr_parse.rs pins `"FIND IMAGE : Qk1G"`).
+        use image::ImageFormat;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(1, 1, image::Rgb([9, 8, 7])))
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&0u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.push(1);
+        ico.push(1);
+        ico.push(0);
+        ico.push(0);
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&24u16.to_le_bytes());
+        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.extend_from_slice(&png);
+        let b64 = BASE64.encode(&ico);
+        let cmd = FindImageCommand::try_from_base64(&b64).unwrap();
+        assert_eq!(cmd.image_bytes.as_deref(), Some(ico.as_slice()));
+
+        // Truncated BMP: full 2x2 BMP with the raster cut after the
+        // first file row.
+        let full = solid_bmp(2, 2, image::Rgb([1, 2, 3]));
+        let data_offset = u32::from_le_bytes(full[10..14].try_into().unwrap()) as usize;
+        let truncated = &full[..data_offset + 8];
+        let b64 = BASE64.encode(truncated);
+        let cmd = FindImageCommand::try_from_base64(&b64).unwrap();
+        assert_eq!(cmd.image_bytes.as_deref(), Some(truncated));
+
+        // And IF IMAGE accepts the same payloads through its own
+        // parse-path ctor.
+        let b64 = BASE64.encode(&ico);
+        assert!(crate::commands_if::IfImageCommand::try_from_base64(&b64).is_ok());
     }
 
     /// ENG-8: FIND PIXEL / FIND IMAGE must expose their stored state

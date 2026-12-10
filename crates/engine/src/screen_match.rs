@@ -74,39 +74,346 @@ impl From<&ScreenCaptureRgb24> for Rgb24Image {
 /// Port of `FindImageCommand.DecodeToRgb24`: decode BMP/PNG/etc. bytes to
 /// packed RGB24 (alpha dropped, like the original's Rgba32 -> R,G,B reads).
 /// Returns `None` on empty input or decode failure.
+///
+/// Strict decode (`image::load_from_memory`) runs first so complete
+/// payloads behave exactly as before. Two lenient fallbacks mirror C#
+/// `Image.FromStream` header/lazy acceptance (AC27, ENG-4 remainder):
+/// ICO containers (whose PNG entries the `image` crate rejects unless
+/// RGBA, and whose BMP entries are bare DIBs) and BMPs with a valid
+/// header but a truncated raster (missing rows read black, as GDI+
+/// yields a header-valid bitmap and zero-fills the unread rows).
 pub fn decode_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     if encoded.is_empty() {
         return None;
     }
-    let img = image::load_from_memory(encoded).ok()?;
-    let rgb = img.to_rgb8();
-    let (width, height) = (rgb.width() as i32, rgb.height() as i32);
+    if let Ok(img) = image::load_from_memory(encoded) {
+        let rgb = img.to_rgb8();
+        let (width, height) = (rgb.width() as i32, rgb.height() as i32);
+        return Some(Rgb24Image {
+            width,
+            height,
+            rgb24: rgb.into_raw(),
+        });
+    }
+    decode_ico_to_rgb24(encoded).or_else(|| decode_bmp_lenient(encoded))
+}
+
+/// Whether `bytes` decode to an image under the same lenient rules as
+/// [`decode_to_rgb24`] — the parse-path validation for FIND IMAGE /
+/// IF IMAGE payloads, matching the C# ctor's `Image.FromStream`
+/// acceptance instead of the strict `image`-crate set.
+pub fn is_decodable_image(bytes: &[u8]) -> bool {
+    decode_to_rgb24(bytes).is_some()
+}
+
+/// ICO container: ICONDIR + one ICONDIRENTRY per image. GDI+
+/// `Image.FromStream` accepts ICO; the `image` crate's ICO decoder
+/// rejects PNG entries that are not RGBA (`PngNotRgba`) and only ever
+/// yields one entry, so parse the container here and decode the best
+/// entry (largest area, then highest bit depth) by recursing into
+/// [`decode_to_rgb24`]. BMP entries are bare DIBs (no `BM` file header,
+/// height doubled to cover the AND mask) — halve the height and hand
+/// them to the lenient BMP decoder.
+fn decode_ico_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
+    if encoded.len() < 6 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([encoded[0], encoded[1]]);
+    let kind = u16::from_le_bytes([encoded[2], encoded[3]]);
+    let count = u16::from_le_bytes([encoded[4], encoded[5]]);
+    // Type 1 = icon, 2 = cursor (same entry layout; hotspot replaces
+    // planes). GDI+ loads both through `Image.FromStream`.
+    if reserved != 0 || (kind != 1 && kind != 2) || count == 0 {
+        return None;
+    }
+    let entries_len = 6usize.checked_add(count as usize * 16)?;
+    if encoded.len() < entries_len {
+        return None;
+    }
+    let mut best: Option<(i64, u16, &[u8])> = None;
+    for i in 0..count as usize {
+        let e = &encoded[6 + i * 16..6 + (i + 1) * 16];
+        let w = if e[0] == 0 { 256 } else { e[0] as i64 };
+        let h = if e[1] == 0 { 256 } else { e[1] as i64 };
+        let bit_count = u16::from_le_bytes([e[6], e[7]]);
+        let size = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as usize;
+        let offset = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as usize;
+        let Some(bytes) = encoded.get(offset..offset.checked_add(size)?) else {
+            continue;
+        };
+        let area = w * h;
+        let replace = match best {
+            None => true,
+            Some((best_area, best_bits, _)) => {
+                area > best_area || (area == best_area && bit_count > best_bits)
+            }
+        };
+        if replace {
+            best = Some((area, bit_count, bytes));
+        }
+    }
+    let (_, _, bytes) = best?;
+    if bytes.starts_with(b"\x89PNG") {
+        return decode_to_rgb24(bytes);
+    }
+    // Bare DIB: header size 40/108/124 at offset 0, height doubled.
+    if bytes.len() >= 40 {
+        let header_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if matches!(header_size, 40 | 108 | 124) {
+            let height = i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+            let mut dib = bytes.to_vec();
+            dib[8..12].copy_from_slice(&(height / 2).to_le_bytes());
+            return decode_bmp_lenient_dib(&dib);
+        }
+    }
+    None
+}
+
+/// Cap on lenient-BMP pixels: a hostile header must not make the
+/// decoder allocate unbounded memory (100 MB RGB24 at the cap).
+const LENIENT_BMP_MAX_PIXELS: i64 = 1 << 25;
+
+/// Lenient BMP decode for a `BM` file or a bare DIB (see
+/// [`decode_ico_to_rgb24`]): the header must be fully present and
+/// sane, but the raster may be cut short — rows past the end of the
+/// buffer decode as black, matching GDI+ loading a header-valid
+/// bitmap and zero-filling unread rows. Returns `None` when the bytes
+/// are not a BMP at all, so the caller keeps the strict failure.
+fn decode_bmp_lenient(encoded: &[u8]) -> Option<Rgb24Image> {
+    if encoded.starts_with(b"BM") && encoded.len() >= 14 {
+        decode_bmp_lenient_dib(&encoded[14..])
+    } else {
+        None
+    }
+}
+
+/// DIB form of [`decode_bmp_lenient`]: `dib` starts at the
+/// BITMAPINFOHEADER (or COREHEADER) — no `BM` file header. Used for
+/// bare DIBs extracted from ICO entries (height already halved) and,
+/// via [`decode_bmp_lenient`], for `BM` files.
+fn decode_bmp_lenient_dib(dib: &[u8]) -> Option<Rgb24Image> {
+    if dib.len() < 4 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
+    let (width, height, bpp, compression, palette, data_start);
+    if header_size == 12 {
+        // BITMAPCOREHEADER: width/height u16, planes/bpp u16, no
+        // compression field (always BI_RGB), 3-byte BGR palette.
+        if dib.len() < 12 {
+            return None;
+        }
+        width = u16::from_le_bytes([dib[4], dib[5]]) as i32;
+        height = u16::from_le_bytes([dib[6], dib[7]]) as i32;
+        bpp = u16::from_le_bytes([dib[10], dib[11]]) as u32;
+        compression = 0;
+        let count = if bpp <= 8 { 1usize << bpp } else { 0 };
+        palette = read_palette(dib, 12, count, 3);
+        data_start = 12 + count * 3;
+    } else if matches!(header_size, 40 | 108 | 124) {
+        if dib.len() < 40 {
+            return None;
+        }
+        width = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
+        height = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
+        bpp = u16::from_le_bytes([dib[14], dib[15]]) as u32;
+        compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+        let colors_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]);
+        // Cap at the palette size for the bit depth: a hostile
+        // `colors_used` must not force a giant allocation.
+        let count = if bpp <= 8 {
+            if colors_used == 0 {
+                1usize << bpp
+            } else {
+                (colors_used as usize).min(1usize << bpp)
+            }
+        } else {
+            0
+        };
+        // BI_BITFIELDS masks follow the header (or live in it for
+        // V4/V5); palette starts after them.
+        let masks_len = if compression == 3 && matches!(bpp, 16 | 32) && header_size < 108 {
+            12
+        } else {
+            0
+        };
+        palette = read_palette(dib, header_size as usize + masks_len, count, 4);
+        data_start = header_size as usize + masks_len + count * 4;
+    } else {
+        return None;
+    }
+    if !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32) {
+        return None;
+    }
+    if compression != 0 && !(compression == 3 && matches!(bpp, 16 | 32)) {
+        return None; // RLE etc. need a full codec; strict path owns those.
+    }
+    let top_down = height < 0;
+    let height = height.unsigned_abs() as i64;
+    let width = width as i64;
+    if width <= 0 || height <= 0 || width * height > LENIENT_BMP_MAX_PIXELS {
+        return None;
+    }
+    let row_bytes = ((width * bpp as i64 + 31) / 32) * 4;
+    let (r_mask, g_mask, b_mask) = bitfield_masks(dib, header_size, compression, bpp);
+    let mut rgb24 = vec![0u8; (width * height * 3) as usize];
+    for y in 0..height {
+        // Bottom-up files store the bottom row first.
+        let file_row = if top_down { y } else { height - 1 - y };
+        let row_off = data_start as i64 + file_row * row_bytes;
+        // A row cut short by truncation still decodes the bytes that
+        // are there; missing bytes read 0 (black), like GDI+.
+        let row: &[u8] = if row_off < 0 {
+            &[]
+        } else {
+            dib.get(row_off as usize..)
+                .map(|s| &s[..s.len().min(row_bytes as usize)])
+                .unwrap_or(&[])
+        };
+        // Byte reader that yields 0 past the end of a truncated row.
+        let byte = |o: usize| row.get(o).copied().unwrap_or(0);
+        for x in 0..width {
+            let (r, g, b) = match bpp {
+                24 => {
+                    let o = (x * 3) as usize;
+                    (byte(o + 2), byte(o + 1), byte(o))
+                }
+                32 => {
+                    let o = (x * 4) as usize;
+                    if compression == 3 {
+                        let v =
+                            u32::from_le_bytes([byte(o), byte(o + 1), byte(o + 2), byte(o + 3)]);
+                        (
+                            extract_channel(v, r_mask),
+                            extract_channel(v, g_mask),
+                            extract_channel(v, b_mask),
+                        )
+                    } else {
+                        (byte(o + 2), byte(o + 1), byte(o))
+                    }
+                }
+                16 => {
+                    let o = (x * 2) as usize;
+                    let v = u16::from_le_bytes([byte(o), byte(o + 1)]) as u32;
+                    if compression == 3 {
+                        (
+                            extract_channel(v, r_mask),
+                            extract_channel(v, g_mask),
+                            extract_channel(v, b_mask),
+                        )
+                    } else {
+                        // BI_RGB 16bpp is 5-5-5.
+                        (
+                            extract_channel(v, 0x7C00),
+                            extract_channel(v, 0x03E0),
+                            extract_channel(v, 0x001F),
+                        )
+                    }
+                }
+                8 => palette
+                    .get(byte(x as usize) as usize)
+                    .copied()
+                    .unwrap_or((0, 0, 0)),
+                4 => {
+                    let b = byte((x / 2) as usize);
+                    let idx = if x % 2 == 0 { b >> 4 } else { b & 0x0F } as usize;
+                    palette.get(idx).copied().unwrap_or((0, 0, 0))
+                }
+                _ => {
+                    let b = byte((x / 8) as usize);
+                    let idx = ((b >> (7 - (x % 8))) & 1) as usize;
+                    palette.get(idx).copied().unwrap_or((0, 0, 0))
+                }
+            };
+            let o = ((y * width + x) * 3) as usize;
+            rgb24[o] = r;
+            rgb24[o + 1] = g;
+            rgb24[o + 2] = b;
+        }
+    }
     Some(Rgb24Image {
-        width,
-        height,
-        rgb24: rgb.into_raw(),
+        width: width as i32,
+        height: height as i32,
+        rgb24,
     })
+}
+
+/// Read `count` palette entries of `entry_size` bytes starting at
+/// `offset`; each entry is B,G,R (COREHEADER) or B,G,R,reserved
+/// (INFOHEADER). Entries past the end of the buffer read black —
+/// a truncated palette must not fail a header-valid bitmap.
+fn read_palette(dib: &[u8], offset: usize, count: usize, entry_size: usize) -> Vec<(u8, u8, u8)> {
+    let mut palette = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = offset + i * entry_size;
+        match dib.get(o..o + entry_size) {
+            Some(e) => palette.push((e[2], e[1], e[0])),
+            None => palette.push((0, 0, 0)),
+        }
+    }
+    palette
+}
+
+/// BI_BITFIELDS channel masks: V4/V5 headers carry them at offsets
+/// 40/44/48; plain INFOHEADERs carry them right after the 40-byte
+/// header — offset 40 either way. Defaults are the 5-5-5 / 8-8-8
+/// masks the strict decoder assumes.
+fn bitfield_masks(dib: &[u8], _header_size: u32, compression: u32, bpp: u32) -> (u32, u32, u32) {
+    if compression != 3 {
+        return if bpp == 32 {
+            (0x00FF0000, 0x0000FF00, 0x000000FF)
+        } else {
+            (0x7C00, 0x03E0, 0x001F)
+        };
+    }
+    let mask = |off: usize| {
+        dib.get(off..off + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .unwrap_or(0)
+    };
+    (mask(40), mask(44), mask(48))
+}
+
+/// Extract one channel from a packed pixel value via its bit mask,
+/// scaled to 8 bits.
+fn extract_channel(value: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let bits = mask.count_ones();
+    let raw = (value & mask) >> shift;
+    if bits >= 8 {
+        (raw >> (bits - 8)) as u8
+    } else {
+        (raw * 255 / ((1u32 << bits) - 1)) as u8
+    }
 }
 
 /// Port of `FindImageCommand.GetBitmapAsBase64`: re-encode the image as a
 /// canonical BMP (System.Drawing.Bitmap.SaveAsBmp equivalent) and base64 it.
-/// On decode/encode failure falls back to base64 of the raw input, like the
-/// C# `catch`.
+/// Decode goes through [`decode_to_rgb24`] so ICO/truncated-BMP payloads
+/// the C# ctor accepts also re-encode (AC27); on decode failure falls
+/// back to base64 of the raw input, like the C# `catch`.
 pub fn get_bitmap_as_base64(bmp: &[u8]) -> String {
     if bmp.is_empty() {
         return String::new();
     }
-    let encoded = image::load_from_memory(bmp)
-        .ok()
-        .and_then(|img: DynamicImage| {
+    let encoded = decode_to_rgb24(bmp)
+        .and_then(|img| {
             // The reference's ImageSharp `SaveAsBmp` writes a 24bpp BMP:
             // alpha is dropped and indexed palettes expand to true
             // colors. Re-encode via RGB8 so `image`'s 32bpp BITMAPV4
             // output for Rgba8 payloads can't leak through and any
             // indexed BMP's palette-applied colors survive verbatim.
-            let rgb = DynamicImage::ImageRgb8(img.to_rgb8());
             let mut buf = std::io::Cursor::new(Vec::new());
-            rgb.write_to(&mut buf, ImageFormat::Bmp).ok()?;
+            image::RgbImage::from_raw(img.width as u32, img.height as u32, img.rgb24).and_then(
+                |rgb| {
+                    DynamicImage::ImageRgb8(rgb)
+                        .write_to(&mut buf, ImageFormat::Bmp)
+                        .ok()
+                },
+            )?;
             Some(buf.into_inner())
         })
         .unwrap_or_else(|| bmp.to_vec());
@@ -1122,6 +1429,102 @@ mod tests {
         }
         assert!(decode_to_rgb24(b"not an image").is_none());
         assert!(decode_to_rgb24(&[]).is_none());
+        // Short `BM` prefixes must not panic in the lenient fallback
+        // (fixture corpus: `Qk1G` = "BMF" must stay a parse error).
+        assert!(decode_to_rgb24(b"BM").is_none());
+        assert!(decode_to_rgb24(b"BMF").is_none());
+        assert!(decode_to_rgb24(b"BM\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00").is_none());
+    }
+
+    /// Wrap `image` bytes in a minimal ICO container (ICONDIR + one
+    /// entry). C# `Image.FromStream` accepts ICO; a `.mcr` carrying one
+    /// must load, not fail the whole parse (AC27).
+    fn wrap_ico(image: &[u8], width: u8, height: u8) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        v.extend_from_slice(&1u16.to_le_bytes()); // type: icon
+        v.extend_from_slice(&1u16.to_le_bytes()); // count
+        v.push(width);
+        v.push(height);
+        v.push(0); // palette colors
+        v.push(0); // reserved
+        v.extend_from_slice(&1u16.to_le_bytes()); // planes
+        v.extend_from_slice(&24u16.to_le_bytes()); // bit count
+        v.extend_from_slice(&(image.len() as u32).to_le_bytes());
+        v.extend_from_slice(&22u32.to_le_bytes()); // offset: 6 + 16
+        v.extend_from_slice(image);
+        v
+    }
+
+    #[test]
+    fn decode_to_rgb24_accepts_ico_with_png_entry() {
+        let mut rgb = image::RgbImage::new(2, 1);
+        rgb.put_pixel(0, 0, image::Rgb([10, 20, 30]));
+        rgb.put_pixel(1, 0, image::Rgb([200, 100, 50]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut buf, ImageFormat::Png)
+            .unwrap();
+        let ico = wrap_ico(&buf.into_inner(), 2, 1);
+        let decoded = decode_to_rgb24(&ico).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.rgb24, vec![10, 20, 30, 200, 100, 50]);
+    }
+
+    /// ICO entry holding a bare DIB (BITMAPINFOHEADER + pixels, height
+    /// doubled for the AND mask) instead of a PNG.
+    #[test]
+    fn decode_to_rgb24_accepts_ico_with_bmp_entry() {
+        // 2x1 24bpp DIB: header height 2 (image + mask), one XOR row
+        // (BGR pixels, padded to 8 bytes) + one AND-mask row (4 bytes).
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes()); // header size
+        dib.extend_from_slice(&2i32.to_le_bytes()); // width
+        dib.extend_from_slice(&2i32.to_le_bytes()); // height (doubled)
+        dib.extend_from_slice(&1u16.to_le_bytes()); // planes
+        dib.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dib.extend_from_slice(&8u32.to_le_bytes()); // image size
+        dib.extend_from_slice(&0i32.to_le_bytes()); // x ppm
+        dib.extend_from_slice(&0i32.to_le_bytes()); // y ppm
+        dib.extend_from_slice(&0u32.to_le_bytes()); // colors used
+        dib.extend_from_slice(&0u32.to_le_bytes()); // important colors
+        dib.extend_from_slice(&[30, 20, 10, 50, 100, 200, 0, 0]); // BGR row
+        dib.extend_from_slice(&[0, 0, 0, 0]); // AND mask row
+        let ico = wrap_ico(&dib, 2, 1);
+        let decoded = decode_to_rgb24(&ico).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.rgb24, vec![10, 20, 30, 200, 100, 50]);
+    }
+
+    /// A 2x2 24bpp BMP whose raster is cut after the first file row
+    /// (bottom image row). C# `Image.FromStream` is header/lazy: the
+    /// bitmap loads and the missing rows read as black, so the `.mcr`
+    /// parse must not fail (AC27). The port must decode leniently with
+    /// the missing rows zero-padded.
+    #[test]
+    fn decode_to_rgb24_accepts_truncated_bmp_raster() {
+        let mut rgb = image::RgbImage::new(2, 2);
+        rgb.put_pixel(0, 0, image::Rgb([10, 20, 30]));
+        rgb.put_pixel(1, 0, image::Rgb([40, 50, 60]));
+        rgb.put_pixel(0, 1, image::Rgb([70, 80, 90]));
+        rgb.put_pixel(1, 1, image::Rgb([100, 110, 120]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut buf, ImageFormat::Bmp)
+            .unwrap();
+        let full = buf.into_inner();
+        // BMP raster: 2 rows x 8 bytes (6 px bytes + 2 pad). Keep the
+        // header + first file row only (the bottom image row).
+        let data_offset = u32::from_le_bytes(full[10..14].try_into().unwrap()) as usize;
+        let truncated = &full[..data_offset + 8];
+        let decoded = decode_to_rgb24(truncated).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        // Top row (missing in file) reads black; bottom row is intact.
+        assert_eq!(
+            decoded.rgb24,
+            vec![0, 0, 0, 0, 0, 0, 70, 80, 90, 100, 110, 120]
+        );
     }
 
     #[test]

@@ -263,6 +263,9 @@ fn fuzz71_enumparse_events_per_line() {
 /// payloads abort; `"FIND IMAGE :  : 0"` (empty payload) parses to an
 /// empty-payload command while the whitespace-only `"   "` payload
 /// fails decode. VERIFY all decode leniency against the real binary.
+/// ICO payloads parse since the ENG-4 remainder fix (AC27): the port
+/// parses the ICO container itself because the `image` crate rejects
+/// non-RGBA PNG entries inside ICOs.
 #[test]
 fn fuzz72_image_payloads_per_line() {
     openrecorder_engine::register_command_parsers();
@@ -285,14 +288,14 @@ fn fuzz72_image_payloads_per_line() {
             Err(_) => err += 1,
         }
     }
-    // Lines 2-5 (BMP/GIF/JPEG/TIFF), 14 (empty payload) and 15 (IF IMAGE
-    // PNG) parse — 6 commands; the other 9 abort, including the
-    // synthetic EMF/WMF headers (lines 7-8 and the IF IMAGE EMF at 16)
-    // and the ICO payloads.
+    // Lines 2-5 (BMP/GIF/JPEG/TIFF), 8 (ICO), 14 (empty payload) and
+    // 15 (IF IMAGE PNG) parse — 7 commands; the other 10 abort,
+    // including the synthetic EMF/WMF headers (line 7 and the IF IMAGE
+    // EMF at 16).
     // NOTE: line 14 `FIND IMAGE :  : 0` has an EMPTY base64 field and
     // still produces a command — VERIFY against C# `Convert.FromBase64String("")`
     // + `Image.FromStream` on an empty stream.
-    assert_eq!((ok, err), (6, 11), "72 parse/abort counts drifted");
+    assert_eq!((ok, err), (7, 10), "72 parse/abort counts drifted");
     // Spot-check: line 15 IF IMAGE (PNG payload) keeps its flag/region
     // fields and re-encodes as canonical BMP base64. (Line 16 is the
     // EMF-payload IF IMAGE which aborts like its FIND IMAGE sibling.)
