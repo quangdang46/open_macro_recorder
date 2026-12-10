@@ -1,16 +1,29 @@
 //! E2E permission probe — reports macOS TCC preflight status and runs
 //! functional checks for each gated capability. Run:
 //!   cargo run -p openrecorder-engine --example e2e_perm_probe
-#![cfg(target_os = "macos")]
+//!
+//! macOS-only in behaviour: on other platforms the probe prints a short
+//! message and exits non-zero. The stub `main` exists so that plain
+//! `cargo test -p openrecorder-engine` still compiles the example harness
+//! on Linux/Windows (previously the `#![cfg(target_os = "macos")]` crate
+//! attribute left no `main` at all there — E0601).
 
+#[cfg(target_os = "macos")]
 use openrecorder_engine::backends::macos::{permissions, MacInputRecorder, MacosHost};
+#[cfg(target_os = "macos")]
 use openrecorder_engine::host::PlatformHost;
+#[cfg(target_os = "macos")]
 use openrecorder_engine::primitives::{HotkeyModifiers, Rect};
+#[cfg(target_os = "macos")]
 use openrecorder_engine::KeyboardEventType;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 fn main() {
     println!("=== preflight ===");
     println!(
@@ -153,4 +166,10 @@ fn main() {
     println!("foreground rect: {:?}", host.get_foreground_window_rect());
 
     let _ = Instant::now();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("e2e_perm_probe is macOS-only: it probes macOS TCC permissions (Accessibility, Input Monitoring, Screen Recording) via the macOS backend, which is unavailable on this platform.");
+    std::process::exit(1);
 }
