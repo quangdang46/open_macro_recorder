@@ -627,6 +627,28 @@ impl MacroCommand for FindPixelCommand {
     fn screen_search(&self) -> bool {
         true
     }
+
+    // ---- EditFindPixelForm dialog accessors (ENG-8) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::FindPixel(
+            crate::command::FindPixelDialogFields {
+                color: self.color,
+                foreground_window_only: self.foreground_window_only,
+                search_in_rect: self.search_in_rect,
+                rectangle_to_search_in: self.rectangle_to_search_in,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::FindPixel(f) = fields {
+            self.color = f.color;
+            self.foreground_window_only = f.foreground_window_only;
+            self.search_in_rect = f.search_in_rect;
+            self.rectangle_to_search_in = f.rectangle_to_search_in;
+        }
+    }
 }
 
 /// `FindImageCommand` — payload is base64-encoded image bytes (BMP on
@@ -757,6 +779,28 @@ impl MacroCommand for FindImageCommand {
     }
     fn screen_search(&self) -> bool {
         true
+    }
+
+    // ---- EditFindImageForm dialog accessors (ENG-8) ----
+
+    fn edit_dialog_fields(&self) -> Option<crate::command::EditDialogFields> {
+        Some(crate::command::EditDialogFields::FindImage(
+            crate::command::FindImageDialogFields {
+                image_bytes: self.image_bytes.clone(),
+                foreground_window_only: self.foreground_window_only,
+                similarity: self.similarity,
+                search_region: self.search_region,
+            },
+        ))
+    }
+
+    fn apply_edit_dialog_fields(&mut self, fields: &crate::command::EditDialogFields) {
+        if let crate::command::EditDialogFields::FindImage(f) = fields {
+            self.image_bytes = f.image_bytes.clone();
+            self.foreground_window_only = f.foreground_window_only;
+            self.similarity = f.similarity;
+            self.search_region = f.search_region;
+        }
     }
 }
 
@@ -1556,6 +1600,87 @@ mod tests {
         let decoded = BASE64.decode(payload).unwrap();
         assert_eq!(decode_to_rgb24(&decoded).unwrap().rgb24, vec![255, 0, 0]);
         let _ = bmp;
+    }
+
+    /// ENG-8: FIND PIXEL / FIND IMAGE must expose their stored state
+    /// through `edit_dialog_fields` (EditFindPixelForm /
+    /// EditFindImageForm) instead of the default `None`, and
+    /// `apply_edit_dialog_fields` must write it back.
+    #[test]
+    fn find_pixel_dialog_fields_round_trip() {
+        use crate::command::EditDialogFields;
+        let mut c = FindPixelCommand {
+            color: 0x112233,
+            foreground_window_only: true,
+            search_in_rect: true,
+            rectangle_to_search_in: Rect::new(10, 20, 30, 40),
+        };
+        match c.edit_dialog_fields() {
+            Some(EditDialogFields::FindPixel(f)) => {
+                assert_eq!(f.color, 0x112233);
+                assert!(f.foreground_window_only);
+                assert!(f.search_in_rect);
+                assert_eq!(f.rectangle_to_search_in, Rect::new(10, 20, 30, 40));
+            }
+            other => panic!("expected FindPixel dialog fields, got {other:?}"),
+        }
+        c.apply_edit_dialog_fields(&EditDialogFields::FindPixel(
+            crate::command::FindPixelDialogFields {
+                color: 0xFF0000,
+                foreground_window_only: false,
+                search_in_rect: false,
+                rectangle_to_search_in: Rect::EMPTY,
+            },
+        ));
+        assert_eq!(c.color, 0xFF0000);
+        assert!(!c.foreground_window_only);
+        assert!(!c.search_in_rect);
+        assert_eq!(c.rectangle_to_search_in, Rect::EMPTY);
+        assert_eq!(c.to_line(), "FIND PIXEL : 16711680 : 0 : 0 : 0 : 0 : 0 : 0");
+        // A mismatched variant must not touch the command.
+        c.apply_edit_dialog_fields(&EditDialogFields::IfPixelFound(
+            crate::command::IfPixelFoundDialogFields {
+                color: 1,
+                foreground_window_only: true,
+                search_in_rect: true,
+                rectangle_to_search_in: Rect::new(1, 2, 3, 4),
+            },
+        ));
+        assert_eq!(c.color, 0xFF0000);
+    }
+
+    #[test]
+    fn find_image_dialog_fields_round_trip() {
+        use crate::command::EditDialogFields;
+        let bmp = solid_bmp(1, 1, image::Rgb([0, 255, 0]));
+        let mut c = FindImageCommand {
+            image_bytes: Some(bmp.clone()),
+            foreground_window_only: true,
+            similarity: 42,
+            search_region: Some(Rect::new(5, 6, 15, 26)),
+        };
+        match c.edit_dialog_fields() {
+            Some(EditDialogFields::FindImage(f)) => {
+                assert_eq!(f.image_bytes.as_deref(), Some(bmp.as_slice()));
+                assert!(f.foreground_window_only);
+                assert_eq!(f.similarity, 42);
+                assert_eq!(f.search_region, Some(Rect::new(5, 6, 15, 26)));
+            }
+            other => panic!("expected FindImage dialog fields, got {other:?}"),
+        }
+        c.apply_edit_dialog_fields(&EditDialogFields::FindImage(
+            crate::command::FindImageDialogFields {
+                image_bytes: None,
+                foreground_window_only: false,
+                similarity: 7,
+                search_region: None,
+            },
+        ));
+        assert_eq!(c.image_bytes, None);
+        assert!(!c.foreground_window_only);
+        assert_eq!(c.similarity, 7);
+        assert_eq!(c.search_region, None);
+        assert_eq!(c.to_line(), "FIND IMAGE :  : 0 : 7 : ");
     }
 
     #[test]

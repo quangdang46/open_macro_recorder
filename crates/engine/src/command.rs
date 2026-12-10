@@ -458,6 +458,15 @@ pub enum EditDialogFields {
     IfPixelColor(IfPixelColorDialogFields),
     IfPixelFound(IfPixelFoundDialogFields),
     IfImage(IfImageDialogFields),
+    /// `FindPixelCommand` editable fields (EditFindPixelForm). Same shape
+    /// as `IfPixelFoundDialogFields` but a distinct variant: the FIND
+    /// PIXEL dialog edits the command itself, not an IF condition.
+    FindPixel(FindPixelDialogFields),
+    /// `FindImageCommand` editable fields (EditFindImageForm). Unlike
+    /// `IfImageDialogFields` there is no `position_mouse_to_img` /
+    /// `not_found`: FIND IMAGE always moves the cursor to a match and has
+    /// no not-found branch; it has `foreground_window_only` instead.
+    FindImage(FindImageDialogFields),
     // ---- batch 4 (IF/repeat/flow/misc dialogs) ----
     Comment(CommentDialogFields),
     RunCSharp(RunCSharpDialogFields),
@@ -597,6 +606,28 @@ pub struct IfImageDialogFields {
     pub similarity: i32,
     pub not_found: bool,
     /// Absolute screen rect; `None` = whole screen.
+    pub search_region: Option<Rect>,
+}
+
+/// `FindPixelCommand` editable fields (EditFindPixelForm). Field-for-field
+/// the command's stored state; mirrors `IfPixelFoundDialogFields`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FindPixelDialogFields {
+    /// 0xRRGGBB.
+    pub color: u32,
+    pub foreground_window_only: bool,
+    pub search_in_rect: bool,
+    /// File order on disk is top : left : bottom : right.
+    pub rectangle_to_search_in: Rect,
+}
+
+/// `FindImageCommand` editable fields (EditFindImageForm).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindImageDialogFields {
+    pub image_bytes: Option<Vec<u8>>,
+    pub foreground_window_only: bool,
+    pub similarity: i32,
+    /// `L;T;W;H` region; `None` = whole screen.
     pub search_region: Option<Rect>,
 }
 
