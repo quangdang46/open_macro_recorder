@@ -26,8 +26,9 @@
 //! Fallbacks: when no prompt UI is attached (tests via
 //! `play_payload_with`, `OPENRECORDER_RUN_NO_UI`, or a dead event
 //! loop), the channel sender is absent/closed and every method falls
-//! back to the `HeadlessHost` answers (stdout print / false / "" /
-//! default) — the pre-change behaviour, never a wedge.
+//! back to the `HeadlessHost` answers — on a terminal those now ask on
+//! stdin (DOC-13), otherwise the pre-change auto-answers (stdout print
+//! / false / "" / default) — never a wedge.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -135,22 +136,21 @@ impl RunnerPlaybackHost {
         self.prompt_tx.is_some()
     }
 
-    /// Send `req`; on a live channel block for the UI's [`PromptReply`],
-    /// otherwise (or on disconnect) return `fallback` — the same answer
-    /// the bare `HeadlessHost` would have produced.
+    /// Send `req`; on a live channel block for the UI's [`PromptReply`].
+    /// Returns `None` when no UI can answer — no channel attached, the
+    /// receiver dropped, or the reply never arrived — so the caller can
+    /// fall back to the `HeadlessHost` answers (DOC-13: on a terminal
+    /// those ask on stdin instead of auto-answering).
     fn ask(
         &self,
         make: impl FnOnce(mpsc::Sender<PromptReply>) -> RunnerPromptRequest,
-        fallback: PromptReply,
-    ) -> PromptReply {
-        let Some(tx) = &self.prompt_tx else {
-            return fallback;
-        };
+    ) -> Option<PromptReply> {
+        let tx = self.prompt_tx.as_ref()?;
         let (rtx, rrx) = mpsc::channel();
         if tx.send(make(rtx)).is_err() {
-            return fallback;
+            return None;
         }
-        rrx.recv().unwrap_or(fallback)
+        rrx.recv().ok()
     }
 }
 
@@ -228,60 +228,49 @@ impl eng::PlaybackHost for RunnerPlaybackHost {
     }
 
     /// `IF MESSAGE` — `TopMostMessageBox(..., "Question", YesNo, icon
-    /// 32)`; `EvaluateCondition` keeps `== Yes` semantics. Headless
-    /// fallback = `false` (the No branch), matching `HeadlessHost`.
+    /// 32)`; `EvaluateCondition` keeps `== Yes` semantics. With no UI
+    /// to answer, the `HeadlessHost` fallback applies — on a terminal
+    /// it asks `[y/N]` on stdin (DOC-13), otherwise the No branch.
     fn confirm_yes_no(&self, text: &str) -> bool {
-        if !self.ui_attached() {
-            return self.inner.confirm_yes_no(text);
-        }
-        match self.ask(
-            |reply| RunnerPromptRequest::Confirm {
-                text: text.to_string(),
-                reply,
-            },
-            PromptReply::Yes(false),
-        ) {
-            PromptReply::Yes(v) => v,
-            _ => false,
+        match self.ask(|reply| RunnerPromptRequest::Confirm {
+            text: text.to_string(),
+            reply,
+        }) {
+            Some(PromptReply::Yes(v)) => v,
+            Some(_) => false,
+            None => self.inner.confirm_yes_no(text),
         }
     }
 
     /// `SET CLIPBOARD` — `PromptForm` `StringMultiLine`; values are read
     /// on ANY close (C# ignores DialogResult), so even a fallback-empty
-    /// answer mirrors the headless `""`.
+    /// answer mirrors the headless `""`. With no UI to answer, the
+    /// `HeadlessHost` fallback applies (DOC-13: asks on a terminal).
     fn prompt_string(&self, text: &str, multiline: bool) -> String {
-        if !self.ui_attached() {
-            return self.inner.prompt_string(text, multiline);
-        }
-        match self.ask(
-            |reply| RunnerPromptRequest::PromptString {
-                text: text.to_string(),
-                multiline,
-                reply,
-            },
-            PromptReply::Text(String::new()),
-        ) {
-            PromptReply::Text(s) => s,
-            _ => String::new(),
+        match self.ask(|reply| RunnerPromptRequest::PromptString {
+            text: text.to_string(),
+            multiline,
+            reply,
+        }) {
+            Some(PromptReply::Text(s)) => s,
+            Some(_) => String::new(),
+            None => self.inner.prompt_string(text, multiline),
         }
     }
 
     /// `REPEAT` prompt-for-count — `PromptForm` Integer mode; the C#
     /// designer opens `Value=1` and callers pass that as the default.
+    /// With no UI to answer, the `HeadlessHost` fallback applies
+    /// (DOC-13: asks on a terminal).
     fn prompt_int(&self, text: &str, default_value: i32) -> i32 {
-        if !self.ui_attached() {
-            return self.inner.prompt_int(text, default_value);
-        }
-        match self.ask(
-            |reply| RunnerPromptRequest::PromptInt {
-                text: text.to_string(),
-                default_value,
-                reply,
-            },
-            PromptReply::Int(default_value),
-        ) {
-            PromptReply::Int(v) => v,
-            _ => default_value,
+        match self.ask(|reply| RunnerPromptRequest::PromptInt {
+            text: text.to_string(),
+            default_value,
+            reply,
+        }) {
+            Some(PromptReply::Int(v)) => v,
+            Some(_) => default_value,
+            None => self.inner.prompt_int(text, default_value),
         }
     }
 

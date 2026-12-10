@@ -1,9 +1,14 @@
 //! `PlatformHost` + `PlaybackHost` implementation for `--play` / scheduled
-//! runs. Port of `HeadlessHost.cs`: no UI, every interactive prompt resolves
-//! to its "empty" answer and every OS service call falls through to the
-//! trait's no-op defaults.
+//! runs. Port of `HeadlessHost.cs`: no UI, every OS service call falls
+//! through to the trait's no-op defaults. Interactive prompts resolve to
+//! their "empty" answers when stdin is not a terminal — but when the
+//! runner IS attached to a terminal (DOC-13 / internal notes BF2 residual),
+//! the four prompt methods ask on stdin instead of auto-answering, so
+//! `MESSAGE BOX` blocks like the C# modal OK dialog and `IF MESSAGE`
+//! can actually take the Yes branch.
 
 use std::fmt;
+use std::io::{BufRead, IsTerminal, Write};
 
 use crate::host::{PlatformHost, PlaybackHost};
 
@@ -81,6 +86,63 @@ impl fmt::Debug for HeadlessHost {
             .field("is_stopped_func", &self.is_stopped_func.is_some())
             .finish()
     }
+}
+
+/// DOC-13 (internal notes BF2 residual): the headless prompt answers are
+/// only "empty" when there is nobody to ask. A compiled exe / `--play`
+/// run attached to a terminal is the Linux analogue of the C# modal
+/// dialog — the user IS there, so ask them. Gated on
+/// `stdin().is_terminal()`: piped stdin, `/dev/null`, cron, tests and
+/// `OPENRECORDER_RUN_NO_UI` automation all keep the old auto-answers
+/// and can never wedge waiting for input that will never arrive.
+fn terminal_stdin() -> bool {
+    std::io::stdin().is_terminal()
+}
+
+/// Print `prompt` to stdout, flush, and read one line from `stdin`.
+/// Returns `None` on EOF / read error — the caller falls back to the
+/// empty answer, exactly like a dismissed dialog. `stdin` is injected
+/// (like `openrecorder-compile`'s `confirm_overwrite`) so tests can
+/// drive the prompts without a terminal.
+fn read_prompt_line(prompt: &str, stdin: &mut dyn BufRead) -> Option<String> {
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    match stdin.read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => {
+            if line.ends_with('\n') {
+                line.pop();
+                if line.ends_with('\r') {
+                    line.pop();
+                }
+            }
+            Some(line)
+        }
+    }
+}
+
+/// Yes iff the answer is `y` / `yes` (case-insensitive, whitespace
+/// trimmed) — the terminal analogue of clicking Yes; anything else,
+/// including an empty line, is No like the C# dialog's X button.
+fn parse_yes_no(line: &str) -> bool {
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// `PromptForm` Integer mode clamps to its `NumericUpDown` range
+/// (Min=0, Max=100000 — same clamp as `RunnerPlaybackHost::answer_for`
+/// in `crates/app/src/runner_prompt.rs`); an empty line keeps the
+/// engine default and an unparsable line falls back to it too, like an
+/// unanswered headless prompt.
+fn parse_prompt_int(line: &str, default_value: i32) -> i32 {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return default_value;
+    }
+    trimmed
+        .parse::<i32>()
+        .map(|v| v.clamp(0, 100_000))
+        .unwrap_or(default_value)
 }
 
 impl PlatformHost for HeadlessHost {
@@ -224,13 +286,76 @@ impl PlaybackHost for HeadlessHost {
         println!("{text}");
     }
 
+    /// `MessageBox.Show(text, caption)` — modal like the C# call, so on
+    /// a terminal it blocks on Enter via `show_message_blocking` (the
+    /// caption is dropped in the print, like the trait default — the
+    /// text is what the user must see).
+    fn show_message_captioned(&self, text: &str, _caption: &str) {
+        self.show_message_blocking(text);
+    }
+
+    /// `TopMostMessageBox(..., "Message", OK, icon 64)` — the C# modal
+    /// OK dialog BLOCKS the playback thread until dismissed. On a
+    /// terminal the Enter key is the dismissal; piped/non-TTY stdin
+    /// keeps the old non-blocking print so automation never wedges.
+    fn show_message_blocking(&self, text: &str) {
+        self.show_message(text);
+        if terminal_stdin() {
+            let stdin = std::io::stdin();
+            let mut lock = stdin.lock();
+            let _ = read_prompt_line("[Press Enter to continue] ", &mut lock);
+        }
+    }
+
+    /// `TopMostMessageBox(..., "Question", YesNo, icon 32)` — on a
+    /// terminal the user answers `y`/`n`; anywhere else the No branch,
+    /// matching the old `HeadlessHost` default.
+    fn confirm_yes_no(&self, text: &str) -> bool {
+        if !terminal_stdin() {
+            return false;
+        }
+        let stdin = std::io::stdin();
+        let mut lock = stdin.lock();
+        match read_prompt_line(&format!("{text} [y/N] "), &mut lock) {
+            Some(line) => parse_yes_no(&line),
+            None => false,
+        }
+    }
+
+    /// `PromptForm` String/StringMultiLine — on a terminal read one
+    /// line verbatim (only the line ending is stripped; the C# text
+    /// box returns its contents untrimmed). Non-TTY keeps `""`.
+    fn prompt_string(&self, text: &str, _multiline: bool) -> String {
+        if !terminal_stdin() {
+            return String::new();
+        }
+        let stdin = std::io::stdin();
+        let mut lock = stdin.lock();
+        read_prompt_line(&format!("{text} "), &mut lock).unwrap_or_default()
+    }
+
+    /// `PromptForm` Integer mode — on a terminal read one line and
+    /// parse + clamp it (0..=100000, like the C# `NumericUpDown`);
+    /// empty / unparsable / non-TTY keeps `default_value`.
+    fn prompt_int(&self, text: &str, default_value: i32) -> i32 {
+        if !terminal_stdin() {
+            return default_value;
+        }
+        let stdin = std::io::stdin();
+        let mut lock = stdin.lock();
+        match read_prompt_line(&format!("{text} [{default_value}]: "), &mut lock) {
+            Some(line) => parse_prompt_int(&line, default_value),
+            None => default_value,
+        }
+    }
+
     /// `RunOnUiThread(action) => action()` — there is no UI thread.
     fn run_on_ui_thread(&self, action: Box<dyn FnOnce() + Send>) {
         action();
     }
 
-    // `confirm_yes_no` -> false, `prompt_string` -> "" and `prompt_int` ->
-    // `default_value` also match the C# HeadlessHost via trait defaults.
+    // `pause_playback` / `resume_playback` / `pause_play_wait_for_user`
+    // / `resume_play_wait_for_user` stay trait-default no-ops.
     fn pause_playback(&mut self) {}
     fn resume_playback(&mut self) {}
     fn pause_play_wait_for_user(&mut self) {}
@@ -279,6 +404,65 @@ mod tests {
         assert!(!host.confirm_yes_no("continue?"));
         assert_eq!(host.prompt_string("name?", true), "");
         assert_eq!(host.prompt_int("count?", 7), 7);
+    }
+
+    /// DOC-13 helpers — driven through an injected `BufRead` so no
+    /// terminal is needed (the `is_terminal` gate itself is what keeps
+    /// the test above on the empty answers under `cargo test`).
+    #[test]
+    fn yes_no_parsing() {
+        assert!(parse_yes_no("y"));
+        assert!(parse_yes_no("Y"));
+        assert!(parse_yes_no("yes"));
+        assert!(parse_yes_no("YES"));
+        assert!(parse_yes_no("  Yes  "));
+        assert!(!parse_yes_no(""));
+        assert!(!parse_yes_no("n"));
+        assert!(!parse_yes_no("no"));
+        assert!(!parse_yes_no("maybe"));
+        assert!(!parse_yes_no("yep"));
+    }
+
+    #[test]
+    fn prompt_int_parsing_and_clamping() {
+        assert_eq!(parse_prompt_int("42", 7), 42);
+        assert_eq!(parse_prompt_int("0", 7), 0);
+        // Empty line keeps the default (C# NumericUpDown keeps Value).
+        assert_eq!(parse_prompt_int("", 7), 7);
+        assert_eq!(parse_prompt_int("   ", 7), 7);
+        // PromptForm NumericUpDown range 0..=100000.
+        assert_eq!(parse_prompt_int("100001", 7), 100_000);
+        assert_eq!(parse_prompt_int("-5", 7), 0);
+        assert_eq!(parse_prompt_int("99999999999999999999", 7), 7);
+        assert_eq!(parse_prompt_int("abc", 7), 7);
+        assert_eq!(parse_prompt_int("12x", 7), 7);
+    }
+
+    #[test]
+    fn read_prompt_line_strips_only_line_ending() {
+        // Verbatim otherwise: leading/trailing spaces are user input
+        // (the C# text box returns its contents untrimmed).
+        let mut input: &[u8] = b"  hello world  \r\n";
+        assert_eq!(
+            read_prompt_line("q? ", &mut input).as_deref(),
+            Some("  hello world  ")
+        );
+        // LF-only ending.
+        let mut input: &[u8] = b"second\n";
+        assert_eq!(
+            read_prompt_line("q? ", &mut input).as_deref(),
+            Some("second")
+        );
+        // EOF with no bytes -> None (caller falls back to the empty
+        // answer, like a dismissed dialog).
+        let mut input: &[u8] = b"";
+        assert_eq!(read_prompt_line("q? ", &mut input), None);
+        // EOF after a partial line still yields the line.
+        let mut input: &[u8] = b"partial";
+        assert_eq!(
+            read_prompt_line("q? ", &mut input).as_deref(),
+            Some("partial")
+        );
     }
 
     #[test]
