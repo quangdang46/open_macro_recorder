@@ -1543,6 +1543,16 @@ pub fn schtasks_create_argv(m: &ScheduledMacro, exe: &str, hh: i32, mm: i32) -> 
             "monthly".into(),
             "/d".into(),
             m.day_of_month.clamp(1, 31).to_string(),
+            // MS docs: `/m` omitted defaults to `*` (every month), so
+            // the bare `/d` the port used to emit was already
+            // all-months — but emit `/m *` explicitly so the
+            // all-months semantics of the original's
+            // `MonthlyTrigger{DaysOfMonth={picker.Day}}`
+            // (`ScheduleForm.cs:77-82`) is visible in the argv and no
+            // longer depends on the schtasks default (WINDOWS-SMOKE
+            // §2). `*` is the documented wildcard for "all months".
+            "/m".into(),
+            "*".into(),
             "/st".into(),
             st,
             "/sd".into(),
@@ -2224,7 +2234,7 @@ mod tests {
 
         let m = entry(Frequency::Monthly);
         assert!(schtasks_create_args(&m, "exe", 14, 30)
-            .contains("/sc monthly /d 15 /st 14:30 /sd 2099/06/10 /f"));
+            .contains("/sc monthly /d 15 /m * /st 14:30 /sd 2099/06/10 /f"));
 
         let m = entry(Frequency::OneTime);
         assert!(schtasks_create_args(&m, "exe", 14, 30)
