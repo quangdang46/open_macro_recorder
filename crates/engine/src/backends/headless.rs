@@ -127,17 +127,15 @@ impl PlatformHost for HeadlessHost {
     // playback thread on a wedged helper.
     #[cfg(target_os = "linux")]
     fn open_url(&self, url: &str) {
-        let _ = run_bounded(
-            std::process::Command::new("xdg-open").arg(url),
-            std::time::Duration::from_secs(5),
-        );
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(url);
+        let _ = run_bounded(cmd, std::time::Duration::from_secs(5));
     }
     #[cfg(target_os = "linux")]
     fn open_url_checked(&self, url: &str) -> Result<(), String> {
-        run_bounded(
-            std::process::Command::new("xdg-open").arg(url),
-            std::time::Duration::from_secs(5),
-        )
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(url);
+        run_bounded(cmd, std::time::Duration::from_secs(5))
         .map_err(|e| e.to_string())
     }
     #[cfg(target_os = "linux")]
