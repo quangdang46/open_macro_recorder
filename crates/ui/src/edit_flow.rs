@@ -2628,19 +2628,27 @@ impl AppState {
     /// C# `Settings` property setters write the registry on every
     /// assignment — mirror that for the fields mutated outside the
     /// Settings dialog (off in tests via `persist_settings`).
+    /// A failed write is logged, not swallowed: the C# setters throw
+    /// on registry failure (w9-exceptions F2), and the port's
+    /// never-crash policy keeps it non-fatal but visible.
     pub(crate) fn persist_settings_now(&self) {
         if self.persist_settings {
-            let _ = settings_store::save_settings(&self.settings);
+            if let Err(e) = settings_store::save_settings(&self.settings) {
+                eprintln!("openrecorder: cannot persist settings: {e}");
+            }
         }
     }
 
     /// Recent-files `AddRecent` — swap-to-front quirk via
     /// `settings_store::add_recent_file`, persisted when `AppState::load`
-    /// was used.
+    /// was used. A failed write is logged (w9-exceptions F2), not
+    /// swallowed: C# `RecentFiles.SaveToRegistry` throws.
     fn record_recent(&mut self, path: &str) {
         settings_store::add_recent_file(&mut self.recent_files, path);
         if self.persist_recent {
-            let _ = settings_store::save_recent_files(&self.recent_files);
+            if let Err(e) = settings_store::save_recent_files(&self.recent_files) {
+                eprintln!("openrecorder: cannot persist recent files: {e}");
+            }
         }
     }
 
@@ -2648,7 +2656,9 @@ impl AppState {
     pub fn clear_recent_files(&mut self) {
         self.recent_files.clear();
         if self.persist_recent {
-            let _ = settings_store::save_recent_files(&self.recent_files);
+            if let Err(e) = settings_store::save_recent_files(&self.recent_files) {
+                eprintln!("openrecorder: cannot persist recent files: {e}");
+            }
         }
     }
 

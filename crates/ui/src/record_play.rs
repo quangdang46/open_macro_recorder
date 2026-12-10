@@ -2261,8 +2261,13 @@ impl RecorderApp {
     }
 
     /// Persist settings through `settings_store::save_settings`.
+    /// A failed write is logged, not swallowed (w9-exceptions F2):
+    /// the C# `Settings` setters throw on registry failure, and the
+    /// port's never-crash policy keeps it non-fatal but visible.
     pub fn save_settings(&self) {
-        let _ = openrecorder_engine::save_settings(&self.inner.settings());
+        if let Err(e) = openrecorder_engine::save_settings(&self.inner.settings()) {
+            eprintln!("openrecorder: cannot persist settings: {e}");
+        }
     }
 
     /// Run `f` against the command collection (read or mutate).
