@@ -852,6 +852,20 @@ pub fn parse_time(t: &str) -> (i32, i32) {
 /// C# `FirstRunDate(m)` — parse `FirstRun` (ISO), falling back to
 /// `DateTime.Now.AddMinutes(5)`.
 fn first_run_date(m: &ScheduledMacro) -> NaiveDateTime {
+    first_run_parsed(m).unwrap_or_else(|| {
+        // `DateTime.Now.AddMinutes(5)` truncated to seconds (chrono
+        // has no sub-second need here — the C# `ToString("o")`
+        // round-trips anyway).
+        Local::now().naive_local() + Duration::minutes(5)
+    })
+}
+
+/// The `FirstRun` parse WITHOUT the now+5min fallback — `None` when
+/// the string is unparseable or the year is outside .NET `DateTime`'s
+/// 1..=9999 range. [`onetime_candidate`] needs the distinction: a
+/// garbage `FirstRun` must roll to the WHOLE now+5min fallback, not
+/// just its date (F5 — see below).
+fn first_run_parsed(m: &ScheduledMacro) -> Option<NaiveDateTime> {
     // .NET `DateTime.TryParse` honours ISO-8601 zone offsets and `Z`,
     // converting them to local time — xplat persists `FirstRun` via
     // `picked.ToString("o")`, which round-trips e.g.
@@ -870,13 +884,8 @@ fn first_run_date(m: &ScheduledMacro) -> NaiveDateTime {
         // `scheduled.json` could otherwise emit invalid native scheduler
         // data (launchd `<integer>` year / schtasks `/sd yyyy/MM/dd`).
         // Treat an out-of-range year like a `TryParse` failure.
-        Some(dt) if (1..=9999).contains(&dt.year()) => dt,
-        _ => {
-            // `DateTime.Now.AddMinutes(5)` truncated to seconds (chrono
-            // has no sub-second need here — the C# `ToString("o")`
-            // round-trips anyway).
-            Local::now().naive_local() + Duration::minutes(5)
-        }
+        Some(dt) if (1..=9999).contains(&dt.year()) => Some(dt),
+        _ => None,
     }
 }
 
@@ -953,8 +962,17 @@ fn parse_offset_datetime(s: &str) -> Option<NaiveDateTime> {
 /// [`onetime_start`]). This is the datetime the user actually picked —
 /// [`onetime_start`] only deviates from it by rolling a *past* pick
 /// forward to "now + 1 minute".
+///
+/// EXCEPTION (F5): when `FirstRun` is garbage/unparseable there IS no
+/// picked date — the C# `FirstRunDate` fallback is now+5min as a WHOLE
+/// datetime, so return it whole instead of taking only its date and
+/// re-applying `Time`'s hh:mm. The old code did the latter: with
+/// `Time` earlier than now the candidate landed in the past and
+/// `onetime_start` rolled it to now+1min instead of now+5min.
 fn onetime_candidate(m: &ScheduledMacro, hh: i32, mm: i32) -> NaiveDateTime {
-    let first = first_run_date(m);
+    let Some(first) = first_run_parsed(m) else {
+        return first_run_date(m);
+    };
     NaiveDate::from_ymd_opt(first.year(), first.month(), first.day())
         .and_then(|d| {
             d.and_hms_opt(
@@ -2294,6 +2312,47 @@ mod tests {
             let year = first_run_date(m).year();
             assert!((2024..=2100).contains(&year), "year {year} — fallback missed");
         }
+    }
+
+    #[test]
+    fn onetime_garbage_first_run_rolls_to_now_plus_5min_not_1min() {
+        // F5: a crafted OneTime entry with an unparseable `FirstRun`
+        // used to take only the DATE from the now+5min fallback and
+        // re-apply `Time`'s hh:mm — with a past `Time` the candidate
+        // landed in the past and `onetime_start` rolled it to now+1min.
+        // The C# `FirstRunDate` fallback is now+5min as a WHOLE
+        // datetime, so the roll must land there.
+        let mut m = entry(Frequency::OneTime);
+        m.first_run = "garbage".into();
+        m.time = "00:00".into(); // past wall-clock time today
+        let start = onetime_start(&m, 0, 0);
+        let now = Local::now().naive_local();
+        assert!(
+            start > now + Duration::minutes(4),
+            "start {start} should be ~now+5min, not now+1min"
+        );
+        assert!(
+            start <= now + Duration::minutes(6),
+            "start {start} overshot now+5min"
+        );
+        // The same garbage entry must NOT look "passed" to apply_all
+        // (its effective start is ~5min in the future).
+        assert!(!onetime_pick_passed(&m));
+        // An out-of-range year is the same `TryParse` failure.
+        m.first_run = "10000-01-01T00:00:00".into();
+        let start = onetime_start(&m, 0, 0);
+        let now = Local::now().naive_local();
+        assert!(start > now + Duration::minutes(4), "start {start}");
+        // ... while a PARSEABLE past pick still rolls to now+1min
+        // (the intended "run once soon" behaviour, unchanged).
+        m.first_run = "2020-01-01T00:00:00".into();
+        let start = onetime_start(&m, 0, 0);
+        let now = Local::now().naive_local();
+        assert!(start > now, "start {start}");
+        assert!(
+            start <= now + Duration::minutes(2),
+            "parseable past pick should roll to now+1min, got {start}"
+        );
     }
 
     #[test]
