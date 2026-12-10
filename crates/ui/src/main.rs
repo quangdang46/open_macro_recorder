@@ -423,8 +423,9 @@ fn main_inner() -> ExitCode {
     let _guard = guard;
 
     // `Program.cs:51` — `FileAssociate.CreateAssociation(".mcr", ...)` on
-    // every first-instance start. Windows writes the HKCU keys; other
-    // platforms are documented no-ops (internal notes.md E2).
+    // every first-instance start. Windows writes the HKCU keys, Linux
+    // writes the freedesktop files; macOS is a documented no-op
+    // (internal notes.md E2).
     if let Ok(exe) = std::env::current_exe() {
         if let Err(e) = app::file_assoc::register_mcr_association(&exe) {
             eprintln!("openrecorder: .mcr association failed: {e}");

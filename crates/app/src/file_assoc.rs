@@ -14,7 +14,11 @@
 //! (`Info.plist` `CFBundleDocumentTypes` / LaunchServices
 //! `LSSetDefaultRoleHandlerForContentType`) and is deferred to the
 //! bundling bead — [`register_mcr_association`] is a documented no-op
-//! there. Linux is unsupported (B1).
+//! there. Linux writes the freedesktop equivalents instead (APP-1):
+//! a shared-mime-info package for `*.mcr`, a `.desktop` entry whose
+//! `Exec` opens the file with this exe, and a `mimeapps.list` default
+//! handler entry; `update-mime-database` / `update-desktop-database`
+//! are run best-effort afterwards (missing helpers are ignored).
 
 use std::io;
 use std::path::Path;
@@ -48,8 +52,9 @@ pub fn open_command_value(exe: &Path) -> String {
 }
 
 /// Register `.mcr` -> `exe`. On Windows this performs the same HKCU writes
-/// as `FileAssociate.CreateAssociation`; on other platforms it is a no-op
-/// (see module docs).
+/// as `FileAssociate.CreateAssociation`; on Linux it writes the
+/// freedesktop files (mime package, `.desktop` entry, `mimeapps.list`
+/// default); on macOS it is a no-op (see module docs).
 ///
 /// Errors are returned rather than swallowed so the caller can log them.
 /// NOTE: unlike the C# path — where `RegistryKey.SetValue` failures throw
@@ -76,10 +81,222 @@ fn register_impl(exe: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// macOS/Linux: association is bundle-deferred (E2) — nothing to write.
-#[cfg(not(windows))]
+/// macOS: association is bundle-deferred (E2) — nothing to write.
+#[cfg(target_os = "macos")]
 fn register_impl(_exe: &Path) -> io::Result<()> {
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Linux (freedesktop) — APP-1
+// ---------------------------------------------------------------------------
+
+/// MIME type registered for `.mcr` files on Linux. There is no IANA type
+/// for OpenMacroRecorder macros; `application/x-*` is the freedesktop convention for
+/// unregistered vendor types.
+#[cfg(target_os = "linux")]
+pub const MCR_MIME_TYPE: &str = "application/x-OpenMacroRecorder-macro-recorder";
+/// Desktop-entry file name — same stem as the Windows prog id so the
+/// association is recognisable across platforms.
+#[cfg(target_os = "linux")]
+pub const MCR_DESKTOP_FILE: &str = "OpenMacroRecorder.desktop";
+/// Shared-mime-info package file name (under `$XDG_DATA_HOME/mime/packages/`).
+#[cfg(target_os = "linux")]
+pub const MCR_MIME_PACKAGE_FILE: &str = "OpenMacroRecorder-macro-recorder.xml";
+
+/// `Exec` value for the desktop entry: the exe path followed by `%f`
+/// (single file argument, freedesktop spec). The path is double-quoted
+/// only when it needs it (spaces/quotes) — unlike the Windows
+/// `open_command_value` quirk, an unquoted Linux `Exec` with spaces
+/// would split the path and break the association outright.
+#[cfg(target_os = "linux")]
+pub fn desktop_exec_value(exe: &Path) -> String {
+    let s = exe.display().to_string();
+    if s.contains(' ') || s.contains('"') || s.contains('\'') {
+        format!("\"{}\" %f", s.replace('"', "\\\""))
+    } else {
+        format!("{s} %f")
+    }
+}
+
+/// Full text of the `.desktop` entry. `Icon` points at a sibling
+/// `app_icon.png` next to the exe when one is shipped there (the repo
+/// ships `assets/recorder/Icons/app_icon.png`); otherwise the key is
+/// omitted and the desktop falls back to a generic icon.
+#[cfg(target_os = "linux")]
+pub fn desktop_entry_text(exe: &Path) -> String {
+    let mut text = String::from(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=OpenMacroRecorder\n\
+         Comment=Play OpenMacroRecorder macros (.mcr)\n",
+    );
+    text.push_str(&format!("Exec={}\n", desktop_exec_value(exe)));
+    if let Some(dir) = exe.parent() {
+        let icon = dir.join("app_icon.png");
+        if icon.is_file() {
+            text.push_str(&format!("Icon={}\n", icon.display()));
+        }
+    }
+    text.push_str(&format!("MimeType={MCR_MIME_TYPE};\n"));
+    text.push_str("Categories=Utility;\nTerminal=false\nStartupNotify=false\n");
+    text
+}
+
+/// Full text of the shared-mime-info package declaring `*.mcr`.
+#[cfg(target_os = "linux")]
+pub fn mime_package_text() -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n\
+         \x20 <mime-type type=\"{MCR_MIME_TYPE}\">\n\
+         \x20   <comment>OpenMacroRecorder macro</comment>\n\
+         \x20   <glob pattern=\"*.mcr\"/>\n\
+         \x20 </mime-type>\n\
+         </mime-info>\n"
+    )
+}
+
+/// Merge the default-handler line for our MIME type into a `mimeapps.list`
+/// body: replace a stale value for the type, insert it into an existing
+/// `[Default Applications]` section, or append a new section. Every other
+/// line is preserved byte-for-byte (other apps' defaults are untouched),
+/// and running this twice is a no-op.
+#[cfg(target_os = "linux")]
+pub fn merge_mimeapps(existing: &str) -> String {
+    let line = format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}");
+    let mut out: Vec<String> = Vec::new();
+    let mut in_default_section = false;
+    let mut inserted = false;
+    let mut section_found = false;
+    for raw in existing.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_default_section = trimmed == "[Default Applications]";
+            if in_default_section {
+                section_found = true;
+            }
+            out.push(raw.to_string());
+            continue;
+        }
+        if in_default_section && !inserted {
+            if let Some((key, _)) = trimmed.split_once('=') {
+                if key.trim() == MCR_MIME_TYPE {
+                    out.push(line.clone());
+                    inserted = true;
+                    continue;
+                }
+            }
+        }
+        out.push(raw.to_string());
+    }
+    if !inserted {
+        if section_found {
+            // Insert right after the section header so the entry lives
+            // inside the section even when the file has later sections.
+            let pos = out
+                .iter()
+                .position(|l| l.trim() == "[Default Applications]")
+                .map(|i| i + 1)
+                .unwrap_or(out.len());
+            out.insert(pos, line);
+        } else {
+            if !out.is_empty() && !out.last().map(|l| l.is_empty()).unwrap_or(false) {
+                out.push(String::new());
+            }
+            out.push("[Default Applications]".to_string());
+            out.push(line);
+        }
+    }
+    let mut joined = out.join("\n");
+    joined.push('\n');
+    joined
+}
+
+/// XDG base directory: `$XDG_DATA_HOME` / `$XDG_CONFIG_HOME` when set and
+/// absolute, else `$HOME/.local/share` / `$HOME/.config` per the
+/// basedir spec. `HOME` unset is an error — there is nowhere to write.
+#[cfg(target_os = "linux")]
+fn xdg_home(env_var: &str, default_suffix: &str) -> io::Result<std::path::PathBuf> {
+    if let Some(v) = std::env::var_os(env_var) {
+        let p = std::path::PathBuf::from(v);
+        if p.is_absolute() {
+            return Ok(p);
+        }
+    }
+    let home = std::env::var_os("HOME").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "HOME is not set; cannot locate XDG dirs",
+        )
+    })?;
+    Ok(std::path::PathBuf::from(home).join(default_suffix))
+}
+
+/// Linux registration with explicit base dirs (the testable core;
+/// [`register_mcr_association`] resolves the real XDG dirs).
+/// Writes, creating parent dirs as needed:
+/// - `<data_home>/mime/packages/OpenMacroRecorder-macro-recorder.xml`
+/// - `<data_home>/applications/OpenMacroRecorder.desktop`
+/// - `<config_home>/mimeapps.list` (merged, other entries preserved)
+///
+/// Then runs `update-mime-database` / `update-desktop-database`
+/// best-effort — a missing helper (or a failing one) is ignored, the
+/// files themselves are the registration; desktop environments pick
+/// them up on next login at the latest.
+#[cfg(target_os = "linux")]
+pub fn register_linux_association(
+    exe: &Path,
+    data_home: &Path,
+    config_home: &Path,
+) -> io::Result<()> {
+    let mime_dir = data_home.join("mime").join("packages");
+    std::fs::create_dir_all(&mime_dir)?;
+    std::fs::write(mime_dir.join(MCR_MIME_PACKAGE_FILE), mime_package_text())?;
+
+    let apps_dir = data_home.join("applications");
+    std::fs::create_dir_all(&apps_dir)?;
+    std::fs::write(apps_dir.join(MCR_DESKTOP_FILE), desktop_entry_text(exe))?;
+
+    let mimeapps = config_home.join("mimeapps.list");
+    if let Some(parent) = mimeapps.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existing = std::fs::read_to_string(&mimeapps).unwrap_or_default();
+    std::fs::write(&mimeapps, merge_mimeapps(&existing))?;
+
+    refresh_linux_mime_database(&data_home.join("mime"));
+    refresh_linux_desktop_database(&apps_dir);
+    Ok(())
+}
+
+/// Best-effort: `update-mime-database <mime_dir>`; missing binary or
+/// non-zero exit is ignored (the package file is already in place).
+#[cfg(target_os = "linux")]
+fn refresh_linux_mime_database(mime_dir: &Path) {
+    let _ = std::process::Command::new("update-mime-database")
+        .arg(mime_dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Best-effort: `update-desktop-database <apps_dir>`; missing binary or
+/// non-zero exit is ignored.
+#[cfg(target_os = "linux")]
+fn refresh_linux_desktop_database(apps_dir: &Path) {
+    let _ = std::process::Command::new("update-desktop-database")
+        .arg(apps_dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(target_os = "linux")]
+fn register_impl(exe: &Path) -> io::Result<()> {
+    let data_home = xdg_home("XDG_DATA_HOME", ".local/share")?;
+    let config_home = xdg_home("XDG_CONFIG_HOME", ".config")?;
+    register_linux_association(exe, &data_home, &config_home)
 }
 
 #[cfg(test)]
@@ -124,9 +341,133 @@ mod tests {
         assert_eq!(icon_value(exe2), "C:\\dir\\\\?\\file.exe,0");
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn non_windows_registration_is_noop() {
         assert!(register_mcr_association(Path::new("/usr/bin/openrecorder")).is_ok());
+    }
+
+    // --- Linux (APP-1) -----------------------------------------------------
+
+    #[cfg(target_os = "linux")]
+    mod linux_tests {
+        use super::*;
+
+        fn tmp_dir(tag: &str) -> (std::path::PathBuf, TempDirGuard) {
+            let dir = std::env::temp_dir().join(format!(
+                "openrecorder-file-assoc-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let guard = TempDirGuard(dir.clone());
+            (dir, guard)
+        }
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+
+        #[test]
+        fn desktop_exec_quotes_paths_with_spaces() {
+            let exe = Path::new("/opt/My Apps/openrecorder");
+            assert_eq!(desktop_exec_value(exe), "\"/opt/My Apps/openrecorder\" %f");
+            assert_eq!(
+                desktop_exec_value(Path::new("/usr/bin/openrecorder")),
+                "/usr/bin/openrecorder %f"
+            );
+        }
+
+        #[test]
+        fn desktop_entry_has_mime_and_exec() {
+            let text = desktop_entry_text(Path::new("/usr/bin/openrecorder"));
+            assert!(text.contains("Type=Application\n"));
+            assert!(text.contains("Name=OpenMacroRecorder\n"));
+            assert!(text.contains("Exec=/usr/bin/openrecorder %f\n"));
+            assert!(text.contains(&format!("MimeType={MCR_MIME_TYPE};\n")));
+            // No sibling app_icon.png next to /usr/bin/openrecorder, so
+            // no Icon key (generic icon) rather than a dangling path.
+            assert!(!text.contains("Icon="));
+        }
+
+        #[test]
+        fn desktop_entry_uses_sibling_icon_when_shipped() {
+            let (dir, _guard) = tmp_dir("icon");
+            std::fs::write(dir.join("app_icon.png"), b"fake png").unwrap();
+            let text = desktop_entry_text(&dir.join("openrecorder"));
+            assert!(text.contains(&format!("Icon={}\n", dir.join("app_icon.png").display())));
+        }
+
+        #[test]
+        fn mime_package_declares_mcr_glob() {
+            let text = mime_package_text();
+            assert!(text.contains(&format!("type=\"{MCR_MIME_TYPE}\"")));
+            assert!(text.contains("<glob pattern=\"*.mcr\"/>"));
+        }
+
+        #[test]
+        fn mimeapps_merge_appends_section_when_missing() {
+            let merged = merge_mimeapps("[Added Associations]\ntext/plain=gedit.desktop\n");
+            assert!(merged.contains("[Default Applications]\n"));
+            assert!(merged.contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")));
+            // Other sections untouched.
+            assert!(merged.contains("text/plain=gedit.desktop\n"));
+        }
+
+        #[test]
+        fn mimeapps_merge_inserts_into_existing_section() {
+            let merged = merge_mimeapps(
+                "[Default Applications]\ntext/plain=gedit.desktop\n\n[Added Associations]\n",
+            );
+            assert!(merged.contains(&format!(
+                "[Default Applications]\n{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\ntext/plain=gedit.desktop\n"
+            )));
+        }
+
+        #[test]
+        fn mimeapps_merge_replaces_stale_value_and_preserves_rest() {
+            let existing = format!(
+                "[Default Applications]\n{MCR_MIME_TYPE}=OldApp.desktop\ntext/plain=gedit.desktop\n"
+            );
+            let merged = merge_mimeapps(&existing);
+            assert_eq!(merged.matches(MCR_MIME_TYPE).count(), 1);
+            assert!(merged.contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")));
+            assert!(merged.contains("text/plain=gedit.desktop\n"));
+            assert!(!merged.contains("OldApp.desktop"));
+            // Idempotent: merging again changes nothing.
+            assert_eq!(merge_mimeapps(&merged), merged);
+        }
+
+        #[test]
+        fn linux_register_writes_all_three_files() {
+            let (dir, _guard) = tmp_dir("register");
+            let data_home = dir.join("data");
+            let config_home = dir.join("config");
+            let exe = dir.join("openrecorder");
+            std::fs::write(&exe, b"fake exe").unwrap();
+            register_linux_association(&exe, &data_home, &config_home).unwrap();
+
+            let mime_pkg = std::fs::read_to_string(
+                data_home.join("mime/packages").join(MCR_MIME_PACKAGE_FILE),
+            )
+            .unwrap();
+            assert!(mime_pkg.contains("<glob pattern=\"*.mcr\"/>"));
+
+            let desktop =
+                std::fs::read_to_string(data_home.join("applications").join(MCR_DESKTOP_FILE))
+                    .unwrap();
+            assert!(desktop.contains(&format!("Exec={} %f\n", exe.display())));
+
+            let mimeapps = std::fs::read_to_string(config_home.join("mimeapps.list")).unwrap();
+            assert!(mimeapps.contains(&format!("{MCR_MIME_TYPE}={MCR_DESKTOP_FILE}\n")));
+
+            // Second run: no duplicates, files stable.
+            register_linux_association(&exe, &data_home, &config_home).unwrap();
+            let mimeapps2 = std::fs::read_to_string(config_home.join("mimeapps.list")).unwrap();
+            assert_eq!(mimeapps, mimeapps2);
+        }
     }
 }
