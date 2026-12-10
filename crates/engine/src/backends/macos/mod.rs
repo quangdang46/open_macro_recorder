@@ -48,7 +48,7 @@ use core_graphics::window::{
 };
 use xcap::Monitor;
 
-use crate::command::like;
+use crate::command::{fold_case_simple, like};
 use crate::host::{InputWatch, PlatformHost, PlaybackHost, ScreenCapture, ScreenCaptureRgb24};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
@@ -873,7 +873,7 @@ fn window_title_matches(title: &str, candidate: &str, treat_as_regex: bool) -> b
             .map(|re| re.is_match(candidate))
             .unwrap_or(false)
     } else {
-        candidate.to_lowercase() == title.to_lowercase() || like(candidate, title)
+        fold_case_simple(candidate) == fold_case_simple(title) || like(candidate, title)
     }
 }
 

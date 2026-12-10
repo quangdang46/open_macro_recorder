@@ -10,7 +10,7 @@ use std::borrow::Cow;
 
 use regex::Regex;
 
-use crate::command::like;
+use crate::command::{fold_case_simple, like};
 use crate::primitives::{culture_ends_with, utf16_units_prefix_len};
 
 /// `FindProcessByName`'s `ToLower().EndsWith(".exe")` + `Substring` — ONE
@@ -54,10 +54,11 @@ pub(crate) fn process_name_matches(
     // the full `GetProcesses()` scan where the empty regex / empty
     // `Ext.Like` pattern matches EVERY process name -> true. `""` and
     // a bare `".exe"` therefore report the process as existing.
-    // .NET `GetProcessesByName` uses `OrdinalIgnoreCase` — full
-    // case folding, not ASCII-only (`Café` == `CAFÉ`).
-    let folded = stripped.to_lowercase();
-    if names.iter().any(|n| n.to_lowercase() == folded) {
+    // .NET `GetProcessesByName` uses `OrdinalIgnoreCase` — simple case
+    // folding, not ASCII-only (`Café` == `CAFÉ`); the fold-only edges
+    // ('ſ' == 's', 'ı' == 'i') match too via `fold_case_simple`.
+    let folded = fold_case_simple(stripped.as_ref());
+    if names.iter().any(|n| fold_case_simple(n) == folded) {
         return true;
     }
     if treat_as_regex {
@@ -89,8 +90,8 @@ pub(crate) fn process_name_matches_checked(
     treat_as_regex: bool,
 ) -> Option<bool> {
     let stripped = strip_exe_suffix(process_name);
-    let folded = stripped.to_lowercase();
-    if names.iter().any(|n| n.to_lowercase() == folded) {
+    let folded = fold_case_simple(stripped.as_ref());
+    if names.iter().any(|n| fold_case_simple(n) == folded) {
         return Some(true);
     }
     if treat_as_regex {
@@ -217,6 +218,11 @@ mod tests {
         // And the negative: a different non-ASCII name still misses.
         let names = vec!["CAFÉ".to_string()];
         assert!(!process_name_matches(&names, "cafe.exe", false));
+        // Fold-only edges (ENG-7): 'ſ' folds to 's', 'ı' to 'i'.
+        let long_s = vec!["ſerver".to_string()];
+        assert!(process_name_matches(&long_s, "SERVER", false));
+        let dotless = vec!["fırefox".to_string()];
+        assert!(process_name_matches(&dotless, "FIREFOX", false));
     }
 
     #[test]

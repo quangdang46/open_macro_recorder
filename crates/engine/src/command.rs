@@ -744,16 +744,53 @@ pub fn hotkey_string(vk: i32, mods: HotkeyModifiers) -> String {
     keys_representation(vk, mods)
 }
 
+/// One char of .NET `RegexOptions.IgnoreCase` / `OrdinalIgnoreCase`
+/// simple case folding (Unicode CaseFolding.txt, status C/S only): the
+/// 1:1 simple lowercase mapping where one exists, else the char itself
+/// — plus the three fold-only mappings where simple folding differs
+/// from simple lowercasing: U+0131 DOTLESS I -> 'i', U+017F LONG S ->
+/// 's', U+00B5 MICRO SIGN -> U+03BC GREEK MU. Notably U+0130 (İ) has
+/// NO simple fold — Rust `to_lowercase` expands it to 'i' + U+0307
+/// (full folding), which both changes the UTF-16 length (`?` could no
+/// longer span it) and disagrees with .NET's per-unit simple fold, so
+/// it stays itself here. Kelvin sign (U+212A -> 'k') and capital
+/// sharp-s (U+1E9E -> 'ß') already come out of the single-char
+/// lowercase guard.
+pub fn simple_fold_char(c: char) -> char {
+    match c {
+        '\u{0131}' => 'i',
+        '\u{017F}' => 's',
+        '\u{00B5}' => '\u{03BC}',
+        _ => {
+            let mut it = c.to_lowercase();
+            match (it.next(), it.next()) {
+                (Some(l), None) => l,
+                _ => c,
+            }
+        }
+    }
+}
+
+/// Whole-string simple case folding — the `OrdinalIgnoreCase` /
+/// `IgnoreCase` comparison basis shared by [`like()`] and the
+/// process/window title exact-match passes. 1:1 per char, so UTF-16
+/// lengths (and therefore `?`/`*` unit semantics) are preserved.
+pub fn fold_case_simple(s: &str) -> String {
+    s.chars().map(simple_fold_char).collect()
+}
+
 /// Port of `Ext.Like` — unanchored, case-insensitive wildcard match where
 /// `*` matches any run and `?` any single char; everything else literal.
 /// The C# trims NEITHER side (`Regex.IsMatch(input, pattern, IgnoreCase)`).
 /// .NET regex runs on UTF-16 code units: `?` (`.{1}`) consumes exactly ONE
 /// unit — an astral char is two, so `a?b` does NOT match "a😀b" — and `.`
 /// never matches `\n`. Matching is therefore done over `encode_utf16`
-/// units, not `char`s.
+/// units, not `char`s. Case-insensitivity is .NET simple case folding
+/// ([`simple_fold_char`]), NOT Rust full `to_lowercase`: 'İ' stays one
+/// unit and 'ſ' folds to 's', matching `RegexOptions.IgnoreCase`.
 pub fn like(text: &str, pattern: &str) -> bool {
-    let text: Vec<u16> = text.to_lowercase().encode_utf16().collect();
-    let pattern: Vec<u16> = pattern.to_lowercase().encode_utf16().collect();
+    let text: Vec<u16> = fold_case_simple(text).encode_utf16().collect();
+    let pattern: Vec<u16> = fold_case_simple(pattern).encode_utf16().collect();
     // Unanchored IsMatch == the pattern matches some substring of text,
     // i.e. some prefix of text[i..] for some start i.
     (0..=text.len()).any(|start| glob_matches_prefix(&pattern, &text[start..]))
@@ -1133,46 +1170,53 @@ mod tests {
 
     #[test]
     fn like_case_fold_expansion_edge() {
-        // Rust `str::to_lowercase` uses FULL case folding: 'İ'
-        // (U+0130) expands to 'i' + U+0307 combining dot — 4 UTF-16
-        // units total, so `?` (one unit) can't span it.
-        // DIVERGENCE NOTE: .NET RegexOptions.IgnoreCase applies simple
-        // case folding per UTF-16 code unit, where U+0130 has no
-        // multi-char expansion — the C# original may well match
-        // `a?b` here. Pinned to current Rust behavior.
-        assert_eq!("aİb".to_lowercase().encode_utf16().count(), 4);
-        assert!(!like("aİb", "a?b"));
-        assert!(like("aİb", "a??b"));
-        // Same expansion for the pattern side.
-        assert!(!like("aib", "aİ?")); // pattern "aİ?" -> a,i,̇,? = 4 units
+        // FIXED (ENG-7): `like` now uses .NET simple case folding
+        // (`simple_fold_char`), not Rust full `to_lowercase`. 'İ'
+        // (U+0130) has NO simple fold, so it stays ONE UTF-16 unit and
+        // `?` (one unit) spans it — the C# `a?b` matches "aİb".
+        assert_eq!("aİb".chars().map(simple_fold_char).count(), 3);
+        assert!(like("aİb", "a?b"));
+        // "aİb" is 3 units under simple folding, so "a??b" (4 units)
+        // can no longer match — the old `true` only held because full
+        // folding had expanded 'İ' to two units.
+        assert!(!like("aİb", "a??b"));
+        // Same for the pattern side — but 'İ' still does NOT equal 'i'
+        // (no simple fold either way), so this stays a non-match.
+        assert!(!like("aib", "aİ?")); // pattern "aİ?" -> a,İ,? = 3 units
+        assert!(!like("aİb", "aib"));
+        assert!(like("aİb", "aİb"));
     }
 
     #[test]
     fn like_case_fold_kelvin_and_simple_fold_residual() {
-        // DOCUMENTED RESIDUAL (internal notes AC34): `like` lowercases both
-        // sides with Rust `str::to_lowercase` (FULL case folding), while
-        // the C# `RegexOptions.IgnoreCase` applies .NET simple case
-        // folding per UTF-16 unit. Pinned to CURRENT Rust behavior — do
-        // not "fix" without re-verifying against the reference.
+        // FIXED (ENG-7, internal notes AC34): `like` now applies .NET
+        // simple case folding per UTF-16 unit instead of Rust full
+        // `to_lowercase`.
         //
-        // U+212A KELVIN SIGN: both sides agree — Rust folds it to 'k'
-        // and .NET simple-folds 'k'/'K'/U+212A into one class, so all
-        // three spellings match each other.
+        // U+212A KELVIN SIGN: both sides agree — simple folding maps
+        // it to 'k' and .NET simple-folds 'k'/'K'/U+212A into one class,
+        // so all three spellings match each other.
         assert!(like("k", "\u{212A}"));
         assert!(like("K", "\u{212A}"));
         assert!(like("\u{212A}", "k"));
         assert!(like("a\u{212A}c", "A?C"));
-        // 'ſ' (U+017F LATIN SMALL LETTER LONG S): Rust `to_lowercase`
-        // leaves it unchanged, so it does NOT equal 's' here. .NET
-        // simple case folding maps U+017F -> 's', so the C# original
-        // likely DOES match — an accepted residual edge (crafted window
-        // titles only; unreachable via normal recording).
-        assert!(!like("ſ", "s"));
-        assert!(!like("s", "ſ"));
-        // 'ß' stays 'ß' under Rust lowercase; .NET's simple fold keeps
+        // 'ſ' (U+017F LATIN SMALL LETTER LONG S): Unicode simple case
+        // folding maps it to 's', so it now matches 's'/'S' like the
+        // C# original (previously an accepted residual edge).
+        assert!(like("ſ", "s"));
+        assert!(like("s", "ſ"));
+        assert!(like("ſ", "S"));
+        // 'ı' (U+0131 DOTLESS I) folds to 'i'; 'µ' (U+00B5 MICRO SIGN)
+        // folds to 'μ' (U+03BC) — both fold-only mappings, invisible
+        // to plain `to_lowercase`.
+        assert!(like("ı", "i"));
+        assert!(like("I", "ı"));
+        assert!(like("µ", "μ"));
+        assert!(like("Μ", "µ"));
+        // 'ß' stays 'ß' under simple folding; .NET's simple fold keeps
         // it distinct from 'ss' too — agreement, pinned anyway.
         assert!(!like("ß", "ss"));
-        assert!(like("ß", "ẞ")); // U+1E9E capital sharp-s lowercases to ß
+        assert!(like("ß", "ẞ")); // U+1E9E capital sharp-s folds to ß
     }
 
     #[test]

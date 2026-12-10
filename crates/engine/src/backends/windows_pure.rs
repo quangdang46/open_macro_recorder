@@ -6,7 +6,7 @@
 
 use regex::{Regex, RegexBuilder};
 
-use crate::command::like;
+use crate::command::{fold_case_simple, like};
 use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes};
 
 // ---- Win32 constant values (kept as plain ints so this file needs no
@@ -412,7 +412,7 @@ impl TitleMatcher {
             return re.is_match(title);
         }
         // Case-insensitive full-match, then Ext.Like wildcard.
-        title.to_lowercase() == self.pattern.to_lowercase() || like(title, &self.pattern)
+        fold_case_simple(title) == fold_case_simple(&self.pattern) || like(title, &self.pattern)
     }
 }
 
