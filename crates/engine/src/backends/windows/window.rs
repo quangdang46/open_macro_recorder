@@ -211,7 +211,14 @@ pub fn window_titles() -> Vec<String> {
         found: HWND::default(),
         invalid_regex_hit: false,
     };
-    enum_windows_or_panic(&mut ctx);
+    // Unlike `window_exists` (playback path: C# `GetDesktopWindowsTitles`
+    // THROWS on enum failure, surfaced as a command error by the playback
+    // engine's `catch_unwind`), this feeds the window-picker combos,
+    // which the UI populates on its own thread — a panic here would escape
+    // the engine entirely. An enum failure therefore degrades to an empty
+    // list; the user can still type a title by hand. `GetHWndByCaption`
+    // (via `find_window_by_title`) discards the same failure.
+    let _ = enum_windows(&mut ctx);
     ctx.titles
 }
 
@@ -481,5 +488,23 @@ pub fn window_info_by_title(caption: &str) -> Option<(i32, Rect)> {
             Rect::EMPTY
         };
         Some((state, rect))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ENG-9: `window_titles` feeds the window-picker combos, which the
+    /// UI populates on its own thread — an `EnumDesktopWindows` failure
+    /// must degrade to an empty list, never panic out of the engine
+    /// (contrast `window_exists`, whose playback path keeps the C#
+    /// `GetDesktopWindowsTitles` throw so the playback `catch_unwind`
+    /// reports it as a command error). Runs on Windows only; on a
+    /// healthy desktop this just returns the live titles.
+    #[test]
+    fn window_titles_never_panics() {
+        let titles = window_titles();
+        assert!(titles.iter().all(|t| !t.is_empty()));
     }
 }

@@ -1056,6 +1056,20 @@ impl IfWindowExistsCommand {
     pub fn eval_condition(&self, host: &dyn crate::host::PlatformHost) -> bool {
         host.window_exists(&self.window_name, self.treat_as_regex)
     }
+
+    /// `btnTest_Click`-facing variant: `None` where `eval_condition`
+    /// panics — an `EnumDesktopWindows` failure inside C#
+    /// `GetDesktopWindowsTitles` (which throws; the playback engine's
+    /// `catch_unwind` only contains that panic on the playback thread).
+    /// The UI's btnTest runs on its own thread, so it must use this
+    /// variant — the same pattern as
+    /// `IfProcessExistsCommand::eval_condition_checked` and
+    /// `IfFileExistsCommand::eval_condition_checked`. (An invalid regex
+    /// already returns `false` from `window_exists` itself, not a panic.)
+    pub fn eval_condition_checked(&self, host: &dyn crate::host::PlatformHost) -> Option<bool> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.eval_condition(host)))
+            .ok()
+    }
 }
 
 impl IfWindowInFocusCommand {
@@ -1804,6 +1818,39 @@ mod tests {
             &settings,
         );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(4));
+    }
+
+    #[test]
+    fn if_window_exists_eval_condition_checked() {
+        // ENG-9: the btnTest path runs on the UI thread, where a panic
+        // from the backend (e.g. EnumDesktopWindows failure inside
+        // GetDesktopWindowsTitles) would escape the engine's playback
+        // catch_unwind. The checked variant must turn it into None.
+        let cmd = IfWindowExistsCommand {
+            window_name: "w".into(),
+            treat_as_regex: false,
+        };
+        let host = MockHost {
+            window_exists: true,
+            ..Default::default()
+        };
+        assert_eq!(cmd.eval_condition_checked(&host), Some(true));
+        let host = MockHost {
+            window_exists: false,
+            ..Default::default()
+        };
+        assert_eq!(cmd.eval_condition_checked(&host), Some(false));
+
+        struct PanickingHost;
+        impl PlatformHost for PanickingHost {
+            fn window_exists(&self, _title: &str, _treat_as_regex: bool) -> bool {
+                panic!("simulated EnumDesktopWindows failure");
+            }
+        }
+        // A backend panic (e.g. EnumDesktopWindows failure) must become
+        // None, not escape to the UI thread. (The deliberate panic prints
+        // its message via the default hook; it is caught, not fatal.)
+        assert_eq!(cmd.eval_condition_checked(&PanickingHost), None);
     }
 
     #[test]
