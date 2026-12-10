@@ -235,7 +235,11 @@ pub fn run_headless_playback(
 ///
 /// Exit-code contract (matches reference-design `RunHeadless`): `1` when the
 /// macro parses to zero commands (missing/unreadable/empty), `0` after
-/// `Finished`.
+/// `Finished`. The runner path agrees for the same input: a plain
+/// `.mcr` via `openrecorder-run` also exits 1 on empty and uses the
+/// recorder's full persisted settings (see `play_payload_source` in
+/// `lib.rs` for the agreed APP-8 contract); only compiled exes /
+/// `.mcrpack`s keep the extp exit-0-on-empty behaviour.
 pub fn play_text_headless(text: &str) -> i32 {
     play_text_headless_platform(text, eng::backends::create_host)
 }

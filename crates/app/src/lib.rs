@@ -499,6 +499,23 @@ pub fn play_payload(payload: &str) -> i32 {
 /// parse mode — compiled-exe payloads keep the tolerant per-line parse,
 /// raw `.mcrpack`/`.mcr` text gets the strict `ReadCommandsFromFile`
 /// parse so `<int> : ` delay prefixes survive.
+///
+/// Agreed headless contract (APP-8 — the two headless paths, `--play`
+/// in `cli.rs` vs this runner, now agree wherever they play the SAME
+/// macro):
+///
+/// | behaviour | plain `.mcr` (`RawMcr`) | compiled exe / `.mcrpack` |
+/// |---|---|---|
+/// | settings | recorder's FULL persisted settings, like `--play` | extp-isolated: only `playback_speed` + `playback_ignore_timeouts` from `settings.json`, hotkeys from the trailer (or zeroed) |
+/// | empty macro | exit 1 (`Empty macro.`), like `--play` | exit 0 (extp has no empty check) |
+/// | parse failure | exit 1 | n/a (tolerant parse never fails) |
+///
+/// One deliberate difference REMAINS and is pinned here, not hidden:
+/// the runner always runs with `compiled_runner=true` (the engine's
+/// `extp.etl` template build), even for a plain `.mcr` — so `TYPE
+/// ENVIRONMENT` uses the compiled-exe date-format behaviour, while
+/// `--play` uses the recorder behaviour. A `.mcr` played via
+/// `openrecorder-run` is otherwise identical to `--play`.
 pub fn play_payload_source(payload: &str, source: PayloadSource) -> i32 {
     play_payload_auto(payload, source, eng::backends::create_host())
 }
@@ -581,13 +598,26 @@ fn play_payload_impl(
     // a default `Settings` — the recorder's other mutable settings
     // (NumberOfPlaybacks, PauseOnMouse, DontRestore…) must NOT leak into
     // a compiled exe.
+    //
+    // A plain `.mcr` played through the runner is the SAME recorder
+    // macro `--play` runs (cli.rs), so it does NOT get the compiled-exe
+    // isolation: it uses the recorder's full persisted settings,
+    // exactly like `play_text_headless`. Only compiled exes and
+    // `.mcrpack`s (compiled artifacts) get the extp isolation below.
     let user = eng::load_settings();
-    let mut settings = eng::Settings {
-        playback_speed: user.playback_speed,
-        playback_ignore_timeouts: user.playback_ignore_timeouts,
-        ..Default::default()
+    let mut settings = match source {
+        PayloadSource::RawMcr => user.clone(),
+        _ => eng::Settings {
+            playback_speed: user.playback_speed,
+            playback_ignore_timeouts: user.playback_ignore_timeouts,
+            ..Default::default()
+        },
     };
-    if let Some(line) = &trailer_line {
+    if source == PayloadSource::RawMcr {
+        // No trailer under RawMcr — `load_settings()` above already
+        // supplies the recorder's hotkeys (a stray `abortkey=` line in
+        // the file is an unknown command, not a trailer).
+    } else if let Some(line) = &trailer_line {
         // `extp_etl` `Settings` static ctor + `ReadSettings` start from
         // `(Keys)0`/`None` and set all six fields unconditionally — a
         // partial trailer must not inherit the recorder's Q+Ctrl/P+Ctrl
@@ -599,9 +629,10 @@ fn play_payload_impl(
         eng::apply_compiled_exe_trailer(&mut settings, line);
     } else {
         // `extp_etl` `Settings` static ctor sets AbortPlayKey/PausePlayKey
-        // to `(Keys)0` — a trailer-less payload (openrecorder-run on a
-        // bare .mcr) registers NO playback hotkeys, unlike the recorder
-        // defaults `Settings::default()` carries.
+        // to `(Keys)0` — a trailer-less compiled payload registers NO
+        // playback hotkeys, unlike the recorder defaults
+        // `Settings::default()` carries. (A plain `.mcr` never reaches
+        // this branch — it uses the full recorder settings above.)
         settings.abort_play_key = 0;
         settings.pause_play_key = 0;
         // `extp_etl` `HotkeyModifiers.None` (0) — the key-0 chords can't
@@ -624,15 +655,23 @@ fn play_payload_impl(
             }
         }
     };
-    // extp_etl `Program.cs` has NO empty-macro check: an empty
-    // collection still runs `PlaybackForm`, whose `ProcessCommandChain`
-    // finishes immediately and `AutoCloseAfterPlayback` closes the form
-    // — process exit 0. `PlaybackEngine::start` now runs that same
-    // degenerate finish (worker -> `Finished(0)`), so this early return
-    // is a shortcut to the identical exit code. Only a PARSE failure is
-    // fatal (the strict `.mcr` path already returned 1 above; the
-    // tolerant runner parse can't fail).
+    // Empty-macro exit code — aligned with `--play` (cli.rs) for a
+    // plain `.mcr`, which is the same recorder macro in both entry
+    // points: `play_text_headless` exits 1 on an empty macro, so
+    // `openrecorder-run file.mcr` does too. A compiled exe / `.mcrpack`
+    // keeps the extp behaviour (exit 0): `extp_etl` `Program.cs` has NO
+    // empty check — an empty collection still runs `PlaybackForm`, whose
+    // `ProcessCommandChain` finishes immediately and
+    // `AutoCloseAfterPlayback` closes the form. `PlaybackEngine::start`
+    // now runs that same degenerate finish (worker -> `Finished(0)`),
+    // so this early return is a shortcut to the identical exit code.
+    // Only a PARSE failure is fatal (the strict `.mcr` path already
+    // returned 1 above; the tolerant runner parse can't fail).
     if commands.is_empty() {
+        if source == PayloadSource::RawMcr {
+            eprintln!("openrecorder-run: Empty macro.");
+            return 1;
+        }
         return 0;
     }
 
@@ -660,7 +699,11 @@ fn play_payload_impl(
     let engine = eng::PlaybackEngine::new(platform_host, Box::new(playback_host), settings);
     // The compiled runner is the `extp.etl` template build — its
     // command semantics (e.g. TYPE ENVIRONMENT) differ from the
-    // recorder app's.
+    // recorder app's. This is set for EVERY source, including a plain
+    // `.mcr` played via `openrecorder-run <file.mcr>` (documented on
+    // `play_payload_source`): the runner binary IS the extp template,
+    // so even a recorder macro played through it gets the compiled
+    // runner's TYPE ENVIRONMENT date-format behaviour, unlike `--play`.
     engine.set_compiled_runner(true);
     engine.load_collection(&collection);
     // `Arc` so the strip's pause/stop/close callbacks can hold the
@@ -1077,6 +1120,36 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn raw_mcr_empty_macro_exits_1_like_play() {
+        // APP-8: a plain `.mcr` via the runner is the same recorder
+        // macro `--play` runs — empty exits 1, like
+        // `play_text_headless` (cli.rs), while a compiled exe /
+        // `.mcrpack` keeps the extp exit-0-on-empty behaviour (pinned
+        // by `play_payload_runs_headless_to_completion` above).
+        for text in ["", "   \n  "] {
+            assert_eq!(
+                play_payload_with(
+                    text,
+                    PayloadSource::RawMcr,
+                    Box::new(eng::HeadlessHost::new())
+                ),
+                1
+            );
+            assert_eq!(
+                play_payload_with(
+                    text,
+                    PayloadSource::RawMcrPack,
+                    Box::new(eng::HeadlessHost::new())
+                ),
+                0
+            );
+        }
+        // ... and the cli side of the same contract:
+        assert_eq!(crate::cli::play_text_headless(""), 1);
+        assert_eq!(crate::cli::play_text_headless("   \n  "), 1);
     }
 
     #[test]
