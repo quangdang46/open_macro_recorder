@@ -1453,10 +1453,14 @@ fn pixel_and_image_edge_fixtures_play_to_completion() {
                 assert!(!f.rig.has_call("capture_screen_rgb24"), "{name}");
             }
             // First IF PIXEL COLOR EQUALS fails and scans off the end:
-            // exactly one get_pixel_rgb + one 1x1 capture probe.
+            // exactly one get_pixel_rgb and NO 1x1 capture probe — the
+            // Rig screen is 0x0, so the probe is outside
+            // `screen_bounds()` and the fallback returns None without
+            // attempting the capture (ENG-4); the 0x00FF00FF sentinel
+            // still feeds the comparison, so the branch is unchanged.
             "24-if-pixel-color-equals.mcr" => {
                 assert_eq!(f.rig.call_count("get_pixel_rgb"), 1, "{name}");
-                assert_eq!(f.rig.call_count("capture_screen_rgb24"), 1, "{name}");
+                assert_eq!(f.rig.call_count("capture_screen_rgb24"), 0, "{name}");
             }
             // First IF PIXEL FOUND fails on the empty screen (find_pixel
             // returns before any capture): one dimension probe pair.

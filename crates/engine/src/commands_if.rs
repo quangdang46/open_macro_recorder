@@ -1680,13 +1680,65 @@ mod tests {
         );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
 
-        // DOCUMENTED RESIDUAL (do not "fix"): when `get_pixel_rgb`
-        // declines but the 1x1-capture fallback SUCCEEDS (e.g. a black
-        // pixel), `get_pixel_color` returns Some(0x000000) — the
-        // sentinel is masked. The reference has no such fallback (failed
-        // GetPixel still yields 0x00FF00FF), so EQUALS 0x00FF00FF does
-        // NOT match here. Pinned so the divergence can't silently widen.
+        // ENG-4 (was a DOCUMENTED RESIDUAL): when `get_pixel_rgb`
+        // declines, the 1x1-capture fallback used to mask the sentinel
+        // with a black pixel from a clamping/shifting backend. The
+        // fallback is now gated on `screen_bounds()`, so an off-screen
+        // probe returns None and the reference's 0x00FF00FF sentinel feeds
+        // the comparison — EQUALS 0x00FF00FF MATCHES here, exactly like
+        // the original's failed `GetPixel`.
         let host = MockHost {
+            capture: Some(ScreenCaptureRgb24 {
+                width: 1,
+                height: 1,
+                rgb24: vec![0, 0, 0],
+            }),
+            ..Default::default()
+        };
+        let mut repeaters = Vec::new();
+        let mut c = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 9999,
+            y: 9999,
+            color: 0x00FF00FF,
+            not_equals: false,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
+
+        // NOTEquals on the off-screen sentinel is FALSE.
+        let mut repeaters = Vec::new();
+        let mut c = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 9999,
+            y: 9999,
+            color: 0x00FF00FF,
+            not_equals: true,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+
+        // A REAL black pixel is still black, not the sentinel: an
+        // in-bounds probe on a 1x1 screen with a black capture reads
+        // Some(0x000000), so EQUALS 0x00FF00FF does NOT match while
+        // EQUALS 0x000000 does.
+        let host = MockHost {
+            width: 1,
+            height: 1,
             capture: Some(ScreenCaptureRgb24 {
                 width: 1,
                 height: 1,
@@ -1711,6 +1763,24 @@ mod tests {
             &settings,
         );
         assert_eq!(run(0, parts, |cx| c.process(cx)), Some(1));
+
+        let mut repeaters = Vec::new();
+        let mut c = IfPixelColorCommand {
+            relative_coordinates: false,
+            x: 0,
+            y: 0,
+            color: 0x000000,
+            not_equals: false,
+        };
+        let parts = base_parts(
+            &commands,
+            &labels,
+            &mut repeaters,
+            &host,
+            &mut playback,
+            &settings,
+        );
+        assert_eq!(run(0, parts, |cx| c.process(cx)), None);
     }
 
     #[test]

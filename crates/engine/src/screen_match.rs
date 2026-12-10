@@ -191,6 +191,23 @@ pub fn get_pixel_color(x: i32, y: i32, host: &dyn PlatformHost) -> Option<u32> {
     if let Some(c) = host.get_pixel_rgb(x, y) {
         return Some(c);
     }
+    // C# `GetPixel` returns CLR_INVALID for coords outside the screen
+    // (0xFFFFFFFF -> 0x00FF00FF after the BGR->RGB swap, fed to the IF
+    // PIXEL COLOR comparison by callers' `unwrap_or`). The 1x1 fallback
+    // below must not mask that: a backend that clamps/shifts its
+    // capture can hand back a real on-screen pixel (black, usually) for
+    // an off-screen probe. A point outside `screen_bounds()` — the
+    // region screen searches may cover, possibly negative-origin on a
+    // multi-monitor macOS union — can never be read, so return None
+    // here and let the caller feed the sentinel. The fast path above
+    // stays unclamped like the original (Windows `GetPixel` never fails;
+    // macOS's 1x1 capture already returns None off-screen); only this
+    // port-invented fallback is gated (ENG-4, audit
+    // runtime-image-commands #7).
+    let b = host.screen_bounds();
+    if x < b.left || x >= b.right || y < b.top || y >= b.bottom {
+        return None;
+    }
     // `x + 1`/`y + 1` would overflow-panic in debug builds on i32::MAX
     // coords from crafted .mcr files — wrap like the C# unchecked math.
     let cap =
@@ -977,12 +994,60 @@ mod tests {
                 })
             }
         }
+        // The fixture screen must cover the probed point: `get_pixel_color`
+        // gates its 1x1-capture fallback on `screen_bounds()`, so a
+        // 4-wide screen would make the (10,0) probe off-screen (ENG-4).
         let host = OffsetHost {
-            inner: MockHost::new(4, 1, 0),
+            inner: MockHost::new(12, 1, 0),
         };
         assert_eq!(get_pixel_color(10, 0, &host), Some(0xAABBCC));
         // A point outside the shifted buffer's coverage -> None.
         assert_eq!(get_pixel_color(7, 0, &host), None);
+    }
+
+    #[test]
+    fn get_pixel_color_off_screen_probe_returns_none() {
+        // ENG-4 / audit runtime-image-commands #7: the reference's failed
+        // `GetPixel` yields the 0x00FF00FF sentinel for off-screen
+        // coords, so the 1x1-capture fallback must not mask it with a
+        // black pixel from a clamping/shifting backend. The probe is
+        // outside `screen_bounds()`, so the fallback returns None and
+        // callers feed the sentinel via `unwrap_or(0x00FF00FF)`.
+        struct ScriptedCaptureHost {
+            inner: MockHost,
+        }
+        impl PlatformHost for ScriptedCaptureHost {
+            fn screen_width(&self) -> i32 {
+                self.inner.width
+            }
+            fn screen_height(&self) -> i32 {
+                self.inner.height
+            }
+            fn capture_screen_rgb24_located(&self, rect: Rect) -> Option<ScreenCapture> {
+                // Scripted black pixel "at" the requested point, like a
+                // backend that clamps an off-screen 1x1 rect onto the
+                // screen instead of failing the capture.
+                Some(ScreenCapture {
+                    origin_x: rect.left,
+                    origin_y: rect.top,
+                    image: ScreenCaptureRgb24 {
+                        width: 1,
+                        height: 1,
+                        rgb24: vec![0, 0, 0],
+                    },
+                })
+            }
+        }
+        let host = ScriptedCaptureHost {
+            inner: MockHost::new(2, 2, 0),
+        };
+        assert_eq!(get_pixel_color(99, 99, &host), None);
+        assert_eq!(get_pixel_color(-1, 0, &host), None);
+        // y == bottom edge is outside: bounds are half-open.
+        assert_eq!(get_pixel_color(0, 2, &host), None);
+        // In-bounds still reads the (scripted) pixel — a real black
+        // pixel is not the sentinel.
+        assert_eq!(get_pixel_color(1, 1, &host), Some(0x000000));
     }
 
     #[test]

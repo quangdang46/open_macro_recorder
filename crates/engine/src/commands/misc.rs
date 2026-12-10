@@ -706,6 +706,16 @@ impl FindImageCommand {
 impl MacroCommand for FindImageCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
         let bytes = self.image_bytes.as_deref()?;
+        // C# checks `ImageToFind == null` FIRST and returns before any
+        // capture (`FindImageCommand.cs:55-58`): decode the needle before
+        // the region/cursor-park/capture below, so an undecodable
+        // payload (only reachable via the lenient UI-draft path — the
+        // parse path rejects it in `try_from_base64`) no-ops with no
+        // side-effects (w8-screen-image finding #6, ENG-4).
+        // Cached needle decode (bead open-recorder-rs-fci): the C# ctor
+        // decodes `ImageToFind` once; `decode_needle_cached` keys the
+        // RGB24 decode by payload bytes.
+        let small = decode_needle_cached(bytes)?;
         // Region per `FindImageCommand.ProcessCommand`: foreground-window
         // rect or explicit region/full screen. The UNCLAMPED rect is what
         // C# hands to `GetScreenshotFromRect` — the cursor-park check, the
@@ -721,23 +731,11 @@ impl MacroCommand for FindImageCommand {
         // a failed `GetWindowRect` still yields a 1×1 capture+search.
         let region =
             image_search_region_raw(self.foreground_window_only, self.search_region, ctx.host)?;
-        // The port captures via `CaptureWithCursorPark` BEFORE decoding
-        // the payload — for a `Some`-but-undecodable `image_bytes` (only
-        // reachable via the lenient UI-draft path; the parse path rejects
-        // it) the cursor still parks, waits 200 ms and captures, then
-        // no-ops. NOTE: the C# checks `ImageToFind == null` FIRST and
-        // returns before any capture (`FindImageCommand.cs:55-58`) — the
-        // capture-first ordering here is a port artifact, not reference
-        // behavior (w8-screen-image finding #6).
         // Origin-aware capture (bead open-recorder-rs-74h): the located
         // variant reports the buffer's true global origin so a backend
         // that clamps/shifts (macOS monitor-union) still lands the
         // cursor on the match — internal notes BH1(a) residual closed.
         let cap = capture_with_cursor_park_located(region, ctx.host)?;
-        // Cached needle decode (bead open-recorder-rs-fci): the C# ctor
-        // decodes `ImageToFind` once; `decode_needle_cached` keys the
-        // RGB24 decode by payload bytes.
-        let small = decode_needle_cached(bytes)?;
         if let Some(found) = search_bitmap(
             small.as_ref(),
             &cap.image,
@@ -1600,6 +1598,27 @@ mod tests {
         let decoded = BASE64.decode(payload).unwrap();
         assert_eq!(decode_to_rgb24(&decoded).unwrap().rgb24, vec![255, 0, 0]);
         let _ = bmp;
+    }
+
+    #[test]
+    fn find_image_undecodable_payload_skips_capture() {
+        // ENG-4 / w8-screen-image #6: C# checks `ImageToFind == null`
+        // FIRST and returns before any capture — an undecodable payload
+        // (only reachable via the lenient UI-draft path; the parse path
+        // rejects it in `try_from_base64`) must no-op with no
+        // cursor-park / capture side-effects. The cursor sits inside the
+        // search region, so the old capture-first order would park it.
+        let host = MockHost::solid(4, 4, 0x000000);
+        *host.cursor.lock().unwrap() = Some((1, 1));
+        let mut pb = playback();
+        let mut c = FindImageCommand {
+            image_bytes: Some(b"not an image".to_vec()),
+            foreground_window_only: false,
+            similarity: 0,
+            search_region: None,
+        };
+        run(&mut c, &host, &mut pb);
+        assert!(host.set_cursor_calls.lock().unwrap().is_empty());
     }
 
     /// ENG-8: FIND PIXEL / FIND IMAGE must expose their stored state

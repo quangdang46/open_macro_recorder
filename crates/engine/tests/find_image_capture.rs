@@ -82,6 +82,20 @@ impl PlaybackHost for CaptureLog {
     fn resume_play_wait_for_user(&mut self) {}
 }
 
+/// A real decodable 1x1 red BMP needle. The payload MUST decode:
+/// since ENG-4 the needle decodes BEFORE the region/cursor-park/
+/// capture (C# checks `ImageToFind == null` first), so an
+/// undecodable payload would return before the park/capture
+/// side-effects these tests pin.
+fn one_px_bmp() -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(1, 1, image::Rgb([255u8, 0, 0]));
+    let mut buf = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut buf, image::ImageFormat::Bmp)
+        .unwrap();
+    buf.into_inner()
+}
+
 /// FIND IMAGE with a search region fully outside the 100x100 screen:
 /// the unclamped rect still drives the cursor-park check (cursor inside
 /// it -> park + 200 ms pause + restore) and the capture attempt runs —
@@ -96,7 +110,7 @@ fn find_image_offscreen_region_still_parks_and_captures() {
     let commands: &[openrecorder_engine::command::SharedCommand] = &[];
 
     let mut cmd = FindImageCommand {
-        image_bytes: Some(vec![1, 2, 3]), // never reached: region is empty
+        image_bytes: Some(one_px_bmp()),
         search_region: Some(Rect::new(500, 500, 600, 600)),
         ..FindImageCommand::default()
     };
@@ -133,7 +147,7 @@ fn find_image_offscreen_region_cursor_outside_still_captures() {
     let commands: &[openrecorder_engine::command::SharedCommand] = &[];
 
     let mut cmd = FindImageCommand {
-        image_bytes: Some(vec![1, 2, 3]),
+        image_bytes: Some(one_px_bmp()),
         search_region: Some(Rect::new(500, 500, 600, 600)),
         ..FindImageCommand::default()
     };
@@ -170,7 +184,7 @@ fn find_image_foreground_only_without_window_skips_capture() {
     let commands: &[openrecorder_engine::command::SharedCommand] = &[];
 
     let mut cmd = FindImageCommand {
-        image_bytes: Some(vec![1, 2, 3]),
+        image_bytes: Some(one_px_bmp()),
         foreground_window_only: true,
         ..FindImageCommand::default()
     };
