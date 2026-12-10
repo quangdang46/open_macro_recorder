@@ -47,6 +47,17 @@ fn run_with_timeout(cmd: &mut Command, secs: u64) -> std::process::Output {
 /// never shows Accessibility/Input Monitoring/Screen Recording dialogs
 /// (the compiled exe is a copy of `openrecorder-run`, so it honours the
 /// same variable).
+/// Removes the test's temp dir on drop — the compiled exe is a ~375MB
+/// copy of the debug runner on a 512MB /tmp tmpfs, so a failed run
+/// that leaves it behind makes the NEXT run's compile fail with
+/// ENOSPC instead of reproducing the original failure.
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
 fn hermetic_env<'a>(cmd: &'a mut Command, tmp: &Path) -> &'a mut Command {
     cmd.env("HOME", tmp)
         .env("XDG_CONFIG_HOME", tmp.join("xdg"))
@@ -79,6 +90,7 @@ fn compile_then_run_compiled_exe() {
 
     let tmp = std::env::temp_dir().join(format!("or_compile_e2e_{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
+    let _guard = TempDirGuard(tmp.clone());
     let mcr = tmp.join("macro.mcr");
     let exe = tmp.join("macro.exe");
     std::fs::write(&mcr, "DELAY : 20\nCOMMENT : compiled e2e\nDELAY : 20\n").unwrap();

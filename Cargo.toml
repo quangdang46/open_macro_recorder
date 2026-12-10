@@ -24,6 +24,11 @@ image = { version = "0.25", default-features = false, features = [
     "bmp", "png", "jpeg", "gif", "webp", "tiff", "ico",
 ] }
 directories = "6"
+# Fast substring search for the compiled-exe payload/marker scans
+# (BUILD-2b): `slice::windows().rposition()` on a ~400MB debug runner
+# binary spins for 10s+ per pass in debug builds — memmem is SIMD and
+# finishes the same scan in ~100ms.
+memchr = "2"
 # `raw-window-handle-06` exposes `slint::Window::window_handle()` so the
 # playback/record strips can apply their WinForms chrome
 # (FormBorderStyle.None/TopMost/ShowInTaskbar=false — internal notes.md F4).

@@ -211,10 +211,18 @@ fn pe_signed_payload_end(bytes: &[u8]) -> Option<usize> {
     }
 }
 
+/// Last occurrence of `PAYLOAD_MAGIC` — the appended trailer always
+/// wins over a magic-looking string inside an earlier payload.
+///
+/// `memchr::memmem::rfind` (SIMD) instead of
+/// `slice::windows().rposition()`: the old scan compared a 47-byte
+/// window at EVERY offset, which on a ~400MB debug `openrecorder-run`
+/// binary with NO payload spun for 10s+ per pass in debug builds and
+/// made `openrecorder-run` (bare or with a file arg) miss its 30s
+/// test timeout (BUILD-2b). Same last-occurrence semantics, ~100ms
+/// for the same input.
 fn find_magic(haystack: &[u8]) -> Option<usize> {
-    haystack
-        .windows(PAYLOAD_MAGIC.len())
-        .rposition(|w| w == PAYLOAD_MAGIC)
+    memchr::memmem::rfind(haystack, PAYLOAD_MAGIC)
 }
 
 /// Whether `bytes` start with a known executable-image magic — PE (`MZ`),
@@ -413,10 +421,9 @@ pub fn compile_commands(
             runner_template.display()
         );
     }
-    if !template
-        .windows(RUNNER_TEMPLATE_MARKER.len())
-        .any(|w| w == RUNNER_TEMPLATE_MARKER)
-    {
+    // Same BUILD-2b note as `find_magic`: `memmem::find` instead of a
+    // `windows().any()` scan — the template is a ~400MB debug binary.
+    if memchr::memmem::find(&template, RUNNER_TEMPLATE_MARKER).is_none() {
         bail!(
             "runner template {} is not the `openrecorder-run` binary \
              (missing runner marker) — pass the `openrecorder-run` \
@@ -971,6 +978,31 @@ mod tests {
         let mut trunc = b"runner".to_vec();
         trunc.extend_from_slice(&PAYLOAD_MAGIC[..PAYLOAD_MAGIC.len() - 1]);
         assert_eq!(extract_embedded_payload(&trunc), None);
+    }
+
+    #[test]
+    fn extract_returns_none_on_large_no_magic_input() {
+        // BUILD-2b regression: a ~400MB debug `openrecorder-run`
+        // binary with NO payload made the old `windows().rposition()`
+        // scan spin 10s+ per pass (bare runner / runner-with-file-arg
+        // missed the 30s e2e timeout). 64MB of magic-free bytes must
+        // return None — and stay fast with the memmem search (the
+        // e2e `compile_then_run_compiled_exe` test is the timing guard).
+        let mut buf = vec![0u8; 64 * 1024 * 1024];
+        // Deterministic pseudo-random fill so no accidental magic
+        // prefix/suffix alignment hides a slow path.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for b in buf.iter_mut() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (state >> 33) as u8;
+        }
+        assert_eq!(extract_embedded_payload(&buf), None);
+        // And a magic at the very end of a large buffer is still found.
+        let exe = append_payload(&buf, b"DELAY : 1\n");
+        assert_eq!(
+            extract_embedded_payload(&exe),
+            Some(&b"DELAY : 1\n"[..])
+        );
     }
 
     #[test]
