@@ -535,7 +535,7 @@ mod tests {
     fn headless_runs_commands_to_finished() {
         // MockHost stands in for both platform and playback roles; the
         // engine worker executes DELTAs and emits Finished.
-        let commands = crate::parse_commands_tolerant("DELAY : 1\nDELAY : 1\n");
+        let commands = crate::parse_commands_tolerant("DELAY : 1\nDELAY : 1\n").commands;
         assert_eq!(commands.len(), 2);
 
         let platform = eng::MockHost::new();

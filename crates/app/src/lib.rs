@@ -297,31 +297,58 @@ pub fn payload_from_bytes(bytes: &[u8]) -> Result<(String, PayloadSource)> {
     ))
 }
 
+/// Outcome of the tolerant compiled-runner parse: the commands that
+/// parsed, plus every malformed line (as `line {n}: {message} ({raw})`).
+pub struct TolerantParseOutcome {
+    pub commands: Vec<eng::SharedCommand>,
+    /// Lines whose KNOWN keyword failed to parse (e.g. `DELAY : notanint`).
+    /// Unknown lines are NOT listed here — they are skipped silently,
+    /// exactly like the strict parser's `Ok(None)` handling.
+    pub malformed: Vec<String>,
+}
+
 /// Tolerant per-line parse for the compiled-runner/self-payload path.
 /// Unlike [`eng::mcr::parse_commands`] this does NOT apply the
 /// `<int> : ` delay prefix and DOES trim each line — matching the
 /// runner's per-line `CreateFromCommandString(line.Trim())` loop.
-/// Malformed and unknown lines are dropped instead of aborting the
-/// whole macro: the reference `extp_etl` would crash here
-/// (`Add(null)` → NRE / `int.Parse` throw); skipping is the
-/// never-crash-policy substitution (internal notes.md E5/L-residuals).
-/// Reachable only via hand-edited payloads — compiled exes emit
-/// well-formed lines.
-pub fn parse_commands_tolerant(text: &str) -> Vec<eng::SharedCommand> {
-    let mut out = Vec::new();
+///
+/// Unknown lines are dropped silently: the reference `extp_etl` would
+/// crash here (`Add(null)` → NRE), but the strict `ReadCommandsFromFile`
+/// path already skips them under the never-crash policy
+/// (internal notes.md E5/L-residuals), so the runner does the same.
+///
+/// A MALFORMED line is different (APP-4): a known keyword whose fields
+/// fail to parse (e.g. `DELAY : notanint` — the original's `int.Parse`
+/// throw). It is reported in [`TolerantParseOutcome::malformed`] instead
+/// of being dropped: the caller must refuse to play the payload, so a
+/// corrupt compiled exe fails loudly with exit 1 and plays NOTHING —
+/// the original's observable outcome (crash, nothing played) minus the
+/// crash. Reachable only via hand-edited or damaged payloads — compiled
+/// exes emit well-formed lines.
+pub fn parse_commands_tolerant(text: &str) -> TolerantParseOutcome {
+    let mut commands = Vec::new();
+    let mut malformed = Vec::new();
     // extp_etl `Program.cs` splits the payload on `"\n"` ONLY (not
     // `StreamReader.ReadLine`) — a lone `\r` stays inside the line and
     // is removed by the per-line `Trim()` below.
-    for line in text.split('\n') {
+    for (i, line) in text.split('\n').enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(Some(parsed)) = eng::mcr::parse_command_string_default(trimmed) {
-            out.push(parsed.command);
+        match eng::mcr::parse_command_string_default(trimmed) {
+            Ok(Some(parsed)) => commands.push(parsed.command),
+            // `Ok(None)` = unknown keyword — skipped, never-crash compatibility.
+            Ok(None) => {}
+            // `parse_command_string_default` always reports `line == 1`;
+            // the real 1-based line number comes from the enumeration.
+            Err(e) => malformed.push(format!("line {}: {} (`{}`)", i + 1, e.message, e.line_text)),
         }
     }
-    out
+    TolerantParseOutcome {
+        commands,
+        malformed,
+    }
 }
 
 /// Compile `input.mcr` into a standalone exe: parse the commands, serialize
@@ -515,7 +542,7 @@ pub fn play_payload(payload: &str) -> i32 {
 /// |---|---|---|
 /// | settings | recorder's FULL persisted settings, like `--play` | extp-isolated: only `playback_speed` + `playback_ignore_timeouts` from `settings.json`, hotkeys from the trailer (or zeroed) |
 /// | empty macro | exit 1 (`Empty macro.`), like `--play` | exit 0 (extp has no empty check) |
-/// | parse failure | exit 1 | n/a (tolerant parse never fails) |
+/// | parse failure | exit 1 | exit 1 on malformed lines (APP-4 — corrupt payload plays nothing); unknown lines still skipped |
 ///
 /// One deliberate difference REMAINS and is pinned here, not hidden:
 /// the runner always runs with `compiled_runner=true` (the engine's
@@ -542,15 +569,26 @@ fn play_payload_auto(
 /// Parse-only preflight mirroring `play_payload_with`'s source-dependent
 /// parse — `openrecorder-run` calls this BEFORE requesting macOS
 /// permissions so a malformed `.mcr`/`.mcrpack` argument fails without
-/// firing one-shot TCC prompts it can never revoke. `CompiledExe`'s
-/// tolerant parse cannot fail, so it always returns `Ok`.
+/// firing one-shot TCC prompts it can never revoke. `CompiledExe` fails
+/// when the tolerant parse reports malformed lines (APP-4); unknown
+/// lines still pass (never-crash compatibility).
 pub fn payload_parses(payload: &str, source: PayloadSource) -> Result<(), String> {
     let macro_text = match source {
         PayloadSource::RawMcr => payload.to_string(),
         _ => eng::extract_compiled_exe_trailer(payload).0,
     };
     match source {
-        PayloadSource::CompiledExe => Ok(()),
+        PayloadSource::CompiledExe => {
+            let parsed = parse_commands_tolerant(&macro_text);
+            if parsed.malformed.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "corrupt compiled payload: {}",
+                    parsed.malformed.join("; ")
+                ))
+            }
+        }
         PayloadSource::RawMcrPack | PayloadSource::RawMcr => eng::mcr::parse_commands(&macro_text)
             .map(|_| ())
             .map_err(|e| e.to_string()),
@@ -649,7 +687,26 @@ fn play_payload_impl(
     }
 
     let commands = match source {
-        PayloadSource::CompiledExe => parse_commands_tolerant(&macro_text),
+        // APP-4: a corrupt compiled payload must fail loudly — the
+        // original `extp_etl` would throw on a malformed line and play
+        // nothing, so the runner reports every malformed line and exits
+        // 1 WITHOUT playing the surviving subset. Unknown lines are
+        // still skipped (never-crash compatibility with the strict path).
+        PayloadSource::CompiledExe => {
+            let parsed = parse_commands_tolerant(&macro_text);
+            if !parsed.malformed.is_empty() {
+                for m in &parsed.malformed {
+                    eprintln!("openrecorder-run: corrupt compiled payload — {m}");
+                }
+                eprintln!(
+                    "openrecorder-run: refusing to play a corrupt compiled payload \
+                     ({} malformed line(s)); nothing was played.",
+                    parsed.malformed.len()
+                );
+                return 1;
+            }
+            parsed.commands
+        }
         // `ReadCommandsFromFile`: delay-prefix aware, first malformed
         // line aborts — same contract as `--play` (`cli.rs`).
         PayloadSource::RawMcrPack | PayloadSource::RawMcr => {
@@ -672,8 +729,9 @@ fn play_payload_impl(
     // `AutoCloseAfterPlayback` closes the form. `PlaybackEngine::start`
     // now runs that same degenerate finish (worker -> `Finished(0)`),
     // so this early return is a shortcut to the identical exit code.
-    // Only a PARSE failure is fatal (the strict `.mcr` path already
-    // returned 1 above; the tolerant runner parse can't fail).
+    // Only a PARSE failure is fatal (both paths already returned 1
+    // above — the strict `.mcr` path and the tolerant runner parse on
+    // malformed lines, APP-4).
     if commands.is_empty() {
         if source == PayloadSource::RawMcr {
             eprintln!("openrecorder-run: Empty macro.");
@@ -1026,9 +1084,27 @@ mod tests {
     }
 
     #[test]
-    fn parse_commands_tolerant_skips_bad_lines() {
-        let cmds = parse_commands_tolerant("DELAY : 5\nNOT A COMMAND\nENDIF\n\n");
-        assert_eq!(cmds.len(), 2);
+    fn parse_commands_tolerant_skips_unknown_lines() {
+        // Unknown lines are skipped silently (never-crash compatibility with
+        // the strict parser); the surviving commands still parse.
+        let parsed = parse_commands_tolerant("DELAY : 5\nNOT A COMMAND\nENDIF\n\n");
+        assert_eq!(parsed.commands.len(), 2);
+        assert!(parsed.malformed.is_empty());
+    }
+
+    #[test]
+    fn parse_commands_tolerant_reports_malformed_lines() {
+        // APP-4: a KNOWN keyword with unparseable fields is reported,
+        // not dropped silently — the caller refuses to play the payload.
+        let parsed = parse_commands_tolerant("DELAY : 5\nDELAY : notanint\nDELAY : 6\n");
+        assert_eq!(parsed.commands.len(), 2);
+        assert_eq!(parsed.malformed.len(), 1);
+        assert!(
+            parsed.malformed[0].starts_with("line 2:"),
+            "malformed entry names the real line: {}",
+            parsed.malformed[0]
+        );
+        assert!(parsed.malformed[0].contains("DELAY : notanint"));
     }
 
     #[test]
@@ -1105,6 +1181,37 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_compiled_payload_exits_1_and_plays_nothing() {
+        // APP-4: a compiled payload with a malformed line exits 1 and
+        // plays nothing (the original extp would throw and play nothing);
+        // the preflight catches it too, before any permission prompt.
+        let payload = "DELAY : 5\nDELAY : notanint\nDELAY : 5\n\
+                       abortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
+        assert_eq!(
+            play_payload_with(
+                payload,
+                PayloadSource::CompiledExe,
+                Box::new(eng::HeadlessHost::new())
+            ),
+            1
+        );
+        assert!(payload_parses(payload, PayloadSource::CompiledExe).is_err());
+        // ...while a well-formed payload with an UNKNOWN line still plays
+        // (unknown lines are skipped, never-crash compatibility).
+        let with_unknown = "DELAY : 5\nNOT A COMMAND\nDELAY : 5\n\
+                       abortkey=81;abortkeymod=2;pausekey=80;pausekeymod=2;hideplaybox=0;blockinput=0";
+        assert_eq!(
+            play_payload_with(
+                with_unknown,
+                PayloadSource::CompiledExe,
+                Box::new(eng::HeadlessHost::new())
+            ),
+            0
+        );
+        assert!(payload_parses(with_unknown, PayloadSource::CompiledExe).is_ok());
+    }
+
+    #[test]
     fn play_payload_raw_mcr_honours_delay_prefixes() {
         // `openrecorder-run file.mcr` parses like `ReadCommandsFromFile`:
         // `<int> : ` prefixes become DelayCommands — the tolerant
@@ -1142,15 +1249,16 @@ mod tests {
                 0
             );
         }
-        // Same malformed text under CompiledExe source still plays the
-        // surviving lines (tolerant drop).
+        // Same malformed text under CompiledExe source now FAILS (APP-4):
+        // a corrupt compiled payload plays nothing and exits 1 instead
+        // of silently playing the surviving lines.
         assert_eq!(
             play_payload_with(
                 "250 : DELAY\nDELAY : 5\nDELAY : notanint",
                 PayloadSource::CompiledExe,
                 Box::new(eng::HeadlessHost::new())
             ),
-            0
+            1
         );
     }
 
