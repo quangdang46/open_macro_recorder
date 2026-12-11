@@ -7484,8 +7484,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// offset, join/miter limit, pen alignment, flat/square/
 /// round/triangle line caps and flat/round/triangle
 /// dashed-line caps and compound lines on straight
-/// figures; pen transform and custom caps only at
-/// GDI+ defaults),
+/// figures; a similarity pen transform scaling the
+/// effective width, custom caps only at GDI+
+/// defaults),
 /// path, region
 /// and bitmap image objects, uncompressed or compressed
 /// (64-slot object table, continued objects reassembled),
@@ -7515,7 +7516,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// path-gradient brushes outside that subset (tiling
 /// WrapMode, differing surrounding colours, centre
 /// outside the boundary), anchor/custom pen caps, a
-/// non-identity pen transform, compound lines on a
+/// anisotropic/sheared pen transform, compound lines on a
 /// curved outline or with a non-centre alignment, caps on
 /// an arc outline or dashed-line caps on a curved
 /// outline, the reserved
@@ -9637,8 +9638,11 @@ impl EmfPlusState {
     /// alternating line/space starting points with the
     /// final value ending the last line; centre alignment
     /// only — GDI+ forbids combining it with Inset).
-    /// The transform is accepted only at its GDI+ default
-    /// (identity); anything else — custom
+    /// The transform is reproduced for a similarity
+    /// matrix (uniform scale with rotation/reflection,
+    /// translation ignored, as Pen.Transform defines the
+    /// pen tip), scaling the effective width; anything
+    /// else — an anisotropic/sheared transform, custom
     /// caps, the wider-than-the-line anchor caps
     /// (round/diamond/arrow, whose size the spec leaves
     /// at SHOULD), NoAnchor, an unknown cap/join/
@@ -9649,7 +9653,7 @@ impl EmfPlusState {
     fn pen_object(&self, data: &[u8]) -> Option<EmfPlusObject> {
         let flags = rd_u32(data, 8)?;
         let unit = rd_u32(data, 12)?;
-        let width = emf_plus_f32(data, 16)?;
+        let mut width = emf_plus_f32(data, 16)?;
         if flags & !0x1FFF != 0
             || flags & 0x1800 != 0 // custom caps
             || !(0.0..=1.0e6).contains(&width)
@@ -9667,15 +9671,37 @@ impl EmfPlusState {
             Some(Some(value))
         }
         if flags & 0x01 != 0 {
-            // TransformMatrix: identity only.
+            // TransformMatrix (m11/m12/m21/m22/dx/dy):
+            // Pen.Transform defines an elliptical pen tip
+            // obtained by applying the matrix to the
+            // default circular tip, the translation
+            // portion ignored. A similarity matrix
+            // (uniform scale with rotation/reflection:
+            // orthogonal columns of equal norm) keeps the
+            // tip circular, so it only scales the
+            // effective width — dash runs, cap extensions
+            // and compound stripes are width-relative and
+            // follow. An anisotropic or sheared matrix (a
+            // truly elliptical tip), a singular or huge
+            // one, or scaling the zero-width hairline is
+            // not reproduced.
             let mut matrix = [0.0f64; 6];
             for (i, value) in matrix.iter_mut().enumerate() {
                 *value = emf_plus_f32(data, off + i * 4)?;
             }
             off += 24;
-            if matrix != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+            let (a, b, c, d) = (matrix[0], matrix[1], matrix[2], matrix[3]);
+            let norm_a = a * a + b * b;
+            let norm_c = c * c + d * d;
+            let scale = norm_a.sqrt();
+            if !(0.0 < scale && scale <= 1.0e6)
+                || (norm_a - norm_c).abs() > 1.0e-5 * norm_a.max(norm_c)
+                || (a * c + b * d).abs() > 1.0e-5 * norm_a
+                || (width == 0.0 && scale != 1.0)
+            {
                 return None;
             }
+            width *= scale;
         }
         // StartCap / EndCap: LineCapType Flat/Square/
         // Round/Triangle (0..3) and SquareAnchor (0x11,
@@ -14804,7 +14830,7 @@ mod tests {
     /// the outer corner of a polyline vertex (a Miter join
     /// past its MiterLimit bevels), and PenAlignment
     /// Inset/Outset/Left/Right offsets the stroke by half
-    /// the pen width. Anchor caps, a non-identity pen
+    /// the pen width. Anchor caps, an anisotropic pen
     /// transform, compound lines and custom caps stay
     /// unsupported and fail cleanly if used (AC27).
     #[test]
@@ -14978,7 +15004,7 @@ mod tests {
         // cleanly: unknown Join or PenAlignment, a
         // non-positive MiterLimit, an infinite DashOffset,
         // an anchor StartCap, an unknown DashedLineCap, a
-        // non-identity pen transform.
+        // an anisotropic pen transform.
         assert!(draw(0x08, 1.0, &dwords(&[4]), &east).is_none());
         assert!(draw(0x200, 1.0, &dwords(&[5]), &east).is_none());
         assert!(draw(0x10, 1.0, &floats(&[0.0]), &east).is_none());
@@ -15363,6 +15389,214 @@ mod tests {
         assert!(draw(0x400, 2.0, &compound(&[0.0, 0.5]), &ellipse).is_none());
         let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 8.0, 8.0]));
         assert!(draw(0x400, 2.0, &compound(&[0.0, 0.5]), &arc).is_none());
+    }
+
+    /// EMF+ pen transform, similarity subset (ENG-4):
+    /// Pen.Transform defines an elliptical pen tip obtained
+    /// by applying the matrix to the default circular tip,
+    /// the translation portion ignored (Microsoft Learn,
+    /// Pen.Transform). A similarity matrix (uniform scale
+    /// with rotation/reflection) therefore keeps the tip
+    /// circular and scales the effective pen width — and
+    /// with it the dash runs, cap extensions and compound
+    /// stripes, which are all width-relative. An
+    /// anisotropic or sheared matrix (a truly elliptical
+    /// tip), a singular matrix, or scaling the zero-width
+    /// hairline fails cleanly if used (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_transform() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+        let draw = |flags: u32, width: f32, optional: &[u8], record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            pen_data.extend_from_slice(&floats(&[width]));
+            pen_data.extend_from_slice(optional);
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        let lines = |points: &[(f32, f32)]| {
+            let mut data = dwords(&[points.len() as u32]);
+            for (x, y) in points {
+                data.extend_from_slice(&floats(&[*x, *y]));
+            }
+            plus(0x400D, 0, &data)
+        };
+        let east = lines(&[(2.0, 6.0), (14.0, 6.0)]);
+        // Scale 2 on a width-2 pen: effective width 4,
+        // body rows 4..8 (the even-width stamp, as for a
+        // plain width-4 pen).
+        let img = draw(0x01, 2.0, &floats(&[2.0, 0.0, 0.0, 2.0, 0.0, 0.0]), &east).unwrap();
+        assert_eq!(
+            (
+                px(&img, 8, 3),
+                px(&img, 8, 4),
+                px(&img, 8, 7),
+                px(&img, 8, 8)
+            ),
+            (green, red, red, green)
+        );
+        // Scale 1/2 on a width-4 pen: effective width 2,
+        // body rows 5..6. A pure translation is ignored.
+        let img = draw(0x01, 4.0, &floats(&[0.5, 0.0, 0.0, 0.5, 0.0, 0.0]), &east).unwrap();
+        assert_eq!(
+            (
+                px(&img, 8, 4),
+                px(&img, 8, 5),
+                px(&img, 8, 6),
+                px(&img, 8, 7)
+            ),
+            (green, red, red, green)
+        );
+        let img = draw(0x01, 2.0, &floats(&[1.0, 0.0, 0.0, 1.0, 5.0, -3.0]), &east).unwrap();
+        assert_eq!(
+            (
+                px(&img, 8, 4),
+                px(&img, 8, 5),
+                px(&img, 8, 6),
+                px(&img, 8, 7)
+            ),
+            (green, red, red, green)
+        );
+        // Rotation by 90 degrees with scale 2, reflection
+        // with scale 2, and a pure 45-degree rotation all
+        // keep the tip circular: same body as the plain
+        // scale (width 2 -> 4, resp. width 4 unchanged).
+        for (width, matrix) in [
+            (2.0, [0.0, 2.0, -2.0, 0.0, 100.0, -50.0]),
+            (2.0, [-2.0, 0.0, 0.0, 2.0, 0.0, 0.0]),
+            (
+                4.0,
+                [
+                    std::f32::consts::FRAC_1_SQRT_2,
+                    std::f32::consts::FRAC_1_SQRT_2,
+                    -std::f32::consts::FRAC_1_SQRT_2,
+                    std::f32::consts::FRAC_1_SQRT_2,
+                    0.0,
+                    0.0,
+                ],
+            ),
+        ] {
+            let img = draw(0x01, width, &floats(&matrix), &east).unwrap();
+            assert_eq!(
+                (
+                    px(&img, 8, 3),
+                    px(&img, 8, 4),
+                    px(&img, 8, 7),
+                    px(&img, 8, 8)
+                ),
+                (green, red, red, green),
+                "{matrix:?}"
+            );
+        }
+        // Dash runs scale with the effective width:
+        // LineStyle Dash (flags 0x21) at width 1 scaled by
+        // 2 dashes 4 on / 2 off at device width 2.
+        let mut optional = floats(&[2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+        optional.extend_from_slice(&dwords(&[1]));
+        let img = draw(0x21, 1.0, &optional, &lines(&[(0.0, 6.0), (16.0, 6.0)])).unwrap();
+        assert_eq!(
+            (
+                px(&img, 3, 6),
+                px(&img, 4, 6),
+                px(&img, 6, 6),
+                px(&img, 1, 5),
+                px(&img, 1, 4)
+            ),
+            (red, green, red, red, green)
+        );
+        // Compound stripes span the effective width:
+        // width 4 scaled by 2, fractions {0, .25, .75, 1}
+        // paint rows 2..3 and 8..9 (flags 0x401).
+        let mut optional = floats(&[2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+        optional.extend_from_slice(&dwords(&[4]));
+        optional.extend_from_slice(&floats(&[0.0, 0.25, 0.75, 1.0]));
+        let img = draw(0x401, 4.0, &optional, &east).unwrap();
+        assert_eq!(
+            (
+                px(&img, 8, 2),
+                px(&img, 8, 5),
+                px(&img, 8, 9),
+                px(&img, 8, 10)
+            ),
+            (red, green, red, green)
+        );
+        // Square cap extensions reach half the effective
+        // width past the endpoints (flags 0x07).
+        let mut optional = floats(&[2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+        optional.extend_from_slice(&dwords(&[1, 1]));
+        let img = draw(0x07, 2.0, &optional, &lines(&[(4.0, 6.0), (12.0, 6.0)])).unwrap();
+        assert_eq!(
+            (
+                px(&img, 1, 6),
+                px(&img, 2, 6),
+                px(&img, 14, 6),
+                px(&img, 15, 6)
+            ),
+            (green, red, red, green)
+        );
+        // Anisotropic, sheared, singular, near-similarity
+        // and huge matrices, and scaling the zero-width
+        // hairline, fail cleanly.
+        for matrix in [
+            [2.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0, 2.1, 0.0, 0.0],
+            [1.0e7, 0.0, 0.0, 1.0e7, 0.0, 0.0],
+        ] {
+            assert!(
+                draw(0x01, 2.0, &floats(&matrix), &east).is_none(),
+                "{matrix:?}"
+            );
+        }
+        assert!(draw(0x01, 0.0, &floats(&[2.0, 0.0, 0.0, 2.0, 0.0, 0.0]), &east).is_none());
     }
 
     /// EMF+ linear gradient brush (ENG-4): BrushType 4 with
