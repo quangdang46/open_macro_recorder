@@ -14,9 +14,10 @@
 //! degrades to the previous no-op behaviour, but LOUDLY: one stderr
 //! warning per process, never a silent pretend-success.
 //!
-//! Still unsupported on Linux (trait-default no-ops, documented in
-//! BJ1): input recording / global hotkeys / `watch_any_input`,
-//! `block_input`.
+//! Input recording / global hotkeys / `watch_any_input` are real
+//! X11 implementations (XInput2 raw events + `XGrabKey`, below).
+//! Still unsupported on Linux (trait-default no-op, documented in
+//! BJ1): `block_input`.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
@@ -31,8 +32,8 @@ use x11rb::rust_connection::RustConnection;
 
 use super::headless::HeadlessHost;
 use super::screen_iface::capture_rect_within_limits;
-use crate::host::{PlatformHost, ScreenCapture, ScreenCaptureRgb24};
-use crate::primitives::{KeyboardEventType, MouseEventCodes, Rect};
+use crate::host::{InputWatch, PlatformHost, ScreenCapture, ScreenCaptureRgb24};
+use crate::primitives::{HotkeyModifiers, KeyboardEventType, MouseEventCodes, Rect};
 
 pub struct LinuxHost {
     /// Process scan / open-url / open-file / tick clock.
@@ -55,6 +56,9 @@ pub struct LinuxHost {
     /// WHEEL_DELTA units, so repeated small deltas accumulate into
     /// whole enigo scroll clicks instead of being rounded away.
     wheel_residual: Mutex<(i32, i32)>,
+    /// Lazily-spawned XGrabKey hotkey thread, cached like `enigo`
+    /// (outer `None` = not tried, `Some(None)` = unavailable).
+    hotkeys: Mutex<Option<Option<HotkeyClient>>>,
     last_injected_ms: AtomicI64,
 }
 
@@ -66,6 +70,7 @@ impl LinuxHost {
             clipboard: Mutex::new(None),
             x11: Mutex::new(None),
             wheel_residual: Mutex::new((0, 0)),
+            hotkeys: Mutex::new(None),
             last_injected_ms: AtomicI64::new(0),
         }
     }
@@ -999,7 +1004,9 @@ fn vk_to_key(vk: i32) -> Option<Key> {
         0xA1 => Key::RShift,
         0xA2 => Key::LControl,
         0xA3 => Key::RControl,
-        0xA4 => Key::LMenu,
+        // enigo's LMenu is the Menu keysym on X11, NOT Alt_L —
+        // VK_LMENU must inject Alt_L (0xFFE9) or Alt chords break.
+        0xA4 => Key::Other(0xFFE9),
         0xA5 => Key::Other(0xFFEA), // VK_RMENU -> Alt_R keysym (RMenu is Windows-only in enigo)
         0xAD => Key::VolumeMute,
         0xAE => Key::VolumeDown,
@@ -1042,6 +1049,797 @@ fn spawn_detached(argv: &[&str]) {
         if let Err(e) = std::process::Command::new(prog).args(args).spawn() {
             eprintln!("openrecorder: warning: failed to run {prog}: {e}");
         }
+    }
+}
+
+// ---- global input capture (XInput2 raw events) + hotkeys (XGrabKey) ----
+//
+// Recording / `watch_any_input` use XInput2 RAW events selected on the
+// root window: raw events are reported for every device regardless of
+// focus or grabs, which is the X11 equivalent of the Windows
+// WH_KEYBOARD_LL/WH_MOUSE_LL hooks and the macOS CGEventTap. (Plain
+// core/XI events selected on root would lose key events to whichever
+// window has focus and selects them itself.) Raw events carry no
+// root coordinates or modifier state, so button/motion positions come
+// from a `QueryPointer` round-trip per event, and key identity from
+// the keyboard mapping (first/unshifted keysym -> VK, like the
+// Windows hook reporting the base VK regardless of Shift).
+//
+// Hotkeys use passive `XGrabKey` grabs on root — the X11 equivalent
+// of `RegisterHotKey`: the chord is delivered to us instead of the
+// focused app, and a chord another client already grabbed fails with
+// BadAccess so registration can honestly return `false`.
+//
+// Known limits, documented in internal notes BJ1: XWayland only on a
+// Wayland session; raw events cannot distinguish XTEST-injected input
+// from physical input (no injected flag in XI2), so recording sees
+// our own injected events too — playback does not run while
+// recording, and the record strip's own clicks are trimmed by the
+// shared `Recorder` exactly like on Windows.
+
+/// One captured global-input event, the Linux counterpart of the
+/// macOS `RecordedInputEvent` stream. `vk` is a Windows VK code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxRecordedEvent {
+    Key {
+        vk: i32,
+        down: bool,
+    },
+    MouseMove {
+        x: i32,
+        y: i32,
+    },
+    MouseButton {
+        code: MouseEventCodes,
+        x: i32,
+        y: i32,
+    },
+    /// Wheel notch(es): `delta` in WHEEL_DELTA units (+120 = up /
+    /// right), at the cursor position when the button event arrived.
+    Scroll {
+        delta: i32,
+        horizontal: bool,
+        x: i32,
+        y: i32,
+    },
+}
+
+/// X11 keysym -> Windows VK code (inverse of [`vk_to_key`]'s layout
+/// choices). Only the unshifted keysym of a keycode is ever passed
+/// here, so shifted punctuation (`!`, `?`, ...) deliberately has no
+/// entry — the base key's VK is what Windows records.
+fn keysym_to_vk(ks: u32) -> Option<i32> {
+    Some(match ks {
+        0x61..=0x7A => 0x41 + (ks - 0x61) as i32,       // a-z
+        0x41..=0x5A => 0x41 + (ks - 0x41) as i32,       // A-Z (caps-first layouts)
+        0x30..=0x39 => ks as i32,                       // 0-9 == VK_0..VK_9
+        0x20 => 0x20,                                   // space
+        0x3B => 0xBA,                                   // ;
+        0x3D => 0xBB,                                   // =
+        0x2C => 0xBC,                                   // ,
+        0x2D => 0xBD,                                   // -
+        0x2E => 0xBE,                                   // .
+        0x2F => 0xBF,                                   // /
+        0x60 => 0xC0,                                   // `
+        0x5B => 0xDB,                                   // [
+        0x5C => 0xDC,                                   // backslash
+        0x5D => 0xDD,                                   // ]
+        0x27 => 0xDE,                                   // '
+        0xFF08 => 0x08,                                 // BackSpace
+        0xFF09 => 0x09,                                 // Tab
+        0xFF0D | 0xFF8D => 0x0D,                        // Return / KP_Enter
+        0xFF1B => 0x1B,                                 // Escape
+        0xFFFF => 0x2E,                                 // Delete
+        0xFF63 => 0x2D,                                 // Insert
+        0xFF50 => 0x24,                                 // Home
+        0xFF57 => 0x23,                                 // End
+        0xFF55 => 0x21,                                 // Prior (PageUp)
+        0xFF56 => 0x22,                                 // Next (PageDown)
+        0xFF51 => 0x25,                                 // Left
+        0xFF52 => 0x26,                                 // Up
+        0xFF53 => 0x27,                                 // Right
+        0xFF54 => 0x28,                                 // Down
+        0xFF61 => 0x2C,                                 // Print
+        0xFF13 => 0x13,                                 // Pause
+        0xFF14 => 0x91,                                 // Scroll_Lock
+        0xFF7F => 0x90,                                 // Num_Lock
+        0xFFE5 => 0x14,                                 // Caps_Lock
+        0xFFE1 => 0xA0,                                 // Shift_L
+        0xFFE2 => 0xA1,                                 // Shift_R
+        0xFFE3 => 0xA2,                                 // Control_L
+        0xFFE4 => 0xA3,                                 // Control_R
+        0xFFE9 => 0xA4,                                 // Alt_L
+        0xFFEA => 0xA5,                                 // Alt_R
+        0xFFEB => 0x5B,                                 // Super_L
+        0xFFEC => 0x5C,                                 // Super_R
+        0xFF67 => 0x5D,                                 // Menu
+        0xFFBE..=0xFFD5 => 0x70 + (ks - 0xFFBE) as i32, // F1..F24
+        0xFFB0..=0xFFB9 => 0x60 + (ks - 0xFFB0) as i32, // KP_0..KP_9
+        0xFFAA => 0x6A,                                 // KP_Multiply
+        0xFFAB => 0x6B,                                 // KP_Add
+        0xFFAD => 0x6D,                                 // KP_Subtract
+        0xFFAE => 0x6E,                                 // KP_Decimal
+        0xFFAF => 0x6F,                                 // KP_Divide
+        _ => return None,
+    })
+}
+
+/// Windows VK code -> X11 keysym, for resolving a hotkey chord to a
+/// keycode. Generic modifier VKs (0x10/0x11/0x12) resolve to the
+/// left-hand keysym, matching [`vk_to_key`]'s injection choice.
+fn vk_to_keysym(vk: i32) -> Option<u32> {
+    Some(match vk {
+        0x41..=0x5A => 0x61 + (vk - 0x41) as u32,
+        0x30..=0x39 => vk as u32,
+        0x20 => 0x20,
+        0xBA => 0x3B,
+        0xBB => 0x3D,
+        0xBC => 0x2C,
+        0xBD => 0x2D,
+        0xBE => 0x2E,
+        0xBF => 0x2F,
+        0xC0 => 0x60,
+        0xDB => 0x5B,
+        0xDC => 0x5C,
+        0xDD => 0x5D,
+        0xDE => 0x27,
+        0x08 => 0xFF08,
+        0x09 => 0xFF09,
+        0x0D => 0xFF0D,
+        0x1B => 0xFF1B,
+        0x2E => 0xFFFF,
+        0x2D => 0xFF63,
+        0x24 => 0xFF50,
+        0x23 => 0xFF57,
+        0x21 => 0xFF55,
+        0x22 => 0xFF56,
+        0x25 => 0xFF51,
+        0x26 => 0xFF52,
+        0x27 => 0xFF53,
+        0x28 => 0xFF54,
+        0x2C => 0xFF61,
+        0x13 => 0xFF13,
+        0x91 => 0xFF14,
+        0x90 => 0xFF7F,
+        0x14 => 0xFFE5,
+        0x10 | 0xA0 => 0xFFE1,
+        0xA1 => 0xFFE2,
+        0x11 | 0xA2 => 0xFFE3,
+        0xA3 => 0xFFE4,
+        0x12 | 0xA4 => 0xFFE9,
+        0xA5 => 0xFFEA,
+        0x5B => 0xFFEB,
+        0x5C => 0xFFEC,
+        0x5D => 0xFF67,
+        0x70..=0x87 => 0xFFBE + (vk - 0x70) as u32,
+        0x60..=0x69 => 0xFFB0 + (vk - 0x60) as u32,
+        0x6A => 0xFFAA,
+        0x6B => 0xFFAB,
+        0x6D => 0xFFAD,
+        0x6E => 0xFFAE,
+        0x6F => 0xFFAF,
+        _ => return None,
+    })
+}
+
+/// `HotkeyModifiers` (Alt=1 Ctrl=2 Shift=4 Win=8) -> X11 modifier
+/// mask bits (Shift=1, Control=4, Mod1/Alt=8, Mod4/Super=64).
+/// Unknown bits are dropped — the C# parser can store out-of-range
+/// values, and `RegisterHotKey` would reject them; X11 has no bit
+/// to map them to.
+fn hotkey_mods_to_x11_mask(mods: crate::primitives::HotkeyModifiers) -> u16 {
+    let mut mask = 0u16;
+    if mods.0 & 1 != 0 {
+        mask |= 8; // Alt -> Mod1
+    }
+    if mods.0 & 2 != 0 {
+        mask |= 4; // Control
+    }
+    if mods.0 & 4 != 0 {
+        mask |= 1; // Shift
+    }
+    if mods.0 & 8 != 0 {
+        mask |= 64; // Win -> Mod4 (Super)
+    }
+    mask
+}
+
+/// X11 button detail -> recorded event shape. Buttons 4-7 are the
+/// wheel (press-only in X11; the release is not a scroll), 8/9 are
+/// the side buttons Windows records as inert `WM_XBUTTON*` (523/524,
+/// same as the macOS backend's `Extra`).
+fn linux_button_event(detail: u32, down: bool, x: i32, y: i32) -> Option<LinuxRecordedEvent> {
+    use MouseEventCodes as C;
+    let code = match (detail, down) {
+        (1, true) => C::LeftButtonDown,
+        (1, false) => C::LeftButtonUp,
+        (2, true) => C::MiddleButtonDown,
+        (2, false) => C::MiddleButtonUp,
+        (3, true) => C::RightButtonDown,
+        (3, false) => C::RightButtonUp,
+        (8, true) | (9, true) => C::Other(523),
+        (8, false) | (9, false) => C::Other(524),
+        (4, true) => {
+            return Some(LinuxRecordedEvent::Scroll {
+                delta: 120,
+                horizontal: false,
+                x,
+                y,
+            })
+        }
+        (5, true) => {
+            return Some(LinuxRecordedEvent::Scroll {
+                delta: -120,
+                horizontal: false,
+                x,
+                y,
+            })
+        }
+        (6, true) => {
+            return Some(LinuxRecordedEvent::Scroll {
+                delta: -120,
+                horizontal: true,
+                x,
+                y,
+            })
+        }
+        (7, true) => {
+            return Some(LinuxRecordedEvent::Scroll {
+                delta: 120,
+                horizontal: true,
+                x,
+                y,
+            })
+        }
+        _ => return None,
+    };
+    Some(LinuxRecordedEvent::MouseButton { code, x, y })
+}
+
+/// Keyboard mapping snapshot: keycode -> VK (from the unshifted
+/// keysym) and keysym -> keycode (for hotkey grabs; unshifted
+/// position preferred).
+struct Keymap {
+    min_keycode: u8,
+    vk_by_keycode: Vec<Option<i32>>,
+    keycode_by_keysym: std::collections::HashMap<u32, u8>,
+}
+
+fn fetch_keymap(conn: &RustConnection) -> Option<Keymap> {
+    let setup = conn.setup();
+    let (min, max) = (setup.min_keycode, setup.max_keycode);
+    let reply = conn
+        .get_keyboard_mapping(min, max - min + 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    let per = usize::from(reply.keysyms_per_keycode.max(1));
+    let mut vk_by_keycode = Vec::new();
+    let mut keycode_by_keysym = std::collections::HashMap::new();
+    for (i, chunk) in reply.keysyms.chunks(per).enumerate() {
+        let keycode = min + i as u8;
+        // First non-NoSymbol keysym is the unshifted identity; a
+        // keycode whose first slot is NoSymbol but later slots are
+        // populated (some modifier/keypad layouts) still resolves.
+        let base = chunk.iter().copied().find(|&ks| ks != 0);
+        vk_by_keycode.push(base.and_then(keysym_to_vk));
+        if let Some(ks) = base {
+            keycode_by_keysym.entry(ks).or_insert(keycode);
+        }
+        for &ks in chunk {
+            if ks != 0 {
+                keycode_by_keysym.entry(ks).or_insert(keycode);
+            }
+        }
+    }
+    Some(Keymap {
+        min_keycode: min,
+        vk_by_keycode,
+        keycode_by_keysym,
+    })
+}
+
+impl Keymap {
+    fn vk_for_keycode(&self, keycode: u32) -> Option<i32> {
+        let idx = usize::try_from(keycode)
+            .ok()?
+            .checked_sub(usize::from(self.min_keycode))?;
+        self.vk_by_keycode.get(idx).copied().flatten()
+    }
+    fn keycode_for_vk(&self, vk: i32) -> Option<u8> {
+        self.keycode_by_keysym.get(&vk_to_keysym(vk)?).copied()
+    }
+}
+
+fn display_unavailable(what: &str) -> bool {
+    if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+        warn_once(&format!(
+            "openrecorder: warning: no X11 DISPLAY — Linux {what} unavailable \
+             (Wayland-native windows are not reachable; see internal notes BJ1)"
+        ));
+        true
+    } else {
+        false
+    }
+}
+
+/// RAII global-input recorder: XInput2 raw events on a dedicated
+/// thread, mirroring the macOS `MacInputRecorder` shape
+/// (`set_event_handler` + `start` -> bool + `stop`/drop).
+pub struct LinuxInputRecorder {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+    handler: Option<std::sync::Arc<dyn Fn(LinuxRecordedEvent) + Send + Sync>>,
+}
+
+impl Default for LinuxInputRecorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinuxInputRecorder {
+    pub fn new() -> Self {
+        Self {
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            join: None,
+            handler: None,
+        }
+    }
+
+    pub fn set_event_handler(
+        &mut self,
+        handler: impl Fn(LinuxRecordedEvent) + Send + Sync + 'static,
+    ) {
+        self.handler = Some(std::sync::Arc::new(handler));
+    }
+
+    /// Connect and start capturing. `false` when there is no usable
+    /// X11 display or the server lacks XInput2 — the caller treats
+    /// that like the C# `Start()` returning false, never a silent
+    /// empty recording.
+    pub fn start(&mut self) -> bool {
+        if self.join.is_some() {
+            return true;
+        }
+        if display_unavailable("input recording") {
+            return false;
+        }
+        let handler = match &self.handler {
+            Some(h) => std::sync::Arc::clone(h),
+            None => std::sync::Arc::new(|_| {}),
+        };
+        self.stop.store(false, Ordering::SeqCst);
+        let stop = std::sync::Arc::clone(&self.stop);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
+        let spawned = std::thread::Builder::new()
+            .name("LinuxInputRecorder".into())
+            .spawn(move || capture_loop(stop, handler, ready_tx));
+        match spawned {
+            Ok(join) => match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(true) => {
+                    self.join = Some(join);
+                    true
+                }
+                _ => {
+                    self.stop.store(true, Ordering::SeqCst);
+                    let _ = join.join();
+                    false
+                }
+            },
+            Err(_) => false,
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            // A handler that stops its own recorder must not join
+            // itself; the thread exits on the stop flag regardless.
+            if join.thread().id() != std::thread::current().id() {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+impl Drop for LinuxInputRecorder {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn capture_loop(
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handler: std::sync::Arc<dyn Fn(LinuxRecordedEvent) + Send + Sync>,
+    ready_tx: std::sync::mpsc::Sender<bool>,
+) {
+    use x11rb::protocol::xinput::{ConnectionExt as _, EventMask as XiMask, XIEventMask};
+    use x11rb::protocol::Event;
+
+    let setup = (|| -> Option<(RustConnection, u32, Keymap)> {
+        let (conn, screen_num) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots[screen_num].root;
+        // XInput 2.0 is the floor for raw events.
+        let ver = conn.xinput_xi_query_version(2, 0).ok()?.reply().ok()?;
+        if ver.major_version < 2 {
+            return None;
+        }
+        let mask = XIEventMask::RAW_KEY_PRESS
+            | XIEventMask::RAW_KEY_RELEASE
+            | XIEventMask::RAW_BUTTON_PRESS
+            | XIEventMask::RAW_BUTTON_RELEASE
+            | XIEventMask::RAW_MOTION;
+        // deviceid 1 = XIAllMasterDevices; raw events must be
+        // selected on the root window.
+        conn.xinput_xi_select_events(
+            root,
+            &[XiMask {
+                deviceid: 1,
+                mask: vec![mask],
+            }],
+        )
+        .ok()?
+        .check()
+        .ok()?;
+        let keymap = fetch_keymap(&conn)?;
+        Some((conn, root, keymap))
+    })();
+    let Some((conn, root, keymap)) = setup else {
+        let _ = ready_tx.send(false);
+        return;
+    };
+    let _ = ready_tx.send(true);
+
+    let emit = |ev: LinuxRecordedEvent| {
+        // Contain handler panics: this thread must survive a bad
+        // consumer the way the Windows dispatcher does.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(ev)));
+    };
+    let pointer = |conn: &RustConnection| -> Option<(i32, i32)> {
+        let r = conn.query_pointer(root).ok()?.reply().ok()?;
+        Some((i32::from(r.root_x), i32::from(r.root_y)))
+    };
+
+    // Auto-repeat: without XKB detectable-auto-repeat the server
+    // emits release+press pairs for a held key. Windows LL hooks
+    // report repeated KeyDown with NO intervening KeyUp, so a
+    // release immediately followed (same keycode, same timestamp,
+    // or XIKeyRepeat flag on the press) by a press is folded into
+    // one repeated KeyDown. The pending release is flushed by the
+    // next unrelated event or after a short timeout.
+    let mut pending_release: Option<(u32, u32, std::time::Instant)> = None; // keycode, time, since
+    let mut last_pos: Option<(i32, i32)> = None;
+
+    while !stop.load(Ordering::SeqCst) {
+        let event = match conn.poll_for_event() {
+            Ok(Some(ev)) => Some(ev),
+            Ok(None) => None,
+            Err(_) => break, // connection died; nothing more to capture
+        };
+        let Some(event) = event else {
+            if let Some((keycode, _, since)) = pending_release {
+                if since.elapsed() > std::time::Duration::from_millis(30) {
+                    pending_release = None;
+                    if let Some(vk) = keymap.vk_for_keycode(keycode) {
+                        emit(LinuxRecordedEvent::Key { vk, down: false });
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            continue;
+        };
+        // A pending release that this event does not fold into a
+        // repeat must be delivered first, preserving order.
+        let folds = matches!(&event, Event::XinputRawKeyPress(e)
+            if pending_release.is_some_and(|(kc, t, _)| kc == e.detail
+                && (t == e.time || u32::from(e.flags) & (1 << 16) != 0)));
+        if !folds {
+            if let Some((keycode, _, _)) = pending_release.take() {
+                if let Some(vk) = keymap.vk_for_keycode(keycode) {
+                    emit(LinuxRecordedEvent::Key { vk, down: false });
+                }
+            }
+        }
+        match event {
+            Event::XinputRawKeyPress(e) => {
+                if folds {
+                    pending_release = None;
+                }
+                if let Some(vk) = keymap.vk_for_keycode(e.detail) {
+                    emit(LinuxRecordedEvent::Key { vk, down: true });
+                }
+            }
+            Event::XinputRawKeyRelease(e) => {
+                pending_release = Some((e.detail, e.time, std::time::Instant::now()));
+            }
+            Event::XinputRawButtonPress(e) => {
+                if let Some((x, y)) = pointer(&conn) {
+                    last_pos = Some((x, y));
+                    if let Some(ev) = linux_button_event(e.detail, true, x, y) {
+                        emit(ev);
+                    }
+                }
+            }
+            Event::XinputRawButtonRelease(e) => {
+                if let Some((x, y)) = pointer(&conn) {
+                    last_pos = Some((x, y));
+                    if let Some(ev) = linux_button_event(e.detail, false, x, y) {
+                        emit(ev);
+                    }
+                }
+            }
+            Event::XinputRawMotion(_) => {
+                if let Some(pos) = pointer(&conn) {
+                    if last_pos != Some(pos) {
+                        last_pos = Some(pos);
+                        emit(LinuxRecordedEvent::MouseMove { x: pos.0, y: pos.1 });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Flush a release still pending at stop so a held-then-released
+    // key never leaves a dangling KeyDown in the recording.
+    if let Some((keycode, _, _)) = pending_release.take() {
+        if let Some(vk) = keymap.vk_for_keycode(keycode) {
+            emit(LinuxRecordedEvent::Key { vk, down: false });
+        }
+    }
+}
+
+// ---- global hotkeys (XGrabKey) ----
+
+enum HotkeyOp {
+    Register {
+        vk: i32,
+        mods: crate::primitives::HotkeyModifiers,
+        callback: Box<dyn FnMut() + Send>,
+        reply: Option<std::sync::mpsc::Sender<bool>>,
+    },
+    Unregister {
+        vk: i32,
+        mods: crate::primitives::HotkeyModifiers,
+    },
+    UnregisterAll,
+}
+
+struct HotkeyClient {
+    tx: std::sync::mpsc::Sender<HotkeyOp>,
+    thread_id: std::thread::ThreadId,
+}
+
+impl HotkeyClient {
+    fn spawn() -> Option<Self> {
+        if display_unavailable("global hotkeys") {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<HotkeyOp>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
+        let join = std::thread::Builder::new()
+            .name("LinuxHotkeys".into())
+            .spawn(move || hotkey_loop(rx, ready_tx))
+            .ok()?;
+        let thread_id = join.thread().id();
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(true) => {
+                // Detached: lives for the host's lifetime like the
+                // Windows hotkey pump; grabs die with the connection
+                // when the process exits.
+                std::mem::forget(join);
+                Some(Self { tx, thread_id })
+            }
+            _ => {
+                drop(tx);
+                let _ = join.join();
+                None
+            }
+        }
+    }
+
+    fn register(
+        &self,
+        vk: i32,
+        mods: crate::primitives::HotkeyModifiers,
+        callback: Box<dyn FnMut() + Send>,
+    ) -> bool {
+        if std::thread::current().id() == self.thread_id {
+            // Called from inside a hotkey callback: the loop cannot
+            // answer its own request. Queue it and report optimistic
+            // success (the grab itself is still attempted).
+            return self
+                .tx
+                .send(HotkeyOp::Register {
+                    vk,
+                    mods,
+                    callback,
+                    reply: None,
+                })
+                .is_ok();
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<bool>();
+        if self
+            .tx
+            .send(HotkeyOp::Register {
+                vk,
+                mods,
+                callback,
+                reply: Some(reply_tx),
+            })
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or(false)
+    }
+}
+
+struct HotkeyEntry {
+    vk: i32,
+    mods: crate::primitives::HotkeyModifiers,
+    keycode: u8,
+    mask: u16,
+    callback: Box<dyn FnMut() + Send>,
+}
+
+/// Lock (Caps) and Mod2 (NumLock on standard layouts) variants are
+/// grabbed too, so the chord works with those toggles on — the
+/// standard X11 hotkey practice; `RegisterHotKey` is likewise
+/// unaffected by Caps/NumLock state.
+const HOTKEY_MASK_VARIANTS: [u16; 4] = [0, 2, 16, 2 | 16];
+
+fn hotkey_loop(rx: std::sync::mpsc::Receiver<HotkeyOp>, ready_tx: std::sync::mpsc::Sender<bool>) {
+    use x11rb::protocol::Event;
+
+    let setup = (|| -> Option<(RustConnection, u32, Keymap)> {
+        let (conn, screen_num) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots[screen_num].root;
+        // Passive-grab delivery goes to the grab window only for
+        // clients selecting KeyPress there (verified under Xvfb:
+        // without this selection the grab activates but no event
+        // ever arrives).
+        conn.change_window_attributes(
+            root,
+            &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::KEY_PRESS),
+        )
+        .ok()?
+        .check()
+        .ok()?;
+        let keymap = fetch_keymap(&conn)?;
+        Some((conn, root, keymap))
+    })();
+    let Some((conn, root, keymap)) = setup else {
+        let _ = ready_tx.send(false);
+        return;
+    };
+    let _ = ready_tx.send(true);
+
+    let mut entries: Vec<HotkeyEntry> = Vec::new();
+    loop {
+        // Drain ops first so a registration reply is never stuck
+        // behind a stream of key events.
+        loop {
+            match rx.try_recv() {
+                Ok(HotkeyOp::Register {
+                    vk,
+                    mods,
+                    callback,
+                    reply,
+                }) => {
+                    let ok =
+                        register_hotkey(&conn, root, &keymap, &mut entries, vk, mods, callback);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(ok);
+                    }
+                }
+                Ok(HotkeyOp::Unregister { vk, mods }) => {
+                    if let Some(pos) = entries.iter().position(|e| e.vk == vk && e.mods == mods) {
+                        let e = entries.remove(pos);
+                        ungrab_hotkey(&conn, root, &e);
+                    }
+                }
+                Ok(HotkeyOp::UnregisterAll) => {
+                    for e in entries.drain(..) {
+                        ungrab_hotkey(&conn, root, &e);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+            }
+        }
+        match conn.poll_for_event() {
+            Ok(Some(Event::KeyPress(e))) => {
+                // Strip Caps/NumLock and button bits; what remains
+                // must equal the grabbed modifier mask exactly.
+                let state = u16::from(e.state) & !(2 | 16 | 0x1F00);
+                for entry in entries.iter_mut() {
+                    if entry.keycode == e.detail && entry.mask == state {
+                        let cb = &mut entry.callback;
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb()));
+                        break;
+                    }
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(2)),
+            Err(_) => return,
+        }
+    }
+}
+
+fn register_hotkey(
+    conn: &RustConnection,
+    root: u32,
+    keymap: &Keymap,
+    entries: &mut Vec<HotkeyEntry>,
+    vk: i32,
+    mods: crate::primitives::HotkeyModifiers,
+    callback: Box<dyn FnMut() + Send>,
+) -> bool {
+    use x11rb::protocol::xproto::{GrabMode, ModMask};
+    if entries.iter().any(|e| e.vk == vk && e.mods == mods) {
+        return false; // already ours — RegisterHotKey fails the same way
+    }
+    let Some(keycode) = keymap.keycode_for_vk(vk) else {
+        return false;
+    };
+    let mask = hotkey_mods_to_x11_mask(mods);
+    let mut grabbed: Vec<u16> = Vec::new();
+    for variant in HOTKEY_MASK_VARIANTS {
+        let m = mask | variant;
+        let ok = conn
+            .grab_key(
+                false,
+                root,
+                ModMask::from(m),
+                keycode,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            )
+            .map(|c| c.check().is_ok())
+            .unwrap_or(false);
+        if !ok {
+            // Another client owns (a variant of) this chord —
+            // roll back our partial grabs and report failure.
+            for m in grabbed {
+                let _ = conn.ungrab_key(keycode, root, ModMask::from(m));
+            }
+            let _ = conn.flush();
+            return false;
+        }
+        grabbed.push(m);
+    }
+    entries.push(HotkeyEntry {
+        vk,
+        mods,
+        keycode,
+        mask,
+        callback,
+    });
+    true
+}
+
+fn ungrab_hotkey(conn: &RustConnection, root: u32, entry: &HotkeyEntry) {
+    use x11rb::protocol::xproto::ModMask;
+    for variant in HOTKEY_MASK_VARIANTS {
+        let _ = conn.ungrab_key(entry.keycode, root, ModMask::from(entry.mask | variant));
+    }
+    let _ = conn.flush();
+}
+
+/// RAII guard for `watch_any_input` on Linux; dropping stops the
+/// capture thread.
+struct LinuxInputWatch {
+    recorder: LinuxInputRecorder,
+}
+
+impl Drop for LinuxInputWatch {
+    fn drop(&mut self) {
+        self.recorder.stop();
     }
 }
 
@@ -1120,6 +1918,50 @@ impl PlatformHost for LinuxHost {
         self.with_enigo(|e| {
             let _ = e.key(key, direction);
         });
+    }
+
+    fn try_register_hotkey(
+        &self,
+        vk: i32,
+        mods: HotkeyModifiers,
+        on_press: Box<dyn FnMut() + Send>,
+    ) -> bool {
+        let mut slot = self.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(HotkeyClient::spawn());
+        }
+        match slot.as_ref().and_then(|o| o.as_ref()) {
+            Some(client) => client.register(vk, mods, on_press),
+            None => false,
+        }
+    }
+    fn unregister_hotkey(&self, vk: i32, mods: HotkeyModifiers) {
+        let slot = self.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = slot.as_ref().and_then(|o| o.as_ref()) {
+            let _ = client.tx.send(HotkeyOp::Unregister { vk, mods });
+        }
+    }
+    fn unregister_hotkeys(&self) {
+        let slot = self.hotkeys.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(client) = slot.as_ref().and_then(|o| o.as_ref()) {
+            let _ = client.tx.send(HotkeyOp::UnregisterAll);
+        }
+    }
+    fn watch_any_input(&self, on_input: Box<dyn FnMut() + Send>) -> Option<Box<dyn InputWatch>> {
+        // First captured event (key, button, wheel or motion — the
+        // Windows LL-hook watch fires on all of them) wins, once.
+        let cb = Mutex::new(Some(on_input));
+        let mut recorder = LinuxInputRecorder::new();
+        recorder.set_event_handler(move |_ev| {
+            if let Some(mut f) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                f();
+            }
+        });
+        if recorder.start() {
+            Some(Box::new(LinuxInputWatch { recorder }))
+        } else {
+            None
+        }
     }
 
     // ---- clipboard ----
@@ -1345,7 +2187,7 @@ mod tests {
         assert_eq!(vk_to_key(0x1B), Some(Key::Escape));
         assert_eq!(vk_to_key(0xA2), Some(Key::LControl));
         assert_eq!(vk_to_key(0xA3), Some(Key::RControl));
-        assert_eq!(vk_to_key(0xA4), Some(Key::LMenu));
+        assert_eq!(vk_to_key(0xA4), Some(Key::Other(0xFFE9))); // Alt_L, not enigo LMenu=Menu
         assert_eq!(vk_to_key(0x5B), Some(Key::Meta));
         assert_eq!(vk_to_key(0x25), Some(Key::LeftArrow));
         assert_eq!(vk_to_key(0x70), Some(Key::F1));
@@ -1534,6 +2376,271 @@ mod tests {
     }
 
     #[test]
+    fn keysym_vk_round_trip() {
+        for vk in [
+            0x41, 0x5A, 0x30, 0x39, 0x0D, 0x1B, 0x20, 0x25, 0x70, 0x7B, 0x87, 0x60, 0x69, 0xBA,
+            0xDE, 0xA0, 0xA5, 0x5B, 0x5C,
+        ] {
+            let ks = vk_to_keysym(vk).unwrap_or_else(|| panic!("vk {vk:#x} has no keysym"));
+            assert_eq!(keysym_to_vk(ks), Some(vk), "vk {vk:#x} via keysym {ks:#x}");
+        }
+        assert_eq!(keysym_to_vk(0x61), Some(0x41)); // a
+        assert_eq!(keysym_to_vk(0xFFEA), Some(0xA5)); // Alt_R
+        assert_eq!(keysym_to_vk(0x21), None); // '!' shifted: base key wins
+        assert_eq!(keysym_to_vk(0), None); // NoSymbol
+        assert_eq!(vk_to_keysym(0xAD), None); // volume: no grab keysym here
+    }
+
+    #[test]
+    fn hotkey_mods_mask_mapping() {
+        use crate::primitives::HotkeyModifiers as M;
+        assert_eq!(hotkey_mods_to_x11_mask(M::NONE), 0);
+        assert_eq!(hotkey_mods_to_x11_mask(M::ALT), 8);
+        assert_eq!(hotkey_mods_to_x11_mask(M::CONTROL), 4);
+        assert_eq!(hotkey_mods_to_x11_mask(M::SHIFT), 1);
+        assert_eq!(hotkey_mods_to_x11_mask(M::WIN), 64);
+        assert_eq!(hotkey_mods_to_x11_mask(M(1 | 2 | 4 | 8)), 8 | 4 | 1 | 64);
+        assert_eq!(hotkey_mods_to_x11_mask(M(300)), 1 | 64); // unknown bits dropped, Shift+Win kept
+    }
+
+    #[test]
+    fn linux_button_event_mapping() {
+        use LinuxRecordedEvent as E;
+        use MouseEventCodes as C;
+        assert_eq!(
+            linux_button_event(1, true, 5, 6),
+            Some(E::MouseButton {
+                code: C::LeftButtonDown,
+                x: 5,
+                y: 6
+            })
+        );
+        assert_eq!(
+            linux_button_event(3, false, 5, 6),
+            Some(E::MouseButton {
+                code: C::RightButtonUp,
+                x: 5,
+                y: 6
+            })
+        );
+        assert_eq!(
+            linux_button_event(4, true, 5, 6),
+            Some(E::Scroll {
+                delta: 120,
+                horizontal: false,
+                x: 5,
+                y: 6
+            })
+        );
+        assert_eq!(
+            linux_button_event(5, true, 5, 6),
+            Some(E::Scroll {
+                delta: -120,
+                horizontal: false,
+                x: 5,
+                y: 6
+            })
+        );
+        assert_eq!(linux_button_event(4, false, 5, 6), None); // wheel release is not a scroll
+        assert_eq!(
+            linux_button_event(8, true, 5, 6),
+            Some(E::MouseButton {
+                code: C::Other(523),
+                x: 5,
+                y: 6
+            })
+        );
+        assert_eq!(linux_button_event(42, true, 5, 6), None);
+    }
+
+    /// Real X11 capture/hotkey/watch round-trip — synthetic XTEST
+    /// injection (via the host itself) must be received by the
+    /// XInput2 raw capture, the XGrabKey hotkey must fire and
+    /// conflict honestly, and `watch_any_input` must fire once:
+    /// `xvfb-run -a cargo test -p openrecorder-engine --lib -- --ignored linux_x11_capture_hotkey`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run)"]
+    fn linux_x11_capture_hotkey_watch_round_trip() {
+        use crate::primitives::HotkeyModifiers as M;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let host = LinuxHost::new();
+
+        // --- recording capture ---
+        let (tx, rx) = mpsc::channel::<LinuxRecordedEvent>();
+        let mut recorder = LinuxInputRecorder::new();
+        recorder.set_event_handler(move |ev| {
+            let _ = tx.send(ev);
+        });
+        assert!(
+            recorder.start(),
+            "XInput2 raw capture must start under Xvfb"
+        );
+        host.set_cursor_pos(200, 150);
+        std::thread::sleep(Duration::from_millis(50));
+        host.send_key(0x41, KeyboardEventType::KeyPress); // A
+        host.send_mouse_button(MouseEventCodes::Click, 0);
+        host.send_mouse_button(MouseEventCodes::Wheel, 120);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen: Vec<LinuxRecordedEvent> = Vec::new();
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(ev) => {
+                    seen.push(ev);
+                    let has = |want: LinuxRecordedEvent| seen.contains(&want);
+                    if has(LinuxRecordedEvent::Key {
+                        vk: 0x41,
+                        down: true,
+                    }) && has(LinuxRecordedEvent::Key {
+                        vk: 0x41,
+                        down: false,
+                    }) && seen.iter().any(|e| {
+                        matches!(
+                            e,
+                            LinuxRecordedEvent::MouseButton {
+                                code: MouseEventCodes::LeftButtonDown,
+                                x: 200,
+                                y: 150
+                            }
+                        )
+                    }) && seen.iter().any(|e| {
+                        matches!(
+                            e,
+                            LinuxRecordedEvent::MouseButton {
+                                code: MouseEventCodes::LeftButtonUp,
+                                ..
+                            }
+                        )
+                    }) && seen.iter().any(|e| {
+                        matches!(
+                            e,
+                            LinuxRecordedEvent::Scroll {
+                                delta: 120,
+                                horizontal: false,
+                                ..
+                            }
+                        )
+                    }) && seen
+                        .iter()
+                        .any(|e| matches!(e, LinuxRecordedEvent::MouseMove { x: 200, y: 150 }))
+                    {
+                        break;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        recorder.stop();
+        assert!(
+            seen.contains(&LinuxRecordedEvent::Key {
+                vk: 0x41,
+                down: true
+            }),
+            "key down captured: {seen:?}"
+        );
+        assert!(
+            seen.contains(&LinuxRecordedEvent::Key {
+                vk: 0x41,
+                down: false
+            }),
+            "key up captured: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|e| matches!(
+                e,
+                LinuxRecordedEvent::MouseButton {
+                    code: MouseEventCodes::LeftButtonDown,
+                    x: 200,
+                    y: 150
+                }
+            )),
+            "click at cursor captured: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|e| matches!(
+                e,
+                LinuxRecordedEvent::Scroll {
+                    delta: 120,
+                    horizontal: false,
+                    ..
+                }
+            )),
+            "wheel captured: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, LinuxRecordedEvent::MouseMove { x: 200, y: 150 })),
+            "motion captured: {seen:?}"
+        );
+
+        // --- global hotkey (Shift+Alt+F9; Ctrl+Alt+F9 is the X
+        // server's VT-switch chord and is swallowed by design) ---
+        let (htx, hrx) = mpsc::channel::<()>();
+        assert!(
+            host.try_register_hotkey(
+                0x78,
+                M(1 | 4),
+                Box::new(move || {
+                    let _ = htx.send(());
+                })
+            ),
+            "hotkey grab must succeed"
+        );
+        // Duplicate in the same host and a second host grabbing the
+        // same chord must both fail (BadAccess), like RegisterHotKey.
+        assert!(!host.try_register_hotkey(0x78, M(1 | 4), Box::new(|| {})));
+        let host2 = LinuxHost::new();
+        assert!(
+            !host2.try_register_hotkey(0x78, M(1 | 4), Box::new(|| {})),
+            "conflicting grab must fail"
+        );
+        // Inject the chord with direct XTEST fake input on the
+        // real keycodes: enigo remaps spare keycodes for some keys
+        // (and replays held modifiers around the remap), which
+        // would not exercise the passive grab the way a physical
+        // keyboard does.
+        let press_chord = || {
+            use x11rb::protocol::xtest::ConnectionExt as _;
+            let (conn, screen_num) = x11rb::connect(None).unwrap();
+            let root = conn.setup().roots[screen_num].root;
+            let keymap = fetch_keymap(&conn).unwrap();
+            let fake = |type_: u8, vk: i32| {
+                conn.xtest_fake_input(type_, keymap.keycode_for_vk(vk).unwrap(), 0, root, 0, 0, 0)
+                    .unwrap();
+            };
+            fake(x11rb::protocol::xproto::KEY_PRESS_EVENT, 0xA0); // LShift
+            fake(x11rb::protocol::xproto::KEY_PRESS_EVENT, 0xA4); // LAlt
+            fake(x11rb::protocol::xproto::KEY_PRESS_EVENT, 0x78); // F9
+            fake(x11rb::protocol::xproto::KEY_RELEASE_EVENT, 0x78);
+            fake(x11rb::protocol::xproto::KEY_RELEASE_EVENT, 0xA4);
+            fake(x11rb::protocol::xproto::KEY_RELEASE_EVENT, 0xA0);
+            conn.flush().unwrap();
+        };
+        press_chord();
+        hrx.recv_timeout(Duration::from_secs(5))
+            .expect("hotkey callback must fire");
+        host.unregister_hotkey(0x78, M(1 | 4));
+        std::thread::sleep(Duration::from_millis(100));
+        press_chord();
+        assert!(
+            hrx.recv_timeout(Duration::from_millis(400)).is_err(),
+            "unregistered hotkey must not fire"
+        );
+
+        // --- watch_any_input ---
+        let (wtx, wrx) = mpsc::channel::<()>();
+        let watch = host.watch_any_input(Box::new(move || {
+            let _ = wtx.send(());
+        }));
+        assert!(watch.is_some(), "watch must install under Xvfb");
+        host.send_key(0x42, KeyboardEventType::KeyPress); // B
+        wrx.recv_timeout(Duration::from_secs(5))
+            .expect("watch callback must fire");
+        drop(watch);
+    }
+
+    #[test]
     fn headless_degradation_is_safe_without_display() {
         // In CI / this VM there is no DISPLAY: every X11 op must be a
         // safe no-op / empty result, never a panic or hang. (If a
@@ -1564,6 +2671,18 @@ mod tests {
             host.send_key(0x41, KeyboardEventType::KeyPress);
             host.send_mouse_button(MouseEventCodes::Click, 0);
             host.set_cursor_pos(10, 10);
+            // Capture/hotkey/watch must fail honestly, never pretend.
+            assert!(!host.try_register_hotkey(
+                0x78,
+                crate::primitives::HotkeyModifiers(1 | 2),
+                Box::new(|| {})
+            ));
+            host.unregister_hotkey(0x78, crate::primitives::HotkeyModifiers(1 | 2));
+            host.unregister_hotkeys();
+            assert!(host.watch_any_input(Box::new(|| {})).is_none());
+            let mut recorder = LinuxInputRecorder::new();
+            assert!(!recorder.start());
+            recorder.stop();
         }
         // Delegated real ops work regardless of display.
         assert!(!host.process_exists("zzz_no_such_process_zzz", false));
@@ -1611,7 +2730,7 @@ mod tests {
             .unwrap_or(0x00ff_0000);
         let win = conn.generate_id().unwrap();
         conn.create_window(
-            x11rb::COPY_DEPTH_FROM_PARENT,
+            0,
             win,
             screen.root,
             50,

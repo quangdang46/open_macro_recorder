@@ -59,6 +59,8 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use openrecorder_engine::backends::RecordedInput;
 use openrecorder_engine::collection::FileMacroParser;
 use openrecorder_engine::mcr;
+#[cfg(target_os = "linux")]
+use openrecorder_engine::LinuxRecordedEvent;
 #[cfg(windows)]
 use openrecorder_engine::WINDOWS_WHEEL_DELTA;
 use openrecorder_engine::{
@@ -1053,11 +1055,51 @@ impl Inner {
         }
     }
 
+    /// Linux tap drain entry point — maps one [`LinuxRecordedEvent`]
+    /// (XInput2 raw capture) onto the `Recorder::on_*` calls, with
+    /// Windows semantics: base-VK key events, coords on mouse/wheel
+    /// records, wheel delta already in WHEEL_DELTA units. Runs on
+    /// the capture thread.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn feed_linux_event(&self, ev: LinuxRecordedEvent) {
+        match ev {
+            LinuxRecordedEvent::Key { vk, down } => self.record_key_event(
+                vk,
+                if down {
+                    KeyboardEventType::KeyDown
+                } else {
+                    KeyboardEventType::KeyUp
+                },
+            ),
+            LinuxRecordedEvent::MouseMove { x, y } => self.record_mouse_move(x, y),
+            LinuxRecordedEvent::MouseButton { code, x, y } => self.record_mouse_button(x, y, code),
+            LinuxRecordedEvent::Scroll {
+                delta,
+                horizontal,
+                x,
+                y,
+            } => self.record_mouse_wheel(
+                x,
+                y,
+                WheelScroll {
+                    code: if horizontal {
+                        MouseEventCodes::HorizontalWheel
+                    } else {
+                        MouseEventCodes::Wheel
+                    },
+                    raw_delta: delta,
+                    units_per_notch: 120,
+                    use_current_position: false,
+                },
+            ),
+        }
+    }
+
     /// Platform tap reports ready (Windows LL hooks installed / macOS
     /// `CGEventTap` live) — re-arm the delay clock like
     /// `RecordForm_Load`'s post-`InstallHooks` `_timeHolder` stamp so
     /// hook/tap-install latency isn't absorbed into the first DELAY.
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub(crate) fn note_input_source_ready(&self) {
         let host = self.host.clone();
         let _ = self.with_recorder(|rec| rec.input_source_ready(&*host));

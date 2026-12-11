@@ -41,8 +41,16 @@ pub(crate) struct InputTapHandle {
     hook: Option<openrecorder_engine::backends::InputHook>,
 }
 
+/// Running platform input tap — Linux keeps the
+/// `LinuxInputRecorder` itself; dropping it stops the XInput2
+/// capture thread.
+#[cfg(target_os = "linux")]
+pub(crate) struct InputTapHandle {
+    recorder: Option<openrecorder_engine::LinuxInputRecorder>,
+}
+
 /// Placeholder on platforms without an input backend.
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) struct InputTapHandle;
 
 impl InputTapHandle {
@@ -64,7 +72,13 @@ impl InputTapHandle {
             // event as the command-list tail.
             self.hook = None;
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(mut recorder) = self.recorder.take() {
+                recorder.stop();
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {}
     }
 
@@ -190,12 +204,41 @@ pub(crate) fn start_input_tap(
     Ok(InputTapHandle { hook: Some(hook) })
 }
 
-/// No platform input backend on this OS (Linux/BSD/…) — recording must
+/// Linux: `LinuxInputRecorder` runs XInput2 raw capture on its own
+/// thread and calls the handler per global input event — feed them
+/// straight into `Inner`, like the macOS tap.
+#[cfg(target_os = "linux")]
+pub(crate) fn start_input_tap(inner: Weak<Inner>) -> Result<InputTapHandle, String> {
+    use openrecorder_engine::LinuxInputRecorder;
+
+    let ready_inner = inner.clone();
+    let mut recorder = LinuxInputRecorder::new();
+    recorder.set_event_handler(move |ev| {
+        if let Some(inner) = inner.upgrade() {
+            inner.feed_linux_event(ev);
+        }
+    });
+    if !recorder.start() {
+        return Err(
+            "XInput2 input capture could not start — an X11 DISPLAY is required \
+             (native Wayland sessions are not reachable)."
+                .to_string(),
+        );
+    }
+    if let Some(inner) = ready_inner.upgrade() {
+        inner.note_input_source_ready();
+    }
+    Ok(InputTapHandle {
+        recorder: Some(recorder),
+    })
+}
+
+/// No platform input backend on this OS (BSD/…) — recording must
 /// NOT silently succeed: `begin_recording` treats `Err` like the C#
 /// `SystemHook.InstallHooks` `SetWindowsHookEx` failure (roll back the
 /// session and surface the reason) instead of showing the record strip
 /// over a recorder that can never capture an event (audit W4-M5).
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub(crate) fn start_input_tap(_inner: Weak<Inner>) -> Result<InputTapHandle, String> {
     Err("input recording is not supported on this platform".to_string())
 }

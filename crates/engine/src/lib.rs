@@ -22,9 +22,9 @@ pub mod settings_store;
 pub mod single_instance;
 mod unicode_blocks;
 
-#[cfg(target_os = "linux")]
-pub use backends::LinuxHost;
 pub use backends::{create_host, create_playback_host, HeadlessHost, MockHost, RecordedCall};
+#[cfg(target_os = "linux")]
+pub use backends::{LinuxHost, LinuxInputRecorder, LinuxRecordedEvent};
 #[cfg(target_os = "macos")]
 pub use backends::{
     MacInputRecorder, MacOsPlaybackHost, MacosHost, RecordedInputEvent, RecordedMouseButton,

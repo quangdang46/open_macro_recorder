@@ -4,8 +4,9 @@
 //! - [`HeadlessHost`]: `--play` / scheduled-run backend (C# `HeadlessHost.cs`).
 //! - [`MacosHost`]: real macOS backend (input inject, hotkeys, capture,
 //!   windows, clipboard — port of `MacOSBackend.cs`).
-//! - `LinuxHost` (Linux only): X11 input/clipboard/screen geometry
-//!   over `HeadlessHost`'s process/launcher ops (ENG-10).
+//! - `LinuxHost` (Linux only): X11 input/clipboard/screen geometry,
+//!   XInput2 recording + XGrabKey hotkeys, over `HeadlessHost`'s
+//!   process/launcher ops (ENG-10).
 //! - [`create_host`]: factory for the real per-OS backend.
 
 mod headless;
@@ -35,7 +36,7 @@ mod windows_pure;
 
 pub use headless::HeadlessHost;
 #[cfg(target_os = "linux")]
-pub use linux::LinuxHost;
+pub use linux::{LinuxHost, LinuxInputRecorder, LinuxRecordedEvent};
 #[cfg(target_os = "macos")]
 pub use macos::{
     MacInputRecorder, MacOsPlaybackHost, MacosHost, RecordedInputEvent, RecordedMouseButton,
