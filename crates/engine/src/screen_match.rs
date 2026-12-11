@@ -1350,18 +1350,20 @@ fn composite_metafile_draws(
     })
 }
 
-/// Pen as tracked for metafile vector drawing. Solid, null, and
-/// dashed cosmetic pens are reproduced (`dash` is the on/off run
-/// lengths in device pixels, empty for a solid pen); user-style
-/// and wide geometric dashed pens stay `Unsupported` and fail
-/// the decode if actually drawn with, rather than rendering a
-/// wrong bitmap.
-#[derive(Clone, Copy, PartialEq)]
+/// Pen as tracked for metafile vector drawing. Solid, null,
+/// dashed cosmetic, PS_USERSTYLE, and wide geometric dashed
+/// pens are reproduced (`dash` is the on/off run lengths,
+/// empty for a solid pen: device pixels for a cosmetic pen,
+/// logical units for a geometric pen, converted with the
+/// mapping when drawn). Anything else stays `Unsupported` and
+/// fails the decode if actually drawn with, rather than
+/// rendering a wrong bitmap.
+#[derive(Clone, PartialEq)]
 enum MetafilePen {
     Solid {
         color: [u8; 3],
         width: i64,
-        dash: &'static [i64],
+        dash: Arc<[i64]>,
         widen: MetafilePenWiden,
     },
     Null,
@@ -1732,19 +1734,24 @@ fn parse_palette_entries(bytes: &[u8], count: usize) -> Option<MetafilePalette> 
     )
 }
 
-/// Build a tracked pen from a LOGPEN style/width/colour.
-/// `geometric` is the ExtCreatePen PS_GEOMETRIC type; plain
-/// CreatePen pens are cosmetic. Dashed styles are cosmetic-only
-/// in GDI: a CreatePen pen wider than 1 ends up solid, while a
-/// wide geometric dashed pen (dash runs in logical units, brush
-/// fill) is not reproduced. The exact dash run lengths are the
-/// same class of residual as the ellipse edge rule (AC27).
+/// Build a tracked pen from a LOGPEN/EXTLOGPEN style, width,
+/// and colour. `geometric` is the ExtCreatePen PS_GEOMETRIC
+/// type; plain CreatePen pens are cosmetic. `user_style` is
+/// the PS_USERSTYLE dash/gap array (ExtCreatePen only, at most
+/// 16 entries; an odd count reverses dash/gap on each repeat,
+/// normalised here by duplicating the array). Dashed styles
+/// are cosmetic-only in CreatePen (width > 1 ends up solid),
+/// but a geometric pen keeps its dash at any width, and a
+/// cosmetic ExtCreatePen pen must be width 1. The exact
+/// predefined dash run lengths are the same class of residual
+/// as the ellipse edge rule (AC27).
 fn metafile_pen(
     style: u32,
     width: i64,
     colorref: u32,
     geometric: bool,
     device_width: bool,
+    user_style: &[u32],
     palette: Option<&MetafilePalette>,
 ) -> MetafilePen {
     // Low nibble is the line style. End-cap/join bits only
@@ -1768,13 +1775,31 @@ fn metafile_pen(
             ..MetafilePenWiden::COSMETIC
         }
     };
-    let dash: &'static [i64] = match style & 0xF {
-        1 => &[9, 3],             // PS_DASH
-        2 => &[3, 3],             // PS_DOT
-        3 => &[9, 3, 3, 3],       // PS_DASHDOT
-        4 => &[9, 3, 3, 3, 3, 3], // PS_DASHDOTDOT
-        8 => &[1, 1],             // PS_ALTERNATE
-        _ => &[],
+    // The style array exists only for PS_USERSTYLE, and
+    // ExtCreatePen limits it to 16 entries.
+    if (style & 0xF == 7) != !user_style.is_empty() || user_style.len() > 16 {
+        return MetafilePen::Unsupported;
+    }
+    let dash: Arc<[i64]> = match style & 0xF {
+        1 => Arc::from(&[9, 3][..]),             // PS_DASH
+        2 => Arc::from(&[3, 3][..]),             // PS_DOT
+        3 => Arc::from(&[9, 3, 3, 3][..]),       // PS_DASHDOT
+        4 => Arc::from(&[9, 3, 3, 3, 3, 3][..]), // PS_DASHDOTDOT
+        7 => {
+            // PS_USERSTYLE: dash/gap lengths as recorded
+            // (logical units geometric, device units cosmetic).
+            let mut runs: Vec<i64> = user_style.iter().map(|&n| n as i64).collect();
+            if runs.len() % 2 == 1 {
+                let repeat = runs.clone();
+                runs.extend_from_slice(&repeat);
+            }
+            if runs.iter().sum::<i64>() <= 0 {
+                return MetafilePen::Unsupported;
+            }
+            Arc::from(runs)
+        }
+        8 => Arc::from(&[1, 1][..]), // PS_ALTERNATE
+        _ => Arc::default(),
     };
     match style & 0xF {
         // PS_SOLID, PS_INSIDEFRAME (solid; the frame placement
@@ -1783,23 +1808,29 @@ fn metafile_pen(
             Some(color) => MetafilePen::Solid {
                 color,
                 width: width.max(1),
-                dash: &[],
+                dash: Arc::default(),
                 widen,
             },
             None => MetafilePen::Unsupported,
         },
-        1..=4 | 8 => match metafile_color(colorref, palette) {
-            Some(color) if width <= 1 => MetafilePen::Solid {
+        // PS_ALTERNATE is cosmetic-only.
+        8 if geometric => MetafilePen::Unsupported,
+        1..=4 | 7 | 8 => match metafile_color(colorref, palette) {
+            // Geometric: dash at any width (logical units).
+            // Cosmetic ExtCreatePen: width must be 1.
+            // CreatePen: width <= 1 keeps the dash.
+            Some(color) if geometric || width <= 1 => MetafilePen::Solid {
                 color,
-                width: 1,
+                width: width.max(1),
                 dash,
                 widen,
             },
-            // CreatePen with width > 1 drops the dash style.
-            Some(color) if !geometric => MetafilePen::Solid {
+            // CreatePen with width > 1 drops the dash style;
+            // a wide cosmetic ExtCreatePen pen is invalid.
+            Some(color) if !device_width => MetafilePen::Solid {
                 color,
                 width,
-                dash: &[],
+                dash: Arc::default(),
                 widen,
             },
             _ => MetafilePen::Unsupported,
@@ -2021,7 +2052,7 @@ impl Default for MetafileDc {
             pen: MetafilePen::Solid {
                 color: [0, 0, 0],
                 width: 1,
-                dash: &[],
+                dash: Arc::default(),
                 widen: MetafilePenWiden::COSMETIC,
             },
             brush: MetafileBrush::Solid {
@@ -2113,7 +2144,7 @@ impl MetafileState {
     /// actually selected.
     fn select(&mut self, index: usize, region_xform: Option<MetafileXform>) -> Option<()> {
         match self.objects.get(index).and_then(|slot| slot.as_ref())? {
-            MetafileObject::Pen(pen) => self.dc.pen = *pen,
+            MetafileObject::Pen(pen) => self.dc.pen = pen.clone(),
             MetafileObject::Brush(brush) => self.dc.brush = brush.clone(),
             MetafileObject::Region(rects) => {
                 let xform = region_xform?;
@@ -2265,7 +2296,7 @@ impl MetafileState {
                 self.dc.pen = MetafilePen::Solid {
                     color: self.dc.dc_pen_color,
                     width: 1,
-                    dash: &[],
+                    dash: Arc::default(),
                     widen: MetafilePenWiden::COSMETIC,
                 }
             }
@@ -2273,7 +2304,7 @@ impl MetafileState {
                 self.dc.pen = MetafilePen::Solid {
                     color: [255, 255, 255],
                     width: 1,
-                    dash: &[],
+                    dash: Arc::default(),
                     widen: MetafilePenWiden::COSMETIC,
                 }
             }
@@ -2281,7 +2312,7 @@ impl MetafileState {
                 self.dc.pen = MetafilePen::Solid {
                     color: [0, 0, 0],
                     width: 1,
-                    dash: &[],
+                    dash: Arc::default(),
                     widen: MetafilePenWiden::COSMETIC,
                 }
             }
@@ -2536,10 +2567,11 @@ impl MetafileState {
     /// EMR_FLATTENPATH.
     fn widen_path(&mut self, xform: Option<MetafileXform>) -> Option<()> {
         let path = self.path.as_ref().filter(|path| !path.open)?;
-        let (width, cap, join) = match self.dc.pen {
+        let (width, cap, join) = match &self.dc.pen {
             MetafilePen::Solid {
                 width, dash, widen, ..
             } => {
+                let (width, widen) = (*width, *widen);
                 // The path is in device coordinates, so the
                 // pen width converts with the current mapping;
                 // a device-width-1 cosmetic pen stays the GDI
@@ -2614,7 +2646,7 @@ impl MetafileState {
         if self.dc.pen == MetafilePen::Unsupported {
             return None;
         }
-        if let MetafilePen::Solid { dash, .. } = self.dc.pen {
+        if let MetafilePen::Solid { dash, .. } = &self.dc.pen {
             if !(1..=16).contains(&self.dc.rop2) {
                 return None;
             }
@@ -2642,20 +2674,49 @@ impl MetafileState {
     }
 
     /// Current pen with its width converted to device units.
+    /// A geometric pen's dash runs are logical units too, so
+    /// they scale with the mapping (rounded, a positive run
+    /// staying at least 1 device pixel); a cosmetic pen's
+    /// runs are already device units.
     fn pen_device(&self, xform: Option<MetafileXform>) -> Option<MetafilePen> {
-        Some(match self.dc.pen {
+        Some(match &self.dc.pen {
             MetafilePen::Solid {
                 color,
                 width,
                 dash,
                 widen,
-            } => MetafilePen::Solid {
-                color,
-                width: pen_device_width(width, widen, xform)?,
-                dash,
-                widen,
-            },
-            other => other,
+            } => {
+                let device_width = pen_device_width(*width, *widen, xform)?;
+                let dash = if widen.geometric && !dash.is_empty() {
+                    // pen_device_width already required an
+                    // isotropic scale for a logical width.
+                    let scale = xform?.sx.abs();
+                    if (scale - 1.0).abs() < 1e-12 {
+                        dash.clone()
+                    } else {
+                        Arc::from(
+                            dash.iter()
+                                .map(|&run| {
+                                    if run <= 0 {
+                                        Some(0)
+                                    } else {
+                                        MetafileXform::coord(run as f64 * scale).map(|n| n.max(1))
+                                    }
+                                })
+                                .collect::<Option<Vec<i64>>>()?,
+                        )
+                    }
+                } else {
+                    dash.clone()
+                };
+                MetafilePen::Solid {
+                    color: *color,
+                    width: device_width,
+                    dash,
+                    widen: *widen,
+                }
+            }
+            other => other.clone(),
         })
     }
 
@@ -2691,7 +2752,7 @@ impl MetafileState {
             }
             return self.shape_snapshot(
                 geom.transformed(xform)?,
-                self.dc.pen,
+                self.dc.pen.clone(),
                 self.brush_org_device(&self.dc.brush, Some(xform))?,
             );
         }
@@ -3358,10 +3419,10 @@ fn apply_rop2(rop2: u32, pen: u8, dest: u8) -> u8 {
 /// Pen paint snapshot for rasterizing one shape: colour/width/
 /// dash plus the bk state filling dash gaps and the ROP2.
 #[derive(Clone, Copy)]
-struct MetafilePenPaint {
+struct MetafilePenPaint<'a> {
     color: [u8; 3],
     width: i64,
-    dash: &'static [i64],
+    dash: &'a [i64],
     bk_color: [u8; 3],
     bk_mode: u32,
     rop2: u32,
@@ -3438,7 +3499,7 @@ impl MetafileCanvas<'_> {
         &mut self,
         a: (i64, i64),
         b: (i64, i64),
-        paint: MetafilePenPaint,
+        paint: MetafilePenPaint<'_>,
         include_end: bool,
         phase: &mut f64,
     ) {
@@ -3451,10 +3512,36 @@ impl MetafileCanvas<'_> {
         let start_phase = *phase;
         *phase += seg_len;
         let stamp_at = |cv: &mut Self, x: i64, y: i64, distance: f64| {
-            if dash_on(paint.dash, distance) {
+            if paint.dash.is_empty() {
                 cv.stamp(x, y, width, color, rop2);
-            } else if paint.bk_mode == 2 {
-                cv.stamp(x, y, width, paint.bk_color, rop2);
+                return;
+            }
+            if seg_len == 0.0 {
+                if dash_on(paint.dash, distance) {
+                    cv.stamp(x, y, width, color, rop2);
+                } else if paint.bk_mode == 2 {
+                    cv.stamp(x, y, width, paint.bk_color, rop2);
+                }
+                return;
+            }
+            // A wide dashed pen's dash ends are cut
+            // perpendicular to the segment, not square-stamp
+            // shaped: each stamp pixel takes the dash state at
+            // its projection onto the segment direction, so a
+            // gap stamp cannot bleed bk colour into the dash
+            // (or vice versa) along the line.
+            let (ux, uy) = (dx / seg_len, dy / seg_len);
+            let lo = -(width / 2);
+            let hi = lo + width;
+            for sy in (y + lo).max(cv.cy)..(y + hi).min(cv.cy + cv.ch) {
+                for sx in (x + lo).max(cv.cx)..(x + hi).min(cv.cx + cv.cw) {
+                    let at = distance + (sx - x) as f64 * ux + (sy - y) as f64 * uy;
+                    if dash_on(paint.dash, at) {
+                        cv.plot(sx, sy, color, rop2);
+                    } else if paint.bk_mode == 2 {
+                        cv.plot(sx, sy, paint.bk_color, rop2);
+                    }
+                }
             }
         };
         let (lo_x, hi_x) = (self.cx as f64 - pad, (self.cx + self.cw) as f64 + pad);
@@ -4018,12 +4105,12 @@ fn rasterize_metafile_shape(
             y,
         )
     };
-    let pen = match shape.pen {
+    let pen = match &shape.pen {
         MetafilePen::Solid {
             color, width, dash, ..
         } => Some(MetafilePenPaint {
-            color,
-            width,
+            color: *color,
+            width: *width,
             dash,
             bk_color: shape.bk_color,
             bk_mode: shape.bk_mode,
@@ -4544,7 +4631,7 @@ impl MetafileMapping {
 /// (CREATEPALETTE/SELECTPALETTE/SETPALETTEENTRIES/
 /// RESIZEPALETTE/ANIMATEPALETTE in both formats; the default
 /// palette's static colours when none is selected), solid/null/
-/// dashed-cosmetic pen and solid/null/hatched/pattern brush
+/// dashed-cosmetic, PS_USERSTYLE, and wide geometric dashed pen and solid/null/hatched/pattern brush
 /// creation (mono patterns paint 0 bits with the text colour
 /// and 1 bits with the bk colour; colour patterns tile their
 /// own pixels from the brush origin)
@@ -4563,8 +4650,7 @@ impl MetafileMapping {
 /// ellipse outlines, hatch phase, and dash run lengths are a
 /// residual. Anything else drawing — text (including text
 /// recorded into a path), escapes, EMF+,
-/// user-style or wide
-/// geometric dashed pens, dashed pens on curved outlines,
+/// dashed pens on curved outlines,
 /// fixed metric map modes,
 /// isotropic extents GDI would adjust, rotated/sheared world
 /// transforms, anisotropic (elliptical) pen widths — fails
@@ -4802,25 +4888,38 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_u32(rec, 24)?,
                         false,
                         false, // CreatePen width is logical
+                        &[],
                         state.dc.palette.as_deref(),
                     )),
                 )?;
             }
             // EMR_EXTCREATEPEN: ihPen, off/cb Bmi, off/cb Bits,
             // then EXTLOGPEN style, width, brush style, colour,
-            // hatch, style-entry count. Only a solid brush style
-            // is reproduced; a wide geometric dashed pen and a
-            // hatched/pattern pen brush stay unsupported.
+            // hatch, style-entry count, style entries. Only a
+            // solid brush style is reproduced; a hatched/pattern
+            // pen brush stays unsupported. PS_USERSTYLE entries
+            // are read from the record (a count running past it
+            // is malformed).
             95 => {
                 let style = rd_u32(rec, 28)?;
                 let brush_style = rd_u32(rec, 36)?;
-                let pen = if brush_style == 0 && rd_u32(rec, 48)? == 0 {
+                let count = rd_u32(rec, 48)? as usize;
+                let mut entries = Vec::new();
+                let mut malformed = false;
+                for i in 0..count.min(17) {
+                    match rd_u32(rec, 52 + i * 4) {
+                        Some(entry) => entries.push(entry),
+                        None => malformed = true,
+                    }
+                }
+                let pen = if brush_style == 0 && !malformed {
                     metafile_pen(
                         style,
                         rd_i32(rec, 32)? as i64,
                         rd_u32(rec, 40)?,
                         style & 0x1_0000 != 0, // PS_GEOMETRIC
                         style & 0x1_0000 == 0, // PS_COSMETIC: device width
+                        &entries,
                         state.dc.palette.as_deref(),
                     )
                 } else {
@@ -5999,6 +6098,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 rd_u32(rec, 12)?,
                 false,
                 false, // CreatePen width is logical
+                &[],
                 state.dc.palette.as_deref(),
             ))),
             // META_CREATEBRUSHINDIRECT: style, colour, hatch.
@@ -8889,7 +8989,8 @@ mod tests {
 
     /// Unsupported vector state still fails cleanly instead of
     /// rendering wrong: a BS_PATTERN indirect brush (no bitmap
-    /// in the record), PS_USERSTYLE pen, an
+    /// in the record), a WMF PS_USERSTYLE pen (no style array
+    /// in that record form), an
     /// out-of-range hatch style, a dashed pen on a curved outline
     /// (dash phase along a ring is not reproduced), and a pattern
     /// ROP whose hatched brush has a TRANSPARENT bk mode. The
@@ -9289,6 +9390,150 @@ mod tests {
         assert_eq!(px(6, 2), red);
         assert_eq!(px(6, 3), green);
         assert_eq!(px(6, 5), green);
+    }
+
+    /// PS_USERSTYLE style arrays (cosmetic entries in device
+    /// units, geometric entries in logical units, an odd count
+    /// reversing dash/gap on each repeat) and wide geometric
+    /// predefined dashed pens, drawn along straight segments
+    /// with the pen width honoured. Malformed style arrays
+    /// (missing, over the ExtCreatePen 16-entry limit, present
+    /// without PS_USERSTYLE, or truncated in the record) fail
+    /// cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_userstyle_and_geometric_dashed_pen() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        // 16x3 canvas (header bounds 0,0,15,2), unlike wrap_emf.
+        let wrap = |records: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&1u32.to_le_bytes());
+            v.extend_from_slice(&88u32.to_le_bytes());
+            for n in [0i32, 0, 15, 2] {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            for n in [0i32, 0, 3175, 423] {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v.extend_from_slice(&0x464D_4520u32.to_le_bytes());
+            v.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            for n in [16i32, 3, 1, 1] {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            assert_eq!(v.len(), 88);
+            v.extend_from_slice(records);
+            v.extend_from_slice(&14u32.to_le_bytes()); // EMR_EOF
+            v.extend_from_slice(&20u32.to_le_bytes());
+            v.extend_from_slice(&[0u8; 12]);
+            let total = v.len() as u32;
+            v[48..52].copy_from_slice(&total.to_le_bytes());
+            v
+        };
+        let red = [255, 0, 0];
+        let green = [0, 255, 0];
+        // EMR_EXTCREATEPEN (handle 1, red solid brush) + select,
+        // bk green OPAQUE, then a horizontal line y=1.
+        let pen_line = |style: u32, width: u32, entries: &[u32], to_x: i32| {
+            let mut recs = emf_rec(25, &0x0000_FF00u32.to_le_bytes()); // SETBKCOLOR
+            let mut p = Vec::new();
+            for n in [1u32, 0, 0, 0, 0, style, width, 0, 0x0000_00FF, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for n in entries {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            recs.extend_from_slice(&emf_rec(95, &p)); // EXTCREATEPEN
+            recs.extend_from_slice(&emf_rec(37, &1u32.to_le_bytes())); // SELECTOBJECT
+            let mut p = Vec::new();
+            for n in [0i32, 1] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            recs.extend_from_slice(&emf_rec(27, &p)); // MOVETOEX
+            let mut p = Vec::new();
+            for n in [to_x, 1] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            recs.extend_from_slice(&emf_rec(54, &p)); // LINETO
+            recs
+        };
+        let row = |img: &Rgb24Image, y: usize| -> Vec<[u8; 3]> {
+            img.rgb24[y * img.width as usize * 3..(y + 1) * img.width as usize * 3]
+                .chunks_exact(3)
+                .map(|px| [px[0], px[1], px[2]])
+                .collect()
+        };
+        // Cosmetic PS_USERSTYLE [2, 1]: 2 on, 1 bk gap, repeat.
+        let decoded = decode_to_rgb24(&wrap(&pen_line(7, 1, &[2, 1], 7))).unwrap();
+        assert_eq!(
+            row(&decoded, 1)[..7],
+            [red, red, green, red, red, green, red]
+        );
+        // Odd count [2]: the repeat reverses, so 2 on, 2 gap.
+        let decoded = decode_to_rgb24(&wrap(&pen_line(7, 1, &[2], 6))).unwrap();
+        assert_eq!(row(&decoded, 1)[..6], [red, red, green, green, red, red]);
+        // Geometric PS_USERSTYLE width 3, entries [4, 2]: the
+        // dash runs along the segment and all three stamp rows
+        // share the pattern.
+        let decoded = decode_to_rgb24(&wrap(&pen_line(0x1_0000 | 7, 3, &[4, 2], 10))).unwrap();
+        for y in 0..3 {
+            assert_eq!(
+                row(&decoded, y)[..10],
+                [red, red, red, red, green, green, red, red, red, red],
+                "row {y}"
+            );
+        }
+        // Wide geometric PS_DASH width 3: predefined runs, width
+        // honoured (previously Unsupported).
+        let decoded = decode_to_rgb24(&wrap(&pen_line(0x1_0000 | 1, 3, &[], 16))).unwrap();
+        assert_eq!(
+            row(&decoded, 1)[..16],
+            [
+                red, red, red, red, red, red, red, red, red, green, green, green, red, red, red,
+                red
+            ]
+        );
+        assert_eq!(row(&decoded, 0)[..16], row(&decoded, 1)[..16]);
+        assert_eq!(row(&decoded, 2)[..16], row(&decoded, 1)[..16]);
+        // Geometric entries are logical units: under a scale-2
+        // world transform width 1 / entries [2, 1] become width
+        // 2 / runs [4, 2] in device pixels.
+        let mut recs = pen_line(0x1_0000 | 7, 1, &[2, 1], 4);
+        let mut p = Vec::new();
+        for n in [2.0f32, 0.0, 0.0, 2.0, 0.0, 0.0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        let at = recs.len() - 32; // before MOVETOEX + LINETO
+        recs.splice(at..at, emf_rec(35, &p)); // SETWORLDTRANSFORM
+        let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+        for y in 1..3 {
+            assert_eq!(
+                row(&decoded, y)[..8],
+                [red, red, red, red, green, green, red, red],
+                "scaled row {y}"
+            );
+        }
+        // Malformed style arrays fail cleanly.
+        assert!(decode_to_rgb24(&wrap(&pen_line(7, 1, &[], 4))).is_none());
+        assert!(decode_to_rgb24(&wrap(&pen_line(7, 1, &[1; 17], 4))).is_none());
+        assert!(decode_to_rgb24(&wrap(&pen_line(0, 1, &[2, 1], 4))).is_none());
+        // Count says 2 entries but the record carries only one.
+        let mut recs = pen_line(7, 1, &[2], 4);
+        let count_at = 12 + 8 + 10 * 4; // SETBKCOLOR rec + EXTCREATEPEN header/fields
+        recs[count_at..count_at + 4].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode_to_rgb24(&wrap(&recs)).is_none());
     }
 
     /// WMF META_PIE / META_CHORD / META_ARC on the ellipse
