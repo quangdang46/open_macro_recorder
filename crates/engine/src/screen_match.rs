@@ -5944,7 +5944,8 @@ impl MetafileMapping {
 /// objects, Clear, FillRects/DrawRects/FillEllipse/
 /// DrawEllipse/DrawLines/FillPolygon/FillPie/DrawPie/
 /// DrawArc, world/page transforms,
-/// rect clipping, Save/Restore; the GDI fallback records of
+/// rect clipping, Save/Restore and graphics containers;
+/// the GDI fallback records of
 /// a dual metafile are suppressed unless an EmfPlusGetDC
 /// record asks for them). Anything else drawing — text with characters
 /// (including text recorded into a path), drawing escapes and embedded
@@ -6121,11 +6122,14 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// splines flattened through their Bezier form) with solid
 /// opaque colours, world/page transforms, rect, path and
 /// region clipping
-/// (every CombineMode), Save/Restore, and the inert
+/// (every CombineMode), Save/Restore, graphics containers
+/// (BeginContainer/BeginContainerNoParams/EndContainer:
+/// a nested world transform and clip inside the outer
+/// ones, sharing the Save stack), and the inert
 /// property records. Anything
 /// else — text, images, gradient/hatch/texture
 /// brushes, dashed or
-/// otherwise optional pen data, alpha below 255, containers,
+/// otherwise optional pen data, alpha below 255,
 /// multi-format sections — fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
 /// and pixel-offset modes are accepted but not reproduced:
@@ -6189,6 +6193,11 @@ impl Default for EmfPlusGraphics {
     }
 }
 
+enum EmfPlusSaved {
+    Save(u16, Vec<EmfPlusGraphics>),
+    Container(u32, Vec<EmfPlusGraphics>),
+}
+
 struct EmfPlusState {
     seen: bool,
     /// GDI records are being played (after EmfPlusGetDC,
@@ -6201,8 +6210,17 @@ struct EmfPlusState {
     /// Continued object being reassembled:
     /// (object id, object type, total size, bytes so far).
     pending: Option<(usize, u32, usize, Vec<u8>)>,
-    graphics: EmfPlusGraphics,
-    saved: Vec<(u16, EmfPlusGraphics)>,
+    /// Graphics state levels, outermost first: the base
+    /// level plus one per open container. Each level has
+    /// its own world transform, page unit/scale and clip;
+    /// the effective transform composes the levels
+    /// outer-after-inner and the effective clip is their
+    /// intersection.
+    levels: Vec<EmfPlusGraphics>,
+    /// Save and container blocks on one stack, as in GDI+:
+    /// each holds the levels snapshot to restore, and
+    /// restoring a block discards every block above it.
+    saved: Vec<EmfPlusSaved>,
     canvas: (i64, i64, i64, i64),
 }
 
@@ -6243,29 +6261,76 @@ impl EmfPlusState {
             dpi: (96.0, 96.0),
             objects: vec![None; 64],
             pending: None,
-            graphics: EmfPlusGraphics::default(),
+            levels: vec![EmfPlusGraphics::default()],
             saved: Vec::new(),
             canvas,
         }
     }
 
-    /// World -> device transform: the world matrix, then
-    /// the page unit/scale.
+    /// The innermost graphics level (the open container,
+    /// or the base level).
+    fn graphics(&self) -> &EmfPlusGraphics {
+        self.levels.last().expect("base level always present")
+    }
+
+    fn graphics_mut(&mut self) -> &mut EmfPlusGraphics {
+        self.levels.last_mut().expect("base level always present")
+    }
+
+    /// Matrix composition in GDI+ order: `inner` applies
+    /// to points first, then `outer`.
+    fn compose(outer: [f64; 6], inner: [f64; 6]) -> [f64; 6] {
+        [
+            outer[0] * inner[0] + outer[2] * inner[1],
+            outer[1] * inner[0] + outer[3] * inner[1],
+            outer[0] * inner[2] + outer[2] * inner[3],
+            outer[1] * inner[2] + outer[3] * inner[3],
+            outer[0] * inner[4] + outer[2] * inner[5] + outer[4],
+            outer[1] * inner[4] + outer[3] * inner[5] + outer[5],
+        ]
+    }
+
+    /// World -> device transform of the innermost level:
+    /// each level's world matrix then its page unit/scale,
+    /// composed so inner levels apply first and outer
+    /// levels (the container's parent) after them.
     fn xform(&self) -> Option<[f64; 6]> {
-        let sx =
-            emf_plus_unit_scale(self.graphics.page_unit, self.dpi.0)? * self.graphics.page_scale;
-        let sy =
-            emf_plus_unit_scale(self.graphics.page_unit, self.dpi.1)? * self.graphics.page_scale;
-        let w = self.graphics.world;
-        let m = [
-            w[0] * sx,
-            w[1] * sy,
-            w[2] * sx,
-            w[3] * sy,
-            w[4] * sx,
-            w[5] * sy,
-        ];
+        let mut m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        for level in &self.levels {
+            let sx = emf_plus_unit_scale(level.page_unit, self.dpi.0)? * level.page_scale;
+            let sy = emf_plus_unit_scale(level.page_unit, self.dpi.1)? * level.page_scale;
+            let w = level.world;
+            m = Self::compose(
+                m,
+                [
+                    w[0] * sx,
+                    w[1] * sy,
+                    w[2] * sx,
+                    w[3] * sy,
+                    w[4] * sx,
+                    w[5] * sy,
+                ],
+            );
+        }
         (m.iter().all(|v| v.is_finite()) && m[0] * m[3] - m[1] * m[2] != 0.0).then_some(m)
+    }
+
+    /// Effective clip: the intersection of every level's
+    /// clip, so a container clip Replace/Reset still
+    /// intersects the outer clip.
+    fn effective_clip(&self) -> Option<MetafileClip> {
+        let mut clip: Option<MetafileClip> = None;
+        for level in &self.levels {
+            if let Some(level_clip) = &level.clip {
+                clip = Some(match clip {
+                    Some(current) => {
+                        MetafileClip::And(Box::new(current), Box::new(level_clip.clone()))
+                    }
+                    None => level_clip.clone(),
+                });
+            }
+        }
+        clip
     }
 
     fn point(m: [f64; 6], x: f64, y: f64) -> Option<(i64, i64)> {
@@ -6304,7 +6369,7 @@ impl EmfPlusState {
             text_color: [0, 0, 0],
             bk_mode: 2,
             brush_org: (0, 0),
-            clip: self.graphics.clip.clone(),
+            clip: self.effective_clip(),
         })
     }
 
@@ -6756,6 +6821,26 @@ impl EmfPlusState {
         Self::bezier_line(&beziers)
     }
 
+    /// Open a graphics container: snapshot the current
+    /// levels on the shared Save/container stack under
+    /// `id`, then push the container's fresh level. A
+    /// duplicate open id, nesting past the cap, or a full
+    /// stack fails cleanly.
+    fn begin_container(&mut self, id: u32, level: EmfPlusGraphics) -> Option<()> {
+        if self.levels.len() >= 64
+            || self.saved.len() >= 1024
+            || self.saved.iter().any(
+                |saved| matches!(saved, EmfPlusSaved::Container(saved_id, _) if *saved_id == id),
+            )
+        {
+            return None;
+        }
+        self.saved
+            .push(EmfPlusSaved::Container(id, self.levels.clone()));
+        self.levels.push(level);
+        Some(())
+    }
+
     /// Combine the current clip (`None` is the unbounded
     /// clip) with `new` under a CombineMode value: Replace
     /// 0, Intersect 1, Union 2, Xor 3, Exclude 4 (current
@@ -6765,7 +6850,7 @@ impl EmfPlusState {
         let and = |a: MetafileClip, b: MetafileClip| MetafileClip::And(Box::new(a), Box::new(b));
         let or = |a: MetafileClip, b: MetafileClip| MetafileClip::Or(Box::new(a), Box::new(b));
         let not = |a: MetafileClip| MetafileClip::Not(Box::new(a));
-        self.graphics.clip = match (mode, self.graphics.clip.take()) {
+        self.graphics_mut().clip = match (mode, self.graphics_mut().clip.take()) {
             (0, _) => Some(new),
             (1, Some(current)) => Some(and(current, new)),
             (1, None) => Some(new),
@@ -6785,7 +6870,7 @@ impl EmfPlusState {
         // Xor clones the current tree; cap repeated combines
         // like the GDI clip algebra.
         if self
-            .graphics
+            .graphics()
             .clip
             .as_ref()
             .is_some_and(|clip| clip.nodes() > MAX_CLIP_NODES)
@@ -7151,6 +7236,10 @@ impl EmfPlusState {
                     }
                 }
                 // EmfPlusFillPolygon: BrushId, Count, PointData.
+                // Flags are S/C/P only; unlike FillClosedCurve
+                // there is no winding flag, the fill is always
+                // alternate, and the reserved bits must be
+                // ignored.
                 0x400C => {
                     let color = self.brush(flags, rd_u32(body, 0)?)?;
                     let count = rd_u32(body, 4)? as usize;
@@ -7158,7 +7247,7 @@ impl EmfPlusState {
                         return None;
                     }
                     let m = self.xform()?;
-                    let poly = Self::points(flags, body.get(8..)?, count, 0xC800)?
+                    let poly = Self::points(flags, body.get(8..)?, count, 0xFFFF)?
                         .into_iter()
                         .map(|(x, y)| Self::point(m, x, y))
                         .collect::<Option<Vec<_>>>()?;
@@ -7404,16 +7493,93 @@ impl EmfPlusState {
                     }
                 }
                 // EmfPlusSave / EmfPlusRestore: the stack id is
-                // the low flag byte.
+                // the low flag byte. Save and container blocks
+                // share the stack, so restoring either discards
+                // every block pushed after it.
                 0x4025 => {
                     let id = flags & 0xFF;
-                    self.saved.retain(|(saved, _)| *saved != id);
-                    self.saved.push((id, self.graphics.clone()));
+                    if self.saved.len() >= 1024 {
+                        return None;
+                    }
+                    self.saved
+                        .retain(|saved| !matches!(saved, EmfPlusSaved::Save(saved_id, _) if *saved_id == id));
+                    self.saved.push(EmfPlusSaved::Save(id, self.levels.clone()));
                 }
                 0x4026 => {
                     let id = flags & 0xFF;
-                    let pos = self.saved.iter().position(|(saved, _)| *saved == id)?;
-                    self.graphics = self.saved[pos].1.clone();
+                    let pos = self.saved.iter().position(
+                        |saved| matches!(saved, EmfPlusSaved::Save(saved_id, _) if *saved_id == id),
+                    )?;
+                    if let EmfPlusSaved::Save(_, levels) = &self.saved[pos] {
+                        self.levels = levels.clone();
+                    }
+                    self.saved.truncate(pos);
+                }
+                // EmfPlusBeginContainer: DestRect, SrcRect,
+                // StackIndex; the PageUnit is the low flag
+                // byte. The new level's world transform maps
+                // SrcRect onto DestRect (drawing in SrcRect
+                // coordinates lands in DestRect), in that page
+                // unit; its clip starts unbounded, still
+                // intersected with the outer clip.
+                0x4027 => {
+                    if flags >> 8 != 0 || body.len() != 36 {
+                        return None;
+                    }
+                    let unit = flags as u32 & 0xFF;
+                    if emf_plus_unit_scale(unit, self.dpi.0).is_none() {
+                        return None;
+                    }
+                    let dest = (
+                        emf_plus_f32(body, 0)?,
+                        emf_plus_f32(body, 4)?,
+                        emf_plus_f32(body, 8)?,
+                        emf_plus_f32(body, 12)?,
+                    );
+                    let src = (
+                        emf_plus_f32(body, 16)?,
+                        emf_plus_f32(body, 20)?,
+                        emf_plus_f32(body, 24)?,
+                        emf_plus_f32(body, 28)?,
+                    );
+                    if src.2 == 0.0 || src.3 == 0.0 || dest.2 == 0.0 || dest.3 == 0.0 {
+                        return None;
+                    }
+                    let (sx, sy) = (dest.2 / src.2, dest.3 / src.3);
+                    let level = EmfPlusGraphics {
+                        world: [sx, 0.0, 0.0, sy, dest.0 - src.0 * sx, dest.1 - src.1 * sy],
+                        page_unit: unit,
+                        page_scale: 1.0,
+                        clip: None,
+                    };
+                    self.begin_container(rd_u32(body, 32)?, level)?;
+                }
+                // EmfPlusBeginContainerNoParams: StackIndex
+                // only; flags must be ignored. The new level
+                // starts at the identity world transform in
+                // pixel units, so the outer transform and page
+                // unit still apply to its coordinates.
+                0x4028 => {
+                    if body.len() != 4 {
+                        return None;
+                    }
+                    self.begin_container(rd_u32(body, 0)?, EmfPlusGraphics::default())?;
+                }
+                // EmfPlusEndContainer: StackIndex of the
+                // container to close; flags must be ignored.
+                // Restores the levels from before it opened
+                // and discards blocks pushed inside it.
+                0x4029 => {
+                    if body.len() != 4 {
+                        return None;
+                    }
+                    let id = rd_u32(body, 0)?;
+                    let pos = self.saved.iter().position(
+                        |saved| matches!(saved, EmfPlusSaved::Container(saved_id, _) if *saved_id == id),
+                    )?;
+                    if let EmfPlusSaved::Container(_, levels) = &self.saved[pos] {
+                        self.levels = levels.clone();
+                    }
                     self.saved.truncate(pos);
                 }
                 // World transform records. The A flag (0x2000)
@@ -7424,9 +7590,9 @@ impl EmfPlusState {
                     for (i, slot) in m.iter_mut().enumerate() {
                         *slot = emf_plus_f32(body, i * 4)?;
                     }
-                    self.graphics.world = m;
+                    self.graphics_mut().world = m;
                 }
-                0x402B => self.graphics.world = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                0x402B => self.graphics_mut().world = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 0x402C..=0x402F => {
                     let m = match kind {
                         0x402C => {
@@ -7468,10 +7634,11 @@ impl EmfPlusState {
                             outer[1] * inner[4] + outer[3] * inner[5] + outer[5],
                         ]
                     };
-                    self.graphics.world = if flags & 0x2000 != 0 {
-                        compose(m, self.graphics.world)
+                    let world = self.graphics().world;
+                    self.graphics_mut().world = if flags & 0x2000 != 0 {
+                        compose(m, world)
                     } else {
-                        compose(self.graphics.world, m)
+                        compose(world, m)
                     };
                 }
                 // EmfPlusSetPageTransform: unit in the low flag
@@ -7485,11 +7652,11 @@ impl EmfPlusState {
                     {
                         return None;
                     }
-                    self.graphics.page_unit = unit;
-                    self.graphics.page_scale = scale;
+                    self.graphics_mut().page_unit = unit;
+                    self.graphics_mut().page_scale = scale;
                 }
                 // EmfPlusResetClip.
-                0x4031 => self.graphics.clip = None,
+                0x4031 => self.graphics_mut().clip = None,
                 // EmfPlusSetClipRect: combine mode in flag bits
                 // 8..11, then an EmfPlusRectF.
                 0x4032 => {
@@ -7573,7 +7740,7 @@ impl EmfPlusState {
                             MetafileClip::Not(a) => offset(a, ox, oy),
                         }
                     }
-                    if let Some(clip) = &mut self.graphics.clip {
+                    if let Some(clip) = &mut self.graphics_mut().clip {
                         offset(clip, ox, oy);
                     }
                 }
@@ -12424,6 +12591,172 @@ mod tests {
             stream.extend_from_slice(&fill_all);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
+    }
+
+    /// EMF+ graphics containers (ENG-4): BeginContainer
+    /// (DestRect/SrcRect/PageUnit), BeginContainerNoParams and
+    /// EndContainer nest a fresh world transform and clip
+    /// inside the outer ones (inner transform applied first,
+    /// clips intersected even after an inner Replace/Reset),
+    /// and EndContainer restores the outer state. Save and
+    /// container blocks share one stack: ending a container
+    /// discards saves made inside it. FillPolygon has no
+    /// winding flag in MS-EMFPLUS (S/C/P only; the rest is
+    /// reserved and must be ignored), so it always fills
+    /// alternate. Unknown/duplicate container ids, a
+    /// zero-size SrcRect, and restoring a discarded save fail
+    /// cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_container() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFFFF_FFFF]));
+        // FillRects, inline ARGB, one compressed rect.
+        let fill = |color: u32, rect: [i16; 4]| {
+            let mut data = dwords(&[color, 1]);
+            for n in rect {
+                data.extend_from_slice(&n.to_le_bytes());
+            }
+            plus(0x400A, 0xC000, &data)
+        };
+        let begin = |unit: u16, dest: [f32; 4], src: [f32; 4], id: u32| {
+            let mut data = floats(&dest);
+            data.extend_from_slice(&floats(&src));
+            data.extend_from_slice(&dwords(&[id]));
+            plus(0x4027, unit, &data)
+        };
+        let begin_no_params = |id: u32| plus(0x4028, 0, &dwords(&[id]));
+        let end = |id: u32| plus(0x4029, 0, &dwords(&[id]));
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green, blue, white) = ([200, 0, 0], [0, 200, 0], [0, 0, 200], [255, 255, 255]);
+        let base = || {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&clear);
+            stream
+        };
+        // BeginContainer maps SrcRect (0,0,1,3) onto DestRect
+        // (1,0,2,3) in pixels: the unit square at the origin
+        // lands on device pixels (1,0) and (2,0). Resetting
+        // the world transform inside drops only the container
+        // mapping, and EndContainer restores the outer state.
+        let mut stream = base();
+        stream.extend_from_slice(&begin(2, [1.0, 0.0, 2.0, 3.0], [0.0, 0.0, 1.0, 3.0], 5));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
+        stream.extend_from_slice(&plus(0x402B, 0, &[])); // ResetWorldTransform
+        stream.extend_from_slice(&fill(0xFF00_C800, [0, 2, 1, 1]));
+        stream.extend_from_slice(&end(5));
+        stream.extend_from_slice(&fill(0xFF00_00C8, [0, 1, 1, 1]));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 0, 0), white);
+        assert_eq!(px(&decoded, 1, 0), red);
+        assert_eq!(px(&decoded, 2, 0), red);
+        assert_eq!(px(&decoded, 3, 0), white);
+        assert_eq!(px(&decoded, 0, 2), green);
+        assert_eq!(px(&decoded, 0, 1), blue);
+        // The container PageUnit converts DestRect/SrcRect:
+        // 3 points wide at 96 dpi is 4 device pixels.
+        let mut stream = base();
+        stream.extend_from_slice(&begin(3, [0.0, 0.0, 3.0, 3.0], [0.0, 0.0, 3.0, 3.0], 5));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 3, 1]));
+        stream.extend_from_slice(&end(5));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 3, 0), red);
+        assert_eq!(px(&decoded, 3, 1), white);
+        // NoParams nesting composes with the outer transform
+        // and clip: outer clip x<3 and translate (1,0), inner
+        // translate (1,0) puts the origin at device x=2. An
+        // inner clip Replace and ResetClip still intersect
+        // the outer clip; EndContainer restores both.
+        let mut stream = base();
+        stream.extend_from_slice(&plus(0x4032, 0, &floats(&[0.0, 0.0, 3.0, 3.0])));
+        stream.extend_from_slice(&plus(0x402A, 0, &floats(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0])));
+        stream.extend_from_slice(&begin_no_params(7));
+        stream.extend_from_slice(&plus(0x402D, 0, &floats(&[1.0, 0.0])));
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
+        stream.extend_from_slice(&plus(0x4032, 0, &floats(&[0.0, 0.0, 1.0, 3.0])));
+        stream.extend_from_slice(&fill(0xFF00_00C8, [0, 1, 2, 1]));
+        stream.extend_from_slice(&plus(0x4031, 0, &[])); // ResetClip
+        stream.extend_from_slice(&fill(0xFF00_C800, [0, 2, 2, 1]));
+        stream.extend_from_slice(&end(7));
+        stream.extend_from_slice(&fill(0xFFC8_C800, [0, 0, 1, 1]));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 2, 0), red);
+        assert_eq!(px(&decoded, 1, 0), [200, 200, 0]);
+        assert_eq!(px(&decoded, 2, 1), blue);
+        assert_eq!(px(&decoded, 3, 1), white);
+        assert_eq!(px(&decoded, 2, 2), green);
+        assert_eq!(px(&decoded, 3, 2), white);
+        // FillPolygon reserved flag bits are ignored and the
+        // fill stays alternate: a square traced twice leaves
+        // the centre unpainted even with bit 0x2000 set.
+        let mut stream = base();
+        stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 4, 3]));
+        let mut polygon = dwords(&[0xFF00_00C8, 8]);
+        polygon.extend_from_slice(&floats(&[
+            0.0, 0.0, 4.0, 0.0, 4.0, 3.0, 0.0, 3.0, 0.0, 0.0, 4.0, 0.0, 4.0, 3.0, 0.0, 3.0,
+        ]));
+        stream.extend_from_slice(&plus(0x400C, 0xA000, &polygon));
+        let decoded = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&decoded, 1, 1), red);
+        // Malformed container use fails cleanly: ending an
+        // unknown or already-ended container, a zero-size
+        // SrcRect, a duplicate nested id, and restoring a
+        // save that EndContainer discarded.
+        let mut discarded_save = base();
+        discarded_save.extend_from_slice(&begin_no_params(9));
+        discarded_save.extend_from_slice(&plus(0x4025, 2, &[])); // Save id 2
+        discarded_save.extend_from_slice(&end(9));
+        discarded_save.extend_from_slice(&plus(0x4026, 2, &[])); // Restore id 2
+        for bad in [
+            end(1),
+            begin(2, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0], 5),
+            begin(7, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0], 5),
+        ] {
+            let mut stream = base();
+            stream.extend_from_slice(&bad);
+            stream.extend_from_slice(&fill(0xFFC8_0000, [0, 0, 1, 1]));
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+        let mut stream = base();
+        stream.extend_from_slice(&begin_no_params(9));
+        stream.extend_from_slice(&begin_no_params(9));
+        assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        assert!(decode_to_rgb24(&wrap_emf(&comment(&discarded_save))).is_none());
     }
 
     /// Vector records outside the reproduced subset (text)
