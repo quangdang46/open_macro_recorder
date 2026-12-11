@@ -1984,6 +1984,7 @@ fn edit_dialog_modal(
             // centre on the launcher window and raise to modal level.
             openrecorder_ui::dialog_shell::center_dialog(form);
             strips::install_fixed_dialog_chrome(form);
+            openrecorder_ui::dialog_shell::apply_linux_x11_modality(form);
             // WinForms focuses the first tabbable control on open —
             // `tbPath` (TabIndex 1; label1 is non-focusable).
             form.invoke_focus_path();
@@ -2108,6 +2109,7 @@ fn settings_dialog_modal(state: &Rc<RefCell<LauncherState>>) {
             // C# SettingsForm does NOT set ShowInTaskbar=false (unlike
             // EditHotkeyForm) — keep it on the taskbar.
             strips::install_fixed_taskbar_dialog_chrome(&form);
+            openrecorder_ui::dialog_shell::apply_linux_x11_modality(&form);
             // WinForms focuses the first tabbable control — `cbAutoStart`.
             form.invoke_focus_primary();
         }

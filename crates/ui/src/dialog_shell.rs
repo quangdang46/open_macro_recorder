@@ -337,12 +337,12 @@ fn modal_dialog_close(ctx: &ShellCtx) {
 // `NSWindow.ignoresMouseEvents` was rejected: clicks pass THROUGH the
 // owner to whatever is behind it, and keyboard activation
 // (Cmd-` cycling) is unaffected. WelcomeForm keeps its sheet (its
-// form handle is available on every close path). Linux has no
-// portable equivalent in this stack: Wayland exposes no
-// client-driven modal/owner-disable at all, and X11
-// `_NET_WM_STATE_MODAL` + `WM_TRANSIENT_FOR` would need an X
-// connection the ui crate does not carry (winit sets no transient
-// parent for Slint windows).
+// form handle is available on every close path). Linux/X11 now gets
+// the real pairing instead — `WM_TRANSIENT_FOR` +
+// `_NET_WM_STATE_MODAL` applied per dialog window by
+// `apply_linux_x11_modality` (the X connection lives in the engine
+// crate, which already carries x11rb); Wayland-native still exposes
+// no client-driven modal/owner-disable at all.
 
 thread_local! {
     /// Depth of dialogs currently holding the owner disabled.
@@ -432,6 +432,93 @@ fn set_owner_window_enabled(ctx: &ShellCtx, enabled: bool) {
     #[cfg(not(windows))]
     {
         let _ = (ctx, enabled);
+    }
+}
+
+/// Linux/X11 owner-modal (UI-1): make the just-shown dialog a modal
+/// transient of the registered parent window (`WM_TRANSIENT_FOR` +
+/// `_NET_WM_STATE_MODAL`, via the engine's X11 helper) so the WM
+/// keeps it above the owner and refuses owner activation while it
+/// is up — the X11 pairing Gtk/Qt use for `ShowDialog(owner)`.
+/// Called from every `show_centered*`/`show_placed` opener, so edit
+/// dialogs, misc dialogs and the launcher dialogs are all covered.
+/// Skipped when the parent is hidden (startup Trial gate, playback
+/// prompts): a transient of an unmapped owner can be kept unmapped
+/// by the WM, and a hidden owner needs no disabling. Native handles
+/// may not be realised in the same tick as `show()`, so retry like
+/// [`center_dialog_retry`]. No-op off Linux (Windows uses
+/// `EnableWindow`, macOS the Welcome sheet; Wayland-native exposes
+/// no client modal primitive, XWayland windows still get this).
+pub fn apply_linux_x11_modality<T: ComponentHandle + 'static>(form: &T) {
+    #[cfg(target_os = "linux")]
+    schedule_linux_x11_modality(form.as_weak(), 0);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = form;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn schedule_linux_x11_modality<T: ComponentHandle + 'static>(weak: slint::Weak<T>, attempt: u8) {
+    const MAX_ATTEMPTS: u8 = 60;
+    const RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+    let Some(form) = weak.upgrade() else {
+        return;
+    };
+    if try_apply_linux_x11_modality(&form) || attempt + 1 >= MAX_ATTEMPTS {
+        return;
+    }
+    slint::Timer::single_shot(RETRY, move || {
+        crate::dialog_shell::guard_dialog_action(|| {
+            schedule_linux_x11_modality(weak, attempt + 1);
+        })
+    });
+}
+
+/// One modality attempt; `true` = applied or nothing to do,
+/// `false` = native handles not realised yet — keep retrying.
+#[cfg(target_os = "linux")]
+fn try_apply_linux_x11_modality<T: ComponentHandle>(form: &T) -> bool {
+    // Parent must be visible (see `apply_linux_x11_modality`); a
+    // hidden/absent parent is a permanent skip, not a retry.
+    let parent = PARENT_WINDOW.with(|p| {
+        let guard = p.borrow();
+        match guard.as_ref() {
+            Some(DialogParent::Main(w)) => w.upgrade().map(|c| {
+                let win = c.window();
+                (win.is_visible(), component_x11_window_id(&c))
+            }),
+            Some(DialogParent::Launcher(w)) => w.upgrade().map(|c| {
+                let win = c.window();
+                (win.is_visible(), component_x11_window_id(&c))
+            }),
+            None => None,
+        }
+    });
+    let Some((true, owner)) = parent else {
+        return true;
+    };
+    let (Some(dialog), Some(owner)) = (component_x11_window_id(form), owner) else {
+        return false;
+    };
+    if dialog == owner {
+        return true;
+    }
+    openrecorder_engine::backends::linux_x11_set_modal_dialog(dialog, owner);
+    true
+}
+
+/// X11 window id of a realised component (`Xcb` or `Xlib` raw
+/// handle); `None` before realisation or on Wayland-native.
+#[cfg(target_os = "linux")]
+fn component_x11_window_id<T: ComponentHandle>(form: &T) -> Option<u32> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = form.window().window_handle();
+    let rwh = handle.window_handle().ok()?;
+    match rwh.as_raw() {
+        RawWindowHandle::Xcb(xcb) => Some(xcb.window.get()),
+        RawWindowHandle::Xlib(xlib) => u32::try_from(xlib.window).ok(),
+        _ => None,
     }
 }
 
@@ -860,6 +947,7 @@ pub(crate) fn show_centered<T: ComponentHandle + 'static>(
     form.show()?;
     center_dialog(form);
     crate::strips::install_fixed_dialog_chrome(form);
+    apply_linux_x11_modality(form);
     Ok(())
 }
 
@@ -874,6 +962,7 @@ pub(crate) fn show_centered_resizable<T: ComponentHandle + 'static>(
     form.show()?;
     center_dialog(form);
     crate::strips::install_csharp_editor_dialog_chrome(form);
+    apply_linux_x11_modality(form);
     Ok(())
 }
 
@@ -912,6 +1001,7 @@ pub(crate) fn show_placed<T: ComponentHandle + 'static>(
             crate::strips::install_fixed_toolwindow_dialog_chrome(form)
         }
     }
+    apply_linux_x11_modality(form);
     Ok(())
 }
 
@@ -2358,6 +2448,7 @@ fn open_hotkey_bind_dialog(ctx: &ShellCtx) {
     }
     center_dialog(&form);
     crate::strips::install_dialog_chrome(&form);
+    apply_linux_x11_modality(&form);
     // C# `HotkeyBindDialog.Show(owner)` is `ShowDialog` — the owner is
     // disabled while it's up. `modal_dialog_open` runs LAST.
     modal_dialog_open(ctx);
@@ -3173,8 +3264,8 @@ pub fn maybe_show_welcome(ctx: &ShellCtx) {
 /// dialog is up — Slint has no modal windows, so the owner is disabled
 /// at the OS level instead: an `NSWindow` sheet on macOS (AppKit blocks
 /// all input to the parent and dims it — the same owner-modal
-/// semantics) and `EnableWindow(FALSE)` on Windows. Other platforms
-/// keep the documented modeless gap (strips.rs F4).
+/// semantics), `EnableWindow(FALSE)` on Windows, and an X11 modal
+/// transient on Linux. Wayland-native keeps the modeless gap.
 fn install_welcome_modality(ctx: &ShellCtx, form: &WelcomeForm) {
     schedule_welcome_modality(ctx.clone(), form.as_weak(), 0);
 }
@@ -3247,9 +3338,15 @@ fn try_apply_welcome_modality(ctx: &ShellCtx, _form: &WelcomeForm) -> bool {
     main_window_hwnd(ctx).is_some()
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+fn try_apply_welcome_modality(_ctx: &ShellCtx, form: &WelcomeForm) -> bool {
+    // X11 modal transient of the main window (UI-1); retries while
+    // the native handles realise, skips if the owner is hidden.
+    try_apply_linux_x11_modality(form)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn try_apply_welcome_modality(_ctx: &ShellCtx, _form: &WelcomeForm) -> bool {
-    // No portable owner-disable on Linux/X11 — documented gap.
     true
 }
 

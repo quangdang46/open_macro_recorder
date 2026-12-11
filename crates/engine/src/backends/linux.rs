@@ -897,6 +897,120 @@ fn warn_once(msg: &str) {
     ONCE.call_once(|| eprintln!("{msg}"));
 }
 
+/// `_NET_WM_STATE` list with `modal` appended iff absent — the
+/// property merge [`linux_x11_set_modal_dialog`] applies so a state
+/// the WM already recorded (maximized, above, …) is never clobbered.
+fn merge_modal_state(existing: &[u32], modal: u32) -> Vec<u32> {
+    let mut states = existing.to_vec();
+    if !states.contains(&modal) {
+        states.push(modal);
+    }
+    states
+}
+
+/// Make `dialog` a modal transient of `owner` on X11 — the Linux
+/// equivalent of WinForms `ShowDialog(owner)` disabling the owner
+/// (UI-1): `WM_TRANSIENT_FOR` (ICCCM) ties the dialog to its owner
+/// and `_NET_WM_STATE_MODAL` (EWMH) tells the WM to keep it above
+/// the owner and refuse owner activation while it is up, the same
+/// pairing Gtk/Qt set for modal dialogs. Both the property (read by
+/// the WM at map time) and the `_NET_WM_STATE` client message
+/// (honoured for an already-mapped window) are sent, since the
+/// Slint dialog is shown before its native handle can be resolved.
+/// Returns `false` — leaving the dialog modeless, the previous
+/// behaviour — when there is no usable X11 display (Wayland-native
+/// has no client-driven modal primitive; XWayland windows do get
+/// this) or the ids are degenerate. Best-effort by design: a WM
+/// that ignores modal state degrades to the old modeless dialog,
+/// never to a broken one. No undo is needed: the properties die
+/// with the dialog window, and re-showing re-applies them.
+pub fn linux_x11_set_modal_dialog(dialog: u32, owner: u32) -> bool {
+    use x11rb::protocol::xproto::PropMode;
+    if dialog == 0 || owner == 0 || dialog == owner {
+        return false;
+    }
+    if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+        return false;
+    }
+    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+        return false;
+    };
+    let root = conn.setup().roots[screen_num].root;
+    let atom = |name: &str| -> Option<u32> {
+        conn.intern_atom(false, name.as_bytes())
+            .ok()?
+            .reply()
+            .ok()
+            .map(|r| r.atom)
+    };
+    let (Some(net_wm_state), Some(net_wm_state_modal)) =
+        (atom("_NET_WM_STATE"), atom("_NET_WM_STATE_MODAL"))
+    else {
+        return false;
+    };
+    // ICCCM transient-for: owner id as a single WINDOW value.
+    let transient_ok = conn
+        .change_property(
+            PropMode::REPLACE,
+            dialog,
+            AtomEnum::WM_TRANSIENT_FOR,
+            AtomEnum::WINDOW,
+            32,
+            1,
+            &owner.to_ne_bytes(),
+        )
+        .is_ok();
+    // EWMH modal state, merged into whatever the WM already set.
+    let existing: Vec<u32> = conn
+        .get_property(false, dialog, net_wm_state, AtomEnum::ATOM, 0, 64)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .filter(|r| r.format == 32)
+        .map(|r| {
+            r.value
+                .chunks_exact(4)
+                .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        })
+        .unwrap_or_default();
+    let states = merge_modal_state(&existing, net_wm_state_modal);
+    let bytes: Vec<u8> = states.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let state_ok = conn
+        .change_property(
+            PropMode::REPLACE,
+            dialog,
+            net_wm_state,
+            AtomEnum::ATOM,
+            32,
+            states.len() as u32,
+            &bytes,
+        )
+        .is_ok();
+    // Already-mapped windows: ask the WM to add the state now.
+    let event = ClientMessageEvent {
+        response_type: 33, // ClientMessage
+        format: 32,
+        sequence: 0,
+        window: dialog,
+        type_: net_wm_state,
+        data: net_wm_state_data(1, net_wm_state_modal, 0).into(),
+    };
+    let _ = conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        event,
+    );
+    // Round-trip so the properties are on the server before the
+    // caller proceeds (and so a dead display reports failure).
+    let synced = conn
+        .get_input_focus()
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .is_some();
+    transient_ok && state_ok && synced
+}
+
 fn connect_enigo() -> Option<Enigo> {
     if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
         warn_once(
@@ -2491,6 +2605,131 @@ impl PlatformHost for LinuxHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_modal_state_appends_once_and_keeps_existing() {
+        assert_eq!(merge_modal_state(&[], 7), vec![7]);
+        assert_eq!(merge_modal_state(&[3, 5], 7), vec![3, 5, 7]);
+        assert_eq!(merge_modal_state(&[7, 3], 7), vec![7, 3]);
+    }
+
+    #[test]
+    fn modal_dialog_degenerate_ids_are_refused() {
+        assert!(!linux_x11_set_modal_dialog(0, 5));
+        assert!(!linux_x11_set_modal_dialog(5, 0));
+        assert!(!linux_x11_set_modal_dialog(5, 5));
+    }
+
+    /// Real X11 modal round-trip: transient-for + modal state land
+    /// on the dialog window, a pre-existing state survives, and the
+    /// `_NET_WM_STATE` add client message reaches a simulated WM
+    /// (SubstructureRedirect on root). `xvfb-run -a cargo test -p
+    /// openrecorder-engine --lib -- --ignored linux_x11_modal`
+    #[test]
+    #[ignore = "needs an X11 DISPLAY (xvfb-run)"]
+    fn linux_x11_modal_dialog_round_trip() {
+        use x11rb::protocol::xproto::{
+            ChangeWindowAttributesAux, CreateWindowAux, PropMode, WindowClass,
+        };
+        use x11rb::protocol::Event;
+        assert!(std::env::var_os("DISPLAY").is_some(), "DISPLAY required");
+        let (conn, screen_num) = x11rb::connect(None).unwrap();
+        let root = conn.setup().roots[screen_num].root;
+        let atom = |name: &str| {
+            conn.intern_atom(false, name.as_bytes())
+                .unwrap()
+                .reply()
+                .unwrap()
+                .atom
+        };
+        let make_window = |x: i16| {
+            let win = conn.generate_id().unwrap();
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                win,
+                root,
+                x,
+                10,
+                100,
+                50,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+            conn.map_window(win).unwrap();
+            win
+        };
+        // Simulate the WM so the client message is observable.
+        conn.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY),
+        )
+        .unwrap();
+        let owner = make_window(10);
+        let dialog = make_window(200);
+        // Pre-existing WM state must survive the merge.
+        let above = atom("_NET_WM_STATE_ABOVE");
+        conn.change_property(
+            PropMode::REPLACE,
+            dialog,
+            atom("_NET_WM_STATE"),
+            AtomEnum::ATOM,
+            32,
+            1,
+            &above.to_ne_bytes(),
+        )
+        .unwrap();
+        conn.get_input_focus().unwrap().reply().unwrap();
+
+        assert!(linux_x11_set_modal_dialog(dialog, owner));
+
+        let prop32 = |window: u32, property: u32| -> Vec<u32> {
+            let reply = conn
+                .get_property(false, window, property, AtomEnum::ANY, 0, 64)
+                .unwrap()
+                .reply()
+                .unwrap();
+            assert_eq!(reply.format, 32);
+            reply
+                .value
+                .chunks_exact(4)
+                .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        };
+        assert_eq!(
+            prop32(dialog, u32::from(AtomEnum::WM_TRANSIENT_FOR)),
+            vec![owner]
+        );
+        let states = prop32(dialog, atom("_NET_WM_STATE"));
+        assert!(states.contains(&above), "existing state kept: {states:?}");
+        assert!(
+            states.contains(&atom("_NET_WM_STATE_MODAL")),
+            "modal state set: {states:?}"
+        );
+        // The add-state client message reached the simulated WM.
+        let mut saw_message = false;
+        for _ in 0..200 {
+            match conn.poll_for_event().unwrap() {
+                Some(Event::ClientMessage(e))
+                    if e.window == dialog && e.type_ == atom("_NET_WM_STATE") =>
+                {
+                    let data = e.data.as_data32();
+                    assert_eq!(data[0], 1, "action=add");
+                    assert_eq!(data[1], atom("_NET_WM_STATE_MODAL"));
+                    saw_message = true;
+                    break;
+                }
+                Some(_) => continue,
+                None => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        assert!(saw_message, "_NET_WM_STATE client message received");
+        conn.destroy_window(dialog).unwrap();
+        conn.destroy_window(owner).unwrap();
+    }
 
     #[test]
     fn vk_mapping_letters_digits() {

@@ -36,7 +36,7 @@ mod windows_pure;
 
 pub use headless::HeadlessHost;
 #[cfg(target_os = "linux")]
-pub use linux::{LinuxHost, LinuxInputRecorder, LinuxRecordedEvent};
+pub use linux::{linux_x11_set_modal_dialog, LinuxHost, LinuxInputRecorder, LinuxRecordedEvent};
 #[cfg(target_os = "macos")]
 pub use macos::{
     MacInputRecorder, MacOsPlaybackHost, MacosHost, RecordedInputEvent, RecordedMouseButton,
