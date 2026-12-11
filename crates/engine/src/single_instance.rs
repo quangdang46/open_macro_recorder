@@ -590,7 +590,21 @@ fn legacy_instance_addr(kind: InstanceKind) -> SocketAddr {
 /// at `addr`. Returns `Ok(())` once the bytes are written; the caller
 /// should then exit 0 regardless of later playback outcome — same as the
 /// C# `return 0` after `PostMessage`.
+///
+/// Requests larger than [`MAX_REQUEST_BYTES`] are rejected HERE, before
+/// connecting: the server drops them on size alone, so sending them
+/// would be accepted-then-silently-dropped with a misleading `Ok(())`
+/// (AC24 residual, fixed 2026-12-11 — a >64 KiB path cannot be a real
+/// `.mcr` argument anyway). The caller sees `InvalidData` and can
+/// report it instead of exiting as if the forward succeeded.
 pub fn send_request(addr: SocketAddr, request: &ShowMeRequest) -> io::Result<()> {
+    let encoded = request.encode();
+    if encoded.len() as u64 > MAX_REQUEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request exceeds 64 KiB",
+        ));
+    }
     let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -635,7 +649,7 @@ pub fn send_request(addr: SocketAddr, request: &ShowMeRequest) -> io::Result<()>
             "instance endpoint did not greet",
         ));
     }
-    stream.write_all(&request.encode())?;
+    stream.write_all(&encoded)?;
     stream.shutdown(std::net::Shutdown::Both)?;
     Ok(())
 }
@@ -1803,6 +1817,31 @@ mod tests {
             Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected)
         ));
         server.join().unwrap();
+    }
+
+    /// Client-side mirror of the server cap: `send_request` rejects an
+    /// oversized request BEFORE connecting, so the caller sees
+    /// `InvalidData` instead of a misleading `Ok(())` for bytes the
+    /// server would drop. The closed port proves the check fires
+    /// pre-connect — without it the error would be `ConnectionRefused`
+    /// (the control assertion pins the port really is closed).
+    #[test]
+    fn send_request_rejects_oversized_request_before_connecting() {
+        let addr = {
+            let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+            listener.local_addr().unwrap()
+        }; // listener dropped — nothing listens on `addr` now.
+        let oversized = ShowMeRequest {
+            path: Some("x".repeat((MAX_REQUEST_BYTES + 1) as usize)),
+            ..ShowMeRequest::default()
+        };
+        let err = send_request(addr, &oversized).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // Control: a normal-sized request to the same dead port fails
+        // at connect, proving the oversized error came from the size
+        // check and not from the network.
+        let err = send_request(addr, &ShowMeRequest::default()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
     }
 
     /// A peer that dribbles the greeting one byte at a time (each gap
