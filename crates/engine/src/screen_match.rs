@@ -6955,14 +6955,21 @@ fn rasterize_metafile_shape(
                 // A non-miter join is not reproduced on
                 // an arc/pie/chord outline, and neither
                 // is a non-centre PenAlignment except
-                // Inset on an open arc: Pen.Alignment
-                // governs closed curves and polygons, an
-                // open figure has no interior, so inset
-                // keeps the centred ring there (as an
-                // open polyline keeps the centre); a
-                // pie/chord is closed but its closing
-                // radii have no pinned inset side, so
-                // inset there still fails cleanly.
+                // Inset: Pen.Alignment governs closed
+                // curves and polygons, an open arc has
+                // no interior, so inset keeps the centred
+                // ring there (as an open polyline keeps
+                // the centre); a pie is a closed wedge
+                // (Microsoft Learn Graphics.DrawPie: an
+                // arc and the two radial lines) and a
+                // chord a closed segment, so inset puts
+                // the closing segments' width inside the
+                // figure as well -- the interior side of
+                // a radius is the sector side, right of
+                // travel for a clockwise sweep and left
+                // for a counterclockwise one, and of a
+                // chord the arc side (see the closing
+                // outline below).
                 // A round/triangle dashed-line cap
                 // (DashedLineCapType) is reproduced on the
                 // arc portion narrower than the smaller
@@ -7011,8 +7018,7 @@ fn rasterize_metafile_shape(
                 let caps = paint.style.start_cap != 0 || paint.style.end_cap != 0;
                 let dash_cap_on = !paint.dash.is_empty() && paint.style.dash_cap != 0;
                 if (paint.style.tip.is_some() && (caps || dash_cap_on))
-                    || !(paint.style.alignment == 0
-                        || (paint.style.alignment == 1 && matches!(arc.kind, MetafileArcKind::Arc)))
+                    || !matches!(paint.style.alignment, 0 | 1)
                     || (paint.style.tip.is_none()
                         && !paint.style.compound.is_empty()
                         && paint.width >= (r - l).min(b - t))
@@ -7153,15 +7159,106 @@ fn rasterize_metafile_shape(
                 // end -> centre (centre excluded), then centre ->
                 // start (arc covers start); chord goes end ->
                 // start. A complete ellipse needs neither.
+                // Under inset alignment each closing segment's
+                // centreline shifts toward the figure's
+                // interior by half the width stroked orthogonal
+                // to it (half the nominal width, or half the
+                // tip's support width rounded as `segment`
+                // rounds its stamp width -- the same shift an
+                // inset polyline edge takes), so the whole
+                // stroke lies inside the wedge/segment; the
+                // pie's centre vertex takes the offset lines'
+                // intersection, as an inset polyline vertex
+                // does, falling back to the mean offset for a
+                // collinear (half-turn) or near-reversal wedge.
                 if arc.sweep.abs() < std::f64::consts::TAU {
+                    // Offset of segment a -> b toward `side`
+                    // (+1 left of travel, -1 right; left in
+                    // device coordinates is (dy, -dx)), with
+                    // its unit normal and half width.
+                    let inset_offset = |a: (i64, i64), b: (i64, i64), side: f64| {
+                        let (dx, dy) = ((b.0 - a.0) as f64, (b.1 - a.1) as f64);
+                        let len = dx.hypot(dy);
+                        if len == 0.0 {
+                            return ((0.0, 0.0), (0.0, 0.0), 0.0);
+                        }
+                        let half = match paint.style.tip {
+                            Some(tip) => {
+                                let (nx, ny) = (-dy / len, dx / len);
+                                let width = (tip[0] * nx + tip[1] * ny)
+                                    .hypot(tip[2] * nx + tip[3] * ny)
+                                    .round()
+                                    .max(1.0) as i64;
+                                (width / 2) as f64
+                            }
+                            None => (paint.width / 2) as f64,
+                        };
+                        let normal = (side * dy / len, -side * dx / len);
+                        ((normal.0 * half, normal.1 * half), normal, half)
+                    };
+                    let shifted = |p: (i64, i64), o: (f64, f64)| {
+                        (
+                            (p.0 as f64 + o.0).round() as i64,
+                            (p.1 as f64 + o.1).round() as i64,
+                        )
+                    };
                     match arc.kind {
                         MetafileArcKind::Pie => {
                             let (cx, cy, _, _) = arc.centre_radii();
                             let centre_px = (cx.floor() as i64, cy.floor() as i64);
+                            let (end_px, centre_px, start_px) = if paint.style.alignment == 1 {
+                                // The sector is right of
+                                // travel for a clockwise
+                                // sweep, left for a
+                                // counterclockwise one.
+                                let side = if arc.sweep > 0.0 { -1.0 } else { 1.0 };
+                                let (o1, n1, h1) = inset_offset(end_px, centre_px, side);
+                                let (o2, n2, h2) = inset_offset(centre_px, start_px, side);
+                                let det = n1.0 * n2.1 - n1.1 * n2.0;
+                                let centre_offset = if det.abs() > 1e-9 {
+                                    let o = (
+                                        (n2.1 * h1 - n1.1 * h2) / det,
+                                        (n1.0 * h2 - n2.0 * h1) / det,
+                                    );
+                                    if o.0.hypot(o.1) <= 4.0 * h1.max(h2) + 2.0 {
+                                        o
+                                    } else {
+                                        ((o1.0 + o2.0) / 2.0, (o1.1 + o2.1) / 2.0)
+                                    }
+                                } else {
+                                    ((o1.0 + o2.0) / 2.0, (o1.1 + o2.1) / 2.0)
+                                };
+                                (
+                                    shifted(end_px, o1),
+                                    shifted(centre_px, centre_offset),
+                                    shifted(start_px, o2),
+                                )
+                            } else {
+                                (end_px, centre_px, start_px)
+                            };
                             cv.segment(end_px, centre_px, &paint, false, &mut phase);
                             cv.segment(centre_px, start_px, &paint, false, &mut phase);
                         }
                         MetafileArcKind::Chord => {
+                            let (end_px, start_px) = if paint.style.alignment == 1 {
+                                // The segment's interior is
+                                // the arc side of the chord.
+                                let mid = arc.point_at(arc.start + arc.sweep / 2.0);
+                                let chord_mid = (
+                                    (end_px.0 + start_px.0) as f64 / 2.0,
+                                    (end_px.1 + start_px.1) as f64 / 2.0,
+                                );
+                                let (o, normal, _) = inset_offset(end_px, start_px, 1.0);
+                                let toward = normal.0 * (mid.0 - chord_mid.0)
+                                    + normal.1 * (mid.1 - chord_mid.1);
+                                if toward == 0.0 {
+                                    return None;
+                                }
+                                let o = if toward > 0.0 { o } else { (-o.0, -o.1) };
+                                (shifted(end_px, o), shifted(start_px, o))
+                            } else {
+                                (end_px, start_px)
+                            };
                             cv.segment(end_px, start_px, &paint, false, &mut phase);
                         }
                         MetafileArcKind::Arc => {}
@@ -10665,10 +10762,11 @@ impl EmfPlusState {
             // MS-EMFPLUS positioning, so which width
             // they would distribute is not pinned
             // (DOC-20). An inset ellipse strokes the
-            // ring inside the theoretical outline and
-            // an inset open arc keeps the centre (see
-            // the ellipse/arc arms); an inset pie/
-            // chord still fails at draw time.
+            // ring inside the theoretical outline, an
+            // inset open arc keeps the centre, and an
+            // inset pie/chord shifts its closing
+            // segments into the wedge/segment (see the
+            // ellipse/arc arms).
             return None;
         }
         if rd_u32(data, off)? != 0 {
@@ -16065,6 +16163,13 @@ mod tests {
         let img = draw(0x200, 2.0, &dwords(&[1]), &ellipse).unwrap();
         assert_eq!(px(&img, 4, 2), green);
         assert!(draw(0x200, 2.0, &dwords(&[2]), &ellipse).is_none());
+        // Inset pie (closed wedge): the closing diameter
+        // shifts into the lower half, so row 5 above it
+        // stays green where a centred or wrong-side
+        // diameter would paint.
+        let pie = plus(0x4011, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
+        let img = aligned(1, &pie);
+        assert_eq!((px(&img, 7, 5), px(&img, 7, 7)), (green, red));
         // Malformed / unsupported optional data fails
         // cleanly: unknown Join or PenAlignment, a
         // non-positive MiterLimit, an infinite DashOffset,
@@ -19049,9 +19154,7 @@ mod tests {
         let img = draw(0x221, &dwords(&[1, 1]), &ellipse).unwrap();
         assert_eq!((px(&img, 11, 6), px(&img, 8, 2)), (red, green));
         // An open arc has no interior: inset keeps the
-        // centred ring, restricted to the sweep. A pie
-        // is closed, but its closing radii have no
-        // pinned inset side, so it still fails cleanly.
+        // centred ring, restricted to the sweep.
         let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
         let img = draw(0x201, &dwords(&[1]), &arc).unwrap();
         assert_eq!(
@@ -19063,8 +19166,55 @@ mod tests {
             ),
             (green, red, red, green)
         );
+        // A pie is a closed wedge (Microsoft Learn
+        // Graphics.DrawPie: an arc and the two radial
+        // lines), so inset puts the closing radii's
+        // width inside the wedge too: the interior side
+        // of each radius is the sector side, right of
+        // travel for a clockwise sweep and left for a
+        // counterclockwise one. Lower half pie: the
+        // diameter (support width 2) shifts south, rows
+        // 6..7 -- a centred diameter would paint row 5
+        // instead of row 7, a wrong-side shift rows
+        // 4..5. Upper half (negative sweep) mirrors it.
         let pie = plus(0x4011, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
-        assert!(draw(0x201, &dwords(&[1]), &pie).is_none());
+        let img = draw(0x201, &dwords(&[1]), &pie).unwrap();
+        assert_eq!(
+            (px(&img, 7, 5), px(&img, 7, 6), px(&img, 7, 7)),
+            (green, red, red)
+        );
+        let pie = plus(0x4011, 0, &floats(&[0.0, -180.0, 2.0, 2.0, 10.0, 8.0]));
+        let img = draw(0x201, &dwords(&[1]), &pie).unwrap();
+        assert_eq!(
+            (px(&img, 7, 4), px(&img, 7, 5), px(&img, 7, 6)),
+            (red, red, green)
+        );
+        // Right half pie on the full canvas: the
+        // vertical radius strokes at support width 4
+        // and shifts east by half of it (centreline
+        // x=10, cols 8..11). A nominal-width shift
+        // would cover cols 7..10 and a centred radius
+        // cols 6..9, so (11,6) paints only under the
+        // support shift and (6,6)/(7,6) stay in the
+        // hole.
+        let pie = plus(0x4011, 0, &floats(&[-90.0, 180.0, 0.0, 0.0, 16.0, 12.0]));
+        let img = draw(0x201, &dwords(&[1]), &pie).unwrap();
+        assert_eq!(
+            (
+                px(&img, 6, 6),
+                px(&img, 7, 6),
+                px(&img, 8, 6),
+                px(&img, 11, 6),
+            ),
+            (green, green, red, red)
+        );
+        // A zero-sweep pie strokes only the radius to
+        // the start point, an open line with no
+        // interior, so inset keeps it centred (rows
+        // 5..6 at support width 2).
+        let pie = plus(0x4011, 0, &floats(&[0.0, 0.0, 2.0, 2.0, 10.0, 8.0]));
+        let img = draw(0x201, &dwords(&[1]), &pie).unwrap();
+        assert_eq!((px(&img, 10, 5), px(&img, 10, 7)), (red, green));
     }
 
     /// EMF+ anisotropic pen tip with a bevel join
