@@ -1751,6 +1751,22 @@ struct MetafilePenStyle {
     /// left of the direction of travel (the spec does not
     /// state the orientation; DOC-20).
     compound: Arc<[f64]>,
+    /// Filled adjustable-arrow custom caps (cap value 4
+    /// internally) as device-pixel (width, height): the
+    /// EmfPlusCustomLineCapArrowData Width/Height scaled
+    /// by the pen width and WidthScale (MS-EMFPLUS
+    /// EmfPlusCustomLineCapArrowData; Microsoft Learn
+    /// CustomLineCap.WidthScale). The arrow base sits at
+    /// the line endpoint and its vertex Height past it
+    /// along the outward direction, as the triangle cap's
+    /// base is the last point of the line (Microsoft
+    /// Learn LineCap). Only FillState filled with
+    /// MiddleInset 0 is reproduced; the unfilled outline
+    /// (its stroke width/join) and a non-zero MiddleInset
+    /// (MS-EMFPLUS says pixels, Microsoft Learn
+    /// AdjustableArrowCap says units) stay unsupported.
+    custom_start: Option<(f64, f64)>,
+    custom_end: Option<(f64, f64)>,
     /// Anisotropic EMF+ pen tip (Pen.Transform with a
     /// non-similarity matrix): the tip matrix scaled by
     /// the exact nominal device width, so a straight
@@ -1772,6 +1788,8 @@ impl Default for MetafilePenStyle {
             end_cap: 0,
             dash_cap: 0,
             compound: Arc::default(),
+            custom_start: None,
+            custom_end: None,
             tip: None,
         }
     }
@@ -5034,6 +5052,9 @@ struct MetafileCapCut {
     half: f64,
     lo: f64,
     hi: f64,
+    /// Device (width, height) of a filled adjustable
+    /// arrow custom cap (cap 4); `None` otherwise.
+    arrow: Option<(f64, f64)>,
 }
 
 impl MetafileCapCut {
@@ -5053,7 +5074,7 @@ impl MetafileCapCut {
         if self.start {
             t = -t;
         }
-        if t < self.lo || t > self.hi {
+        if self.cap != 4 && (t < self.lo || t > self.hi) {
             return false;
         }
         let t = t - (self.lo + self.hi) / 2.0;
@@ -5061,6 +5082,12 @@ impl MetafileCapCut {
             1 => s <= self.half,
             2 => s * s + t * t <= self.half * self.half,
             3 => s <= self.half - t.abs(),
+            // Filled arrow: base of the arrow width at
+            // the endpoint, vertex its height past it.
+            4 => match self.arrow {
+                Some((width, height)) => s <= height && t.abs() <= width / 2.0 * (1.0 - s / height),
+                None => false,
+            },
             _ => false,
         }
     }
@@ -5068,6 +5095,14 @@ impl MetafileCapCut {
     fn cuts(&self, x: i64, y: i64) -> bool {
         let (dx, dy) = ((x - self.endpoint.0) as f64, (y - self.endpoint.1) as f64);
         dx * self.outward.0 + dy * self.outward.1 > 0.0 && !self.contains(dx, dy)
+    }
+
+    fn reach(&self) -> i64 {
+        let arrow = self
+            .arrow
+            .map(|(width, height)| (width / 2.0).max(height))
+            .unwrap_or(0.0);
+        self.half.max(arrow).ceil() as i64 + 1
     }
 }
 
@@ -5692,6 +5727,7 @@ impl MetafileCanvas<'_> {
                     points[0],
                     first.map(|u| (-u.0, -u.1)),
                     paint.style.start_cap,
+                    paint.style.custom_start,
                     0.0,
                     true,
                 ),
@@ -5699,11 +5735,12 @@ impl MetafileCanvas<'_> {
                     *points.last().unwrap(),
                     last,
                     paint.style.end_cap,
+                    paint.style.custom_end,
                     total,
                     false,
                 ),
             ];
-            for (endpoint, outward, cap, at, start) in ends {
+            for (endpoint, outward, cap, arrow, at, start) in ends {
                 let Some(outward) = outward else { continue };
                 let cut = MetafileCapCut {
                     endpoint,
@@ -5713,6 +5750,7 @@ impl MetafileCanvas<'_> {
                     half: paint.width as f64 / 2.0,
                     lo: lo as f64,
                     hi: (lo + paint.width - 1) as f64,
+                    arrow,
                 };
                 self.cap_cuts.push(cut);
                 if cap != 0
@@ -5735,7 +5773,7 @@ impl MetafileCanvas<'_> {
             self.segment(*points.last().unwrap(), points[0], paint, false, &mut phase);
         }
         for cut in cap_paints {
-            let reach = cut.half.ceil() as i64 + 1;
+            let reach = cut.reach();
             for y in cut.endpoint.1 - reach..=cut.endpoint.1 + reach {
                 for x in cut.endpoint.0 - reach..=cut.endpoint.0 + reach {
                     let (dx, dy) = ((x - cut.endpoint.0) as f64, (y - cut.endpoint.1) as f64);
@@ -7411,15 +7449,22 @@ fn rasterize_metafile_shape(
                     );
                     let lo = -(width / 2);
                     let ends = [
-                        (arc.start, paint.style.start_cap, true, 0.0),
+                        (
+                            arc.start,
+                            paint.style.start_cap,
+                            paint.style.custom_start,
+                            true,
+                            0.0,
+                        ),
                         (
                             arc.start + arc.sweep,
                             paint.style.end_cap,
+                            paint.style.custom_end,
                             false,
                             EllipseArcLength::new(rx, ry).traversed(arc.start, arc.sweep),
                         ),
                     ];
-                    for (angle, cap, start, at) in ends {
+                    for (angle, cap, arrow, start, at) in ends {
                         if cap == 0
                             || !(paint.dash.is_empty()
                                 || dash_on(
@@ -7471,8 +7516,9 @@ fn rasterize_metafile_shape(
                             half: width as f64 / 2.0,
                             lo: lo as f64,
                             hi: (lo + width - 1) as f64,
+                            arrow,
                         };
-                        let reach = cut.half.ceil() as i64 + 1;
+                        let reach = cut.reach();
                         for y in cut.endpoint.1 - reach..=cut.endpoint.1 + reach {
                             for x in cut.endpoint.0 - reach..=cut.endpoint.0 + reach {
                                 let (dx, dy) =
@@ -8461,7 +8507,8 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// image-attributes object,
 /// path-gradient brushes outside that subset (tiling
 /// WrapMode, differing surrounding colours, centre
-/// outside the boundary), anchor/custom pen caps, an
+/// outside the boundary), anchor caps, custom caps outside the filled
+/// adjustable-arrow subset, an
 /// anisotropic/sheared pen transform combined with
 /// caps/a dashed-line cap/a miter-clipped join
 /// (or
@@ -8498,6 +8545,11 @@ enum EmfPlusObject {
         dash_cap: u32,
         /// Compound-line fractions (empty for a plain pen).
         compound: Arc<[f64]>,
+        /// Filled adjustable-arrow custom caps as
+        /// (width, height) multiples of the pen width
+        /// (Width/Height already scaled by WidthScale).
+        custom_start: Option<(f64, f64)>,
+        custom_end: Option<(f64, f64)>,
         /// Anisotropic pen-transform matrix (m11/m12/m21/
         /// m22, translation ignored), unscaled; a
         /// similarity transform folds into `width` instead
@@ -9041,6 +9093,8 @@ impl EmfPlusState {
                 end_cap,
                 dash_cap,
                 compound,
+                custom_start,
+                custom_end,
                 tip,
             }) => {
                 let scale = if *unit == 0 {
@@ -9099,6 +9153,23 @@ impl EmfPlusState {
                     }
                     None => None,
                 };
+                // Arrow dimensions are multiples of the
+                // pen width (see the style field doc), so
+                // they resolve with the dash multiplier; a
+                // hostile size fails cleanly.
+                let arrow = |cap: &Option<(f64, f64)>| match cap {
+                    None => Some(None),
+                    Some((w, h)) => {
+                        let (w, h) = (w * multiplier, h * multiplier);
+                        (w.is_finite()
+                            && h.is_finite()
+                            && w <= 0x10000 as f64
+                            && h <= 0x10000 as f64)
+                            .then_some(Some((w, h)))
+                    }
+                };
+                let custom_start = arrow(custom_start)?;
+                let custom_end = arrow(custom_end)?;
                 let (rgb, alpha) = *color;
                 let alpha = if self.graphics().compositing_copy {
                     255
@@ -9118,6 +9189,8 @@ impl EmfPlusState {
                         end_cap: *end_cap,
                         dash_cap: *dash_cap,
                         compound: compound.clone(),
+                        custom_start,
+                        custom_end,
                         tip,
                     },
                 ))
@@ -10670,7 +10743,11 @@ impl EmfPlusState {
     /// multiples of the line width, which the tip
     /// makes direction-dependent and unpinned,
     /// DOC-20);
-    /// anything else — custom caps, the wider-than-the-line anchor caps
+    /// a filled adjustable-arrow custom cap with
+    /// MiddleInset 0 (centre alignment, no compound
+    /// line; the Default fill/stroke-path custom cap,
+    /// an unfilled arrow and a non-zero MiddleInset stay
+    /// unsupported), and anything else — the wider-than-the-line anchor caps
     /// (round/diamond/arrow, whose size the spec leaves
     /// at SHOULD), NoAnchor, an unknown cap/join/
     /// alignment/dashed-line cap, a non-positive miter
@@ -10682,7 +10759,6 @@ impl EmfPlusState {
         let unit = rd_u32(data, 12)?;
         let mut width = emf_plus_f32(data, 16)?;
         if flags & !0x1FFF != 0
-            || flags & 0x1800 != 0 // custom caps
             || !(0.0..=1.0e6).contains(&width)
             || emf_plus_unit_scale(unit, self.dpi.0).is_none()
         {
@@ -10751,14 +10827,26 @@ impl EmfPlusState {
         // StartCap / EndCap: LineCapType Flat/Square/
         // Round/Triangle (0..3) and SquareAnchor (0x11,
         // stored as Square — same centre and size).
-        let cap = |value: Option<u32>| match value {
-            None | Some(0) => Some(0),
-            Some(1) | Some(0x11) => Some(1),
-            Some(v @ (2 | 3)) => Some(v),
+        let cap = |value: Option<u32>, custom: bool| match value {
+            // A custom cap (LineCapType Custom, 0xFF)
+            // only with its CustomStart/EndCapData; the
+            // data itself is parsed after the compound
+            // line data, in optional-data order.
+            None if custom => Some(4),
+            Some(0xFF) if custom => Some(4),
+            None | Some(0) if !custom => Some(0),
+            Some(1) | Some(0x11) if !custom => Some(1),
+            Some(v @ (2 | 3)) if !custom => Some(v),
             _ => None,
         };
-        let start_cap = cap(dword(data, &mut off, flags & 0x02 != 0)?)?;
-        let end_cap = cap(dword(data, &mut off, flags & 0x04 != 0)?)?;
+        let start_cap = cap(
+            dword(data, &mut off, flags & 0x02 != 0)?,
+            flags & 0x800 != 0,
+        )?;
+        let end_cap = cap(
+            dword(data, &mut off, flags & 0x04 != 0)?,
+            flags & 0x1000 != 0,
+        )?;
         // Join: LineJoinType Miter/Bevel/Round/
         // MiterClipped (0..3), default Miter.
         let join = dword(data, &mut off, flags & 0x08 != 0)?.unwrap_or(0);
@@ -10855,6 +10943,66 @@ impl EmfPlusState {
         } else {
             Arc::default()
         };
+        // CustomStartCapData / CustomEndCapData
+        // (MS-EMFPLUS EmfPlusPenOptionalData order): a
+        // size dword then an EmfPlusCustomLineCap object
+        // (version, CustomLineCapDataType, data). Only
+        // the AdjustableArrow type (1) filled with
+        // MiddleInset 0 is reproduced (see the style
+        // field doc); the Default type (fill/stroke
+        // paths, whose coordinate origin/scale the
+        // official sources do not pin), an unfilled
+        // arrow and a non-zero MiddleInset fail cleanly.
+        // A custom cap does not combine with a non-centre
+        // alignment or a compound line in this subset.
+        let mut custom_cap = |present: bool| -> Option<Option<(f64, f64)>> {
+            if !present {
+                return Some(None);
+            }
+            if alignment != 0 || !compound.is_empty() {
+                return None;
+            }
+            let size = rd_u32(data, off)? as usize;
+            // Version + Type + EmfPlusCustomLineCapArrowData
+            // (9 dwords + two EmfPlusPointF hot spots).
+            if size != 60 {
+                return None;
+            }
+            let base = off + 4;
+            rd_u32(data, base)?; // version
+            if rd_u32(data, base + 4)? != 1 {
+                return None; // not AdjustableArrow
+            }
+            let width = emf_plus_f32(data, base + 8)?;
+            let height = emf_plus_f32(data, base + 12)?;
+            let middle_inset = emf_plus_f32(data, base + 16)?;
+            let filled = rd_u32(data, base + 20)?;
+            // LineStartCap/LineEndCap/LineJoin stroke the
+            // unfilled outline only; a filled arrow's
+            // shape does not depend on them.
+            let miter_limit = emf_plus_f32(data, base + 36)?;
+            let width_scale = emf_plus_f32(data, base + 40)?;
+            let hot_spots = [
+                emf_plus_f32(data, base + 44)?,
+                emf_plus_f32(data, base + 48)?,
+                emf_plus_f32(data, base + 52)?,
+                emf_plus_f32(data, base + 56)?,
+            ];
+            if !(0.0 < width && width <= 1.0e6)
+                || !(0.0 < height && height <= 1.0e6)
+                || middle_inset != 0.0
+                || filled == 0
+                || !(0.0 < miter_limit && miter_limit <= 1.0e6)
+                || !(0.0 < width_scale && width_scale <= 1.0e6)
+                || hot_spots.iter().any(|v| *v != 0.0)
+            {
+                return None;
+            }
+            off += 4 + size;
+            Some(Some((width * width_scale, height * width_scale)))
+        };
+        let custom_start = custom_cap(flags & 0x800 != 0)?;
+        let custom_end = custom_cap(flags & 0x1000 != 0)?;
         let dash: Arc<[f64]> = match (style, custom) {
             (Some(0..=4), Some(_)) => return None,
             (_, Some(pattern)) => Arc::from(pattern),
@@ -10923,6 +11071,8 @@ impl EmfPlusState {
             end_cap,
             dash_cap,
             compound,
+            custom_start,
+            custom_end,
             tip,
         })
     }
@@ -16132,7 +16282,7 @@ mod tests {
     /// past its MiterLimit bevels), and PenAlignment
     /// Inset/Outset/Left/Right offsets the stroke by half
     /// the pen width. Anchor caps, an anisotropic pen
-    /// transform, compound lines and custom caps stay
+    /// transform and compound lines stay
     /// unsupported and fail cleanly if used (AC27).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_optional_data() {
@@ -16556,6 +16706,81 @@ mod tests {
             ),
             (red, green, red, green, red)
         );
+        // Filled adjustable-arrow custom cap
+        // (CustomLineCapDataType 1): Width/Height scale
+        // by the pen width and WidthScale, the base sits
+        // at the endpoint and the vertex Height past it.
+        // Pen width 2, Width 3, Height 2, WidthScale 1
+        // gives a 6-wide, 4-high arrow: at the end of
+        // (4,6)-(10,6) it paints x 11 rows 4..7 (wider
+        // than the 2-wide body rows 5..6), x 13 rows
+        // 5..6, and nothing at x 14. An unscaled arrow
+        // (3 wide, 2 high) would paint neither (11,4)
+        // nor (13,6); a vertex at the endpoint would
+        // paint nothing past x 10.
+        let arrow = |kind: u32, w: f32, h: f32, inset: f32, filled: u32, scale: f32| {
+            let mut v = dwords(&[60, 0xDBC0_1002, kind]);
+            v.extend_from_slice(&floats(&[w, h, inset]));
+            v.extend_from_slice(&dwords(&[filled, 0, 0, 0]));
+            v.extend_from_slice(&floats(&[10.0, scale, 0.0, 0.0, 0.0, 0.0]));
+            v
+        };
+        let east2 = lines(&[(4.0, 6.0), (10.0, 6.0)]);
+        let mut optional = dwords(&[0xFF]);
+        optional.extend_from_slice(&arrow(1, 3.0, 2.0, 0.0, 1, 1.0));
+        let img = draw(0x1004, 2.0, &optional, &east2).unwrap();
+        assert_eq!(
+            (
+                px(&img, 11, 4),
+                px(&img, 11, 7),
+                px(&img, 11, 3),
+                px(&img, 11, 8),
+                px(&img, 13, 5),
+                px(&img, 13, 7),
+                px(&img, 14, 6),
+                px(&img, 3, 6)
+            ),
+            (red, red, green, green, red, green, green, green)
+        );
+        // WidthScale multiplies the size (Microsoft
+        // Learn CustomLineCap.WidthScale example):
+        // Width 1.5, Height 1, WidthScale 2 at pen
+        // width 2 is the same 6x4 arrow.
+        let mut optional = dwords(&[0xFF]);
+        optional.extend_from_slice(&arrow(1, 1.5, 1.0, 0.0, 1, 2.0));
+        let img = draw(0x1004, 2.0, &optional, &east2).unwrap();
+        assert_eq!(
+            (px(&img, 11, 4), px(&img, 13, 6), px(&img, 14, 6)),
+            (red, red, green)
+        );
+        // The same arrow as a start cap points west
+        // from (4,6); no end cap paints past (10,6).
+        let mut optional = dwords(&[0xFF]);
+        optional.extend_from_slice(&arrow(1, 3.0, 2.0, 0.0, 1, 1.0));
+        let img = draw(0x0802, 2.0, &optional, &east2).unwrap();
+        assert_eq!(
+            (
+                px(&img, 3, 4),
+                px(&img, 1, 5),
+                px(&img, 0, 6),
+                px(&img, 11, 6)
+            ),
+            (red, red, green, green)
+        );
+        // Still unsupported, failing cleanly: the
+        // Default (fill/stroke path) custom cap, an
+        // unfilled arrow, a non-zero MiddleInset, and
+        // custom data under a non-Custom EndCap field.
+        for (cap_field, data) in [
+            (0xFF, arrow(0, 3.0, 2.0, 0.0, 1, 1.0)),
+            (0xFF, arrow(1, 3.0, 2.0, 0.0, 0, 1.0)),
+            (0xFF, arrow(1, 3.0, 2.0, 1.0, 1, 1.0)),
+            (0, arrow(1, 3.0, 2.0, 0.0, 1, 1.0)),
+        ] {
+            let mut optional = dwords(&[cap_field]);
+            optional.extend_from_slice(&data);
+            assert!(draw(0x1004, 2.0, &optional, &east2).is_none());
+        }
         // Unsupported caps fail cleanly: NoAnchor, the
         // wider anchors, Custom, an unknown value, an
         // unknown DashedLineCap.
