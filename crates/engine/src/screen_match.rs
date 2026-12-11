@@ -440,14 +440,16 @@ struct MetafileBlit {
 }
 
 /// Brush paint snapshot for a pattern-dependent ROP: the brush
-/// plus the bk state and brush origin that resolve a hatched
-/// brush to a per-pixel pattern colour. A hatched brush is only
-/// snapshotted under OPAQUE bk mode (see `pattern_for`), so the
-/// pattern pixel is always defined.
-#[derive(Clone, Copy)]
+/// plus the bk/text state and brush origin that resolve a
+/// hatched or monochrome pattern brush to a per-pixel pattern
+/// colour. A hatched brush is only snapshotted under OPAQUE bk
+/// mode (see `pattern_for`), so the pattern pixel is always
+/// defined.
+#[derive(Clone)]
 struct MetafilePattern {
     brush: MetafileBrush,
     bk_color: [u8; 3],
+    text_color: [u8; 3],
     org: (i64, i64),
 }
 
@@ -455,7 +457,16 @@ impl MetafilePattern {
     fn pixel(&self, x: i64, y: i64) -> [u8; 3] {
         // bk mode was validated OPAQUE when the snapshot was
         // taken, so a hatched brush always resolves.
-        brush_pixel(self.brush, self.bk_color, 2, self.org, x, y).unwrap_or([0, 0, 0])
+        brush_pixel(
+            &self.brush,
+            self.bk_color,
+            self.text_color,
+            2,
+            self.org,
+            x,
+            y,
+        )
+        .unwrap_or([0, 0, 0])
     }
 }
 
@@ -481,8 +492,8 @@ const ROP_SRCCOPY: u32 = 0x00CC_0020;
 /// SRCERASE, NOTSRCCOPY, NOTSRCERASE, MERGEPAINT, DSTINVERT,
 /// BLACKNESS, WHITENESS) plus the pattern-dependent set
 /// (MERGECOPY, PATCOPY, PATINVERT, PATPAINT), whose pattern
-/// pixel is the current solid/hatched brush paint. A pattern
-/// ROP with a pattern/null brush (or a hatched brush under
+/// pixel is the current solid/hatched/pattern brush paint. A
+/// pattern ROP with a null brush (or a hatched brush under
 /// TRANSPARENT bk mode) still fails the decode.
 fn metafile_rop_supported(rop: u32) -> bool {
     matches!(
@@ -797,9 +808,8 @@ enum MetafilePen {
 }
 
 /// Brush as tracked for metafile vector drawing / pattern ROPs.
-/// Solid, null, and hatched brushes are reproduced; pattern
-/// brushes stay `Unsupported` (see [`MetafilePen`]).
-#[derive(Clone, Copy, PartialEq)]
+/// Solid, null, hatched, and pattern brushes are reproduced.
+#[derive(Clone, PartialEq)]
 enum MetafileBrush {
     Solid {
         color: [u8; 3],
@@ -810,6 +820,17 @@ enum MetafileBrush {
     Hatched {
         color: [u8; 3],
         hatch: u32,
+    },
+    /// Pattern brush (WMF META_CREATEPATTERNBRUSH /
+    /// META_DIBCREATEPATTERNBRUSH, EMF EMR_CREATEMONOBRUSH /
+    /// EMR_CREATEDIBPATTERNBRUSHPT): the bitmap tiled from the
+    /// brush origin at its natural size. A monochrome pattern
+    /// (`mono`, stored as a 0/255 mask) paints 0 bits with the
+    /// DC text colour and 1 bits with the bk colour, as GDI
+    /// does; a colour pattern paints its own pixels.
+    Pattern {
+        img: Arc<Rgb24Image>,
+        mono: bool,
     },
     Null,
     Unsupported,
@@ -840,25 +861,207 @@ fn hatch_on(hatch: u32, org: (i64, i64), x: i64, y: i64) -> bool {
 /// validate `bk_mode` is TRANSPARENT (1) or OPAQUE (2) whenever
 /// a hatched brush can be resolved.
 fn brush_pixel(
-    brush: MetafileBrush,
+    brush: &MetafileBrush,
     bk_color: [u8; 3],
+    text_color: [u8; 3],
     bk_mode: u32,
     org: (i64, i64),
     x: i64,
     y: i64,
 ) -> Option<[u8; 3]> {
     match brush {
-        MetafileBrush::Solid { color } => Some(color),
+        MetafileBrush::Solid { color } => Some(*color),
         MetafileBrush::Hatched { color, hatch } => {
-            if hatch_on(hatch, org, x, y) {
-                Some(color)
+            if hatch_on(*hatch, org, x, y) {
+                Some(*color)
             } else if bk_mode == 1 {
                 None // TRANSPARENT: background untouched
             } else {
                 Some(bk_color) // OPAQUE
             }
         }
+        MetafileBrush::Pattern { img, mono } => {
+            let w = img.width as i64;
+            let h = img.height as i64;
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            let px = (x - org.0).rem_euclid(w) as usize;
+            let py = (y - org.1).rem_euclid(h) as usize;
+            let i = (py * img.width as usize + px) * 3;
+            let rgb = [
+                *img.rgb24.get(i)?,
+                *img.rgb24.get(i + 1)?,
+                *img.rgb24.get(i + 2)?,
+            ];
+            if *mono {
+                // 0 bit = text colour, 1 bit = bk colour.
+                Some(if rgb[0] == 0 { text_color } else { bk_color })
+            } else {
+                Some(rgb)
+            }
+        }
         MetafileBrush::Null | MetafileBrush::Unsupported => None,
+    }
+}
+
+/// Monochrome pattern mask as a 0/255 grayscale image from raw
+/// 1bpp rows (`stride` bytes per row, MSB first), top-down or
+/// bottom-up. Hostile dimensions fail rather than allocating.
+fn mono_pattern_image(
+    width: i64,
+    height: i64,
+    stride: usize,
+    bits: &[u8],
+    bottom_up: bool,
+) -> Option<Rgb24Image> {
+    if width <= 0 || height <= 0 || width * height > LENIENT_BMP_MAX_PIXELS {
+        return None;
+    }
+    if stride < (width as usize).div_ceil(8) {
+        return None;
+    }
+    let mut rgb24 = vec![0u8; (width * height * 3) as usize];
+    for row in 0..height {
+        let src_row = if bottom_up { height - 1 - row } else { row } as usize;
+        let line = bits.get(src_row * stride..src_row * stride + stride)?;
+        for col in 0..width {
+            let bit = (line[col as usize / 8] >> (7 - col % 8)) & 1;
+            let v = if bit == 1 { 255 } else { 0 };
+            let i = ((row * width + col) * 3) as usize;
+            rgb24[i..i + 3].fill(v);
+        }
+    }
+    Some(Rgb24Image {
+        width: width as i32,
+        height: height as i32,
+        rgb24,
+    })
+}
+
+/// Pattern brush from an EMF EMR_CREATEMONOBRUSH (93) /
+/// EMR_CREATEDIBPATTERNBRUSHPT (94) record: ihBrush, iUsage,
+/// off/cb Bmi, off/cb Bits, then the BMI and bits buffers.
+/// DIB_PAL_COLORS (palette indices) and malformed DIBs stay
+/// `Unsupported`, failing only if actually drawn with. The
+/// mono form reads the raw 1bpp bits (its colour table does
+/// not decide the paint; text/bk colours do).
+fn emf_pattern_brush(rec: &[u8], mono: bool) -> MetafileBrush {
+    let unsupported = MetafileBrush::Unsupported;
+    let (Some(usage), Some(off_bmi), Some(cb_bmi), Some(off_bits), Some(cb_bits)) = (
+        rd_u32(rec, 12),
+        rd_u32(rec, 16),
+        rd_u32(rec, 20),
+        rd_u32(rec, 24),
+        rd_u32(rec, 28),
+    ) else {
+        return unsupported;
+    };
+    if usage != 0 {
+        return unsupported; // DIB_PAL_COLORS
+    }
+    if !mono {
+        return match decode_emf_dib(rec, off_bmi, cb_bmi, off_bits, cb_bits) {
+            Some(img) => MetafileBrush::Pattern {
+                img: Arc::new(img),
+                mono: false,
+            },
+            None => unsupported,
+        };
+    }
+    let (Some(bmi), Some(bits)) = (
+        rec.get(off_bmi as usize..(off_bmi as usize).saturating_add(cb_bmi as usize)),
+        rec.get(off_bits as usize..(off_bits as usize).saturating_add(cb_bits as usize)),
+    ) else {
+        return unsupported;
+    };
+    let (width, height, bottom_up) = match rd_u32(bmi, 0) {
+        Some(12) if rd_u16(bmi, 10) == Some(1) => (
+            rd_u16(bmi, 4).map(|v| v as i64),
+            rd_u16(bmi, 6).map(|v| v as i64),
+            true,
+        ),
+        Some(40 | 108 | 124) if rd_u16(bmi, 14) == Some(1) && rd_u32(bmi, 16) == Some(0) => {
+            let h = rd_i32(bmi, 8).map(|v| v as i64);
+            (
+                rd_i32(bmi, 4).map(|v| v as i64),
+                h.map(|v| v.abs()),
+                h.is_some_and(|v| v > 0),
+            )
+        }
+        _ => return unsupported,
+    };
+    let (Some(width), Some(height)) = (width, height) else {
+        return unsupported;
+    };
+    let stride = ((width + 31) / 32 * 4).max(0) as usize;
+    match mono_pattern_image(width, height, stride, bits, bottom_up) {
+        Some(img) => MetafileBrush::Pattern {
+            img: Arc::new(img),
+            mono: true,
+        },
+        None => unsupported,
+    }
+}
+
+/// Pattern brush from a WMF META_CREATEPATTERNBRUSH Bitmap16:
+/// type, width, height, widthBytes, planes, bitsPixel, then
+/// top-down device-dependent bits. Monochrome (1bpp) and
+/// 24/32bpp colour bitmaps are reproduced; other depths stay
+/// `Unsupported`.
+fn wmf_pattern_brush(rec: &[u8]) -> MetafileBrush {
+    let unsupported = MetafileBrush::Unsupported;
+    let (Some(width), Some(height), Some(stride)) = (
+        rd_u16(rec, 8).map(|v| v as i64),
+        rd_u16(rec, 10).map(|v| v as i64),
+        rd_u16(rec, 12).map(|v| v as usize),
+    ) else {
+        return unsupported;
+    };
+    let (Some(&planes), Some(&bpp)) = (rec.get(14), rec.get(15)) else {
+        return unsupported;
+    };
+    if planes != 1 || width <= 0 || height <= 0 || width * height > LENIENT_BMP_MAX_PIXELS {
+        return unsupported;
+    }
+    let bits = &rec[16.min(rec.len())..];
+    if bpp == 1 {
+        return match mono_pattern_image(width, height, stride, bits, false) {
+            Some(img) => MetafileBrush::Pattern {
+                img: Arc::new(img),
+                mono: true,
+            },
+            None => unsupported,
+        };
+    }
+    if !matches!(bpp, 24 | 32) {
+        return unsupported;
+    }
+    let bytes = (bpp / 8) as usize;
+    if stride < width as usize * bytes {
+        return unsupported;
+    }
+    let mut rgb24 = vec![0u8; (width * height * 3) as usize];
+    for row in 0..height as usize {
+        let Some(line) = bits.get(row * stride..row * stride + stride) else {
+            return unsupported;
+        };
+        for col in 0..width as usize {
+            let src = col * bytes;
+            let dst = (row * width as usize + col) * 3;
+            // Device-dependent bits are BGR(A), top-down.
+            rgb24[dst] = line[src + 2];
+            rgb24[dst + 1] = line[src + 1];
+            rgb24[dst + 2] = line[src];
+        }
+    }
+    MetafileBrush::Pattern {
+        img: Arc::new(Rgb24Image {
+            width: width as i32,
+            height: height as i32,
+            rgb24,
+        }),
+        mono: false,
     }
 }
 
@@ -1061,7 +1264,6 @@ struct MetafileDc {
     /// the dashed-pen gap fill (OPAQUE), or untouched gaps
     /// (TRANSPARENT).
     bk_color: [u8; 3],
-    #[allow(dead_code)]
     text_color: [u8; 3],
     bk_mode: u32,
     rop2: u32,
@@ -1142,7 +1344,7 @@ impl MetafileState {
     fn select(&mut self, index: usize) -> Option<()> {
         match self.objects.get(index).and_then(|slot| slot.as_ref())? {
             MetafileObject::Pen(pen) => self.dc.pen = *pen,
-            MetafileObject::Brush(brush) => self.dc.brush = *brush,
+            MetafileObject::Brush(brush) => self.dc.brush = brush.clone(),
             MetafileObject::Other => {}
             MetafileObject::Unsupported => self.dc.blocked = true,
         }
@@ -1312,22 +1514,23 @@ impl MetafileState {
 
     /// Pattern paint for a ternary ROP, validating that drawing
     /// is not blocked and that a pattern-dependent ROP has a
-    /// solid or hatched brush to take the pattern from. A
-    /// hatched pattern operand is only defined under OPAQUE bk
-    /// mode; TRANSPARENT fails rather than guessing whether the
-    /// background pixels participate in the ROP.
+    /// solid, hatched, or pattern brush to take the pattern
+    /// from. A hatched pattern operand is only defined under
+    /// OPAQUE bk mode; TRANSPARENT fails rather than guessing
+    /// whether the background pixels participate in the ROP.
     fn pattern_for(&self, rop: u32, offset: (i64, i64)) -> Option<MetafilePattern> {
         self.ensure_drawable()?;
         if metafile_rop_needs_pattern(rop) {
             match self.dc.brush {
-                MetafileBrush::Solid { .. } => {}
+                MetafileBrush::Solid { .. } | MetafileBrush::Pattern { .. } => {}
                 MetafileBrush::Hatched { .. } if self.dc.bk_mode == 2 => {}
                 _ => return None,
             }
         }
         Some(MetafilePattern {
-            brush: self.dc.brush,
+            brush: self.dc.brush.clone(),
             bk_color: self.dc.bk_color,
+            text_color: self.dc.text_color,
             org: (
                 self.dc.brush_org.0 + offset.0,
                 self.dc.brush_org.1 + offset.1,
@@ -1357,11 +1560,12 @@ impl MetafileState {
     fn shape_snapshot(&self, geom: MetafileGeom, offset: (i64, i64)) -> MetafileDraw {
         MetafileDraw::Shape(MetafileShape {
             geom: geom.translated(offset),
-            fill: self.dc.brush,
+            fill: self.dc.brush.clone(),
             pen: self.dc.pen,
             rop2: self.dc.rop2,
             polyfill: self.dc.polyfill,
             bk_color: self.dc.bk_color,
+            text_color: self.dc.text_color,
             bk_mode: self.dc.bk_mode,
             brush_org: (
                 self.dc.brush_org.0 + offset.0,
@@ -1397,7 +1601,7 @@ impl MetafileState {
         if !pen_only_arc {
             // Arc/ArcTo/AngleArc draw with the pen only; the
             // brush (even an unsupported one) cannot affect them.
-            if self.dc.brush == MetafileBrush::Unsupported {
+            if matches!(self.dc.brush, MetafileBrush::Unsupported) {
                 return None;
             }
             if matches!(self.dc.brush, MetafileBrush::Hatched { .. })
@@ -1409,7 +1613,9 @@ impl MetafileState {
         if matches!(geom, MetafileGeom::Polygons(_))
             && matches!(
                 self.dc.brush,
-                MetafileBrush::Solid { .. } | MetafileBrush::Hatched { .. }
+                MetafileBrush::Solid { .. }
+                    | MetafileBrush::Hatched { .. }
+                    | MetafileBrush::Pattern { .. }
             )
             && !matches!(self.dc.polyfill, 1 | 2)
         {
@@ -1707,9 +1913,10 @@ struct MetafileShape {
     pen: MetafilePen,
     rop2: u32,
     polyfill: u32,
-    /// Bk state + brush origin snapshot resolving a hatched
-    /// fill and dashed-pen gaps.
+    /// Bk/text state + brush origin snapshot resolving a
+    /// hatched or monochrome-pattern fill and dashed-pen gaps.
     bk_color: [u8; 3],
+    text_color: [u8; 3],
     bk_mode: u32,
     brush_org: (i64, i64),
     /// Clip snapshot at record time (device coords).
@@ -2080,12 +2287,13 @@ fn rasterize_metafile_shape(
     };
     let has_fill = matches!(
         shape.fill,
-        MetafileBrush::Solid { .. } | MetafileBrush::Hatched { .. }
+        MetafileBrush::Solid { .. } | MetafileBrush::Hatched { .. } | MetafileBrush::Pattern { .. }
     );
     let fill_at = |x: i64, y: i64| {
         brush_pixel(
-            shape.fill,
+            &shape.fill,
             shape.bk_color,
+            shape.text_color,
             shape.bk_mode,
             shape.brush_org,
             x,
@@ -2383,10 +2591,13 @@ impl MetafileMapping {
 /// WMF/EMF metafile rasterization (the shape GDI+
 /// `Image.FromStream` renders): embedded-DIB blits plus a GDI
 /// vector subset, composited in record order. Reproduced:
-/// ternary ROPs (pattern ROPs take the current solid/hatched
-/// brush paint), constant-alpha EMR_ALPHABLEND,
+/// ternary ROPs (pattern ROPs take the current solid/hatched/
+/// pattern brush paint), constant-alpha EMR_ALPHABLEND,
 /// EMR_TRANSPARENTBLT, full-scan SetDIBitsToDevice, solid/null/
-/// dashed-cosmetic pen and solid/null/hatched brush creation
+/// dashed-cosmetic pen and solid/null/hatched/pattern brush
+/// creation (mono patterns paint 0 bits with the text colour
+/// and 1 bits with the bk colour; colour patterns tile their
+/// own pixels from the brush origin)
 /// and selection (incl. EMF stock objects), SaveDC/RestoreDC,
 /// bk/text colour, bk mode (hatched background and dashed-pen
 /// gaps), brush origin, ROP2, polyfill mode, MoveTo/LineTo/
@@ -2401,7 +2612,7 @@ impl MetafileMapping {
 /// ellipse outlines, hatch phase, and dash run lengths are a
 /// residual. Anything else drawing — text, paths, region
 /// objects, path clipping (EMR_SELECTCLIPPATH), escapes, EMF+,
-/// pattern brushes, user-style or wide
+/// DIB_PAL_COLORS pattern brushes, user-style or wide
 /// geometric dashed pens, dashed pens on curved outlines,
 /// per-pixel-alpha,
 /// palette-index colours, partial-scanline bands, scaled
@@ -2470,12 +2681,12 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             49 | 82 | 99 | 121 => {
                 state.set(rd_u32(rec, 8)? as usize, MetafileObject::Other)?;
             }
-            // CREATEMONOBRUSH / CREATEDIBPATTERNBRUSHPT: pattern
-            // brushes are not reproduced.
+            // EMR_CREATEMONOBRUSH / EMR_CREATEDIBPATTERNBRUSHPT:
+            // pattern brushes tiling from the brush origin.
             93 | 94 => {
                 state.set(
                     rd_u32(rec, 8)? as usize,
-                    MetafileObject::Brush(MetafileBrush::Unsupported),
+                    MetafileObject::Brush(emf_pattern_brush(rec, kind == 93)),
                 )?;
             }
             // EMR_CREATEPEN: ihPen, style, width point, colour.
@@ -3079,10 +3290,25 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // CREATEPALETTE / CREATEFONTINDIRECT cannot affect
             // the reproduced records; CREATEBITMAP /
             // CREATEBITMAPINDIRECT select into a memory DC
-            // (blocked); pattern brushes are not reproduced.
+            // (blocked).
             0x00F7 | 0x02FB => state.alloc(MetafileObject::Other),
             0x02FD | 0x06FE => state.alloc(MetafileObject::Unsupported),
-            0x0142 | 0x01F9 => state.alloc(MetafileObject::Brush(MetafileBrush::Unsupported)),
+            // META_DIBCREATEPATTERNBRUSH: usage word, then a
+            // packed DIB. DIB_PAL_COLORS stays unsupported.
+            0x0142 => state.alloc(MetafileObject::Brush(
+                match (rd_u16(rec, 6), rec.get(8..)) {
+                    (Some(0), Some(dib)) => match decode_metafile_dib(dib) {
+                        Some(img) => MetafileBrush::Pattern {
+                            img: Arc::new(img),
+                            mono: false,
+                        },
+                        None => MetafileBrush::Unsupported,
+                    },
+                    _ => MetafileBrush::Unsupported,
+                },
+            )),
+            // META_CREATEPATTERNBRUSH: a Bitmap16.
+            0x01F9 => state.alloc(MetafileObject::Brush(wmf_pattern_brush(rec))),
             // META_CREATEPENINDIRECT: style, width point, colour.
             0x02FA => state.alloc(MetafileObject::Pen(metafile_pen(
                 rd_u16(rec, 6)? as u32,
@@ -5322,7 +5548,8 @@ mod tests {
     }
 
     /// Unsupported vector state still fails cleanly instead of
-    /// rendering wrong: pattern brush fill, PS_USERSTYLE pen, an
+    /// rendering wrong: a BS_PATTERN indirect brush (no bitmap
+    /// in the record), PS_USERSTYLE pen, an
     /// out-of-range hatch style, a dashed pen on a curved outline
     /// (dash phase along a ring is not reproduced), and a pattern
     /// ROP whose hatched brush has a TRANSPARENT bk mode. The
@@ -5337,7 +5564,7 @@ mod tests {
             }
             wmf_record(function, &p)
         };
-        // Pattern brush (BS_PATTERN) + rectangle.
+        // Indirect pattern brush (BS_PATTERN) + rectangle.
         let mut p = Vec::new();
         p.extend_from_slice(&3u16.to_le_bytes());
         p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
@@ -5490,6 +5717,160 @@ mod tests {
         let mut transparent = wmf_record(0x0102, &1u16.to_le_bytes());
         transparent.extend_from_slice(&recs);
         assert!(decode_to_rgb24(&wrap_wmf(&transparent)).is_none());
+    }
+
+    /// Pattern brushes tile from the brush origin: WMF
+    /// META_CREATEPATTERNBRUSH (mono Bitmap16: 0 bit = text
+    /// colour, 1 bit = bk colour) and META_DIBCREATEPATTERNBRUSH
+    /// (colour DIB, also as a PatBlt pattern operand), EMF
+    /// EMR_CREATEMONOBRUSH and EMR_CREATEDIBPATTERNBRUSHPT.
+    /// DIB_PAL_COLORS usage stays unsupported.
+    #[test]
+    fn decode_to_rgb24_metafile_pattern_brush() {
+        let red = [255, 0, 0];
+        let green = [0, 255, 0];
+        let null_pen = |slot: u16| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&5u16.to_le_bytes()); // PS_NULL
+            p.extend_from_slice(&1i16.to_le_bytes());
+            p.extend_from_slice(&0i16.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            let mut v = wmf_record(0x02FA, &p);
+            v.extend_from_slice(&wmf_record(0x012D, &slot.to_le_bytes()));
+            v
+        };
+        let wmf_rect = |w: i16, h: i16| {
+            let mut p = Vec::new();
+            for n in [h, w, 0, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            wmf_record(0x041B, &p)
+        };
+
+        // WMF mono pattern 2x2, text red / bk green, rectangle
+        // 4x4: rows alternate [green, red] / [red, green] tiled.
+        let mut recs = wmf_record(0x0209, &0x0000_00FFu32.to_le_bytes()); // SETTEXTCOLOR red
+        recs.extend_from_slice(&wmf_record(0x0201, &0x0000_FF00u32.to_le_bytes())); // SETBKCOLOR green
+        recs.extend_from_slice(&null_pen(0));
+        let mut p = Vec::new();
+        for n in [0u16, 2, 2, 2] {
+            p.extend_from_slice(&n.to_le_bytes()); // type, width, height, widthBytes
+        }
+        p.extend_from_slice(&[1, 1]); // planes, bitsPixel
+        p.extend_from_slice(&[0b1000_0000, 0, 0b0100_0000, 0]); // top-down rows
+        recs.extend_from_slice(&wmf_record(0x01F9, &p)); // META_CREATEPATTERNBRUSH
+        recs.extend_from_slice(&wmf_record(0x012D, &1u16.to_le_bytes()));
+        recs.extend_from_slice(&wmf_rect(4, 4));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 4));
+        let want: Vec<u8> = [
+            green, red, green, red, //
+            red, green, red, green, //
+            green, red, green, red, //
+            red, green, red, green,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // WMF DIB pattern (dib_2x1 colours) as PatBlt PATCOPY
+        // operand, 4x2: the 2x1 pattern tiles both ways.
+        let a = [10, 20, 30];
+        let b = [200, 100, 50];
+        let dib_patblt = |usage: u16| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&usage.to_le_bytes());
+            p.extend_from_slice(&dib_2x1());
+            let mut recs = wmf_record(0x0142, &p); // META_DIBCREATEPATTERNBRUSH
+            recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+            let mut p = Vec::new();
+            p.extend_from_slice(&0x00F0_0021u32.to_le_bytes()); // PATCOPY
+            for n in [2i16, 4, 0, 0] {
+                p.extend_from_slice(&n.to_le_bytes()); // height, width, y, x
+            }
+            recs.extend_from_slice(&wmf_record(0x0225, &p)); // META_PATBLT
+            recs
+        };
+        let decoded = decode_to_rgb24(&wrap_wmf(&dib_patblt(0))).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 2));
+        let want: Vec<u8> = [a, b, a, b, a, b, a, b].concat();
+        assert_eq!(decoded.rgb24, want);
+        // DIB_PAL_COLORS: palette indices are not reproduced.
+        assert!(decode_to_rgb24(&wrap_wmf(&dib_patblt(1))).is_none());
+
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let emf_pattern = |kind: u32, bmi: &[u8], bits: &[u8]| {
+            let mut p = Vec::new();
+            for n in [
+                1u32,
+                0,
+                32,
+                bmi.len() as u32,
+                32 + bmi.len() as u32,
+                bits.len() as u32,
+            ] {
+                p.extend_from_slice(&n.to_le_bytes()); // ih, usage, off/cb bmi, off/cb bits
+            }
+            p.extend_from_slice(bmi);
+            p.extend_from_slice(bits);
+            emf_rec(kind, &p)
+        };
+        let emf_rect = {
+            let mut p = Vec::new();
+            for n in [0i32, 0, 4, 3] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            emf_rec(43, &p) // RECTANGLE
+        };
+
+        // EMF colour DIB pattern with brush origin (1,0): the
+        // tile phase shifts so x=0 takes pattern column 1.
+        let dib = dib_2x1();
+        let mut recs = emf_rec(37, &0x8000_0008u32.to_le_bytes()); // stock NULL_PEN
+        let mut p = Vec::new();
+        for n in [1i32, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(13, &p)); // SETBRUSHORGEX
+        recs.extend_from_slice(&emf_pattern(94, &dib[..40], &dib[40..]));
+        recs.extend_from_slice(&emf_rec(37, &1u32.to_le_bytes()));
+        recs.extend_from_slice(&emf_rect);
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [b, a, b, a, b, a, b, a, b, a, b, a].concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // EMF mono pattern 2x2 (1bpp DIB, bottom-up bits, palette
+        // ignored), text red / bk green over the 4x3 canvas.
+        let mut bmi = Vec::new();
+        bmi.extend_from_slice(&40u32.to_le_bytes());
+        bmi.extend_from_slice(&2i32.to_le_bytes()); // width
+        bmi.extend_from_slice(&2i32.to_le_bytes()); // height (bottom-up)
+        bmi.extend_from_slice(&1u16.to_le_bytes()); // planes
+        bmi.extend_from_slice(&1u16.to_le_bytes()); // bpp
+        bmi.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        bmi.extend_from_slice(&8u32.to_le_bytes()); // image size
+        bmi.extend_from_slice(&[0u8; 16]); // ppm, colors used/important
+        bmi.extend_from_slice(&[0, 0, 0, 0, 255, 255, 255, 0]); // palette
+        let bits = [0b0100_0000, 0, 0, 0, 0b1000_0000, 0, 0, 0]; // bottom row first
+        let mut recs = emf_rec(24, &0x0000_00FFu32.to_le_bytes()); // SETTEXTCOLOR red
+        recs.extend_from_slice(&emf_rec(25, &0x0000_FF00u32.to_le_bytes())); // SETBKCOLOR green
+        recs.extend_from_slice(&emf_rec(37, &0x8000_0008u32.to_le_bytes())); // NULL_PEN
+        recs.extend_from_slice(&emf_pattern(93, &bmi, &bits));
+        recs.extend_from_slice(&emf_rec(37, &1u32.to_le_bytes()));
+        recs.extend_from_slice(&emf_rect);
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            green, red, green, red, //
+            red, green, red, green, //
+            green, red, green, red,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
     }
 
     /// Dashed cosmetic pens: PS_DASH/PS_DOT runs with bk-colour
