@@ -1192,6 +1192,10 @@ struct MetafilePenWiden {
     geometric: bool,
     cap: u32,
     join: u32,
+    /// Width is already in device units (stock pens and
+    /// ExtCreatePen PS_COSMETIC): the mapping does not scale
+    /// it. CreatePen widths are logical units and do scale.
+    device_width: bool,
 }
 
 impl MetafilePenWiden {
@@ -1199,6 +1203,7 @@ impl MetafilePenWiden {
         geometric: false,
         cap: 0,
         join: 0,
+        device_width: true,
     };
 }
 
@@ -1550,6 +1555,7 @@ fn metafile_pen(
     width: i64,
     colorref: u32,
     geometric: bool,
+    device_width: bool,
     palette: Option<&MetafilePalette>,
 ) -> MetafilePen {
     // Low nibble is the line style. End-cap/join bits only
@@ -1565,9 +1571,13 @@ fn metafile_pen(
             geometric,
             cap,
             join,
+            device_width: false,
         }
     } else {
-        MetafilePenWiden::COSMETIC
+        MetafilePenWiden {
+            device_width,
+            ..MetafilePenWiden::COSMETIC
+        }
     };
     let dash: &'static [i64] = match style & 0xF {
         1 => &[9, 3],             // PS_DASH
@@ -1811,6 +1821,9 @@ struct MetafileDc {
     /// Selected logical palette; `None` is the default
     /// palette. Saved/restored with the DC.
     palette: Option<Arc<MetafilePalette>>,
+    /// Mapping mode / window+viewport extents and origins /
+    /// world transform: DC state, saved/restored with it.
+    mapping: MetafileMapping,
 }
 
 impl Default for MetafileDc {
@@ -1839,8 +1852,29 @@ impl Default for MetafileDc {
             blocked: false,
             clip: None,
             palette: None,
+            mapping: MetafileMapping::default(),
         }
     }
+}
+
+/// Device width of a pen under `xform`: a device-width
+/// (stock / PS_COSMETIC) pen is unscaled; a logical width
+/// scales, and an anisotropic scale (elliptical pen) is not
+/// reproduced. `None` xform (unreproduced mapping) only
+/// passes for a device-width pen.
+fn pen_device_width(
+    width: i64,
+    widen: MetafilePenWiden,
+    xform: Option<MetafileXform>,
+) -> Option<i64> {
+    if widen.device_width {
+        return Some(width.max(1));
+    }
+    let xform = xform?;
+    if (xform.sx.abs() - xform.sy.abs()).abs() > 1e-9 * xform.sx.abs().max(xform.sy.abs()) {
+        return None;
+    }
+    MetafileXform::coord(width.max(1) as f64 * xform.sx.abs()).map(|w| w.max(1))
 }
 
 /// DC state plus the metafile object table and saved-DC stack.
@@ -1884,20 +1918,21 @@ impl MetafileState {
 
     /// Select an object into the DC. Selecting a region makes
     /// it the clip region (GDI SelectObject semantics), so the
-    /// caller passes the current mapping offset to convert its
-    /// logical rects to device coordinates; `None` (a scaled
-    /// mapping) fails only when a region is actually selected.
-    fn select(&mut self, index: usize, region_offset: Option<(i64, i64)>) -> Option<()> {
+    /// caller passes the current mapping transform to convert
+    /// its logical rects to device coordinates; `None` (an
+    /// unreproduced mapping) fails only when a region is
+    /// actually selected.
+    fn select(&mut self, index: usize, region_xform: Option<MetafileXform>) -> Option<()> {
         match self.objects.get(index).and_then(|slot| slot.as_ref())? {
             MetafileObject::Pen(pen) => self.dc.pen = *pen,
             MetafileObject::Brush(brush) => self.dc.brush = brush.clone(),
             MetafileObject::Region(rects) => {
-                let (ox, oy) = region_offset?;
+                let xform = region_xform?;
                 self.dc.clip = Some(
                     rects
                         .iter()
-                        .map(|&(l, t, r, b)| (l + ox, t + oy, r + ox, b + oy))
-                        .collect(),
+                        .map(|&r| xform.rect(r))
+                        .collect::<Option<_>>()?,
                 );
             }
             MetafileObject::Palette(palette) => self.dc.palette = Some(palette.clone()),
@@ -2310,19 +2345,24 @@ impl MetafileState {
     /// pen, and an unsupported pen fail the decode rather
     /// than guessing. No completed path is malformed, as with
     /// EMR_FLATTENPATH.
-    fn widen_path(&mut self) -> Option<()> {
+    fn widen_path(&mut self, xform: Option<MetafileXform>) -> Option<()> {
         let path = self.path.as_ref().filter(|path| !path.open)?;
         let (width, cap, join) = match self.dc.pen {
             MetafilePen::Solid {
                 width, dash, widen, ..
             } => {
-                if !widen.geometric && width <= 1 {
-                    return Some(()); // WidenPath fails: no-op
+                // The path is in device coordinates, so the
+                // pen width converts with the current mapping;
+                // a device-width-1 cosmetic pen stays the GDI
+                // WidenPath failure (no-op).
+                let device = pen_device_width(width, widen, xform)?;
+                if !widen.geometric && device <= 1 {
+                    return Some(());
                 }
                 if !dash.is_empty() {
                     return None;
                 }
-                (width, widen.cap, widen.join)
+                (device, widen.cap, widen.join)
             }
             MetafilePen::Null | MetafilePen::Unsupported => return None,
         };
@@ -2360,7 +2400,7 @@ impl MetafileState {
     /// from. A hatched pattern operand is only defined under
     /// OPAQUE bk mode; TRANSPARENT fails rather than guessing
     /// whether the background pixels participate in the ROP.
-    fn pattern_for(&self, rop: u32, offset: (i64, i64)) -> Option<MetafilePattern> {
+    fn pattern_for(&self, rop: u32, xform: MetafileXform) -> Option<MetafilePattern> {
         self.ensure_drawable()?;
         if metafile_rop_needs_pattern(rop) {
             match self.dc.brush {
@@ -2373,10 +2413,7 @@ impl MetafileState {
             brush: self.dc.brush.clone(),
             bk_color: self.dc.bk_color,
             text_color: self.dc.text_color,
-            org: (
-                self.dc.brush_org.0 + offset.0,
-                self.dc.brush_org.1 + offset.1,
-            ),
+            org: xform.point(self.dc.brush_org)?,
         })
     }
 
@@ -2399,34 +2436,75 @@ impl MetafileState {
         Some(())
     }
 
-    fn shape_snapshot(&self, geom: MetafileGeom, offset: (i64, i64)) -> Option<MetafileDraw> {
+    /// Brush origin in device coordinates. Only a hatched or
+    /// pattern brush reads it, so an unreproduced mapping
+    /// (`None`) passes for solid/null fills.
+    fn brush_org_device(
+        &self,
+        brush: &MetafileBrush,
+        xform: Option<MetafileXform>,
+    ) -> Option<(i64, i64)> {
+        match brush {
+            MetafileBrush::Hatched { .. } | MetafileBrush::Pattern { .. } => {
+                xform?.point(self.dc.brush_org)
+            }
+            _ => Some(xform.map_or((0, 0), |x| x.point(self.dc.brush_org).unwrap_or((0, 0)))),
+        }
+    }
+
+    /// Current pen with its width converted to device units.
+    fn pen_device(&self, xform: Option<MetafileXform>) -> Option<MetafilePen> {
+        Some(match self.dc.pen {
+            MetafilePen::Solid {
+                color,
+                width,
+                dash,
+                widen,
+            } => MetafilePen::Solid {
+                color,
+                width: pen_device_width(width, widen, xform)?,
+                dash,
+                widen,
+            },
+            other => other,
+        })
+    }
+
+    fn shape_snapshot(
+        &self,
+        geom: MetafileGeom,
+        pen: MetafilePen,
+        brush_org: (i64, i64),
+    ) -> Option<MetafileDraw> {
         Some(MetafileDraw::Shape(MetafileShape {
-            geom: geom.translated(offset),
+            geom,
             fill: self.dc.brush.clone(),
-            pen: self.dc.pen,
+            pen,
             rop2: self.dc.rop2,
             polyfill: self.dc.polyfill,
             bk_color: self.dc.bk_color,
             text_color: self.dc.text_color,
             bk_mode: self.dc.bk_mode,
-            brush_org: (
-                self.dc.brush_org.0 + offset.0,
-                self.dc.brush_org.1 + offset.1,
-            ),
+            brush_org,
             clip: self.effective_clip()?,
         }))
     }
 
     /// Build a filled/outlined shape draw from the current DC,
-    /// translated by the mapping offset. Fails when the current
-    /// pen/brush/ROP2/fill-rule is outside the reproduced subset.
-    fn shape(&self, geom: MetafileGeom, offset: (i64, i64)) -> Option<MetafileDraw> {
+    /// with logical geometry converted by the mapping `xform`.
+    /// Fails when the current pen/brush/ROP2/fill-rule is
+    /// outside the reproduced subset.
+    fn shape(&self, geom: MetafileGeom, xform: MetafileXform) -> Option<MetafileDraw> {
         self.ensure_drawable()?;
         if matches!(geom, MetafileGeom::Pixel(..)) {
             if !(1..=16).contains(&self.dc.rop2) {
                 return None;
             }
-            return self.shape_snapshot(geom, offset);
+            return self.shape_snapshot(
+                geom.transformed(xform)?,
+                self.dc.pen,
+                self.brush_org_device(&self.dc.brush, Some(xform))?,
+            );
         }
         let pen_only_arc = matches!(
             geom,
@@ -2463,14 +2541,22 @@ impl MetafileState {
         {
             return None;
         }
-        self.shape_snapshot(geom, offset)
+        self.shape_snapshot(
+            geom.transformed(xform)?,
+            self.pen_device(Some(xform))?,
+            self.brush_org_device(&self.dc.brush, Some(xform))?,
+        )
     }
 
     /// Build a pen-only polyline draw from the current DC.
-    fn lines(&self, polylines: Vec<Vec<(i64, i64)>>, offset: (i64, i64)) -> Option<MetafileDraw> {
+    fn lines(&self, polylines: Vec<Vec<(i64, i64)>>, xform: MetafileXform) -> Option<MetafileDraw> {
         self.ensure_drawable()?;
         self.validate_pen(false)?;
-        let mut draw = self.shape_snapshot(MetafileGeom::Lines(polylines), offset)?;
+        let mut draw = self.shape_snapshot(
+            MetafileGeom::Lines(polylines).transformed(xform)?,
+            self.pen_device(Some(xform))?,
+            self.brush_org_device(&self.dc.brush, Some(xform))?,
+        )?;
         if let MetafileDraw::Shape(shape) = &mut draw {
             shape.fill = MetafileBrush::Null;
         }
@@ -2481,14 +2567,14 @@ impl MetafileState {
     /// from rects already in device coordinates. `brush` is the
     /// brush the record names, or `None` for the DC brush
     /// (PaintRgn); InvertRgn ignores the brush. The mapping
-    /// `offset` only shifts the brush origin, keeping hatch /
+    /// `xform` only converts the brush origin, keeping hatch /
     /// pattern phase aligned with shapes drawn under it.
     fn region_draw(
         &self,
         rects: MetafileClip,
         op: MetafileRegionOp,
         brush: Option<MetafileBrush>,
-        offset: (i64, i64),
+        xform: Option<MetafileXform>,
     ) -> Option<MetafileDraw> {
         self.ensure_drawable()?;
         let fill = brush.unwrap_or_else(|| self.dc.brush.clone());
@@ -2500,6 +2586,7 @@ impl MetafileState {
                 return None;
             }
         }
+        let brush_org = self.brush_org_device(&fill, xform)?;
         Some(MetafileDraw::Shape(MetafileShape {
             geom: MetafileGeom::Region(rects, op),
             fill,
@@ -2509,27 +2596,24 @@ impl MetafileState {
             bk_color: self.dc.bk_color,
             text_color: self.dc.text_color,
             bk_mode: self.dc.bk_mode,
-            brush_org: (
-                self.dc.brush_org.0 + offset.0,
-                self.dc.brush_org.1 + offset.1,
-            ),
+            brush_org,
             clip: self.effective_clip()?,
         }))
     }
 
     /// Build a path draw (FillPath / StrokePath /
     /// StrokeAndFillPath, and pen-only PolyBezier/PolyDraw
-    /// outside a bracket). Figures are translated by
-    /// `translate` (zero for a recorded path, already in device
-    /// coordinates); `brush_org_offset` keeps hatch/pattern
-    /// phase aligned with shapes drawn under the mapping.
+    /// outside a bracket). Figures are already in device
+    /// coordinates; `xform` (the current mapping, `None` when
+    /// unreproduced) only converts the brush origin and the
+    /// pen width, keeping hatch/pattern phase aligned with
+    /// shapes drawn under the mapping.
     fn path_draw(
         &self,
         figures: Vec<MetafilePathFigure>,
         fill: bool,
         stroke: bool,
-        translate: (i64, i64),
-        brush_org_offset: (i64, i64),
+        xform: Option<MetafileXform>,
     ) -> Option<MetafileDraw> {
         self.ensure_drawable()?;
         if fill {
@@ -2554,15 +2638,17 @@ impl MetafileState {
         if stroke {
             self.validate_pen(false)?;
         }
+        let fill_brush = if fill {
+            self.dc.brush.clone()
+        } else {
+            MetafileBrush::Null
+        };
         Some(MetafileDraw::Shape(MetafileShape {
-            geom: MetafileGeom::Path(figures).translated(translate),
-            fill: if fill {
-                self.dc.brush.clone()
-            } else {
-                MetafileBrush::Null
-            },
+            geom: MetafileGeom::Path(figures),
+            brush_org: self.brush_org_device(&fill_brush, xform)?,
+            fill: fill_brush,
             pen: if stroke {
-                self.dc.pen
+                self.pen_device(xform)?
             } else {
                 MetafilePen::Null
             },
@@ -2571,10 +2657,6 @@ impl MetafileState {
             bk_color: self.dc.bk_color,
             text_color: self.dc.text_color,
             bk_mode: self.dc.bk_mode,
-            brush_org: (
-                self.dc.brush_org.0 + brush_org_offset.0,
-                self.dc.brush_org.1 + brush_org_offset.1,
-            ),
             clip: self.effective_clip()?,
         }))
     }
@@ -2763,50 +2845,68 @@ enum MetafileGeom {
 }
 
 impl MetafileGeom {
-    fn translated(self, (ox, oy): (i64, i64)) -> Self {
-        let pt = |(x, y): (i64, i64)| (x.saturating_add(ox), y.saturating_add(oy));
-        match self {
-            Self::Rect(l, t, r, b) => Self::Rect(l + ox, t + oy, r + ox, b + oy),
+    /// Logical geometry to device geometry under `xform`.
+    /// Rect-like bounds normalize under mirroring; an arc's
+    /// parametric angles mirror with the axes (sweep flips
+    /// sign when exactly one axis mirrors).
+    fn transformed(self, xform: MetafileXform) -> Option<Self> {
+        let pt = |p: (i64, i64)| xform.point(p);
+        let pts = |groups: Vec<Vec<(i64, i64)>>| -> Option<Vec<Vec<(i64, i64)>>> {
+            groups
+                .into_iter()
+                .map(|g| g.into_iter().map(pt).collect())
+                .collect()
+        };
+        Some(match self {
+            Self::Rect(l, t, r, b) => {
+                let (l, t, r, b) = xform.rect((l, t, r, b))?;
+                Self::Rect(l, t, r, b)
+            }
             Self::Region(rects, op) => Self::Region(
                 rects
                     .into_iter()
-                    .map(|(l, t, r, b)| (l + ox, t + oy, r + ox, b + oy))
-                    .collect(),
+                    .map(|r| xform.rect(r))
+                    .collect::<Option<_>>()?,
                 op,
             ),
-            Self::Ellipse(l, t, r, b) => Self::Ellipse(l + ox, t + oy, r + ox, b + oy),
-            Self::RoundRect(l, t, r, b, cx, cy) => {
-                Self::RoundRect(l + ox, t + oy, r + ox, b + oy, cx, cy)
+            Self::Ellipse(l, t, r, b) => {
+                let (l, t, r, b) = xform.rect((l, t, r, b))?;
+                Self::Ellipse(l, t, r, b)
             }
-            Self::Polygons(polys) => Self::Polygons(
-                polys
-                    .into_iter()
-                    .map(|p| p.into_iter().map(pt).collect())
-                    .collect(),
-            ),
-            Self::Lines(lines) => Self::Lines(
-                lines
-                    .into_iter()
-                    .map(|p| p.into_iter().map(pt).collect())
-                    .collect(),
-            ),
+            Self::RoundRect(l, t, r, b, cx, cy) => {
+                let (l, t, r, b) = xform.rect((l, t, r, b))?;
+                let (cx, cy) = xform.size((cx, cy))?;
+                Self::RoundRect(l, t, r, b, cx, cy)
+            }
+            Self::Polygons(polys) => Self::Polygons(pts(polys)?),
+            Self::Lines(lines) => Self::Lines(pts(lines)?),
             Self::Path(figures) => Self::Path(
                 figures
                     .into_iter()
-                    .map(|figure| MetafilePathFigure {
-                        points: figure.points.into_iter().map(pt).collect(),
-                        closed: figure.closed,
+                    .map(|figure| {
+                        Some(MetafilePathFigure {
+                            points: figure.points.into_iter().map(pt).collect::<Option<_>>()?,
+                            closed: figure.closed,
+                        })
                     })
-                    .collect(),
+                    .collect::<Option<_>>()?,
             ),
-            Self::Pixel(x, y, color) => Self::Pixel(x + ox, y + oy, color),
+            Self::Pixel(x, y, color) => {
+                let (x, y) = pt((x, y))?;
+                Self::Pixel(x, y, color)
+            }
             Self::Arc(mut arc) => {
-                let (l, t, r, b) = arc.rect;
-                arc.rect = (l + ox, t + oy, r + ox, b + oy);
-                arc.connect = arc.connect.map(pt);
+                arc.rect = xform.rect(arc.rect)?;
+                arc.connect = match arc.connect {
+                    Some(p) => Some(pt(p)?),
+                    None => None,
+                };
+                let (gx, gy) = (xform.sx.signum(), xform.sy.signum());
+                arc.start = (gy * arc.start.sin()).atan2(gx * arc.start.cos());
+                arc.sweep *= gx * gy;
                 Self::Arc(arc)
             }
-        }
+        })
     }
 
     /// Inclusive-exclusive bounds (x, y, w, h) before pen width.
@@ -4032,30 +4132,209 @@ fn rasterize_metafile_shape(
     Some(())
 }
 
-/// Mapping state shared by the WMF/EMF walks: only identity-scale
-/// mappings (window ext == viewport ext) are reproduced; the
-/// origin offset is applied to destination rects.
-#[derive(Default)]
+/// Axis-aligned logical-to-device transform
+/// `device = (x*sx + tx, y*sy + ty)` with nonzero scales
+/// (negative scales mirror). Coordinates round to the nearest
+/// device pixel, as LPtoDP does.
+#[derive(Clone, Copy)]
+struct MetafileXform {
+    sx: f64,
+    sy: f64,
+    tx: f64,
+    ty: f64,
+}
+
+impl MetafileXform {
+    const IDENTITY: Self = Self {
+        sx: 1.0,
+        sy: 1.0,
+        tx: 0.0,
+        ty: 0.0,
+    };
+
+    fn coord(v: f64) -> Option<i64> {
+        let r = v.round();
+        (r.is_finite() && r.abs() <= (1i64 << 40) as f64).then_some(r as i64)
+    }
+
+    fn point(&self, (x, y): (i64, i64)) -> Option<(i64, i64)> {
+        Some((
+            Self::coord(x as f64 * self.sx + self.tx)?,
+            Self::coord(y as f64 * self.sy + self.ty)?,
+        ))
+    }
+
+    /// Logical rect (right/bottom exclusive) to device rect,
+    /// normalized so left <= right and top <= bottom even
+    /// under a mirroring scale.
+    fn rect(&self, (l, t, r, b): (i64, i64, i64, i64)) -> Option<(i64, i64, i64, i64)> {
+        let (x0, y0) = self.point((l, t))?;
+        let (x1, y1) = self.point((r, b))?;
+        Some((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)))
+    }
+
+    /// Logical dest rect `(x, y, w, h)` to a signed device
+    /// dest rect: a mirroring scale (or negative logical
+    /// size) keeps the size signed so the blit compositor
+    /// flips the source, as GDI mirroring does.
+    fn dest_rect(&self, (x, y, w, h): (i64, i64, i64, i64)) -> Option<(i64, i64, i64, i64)> {
+        let (x0, y0) = self.point((x, y))?;
+        let (x1, y1) = self.point((x.checked_add(w)?, y.checked_add(h)?))?;
+        Some((x0, y0, x1 - x0, y1 - y0))
+    }
+
+    /// Device size of a logical size (frame-region stroke).
+    fn size(&self, (w, h): (i64, i64)) -> Option<(i64, i64)> {
+        Some((
+            Self::coord(w as f64 * self.sx.abs())?,
+            Self::coord(h as f64 * self.sy.abs())?,
+        ))
+    }
+}
+
+/// Mapping state shared by the WMF/EMF walks, held in the DC
+/// so SaveDC/RestoreDC save and restore it as in GDI:
+/// MM_TEXT (extents ignored, 1 unit = 1 pixel),
+/// MM_ANISOTROPIC scaled window/viewport extents,
+/// MM_ISOTROPIC when the extents already give equal axis
+/// scales, and a diagonal world transform (scale/translate,
+/// incl. mirroring) composed under the page mapping.
+/// Anything else — fixed metric modes (MM_LOMETRIC etc.,
+/// whose scale is the playback device DPI), isotropic
+/// extents GDI would adjust to preserve aspect, a rotated/
+/// sheared world transform — yields no transform and fails
+/// the decode when actually drawn under, rather than
+/// returning wrong pixels; setting such a state and then
+/// replacing it before drawing is fine.
+#[derive(Clone)]
 struct MetafileMapping {
-    window_ext: Option<(i64, i64)>,
-    viewport_ext: Option<(i64, i64)>,
+    mode: u32,
+    window_ext: Option<(f64, f64)>,
+    viewport_ext: Option<(f64, f64)>,
     window_org: (i64, i64),
     viewport_org: (i64, i64),
+    /// XFORM eM11, eM12, eM21, eM22, eDx, eDy.
+    world: [f64; 6],
+}
+
+impl Default for MetafileMapping {
+    fn default() -> Self {
+        Self {
+            mode: 1, // MM_TEXT
+            window_ext: None,
+            viewport_ext: None,
+            window_org: (0, 0),
+            viewport_org: (0, 0),
+            world: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        }
+    }
 }
 
 impl MetafileMapping {
-    /// Destination offset for a blit under the current mapping, or
-    /// `None` when the mapping scales (not reproduced).
-    fn dest_offset(&self) -> Option<(i64, i64)> {
-        if let (Some(w), Some(v)) = (self.window_ext, self.viewport_ext) {
-            if w != v || w.0 == 0 || w.1 == 0 {
-                return None;
-            }
+    /// SetWindowExtEx/SetViewportExtEx with a zero component
+    /// fail in GDI and leave the extent unchanged.
+    fn set_window_ext(&mut self, x: i64, y: i64) {
+        if x != 0 && y != 0 {
+            self.window_ext = Some((x as f64, y as f64));
         }
-        Some((
-            self.viewport_org.0 - self.window_org.0,
-            self.viewport_org.1 - self.window_org.1,
-        ))
+    }
+
+    fn set_viewport_ext(&mut self, x: i64, y: i64) {
+        if x != 0 && y != 0 {
+            self.viewport_ext = Some((x as f64, y as f64));
+        }
+    }
+
+    /// ScaleWindowExtEx/ScaleViewportExtEx: multiply the
+    /// extent by (x_num/x_denom, y_num/y_denom). A zero
+    /// denominator or numerator fails in GDI (no change).
+    /// An extent never set starts from the GDI default
+    /// (1, 1), and the other extent is pinned to that
+    /// default so the scale is not lost.
+    fn scale_ext(&mut self, window: bool, xn: i64, xd: i64, yn: i64, yd: i64) {
+        if xn == 0 || xd == 0 || yn == 0 || yd == 0 {
+            return;
+        }
+        let (rx, ry) = (xn as f64 / xd as f64, yn as f64 / yd as f64);
+        let (ext, other) = if window {
+            (&mut self.window_ext, &mut self.viewport_ext)
+        } else {
+            (&mut self.viewport_ext, &mut self.window_ext)
+        };
+        let (ex, ey) = ext.unwrap_or((1.0, 1.0));
+        *ext = Some((ex * rx, ey * ry));
+        if other.is_none() {
+            *other = Some((1.0, 1.0));
+        }
+    }
+
+    fn set_world(&mut self, m: [f32; 6]) {
+        if m.iter().all(|v| v.is_finite()) {
+            self.world = m.map(|v| v as f64);
+        }
+    }
+
+    /// ModifyWorldTransform: MWT_IDENTITY resets (matrix
+    /// ignored), MWT_LEFTMULTIPLY applies the specified
+    /// transform first, then the current one;
+    /// MWT_RIGHTMULTIPLY applies the current one first.
+    /// An unknown mode fails in GDI and changes nothing.
+    fn modify_world(&mut self, m: [f32; 6], mode: u32) {
+        if !m.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let spec = m.map(|v| v as f64);
+        // second ∘ first for row-vector XFORMs.
+        let compose = |first: [f64; 6], second: [f64; 6]| {
+            [
+                first[0] * second[0] + first[1] * second[2],
+                first[0] * second[1] + first[1] * second[3],
+                first[2] * second[0] + first[3] * second[2],
+                first[2] * second[1] + first[3] * second[3],
+                first[4] * second[0] + first[5] * second[2] + second[4],
+                first[4] * second[1] + first[5] * second[3] + second[5],
+            ]
+        };
+        self.world = match mode {
+            1 => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            2 => compose(spec, self.world),
+            3 => compose(self.world, spec),
+            _ => return,
+        };
+    }
+
+    /// The current logical-to-device transform, or `None`
+    /// when the mapping is outside the reproduced subset.
+    /// With only one of window/viewport extents set the page
+    /// scale stays identity (the recorder sets both when it
+    /// scales); the origins always apply.
+    fn xform(&self) -> Option<MetafileXform> {
+        if self.world[1] != 0.0 || self.world[2] != 0.0 {
+            return None; // rotated/sheared world transform
+        }
+        let (px, py) = match self.mode {
+            1 => (1.0, 1.0), // MM_TEXT ignores the extents
+            7 | 8 => match (self.window_ext, self.viewport_ext) {
+                (Some(w), Some(v)) => (v.0 / w.0, v.1 / w.1),
+                _ => (1.0, 1.0),
+            },
+            _ => return None, // fixed metric modes need device DPI
+        };
+        if self.mode == 7 && (px.abs() - py.abs()).abs() > 1e-9 * px.abs().max(py.abs()) {
+            return None; // GDI would adjust an isotropic extent
+        }
+        let xform = MetafileXform {
+            sx: self.world[0] * px,
+            sy: self.world[3] * py,
+            tx: self.viewport_org.0 as f64 + (self.world[4] - self.window_org.0 as f64) * px,
+            ty: self.viewport_org.1 as f64 + (self.world[5] - self.window_org.1 as f64) * py,
+        };
+        (xform.sx != 0.0
+            && xform.sy != 0.0
+            && [xform.sx, xform.sy, xform.tx, xform.ty]
+                .iter()
+                .all(|v| v.is_finite()))
+        .then_some(xform)
     }
 }
 
@@ -4087,7 +4366,7 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT extents ignored, MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with already-equal axis scales, diagonal EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes, mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths convert through it). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines, hatch phase, and dash run lengths are a
@@ -4095,8 +4374,10 @@ impl MetafileMapping {
 /// recorded into a path), escapes, EMF+,
 /// user-style or wide
 /// geometric dashed pens, dashed pens on curved outlines,
-/// partial-scanline bands, scaled
-/// mappings — fails the decode rather than returning a partial
+/// partial-scanline bands, fixed metric map modes,
+/// isotropic extents GDI would adjust, rotated/sheared world
+/// transforms, anisotropic (elliptical) pen widths — fails
+/// the decode rather than returning a partial
 /// image (AC27 residual). A malformed/truncated tail after at
 /// least one complete drawing operation is tolerated, matching
 /// the lenient BMP/PNG paths.
@@ -4105,9 +4386,9 @@ fn decode_metafile_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
 }
 
 /// RGNDATA rect list (32-byte header + RECTs) converted to
-/// device coordinates with the mapping offset. Only
+/// device coordinates with the mapping transform. Only
 /// RDH_RECTANGLES data is reproduced.
-fn emf_rgn_data(data: &[u8], (ox, oy): (i64, i64)) -> Option<MetafileClip> {
+fn emf_rgn_data(data: &[u8], xform: MetafileXform) -> Option<MetafileClip> {
     if data.len() < 32 || rd_u32(data, 0)? < 32 || rd_u32(data, 4)? != 1 {
         return None; // not RDH_RECTANGLES region data
     }
@@ -4118,11 +4399,11 @@ fn emf_rgn_data(data: &[u8], (ox, oy): (i64, i64)) -> Option<MetafileClip> {
     (0..count)
         .map(|i| {
             let o = 32 + i * 16;
-            Some((
-                rd_i32(data, o)? as i64 + ox,
-                rd_i32(data, o + 4)? as i64 + oy,
-                rd_i32(data, o + 8)? as i64 + ox,
-                rd_i32(data, o + 12)? as i64 + oy,
+            xform.rect((
+                rd_i32(data, o)? as i64,
+                rd_i32(data, o + 4)? as i64,
+                rd_i32(data, o + 8)? as i64,
+                rd_i32(data, o + 12)? as i64,
             ))
         })
         .collect()
@@ -4199,7 +4480,6 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         bounds.2 - bounds.0 + 1,
         bounds.3 - bounds.1 + 1,
     );
-    let mut mapping = MetafileMapping::default();
     let mut state = MetafileState::default();
     if canvas.2 > 0 && canvas.3 > 0 {
         state.clip_bound = Some((canvas.0, canvas.1, canvas.0 + canvas.2, canvas.1 + canvas.3));
@@ -4330,6 +4610,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_i32(rec, 16)? as i64,
                         rd_u32(rec, 24)?,
                         false,
+                        false, // CreatePen width is logical
                         state.dc.palette.as_deref(),
                     )),
                 )?;
@@ -4348,6 +4629,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_i32(rec, 32)? as i64,
                         rd_u32(rec, 40)?,
                         style & 0x1_0000 != 0, // PS_GEOMETRIC
+                        style & 0x1_0000 == 0, // PS_COSMETIC: device width
                         state.dc.palette.as_deref(),
                     )
                 } else {
@@ -4374,7 +4656,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     state.select_stock(index & 0x7FFF_FFFF)?;
                 } else {
                     // EMF has no region objects to convert.
-                    state.select(index as usize, Some((0, 0)))?;
+                    state.select(index as usize, Some(MetafileXform::IDENTITY))?;
                 }
             }
             // EMR_DELETEOBJECT
@@ -4403,23 +4685,22 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 state.dc.brush_org = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64);
             }
 
-            // EMR_OFFSETCLIPRGN / EMR_EXCLUDECLIPRECT /
-            // EMR_INTERSECTCLIPRECT: clip rects are logical and
-            // convert with the current identity-scale mapping,
-            // then stay in device coordinates (later mapping
-            // changes do not move them, as in GDI).
+            // EMR_OFFSETCLIPRGN (device-unit offset) /
+            // EMR_EXCLUDECLIPRECT / EMR_INTERSECTCLIPRECT: clip
+            // rects are logical and convert with the current
+            // mapping, then stay in device coordinates (later
+            // mapping changes do not move them, as in GDI).
             26 => {
-                mapping.dest_offset()?;
                 state.clip_offset(rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64);
             }
             29 | 30 => {
-                let (ox, oy) = mapping.dest_offset()?;
-                let rect = (
-                    rd_i32(rec, 8)? as i64 + ox,
-                    rd_i32(rec, 12)? as i64 + oy,
-                    rd_i32(rec, 16)? as i64 + ox,
-                    rd_i32(rec, 20)? as i64 + oy,
-                );
+                let xform = state.dc.mapping.xform()?;
+                let rect = xform.rect((
+                    rd_i32(rec, 8)? as i64,
+                    rd_i32(rec, 12)? as i64,
+                    rd_i32(rec, 16)? as i64,
+                    rd_i32(rec, 20)? as i64,
+                ))?;
                 if kind == 29 {
                     state.clip_exclude_rect(rect)?;
                 } else {
@@ -4439,8 +4720,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     state.dc.clip = None;
                 } else {
                     let data = rec.get(16..16usize.checked_add(cb)?)?;
-                    let offset = mapping.dest_offset()?;
-                    let region = emf_rgn_data(data, offset)?;
+                    let xform = state.dc.mapping.xform()?;
+                    let region = emf_rgn_data(data, xform)?;
                     state.clip_combine(mode, region)?;
                 }
             }
@@ -4472,13 +4753,20 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     73 => (None, 28, MetafileRegionOp::Invert),
                     _ => (None, 28, MetafileRegionOp::Fill),
                 };
-                let offset = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
+                let op = match op {
+                    MetafileRegionOp::Frame(fw, fh) => {
+                        let (fw, fh) = xform.size((fw, fh))?;
+                        MetafileRegionOp::Frame(fw, fh)
+                    }
+                    other => other,
+                };
                 let rects = if cb == 0 {
                     Vec::new()
                 } else {
-                    emf_rgn_data(rec.get(data_off..data_off.checked_add(cb)?)?, offset)?
+                    emf_rgn_data(rec.get(data_off..data_off.checked_add(cb)?)?, xform)?
                 };
-                draws.push(state.region_draw(rects, op, brush, offset)?);
+                draws.push(state.region_draw(rects, op, brush, Some(xform))?);
             }
             // EMR_SETMETARGN: fold the clip into the meta region.
             28 => state.set_meta_rgn()?,
@@ -4524,14 +4812,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             62 | 63 | 64 => {
                 let figures = state.take_completed_path()?;
                 if !figures.is_empty() {
-                    let brush_org_offset = mapping.dest_offset().unwrap_or((0, 0));
-                    draws.push(state.path_draw(
-                        figures,
-                        kind != 64,
-                        kind != 62,
-                        (0, 0),
-                        brush_org_offset,
-                    )?);
+                    let xform = state.dc.mapping.xform();
+                    draws.push(state.path_draw(figures, kind != 64, kind != 62, xform)?);
                 }
             }
             65 => {
@@ -4539,7 +4821,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     return None;
                 }
             }
-            66 => state.widen_path()?,
+            66 => state.widen_path(state.dc.mapping.xform())?,
             67 => {
                 let mode = rd_u32(rec, 8)?;
                 if !matches!(state.dc.polyfill, 1 | 2) {
@@ -4554,33 +4836,29 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             27 => {
                 let to = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64);
                 if state.path_open() {
-                    let (ox, oy) = mapping.dest_offset()?;
-                    state.path_move_to((to.0 + ox, to.1 + oy), to)?;
+                    let xform = state.dc.mapping.xform()?;
+                    state.path_move_to(xform.point(to)?, to)?;
                 }
                 state.dc.cur = to;
             }
             54 => {
                 let to = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64);
-                let offset = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 if state.path_open() {
                     let cur = state.dc.cur;
-                    state.path_line_to(
-                        (to.0 + offset.0, to.1 + offset.1),
-                        (cur.0 + offset.0, cur.1 + offset.1),
-                        cur,
-                    )?;
+                    state.path_line_to(xform.point(to)?, xform.point(cur)?, cur)?;
                 } else {
-                    draws.push(state.lines(vec![vec![state.dc.cur, to]], offset)?);
+                    draws.push(state.lines(vec![vec![state.dc.cur, to]], xform)?);
                 }
                 state.dc.cur = to;
             }
             // EMR_SETPIXELV: point, colour.
             15 => {
                 let color = metafile_color(rd_u32(rec, 16)?, state.dc.palette.as_deref())?;
-                let offset = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 draws.push(state.shape(
                     MetafileGeom::Pixel(rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64, color),
-                    offset,
+                    xform,
                 )?);
             }
             // EMR_ELLIPSE / EMR_RECTANGLE / EMR_ROUNDRECT
@@ -4591,40 +4869,34 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     rd_i32(rec, 16)? as i64,
                     rd_i32(rec, 20)? as i64,
                 );
-                let offset = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
+                let geom = match kind {
+                    42 => MetafileGeom::Ellipse(l, t, r, b),
+                    43 => MetafileGeom::Rect(l, t, r, b),
+                    _ => MetafileGeom::RoundRect(
+                        l,
+                        t,
+                        r,
+                        b,
+                        rd_i32(rec, 24)? as i64,
+                        rd_i32(rec, 28)? as i64,
+                    ),
+                };
                 if state.path_open() {
-                    // Closed figure, flattened, in device coords.
-                    let points = match kind {
-                        42 => flatten_ellipse(l, t, r, b),
-                        43 => vec![(l, t), (r, t), (r, b), (l, b)],
-                        _ => flatten_roundrect(
-                            l,
-                            t,
-                            r,
-                            b,
-                            rd_i32(rec, 24)? as i64,
-                            rd_i32(rec, 28)? as i64,
-                        ),
+                    // Closed figure, flattened in device coords.
+                    let points = match geom.transformed(xform)? {
+                        MetafileGeom::Ellipse(l, t, r, b) => flatten_ellipse(l, t, r, b),
+                        MetafileGeom::Rect(l, t, r, b) => {
+                            vec![(l, t), (r, t), (r, b), (l, b)]
+                        }
+                        MetafileGeom::RoundRect(l, t, r, b, cx, cy) => {
+                            flatten_roundrect(l, t, r, b, cx, cy)
+                        }
+                        _ => return None,
                     };
-                    let points: Vec<(i64, i64)> = points
-                        .into_iter()
-                        .map(|(x, y)| (x + offset.0, y + offset.1))
-                        .collect();
                     state.path_add_figure(points, true)?;
                 } else {
-                    let geom = match kind {
-                        42 => MetafileGeom::Ellipse(l, t, r, b),
-                        43 => MetafileGeom::Rect(l, t, r, b),
-                        _ => MetafileGeom::RoundRect(
-                            l,
-                            t,
-                            r,
-                            b,
-                            rd_i32(rec, 24)? as i64,
-                            rd_i32(rec, 28)? as i64,
-                        ),
-                    };
-                    draws.push(state.shape(geom, offset)?);
+                    draws.push(state.shape(geom, xform)?);
                 }
             }
             // EMR_ARC / EMR_CHORD / EMR_PIE / EMR_ARCTO: rclBox,
@@ -4652,9 +4924,9 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     state.dc.arc_direction,
                     connect,
                 )?;
-                let offset = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 if state.path_open() {
-                    let MetafileGeom::Arc(arc) = &geom else {
+                    let MetafileGeom::Arc(arc) = geom.transformed(xform)? else {
                         return None;
                     };
                     let mut points = Vec::new();
@@ -4665,23 +4937,19 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         let (cx, cy, _, _) = arc.centre_radii();
                         points.push((cx.round() as i64, cy.round() as i64));
                     }
-                    points.extend(flatten_arc(arc));
-                    let points: Vec<(i64, i64)> = points
-                        .into_iter()
-                        .map(|(x, y)| (x + offset.0, y + offset.1))
-                        .collect();
+                    points.extend(flatten_arc(&arc));
                     if kind == 55 {
                         // ArcTo continues the current figure.
                         let cur = state.dc.cur;
                         for point in points {
-                            state.path_line_to(point, (cur.0 + offset.0, cur.1 + offset.1), cur)?;
+                            state.path_line_to(point, xform.point(cur)?, cur)?;
                         }
                     } else {
                         let closed = arc.kind != MetafileArcKind::Arc;
                         state.path_add_figure(points, closed)?;
                     }
                 } else {
-                    draws.push(state.shape(geom, offset)?);
+                    draws.push(state.shape(geom, xform)?);
                 }
                 if kind == 55 {
                     state.dc.cur = end_px;
@@ -4699,27 +4967,23 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     f32::from_bits(rd_u32(rec, 24)?),
                     Some(state.dc.cur),
                 )?;
-                let offset = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 if state.path_open() {
-                    let MetafileGeom::Arc(arc) = &geom else {
+                    let MetafileGeom::Arc(arc) = geom.transformed(xform)? else {
                         return None;
                     };
                     let mut points = Vec::new();
                     if let Some(from) = arc.connect {
                         points.push(from);
                     }
-                    points.extend(flatten_arc(arc));
-                    let points: Vec<(i64, i64)> = points
-                        .into_iter()
-                        .map(|(x, y)| (x + offset.0, y + offset.1))
-                        .collect();
+                    points.extend(flatten_arc(&arc));
                     // AngleArc continues the current figure.
                     let cur = state.dc.cur;
                     for point in points {
-                        state.path_line_to(point, (cur.0 + offset.0, cur.1 + offset.1), cur)?;
+                        state.path_line_to(point, xform.point(cur)?, cur)?;
                     }
                 } else {
-                    draws.push(state.shape(geom, offset)?);
+                    draws.push(state.shape(geom, xform)?);
                 }
                 state.dc.cur = end_px;
             }
@@ -4728,23 +4992,19 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // path bracket they record figures instead of drawing.
             3 | 4 | 6 | 86 | 87 | 89 => {
                 let points = emf_points(rec, matches!(kind, 86 | 87 | 89))?;
-                let offset = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 if state.path_open() {
                     let device: Vec<(i64, i64)> = points
                         .iter()
-                        .map(|&(x, y)| (x + offset.0, y + offset.1))
-                        .collect();
+                        .map(|&p| xform.point(p))
+                        .collect::<Option<_>>()?;
                     match kind {
                         3 | 86 => state.path_add_figure(device, true)?,
                         4 | 87 => state.path_add_figure(device, false)?,
                         _ => {
                             let cur = state.dc.cur;
                             for point in device {
-                                state.path_line_to(
-                                    point,
-                                    (cur.0 + offset.0, cur.1 + offset.1),
-                                    cur,
-                                )?;
+                                state.path_line_to(point, xform.point(cur)?, cur)?;
                             }
                             if let Some(&last) = points.last() {
                                 state.dc.cur = last;
@@ -4754,9 +5014,9 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 } else {
                     match kind {
                         3 | 86 => {
-                            draws.push(state.shape(MetafileGeom::Polygons(vec![points]), offset)?)
+                            draws.push(state.shape(MetafileGeom::Polygons(vec![points]), xform)?)
                         }
-                        4 | 87 => draws.push(state.lines(vec![points], offset)?),
+                        4 | 87 => draws.push(state.lines(vec![points], xform)?),
                         _ => {
                             // POLYLINETO starts at the current position
                             // and leaves it at the last point.
@@ -4765,7 +5025,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                             if let Some(&last) = points.last() {
                                 state.dc.cur = last;
                             }
-                            draws.push(state.lines(vec![line], offset)?);
+                            draws.push(state.lines(vec![line], xform)?);
                         }
                     }
                 }
@@ -4801,19 +5061,19 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     split.push(all[at..at + n].to_vec());
                     at += n;
                 }
-                let offset = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 if state.path_open() {
                     for group in split {
                         let device: Vec<(i64, i64)> = group
                             .into_iter()
-                            .map(|(x, y)| (x + offset.0, y + offset.1))
-                            .collect();
+                            .map(|p| xform.point(p))
+                            .collect::<Option<_>>()?;
                         state.path_add_figure(device, matches!(kind, 8 | 91))?;
                     }
                 } else if matches!(kind, 8 | 91) {
-                    draws.push(state.shape(MetafileGeom::Polygons(split), offset)?);
+                    draws.push(state.shape(MetafileGeom::Polygons(split), xform)?);
                 } else {
-                    draws.push(state.lines(split, offset)?);
+                    draws.push(state.lines(split, xform)?);
                 }
             }
             // EMR_POLYBEZIER (2) / EMR_POLYBEZIERTO (5) and the
@@ -4823,7 +5083,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // recorded into the current figure inside one.
             2 | 5 | 85 | 88 => {
                 let points = emf_points(rec, matches!(kind, 85 | 88))?;
-                let offset = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 let (start, rest): ((i64, i64), &[(i64, i64)]) = if matches!(kind, 2 | 85) {
                     match points.split_first() {
                         Some((&first, rest)) => (first, rest),
@@ -4832,7 +5092,11 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 } else {
                     (state.dc.cur, &points)
                 };
-                let line = bezier_chain(start, rest)?;
+                let device_rest: Vec<(i64, i64)> = rest
+                    .iter()
+                    .map(|&p| xform.point(p))
+                    .collect::<Option<_>>()?;
+                let line = bezier_chain(xform.point(start)?, &device_rest)?;
                 if let Some(&last) = points.last() {
                     if matches!(kind, 5 | 88) {
                         state.dc.cur = last;
@@ -4840,22 +5104,18 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }
                 if state.path_open() {
                     if matches!(kind, 2 | 85) {
-                        state.path_move_to((start.0 + offset.0, start.1 + offset.1), start)?;
+                        state.path_move_to(xform.point(start)?, start)?;
                     }
                     let cur = start;
-                    for &(x, y) in line.iter().skip(1) {
-                        state.path_line_to(
-                            (x + offset.0, y + offset.1),
-                            (cur.0 + offset.0, cur.1 + offset.1),
-                            cur,
-                        )?;
+                    for &point in line.iter().skip(1) {
+                        state.path_line_to(point, xform.point(cur)?, cur)?;
                     }
                 } else {
                     let figure = MetafilePathFigure {
                         points: line,
                         closed: false,
                     };
-                    draws.push(state.path_draw(vec![figure], false, true, offset, offset)?);
+                    draws.push(state.path_draw(vec![figure], false, true, Some(xform))?);
                 }
             }
             // EMR_POLYDRAW (56): bounds, count, points, then one
@@ -4866,7 +5126,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 let points = emf_points(rec, false)?;
                 let types_off = 28usize.checked_add(points.len().checked_mul(8)?)?;
                 let types = rec.get(types_off..types_off.checked_add(points.len())?)?;
-                let offset = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 let mut figures: Vec<MetafilePathFigure> = Vec::new();
                 let mut i = 0usize;
                 while i < points.len() {
@@ -4932,44 +5192,69 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         *last.points.last().unwrap()
                     };
                 }
+                let figures: Vec<MetafilePathFigure> = figures
+                    .into_iter()
+                    .map(|figure| {
+                        Some(MetafilePathFigure {
+                            points: figure
+                                .points
+                                .into_iter()
+                                .map(|p| xform.point(p))
+                                .collect::<Option<_>>()?,
+                            closed: figure.closed,
+                        })
+                    })
+                    .collect::<Option<_>>()?;
                 if state.path_open() {
                     for figure in figures {
-                        let device: Vec<(i64, i64)> = figure
-                            .points
-                            .into_iter()
-                            .map(|(x, y)| (x + offset.0, y + offset.1))
-                            .collect();
-                        state.path_add_figure(device, figure.closed)?;
+                        state.path_add_figure(figure.points, figure.closed)?;
                     }
                 } else {
-                    draws.push(state.path_draw(figures, false, true, offset, offset)?);
+                    draws.push(state.path_draw(figures, false, true, Some(xform))?);
                 }
             }
-            // EMR_SETWINDOWEXTEX / SETVIEWPORTEXTEX / orgs: (cx, cy)/(x, y)
-            9 => mapping.window_ext = Some((rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64)),
-            11 => mapping.viewport_ext = Some((rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64)),
-            10 => mapping.window_org = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64),
-            12 => mapping.viewport_org = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64),
-            // EMR_SETMAPMODE: only MM_TEXT / MM_ISOTROPIC /
-            // MM_ANISOTROPIC with identity extents are reproduced.
+            // EMR_SETWINDOWEXTEX / SETVIEWPORTEXTEX / orgs:
+            // (cx, cy)/(x, y). EMR_SCALEWINDOWEXTEX (31) /
+            // EMR_SCALEVIEWPORTEXTEX (32): xNum, xDenom, yNum,
+            // yDenom ratios multiplying the extent.
+            9 => state
+                .dc
+                .mapping
+                .set_window_ext(rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64),
+            11 => state
+                .dc
+                .mapping
+                .set_viewport_ext(rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64),
+            10 => state.dc.mapping.window_org = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64),
+            12 => state.dc.mapping.viewport_org = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64),
+            31 | 32 => state.dc.mapping.scale_ext(
+                kind == 31,
+                rd_i32(rec, 8)? as i64,
+                rd_i32(rec, 12)? as i64,
+                rd_i32(rec, 16)? as i64,
+                rd_i32(rec, 20)? as i64,
+            ),
+            // EMR_SETMAPMODE: an out-of-range mode fails in GDI
+            // and leaves the mode unchanged; fixed metric modes
+            // are stored and fail only when drawn under.
             17 => {
-                if !matches!(rd_u32(rec, 8)?, 1 | 7 | 8) {
-                    return None;
+                let mode = rd_u32(rec, 8)?;
+                if (1..=8).contains(&mode) {
+                    state.dc.mapping.mode = mode;
                 }
             }
-            // EMR_SETWORLDTRANSFORM: identity matrix only.
-            35 => {
-                let m: Vec<f32> = (0..6)
+            // EMR_SETWORLDTRANSFORM / EMR_MODIFYWORLDTRANSFORM
+            // (matrix, then the MWT_* mode).
+            35 | 36 => {
+                let m: [f32; 6] = (0..6)
                     .map(|i| rd_u32(rec, 8 + i * 4).map(f32::from_bits))
-                    .collect::<Option<_>>()?;
-                if m != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
-                    return None;
-                }
-            }
-            // EMR_MODIFYWORLDTRANSFORM: MWT_IDENTITY reset only.
-            36 => {
-                if rd_u32(rec, 32)? != 1 {
-                    return None;
+                    .collect::<Option<Vec<_>>>()?
+                    .try_into()
+                    .ok()?;
+                if kind == 35 {
+                    state.dc.mapping.set_world(m);
+                } else {
+                    state.dc.mapping.modify_world(m, rd_u32(rec, 32)?);
                 }
             }
             // EMR_GDICOMMENT: plain comments are inert, but an
@@ -5037,19 +5322,21 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if m != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
                     return None;
                 }
-                let (ox, oy) = mapping.dest_offset()?;
-                let dest = (
-                    rd_i32(rec, 24)? as i64 + ox,
-                    rd_i32(rec, 28)? as i64 + oy,
+                let xform = state.dc.mapping.xform()?;
+                let logical_dest = (
+                    rd_i32(rec, 24)? as i64,
+                    rd_i32(rec, 28)? as i64,
                     rd_i32(rec, 32)? as i64,
                     rd_i32(rec, 36)? as i64,
                 );
+                let dest = xform.dest_rect(logical_dest)?;
                 let src = if kind == 76 {
+                    // BitBlt source size is the logical dest size.
                     (
                         rd_i32(rec, 44)? as i64,
                         rd_i32(rec, 48)? as i64,
-                        dest.2,
-                        dest.3,
+                        logical_dest.2,
+                        logical_dest.3,
                     )
                 } else {
                     (
@@ -5062,7 +5349,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 // MS-EMF requires positive dest/src sizes for
                 // AlphaBlend/TransparentBlt (no mirroring).
                 if matches!(kind, 114 | 116)
-                    && (dest.2 <= 0 || dest.3 <= 0 || src.2 <= 0 || src.3 <= 0)
+                    && (logical_dest.2 <= 0 || logical_dest.3 <= 0 || src.2 <= 0 || src.3 <= 0)
                 {
                     return None;
                 }
@@ -5096,8 +5383,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     None
                 };
                 let pattern = match op {
-                    MetafileOp::Rop(rop) => state.pattern_for(rop, (ox, oy))?,
-                    _ => state.pattern_for(ROP_SRCCOPY, (ox, oy))?,
+                    MetafileOp::Rop(rop) => state.pattern_for(rop, xform)?,
+                    _ => state.pattern_for(ROP_SRCCOPY, xform)?,
                 };
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
@@ -5132,24 +5419,25 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if m != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
                     return None;
                 }
-                let (ox, oy) = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 let (op, src, dest, plg, cover) = if kind == 78 {
                     let rop4 = rd_u32(rec, 40)?;
                     let (fore, back) = ((rop4 >> 16) as u8, (rop4 >> 24) as u8);
                     if !metafile_rop_table_supported(fore) || !metafile_rop_table_supported(back) {
                         return None;
                     }
-                    let dest = (
-                        rd_i32(rec, 24)? as i64 + ox,
-                        rd_i32(rec, 28)? as i64 + oy,
+                    let logical_dest = (
+                        rd_i32(rec, 24)? as i64,
+                        rd_i32(rec, 28)? as i64,
                         rd_i32(rec, 32)? as i64,
                         rd_i32(rec, 36)? as i64,
                     );
+                    let dest = xform.dest_rect(logical_dest)?;
                     let src = (
                         rd_i32(rec, 44)? as i64,
                         rd_i32(rec, 48)? as i64,
-                        dest.2,
-                        dest.3,
+                        logical_dest.2,
+                        logical_dest.3,
                     );
                     (
                         MetafileOp::Rop4(rop4),
@@ -5160,9 +5448,9 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     )
                 } else {
                     let points = [
-                        (rd_i32(rec, 24)? as i64 + ox, rd_i32(rec, 28)? as i64 + oy),
-                        (rd_i32(rec, 32)? as i64 + ox, rd_i32(rec, 36)? as i64 + oy),
-                        (rd_i32(rec, 40)? as i64 + ox, rd_i32(rec, 44)? as i64 + oy),
+                        xform.point((rd_i32(rec, 24)? as i64, rd_i32(rec, 28)? as i64))?,
+                        xform.point((rd_i32(rec, 32)? as i64, rd_i32(rec, 36)? as i64))?,
+                        xform.point((rd_i32(rec, 40)? as i64, rd_i32(rec, 44)? as i64))?,
                     ];
                     let src = (
                         rd_i32(rec, 48)? as i64,
@@ -5251,7 +5539,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     } else {
                         ROP_SRCCOPY
                     },
-                    (ox, oy),
+                    xform,
                 )?;
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
@@ -5292,7 +5580,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if (rd_u32(rec, 72)? as i64) < img.height as i64 {
                     return None; // partial scanline band
                 }
-                let (ox, oy) = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 // ySrc is measured from the DIB origin: lower-left
                 // for bottom-up, upper-left for top-down.
                 let src_y = if top_down {
@@ -5303,17 +5591,17 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (rd_i32(rec, 32)? as i64, src_y, cx, cy),
-                    dest: (
-                        rd_i32(rec, 24)? as i64 + ox,
-                        rd_i32(rec, 28)? as i64 + oy,
+                    dest: xform.dest_rect((
+                        rd_i32(rec, 24)? as i64,
+                        rd_i32(rec, 28)? as i64,
                         cx,
                         cy,
-                    ),
+                    ))?,
                     op: MetafileOp::Rop(ROP_SRCCOPY),
                     mask: None,
                     alpha: None,
                     plg: None,
-                    pattern: state.pattern_for(ROP_SRCCOPY, (ox, oy))?,
+                    pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
                     clip: state.effective_clip()?,
                 }));
             }
@@ -5339,7 +5627,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
                     None => return None,
                 };
-                let (ox, oy) = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (
@@ -5348,17 +5636,17 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         rd_i32(rec, 40)? as i64,
                         rd_i32(rec, 44)? as i64,
                     ),
-                    dest: (
-                        rd_i32(rec, 24)? as i64 + ox,
-                        rd_i32(rec, 28)? as i64 + oy,
+                    dest: xform.dest_rect((
+                        rd_i32(rec, 24)? as i64,
+                        rd_i32(rec, 28)? as i64,
                         rd_i32(rec, 72)? as i64,
                         rd_i32(rec, 76)? as i64,
-                    ),
+                    ))?,
                     op: MetafileOp::Rop(rop),
                     mask: None,
                     alpha: None,
                     plg: None,
-                    pattern: state.pattern_for(rop, (ox, oy))?,
+                    pattern: state.pattern_for(rop, xform)?,
                     clip: state.effective_clip()?,
                 }));
             }
@@ -5441,7 +5729,6 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     if !matches!(rd_u16(header, 4)?, 0x0100 | 0x0300) {
         return None;
     }
-    let mut mapping = MetafileMapping::default();
     let mut state = MetafileState::default();
     let mut draws: Vec<MetafileDraw> = Vec::new();
     let mut off = header_off + 18;
@@ -5522,6 +5809,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 p(1)?,
                 rd_u32(rec, 12)?,
                 false,
+                false, // CreatePen width is logical
                 state.dc.palette.as_deref(),
             ))),
             // META_CREATEBRUSHINDIRECT: style, colour, hatch.
@@ -5535,17 +5823,17 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             0x06FF => state.alloc(wmf_region_object(rec)),
             // META_SELECTOBJECT / META_DELETEOBJECT. Selecting a
             // region clips to it, converted with the mapping.
-            0x012D => state.select(rd_u16(rec, 6)? as usize, mapping.dest_offset())?,
+            0x012D => state.select(rd_u16(rec, 6)? as usize, state.dc.mapping.xform())?,
             0x01F0 => state.delete(rd_u16(rec, 6)? as usize),
             // META_SELECTCLIPREGION: region becomes the clip.
             0x012C => {
                 let rects = state.region_object(rd_u16(rec, 6)? as usize)?;
-                let (ox, oy) = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 state.dc.clip = Some(
                     rects
                         .iter()
-                        .map(|&(l, t, r, b)| (l + ox, t + oy, r + ox, b + oy))
-                        .collect(),
+                        .map(|&r| xform.rect(r))
+                        .collect::<Option<_>>()?,
                 );
             }
             // META_FILLREGION (region, brush) / META_FRAMEREGION
@@ -5571,12 +5859,19 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     0x012A => (None, MetafileRegionOp::Invert),
                     _ => (None, MetafileRegionOp::Fill),
                 };
-                let offset = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
+                let op = match op {
+                    MetafileRegionOp::Frame(fw, fh) => {
+                        let (fw, fh) = xform.size((fw, fh))?;
+                        MetafileRegionOp::Frame(fw, fh)
+                    }
+                    other => other,
+                };
                 let rects = rects
                     .iter()
-                    .map(|&(l, t, r, b)| (l + offset.0, t + offset.1, r + offset.0, b + offset.1))
-                    .collect();
-                draws.push(state.region_draw(rects, op, brush, offset)?);
+                    .map(|&r| xform.rect(r))
+                    .collect::<Option<_>>()?;
+                draws.push(state.region_draw(rects, op, brush, Some(xform))?);
             }
             // META_SAVEDC / META_RESTOREDC
             0x001E => state.save_dc(),
@@ -5603,12 +5898,11 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // convert with the current mapping and then stay in
             // device coordinates.
             0x0220 => {
-                mapping.dest_offset()?;
                 state.clip_offset(p(1)?, p(0)?);
             }
             0x0415 | 0x0416 => {
-                let (ox, oy) = mapping.dest_offset()?;
-                let rect = (p(3)? + ox, p(2)? + oy, p(1)? + ox, p(0)? + oy);
+                let xform = state.dc.mapping.xform()?;
+                let rect = xform.rect((p(3)?, p(2)?, p(1)?, p(0)?))?;
                 if function == 0x0415 {
                     state.clip_exclude_rect(rect)?;
                 } else {
@@ -5619,15 +5913,15 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             0x0214 => state.dc.cur = (p(1)?, p(0)?),
             0x0213 => {
                 let to = (p(1)?, p(0)?);
-                let offset = mapping.dest_offset()?;
-                draws.push(state.lines(vec![vec![state.dc.cur, to]], offset)?);
+                let xform = state.dc.mapping.xform()?;
+                draws.push(state.lines(vec![vec![state.dc.cur, to]], xform)?);
                 state.dc.cur = to;
             }
             // META_SETPIXEL: colour, y, x.
             0x041F => {
                 let color = metafile_color(rd_u32(rec, 6)?, state.dc.palette.as_deref())?;
-                let offset = mapping.dest_offset()?;
-                draws.push(state.shape(MetafileGeom::Pixel(p(3)?, p(2)?, color), offset)?);
+                let xform = state.dc.mapping.xform()?;
+                draws.push(state.shape(MetafileGeom::Pixel(p(3)?, p(2)?, color), xform)?);
             }
             // META_ELLIPSE / META_RECTANGLE: bottom, right, top,
             // left. META_ROUNDRECT: ellipse height/width first.
@@ -5637,14 +5931,14 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 } else {
                     MetafileGeom::Rect(p(3)?, p(2)?, p(1)?, p(0)?)
                 };
-                let offset = mapping.dest_offset()?;
-                draws.push(state.shape(geom, offset)?);
+                let xform = state.dc.mapping.xform()?;
+                draws.push(state.shape(geom, xform)?);
             }
             0x061C => {
-                let offset = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 draws.push(state.shape(
                     MetafileGeom::RoundRect(p(5)?, p(4)?, p(3)?, p(2)?, p(1)?, p(0)?),
-                    offset,
+                    xform,
                 )?);
             }
             // META_ARC / META_PIE / META_CHORD: yEnd, xEnd,
@@ -5665,8 +5959,8 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     1,
                     None,
                 )?;
-                let offset = mapping.dest_offset()?;
-                draws.push(state.shape(geom, offset)?);
+                let xform = state.dc.mapping.xform()?;
+                draws.push(state.shape(geom, xform)?);
             }
             // META_POLYGON / META_POLYLINE: count, then (x, y)
             // point pairs.
@@ -5678,11 +5972,11 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 let points: Vec<(i64, i64)> = (0..count as usize)
                     .map(|i| Some((p(1 + i * 2)?, p(2 + i * 2)?)))
                     .collect::<Option<_>>()?;
-                let offset = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 if function == 0x0324 {
-                    draws.push(state.shape(MetafileGeom::Polygons(vec![points]), offset)?);
+                    draws.push(state.shape(MetafileGeom::Polygons(vec![points]), xform)?);
                 } else {
-                    draws.push(state.lines(vec![points], offset)?);
+                    draws.push(state.lines(vec![points], xform)?);
                 }
             }
             // META_POLYPOLYGON: polygon count, per-polygon point
@@ -5706,8 +6000,8 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     at += n as usize * 2;
                     split.push(poly);
                 }
-                let offset = mapping.dest_offset()?;
-                draws.push(state.shape(MetafileGeom::Polygons(split), offset)?);
+                let xform = state.dc.mapping.xform()?;
+                draws.push(state.shape(MetafileGeom::Polygons(split), xform)?);
             }
             // META_PATBLT: rop, height, width, y, x. Only the
             // PatBlt ROP set (PATCOPY/PATINVERT/DSTINVERT/
@@ -5720,23 +6014,26 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 ) {
                     return None;
                 }
-                let offset = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img: metafile_dummy_img(),
                     src: (0, 0, 1, 1),
-                    dest: (p(5)? + offset.0, p(4)? + offset.1, p(3)?, p(2)?),
+                    dest: xform.dest_rect((p(5)?, p(4)?, p(3)?, p(2)?))?,
                     op: MetafileOp::Rop(rop),
                     mask: None,
                     alpha: None,
                     plg: None,
-                    pattern: state.pattern_for(rop, offset)?,
+                    pattern: state.pattern_for(rop, xform)?,
                     clip: state.effective_clip()?,
                 }));
             }
-            // META_SETMAPMODE: identity-scale modes only (see EMF).
+            // META_SETMAPMODE: as EMF, an out-of-range mode is
+            // a failed call (no change); fixed metric modes
+            // fail only when drawn under.
             0x0103 => {
-                if !matches!(rd_u16(rec, 6)?, 1 | 7 | 8) {
-                    return None;
+                let mode = rd_u16(rec, 6)? as u32;
+                if (1..=8).contains(&mode) {
+                    state.dc.mapping.mode = mode;
                 }
             }
             // META_SETLAYOUT: LAYOUT_RTL mirrors drawing.
@@ -5746,17 +6043,25 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 }
             }
             // Window/viewport org/ext params are (y, x).
-            0x020B => mapping.window_org = (p(1)?, p(0)?),
-            0x020C => mapping.window_ext = Some((p(1)?, p(0)?)),
-            0x020D => mapping.viewport_org = (p(1)?, p(0)?),
-            0x020E => mapping.viewport_ext = Some((p(1)?, p(0)?)),
+            // META_SCALEWINDOWEXT (0x0410) / META_SCALEVIEWPORTEXT
+            // (0x0412) params are (yDenom, yNum, xDenom, xNum).
+            0x020B => state.dc.mapping.window_org = (p(1)?, p(0)?),
+            0x020C => state.dc.mapping.set_window_ext(p(1)?, p(0)?),
+            0x020D => state.dc.mapping.viewport_org = (p(1)?, p(0)?),
+            0x020E => state.dc.mapping.set_viewport_ext(p(1)?, p(0)?),
+            0x0410 | 0x0412 => {
+                state
+                    .dc
+                    .mapping
+                    .scale_ext(function == 0x0410, p(3)?, p(2)?, p(1)?, p(0)?)
+            }
             0x020F => {
-                mapping.window_org.0 += p(1)?;
-                mapping.window_org.1 += p(0)?;
+                state.dc.mapping.window_org.0 += p(1)?;
+                state.dc.mapping.window_org.1 += p(0)?;
             }
             0x0211 => {
-                mapping.viewport_org.0 += p(1)?;
-                mapping.viewport_org.1 += p(0)?;
+                state.dc.mapping.viewport_org.0 += p(1)?;
+                state.dc.mapping.viewport_org.1 += p(0)?;
             }
             // META_STRETCHDIB: rop, usage, srcH, srcW, ySrc, xSrc,
             // destH, destW, yDest, xDest, DIB.
@@ -5774,16 +6079,16 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
                     None => return None,
                 };
-                let (ox, oy) = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (p(6)?, p(5)?, p(4)?, p(3)?),
-                    dest: (p(10)? + ox, p(9)? + oy, p(8)?, p(7)?),
+                    dest: xform.dest_rect((p(10)?, p(9)?, p(8)?, p(7)?))?,
                     op: MetafileOp::Rop(rop),
                     mask: None,
                     alpha: None,
                     plg: None,
-                    pattern: state.pattern_for(rop, (ox, oy))?,
+                    pattern: state.pattern_for(rop, xform)?,
                     clip: state.effective_clip()?,
                 }));
             }
@@ -5802,16 +6107,16 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
                     None => return None,
                 };
-                let (ox, oy) = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (p(5)?, p(4)?, p(3)?, p(2)?),
-                    dest: (p(9)? + ox, p(8)? + oy, p(7)?, p(6)?),
+                    dest: xform.dest_rect((p(9)?, p(8)?, p(7)?, p(6)?))?,
                     op: MetafileOp::Rop(rop),
                     mask: None,
                     alpha: None,
                     plg: None,
-                    pattern: state.pattern_for(rop, (ox, oy))?,
+                    pattern: state.pattern_for(rop, xform)?,
                     clip: state.effective_clip()?,
                 }));
             }
@@ -5832,16 +6137,16 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     None if !metafile_rop_needs_source(rop) => metafile_dummy_img(),
                     None => return None,
                 };
-                let (ox, oy) = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (p(3)?, p(2)?, p(5)?, p(4)?),
-                    dest: (p(7)? + ox, p(6)? + oy, p(5)?, p(4)?),
+                    dest: xform.dest_rect((p(7)?, p(6)?, p(5)?, p(4)?))?,
                     op: MetafileOp::Rop(rop),
                     mask: None,
                     alpha: None,
                     plg: None,
-                    pattern: state.pattern_for(rop, (ox, oy))?,
+                    pattern: state.pattern_for(rop, xform)?,
                     clip: state.effective_clip()?,
                 }));
             }
@@ -5862,7 +6167,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 if p(1)? < img.height as i64 {
                     return None; // partial scanline band
                 }
-                let (ox, oy) = mapping.dest_offset()?;
+                let xform = state.dc.mapping.xform()?;
                 let src_y = if top_down {
                     p(3)?
                 } else {
@@ -5871,12 +6176,12 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 draws.push(MetafileDraw::Blit(MetafileBlit {
                     img,
                     src: (p(4)?, src_y, cx, cy),
-                    dest: (p(8)? + ox, p(7)? + oy, cx, cy),
+                    dest: xform.dest_rect((p(8)?, p(7)?, cx, cy))?,
                     op: MetafileOp::Rop(ROP_SRCCOPY),
                     mask: None,
                     alpha: None,
                     plg: None,
-                    pattern: state.pattern_for(ROP_SRCCOPY, (ox, oy))?,
+                    pattern: state.pattern_for(ROP_SRCCOPY, xform)?,
                     clip: state.effective_clip()?,
                 }));
             }
@@ -9807,6 +10112,240 @@ mod tests {
                 "dash width {width}"
             );
         }
+    }
+
+    /// Scaled mappings: MM_ANISOTROPIC window/viewport extents
+    /// and diagonal world transforms scale shapes and blits;
+    /// MM_TEXT ignores extents; SaveDC/RestoreDC restore the
+    /// mapping; rotation and fixed metric modes still fail.
+    #[test]
+    fn decode_to_rgb24_metafile_scaled_mapping() {
+        let red = [255, 0, 0];
+        // WMF: MM_ANISOTROPIC, window ext (2,1), viewport ext
+        // (4,2) => scale 2; rectangle (0,0)-(2,1) fills 4x2.
+        let wmf_null_pen = |slot: u16| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&5u16.to_le_bytes()); // PS_NULL
+            p.extend_from_slice(&1i16.to_le_bytes());
+            p.extend_from_slice(&0i16.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            let mut v = wmf_record(0x02FA, &p);
+            v.extend_from_slice(&wmf_record(0x012D, &slot.to_le_bytes()));
+            v
+        };
+        let wmf_pair = |function: u16, y: i16, x: i16| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&y.to_le_bytes());
+            p.extend_from_slice(&x.to_le_bytes());
+            wmf_record(function, &p)
+        };
+        let mut recs = wmf_record(0x0103, &8u16.to_le_bytes()); // SETMAPMODE
+        recs.extend_from_slice(&wmf_pair(0x020C, 1, 2)); // SETWINDOWEXT
+        recs.extend_from_slice(&wmf_pair(0x020E, 2, 4)); // SETVIEWPORTEXT
+        recs.extend_from_slice(&wmf_solid_brush(0, 0x0000_00FF));
+        recs.extend_from_slice(&wmf_null_pen(1));
+        let mut p = Vec::new();
+        for n in [1i16, 2, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes()); // bottom, right, top, left
+        }
+        recs.extend_from_slice(&wmf_record(0x041B, &p)); // RECTANGLE
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 2));
+        assert!(decoded.rgb24.chunks_exact(3).all(|px| px == red));
+
+        // Same scale over a DIB blit: dest (0,0) 2x1 logical
+        // becomes 4x2 device, source stretched nearest.
+        let mut recs = wmf_record(0x0103, &8u16.to_le_bytes());
+        recs.extend_from_slice(&wmf_pair(0x020C, 1, 2));
+        recs.extend_from_slice(&wmf_pair(0x020E, 2, 4));
+        recs.extend_from_slice(&wmf_stretch_dib(&dib_2x1(), 2, 1));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 2));
+        let row = vec![10, 20, 30, 10, 20, 30, 200, 100, 50, 200, 100, 50];
+        assert_eq!(decoded.rgb24, [row.clone(), row].concat());
+
+        // SaveDC/RestoreDC restore the mapping: scale 2 inside,
+        // identity after restore (2x1 rect at x=4..6 logical
+        // would land at 8..10 if the scale leaked).
+        let mut recs = wmf_record(0x0103, &8u16.to_le_bytes());
+        recs.extend_from_slice(&wmf_pair(0x020C, 1, 2));
+        recs.extend_from_slice(&wmf_solid_brush(0, 0x0000_00FF));
+        recs.extend_from_slice(&wmf_null_pen(1));
+        recs.extend_from_slice(&wmf_record(0x001E, &[])); // SAVEDC
+        recs.extend_from_slice(&wmf_pair(0x020E, 2, 4));
+        let mut p = Vec::new();
+        for n in [1i16, 2, 0, 0] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&wmf_record(0x041B, &p));
+        recs.extend_from_slice(&wmf_record(0x0127, &(-1i16).to_le_bytes())); // RESTOREDC
+        let mut p = Vec::new();
+        for n in [1i16, 6, 0, 4] {
+            p.extend_from_slice(&n.to_le_bytes()); // (4,0)-(6,1)
+        }
+        recs.extend_from_slice(&wmf_record(0x041B, &p));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (6, 2));
+        let black = [0, 0, 0];
+        let want: Vec<u8> = [
+            red, red, red, red, red, red, red, red, red, red, black, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // EMF world transform scale 2 + MODIFYWORLDTRANSFORM
+        // identity reset, on the 4x3 header canvas.
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let emf_rect = |l: i32, t: i32, r: i32, b: i32| {
+            let mut p = Vec::new();
+            for n in [l, t, r, b] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            emf_rec(43, &p)
+        };
+        let emf_brush_pen = || {
+            let mut recs = Vec::new();
+            let mut p = Vec::new();
+            for n in [1u32, 0, 0x0000_00FF, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            recs.extend_from_slice(&emf_rec(39, &p)); // CREATEBRUSHINDIRECT
+            recs.extend_from_slice(&emf_rec(37, &1u32.to_le_bytes()));
+            recs.extend_from_slice(&emf_rec(37, &0x8000_0008u32.to_le_bytes())); // NULL_PEN
+            recs
+        };
+        let world = |m: [f32; 6]| {
+            let mut p = Vec::new();
+            for n in m {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            emf_rec(35, &p) // SETWORLDTRANSFORM
+        };
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]));
+        recs.extend_from_slice(&emf_rect(0, 0, 2, 1)); // -> 4x2 device
+        let mut p = Vec::new();
+        for n in [0f32; 6] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(&1u32.to_le_bytes()); // MWT_IDENTITY
+        recs.extend_from_slice(&emf_rec(36, &p)); // MODIFYWORLDTRANSFORM
+        recs.extend_from_slice(&emf_rect(0, 2, 1, 3)); // identity: 1x1 at (0,2)
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        let want: Vec<u8> = [
+            red, red, red, red, red, red, red, red, red, black, black, black,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // MM_TEXT ignores window/viewport extents (1 unit = 1px).
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&emf_rec(17, &1u32.to_le_bytes())); // SETMAPMODE MM_TEXT
+        let mut p = Vec::new();
+        for n in [1i32, 1] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(9, &p)); // SETWINDOWEXTEX
+        let mut p = Vec::new();
+        for n in [4i32, 4] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(11, &p)); // SETVIEWPORTEXTEX
+        recs.extend_from_slice(&emf_rect(0, 0, 2, 1));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(decoded.rgb24[..6], [red, red].concat());
+        assert_eq!(decoded.rgb24[6..12], [black, black].concat());
+
+        // Mirroring viewport extent flips a blit: scale (-2, 2)
+        // with viewport org x=4 maps dest (0,0) 2x1 onto
+        // x=4..0, so the source reads right-to-left.
+        let mut recs = wmf_record(0x0103, &8u16.to_le_bytes());
+        recs.extend_from_slice(&wmf_pair(0x020C, 1, 2)); // window ext
+        recs.extend_from_slice(&wmf_pair(0x020E, 2, -4)); // viewport ext
+        recs.extend_from_slice(&wmf_pair(0x020D, 0, 4)); // viewport org
+        recs.extend_from_slice(&wmf_stretch_dib(&dib_2x1(), 2, 1));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 2));
+        let row = vec![200, 100, 50, 200, 100, 50, 10, 20, 30, 10, 20, 30];
+        assert_eq!(decoded.rgb24, [row.clone(), row].concat());
+
+        // EMR_SCALEWINDOWEXTEX halves the window extent:
+        // (4,2)/(4,2) identity becomes scale 2.
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&emf_rec(17, &8u32.to_le_bytes())); // MM_ANISOTROPIC
+        let mut p = Vec::new();
+        for n in [4i32, 2] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(9, &p)); // SETWINDOWEXTEX
+        recs.extend_from_slice(&emf_rec(11, &p)); // SETVIEWPORTEXTEX
+        let mut p = Vec::new();
+        for n in [1i32, 2, 1, 2] {
+            p.extend_from_slice(&n.to_le_bytes()); // xNum,xDenom,yNum,yDenom
+        }
+        recs.extend_from_slice(&emf_rec(31, &p)); // SCALEWINDOWEXTEX
+        recs.extend_from_slice(&emf_rect(0, 0, 2, 1));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(decoded.rgb24[..12], [red, red, red, red].concat());
+        assert_eq!(decoded.rgb24[12..24], [red, red, red, red].concat());
+
+        // ModifyWorldTransform multiply order: current scale 2,
+        // specified translate x+1. RIGHTMULTIPLY applies the
+        // current first (x -> 2x+1, rect x=1..3);
+        // LEFTMULTIPLY applies the specified first
+        // (x -> 2(x+1), rect x=2..4).
+        for (mode, want_row) in [
+            (3u32, [black, red, red, black]),
+            (2u32, [black, black, red, red]),
+        ] {
+            let mut recs = emf_brush_pen();
+            recs.extend_from_slice(&world([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]));
+            let mut p = Vec::new();
+            for n in [1.0f32, 0.0, 0.0, 1.0, 1.0, 0.0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p.extend_from_slice(&mode.to_le_bytes());
+            recs.extend_from_slice(&emf_rec(36, &p));
+            recs.extend_from_slice(&emf_rect(0, 0, 1, 1));
+            let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+            assert_eq!(decoded.rgb24[..12], want_row.concat(), "mode {mode}");
+            assert_eq!(decoded.rgb24[12..24], want_row.concat(), "mode {mode}");
+        }
+
+        // MM_ISOTROPIC with unequal axis scales: GDI would
+        // adjust an extent, which is not reproduced.
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&emf_rec(17, &7u32.to_le_bytes())); // MM_ISOTROPIC
+        let mut p = Vec::new();
+        for n in [2i32, 2] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(9, &p));
+        let mut p = Vec::new();
+        for n in [4i32, 2] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        recs.extend_from_slice(&emf_rec(11, &p));
+        recs.extend_from_slice(&emf_rect(0, 0, 2, 1));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+
+        // Rotation (off-diagonal world transform) and fixed
+        // metric modes still fail cleanly when drawn under.
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&world([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]));
+        recs.extend_from_slice(&emf_rect(0, 0, 2, 1));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let mut recs = emf_brush_pen();
+        recs.extend_from_slice(&emf_rec(17, &2u32.to_le_bytes())); // MM_LOMETRIC
+        recs.extend_from_slice(&emf_rect(0, 0, 2, 1));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
     }
 
     #[test]
