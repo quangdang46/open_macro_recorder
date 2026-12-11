@@ -1747,6 +1747,30 @@ enum MetafileBrush {
         img: Arc<Rgb24Image>,
         mono: bool,
     },
+    /// EMF+ linear gradient brush (BrushType 4), resolved
+    /// into device space at fill time: the normalised brush
+    /// coordinates of a device pixel centre are
+    /// `s = s[0]*px + s[1]*py + s[2]` across the gradient
+    /// rect's width and `r` likewise across its height
+    /// (zero coefficients on a degenerate axis), and the
+    /// gradient parameter is the projection
+    /// `(s*w2 + r*h2) / (w2 + h2)` of the brush-space point
+    /// onto the rect diagonal, `w2`/`h2` being the squared
+    /// rect width/height. `wrap` is the WrapMode
+    /// (0 Tile, 1 TileFlipX, 2 TileFlipY, 3 TileFlipXY,
+    /// 4 Clamp) applied per axis before projecting, except
+    /// Clamp, which clamps the parameter itself to the
+    /// boundary lines. Colours are opaque; alpha gradient
+    /// brushes stay unsupported.
+    LinearGradient {
+        s: [f64; 3],
+        r: [f64; 3],
+        w2: f64,
+        h2: f64,
+        wrap: u32,
+        start: [u8; 3],
+        end: [u8; 3],
+    },
     Null,
     Unsupported,
 }
@@ -1821,6 +1845,45 @@ fn brush_pixel(
             } else {
                 Some(rgb)
             }
+        }
+        MetafileBrush::LinearGradient {
+            s,
+            r,
+            w2,
+            h2,
+            wrap,
+            start,
+            end,
+        } => {
+            // Sample at the pixel centre, as the shape
+            // rasterizer's fill rule does.
+            let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+            let (sv, rv) = (s[0] * px + s[1] * py + s[2], r[0] * px + r[1] * py + r[2]);
+            let tile = |v: f64| v - v.floor();
+            let mirror = |v: f64| {
+                let f = tile(v);
+                if (v.floor() as i64) % 2 != 0 {
+                    1.0 - f
+                } else {
+                    f
+                }
+            };
+            let t = match wrap {
+                4 => ((sv * w2 + rv * h2) / (w2 + h2)).clamp(0.0, 1.0),
+                _ => {
+                    let ls = if wrap & 1 != 0 { mirror(sv) } else { tile(sv) };
+                    let lr = if wrap & 2 != 0 { mirror(rv) } else { tile(rv) };
+                    (ls * w2 + lr * h2) / (w2 + h2)
+                }
+            };
+            if !t.is_finite() {
+                return None;
+            }
+            Some(std::array::from_fn(|i| {
+                (start[i] as f64 + (end[i] as f64 - start[i] as f64) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            }))
         }
         MetafileBrush::Null | MetafileBrush::Unsupported => None,
     }
@@ -5081,7 +5144,10 @@ fn rasterize_metafile_shape(
     };
     let has_fill = matches!(
         shape.fill,
-        MetafileBrush::Solid { .. } | MetafileBrush::Hatched { .. } | MetafileBrush::Pattern { .. }
+        MetafileBrush::Solid { .. }
+            | MetafileBrush::Hatched { .. }
+            | MetafileBrush::Pattern { .. }
+            | MetafileBrush::LinearGradient { .. }
     );
     let fill_at = |x: i64, y: i64| {
         brush_pixel(
@@ -6111,7 +6177,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 }
 
 /// EMF+ subset (MS-EMFPLUS) rasterized inside an EMF: the
-/// header, solid brush/pen, path and region
+/// header, solid and linear-gradient brush/pen, path and region
 /// objects (64-slot object
 /// table, continued objects reassembled), Clear, FillRects /
 /// DrawRects / FillEllipse / DrawEllipse / DrawLines /
@@ -6127,8 +6193,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// a nested world transform and clip inside the outer
 /// ones, sharing the Save stack), and the inert
 /// property records. Anything
-/// else — text, images, gradient/hatch/texture
-/// brushes, dashed or
+/// else — text, images, hatch/texture/path-gradient
+/// brushes, gradient optional data (transform, preset
+/// colours, blend factors, gamma), dashed or
 /// otherwise optional pen data, alpha below 255,
 /// multi-format sections — fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
@@ -6136,7 +6203,7 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// edges take the same pixel-centre rule as the GDI subset.
 #[derive(Clone)]
 enum EmfPlusObject {
-    Brush([u8; 3]),
+    Brush(EmfPlusBrush),
     Pen {
         color: [u8; 3],
         width: f64,
@@ -6149,6 +6216,20 @@ enum EmfPlusObject {
     },
     Region(EmfPlusRegionNode),
     Unsupported,
+}
+
+/// Brush object as recorded, in world/page coordinates;
+/// a linear gradient resolves against the transform in
+/// effect at each fill.
+#[derive(Clone)]
+enum EmfPlusBrush {
+    Solid([u8; 3]),
+    LinearGradient {
+        wrap: u32,
+        rect: (f64, f64, f64, f64),
+        start: [u8; 3],
+        end: [u8; 3],
+    },
 }
 
 /// One EmfPlusRegionNode: a combine op (RegionNodeDataType
@@ -6345,15 +6426,12 @@ impl EmfPlusState {
     fn shape(
         &self,
         geom: MetafileGeom,
-        fill: Option<[u8; 3]>,
+        fill: Option<MetafileBrush>,
         pen: Option<([u8; 3], i64)>,
     ) -> MetafileDraw {
         MetafileDraw::Shape(MetafileShape {
             geom,
-            fill: match fill {
-                Some(color) => MetafileBrush::Solid { color },
-                None => MetafileBrush::Null,
-            },
+            fill: fill.unwrap_or(MetafileBrush::Null),
             pen: match pen {
                 Some((color, width)) => MetafilePen::Solid {
                     color,
@@ -6374,17 +6452,68 @@ impl EmfPlusState {
     }
 
     /// Brush named by a fill record: inline ARGB when the S
-    /// flag (0x8000) is set, else an object-table brush.
-    fn brush(&self, flags: u16, brush_id: u32) -> Option<[u8; 3]> {
+    /// flag (0x8000) is set, else an object-table brush. A
+    /// linear gradient resolves its rect against the
+    /// transform `m` in effect for the fill, into the
+    /// device-space coefficients `brush_pixel` samples.
+    fn brush(&self, flags: u16, brush_id: u32, m: [f64; 6]) -> Option<MetafileBrush> {
         if flags & 0x8000 != 0 {
-            emf_plus_argb(brush_id)
-        } else if brush_id <= 63 {
-            match self.objects.get(brush_id as usize)? {
-                Some(EmfPlusObject::Brush(color)) => Some(*color),
-                _ => None,
+            return Some(MetafileBrush::Solid {
+                color: emf_plus_argb(brush_id)?,
+            });
+        }
+        if brush_id > 63 {
+            return None;
+        }
+        match self.objects.get(brush_id as usize)? {
+            Some(EmfPlusObject::Brush(EmfPlusBrush::Solid(color))) => {
+                Some(MetafileBrush::Solid { color: *color })
             }
-        } else {
-            None
+            Some(EmfPlusObject::Brush(EmfPlusBrush::LinearGradient {
+                wrap,
+                rect,
+                start,
+                end,
+            })) => {
+                let (rx, ry, w, h) = *rect;
+                let det = m[0] * m[3] - m[1] * m[2];
+                if det == 0.0 || !det.is_finite() {
+                    return None;
+                }
+                // Brush-space point of a device point is
+                // M^-1 (p - d); s/r normalise it by the rect.
+                let s = if w != 0.0 {
+                    [
+                        m[3] / (det * w),
+                        -m[2] / (det * w),
+                        (-m[3] * m[4] + m[2] * m[5]) / (det * w) - rx / w,
+                    ]
+                } else {
+                    [0.0; 3]
+                };
+                let r = if h != 0.0 {
+                    [
+                        -m[1] / (det * h),
+                        m[0] / (det * h),
+                        (m[1] * m[4] - m[0] * m[5]) / (det * h) - ry / h,
+                    ]
+                } else {
+                    [0.0; 3]
+                };
+                if !s.iter().chain(r.iter()).all(|v| v.is_finite()) {
+                    return None;
+                }
+                Some(MetafileBrush::LinearGradient {
+                    s,
+                    r,
+                    w2: w * w,
+                    h2: h * h,
+                    wrap: *wrap,
+                    start: *start,
+                    end: *end,
+                })
+            }
+            _ => None,
         }
     }
 
@@ -7068,19 +7197,60 @@ impl EmfPlusState {
         })
     }
 
+    /// EmfPlusLinearGradientBrushData after the version and
+    /// BrushType dwords: BrushDataFlags, WrapMode, RectF
+    /// (upper-left is the gradient start, lower-right the
+    /// end), StartColor, EndColor, two reserved dwords,
+    /// then optional data. Only the plain two-colour form
+    /// is reproduced: any BrushDataFlags bit (transform,
+    /// preset colours, blend factors, gamma), an unknown
+    /// WrapMode, a degenerate rect, or an alpha colour
+    /// returns `None`, stored unsupported and failing
+    /// cleanly if the brush is used.
+    fn linear_gradient_brush(data: &[u8]) -> Option<EmfPlusBrush> {
+        if rd_u32(data, 8)? != 0 {
+            return None;
+        }
+        let wrap = rd_u32(data, 12)?;
+        if wrap > 4 {
+            return None;
+        }
+        let rect = (
+            emf_plus_f32(data, 16)?,
+            emf_plus_f32(data, 20)?,
+            emf_plus_f32(data, 24)?,
+            emf_plus_f32(data, 28)?,
+        );
+        if rect.2 == 0.0 && rect.3 == 0.0 {
+            return None;
+        }
+        // Reserved1/Reserved2 are ignored, as MS-EMFPLUS
+        // requires; they must still be present.
+        rd_u32(data, 40)?;
+        rd_u32(data, 44)?;
+        Some(EmfPlusBrush::LinearGradient {
+            wrap,
+            rect,
+            start: emf_plus_argb(rd_u32(data, 32)?)?,
+            end: emf_plus_argb(rd_u32(data, 36)?)?,
+        })
+    }
+
     fn object(&mut self, object_type: u32, data: &[u8]) -> Option<EmfPlusObject> {
         // Every graphics object starts with a version dword.
         rd_u32(data, 0)?;
         Some(match object_type {
             // EmfPlusBrush: version, BrushType, BrushData.
-            // Only a solid colour is reproduced.
-            1 => {
-                if rd_u32(data, 4)? == 0 {
-                    EmfPlusObject::Brush(emf_plus_argb(rd_u32(data, 8)?)?)
-                } else {
-                    EmfPlusObject::Unsupported
-                }
-            }
+            // Solid (0) and linear gradient (4) are
+            // reproduced; hatch/texture/path-gradient and
+            // gradient optional data stay unsupported.
+            1 => match rd_u32(data, 4)? {
+                0 => EmfPlusObject::Brush(EmfPlusBrush::Solid(emf_plus_argb(rd_u32(data, 8)?)?)),
+                4 => Self::linear_gradient_brush(data)
+                    .map(EmfPlusObject::Brush)
+                    .unwrap_or(EmfPlusObject::Unsupported),
+                _ => EmfPlusObject::Unsupported,
+            },
             // EmfPlusPen: version, type, PenData (flags, unit,
             // width, optional data, embedded brush type+data).
             // Any optional data (dash, caps, join, alignment,
@@ -7209,7 +7379,7 @@ impl EmfPlusState {
                     let (cx, cy, cw, ch) = self.canvas;
                     let mut draw = self.shape(
                         MetafileGeom::Rect(cx, cy, cx + cw, cy + ch),
-                        Some(color),
+                        Some(MetafileBrush::Solid { color }),
                         None,
                     );
                     if let MetafileDraw::Shape(shape) = &mut draw {
@@ -7219,11 +7389,15 @@ impl EmfPlusState {
                 }
                 // EmfPlusFillRects: BrushId, Count, RectData.
                 0x400A => {
-                    let color = self.brush(flags, rd_u32(body, 0)?)?;
                     let count = rd_u32(body, 4)? as usize;
                     let m = self.xform()?;
+                    let brush = self.brush(flags, rd_u32(body, 0)?, m)?;
                     for rect in Self::rects(flags, body.get(8..)?, count)? {
-                        draws.push(self.shape(Self::rect_geom(m, rect, false)?, Some(color), None));
+                        draws.push(self.shape(
+                            Self::rect_geom(m, rect, false)?,
+                            Some(brush.clone()),
+                            None,
+                        ));
                     }
                 }
                 // EmfPlusDrawRects: Count, RectData; pen in flags.
@@ -7241,17 +7415,17 @@ impl EmfPlusState {
                 // alternate, and the reserved bits must be
                 // ignored.
                 0x400C => {
-                    let color = self.brush(flags, rd_u32(body, 0)?)?;
                     let count = rd_u32(body, 4)? as usize;
                     if count < 3 {
                         return None;
                     }
                     let m = self.xform()?;
+                    let brush = self.brush(flags, rd_u32(body, 0)?, m)?;
                     let poly = Self::points(flags, body.get(8..)?, count, 0xFFFF)?
                         .into_iter()
                         .map(|(x, y)| Self::point(m, x, y))
                         .collect::<Option<Vec<_>>>()?;
-                    draws.push(self.shape(MetafileGeom::Polygons(vec![poly]), Some(color), None));
+                    draws.push(self.shape(MetafileGeom::Polygons(vec![poly]), Some(brush), None));
                 }
                 // EmfPlusDrawLines: Count, PointData; pen in flags.
                 0x400D => {
@@ -7272,9 +7446,9 @@ impl EmfPlusState {
                 0x400E | 0x400F => {
                     let m = self.xform()?;
                     if kind == 0x400E {
-                        let color = self.brush(flags, rd_u32(body, 0)?)?;
+                        let brush = self.brush(flags, rd_u32(body, 0)?, m)?;
                         let rect = Self::rects(flags, body.get(4..)?, 1)?[0];
-                        draws.push(self.shape(Self::rect_geom(m, rect, true)?, Some(color), None));
+                        draws.push(self.shape(Self::rect_geom(m, rect, true)?, Some(brush), None));
                     } else {
                         let pen = self.pen(flags, m)?;
                         let rect = Self::rects(flags, body, 1)?[0];
@@ -7295,7 +7469,7 @@ impl EmfPlusState {
                         if flags & !0xC000 != 0 || body.len() != 12 + rect_size {
                             return None;
                         }
-                        let color = self.brush(flags, rd_u32(body, 0)?)?;
+                        let brush = self.brush(flags, rd_u32(body, 0)?, m)?;
                         let rect = Self::rects(flags, body.get(12..)?, 1)?[0];
                         let geom = Self::arc_geom(
                             m,
@@ -7304,7 +7478,7 @@ impl EmfPlusState {
                             emf_plus_f32(body, 8)?,
                             MetafileArcKind::Pie,
                         )?;
-                        draws.push(self.shape(geom, Some(color), None));
+                        draws.push(self.shape(geom, Some(brush), None));
                     } else {
                         if flags & !0x40FF != 0 || body.len() != 8 + rect_size {
                             return None;
@@ -7334,13 +7508,13 @@ impl EmfPlusState {
                     if flags & !0x80FF != 0 || body.len() != 4 {
                         return None;
                     }
-                    let color = self.brush(flags, rd_u32(body, 0)?)?;
                     let m = self.xform()?;
+                    let brush = self.brush(flags, rd_u32(body, 0)?, m)?;
                     let region = self.region_clip(flags, m)?;
                     let (cx, cy, cw, ch) = self.canvas;
                     let mut draw = self.shape(
                         MetafileGeom::Rect(cx, cy, cx + cw, cy + ch),
-                        Some(color),
+                        Some(brush),
                         None,
                     );
                     if let MetafileDraw::Shape(shape) = &mut draw {
@@ -7359,10 +7533,10 @@ impl EmfPlusState {
                     if flags & !0x80FF != 0 {
                         return None;
                     }
-                    let color = self.brush(flags, rd_u32(body, 0)?)?;
                     let m = self.xform()?;
+                    let brush = self.brush(flags, rd_u32(body, 0)?, m)?;
                     let (figures, winding) = self.path_figures(flags, m)?;
-                    let mut draw = self.shape(MetafileGeom::Path(figures), Some(color), None);
+                    let mut draw = self.shape(MetafileGeom::Path(figures), Some(brush), None);
                     if winding {
                         if let MetafileDraw::Shape(shape) = &mut draw {
                             shape.polyfill = 2; // WINDING
@@ -7387,13 +7561,13 @@ impl EmfPlusState {
                 // C compressed, F (0x2000) winding fill,
                 // P relative points.
                 0x4016 => {
-                    let color = self.brush(flags, rd_u32(body, 0)?)?;
                     let tension = emf_plus_f32(body, 4)?;
                     let count = rd_u32(body, 8)? as usize;
                     if count < 3 {
                         return None;
                     }
                     let m = self.xform()?;
+                    let brush = self.brush(flags, rd_u32(body, 0)?, m)?;
                     let points = Self::device_points(
                         m,
                         Self::points(flags, body.get(12..)?, count, 0xE800)?,
@@ -7405,7 +7579,7 @@ impl EmfPlusState {
                         poly.pop();
                     }
                     let mut draw =
-                        self.shape(MetafileGeom::Polygons(vec![poly]), Some(color), None);
+                        self.shape(MetafileGeom::Polygons(vec![poly]), Some(brush), None);
                     if flags & 0x2000 != 0 {
                         if let MetafileDraw::Shape(shape) = &mut draw {
                             shape.polyfill = 2; // WINDING
@@ -11320,8 +11494,9 @@ mod tests {
     /// the EMF header canvas; the GDI fallback records of a
     /// dual metafile are not played over the EMF+ content
     /// (only GDI records after EmfPlusGetDC are), and records
-    /// or objects outside the subset (text, alpha, gradient
-    /// brush) fail the decode cleanly (AC27).
+    /// or objects outside the subset (text, alpha, a
+    /// degenerate gradient brush) fail the decode cleanly
+    /// (AC27).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus() {
         // One EMF+ record: type, flags, size, data size, data.
@@ -11490,6 +11665,187 @@ mod tests {
         ] {
             let mut stream = header.clone();
             stream.extend_from_slice(&bad);
+            assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
+        }
+    }
+
+    /// EMF+ linear gradient brush (ENG-4): BrushType 4 with
+    /// BrushDataFlags 0 rasterizes for every WrapMode
+    /// (Tile/TileFlipX/TileFlipY/TileFlipXY/Clamp), the
+    /// gradient running from the RectF upper-left corner
+    /// (StartColor) to its lower-right corner (EndColor),
+    /// sampled at pixel centres and interpolated per channel
+    /// rounded to nearest, under the world transform. Any
+    /// optional data (transform/preset colours/blend
+    /// factors/gamma), an alpha colour, an unknown wrap
+    /// mode, a degenerate rect, or a path gradient brush
+    /// stays unsupported and fails cleanly if used (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_linear_gradient() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        // Gradient brush object 0: version, BrushType 4,
+        // BrushDataFlags, WrapMode, RectF, StartColor,
+        // EndColor, Reserved1, Reserved2.
+        let gradient = |flags: u32, wrap: u32, rect: [f32; 4], start: u32, end: u32| {
+            let mut data = dwords(&[0xDBC0_1002, 4, flags, wrap]);
+            data.extend_from_slice(&floats(&rect));
+            data.extend_from_slice(&dwords(&[start, end, 0, end]));
+            plus(0x4008, 0x0100, &data)
+        };
+        // FillRects (float rect) with brush object 0.
+        let fill = |rect: [f32; 4]| {
+            let mut data = dwords(&[0, 1]);
+            data.extend_from_slice(&floats(&rect));
+            plus(0x400A, 0, &data)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 4 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let gray = |v: u8| [v, v, v];
+        // Clamp, horizontal black -> white over x 0.5..3.5:
+        // pixel centres land on t = 0, 1/3, 2/3, 1 exactly.
+        // Tile and TileFlipX over x 0.5..2.5 repeat/mirror
+        // past the end boundary (t = 0, 1/2, 1->0 or 1, 3/2).
+        let mut stream = header.clone();
+        stream.extend_from_slice(&gradient(
+            0,
+            4,
+            [0.5, 0.0, 3.0, 0.0],
+            0xFF00_0000,
+            0xFFFF_FFFF,
+        ));
+        stream.extend_from_slice(&fill([0.0, 0.0, 4.0, 1.0]));
+        stream.extend_from_slice(&gradient(
+            0,
+            0,
+            [0.5, 0.0, 2.0, 0.0],
+            0xFF00_0000,
+            0xFFFF_FFFF,
+        ));
+        stream.extend_from_slice(&fill([0.0, 1.0, 4.0, 1.0]));
+        stream.extend_from_slice(&gradient(
+            0,
+            1,
+            [0.5, 0.0, 2.0, 0.0],
+            0xFF00_0000,
+            0xFFFF_FFFF,
+        ));
+        stream.extend_from_slice(&fill([0.0, 2.0, 4.0, 1.0]));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(
+            [
+                px(&img, 0, 0),
+                px(&img, 1, 0),
+                px(&img, 2, 0),
+                px(&img, 3, 0)
+            ],
+            [gray(0), gray(85), gray(170), gray(255)]
+        );
+        assert_eq!(
+            [
+                px(&img, 0, 1),
+                px(&img, 1, 1),
+                px(&img, 2, 1),
+                px(&img, 3, 1)
+            ],
+            [gray(0), gray(128), gray(0), gray(128)]
+        );
+        assert_eq!(
+            [
+                px(&img, 0, 2),
+                px(&img, 1, 2),
+                px(&img, 2, 2),
+                px(&img, 3, 2)
+            ],
+            [gray(0), gray(128), gray(255), gray(128)]
+        );
+        // TileFlipY / TileFlipXY, vertical black -> white
+        // over y 0.5..2.5: centres land on r = 0, 1/2, 1,
+        // the last mirrored back to the end colour (the
+        // horizontal flip has no axis to act on).
+        for wrap in [2, 3] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&gradient(
+                0,
+                wrap,
+                [0.0, 0.5, 0.0, 2.0],
+                0xFF00_0000,
+                0xFFFF_FFFF,
+            ));
+            stream.extend_from_slice(&fill([0.0, 0.0, 1.0, 3.0]));
+            let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+            assert_eq!(
+                [px(&img, 0, 0), px(&img, 0, 1), px(&img, 0, 2)],
+                [gray(0), gray(128), gray(255)]
+            );
+        }
+        // Diagonal gradient under a world translate, filled
+        // through FillPolygon: rect (0.5,0,2,2), polygon
+        // (0,0)-(2,1) shifted +1 in x, so device centres
+        // (1.5,0.5)/(2.5,0.5) are brush-space (0.5,0.5)/
+        // (1.5,0.5): s = 0/1/2, r = 1/4, t = (s+r)/2.
+        let mut stream = header.clone();
+        stream.extend_from_slice(&gradient(
+            0,
+            4,
+            [0.5, 0.0, 2.0, 2.0],
+            0xFF00_0000,
+            0xFFFF_FFFF,
+        ));
+        stream.extend_from_slice(&plus(0x402A, 0, &floats(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0])));
+        let mut poly = dwords(&[0, 4]);
+        poly.extend_from_slice(&floats(&[0.0, 0.0, 2.0, 0.0, 2.0, 1.0, 0.0, 1.0]));
+        stream.extend_from_slice(&plus(0x400C, 0, &poly));
+        let img = decode_to_rgb24(&wrap_emf(&comment(&stream))).unwrap();
+        assert_eq!(px(&img, 1, 0), gray(32)); // t = 1/8
+        assert_eq!(px(&img, 2, 0), gray(96)); // t = 3/8
+                                              // Unsupported gradient forms fail cleanly when used:
+                                              // optional-data flags, alpha, unknown wrap mode,
+                                              // degenerate rect, and a path gradient (BrushType 3).
+        for bad in [
+            gradient(4, 4, [0.5, 0.0, 3.0, 0.0], 0xFF00_0000, 0xFFFF_FFFF),
+            gradient(0, 4, [0.5, 0.0, 3.0, 0.0], 0x8000_0000, 0xFFFF_FFFF),
+            gradient(0, 5, [0.5, 0.0, 3.0, 0.0], 0xFF00_0000, 0xFFFF_FFFF),
+            gradient(0, 4, [0.5, 0.0, 0.0, 0.0], 0xFF00_0000, 0xFFFF_FFFF),
+            plus(0x4008, 0x0100, &dwords(&[0xDBC0_1002, 3, 0, 4, 0, 0, 0, 0])),
+        ] {
+            let mut stream = header.clone();
+            stream.extend_from_slice(&bad);
+            stream.extend_from_slice(&fill([0.0, 0.0, 4.0, 1.0]));
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
     }
