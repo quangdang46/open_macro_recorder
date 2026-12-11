@@ -6351,8 +6351,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 }
 
 /// EMF+ subset (MS-EMFPLUS) rasterized inside an EMF: the
-/// header, solid, hatch and linear-gradient brush / solid
-/// pen, path and region
+/// header, solid, hatch and linear-gradient brush, solid
+/// and dashed pen (LineStyle / custom dash pattern, other
+/// optional pen data only at GDI+ defaults), path and region
 /// objects (64-slot object
 /// table, continued objects reassembled), Clear, FillRects /
 /// DrawRects / FillEllipse / DrawEllipse / DrawLines /
@@ -6369,8 +6370,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// ones, sharing the Save stack), and the inert
 /// property records. Anything
 /// else — text, images, texture/path-gradient
-/// brushes, dashed or
-/// otherwise optional pen data, alpha below 255,
+/// brushes, non-default optional pen data (caps, join,
+/// transform, alignment, compound/custom caps, non-zero
+/// dash offset), alpha below 255,
 /// multi-format sections — fails the decode cleanly rather
 /// than drawing a partial image (AC27 residual). Anti-alias
 /// and pixel-offset modes are accepted but not reproduced:
@@ -6382,6 +6384,10 @@ enum EmfPlusObject {
         color: [u8; 3],
         width: f64,
         unit: u32,
+        /// Dash on/off run lengths as multiples of the pen
+        /// width (empty for a solid pen), resolved to
+        /// device pixels at draw time.
+        dash: Arc<[f64]>,
     },
     Path {
         points: Vec<(f64, f64)>,
@@ -6618,16 +6624,16 @@ impl EmfPlusState {
         &self,
         geom: MetafileGeom,
         fill: Option<MetafileBrush>,
-        pen: Option<([u8; 3], i64)>,
+        pen: Option<([u8; 3], i64, Arc<[i64]>)>,
     ) -> MetafileDraw {
         MetafileDraw::Shape(MetafileShape {
             geom,
             fill: fill.unwrap_or(MetafileBrush::Null),
             pen: match pen {
-                Some((color, width)) => MetafilePen::Solid {
+                Some((color, width, dash)) => MetafilePen::Solid {
                     color,
                     width,
-                    dash: Arc::default(),
+                    dash,
                     widen: MetafilePenWiden::COSMETIC,
                 },
                 None => MetafilePen::Null,
@@ -6636,7 +6642,9 @@ impl EmfPlusState {
             polyfill: 1, // alternate, the GDI+ default
             bk_color: [255, 255, 255],
             text_color: [0, 0, 0],
-            bk_mode: 2,
+            // TRANSPARENT: GDI+ dash gaps paint nothing
+            // (no bk colour, unlike a GDI dashed pen).
+            bk_mode: 1,
             brush_org: self.graphics().origin,
             clip: self.effective_clip(),
         })
@@ -6736,16 +6744,21 @@ impl EmfPlusState {
     /// Pen named by a draw record's low flag byte, as a
     /// device colour/width. A world-unit width scales with
     /// the transform; other units convert at the header DPI.
-    fn pen(&self, flags: u16, m: [f64; 6]) -> Option<([u8; 3], i64)> {
+    fn pen(&self, flags: u16, m: [f64; 6]) -> Option<([u8; 3], i64, Arc<[i64]>)> {
         self.pen_by_id((flags & 0xFF) as usize, m)
     }
 
-    fn pen_by_id(&self, id: usize, m: [f64; 6]) -> Option<([u8; 3], i64)> {
+    fn pen_by_id(&self, id: usize, m: [f64; 6]) -> Option<([u8; 3], i64, Arc<[i64]>)> {
         if id > 63 {
             return None;
         }
         match self.objects.get(id)? {
-            Some(EmfPlusObject::Pen { color, width, unit }) => {
+            Some(EmfPlusObject::Pen {
+                color,
+                width,
+                unit,
+                dash,
+            }) => {
                 let scale = if *unit == 0 {
                     (m[0] * m[3] - m[1] * m[2]).abs().sqrt()
                 } else {
@@ -6755,7 +6768,22 @@ impl EmfPlusState {
                 if !device.is_finite() || device > 0x10000 as f64 {
                     return None;
                 }
-                Some((*color, (device as i64).max(1)))
+                // Dash runs are multiples of the pen width
+                // in the pen's units, so they scale with
+                // the width (a zero width is GDI+'s
+                // 1-device-pixel hairline). A run that
+                // rounds below one device pixel is not
+                // reproduced; fail cleanly instead.
+                let multiplier = if *width == 0.0 { 1.0 } else { width * scale };
+                let mut runs = Vec::with_capacity(dash.len());
+                for run in dash.iter() {
+                    let device_run = (run * multiplier).round();
+                    if !(1.0..=0x10_0000 as f64).contains(&device_run) {
+                        return None;
+                    }
+                    runs.push(device_run as i64);
+                }
+                Some((*color, (device as i64).max(1), Arc::from(runs)))
             }
             _ => None,
         }
@@ -7549,6 +7577,139 @@ impl EmfPlusState {
         })
     }
 
+    /// EmfPlusPen: version, type, then EmfPlusPenData
+    /// (PenDataFlags, PenUnit, PenWidth, optional data,
+    /// embedded brush type+data; only a solid embedded
+    /// brush is reproduced). Optional data is walked in
+    /// the MS-EMFPLUS EmfPlusPenOptionalData order
+    /// (transform, start/end cap, join, miter limit, line
+    /// style, dashed-line cap, dash offset, dashed-line
+    /// data, pen alignment, compound line, custom caps).
+    /// A dashed LineStyle (Dash/Dot/DashDot/DashDotDot:
+    /// space and dot one pen width, dash two) or a custom
+    /// EmfPlusDashedLineData pattern (even count, positive
+    /// lengths, each a multiple of the pen width) is
+    /// reproduced. The other fields are accepted only at
+    /// their GDI+ defaults (identity transform, flat caps,
+    /// miter join, miter limit 10, flat dashed-line cap,
+    /// zero dash offset, centre alignment), which the
+    /// rasterizer already draws; anything else — compound
+    /// lines, custom caps, a non-zero dash offset (its
+    /// unit is unverified), an odd custom pattern, an
+    /// alpha colour, a non-solid embedded brush — returns
+    /// `None`, stored unsupported and failing cleanly if
+    /// the pen is used.
+    fn pen_object(&self, data: &[u8]) -> Option<EmfPlusObject> {
+        let flags = rd_u32(data, 8)?;
+        let unit = rd_u32(data, 12)?;
+        let width = emf_plus_f32(data, 16)?;
+        if flags & !0x1FFF != 0
+            || flags & 0x1C00 != 0 // compound / custom caps
+            || !(0.0..=1.0e6).contains(&width)
+            || emf_plus_unit_scale(unit, self.dpi.0).is_none()
+        {
+            return None;
+        }
+        let mut off = 20usize;
+        fn dword(data: &[u8], off: &mut usize, present: bool) -> Option<Option<u32>> {
+            if !present {
+                return Some(None);
+            }
+            let value = rd_u32(data, *off)?;
+            *off += 4;
+            Some(Some(value))
+        }
+        if flags & 0x01 != 0 {
+            // TransformMatrix: identity only.
+            let mut matrix = [0.0f64; 6];
+            for (i, value) in matrix.iter_mut().enumerate() {
+                *value = emf_plus_f32(data, off + i * 4)?;
+            }
+            off += 24;
+            if matrix != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+                return None;
+            }
+        }
+        // StartCap / EndCap: LineCapType Flat (0) only.
+        if dword(data, &mut off, flags & 0x02 != 0)?.is_some_and(|v| v != 0)
+            || dword(data, &mut off, flags & 0x04 != 0)?.is_some_and(|v| v != 0)
+        {
+            return None;
+        }
+        // Join: LineJoinType Miter (0) only.
+        if dword(data, &mut off, flags & 0x08 != 0)?.is_some_and(|v| v != 0) {
+            return None;
+        }
+        if flags & 0x10 != 0 {
+            // MiterLimit: the GDI+ default.
+            if emf_plus_f32(data, off)? != 10.0 {
+                return None;
+            }
+            off += 4;
+        }
+        // LineStyle: Solid/Dash/Dot/DashDot/DashDotDot/Custom.
+        let style = dword(data, &mut off, flags & 0x20 != 0)?;
+        if style.is_some_and(|v| v > 5) {
+            return None;
+        }
+        // DashedLineCapType: Flat (0) only.
+        if dword(data, &mut off, flags & 0x40 != 0)?.is_some_and(|v| v != 0) {
+            return None;
+        }
+        if flags & 0x80 != 0 {
+            // DashOffset: zero only (unit unverified).
+            if emf_plus_f32(data, off)? != 0.0 {
+                return None;
+            }
+            off += 4;
+        }
+        let custom = if flags & 0x100 != 0 {
+            // EmfPlusDashedLineData: count, then that many
+            // dash/space lengths in pen-width multiples.
+            let count = rd_u32(data, off)? as usize;
+            off += 4;
+            if !(2..=1024).contains(&count) || count % 2 != 0 {
+                return None;
+            }
+            let mut pattern = Vec::with_capacity(count);
+            for i in 0..count {
+                let run = emf_plus_f32(data, off + i * 4)?;
+                if !(0.0 < run && run <= 1.0e6) {
+                    return None;
+                }
+                pattern.push(run);
+            }
+            off += count * 4;
+            Some(pattern)
+        } else {
+            None
+        };
+        // PenAlignment: Center (0) only.
+        if dword(data, &mut off, flags & 0x200 != 0)?.is_some_and(|v| v != 0) {
+            return None;
+        }
+        let dash: Arc<[f64]> = match (style, custom) {
+            (Some(0..=4), Some(_)) => return None,
+            (_, Some(pattern)) => Arc::from(pattern),
+            (Some(1), None) => Arc::from(&[2.0, 1.0][..]),
+            (Some(2), None) => Arc::from(&[1.0, 1.0][..]),
+            (Some(3), None) => Arc::from(&[2.0, 1.0, 1.0, 1.0][..]),
+            (Some(4), None) => Arc::from(&[2.0, 1.0, 1.0, 1.0, 1.0, 1.0][..]),
+            // Solid, Custom without a pattern (solid in
+            // GDI+), or no LineStyle field at all.
+            _ => Arc::default(),
+        };
+        if rd_u32(data, off)? != 0 {
+            return None; // embedded brush must be solid
+        }
+        Some(EmfPlusObject::Pen {
+            color: emf_plus_argb(rd_u32(data, off + 4)?)?,
+            width,
+            unit,
+            dash,
+        })
+    }
+
     fn object(&mut self, object_type: u32, data: &[u8]) -> Option<EmfPlusObject> {
         // Every graphics object starts with a version dword.
         rd_u32(data, 0)?;
@@ -7568,28 +7729,10 @@ impl EmfPlusState {
                     .unwrap_or(EmfPlusObject::Unsupported),
                 _ => EmfPlusObject::Unsupported,
             },
-            // EmfPlusPen: version, type, PenData (flags, unit,
-            // width, optional data, embedded brush type+data).
-            // Any optional data (dash, caps, join, alignment,
-            // transform) stays unsupported.
-            2 => {
-                let flags = rd_u32(data, 8)?;
-                let unit = rd_u32(data, 12)?;
-                let width = emf_plus_f32(data, 16)?;
-                if flags != 0
-                    || !(0.0..=1.0e6).contains(&width)
-                    || emf_plus_unit_scale(unit, self.dpi.0).is_none()
-                    || rd_u32(data, 20)? != 0
-                {
-                    EmfPlusObject::Unsupported
-                } else {
-                    EmfPlusObject::Pen {
-                        color: emf_plus_argb(rd_u32(data, 24)?)?,
-                        width,
-                        unit,
-                    }
-                }
-            }
+            // EmfPlusPen (see pen_object): solid embedded
+            // brush, dashed LineStyle / custom dash pattern,
+            // other optional data only at GDI+ defaults.
+            2 => self.pen_object(data).unwrap_or(EmfPlusObject::Unsupported),
             3 => Self::parse_path(data)?,
             // EmfPlusRegion: version, RegionNodeCount, then
             // RegionNodeCount + 1 preorder region nodes
@@ -7723,7 +7866,11 @@ impl EmfPlusState {
                     let m = self.xform()?;
                     let pen = self.pen(flags, m)?;
                     for rect in Self::rects(flags, body.get(4..)?, count)? {
-                        draws.push(self.shape(Self::rect_geom(m, rect, false)?, None, Some(pen)));
+                        draws.push(self.shape(
+                            Self::rect_geom(m, rect, false)?,
+                            None,
+                            Some(pen.clone()),
+                        ));
                     }
                 }
                 // EmfPlusFillPolygon: BrushId, Count, PointData.
@@ -11996,6 +12143,141 @@ mod tests {
             stream.extend_from_slice(&bad);
             assert!(decode_to_rgb24(&wrap_emf(&comment(&stream))).is_none());
         }
+    }
+
+    /// EMF+ dashed pen (ENG-4): PenData optional data with a
+    /// LineStyle (Dash/Dot/DashDot/DashDotDot/Custom) and
+    /// EmfPlusDashedLineData rasterizes, dash/space lengths
+    /// being multiples of the pen width (space = width, dot
+    /// = width, dash = 2*width) and gaps leaving the
+    /// background untouched. Default-valued cap/join/miter
+    /// optional fields are walked over; a non-zero
+    /// DashOffset, a non-flat DashedLineCap, a non-miter
+    /// join, or an odd custom pattern stays unsupported and
+    /// fails cleanly if used (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_dashed_pen() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+                                                              // Pen object 0 from flags/width/optional data/ARGB,
+                                                              // then DrawLines (0,1) -> (16,1) on a 16x3 canvas.
+                                                              // Returns row 1, or None when the decode fails.
+        let row = |flags: u32, width: f32, optional: &[u8], argb: u32| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            pen_data.extend_from_slice(&floats(&[width]));
+            pen_data.extend_from_slice(optional);
+            pen_data.extend_from_slice(&dwords(&[0, argb]));
+            let mut lines_data = dwords(&[2]);
+            lines_data.extend_from_slice(&floats(&[0.0, 1.0, 16.0, 1.0]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(&plus(0x400D, 0x0000, &lines_data));
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes()); // rclBounds right
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 3));
+            Some(
+                (0..16)
+                    .map(|x| {
+                        let i = (16 + x) * 3;
+                        [decoded.rgb24[i], decoded.rgb24[i + 1], decoded.rgb24[i + 2]]
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (red, green, blue) = ([200, 0, 0], [0, 200, 0], [0, 0, 200]);
+        let pattern = |on: [u8; 3], runs: &[usize]| {
+            let mut v = Vec::new();
+            let mut i = 0;
+            while v.len() < 16 {
+                v.extend(std::iter::repeat_n(
+                    if i % 2 == 0 { on } else { green },
+                    runs[i % runs.len()],
+                ));
+                i += 1;
+            }
+            v.truncate(16);
+            v
+        };
+        // LineStyle Dash (1), width 1: 2 on, 1 gap, gaps
+        // keep the green Clear colour (transparent, no bk).
+        assert_eq!(
+            row(0x20, 1.0, &dwords(&[1]), 0xFFC8_0000),
+            Some(pattern(red, &[2, 1]))
+        );
+        // Dot (2) and DashDotDot (4), width 1.
+        assert_eq!(
+            row(0x20, 1.0, &dwords(&[2]), 0xFFC8_0000),
+            Some(pattern(red, &[1, 1]))
+        );
+        assert_eq!(
+            row(0x20, 1.0, &dwords(&[4]), 0xFFC8_0000),
+            Some(pattern(red, &[2, 1, 1, 1, 1, 1]))
+        );
+        // Custom (5) pattern {2, 1} at width 2: runs scale
+        // by the pen width, 4 on, 2 gap.
+        let mut optional = dwords(&[5]);
+        optional.extend_from_slice(&dwords(&[2]));
+        optional.extend_from_slice(&floats(&[2.0, 1.0]));
+        assert_eq!(
+            row(0x120, 2.0, &optional, 0xFF00_00C8),
+            Some(pattern(blue, &[4, 2]))
+        );
+        // Default StartCap/EndCap/Join/MiterLimit fields
+        // before LineStyle are walked over.
+        let mut optional = dwords(&[0, 0, 0]);
+        optional.extend_from_slice(&floats(&[10.0]));
+        optional.extend_from_slice(&dwords(&[1]));
+        assert_eq!(
+            row(0x3E, 1.0, &optional, 0xFFC8_0000),
+            Some(pattern(red, &[2, 1]))
+        );
+        // Unsupported optional data fails cleanly: non-zero
+        // DashOffset, round DashedLineCap, bevel Join, an
+        // odd custom pattern, an alpha colour.
+        let mut optional = dwords(&[1]);
+        optional.extend_from_slice(&floats(&[1.0]));
+        assert_eq!(row(0xA0, 1.0, &optional, 0xFFC8_0000), None);
+        assert_eq!(row(0x60, 1.0, &dwords(&[1, 1]), 0xFFC8_0000), None);
+        assert_eq!(row(0x28, 1.0, &dwords(&[1, 1]), 0xFFC8_0000), None);
+        let mut optional = dwords(&[5, 3]);
+        optional.extend_from_slice(&floats(&[2.0, 1.0, 1.0]));
+        assert_eq!(row(0x120, 1.0, &optional, 0xFFC8_0000), None);
+        assert_eq!(row(0x20, 1.0, &dwords(&[1]), 0x80C8_0000), None);
     }
 
     /// EMF+ linear gradient brush (ENG-4): BrushType 4 with
