@@ -1173,9 +1173,33 @@ enum MetafilePen {
         color: [u8; 3],
         width: i64,
         dash: &'static [i64],
+        widen: MetafilePenWiden,
     },
     Null,
     Unsupported,
+}
+
+/// Pen attributes EMR_WIDENPATH needs: whether the pen is
+/// geometric (ExtCreatePen PS_GEOMETRIC) and its end-cap /
+/// join styles (PS_ENDCAP_* / PS_JOIN_* low values: round 0,
+/// square/bevel 1, flat/miter 2). WidenPath succeeds only for
+/// a geometric pen or a CreatePen pen wider than 1 device
+/// unit; the latter has round caps and joins. Stroke
+/// rasterization itself still uses the square pen stamp (the
+/// exact-edge residual, AC27).
+#[derive(Clone, Copy, PartialEq)]
+struct MetafilePenWiden {
+    geometric: bool,
+    cap: u32,
+    join: u32,
+}
+
+impl MetafilePenWiden {
+    const COSMETIC: Self = Self {
+        geometric: false,
+        cap: 0,
+        join: 0,
+    };
 }
 
 /// Brush as tracked for metafile vector drawing / pattern ROPs.
@@ -1528,8 +1552,23 @@ fn metafile_pen(
     geometric: bool,
     palette: Option<&MetafilePalette>,
 ) -> MetafilePen {
-    // Low nibble is the line style; end-cap/join bits do not
-    // change the reproduced rasterization.
+    // Low nibble is the line style. End-cap/join bits only
+    // exist on geometric pens and only change WIDENPATH's
+    // outline; an out-of-range value is a pen ExtCreatePen
+    // would have refused, so it stays unsupported.
+    let widen = if geometric {
+        let (cap, join) = ((style >> 8) & 0xF, (style >> 12) & 0xF);
+        if cap > 2 || join > 2 {
+            return MetafilePen::Unsupported;
+        }
+        MetafilePenWiden {
+            geometric,
+            cap,
+            join,
+        }
+    } else {
+        MetafilePenWiden::COSMETIC
+    };
     let dash: &'static [i64] = match style & 0xF {
         1 => &[9, 3],             // PS_DASH
         2 => &[3, 3],             // PS_DOT
@@ -1546,6 +1585,7 @@ fn metafile_pen(
                 color,
                 width: width.max(1),
                 dash: &[],
+                widen,
             },
             None => MetafilePen::Unsupported,
         },
@@ -1554,12 +1594,14 @@ fn metafile_pen(
                 color,
                 width: 1,
                 dash,
+                widen,
             },
             // CreatePen with width > 1 drops the dash style.
             Some(color) if !geometric => MetafilePen::Solid {
                 color,
                 width,
                 dash: &[],
+                widen,
             },
             _ => MetafilePen::Unsupported,
         },
@@ -1752,6 +1794,10 @@ struct MetafileDc {
     /// AD_COUNTERCLOCKWISE (1, the GDI default) or AD_CLOCKWISE
     /// (2); validated when an arc/pie/chord is drawn.
     arc_direction: u32,
+    /// Miter limit (EMR_SETMITERLIMIT, GDI default 10): a
+    /// PS_JOIN_MITER join whose miter ratio exceeds it is
+    /// beveled, in WIDENPATH's outline.
+    miter_limit: f64,
     cur: (i64, i64),
     /// Brush origin the hatch pattern tiles from (EMF
     /// EMR_SETBRUSHORGEX; WMF has no such record).
@@ -1774,6 +1820,7 @@ impl Default for MetafileDc {
                 color: [0, 0, 0],
                 width: 1,
                 dash: &[],
+                widen: MetafilePenWiden::COSMETIC,
             },
             brush: MetafileBrush::Solid {
                 color: [255, 255, 255],
@@ -1786,6 +1833,7 @@ impl Default for MetafileDc {
             rop2: 13,         // R2_COPYPEN
             polyfill: 1,      // ALTERNATE
             arc_direction: 1, // AD_COUNTERCLOCKWISE
+            miter_limit: 10.0,
             cur: (0, 0),
             brush_org: (0, 0),
             blocked: false,
@@ -1994,6 +2042,7 @@ impl MetafileState {
                     color: self.dc.dc_pen_color,
                     width: 1,
                     dash: &[],
+                    widen: MetafilePenWiden::COSMETIC,
                 }
             }
             6 => {
@@ -2001,6 +2050,7 @@ impl MetafileState {
                     color: [255, 255, 255],
                     width: 1,
                     dash: &[],
+                    widen: MetafilePenWiden::COSMETIC,
                 }
             }
             7 => {
@@ -2008,6 +2058,7 @@ impl MetafileState {
                     color: [0, 0, 0],
                     width: 1,
                     dash: &[],
+                    widen: MetafilePenWiden::COSMETIC,
                 }
             }
             8 => self.dc.pen = MetafilePen::Null,
@@ -2247,6 +2298,52 @@ impl MetafileState {
             return None;
         }
         Some(self.path.take().unwrap().figures)
+    }
+
+    /// EMR_WIDENPATH: redefine the completed path as the area
+    /// stroking it with the selected pen would paint. GDI
+    /// succeeds only for a geometric pen or a CreatePen pen
+    /// wider than 1 device unit; with a cosmetic width-1 pen
+    /// the call fails and the path is left unchanged, which
+    /// playback reproduces as a no-op. A dashed geometric pen
+    /// (its widened area is separate dash figures), a null
+    /// pen, and an unsupported pen fail the decode rather
+    /// than guessing. No completed path is malformed, as with
+    /// EMR_FLATTENPATH.
+    fn widen_path(&mut self) -> Option<()> {
+        let path = self.path.as_ref().filter(|path| !path.open)?;
+        let (width, cap, join) = match self.dc.pen {
+            MetafilePen::Solid {
+                width, dash, widen, ..
+            } => {
+                if !widen.geometric && width <= 1 {
+                    return Some(()); // WidenPath fails: no-op
+                }
+                if !dash.is_empty() {
+                    return None;
+                }
+                (width, widen.cap, widen.join)
+            }
+            MetafilePen::Null | MetafilePen::Unsupported => return None,
+        };
+        let h = width.max(1) as f64 / 2.0;
+        let mut figures = Vec::new();
+        let mut total_points = 0usize;
+        for figure in &path.figures {
+            for widened in widen_figure(figure, h, cap, join, self.dc.miter_limit) {
+                total_points = total_points.checked_add(widened.points.len())?;
+                if total_points > MAX_PATH_POINTS {
+                    return None;
+                }
+                figures.push(widened);
+            }
+        }
+        let path = self.path.as_mut().unwrap();
+        path.figures = figures;
+        path.total_points = total_points;
+        path.current = None;
+        path.current_start = None;
+        Some(())
     }
 
     fn ensure_drawable(&self) -> Option<()> {
@@ -3267,6 +3364,251 @@ fn path_fill_rects(figures: &[MetafilePathFigure], polyfill: u32) -> Option<Meta
     Some(rects)
 }
 
+/// Arc points (endpoints included) of radius `h` around
+/// `centre`, from angle `start` sweeping `delta` radians.
+fn widen_arc(centre: (f64, f64), h: f64, start: f64, delta: f64) -> Vec<(f64, f64)> {
+    let steps = ((delta.abs() * h).ceil() as i64).clamp(4, 128);
+    (0..=steps)
+        .map(|i| {
+            let angle = start + delta * i as f64 / steps as f64;
+            (centre.0 + h * angle.cos(), centre.1 + h * angle.sin())
+        })
+        .collect()
+}
+
+/// One side (`sign` +1/-1 along the segment normals) of a
+/// widened figure: the offset polyline, with the join style
+/// applied on the outer side of each bend and the offset-line
+/// intersection on the inner side.
+fn widen_side(
+    points: &[(f64, f64)],
+    dirs: &[(f64, f64)],
+    closed: bool,
+    sign: f64,
+    h: f64,
+    join: u32,
+    miter_limit: f64,
+) -> Vec<(f64, f64)> {
+    let normal = |d: (f64, f64)| (-d.1, d.0);
+    let mut out = Vec::new();
+    for (i, &p) in points.iter().enumerate() {
+        let prev = if i > 0 {
+            Some(dirs[i - 1])
+        } else if closed {
+            Some(*dirs.last().unwrap())
+        } else {
+            None
+        };
+        let next = if i < dirs.len() {
+            Some(dirs[i])
+        } else if closed {
+            Some(dirs[0])
+        } else {
+            None
+        };
+        let (Some(d_prev), Some(d_next)) = (prev, next) else {
+            // Open-figure endpoint: one offset point; the cap
+            // is added when the outline is assembled.
+            let d = prev.or(next).unwrap();
+            let n = normal(d);
+            out.push((p.0 + sign * n.0 * h, p.1 + sign * n.1 * h));
+            continue;
+        };
+        let (n_prev, n_next) = (normal(d_prev), normal(d_next));
+        let a = (p.0 + sign * n_prev.0 * h, p.1 + sign * n_prev.1 * h);
+        let b = (p.0 + sign * n_next.0 * h, p.1 + sign * n_next.1 * h);
+        let cross = d_prev.0 * d_next.1 - d_prev.1 * d_next.0;
+        let dot = d_prev.0 * d_next.0 + d_prev.1 * d_next.1;
+        if cross.abs() < 1e-12 && dot > 0.0 {
+            out.push(a); // straight through
+            continue;
+        }
+        if dot < -0.9999 {
+            // Reversal: the stroke doubles back; bevel both
+            // sides rather than spiking to a distant miter.
+            out.push(a);
+            out.push(b);
+            continue;
+        }
+        // Offset-line intersection (the miter point). The
+        // miter ratio |offset| / h is 2 / |n_prev + n_next|.
+        let avg = (n_prev.0 + n_next.0, n_prev.1 + n_next.1);
+        let avg_len_sq = avg.0 * avg.0 + avg.1 * avg.1;
+        let miter = (
+            p.0 + sign * avg.0 * 2.0 * h / avg_len_sq,
+            p.1 + sign * avg.1 * 2.0 * h / avg_len_sq,
+        );
+        // The outer side of the bend is opposite the turn.
+        let outer = cross * sign < 0.0;
+        if !outer {
+            out.push(miter);
+        } else {
+            match join {
+                // PS_JOIN_BEVEL, or PS_JOIN_MITER past the
+                // miter limit (ratio = 2 / |n_prev + n_next|).
+                1 => {
+                    out.push(a);
+                    out.push(b);
+                }
+                2 if 2.0 / avg_len_sq.sqrt() <= miter_limit => out.push(miter),
+                2 => {
+                    out.push(a);
+                    out.push(b);
+                }
+                // PS_JOIN_ROUND: arc around the vertex.
+                _ => {
+                    let start = (sign * n_prev.1).atan2(sign * n_prev.0);
+                    let delta = cross.atan2(dot);
+                    out.extend(widen_arc(p, h, start, delta));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Widen one path figure by a pen of half-width `h`: an open
+/// figure becomes one closed outline (offset sides plus end
+/// caps), a closed figure becomes a ring — the two offset
+/// outlines in opposite directions, so the hole stays empty
+/// under both ALTERNATE and WINDING fill. Points are rounded
+/// to device pixels, the same approximation class as the
+/// rest of the vector rasterizer (AC27).
+fn widen_figure(
+    figure: &MetafilePathFigure,
+    h: f64,
+    cap: u32,
+    join: u32,
+    miter_limit: f64,
+) -> Vec<MetafilePathFigure> {
+    let mut points: Vec<(f64, f64)> = Vec::new();
+    for &(x, y) in &figure.points {
+        let p = (x as f64, y as f64);
+        if points.last() != Some(&p) {
+            points.push(p);
+        }
+    }
+    if figure.closed && points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    let finish = |outline: Vec<(f64, f64)>| {
+        let mut rounded: Vec<(i64, i64)> = Vec::new();
+        for (x, y) in outline {
+            let p = (x.round() as i64, y.round() as i64);
+            if rounded.last() != Some(&p) {
+                rounded.push(p);
+            }
+        }
+        if rounded.len() > 1 && rounded.first() == rounded.last() {
+            rounded.pop();
+        }
+        MetafilePathFigure {
+            points: rounded,
+            closed: true,
+        }
+    };
+    if points.is_empty() {
+        return Vec::new();
+    }
+    if points.len() == 1 {
+        // A lone point paints only its cap (open figure).
+        if figure.closed || cap == 2 {
+            return Vec::new(); // closed, or PS_ENDCAP_FLAT
+        }
+        let p = points[0];
+        let outline = if cap == 1 {
+            // PS_ENDCAP_SQUARE
+            vec![
+                (p.0 - h, p.1 - h),
+                (p.0 + h, p.1 - h),
+                (p.0 + h, p.1 + h),
+                (p.0 - h, p.1 + h),
+            ]
+        } else {
+            widen_arc(p, h, 0.0, std::f64::consts::TAU)
+        };
+        return vec![finish(outline)];
+    }
+    if figure.closed && points.len() == 2 {
+        // A two-point closed figure strokes forth and back;
+        // its end joins act as caps (round stays round,
+        // bevel/miter flatten).
+        let open = MetafilePathFigure {
+            points: figure.points.clone(),
+            closed: false,
+        };
+        return widen_figure(&open, h, u32::from(join != 0) * 2, join, miter_limit);
+    }
+    let segments = if figure.closed {
+        points.len()
+    } else {
+        points.len() - 1
+    };
+    let dirs: Vec<(f64, f64)> = (0..segments)
+        .map(|i| {
+            let a = points[i];
+            let b = points[(i + 1) % points.len()];
+            let len = (b.0 - a.0).hypot(b.1 - a.1);
+            ((b.0 - a.0) / len, (b.1 - a.1) / len)
+        })
+        .collect();
+    let left = widen_side(&points, &dirs, figure.closed, 1.0, h, join, miter_limit);
+    let right = widen_side(&points, &dirs, figure.closed, -1.0, h, join, miter_limit);
+    if figure.closed {
+        let mut inner = right;
+        inner.reverse();
+        return vec![finish(left), finish(inner)];
+    }
+    // Open outline: left side forward, end cap, right side
+    // back, start cap.
+    let cap_points = |p: (f64, f64), d: (f64, f64), end: bool| -> Vec<(f64, f64)> {
+        let n = (-d.1, d.0);
+        match cap {
+            1 => {
+                // PS_ENDCAP_SQUARE: extend by h along the
+                // segment (outward at the end, backward at
+                // the start), left corner first at the end,
+                // right corner first at the start.
+                let s = if end { 1.0 } else { -1.0 };
+                let c = (p.0 + s * d.0 * h, p.1 + s * d.1 * h);
+                if end {
+                    vec![
+                        (c.0 + n.0 * h, c.1 + n.1 * h),
+                        (c.0 - n.0 * h, c.1 - n.1 * h),
+                    ]
+                } else {
+                    vec![
+                        (c.0 - n.0 * h, c.1 - n.1 * h),
+                        (c.0 + n.0 * h, c.1 + n.1 * h),
+                    ]
+                }
+            }
+            2 => Vec::new(), // PS_ENDCAP_FLAT
+            // PS_ENDCAP_ROUND: semicircle through the outward
+            // direction; intermediates only (the side outlines
+            // already carry the endpoints).
+            _ => {
+                let start = if end {
+                    n.1.atan2(n.0)
+                } else {
+                    (-n.1).atan2(-n.0)
+                };
+                let arc = widen_arc(p, h, start, -std::f64::consts::PI);
+                arc[1..arc.len() - 1].to_vec()
+            }
+        }
+    };
+    let mut outline = left;
+    outline.extend(cap_points(
+        *points.last().unwrap(),
+        *dirs.last().unwrap(),
+        true,
+    ));
+    outline.extend(right.into_iter().rev());
+    outline.extend(cap_points(points[0], dirs[0], false));
+    vec![finish(outline)]
+}
+
 /// Flatten one cubic Bezier segment into line points (start
 /// excluded, end included), segment count scaled by the
 /// control-polygon length and capped.
@@ -3388,7 +3730,9 @@ fn rasterize_metafile_shape(
         )
     };
     let pen = match shape.pen {
-        MetafilePen::Solid { color, width, dash } => Some(MetafilePenPaint {
+        MetafilePen::Solid {
+            color, width, dash, ..
+        } => Some(MetafilePenPaint {
             color,
             width,
             dash,
@@ -3743,12 +4087,12 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines, hatch phase, and dash run lengths are a
 /// residual. Anything else drawing — text (including text
-/// recorded into a path), EMR_WIDENPATH, escapes, EMF+,
+/// recorded into a path), escapes, EMF+,
 /// user-style or wide
 /// geometric dashed pens, dashed pens on curved outlines,
 /// partial-scanline bands, scaled
@@ -3910,11 +4254,18 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             14 => break,
             // State records that cannot draw on their own:
             // SETMAPPERFLAGS, SETSTRETCHBLTMODE, SETTEXTALIGN,
-            // SETCOLORADJUSTMENT, REALIZEPALETTE,
-            // SETMITERLIMIT, SETICMMODE,
+            // SETCOLORADJUSTMENT, REALIZEPALETTE, SETICMMODE,
             // SETCOLORSPACE, DELETECOLORSPACE, SETICMPROFILEA/W,
             // SETTEXTJUSTIFICATION, COLORMATCHTOTARGETW.
-            16 | 21 | 22 | 23 | 52 | 58 | 98 | 100 | 101 | 112 | 113 | 119 | 120 => {}
+            16 | 21 | 22 | 23 | 52 | 98 | 100 | 101 | 112 | 113 | 119 | 120 => {}
+            // EMR_SETMITERLIMIT: eMiterLimit (FLOAT). Below
+            // 1.0 SetMiterLimit fails and the limit is kept.
+            58 => {
+                let limit = f32::from_le_bytes(rec.get(8..12)?.try_into().ok()?) as f64;
+                if limit.is_finite() && limit >= 1.0 {
+                    state.dc.miter_limit = limit;
+                }
+            }
             // EMR_CREATEPALETTE: ihPal, then a LOGPALETTE.
             49 => {
                 let palette = parse_log_palette(rec.get(12..)?)?;
@@ -4137,7 +4488,8 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // FILLPATH (62) / STROKEANDFILLPATH (63) /
             // STROKEPATH (64) draw and discard it;
             // FLATTENPATH (65) is a no-op (curves flatten as
-            // recorded); WIDENPATH (66) is not reproduced;
+            // recorded); WIDENPATH (66) redefines the path as
+            // its stroke area under the selected pen;
             // SELECTCLIPPATH (67) clips by the filled path in
             // the given combine mode and discards it;
             // ABORTPATH (68) discards bracket or path.
@@ -4187,7 +4539,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     return None;
                 }
             }
-            66 => return None,
+            66 => state.widen_path()?,
             67 => {
                 let mode = rd_u32(rec, 8)?;
                 if !matches!(state.dc.polyfill, 1 | 2) {
@@ -9001,7 +9353,7 @@ mod tests {
     /// region, bezier/rect figures flatten into the path,
     /// FLATTENPATH is a no-op on the flattened path, and
     /// malformed brackets (nested/unbalanced/consume-without-
-    /// path/WIDENPATH/drawing inside the bracket) fail cleanly.
+    /// path/drawing inside the bracket) fail cleanly.
     #[test]
     fn decode_to_rgb24_emf_paths() {
         fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
@@ -9159,8 +9511,12 @@ mod tests {
         assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
         let mut recs = bg();
         recs.extend_from_slice(&triangle_path());
-        recs.extend_from_slice(&emf_rec(66, &[])); // WIDENPATH: not reproduced
-        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        // WIDENPATH with the cosmetic width-1 pen selected by
+        // bg() fails in GDI and leaves the path unchanged; with
+        // no fill/stroke after it the canvas stays blue.
+        recs.extend_from_slice(&emf_rec(66, &[]));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert!(decoded.rgb24.chunks(3).all(|px| px == blue));
         let mut recs = bg();
         recs.extend_from_slice(&emf_rec(59, &[]));
         let mut p = i32s(&[1, 1]);
@@ -9179,6 +9535,278 @@ mod tests {
         let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
         assert_eq!(&decoded.rgb24[0..3], &red);
         assert_eq!(&decoded.rgb24[3..6], &blue);
+    }
+
+    /// EMR_WIDENPATH (ENG-4): the completed path is redefined
+    /// as the area its stroke would paint with the selected
+    /// pen. Geometric pens (any width) and CreatePen pens
+    /// wider than 1 widen; a cosmetic width-1 pen makes
+    /// WidenPath fail in GDI, leaving the path unchanged.
+    /// Caps/joins come from the geometric pen style, a closed
+    /// figure widens to a ring (hole under both fill rules),
+    /// and SELECTCLIPPATH clips by the widened area.
+    #[test]
+    fn decode_to_rgb24_emf_widen_path() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let i32s = |ns: &[i32]| {
+            let mut p = Vec::new();
+            for n in ns {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p
+        };
+        // 9x9 canvas (header bounds 0,0,8,8), unlike wrap_emf.
+        let wrap = |records: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&1u32.to_le_bytes());
+            v.extend_from_slice(&88u32.to_le_bytes());
+            for n in [0i32, 0, 8, 8] {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            for n in [0i32, 0, 1786, 1786] {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v.extend_from_slice(&0x464D_4520u32.to_le_bytes());
+            v.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            for n in [9i32, 9, 1, 1] {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            assert_eq!(v.len(), 88);
+            v.extend_from_slice(records);
+            v.extend_from_slice(&14u32.to_le_bytes()); // EMR_EOF
+            v.extend_from_slice(&20u32.to_le_bytes());
+            v.extend_from_slice(&[0u8; 12]);
+            let total = v.len() as u32;
+            v[48..52].copy_from_slice(&total.to_le_bytes());
+            v
+        };
+        let blue = [0, 0, 255];
+        let red = [255, 0, 0];
+        let brush = |handle: u32, colorref: u32| {
+            let mut v = Vec::new();
+            let mut p = i32s(&[handle as i32, 0]);
+            p.extend_from_slice(&colorref.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&emf_rec(39, &p)); // CREATEBRUSHINDIRECT
+            v.extend_from_slice(&emf_rec(37, &i32s(&[handle as i32])));
+            v
+        };
+        // Blue background, red fill brush selected.
+        let bg = || {
+            let mut v = brush(1, 0x00FF_0000);
+            // Stock NULL_PEN, so the background rect has no outline.
+            v.extend_from_slice(&emf_rec(37, &i32s(&[0x8000_0008u32 as i32])));
+            v.extend_from_slice(&emf_rec(43, &i32s(&[0, 0, 9, 9]))); // RECTANGLE
+            v.extend_from_slice(&brush(2, 0x0000_00FF));
+            v
+        };
+        let create_pen = |handle: u32, style: u32, width: i32| {
+            let mut v = Vec::new();
+            let mut p = i32s(&[handle as i32, style as i32, width, 0]);
+            p.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&emf_rec(38, &p)); // CREATEPEN
+            v.extend_from_slice(&emf_rec(37, &i32s(&[handle as i32])));
+            v
+        };
+        let ext_pen = |handle: u32, style: u32, width: i32| {
+            let mut v = Vec::new();
+            // ihPen, off/cb Bmi, off/cb Bits, EXTLOGPEN style,
+            // width, brush style, colour, hatch, style entries.
+            let p = i32s(&[handle as i32, 0, 0, 0, 0, style as i32, width, 0, 0, 0, 0]);
+            v.extend_from_slice(&emf_rec(95, &p)); // EXTCREATEPEN
+            v.extend_from_slice(&emf_rec(37, &i32s(&[handle as i32])));
+            v
+        };
+        let line_path = |x0: i32, y0: i32, x1: i32, y1: i32| {
+            let mut v = emf_rec(59, &[]); // BEGINPATH
+            v.extend_from_slice(&emf_rec(27, &i32s(&[x0, y0]))); // MOVETOEX
+            v.extend_from_slice(&emf_rec(54, &i32s(&[x1, y1]))); // LINETO
+            v.extend_from_slice(&emf_rec(60, &[])); // ENDPATH
+            v
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            img.rgb24[(y * 9 + x) * 3..(y * 9 + x) * 3 + 3].to_vec()
+        };
+        // PS_GEOMETRIC | PS_ENDCAP_FLAT | PS_JOIN_BEVEL.
+        let flat_bevel = 0x1_0000 | 0x200 | 0x1000;
+
+        // Flat caps: a width-2 geometric pen widens the open
+        // segment (1,3)-(6,3) to exactly x 1..6, y 2..4, and
+        // FILLPATH paints that band (unwidened it would paint
+        // nothing: the implicitly closed figure is degenerate).
+        let mut recs = bg();
+        recs.extend_from_slice(&line_path(1, 3, 6, 3));
+        recs.extend_from_slice(&ext_pen(3, flat_bevel, 2));
+        recs.extend_from_slice(&emf_rec(66, &[])); // WIDENPATH
+        recs.extend_from_slice(&emf_rec(62, &[])); // FILLPATH
+        let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+        for y in 0..9 {
+            for x in 0..9 {
+                let want = if (1..6).contains(&x) && (2..4).contains(&y) {
+                    red
+                } else {
+                    blue
+                };
+                assert_eq!(px(&decoded, x, y), want, "flat cap at ({x},{y})");
+            }
+        }
+
+        // Round caps (the geometric default): a width-4 pen on
+        // (3,4)-(5,4) reaches x=1..7 on the centre rows and
+        // y=2..6 above/below, with the corners cut.
+        let mut recs = bg();
+        recs.extend_from_slice(&line_path(3, 4, 5, 4));
+        recs.extend_from_slice(&ext_pen(3, 0x1_0000, 4));
+        recs.extend_from_slice(&emf_rec(66, &[]));
+        recs.extend_from_slice(&emf_rec(62, &[]));
+        let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+        assert_eq!(px(&decoded, 1, 4), red);
+        assert_eq!(px(&decoded, 6, 4), red);
+        assert_eq!(px(&decoded, 0, 4), blue);
+        assert_eq!(px(&decoded, 7, 4), blue);
+        assert_eq!(px(&decoded, 4, 2), red);
+        assert_eq!(px(&decoded, 4, 5), red);
+        assert_eq!(px(&decoded, 4, 6), blue);
+        assert_eq!(px(&decoded, 4, 1), blue);
+        assert_eq!(px(&decoded, 1, 1), blue);
+
+        // Square caps extend the same segment to the full
+        // x=1..7, y=2..6 rectangle, corners included.
+        let mut recs = bg();
+        recs.extend_from_slice(&line_path(3, 4, 5, 4));
+        recs.extend_from_slice(&ext_pen(3, 0x1_0000 | 0x100, 4)); // PS_ENDCAP_SQUARE
+        recs.extend_from_slice(&emf_rec(66, &[]));
+        recs.extend_from_slice(&emf_rec(62, &[]));
+        let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+        assert_eq!(px(&decoded, 1, 2), red);
+        assert_eq!(px(&decoded, 6, 5), red);
+        assert_eq!(px(&decoded, 7, 4), blue);
+        assert_eq!(px(&decoded, 4, 6), blue);
+
+        // Closed figure: rectangle (2,2)-(6,5) widened by a
+        // width-2 pen is a ring; the hole stays blue under
+        // both ALTERNATE and WINDING fill.
+        for polyfill in [1, 2] {
+            let mut recs = bg();
+            recs.extend_from_slice(&emf_rec(59, &[]));
+            recs.extend_from_slice(&emf_rec(43, &i32s(&[2, 2, 6, 5])));
+            recs.extend_from_slice(&emf_rec(60, &[]));
+            recs.extend_from_slice(&ext_pen(3, flat_bevel, 2));
+            recs.extend_from_slice(&emf_rec(66, &[]));
+            recs.extend_from_slice(&emf_rec(19, &i32s(&[polyfill]))); // SETPOLYFILLMODE
+            recs.extend_from_slice(&emf_rec(62, &[]));
+            let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+            assert_eq!(px(&decoded, 3, 1), red, "ring top, polyfill {polyfill}");
+            assert_eq!(px(&decoded, 1, 3), red, "ring left, polyfill {polyfill}");
+            assert_eq!(px(&decoded, 6, 3), red, "ring right, polyfill {polyfill}");
+            assert_eq!(px(&decoded, 3, 5), red, "ring bottom, polyfill {polyfill}");
+            assert_eq!(px(&decoded, 3, 3), blue, "hole, polyfill {polyfill}");
+            assert_eq!(px(&decoded, 4, 3), blue, "hole, polyfill {polyfill}");
+            assert_eq!(px(&decoded, 0, 0), blue, "outside, polyfill {polyfill}");
+        }
+
+        // Miter vs bevel join on an L figure, width 4: the
+        // outer corner pixel is painted only with PS_JOIN_MITER.
+        for (join, corner) in [(0x2000u32, red), (0x1000, blue)] {
+            let mut recs = bg();
+            recs.extend_from_slice(&emf_rec(59, &[]));
+            recs.extend_from_slice(&emf_rec(27, &i32s(&[3, 7])));
+            recs.extend_from_slice(&emf_rec(54, &i32s(&[3, 3])));
+            recs.extend_from_slice(&emf_rec(54, &i32s(&[7, 3])));
+            recs.extend_from_slice(&emf_rec(60, &[]));
+            recs.extend_from_slice(&ext_pen(3, 0x1_0000 | 0x200 | join, 4));
+            recs.extend_from_slice(&emf_rec(66, &[]));
+            recs.extend_from_slice(&emf_rec(62, &[]));
+            let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+            assert_eq!(px(&decoded, 1, 1), corner, "join {join:#x} corner");
+            assert_eq!(px(&decoded, 2, 2), red, "join {join:#x} body");
+        }
+
+        // EMR_SETMITERLIMIT below the join's miter ratio
+        // (sqrt(2) for this right angle) bevels a miter join.
+        let mut recs = bg();
+        recs.extend_from_slice(&emf_rec(59, &[]));
+        recs.extend_from_slice(&emf_rec(27, &i32s(&[3, 7])));
+        recs.extend_from_slice(&emf_rec(54, &i32s(&[3, 3])));
+        recs.extend_from_slice(&emf_rec(54, &i32s(&[7, 3])));
+        recs.extend_from_slice(&emf_rec(60, &[]));
+        recs.extend_from_slice(&ext_pen(3, 0x1_0000 | 0x200 | 0x2000, 4));
+        recs.extend_from_slice(&emf_rec(58, &1.0f32.to_le_bytes())); // SETMITERLIMIT
+        recs.extend_from_slice(&emf_rec(66, &[]));
+        recs.extend_from_slice(&emf_rec(62, &[]));
+        let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+        assert_eq!(px(&decoded, 1, 1), blue);
+        assert_eq!(px(&decoded, 2, 2), red);
+
+        // A CreatePen pen wider than 1 widens too (round caps):
+        // width 3 on (2,4)-(6,4) covers rows 3..6 at x=4.
+        let mut recs = bg();
+        recs.extend_from_slice(&line_path(2, 4, 6, 4));
+        recs.extend_from_slice(&create_pen(3, 0, 3));
+        recs.extend_from_slice(&emf_rec(66, &[]));
+        recs.extend_from_slice(&emf_rec(62, &[]));
+        let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+        assert_eq!(px(&decoded, 4, 3), red);
+        assert_eq!(px(&decoded, 4, 5), red);
+        assert_eq!(px(&decoded, 4, 2), blue);
+        assert_eq!(px(&decoded, 4, 6), blue);
+
+        // A cosmetic width-1 pen makes WidenPath fail: the
+        // path is unchanged, so FILLPATH fills the rectangle
+        // figure itself, hole included.
+        let mut recs = bg();
+        recs.extend_from_slice(&emf_rec(59, &[]));
+        recs.extend_from_slice(&emf_rec(43, &i32s(&[2, 2, 6, 5])));
+        recs.extend_from_slice(&emf_rec(60, &[]));
+        recs.extend_from_slice(&create_pen(3, 0, 1));
+        recs.extend_from_slice(&emf_rec(66, &[]));
+        recs.extend_from_slice(&emf_rec(62, &[]));
+        let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+        assert_eq!(px(&decoded, 3, 3), red);
+        assert_eq!(px(&decoded, 1, 3), blue);
+
+        // SELECTCLIPPATH after widening clips by the band.
+        let mut recs = bg();
+        recs.extend_from_slice(&line_path(1, 3, 6, 3));
+        recs.extend_from_slice(&ext_pen(3, flat_bevel, 2));
+        recs.extend_from_slice(&emf_rec(66, &[]));
+        recs.extend_from_slice(&emf_rec(67, &i32s(&[5]))); // RGN_COPY
+        recs.extend_from_slice(&emf_rec(43, &i32s(&[0, 0, 9, 9])));
+        let decoded = decode_to_rgb24(&wrap(&recs)).unwrap();
+        assert_eq!(px(&decoded, 3, 2), red);
+        assert_eq!(px(&decoded, 3, 4), blue);
+        assert_eq!(px(&decoded, 7, 2), blue);
+
+        // No completed path, and dashed geometric pens (whose
+        // widened area is separate dash figures), fail cleanly.
+        let mut recs = bg();
+        recs.extend_from_slice(&ext_pen(3, flat_bevel, 2));
+        recs.extend_from_slice(&emf_rec(66, &[])); // WIDENPATH, no path
+        assert!(decode_to_rgb24(&wrap(&recs)).is_none());
+        for width in [1, 3] {
+            let mut recs = bg();
+            recs.extend_from_slice(&line_path(1, 3, 6, 3));
+            recs.extend_from_slice(&ext_pen(3, 0x1_0000 | 1, width)); // PS_DASH
+            recs.extend_from_slice(&emf_rec(66, &[]));
+            recs.extend_from_slice(&emf_rec(62, &[]));
+            assert!(
+                decode_to_rgb24(&wrap(&recs)).is_none(),
+                "dash width {width}"
+            );
+        }
     }
 
     #[test]
