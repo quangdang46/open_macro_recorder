@@ -1751,6 +1751,14 @@ struct MetafilePenStyle {
     /// left of the direction of travel (the spec does not
     /// state the orientation; DOC-20).
     compound: Arc<[f64]>,
+    /// Anisotropic EMF+ pen tip (Pen.Transform with a
+    /// non-similarity matrix): the tip matrix scaled by
+    /// the exact nominal device width, so a straight
+    /// segment with unit normal `n` strokes at the
+    /// elliptical tip's support width `|tip^T n|`
+    /// (rounded, at least 1). `None` for every other pen
+    /// (a similarity transform folds into the width).
+    tip: Option<[f64; 4]>,
 }
 
 impl Default for MetafilePenStyle {
@@ -1764,6 +1772,7 @@ impl Default for MetafilePenStyle {
             end_cap: 0,
             dash_cap: 0,
             compound: Arc::default(),
+            tip: None,
         }
     }
 }
@@ -4736,7 +4745,17 @@ impl MetafileDraw {
                 let (width, aligned) = match s.pen {
                     MetafilePen::Solid {
                         width, ref style, ..
-                    } => (width.min(0x10000), style.alignment != 0),
+                    } => {
+                        // An anisotropic tip's widest
+                        // effective width is bounded by the
+                        // scaled matrix's Frobenius norm.
+                        let width = match style.tip {
+                            Some(tip) => width
+                                .max(tip.iter().map(|v| v * v).sum::<f64>().sqrt().ceil() as i64),
+                            None => width,
+                        };
+                        (width.min(0x10000), style.alignment != 0)
+                    }
                     _ => (0, false),
                 };
                 // Pen stamp extent around a drawn pixel:
@@ -5087,12 +5106,28 @@ impl MetafileCanvas<'_> {
         include_end: bool,
         phase: &mut f64,
     ) {
-        let (width, color, rop2) = (paint.width, paint.color, paint.rop2);
-        let pad = (width / 2 + 1) as f64;
+        let (mut width, color, rop2) = (paint.width, paint.color, paint.rop2);
         let (mut x0, mut y0) = (a.0 as f64, a.1 as f64);
         let (mut x1, mut y1) = (b.0 as f64, b.1 as f64);
         let (dx, dy) = (x1 - x0, y1 - y0);
         let seg_len = dx.hypot(dy);
+        if let Some(tip) = paint.style.tip {
+            // Anisotropic EMF+ tip: the elliptical tip
+            // swept along this segment covers its support
+            // width perpendicular to the segment,
+            // `|tip^T n|` for the unit normal `n` (the tip
+            // matrix already carries the nominal width).
+            // A degenerate segment keeps the nominal width;
+            // the polyline caller never stamps one.
+            if seg_len > 0.0 {
+                let (nx, ny) = (-dy / seg_len, dx / seg_len);
+                width = (tip[0] * nx + tip[1] * ny)
+                    .hypot(tip[2] * nx + tip[3] * ny)
+                    .round()
+                    .max(1.0) as i64;
+            }
+        }
+        let pad = (width / 2 + 1) as f64;
         let start_phase = *phase;
         *phase += seg_len;
         let stamp_at = |cv: &mut Self, x: i64, y: i64, distance: f64| {
@@ -5242,9 +5277,14 @@ impl MetafileCanvas<'_> {
         }
     }
 
-    fn polyline(&mut self, points: &[(i64, i64)], closed: bool, paint: &MetafilePenPaint) {
+    fn polyline(
+        &mut self,
+        points: &[(i64, i64)],
+        closed: bool,
+        paint: &MetafilePenPaint,
+    ) -> Option<()> {
         if points.len() < 2 {
-            return;
+            return Some(());
         }
         // A non-centre PenAlignment shifts the centreline
         // by half the pen width: Inset/Outset toward or
@@ -5389,6 +5429,13 @@ impl MetafileCanvas<'_> {
                     continue;
                 }
                 let ratio = 1.0 / cos_half;
+                if paint.style.tip.is_some() && ratio > paint.style.miter_limit {
+                    // An anisotropic tip's bevel past the
+                    // miter limit is not reproduced (the
+                    // adjoining segments stroke at different
+                    // effective widths); fail cleanly.
+                    return None;
+                }
                 let bevel_plane = half * cos_half;
                 let (mode, limit) = match paint.style.join {
                     1 => (1, bevel_plane),
@@ -5511,6 +5558,7 @@ impl MetafileCanvas<'_> {
         }
         self.cap_cuts = saved_caps;
         self.join_cuts = saved_cuts;
+        Some(())
     }
 
     /// One curved-outline ring pixel at dash distance
@@ -6366,7 +6414,7 @@ fn rasterize_metafile_shape(
                         &[(l, t), (r - 1, t), (r - 1, b - 1), (l, b - 1)],
                         true,
                         &paint,
-                    );
+                    )?;
                 }
             }
         }
@@ -6416,6 +6464,11 @@ fn rasterize_metafile_shape(
                 // a pen at least the diameter wide, or a
                 // dashed-line cap under Outset alignment
                 // still fails cleanly.
+                if paint.style.tip.is_some() {
+                    // An anisotropic tip on a curved outline
+                    // is not reproduced (AC27).
+                    return None;
+                }
                 let dash_cap_on = !paint.dash.is_empty() && paint.style.dash_cap != 0;
                 if (dash_cap_on
                     && ((r - l) != (b - t) || width >= r - l || paint.style.alignment == 3))
@@ -6509,7 +6562,8 @@ fn rasterize_metafile_shape(
                 // `roundrect_dash_distance`). A
                 // round/triangle dashed-line cap on the
                 // curved outline is not reproduced.
-                if (!paint.dash.is_empty() && paint.style.dash_cap != 0)
+                if paint.style.tip.is_some()
+                    || (!paint.dash.is_empty() && paint.style.dash_cap != 0)
                     || !paint.style.compound.is_empty()
                 {
                     return None;
@@ -6578,7 +6632,7 @@ fn rasterize_metafile_shape(
             }
             if let Some(paint) = pen {
                 for poly in polys {
-                    cv.polyline(poly, true, &paint);
+                    cv.polyline(poly, true, &paint)?;
                 }
             }
         }
@@ -6605,14 +6659,14 @@ fn rasterize_metafile_shape(
             }
             if let Some(paint) = pen {
                 for figure in figures {
-                    cv.polyline(&figure.points, figure.closed, &paint);
+                    cv.polyline(&figure.points, figure.closed, &paint)?;
                 }
             }
         }
         MetafileGeom::Lines(lines) => {
             if let Some(paint) = pen {
                 for line in lines {
-                    cv.polyline(line, false, &paint);
+                    cv.polyline(line, false, &paint)?;
                 }
             }
         }
@@ -6690,7 +6744,8 @@ fn rasterize_metafile_shape(
                 // extension paints only the line stripes.
                 let caps = paint.style.start_cap != 0 || paint.style.end_cap != 0;
                 let dash_cap_on = !paint.dash.is_empty() && paint.style.dash_cap != 0;
-                if paint.style.alignment != 0
+                if paint.style.tip.is_some()
+                    || paint.style.alignment != 0
                     || (!paint.style.compound.is_empty()
                         && ((r - l) != (b - t) || paint.width >= r - l))
                     || paint.style.join != 0
@@ -7804,8 +7859,10 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// round/triangle line caps and flat/round/triangle
 /// dashed-line caps and compound lines on straight
 /// figures; a similarity pen transform scaling the
-/// effective width, custom caps only at GDI+
-/// defaults),
+/// effective width and an anisotropic/sheared one
+/// stroking straight figures at the elliptical tip's
+/// support width (flat caps, centre alignment, solid,
+/// miter join), custom caps only at GDI+ defaults),
 /// path, region
 /// and bitmap image objects, uncompressed or compressed
 /// (64-slot object table, continued objects reassembled),
@@ -7834,8 +7891,9 @@ fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i6
 /// else — text, a malformed image-attributes object,
 /// path-gradient brushes outside that subset (tiling
 /// WrapMode, differing surrounding colours, centre
-/// outside the boundary), anchor/custom pen caps, a
-/// anisotropic/sheared pen transform, compound lines on a
+/// outside the boundary), anchor/custom pen caps, an
+/// anisotropic/sheared pen transform outside the
+/// straight-figure subset, compound lines on a
 /// curved outline or with a non-centre alignment, caps on
 /// a non-circular arc outline or dashed-line caps on a
 /// curved outline, the reserved
@@ -7867,6 +7925,11 @@ enum EmfPlusObject {
         dash_cap: u32,
         /// Compound-line fractions (empty for a plain pen).
         compound: Arc<[f64]>,
+        /// Anisotropic pen-transform matrix (m11/m12/m21/
+        /// m22, translation ignored), unscaled; a
+        /// similarity transform folds into `width` instead
+        /// and leaves this `None`.
+        tip: Option<[f64; 4]>,
     },
     Path {
         points: Vec<(f64, f64)>,
@@ -8397,6 +8460,7 @@ impl EmfPlusState {
                 end_cap,
                 dash_cap,
                 compound,
+                tip,
             }) => {
                 let scale = if *unit == 0 {
                     (m[0] * m[3] - m[1] * m[2]).abs().sqrt()
@@ -8428,6 +8492,32 @@ impl EmfPlusState {
                 if !offset.is_finite() || offset.abs() > 0x10_0000 as f64 {
                     return None;
                 }
+                // An anisotropic tip resolves against the
+                // exact nominal device width; only a
+                // uniform positive world scale is
+                // reproduced, as the scalar commutes with
+                // the tip matrix so the composition order
+                // cannot matter. A rotated, mirrored or
+                // anisotropic world transform, or a tip
+                // whose widest effective width (bounded by
+                // the Frobenius norm) is hostile, fails
+                // cleanly.
+                let tip = match tip {
+                    Some([a, b, c, d]) => {
+                        if m[1] != 0.0 || m[2] != 0.0 || m[0] != m[3] || m[0] <= 0.0 {
+                            return None;
+                        }
+                        let k = width * scale;
+                        let scaled = [a * k, b * k, c * k, d * k];
+                        if !scaled.iter().all(|v| v.is_finite())
+                            || scaled.iter().map(|v| v * v).sum::<f64>().sqrt() > 0x10000 as f64
+                        {
+                            return None;
+                        }
+                        Some(scaled)
+                    }
+                    None => None,
+                };
                 let (rgb, alpha) = *color;
                 let alpha = if self.graphics().compositing_copy {
                     255
@@ -8447,6 +8537,7 @@ impl EmfPlusState {
                         end_cap: *end_cap,
                         dash_cap: *dash_cap,
                         compound: compound.clone(),
+                        tip,
                     },
                 ))
             }
@@ -9960,9 +10051,14 @@ impl EmfPlusState {
     /// The transform is reproduced for a similarity
     /// matrix (uniform scale with rotation/reflection,
     /// translation ignored, as Pen.Transform defines the
-    /// pen tip), scaling the effective width; anything
-    /// else — an anisotropic/sheared transform, custom
-    /// caps, the wider-than-the-line anchor caps
+    /// pen tip), scaling the effective width, and for an
+    /// anisotropic/sheared matrix (a truly elliptical
+    /// tip) on straight figures only, each segment
+    /// stroking at the tip's support width perpendicular
+    /// to it — flat caps, centre alignment, no dash or
+    /// compound line, miter join (their width-relative
+    /// semantics under an elliptical tip are not pinned);
+    /// anything else — custom caps, the wider-than-the-line anchor caps
     /// (round/diamond/arrow, whose size the spec leaves
     /// at SHOULD), NoAnchor, an unknown cap/join/
     /// alignment/dashed-line cap, a non-positive miter
@@ -9980,6 +10076,7 @@ impl EmfPlusState {
         {
             return None;
         }
+        let mut tip = None;
         let mut off = 20usize;
         fn dword(data: &[u8], off: &mut usize, present: bool) -> Option<Option<u32>> {
             if !present {
@@ -10000,10 +10097,11 @@ impl EmfPlusState {
             // tip circular, so it only scales the
             // effective width — dash runs, cap extensions
             // and compound stripes are width-relative and
-            // follow. An anisotropic or sheared matrix (a
-            // truly elliptical tip), a singular or huge
-            // one, or scaling the zero-width hairline is
-            // not reproduced.
+            // follow. An anisotropic or sheared matrix
+            // (a truly elliptical tip) is kept for the
+            // straight-figure subset (see the fn doc); a
+            // singular or huge one, or transforming the
+            // zero-width hairline, is not reproduced.
             let mut matrix = [0.0f64; 6];
             for (i, value) in matrix.iter_mut().enumerate() {
                 *value = emf_plus_f32(data, off + i * 4)?;
@@ -10013,14 +10111,30 @@ impl EmfPlusState {
             let norm_a = a * a + b * b;
             let norm_c = c * c + d * d;
             let scale = norm_a.sqrt();
-            if !(0.0 < scale && scale <= 1.0e6)
-                || (norm_a - norm_c).abs() > 1.0e-5 * norm_a.max(norm_c)
-                || (a * c + b * d).abs() > 1.0e-5 * norm_a
-                || (width == 0.0 && scale != 1.0)
-            {
-                return None;
+            let similarity = 0.0 < scale
+                && scale <= 1.0e6
+                && (norm_a - norm_c).abs() <= 1.0e-5 * norm_a.max(norm_c)
+                && (a * c + b * d).abs() <= 1.0e-5 * norm_a;
+            if similarity {
+                if width == 0.0 && scale != 1.0 {
+                    return None;
+                }
+                width *= scale;
+            } else {
+                // Anisotropic/sheared: bounded column
+                // norms and a non-singular matrix, on a
+                // non-zero width.
+                let det = a * d - b * c;
+                if width == 0.0
+                    || det == 0.0
+                    || !det.is_finite()
+                    || !(0.0 < norm_a.sqrt() && norm_a.sqrt() <= 1.0e6)
+                    || !(0.0 < norm_c.sqrt() && norm_c.sqrt() <= 1.0e6)
+                {
+                    return None;
+                }
+                tip = Some([a, b, c, d]);
             }
-            width *= scale;
         }
         // StartCap / EndCap: LineCapType Flat/Square/
         // Round/Triangle (0..3) and SquareAnchor (0x11,
@@ -10140,6 +10254,19 @@ impl EmfPlusState {
             // GDI+), or no LineStyle field at all.
             _ => Arc::default(),
         };
+        if tip.is_some()
+            && (start_cap != 0
+                || end_cap != 0
+                || dash_cap != 0
+                || alignment != 0
+                || join != 0
+                || !compound.is_empty()
+                || !dash.is_empty())
+        {
+            // Only the flat-cap, centre-aligned, solid,
+            // miter-join anisotropic subset is reproduced.
+            return None;
+        }
         if rd_u32(data, off)? != 0 {
             return None; // embedded brush must be solid
         }
@@ -10156,6 +10283,7 @@ impl EmfPlusState {
             end_cap,
             dash_cap,
             compound,
+            tip,
         })
     }
 
@@ -10405,6 +10533,11 @@ impl EmfPlusState {
                         draws.push(self.shape(Self::rect_geom(m, rect, true)?, Some(brush), None));
                     } else {
                         let pen = self.pen(flags, m)?;
+                        if pen.3.tip.is_some() {
+                            // An anisotropic tip on a curved
+                            // figure is not reproduced (AC27).
+                            return None;
+                        }
                         let rect = Self::rects(flags, body, 1)?[0];
                         draws.push(self.shape(Self::rect_geom(m, rect, true)?, None, Some(pen)));
                     }
@@ -10438,6 +10571,11 @@ impl EmfPlusState {
                             return None;
                         }
                         let pen = self.pen(flags, m)?;
+                        if pen.3.tip.is_some() {
+                            // An anisotropic tip on a curved
+                            // figure is not reproduced (AC27).
+                            return None;
+                        }
                         let rect = Self::rects(flags, body.get(8..)?, 1)?[0];
                         let geom = Self::arc_geom(
                             m,
@@ -10507,6 +10645,17 @@ impl EmfPlusState {
                     }
                     let m = self.xform()?;
                     let pen = self.pen_by_id(rd_u32(body, 0)? as usize, m)?;
+                    if pen.3.tip.is_some() {
+                        // Straight figures only: a path with
+                        // bezier point types is curved.
+                        if let Some(Some(EmfPlusObject::Path { types, .. })) =
+                            self.objects.get((flags & 0xFF) as usize)
+                        {
+                            if types.iter().any(|kind| kind & 0x07 == 3) {
+                                return None;
+                            }
+                        }
+                    }
                     let (figures, _) = self.path_figures(flags, m)?;
                     draws.push(self.shape(MetafileGeom::Path(figures), None, Some(pen)));
                 }
@@ -10551,6 +10700,11 @@ impl EmfPlusState {
                     }
                     let m = self.xform()?;
                     let pen = self.pen(flags, m)?;
+                    if pen.3.tip.is_some() {
+                        // An anisotropic tip on a curved
+                        // figure is not reproduced (AC27).
+                        return None;
+                    }
                     let points = Self::device_points(
                         m,
                         Self::points(flags, body.get(8..)?, count, 0x48FF)?,
@@ -10575,6 +10729,11 @@ impl EmfPlusState {
                     }
                     let m = self.xform()?;
                     let pen = self.pen(flags, m)?;
+                    if pen.3.tip.is_some() {
+                        // An anisotropic tip on a curved
+                        // figure is not reproduced (AC27).
+                        return None;
+                    }
                     let points = Self::device_points(
                         m,
                         Self::points(flags, body.get(16..)?, count, 0x40FF)?,
@@ -10598,6 +10757,11 @@ impl EmfPlusState {
                     }
                     let m = self.xform()?;
                     let pen = self.pen(flags, m)?;
+                    if pen.3.tip.is_some() {
+                        // An anisotropic tip on a curved
+                        // figure is not reproduced (AC27).
+                        return None;
+                    }
                     let points = Self::device_points(
                         m,
                         Self::points(flags, body.get(4..)?, count, 0x48FF)?,
@@ -15323,7 +15487,8 @@ mod tests {
         // cleanly: unknown Join or PenAlignment, a
         // non-positive MiterLimit, an infinite DashOffset,
         // an anchor StartCap, an unknown DashedLineCap, a
-        // an anisotropic pen transform.
+        // singular pen transform (an anisotropic one is
+        // covered by its own fixture).
         assert!(draw(0x08, 1.0, &dwords(&[4]), &east).is_none());
         assert!(draw(0x200, 1.0, &dwords(&[5]), &east).is_none());
         assert!(draw(0x10, 1.0, &floats(&[0.0]), &east).is_none());
@@ -15333,7 +15498,7 @@ mod tests {
         assert!(draw(0xA0, 1.0, &optional, &east).is_none());
         assert!(draw(0x02, 1.0, &dwords(&[0x12]), &east).is_none());
         assert!(draw(0x60, 1.0, &dwords(&[1, 1]), &east).is_none());
-        assert!(draw(0x01, 1.0, &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]), &east).is_none());
+        assert!(draw(0x01, 1.0, &floats(&[1.0, 0.0, 2.0, 0.0, 0.0, 0.0]), &east).is_none());
     }
 
     /// EMF+ pen caps (ENG-4): StartCap/EndCap
@@ -16197,8 +16362,9 @@ mod tests {
     /// with it the dash runs, cap extensions and compound
     /// stripes, which are all width-relative. An
     /// anisotropic or sheared matrix (a truly elliptical
-    /// tip), a singular matrix, or scaling the zero-width
-    /// hairline fails cleanly if used (AC27).
+    /// tip) has its own straight-figure fixture below; a
+    /// singular matrix or scaling the zero-width hairline
+    /// fails cleanly if used (AC27).
     #[test]
     fn decode_to_rgb24_metafile_emf_plus_pen_transform() {
         let plus = |kind: u16, flags: u16, data: &[u8]| {
@@ -16377,14 +16543,13 @@ mod tests {
             ),
             (green, red, red, green)
         );
-        // Anisotropic, sheared, singular, near-similarity
-        // and huge matrices, and scaling the zero-width
-        // hairline, fail cleanly.
+        // Anisotropic, sheared and near-similarity
+        // matrices stroke the straight east line at the
+        // tip's support width (see the anisotropic
+        // fixture); singular and huge matrices, and
+        // scaling the zero-width hairline, fail cleanly.
         for matrix in [
-            [2.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            [1.0, 0.0, 1.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [2.0, 0.0, 0.0, 2.1, 0.0, 0.0],
             [1.0e7, 0.0, 0.0, 1.0e7, 0.0, 0.0],
         ] {
             assert!(
@@ -16393,6 +16558,334 @@ mod tests {
             );
         }
         assert!(draw(0x01, 0.0, &floats(&[2.0, 0.0, 0.0, 2.0, 0.0, 0.0]), &east).is_none());
+    }
+
+    /// EMF+ pen transform, anisotropic subset (ENG-4): the
+    /// elliptical tip (Pen.Transform: the circular tip
+    /// through the matrix, translation ignored) swept along
+    /// a straight segment covers, perpendicular to the
+    /// segment, the ellipse's support width
+    /// `width * |P^T n|` for the unit normal `n` — so each
+    /// straight segment strokes at that effective width
+    /// (rounded, at least 1) under the rasterizer's square
+    /// stamp. The subset is flat caps, centre alignment,
+    /// no dash/compound, miter join within its limit,
+    /// straight figures only (DrawLines/DrawRects/line-only
+    /// DrawPath), and a uniform positive world scale (the
+    /// scalar commutes with the tip matrix, so the
+    /// composition order cannot matter); anything else —
+    /// curved figures, dash/caps/compound/alignment/join
+    /// combinations, a rotated/anisotropic world transform,
+    /// a singular or huge matrix, the zero-width hairline —
+    /// fails cleanly if used (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_transform_anisotropic() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+        let draw = |flags: u32, width: f32, optional: &[u8], record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            pen_data.extend_from_slice(&floats(&[width]));
+            pen_data.extend_from_slice(optional);
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        let lines = |points: &[(f32, f32)]| {
+            let mut data = dwords(&[points.len() as u32]);
+            for (x, y) in points {
+                data.extend_from_slice(&floats(&[*x, *y]));
+            }
+            plus(0x400D, 0, &data)
+        };
+        let east = lines(&[(2.0, 6.0), (14.0, 6.0)]);
+        let north = lines(&[(8.0, 1.0), (8.0, 11.0)]);
+        // diag(2, 1) at width 2: a horizontal segment's
+        // normal sees the y scale (effective width 2, rows
+        // 5..6), a vertical segment's the x scale
+        // (effective width 4, cols 6..9). The translation
+        // portion is ignored.
+        for matrix in [
+            [2.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0, 1.0, 100.0, -50.0],
+        ] {
+            let img = draw(0x01, 2.0, &floats(&matrix), &east).unwrap();
+            assert_eq!(
+                (
+                    px(&img, 8, 4),
+                    px(&img, 8, 5),
+                    px(&img, 8, 6),
+                    px(&img, 8, 7)
+                ),
+                (green, red, red, green),
+                "{matrix:?}"
+            );
+            let img = draw(0x01, 2.0, &floats(&matrix), &north).unwrap();
+            assert_eq!(
+                (
+                    px(&img, 5, 6),
+                    px(&img, 6, 6),
+                    px(&img, 9, 6),
+                    px(&img, 10, 6)
+                ),
+                (green, red, red, green),
+                "{matrix:?}"
+            );
+        }
+        // diag(1, 2) swaps the two: horizontal effective
+        // width 4 (rows 4..7), vertical 2 (cols 7..8).
+        let img = draw(0x01, 2.0, &floats(&[1.0, 0.0, 0.0, 2.0, 0.0, 0.0]), &east).unwrap();
+        assert_eq!(
+            (
+                px(&img, 8, 3),
+                px(&img, 8, 4),
+                px(&img, 8, 7),
+                px(&img, 8, 8)
+            ),
+            (green, red, red, green)
+        );
+        let img = draw(0x01, 2.0, &floats(&[1.0, 0.0, 0.0, 2.0, 0.0, 0.0]), &north).unwrap();
+        assert_eq!(
+            (
+                px(&img, 6, 6),
+                px(&img, 7, 6),
+                px(&img, 8, 6),
+                px(&img, 9, 6)
+            ),
+            (green, red, red, green)
+        );
+        // Shear m21 = 1 at width 2: horizontal effective
+        // width 2; vertical |P^T (1,0)| = sqrt(2), effective
+        // width round(2*sqrt(2)) = 3 (cols 7..9).
+        let img = draw(0x01, 2.0, &floats(&[1.0, 0.0, 1.0, 1.0, 0.0, 0.0]), &east).unwrap();
+        assert_eq!(
+            (px(&img, 8, 4), px(&img, 8, 5), px(&img, 8, 7)),
+            (green, red, green)
+        );
+        let img = draw(0x01, 2.0, &floats(&[1.0, 0.0, 1.0, 1.0, 0.0, 0.0]), &north).unwrap();
+        assert_eq!(
+            (
+                px(&img, 6, 6),
+                px(&img, 7, 6),
+                px(&img, 9, 6),
+                px(&img, 10, 6)
+            ),
+            (green, red, red, green)
+        );
+        // A 45-degree segment under diag(2, 1) at width 2:
+        // |P^T n| = sqrt(2.5), effective width
+        // round(2*sqrt(2.5)) = 3, a 3x3 stamp on the
+        // diagonal (a width-2 stamp would miss (9, 7)).
+        let img = draw(
+            0x01,
+            2.0,
+            &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            &lines(&[(2.0, 2.0), (13.0, 13.0)]),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                px(&img, 9, 7),
+                px(&img, 7, 9),
+                px(&img, 6, 9),
+                px(&img, 9, 6)
+            ),
+            (red, red, green, green)
+        );
+        // DrawRects: each edge takes its own effective
+        // width — horizontal edges 2 (rows 2..3 and 7..8),
+        // vertical edges 4 (cols 1..4 and 10..13).
+        let mut rect = dwords(&[1]);
+        rect.extend_from_slice(&floats(&[3.0, 3.0, 10.0, 6.0]));
+        let img = draw(
+            0x01,
+            2.0,
+            &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            &plus(0x400B, 0, &rect),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                px(&img, 8, 2),
+                px(&img, 8, 4),
+                px(&img, 2, 6),
+                px(&img, 5, 6),
+                px(&img, 13, 6),
+                px(&img, 14, 6)
+            ),
+            (red, green, red, green, red, green)
+        );
+        // A uniform world scale commutes with the tip:
+        // scale 2, width 2, diag(2, 1) horizontal effective
+        // width 4 (rows 4..7 around device y = 6).
+        let mut scaled = plus(0x402A, 0, &floats(&[2.0, 0.0, 0.0, 2.0, 0.0, 0.0]));
+        scaled.extend_from_slice(&lines(&[(1.0, 3.0), (7.0, 3.0)]));
+        let img = draw(0x01, 2.0, &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]), &scaled).unwrap();
+        assert_eq!(
+            (
+                px(&img, 8, 3),
+                px(&img, 8, 4),
+                px(&img, 8, 7),
+                px(&img, 8, 8)
+            ),
+            (green, red, red, green)
+        );
+        // A line-only DrawPath strokes like DrawLines
+        // (vertical effective width 4); a bezier path is a
+        // curved figure and fails cleanly.
+        let path = |points: &[(f32, f32)], types: &[u8]| {
+            let mut data = dwords(&[0xDBC0_1002, types.len() as u32, 0]);
+            for (x, y) in points {
+                data.extend_from_slice(&floats(&[*x, *y]));
+            }
+            data.extend_from_slice(types);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            let mut record = plus(0x4008, 0x0301, &data);
+            record.extend_from_slice(&plus(0x4015, 1, &dwords(&[0])));
+            record
+        };
+        let img = draw(
+            0x01,
+            2.0,
+            &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            &path(&[(8.0, 1.0), (8.0, 11.0)], &[0, 1]),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                px(&img, 5, 6),
+                px(&img, 6, 6),
+                px(&img, 9, 6),
+                px(&img, 10, 6)
+            ),
+            (green, red, red, green)
+        );
+        assert!(draw(
+            0x01,
+            2.0,
+            &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            &path(
+                &[(2.0, 6.0), (5.0, 1.0), (11.0, 11.0), (14.0, 6.0)],
+                &[0, 3, 3, 3]
+            ),
+        )
+        .is_none());
+        // Outside the subset, clean failure: curved figures
+        // (ellipse, arc, closed curve, beziers).
+        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 10.0, 8.0]));
+        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
+        let mut closed_curve = dwords(&[3]);
+        // Tension first, then count, then points.
+        let mut cc = floats(&[0.5]);
+        cc.extend_from_slice(&closed_curve);
+        for (x, y) in [(2.0, 2.0), (13.0, 2.0), (8.0, 10.0)] {
+            cc.extend_from_slice(&floats(&[x, y]));
+        }
+        closed_curve = cc;
+        let mut beziers = dwords(&[4]);
+        for (x, y) in [(2.0, 6.0), (5.0, 1.0), (11.0, 11.0), (14.0, 6.0)] {
+            beziers.extend_from_slice(&floats(&[x, y]));
+        }
+        for record in [
+            ellipse,
+            arc,
+            plus(0x4017, 0, &closed_curve),
+            plus(0x4019, 0, &beziers),
+        ] {
+            assert!(draw(0x01, 2.0, &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]), &record).is_none());
+        }
+        // Dash, square caps, compound, non-centre alignment
+        // and a bevel join combined with an anisotropic tip
+        // fail cleanly (their width-relative semantics under
+        // an elliptical tip are not pinned).
+        let tip = floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let mut optional = tip.clone();
+        optional.extend_from_slice(&dwords(&[1])); // LineStyle Dash
+        assert!(draw(0x21, 2.0, &optional, &east).is_none());
+        let mut optional = tip.clone();
+        optional.extend_from_slice(&dwords(&[1, 1])); // square caps
+        assert!(draw(0x07, 2.0, &optional, &east).is_none());
+        let mut optional = tip.clone();
+        optional.extend_from_slice(&dwords(&[2]));
+        optional.extend_from_slice(&floats(&[0.0, 0.5])); // compound
+        assert!(draw(0x401, 2.0, &optional, &east).is_none());
+        let mut optional = tip.clone();
+        optional.extend_from_slice(&dwords(&[1])); // alignment Inset
+        assert!(draw(0x201, 2.0, &optional, &east).is_none());
+        let mut optional = tip.clone();
+        optional.extend_from_slice(&dwords(&[1])); // join Bevel
+        assert!(draw(0x09, 2.0, &optional, &east).is_none());
+        // A rotated or anisotropic world transform does not
+        // commute with the tip; singular and huge matrices
+        // and the zero-width hairline fail cleanly.
+        for world in [
+            [0.0, 1.0, -1.0, 0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        ] {
+            let mut record = plus(0x402A, 0, &floats(&world));
+            record.extend_from_slice(&east);
+            assert!(
+                draw(0x01, 2.0, &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]), &record).is_none(),
+                "{world:?}"
+            );
+        }
+        for matrix in [
+            [1.0, 0.0, 2.0, 0.0, 0.0, 0.0],
+            [1.0e7, 0.0, 0.0, 1.0, 0.0, 0.0],
+        ] {
+            assert!(
+                draw(0x01, 2.0, &floats(&matrix), &east).is_none(),
+                "{matrix:?}"
+            );
+        }
+        assert!(draw(0x01, 0.0, &floats(&[2.0, 0.0, 0.0, 1.0, 0.0, 0.0]), &east).is_none());
     }
 
     /// EMF+ linear gradient brush (ENG-4): BrushType 4 with
