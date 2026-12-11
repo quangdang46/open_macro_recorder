@@ -1613,11 +1613,17 @@ enum MetafileBrush {
 }
 
 /// Whether the 8x8 GDI hatch pattern is foreground at device
-/// pixel (x, y) for a brush origin `org`. The pattern is a
-/// single line through the middle of the 8x8 cell (horizontal /
-/// vertical at offset 4, diagonals corner to corner), tiled
-/// from the brush origin. The exact phase within the cell is
-/// the same class of residual as the ellipse edge rule (AC27).
+/// pixel (x, y) for a brush origin `org`. The pattern cell is
+/// the GDI hatch surface (ReactOS win32ss/gdi/eng/engbrush.c
+/// `gaulHatchBrushes`): the foreground line is row 4 for
+/// HS_HORIZONTAL, column 4 for HS_VERTICAL, both for
+/// HS_CROSS, and the diagonals run corner to corner —
+/// HS_FDIAGONAL downward and HS_BDIAGONAL upward as MS-WMF's
+/// HatchStyle enumeration defines them. The cell's upper-left
+/// pixel anchors at the brush origin (MS-RDPEGDI
+/// BrushOrgX/Y), so the pattern index is `(x - org) mod 8`;
+/// the phase is pinned pixel-exact for all six styles by the
+/// hatched-brush fixture.
 fn hatch_on(hatch: u32, org: (i64, i64), x: i64, y: i64) -> bool {
     let dx = (x - org.0).rem_euclid(8);
     let dy = (y - org.1).rem_euclid(8);
@@ -5274,9 +5280,10 @@ impl MetafileMapping {
 /// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_WIDENPATH redefining the path as its stroke area under a geometric or wider-than-1 pen (cap/join/miter-limit honoured, a dashed geometric pen widening only its dash-on portions as separate figures, a cosmetic width-1 pen leaves it unchanged as GDI's failure does), EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records), and scaled mappings (MM_TEXT and the fixed metric modes MM_LOMETRIC/MM_HIMETRIC/MM_LOENGLISH/MM_HIENGLISH/MM_TWIPS with extents ignored — metric units scaled at 96 dpi, y up — MM_ANISOTROPIC window/viewport extents incl. ScaleWindowExt/ScaleViewportExt and mirroring negative extents, MM_ISOTROPIC with the viewport extent adjusted at set time to the smaller axis scale (signs preserved, re-adjusted on later extent/scale/mode changes, adjusted extent kept across a later MM_ANISOTROPIC switch), diagonal EMR_SETWORLDTRANSFORM/EMR_MODIFYWORLDTRANSFORM in all MWT modes, mapping saved/restored with the DC; shapes, blits, clip/region rects, path recording, brush origin, and logical pen widths convert through it), and placeable-WMF header frames (bbox/inch sized to a 96-dpi pixel canvas, bbox origin at (0, 0), playback starting from that mapping; bare WMF keeps the drawing-bounds union). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
-/// ellipse outlines, hatch phase, and dash origin on a
-/// closed figure are a residual (predefined dash run lengths
-/// and the cosmetic style unit are reproduced). Anything else drawing — text with characters
+/// ellipse outlines and dash origin on a
+/// closed figure are a residual (predefined dash run lengths,
+/// the cosmetic style unit, and the exact hatch-pattern phase
+/// within the 8x8 cell are reproduced). Anything else drawing — text with characters
 /// (including text recorded into a path), drawing escapes and embedded
 /// EMF/WMF/multiformats comments, EMF+,
 /// rotated/sheared world
@@ -10524,6 +10531,71 @@ mod tests {
                 green
             };
             assert_eq!(px, want, "offset row {y}");
+        }
+
+        // Exact phase within the 8x8 cell for all six styles
+        // at brush origin (0,0), per the GDI hatch pattern
+        // surfaces (ReactOS win32ss/gdi/eng/engbrush.c
+        // gaulHatchBrushes: the foreground line is row 4 for
+        // HS_HORIZONTAL, column 4 for HS_VERTICAL, both for
+        // HS_CROSS, and the two diagonals corner to corner;
+        // MS-WMF HatchStyle fixes HS_FDIAGONAL as downward
+        // and HS_BDIAGONAL as upward). The upper-left pixel
+        // of the pattern anchors at the brush origin
+        // (MS-RDPEGDI BrushOrgX/Y), so a shifted origin
+        // shifts the diagonal with it.
+        let styled_rect = |hatch: u16| {
+            let mut recs = wmf_record(0x0102, &2u16.to_le_bytes()); // SETBKMODE OPAQUE
+            recs.extend_from_slice(&wmf_record(0x0201, &0x0000_FF00u32.to_le_bytes())); // bk green
+            let mut p = Vec::new();
+            p.extend_from_slice(&5u16.to_le_bytes()); // PS_NULL
+            p.extend_from_slice(&1i16.to_le_bytes());
+            p.extend_from_slice(&0i16.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            recs.extend_from_slice(&wmf_record(0x02FA, &p));
+            recs.extend_from_slice(&wmf_record(0x012D, &0u16.to_le_bytes()));
+            let mut p = Vec::new();
+            p.extend_from_slice(&2u16.to_le_bytes()); // BS_HATCHED
+            p.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // red
+            p.extend_from_slice(&hatch.to_le_bytes());
+            recs.extend_from_slice(&wmf_record(0x02FC, &p));
+            recs.extend_from_slice(&wmf_record(0x012D, &1u16.to_le_bytes()));
+            let mut p = Vec::new();
+            for n in [8i16, 8, 0, 0] {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            recs.extend_from_slice(&wmf_record(0x041B, &p));
+            recs
+        };
+        for hatch in 0..=5u16 {
+            let decoded = decode_to_rgb24(&wrap_wmf(&styled_rect(hatch))).unwrap();
+            assert_eq!((decoded.width, decoded.height), (8, 8));
+            for y in 0..8i64 {
+                for x in 0..8i64 {
+                    let on = match hatch {
+                        0 => y == 4,
+                        1 => x == 4,
+                        2 => x == y,
+                        3 => x + y == 7,
+                        4 => x == 4 || y == 4,
+                        _ => x == y || x + y == 7,
+                    };
+                    let px = &decoded.rgb24[((y * 8 + x) * 3) as usize..][..3];
+                    assert_eq!(px, if on { red } else { green }, "hatch {hatch} ({x},{y})");
+                }
+            }
+        }
+        // HS_FDIAGONAL with brush origin (1,2): the diagonal
+        // runs through (1,2), (2,3), ... wrapping in the cell.
+        let mut recs = set_org(2, 1);
+        recs.extend_from_slice(&styled_rect(2));
+        let decoded = decode_to_rgb24(&wrap_wmf(&recs)).unwrap();
+        for y in 0..8i64 {
+            for x in 0..8i64 {
+                let on = (x - 1).rem_euclid(8) == (y - 2).rem_euclid(8);
+                let px = &decoded.rgb24[((y * 8 + x) * 3) as usize..][..3];
+                assert_eq!(px, if on { red } else { green }, "shifted diag ({x},{y})");
+            }
         }
     }
 
