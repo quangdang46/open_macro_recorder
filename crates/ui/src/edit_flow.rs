@@ -888,11 +888,14 @@ impl AppState {
     /// Native `ListView` keyboard navigation (`listCommands` Details
     /// view): Up/Down/PageUp/PageDown/Home/End move the focused item.
     /// `key` codes match `command_list.slint` (0=Up 1=Down 2=PageUp
-    /// 3=PageDown 4=Home 5=End), `mods` bits 1=Ctrl 2=Shift, `page` is
-    /// the visible row count, `top` the first visible row index.
+    /// 3=PageDown 4=Home 5=End), `mods` bits 1=Ctrl 2=Shift (3=Ctrl+Shift).
     /// Plain arrows collapse the selection to the target (WinForms
     /// moves focus and selection follows), Ctrl moves focus only,
-    /// Shift extends the range from `selection_anchor`.
+    /// Shift extends the range from `selection_anchor`. Ctrl+Shift
+    /// behaves like Shift — Shift wins over Ctrl, matching comctl32
+    /// `LISTVIEW_KeySelection` (Explorer semantics) and `space_key`
+    /// below; the old order (Ctrl first) silently gave mods=3 the
+    /// focus-only behaviour instead of extending the selection.
     ///
     /// PageUp/PageDown follow Wine comctl32 `LISTVIEW_KeySelection`:
     /// they anchor on the topmost *visible* row (`topidx`), not the
@@ -938,16 +941,17 @@ impl AppState {
             _ => len as i64 - 1, // End
         }
         .clamp(0, len as i64 - 1) as usize;
-        if mods & 1 != 0 {
-            // Ctrl: focus moves, selection untouched.
-            self.current = Some(target);
-            return;
-        }
         if mods & 2 != 0 {
-            // Shift: extend from the anchor through the target.
+            // Shift (and Ctrl+Shift — Shift wins over Ctrl, comctl32):
+            // extend from the anchor through the target.
             let anchor = self.selection_anchor.unwrap_or(target) as i64;
             let (lo, hi) = (anchor.min(target as i64), anchor.max(target as i64));
             self.selection = (lo..=hi).map(|i| i as usize).collect();
+            self.current = Some(target);
+            return;
+        }
+        if mods & 1 != 0 {
+            // Ctrl: focus moves, selection untouched.
             self.current = Some(target);
             return;
         }
@@ -5061,6 +5065,42 @@ mod tests {
         let mut empty = AppState::new();
         empty.navigate_key(1, 0, 3.0, 0);
         assert_eq!(empty.current_index(), None);
+    }
+
+    #[test]
+    fn navigate_key_ctrl_shift_extends_like_shift() {
+        // comctl32 LISTVIEW_KeySelection: Ctrl+Shift+nav extends the
+        // selection from the anchor (Shift wins over Ctrl), it does NOT
+        // move focus only like Ctrl+nav.
+        let mut state = state_with_commands(&[
+            "DELAY : 1",
+            "DELAY : 2",
+            "DELAY : 3",
+            "DELAY : 4",
+            "DELAY : 5",
+        ]);
+        // Focus row 1, selection collapsed, anchor on row 1.
+        state.navigate_key(1, 0, 3.0, 0);
+        state.navigate_key(1, 0, 3.0, 0);
+        assert_eq!(state.current_index(), Some(1));
+        assert_eq!(state.selection(), &[1]);
+        // Ctrl+Shift+Down extends anchor..=2.
+        state.navigate_key(1, 3, 3.0, 0);
+        assert_eq!(state.current_index(), Some(2));
+        assert_eq!(state.selection(), &[1, 2]);
+        // Ctrl+Shift+End extends anchor..=last.
+        state.navigate_key(5, 3, 3.0, 0);
+        assert_eq!(state.current_index(), Some(4));
+        assert_eq!(state.selection(), &[1, 2, 3, 4]);
+        // Ctrl+Shift+Home extends anchor..=0 (shrinks back past anchor).
+        state.navigate_key(4, 3, 3.0, 0);
+        assert_eq!(state.current_index(), Some(0));
+        assert_eq!(state.selection(), &[0, 1]);
+        // Plain Ctrl+Down still moves focus only (regression guard for
+        // the Shift-first reorder above).
+        state.navigate_key(1, 1, 3.0, 0);
+        assert_eq!(state.current_index(), Some(1));
+        assert_eq!(state.selection(), &[0, 1]);
     }
 
     #[test]

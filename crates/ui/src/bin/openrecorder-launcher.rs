@@ -1349,7 +1349,13 @@ fn key_navigate(state: &Rc<RefCell<LauncherState>>, window: &LauncherWindow, key
             }
             .clamp(0, len - 1)
         };
-        (new, mods == 1, mods == 2)
+        // `mods` bits 1=Ctrl 2=Shift (3=Ctrl+Shift): Shift wins over
+        // Ctrl — comctl32 LISTVIEW_KeySelection extends the selection
+        // from the anchor on Ctrl+Shift+nav instead of moving focus
+        // only (same rule as the recorder's `navigate_key`).
+        let shift = mods & 2 != 0;
+        let ctrl = mods & 1 != 0 && !shift;
+        (new, ctrl, shift)
     };
     window.set_scroll_request(new_row);
     if ctrl {

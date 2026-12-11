@@ -895,7 +895,10 @@ export component CommandList inherits Rectangle {
         // WinForms Details view: Up/Down/PageUp/PageDown/Home/End move the
         // focused item; plain = collapse selection to it, Ctrl = move
         // focus only, Shift = extend the range from the anchor. Key codes:
-        // 0=Up 1=Down 2=PageUp 3=PageDown 4=Home 5=End; mods 1=Ctrl 2=Shift.
+        // 0=Up 1=Down 2=PageUp 3=PageDown 4=Home 5=End; mods 1=Ctrl 2=Shift
+        // 3=Ctrl+Shift (Shift wins over Ctrl — comctl32
+        // LISTVIEW_KeySelection extends the selection from the anchor,
+        // same as Shift alone; see navigate_key).
         KeyBinding { keys: @keys(UpArrow); enabled: nav-on; activated => { root.navigate-request(0, 0, root.page-rows, root.top-row); } }
         KeyBinding { keys: @keys(DownArrow); enabled: nav-on; activated => { root.navigate-request(1, 0, root.page-rows, root.top-row); } }
         KeyBinding { keys: @keys(PageUp); enabled: nav-on; activated => { root.navigate-request(2, 0, root.page-rows, root.top-row); } }
@@ -918,6 +921,17 @@ export component CommandList inherits Rectangle {
         KeyBinding { keys: @keys(Shift+PageDown); enabled: nav-on; activated => { root.navigate-request(3, 2, root.page-rows, root.top-row); } }
         KeyBinding { keys: @keys(Shift+Home); enabled: nav-on; activated => { root.navigate-request(4, 2, root.page-rows, root.top-row); } }
         KeyBinding { keys: @keys(Shift+End); enabled: nav-on; activated => { root.navigate-request(5, 2, root.page-rows, root.top-row); } }
+        // Ctrl+Shift+nav: comctl32 LISTVIEW_KeySelection treats the
+        // combined modifiers as extend-selection-and-move-focus (Explorer
+        // semantics) — Shift wins over Ctrl. Ctrl+Up/Down stay unbound
+        // (Edit-menu Move up/down accelerators, see above); Ctrl+Shift+
+        // Up/Down are NOT accelerators, so they bind here like the rest.
+        KeyBinding { keys: @keys(Control+Shift+UpArrow); enabled: nav-on; activated => { root.navigate-request(0, 3, root.page-rows, root.top-row); } }
+        KeyBinding { keys: @keys(Control+Shift+DownArrow); enabled: nav-on; activated => { root.navigate-request(1, 3, root.page-rows, root.top-row); } }
+        KeyBinding { keys: @keys(Control+Shift+PageUp); enabled: nav-on; activated => { root.navigate-request(2, 3, root.page-rows, root.top-row); } }
+        KeyBinding { keys: @keys(Control+Shift+PageDown); enabled: nav-on; activated => { root.navigate-request(3, 3, root.page-rows, root.top-row); } }
+        KeyBinding { keys: @keys(Control+Shift+Home); enabled: nav-on; activated => { root.navigate-request(4, 3, root.page-rows, root.top-row); } }
+        KeyBinding { keys: @keys(Control+Shift+End); enabled: nav-on; activated => { root.navigate-request(5, 3, root.page-rows, root.top-row); } }
 
         // ---- ListView Space (VK_SPACE) ---------------------------------
         // comctl32 LISTVIEW_KeySelection with nItem = focused: plain

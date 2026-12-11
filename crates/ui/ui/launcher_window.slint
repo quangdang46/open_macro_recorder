@@ -796,6 +796,16 @@ export component LauncherWindow inherits DialogWindow {
                 KeyBinding { keys: @keys(Shift+PageDown); activated => { root.key-navigate(3, 2); } }
                 KeyBinding { keys: @keys(Shift+Home); activated => { root.key-navigate(4, 2); } }
                 KeyBinding { keys: @keys(Shift+End); activated => { root.key-navigate(5, 2); } }
+                // Ctrl+Shift+nav: comctl32 LISTVIEW_KeySelection treats
+                // the combined modifiers as extend-selection-and-move-
+                // focus (Explorer semantics) — Shift wins over Ctrl,
+                // same as the recorder's command list (mods 3).
+                KeyBinding { keys: @keys(Control+Shift+UpArrow); activated => { root.key-navigate(0, 3); } }
+                KeyBinding { keys: @keys(Control+Shift+DownArrow); activated => { root.key-navigate(1, 3); } }
+                KeyBinding { keys: @keys(Control+Shift+PageUp); activated => { root.key-navigate(2, 3); } }
+                KeyBinding { keys: @keys(Control+Shift+PageDown); activated => { root.key-navigate(3, 3); } }
+                KeyBinding { keys: @keys(Control+Shift+Home); activated => { root.key-navigate(4, 3); } }
+                KeyBinding { keys: @keys(Control+Shift+End); activated => { root.key-navigate(5, 3); } }
                 // ListView CheckBoxes=true: Space toggles the focused item.
                 KeyBinding { keys: @keys(Space); activated => { root.key-toggle(); } }
 
