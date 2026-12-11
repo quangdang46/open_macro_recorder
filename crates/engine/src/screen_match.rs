@@ -1197,9 +1197,38 @@ fn stock_brush(index: u32) -> Option<MetafileBrush> {
 /// vec is an empty clip (nothing draws). Rect-list algebra
 /// covers IntersectClipRect / ExcludeClipRect / OffsetClipRgn,
 /// EMR_EXTSELECTCLIPRGN combine modes, and region objects
-/// (WMF scan bands, EMF RGNDATA rect lists); path clipping is
-/// not reproduced and fails the decode.
+/// (WMF scan bands, EMF RGNDATA rect lists, and the filled
+/// area of an EMR_SELECTCLIPPATH path as scanline spans).
 type MetafileClip = Vec<(i64, i64, i64, i64)>;
+
+/// One path figure: device-coordinate points (converted with the
+/// mapping at record time, as GDI stores paths in device space)
+/// and whether CloseFigure closed it. Filling closes every
+/// figure implicitly; stroking closes only closed figures.
+#[derive(Clone)]
+struct MetafilePathFigure {
+    points: Vec<(i64, i64)>,
+    closed: bool,
+}
+
+/// EMF path bracket state (EMR_BEGINPATH..EMR_ENDPATH plus the
+/// completed path awaiting Fill/Stroke/SelectClip). Curves are
+/// flattened to line segments as they are recorded, so
+/// EMR_FLATTENPATH is a no-op. WMF has no path records.
+struct MetafilePath {
+    figures: Vec<MetafilePathFigure>,
+    /// Inside BeginPath..EndPath (recording) vs completed.
+    open: bool,
+    /// Figure MoveTo/LineTo/PolyBezierTo/PolyDraw append to.
+    current: Option<usize>,
+    /// Logical start of the current figure (CloseFigure leaves
+    /// the current position there).
+    current_start: Option<(i64, i64)>,
+    total_points: usize,
+}
+
+/// Hostile-record cap on flattened path points.
+const MAX_PATH_POINTS: usize = 1_000_000;
 
 /// Stand-in for the unbounded region an exclude/combine starts
 /// from; far outside any i32 record coordinate, small enough
@@ -1339,6 +1368,12 @@ struct MetafileState {
     /// (EMF header canvas; `None` for WMF). Surface property,
     /// not DC state: SaveDC/RestoreDC do not touch it.
     clip_bound: Option<(i64, i64, i64, i64)>,
+    /// Meta region (EMR_SETMETARGN): intersected with the DC
+    /// clip region for every draw. Not saved/restored with the
+    /// DC, matching GDI.
+    meta_clip: Option<MetafileClip>,
+    /// Path bracket / completed path (EMF only).
+    path: Option<MetafilePath>,
 }
 
 impl MetafileState {
@@ -1551,6 +1586,117 @@ impl MetafileState {
         Some(())
     }
 
+    /// Clip snapshot for a draw: the DC clip region intersected
+    /// with the meta region. `None` (outer) only when the
+    /// intersection exceeds the rect cap.
+    fn effective_clip(&self) -> Option<Option<MetafileClip>> {
+        match (&self.meta_clip, &self.dc.clip) {
+            (None, clip) => Some(clip.clone()),
+            (Some(meta), None) => Some(Some(meta.clone())),
+            (Some(meta), Some(clip)) => clip_intersect_lists(meta, clip).map(Some),
+        }
+    }
+
+    /// EMR_SETMETARGN: meta := meta ∩ clip, clip := null. The
+    /// effective region is unchanged; later clip operations
+    /// start from a null clip but stay bounded by the meta.
+    fn set_meta_rgn(&mut self) -> Option<()> {
+        let meta = self
+            .meta_clip
+            .take()
+            .unwrap_or_else(|| clip_unbounded(self.clip_bound));
+        let clip = self
+            .dc
+            .clip
+            .take()
+            .unwrap_or_else(|| clip_unbounded(self.clip_bound));
+        self.meta_clip = Some(clip_intersect_lists(&meta, &clip)?);
+        Some(())
+    }
+
+    fn path_open(&self) -> bool {
+        self.path.as_ref().is_some_and(|path| path.open)
+    }
+
+    /// Append points to the path under construction, enforcing
+    /// the hostile-record point cap.
+    fn path_extend(&mut self, figure: usize, points: &[(i64, i64)]) -> Option<()> {
+        let path = self.path.as_mut()?;
+        path.total_points = path.total_points.checked_add(points.len())?;
+        if path.total_points > MAX_PATH_POINTS {
+            return None;
+        }
+        path.figures[figure].points.extend_from_slice(points);
+        Some(())
+    }
+
+    /// Start a new current figure at a device point whose
+    /// logical form is `logical`.
+    fn path_move_to(&mut self, device: (i64, i64), logical: (i64, i64)) -> Option<()> {
+        let path = self.path.as_mut()?;
+        path.figures.push(MetafilePathFigure {
+            points: Vec::new(),
+            closed: false,
+        });
+        path.current = Some(path.figures.len() - 1);
+        path.current_start = Some(logical);
+        let figure = path.current.unwrap();
+        self.path_extend(figure, &[device])
+    }
+
+    /// Append to the current figure, starting one at the current
+    /// position (`cur_device`/`cur_logical`) when there is none.
+    fn path_line_to(
+        &mut self,
+        device: (i64, i64),
+        cur_device: (i64, i64),
+        cur_logical: (i64, i64),
+    ) -> Option<()> {
+        if self.path.as_ref()?.current.is_none() {
+            self.path_move_to(cur_device, cur_logical)?;
+        }
+        let figure = self.path.as_ref()?.current.unwrap();
+        self.path_extend(figure, &[device])
+    }
+
+    /// Add a standalone figure (polygon/rect/ellipse/arc/...);
+    /// it does not become the current figure.
+    fn path_add_figure(&mut self, points: Vec<(i64, i64)>, closed: bool) -> Option<()> {
+        let path = self.path.as_mut()?;
+        path.figures.push(MetafilePathFigure {
+            points: Vec::new(),
+            closed,
+        });
+        let figure = path.figures.len() - 1;
+        path.current = None;
+        path.current_start = None;
+        self.path_extend(figure, &points)
+    }
+
+    /// EMR_CLOSEFIGURE: close the current figure; returns its
+    /// logical start for the current position. No current
+    /// figure is a no-op inside the bracket.
+    fn path_close_figure(&mut self) -> Option<Option<(i64, i64)>> {
+        let path = self.path.as_mut()?;
+        if !path.open {
+            return None;
+        }
+        if let Some(figure) = path.current.take() {
+            path.figures[figure].closed = true;
+        }
+        Some(path.current_start.take())
+    }
+
+    /// Take the completed path's figures for Fill/Stroke/
+    /// SelectClip (each discards the path, as in GDI). Fails
+    /// when there is no path or the bracket is still open.
+    fn take_completed_path(&mut self) -> Option<Vec<MetafilePathFigure>> {
+        if self.path.as_ref().is_none_or(|path| path.open) {
+            return None;
+        }
+        Some(self.path.take().unwrap().figures)
+    }
+
     fn ensure_drawable(&self) -> Option<()> {
         if self.dc.blocked {
             None
@@ -1604,8 +1750,8 @@ impl MetafileState {
         Some(())
     }
 
-    fn shape_snapshot(&self, geom: MetafileGeom, offset: (i64, i64)) -> MetafileDraw {
-        MetafileDraw::Shape(MetafileShape {
+    fn shape_snapshot(&self, geom: MetafileGeom, offset: (i64, i64)) -> Option<MetafileDraw> {
+        Some(MetafileDraw::Shape(MetafileShape {
             geom: geom.translated(offset),
             fill: self.dc.brush.clone(),
             pen: self.dc.pen,
@@ -1618,8 +1764,8 @@ impl MetafileState {
                 self.dc.brush_org.0 + offset.0,
                 self.dc.brush_org.1 + offset.1,
             ),
-            clip: self.dc.clip.clone(),
-        })
+            clip: self.effective_clip()?,
+        }))
     }
 
     /// Build a filled/outlined shape draw from the current DC,
@@ -1631,7 +1777,7 @@ impl MetafileState {
             if !(1..=16).contains(&self.dc.rop2) {
                 return None;
             }
-            return Some(self.shape_snapshot(geom, offset));
+            return self.shape_snapshot(geom, offset);
         }
         let pen_only_arc = matches!(
             geom,
@@ -1668,14 +1814,14 @@ impl MetafileState {
         {
             return None;
         }
-        Some(self.shape_snapshot(geom, offset))
+        self.shape_snapshot(geom, offset)
     }
 
     /// Build a pen-only polyline draw from the current DC.
     fn lines(&self, polylines: Vec<Vec<(i64, i64)>>, offset: (i64, i64)) -> Option<MetafileDraw> {
         self.ensure_drawable()?;
         self.validate_pen(false)?;
-        let mut draw = self.shape_snapshot(MetafileGeom::Lines(polylines), offset);
+        let mut draw = self.shape_snapshot(MetafileGeom::Lines(polylines), offset)?;
         if let MetafileDraw::Shape(shape) = &mut draw {
             shape.fill = MetafileBrush::Null;
         }
@@ -1718,7 +1864,69 @@ impl MetafileState {
                 self.dc.brush_org.0 + offset.0,
                 self.dc.brush_org.1 + offset.1,
             ),
-            clip: self.dc.clip.clone(),
+            clip: self.effective_clip()?,
+        }))
+    }
+
+    /// Build a path draw (FillPath / StrokePath /
+    /// StrokeAndFillPath, and pen-only PolyBezier/PolyDraw
+    /// outside a bracket). Figures are translated by
+    /// `translate` (zero for a recorded path, already in device
+    /// coordinates); `brush_org_offset` keeps hatch/pattern
+    /// phase aligned with shapes drawn under the mapping.
+    fn path_draw(
+        &self,
+        figures: Vec<MetafilePathFigure>,
+        fill: bool,
+        stroke: bool,
+        translate: (i64, i64),
+        brush_org_offset: (i64, i64),
+    ) -> Option<MetafileDraw> {
+        self.ensure_drawable()?;
+        if fill {
+            if matches!(self.dc.brush, MetafileBrush::Unsupported) {
+                return None;
+            }
+            if matches!(self.dc.brush, MetafileBrush::Hatched { .. })
+                && !matches!(self.dc.bk_mode, 1 | 2)
+            {
+                return None;
+            }
+            if matches!(
+                self.dc.brush,
+                MetafileBrush::Solid { .. }
+                    | MetafileBrush::Hatched { .. }
+                    | MetafileBrush::Pattern { .. }
+            ) && !matches!(self.dc.polyfill, 1 | 2)
+            {
+                return None;
+            }
+        }
+        if stroke {
+            self.validate_pen(false)?;
+        }
+        Some(MetafileDraw::Shape(MetafileShape {
+            geom: MetafileGeom::Path(figures).translated(translate),
+            fill: if fill {
+                self.dc.brush.clone()
+            } else {
+                MetafileBrush::Null
+            },
+            pen: if stroke {
+                self.dc.pen
+            } else {
+                MetafilePen::Null
+            },
+            rop2: self.dc.rop2,
+            polyfill: self.dc.polyfill,
+            bk_color: self.dc.bk_color,
+            text_color: self.dc.text_color,
+            bk_mode: self.dc.bk_mode,
+            brush_org: (
+                self.dc.brush_org.0 + brush_org_offset.0,
+                self.dc.brush_org.1 + brush_org_offset.1,
+            ),
+            clip: self.effective_clip()?,
         }))
     }
 }
@@ -1898,6 +2106,9 @@ enum MetafileGeom {
     RoundRect(i64, i64, i64, i64, i64, i64),
     Polygons(Vec<Vec<(i64, i64)>>),
     Lines(Vec<Vec<(i64, i64)>>),
+    /// Path figures: fill (when the brush paints) closes each
+    /// figure implicitly, stroke honours the closed flag.
+    Path(Vec<MetafilePathFigure>),
     Pixel(i64, i64, [u8; 3]),
     Arc(MetafileArc),
 }
@@ -1928,6 +2139,15 @@ impl MetafileGeom {
                 lines
                     .into_iter()
                     .map(|p| p.into_iter().map(pt).collect())
+                    .collect(),
+            ),
+            Self::Path(figures) => Self::Path(
+                figures
+                    .into_iter()
+                    .map(|figure| MetafilePathFigure {
+                        points: figure.points.into_iter().map(pt).collect(),
+                        closed: figure.closed,
+                    })
                     .collect(),
             ),
             Self::Pixel(x, y, color) => Self::Pixel(x + ox, y + oy, color),
@@ -1984,6 +2204,12 @@ impl MetafileGeom {
             }
             Self::Polygons(polys) => {
                 let (x, y, w, h) = points_bounds(polys);
+                (x, y, (w - 1).max(0), (h - 1).max(0))
+            }
+            Self::Path(figures) => {
+                let groups: Vec<Vec<(i64, i64)>> =
+                    figures.iter().map(|figure| figure.points.clone()).collect();
+                let (x, y, w, h) = points_bounds(&groups);
                 (x, y, (w - 1).max(0), (h - 1).max(0))
             }
             Self::Lines(lines) => points_bounds(lines),
@@ -2145,7 +2371,7 @@ impl MetafileDraw {
                     }
                     // Polygon outline vertices are drawn pixels,
                     // one past the fill extent on the max sides.
-                    MetafileGeom::Polygons(_) if width > 0 => {
+                    MetafileGeom::Polygons(_) | MetafileGeom::Path(_) if width > 0 => {
                         let (x, y, w, h) = s.geom.bounds();
                         (
                             x - pad_lo,
@@ -2393,6 +2619,191 @@ fn roundrect_contains(l: i64, t: i64, r: i64, b: i64, cx: i64, cy: i64, x: i64, 
     dx * dx + dy * dy <= 1.0
 }
 
+/// Scanline fill spans `(y, x0, x1)` for polygon groups under
+/// the polyfill rule (1 ALTERNATE, 2 WINDING), pixel-centre
+/// sampling, rows `y0..y1`. Shared by polygon/path fills and by
+/// EMR_SELECTCLIPPATH's rect-list conversion. `None` when the
+/// row x edge work exceeds the hostile-record cap.
+fn polygon_spans(
+    groups: &[&[(i64, i64)]],
+    polyfill: u32,
+    y0: i64,
+    y1: i64,
+) -> Option<Vec<(i64, i64, i64)>> {
+    let edges: Vec<((i64, i64), (i64, i64))> = groups
+        .iter()
+        .flat_map(|poly| {
+            poly.iter()
+                .copied()
+                .zip(poly.iter().copied().cycle().skip(1))
+                .take(poly.len())
+        })
+        .collect();
+    let rows = (y1 - y0).max(0);
+    if rows.saturating_mul(edges.len() as i64) > 64_000_000 {
+        return None;
+    }
+    let mut spans = Vec::new();
+    for y in y0..y1 {
+        let yc = y as f64 + 0.5;
+        let mut crossings: Vec<(f64, i64)> = Vec::new();
+        for &((x1, y1e), (x2, y2e)) in &edges {
+            let (y1f, y2f) = (y1e as f64, y2e as f64);
+            if (y1f <= yc && yc < y2f) || (y2f <= yc && yc < y1f) {
+                let x = x1 as f64 + (yc - y1f) * (x2 - x1) as f64 / (y2f - y1f);
+                crossings.push((x, if y2e > y1e { 1 } else { -1 }));
+            }
+        }
+        crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let mut winding = 0i64;
+        let mut span_start: Option<f64> = None;
+        for (x, delta) in crossings {
+            let was_inside = if polyfill == 2 {
+                winding != 0
+            } else {
+                winding % 2 != 0
+            };
+            winding += delta;
+            let is_inside = if polyfill == 2 {
+                winding != 0
+            } else {
+                winding % 2 != 0
+            };
+            match (was_inside, is_inside, span_start) {
+                (false, true, _) => span_start = Some(x),
+                (true, false, Some(start)) => {
+                    spans.push((y, (start - 0.5).ceil() as i64, (x - 0.5).ceil() as i64));
+                    span_start = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(spans)
+}
+
+/// Filled-path area as a rect list for EMR_SELECTCLIPPATH:
+/// scanline spans merged vertically where consecutive rows
+/// share a span. `None` past the clip rect cap.
+fn path_fill_rects(figures: &[MetafilePathFigure], polyfill: u32) -> Option<MetafileClip> {
+    let groups: Vec<&[(i64, i64)]> = figures.iter().map(|f| f.points.as_slice()).collect();
+    let (mut lo_y, mut hi_y) = (i64::MAX, i64::MIN);
+    for figure in figures {
+        for &(_, y) in &figure.points {
+            lo_y = lo_y.min(y);
+            hi_y = hi_y.max(y);
+        }
+    }
+    if lo_y > hi_y {
+        return Some(Vec::new());
+    }
+    let mut rects: MetafileClip = Vec::new();
+    for (y, x0, x1) in polygon_spans(&groups, polyfill, lo_y, hi_y)? {
+        if x1 <= x0 {
+            continue;
+        }
+        match rects.last_mut() {
+            Some(last) if last.0 == x0 && last.2 == x1 && last.3 == y => last.3 = y + 1,
+            _ => {
+                rects.push((x0, y, x1, y + 1));
+                if rects.len() > MAX_CLIP_RECTS {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(rects)
+}
+
+/// Flatten one cubic Bezier segment into line points (start
+/// excluded, end included), segment count scaled by the
+/// control-polygon length and capped.
+fn flatten_bezier(
+    p0: (i64, i64),
+    p1: (i64, i64),
+    p2: (i64, i64),
+    p3: (i64, i64),
+) -> Vec<(i64, i64)> {
+    let dist = |a: (i64, i64), b: (i64, i64)| ((b.0 - a.0) as f64).hypot((b.1 - a.1) as f64);
+    let length = dist(p0, p1) + dist(p1, p2) + dist(p2, p3);
+    let steps = ((length / 4.0).ceil() as i64).clamp(8, 256);
+    let mut points = Vec::new();
+    for i in 1..=steps {
+        let t = i as f64 / steps as f64;
+        let u = 1.0 - t;
+        let x = u * u * u * p0.0 as f64
+            + 3.0 * u * u * t * p1.0 as f64
+            + 3.0 * u * t * t * p2.0 as f64
+            + t * t * t * p3.0 as f64;
+        let y = u * u * u * p0.1 as f64
+            + 3.0 * u * u * t * p1.1 as f64
+            + 3.0 * u * t * t * p2.1 as f64
+            + t * t * t * p3.1 as f64;
+        let point = (x.round() as i64, y.round() as i64);
+        if points.last() != Some(&point) {
+            points.push(point);
+        }
+    }
+    points
+}
+
+/// Sample an arc's parametric curve into line points (both
+/// endpoints included).
+fn flatten_arc(arc: &MetafileArc) -> Vec<(i64, i64)> {
+    let (_, _, rx, ry) = arc.centre_radii();
+    let steps = ((arc.sweep.abs() * rx.max(ry)).ceil() as i64).clamp(8, 1024);
+    (0..=steps)
+        .map(|i| arc.endpoint_px(arc.start + arc.sweep * i as f64 / steps as f64))
+        .collect()
+}
+
+/// Ellipse boundary as a closed-figure point list.
+fn flatten_ellipse(l: i64, t: i64, r: i64, b: i64) -> Vec<(i64, i64)> {
+    let arc = MetafileArc {
+        rect: (l, t, r, b),
+        start: 0.0,
+        sweep: std::f64::consts::TAU,
+        kind: MetafileArcKind::Arc,
+        connect: None,
+    };
+    let mut points = flatten_arc(&arc);
+    points.pop(); // last point repeats the first
+    points
+}
+
+/// Rounded-rect boundary as a closed-figure point list.
+fn flatten_roundrect(l: i64, t: i64, r: i64, b: i64, cx: i64, cy: i64) -> Vec<(i64, i64)> {
+    let (l, r) = (l.min(r), l.max(r));
+    let (t, b) = (t.min(b), t.max(b));
+    let rx = (cx as f64 / 2.0).min((r - l) as f64 / 2.0).max(0.0);
+    let ry = (cy as f64 / 2.0).min((b - t) as f64 / 2.0).max(0.0);
+    if rx == 0.0 || ry == 0.0 {
+        return vec![(l, t), (r, t), (r, b), (l, b)];
+    }
+    // Corner centres with their quarter-ellipse start angles
+    // (y-down parametric, clockwise from the top-left corner).
+    let corners = [
+        (l as f64 + rx, t as f64 + ry, std::f64::consts::PI),
+        (r as f64 - rx, t as f64 + ry, 1.5 * std::f64::consts::PI),
+        (r as f64 - rx, b as f64 - ry, 0.0),
+        (l as f64 + rx, b as f64 - ry, std::f64::consts::FRAC_PI_2),
+    ];
+    let mut points = Vec::new();
+    for (ccx, ccy, start) in corners {
+        for i in 0..=8 {
+            let angle = start + std::f64::consts::FRAC_PI_2 * i as f64 / 8.0;
+            let point = (
+                (ccx + rx * angle.cos()).round() as i64,
+                (ccy + ry * angle.sin()).round() as i64,
+            );
+            if points.last() != Some(&point) {
+                points.push(point);
+            }
+        }
+    }
+    points
+}
+
 /// Rasterize one vector shape. Returns `None` only when a
 /// hostile polygon would need unbounded scanline work, failing
 /// the whole decode instead of returning a partial image.
@@ -2530,59 +2941,18 @@ fn rasterize_metafile_shape(
         }
         MetafileGeom::Polygons(polys) => {
             if has_fill {
-                let edges: Vec<((i64, i64), (i64, i64))> = polys
-                    .iter()
-                    .flat_map(|poly| {
-                        poly.iter()
-                            .copied()
-                            .zip(poly.iter().copied().cycle().skip(1))
-                            .take(poly.len())
-                    })
-                    .collect();
-                let (bx, by, bw, bh) = shape.geom.bounds();
-                let _ = (bx, bw);
-                let rows = (by + bh).min(cv.cy + cv.ch) - by.max(cv.cy);
-                if rows > 0 && rows.saturating_mul(edges.len() as i64) > 64_000_000 {
-                    return None;
-                }
-                for y in by.max(cv.cy)..(by + bh).min(cv.cy + cv.ch) {
-                    let yc = y as f64 + 0.5;
-                    let mut crossings: Vec<(f64, i64)> = Vec::new();
-                    for &((x1, y1), (x2, y2)) in &edges {
-                        let (y1f, y2f) = (y1 as f64, y2 as f64);
-                        if (y1f <= yc && yc < y2f) || (y2f <= yc && yc < y1f) {
-                            let x = x1 as f64 + (yc - y1f) * (x2 - x1) as f64 / (y2f - y1f);
-                            crossings.push((x, if y2 > y1 { 1 } else { -1 }));
-                        }
-                    }
-                    crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-                    let mut winding = 0i64;
-                    let mut span_start: Option<f64> = None;
-                    for (x, delta) in crossings {
-                        let was_inside = if shape.polyfill == 2 {
-                            winding != 0
-                        } else {
-                            winding % 2 != 0
-                        };
-                        winding += delta;
-                        let is_inside = if shape.polyfill == 2 {
-                            winding != 0
-                        } else {
-                            winding % 2 != 0
-                        };
-                        match (was_inside, is_inside, span_start) {
-                            (false, true, _) => span_start = Some(x),
-                            (true, false, Some(start)) => {
-                                let x0 = (start - 0.5).ceil() as i64;
-                                let x1 = (x - 0.5).ceil() as i64;
-                                for fx in x0..x1 {
-                                    if let Some(color) = fill_at(fx, y) {
-                                        cv.fill_span(y, fx, fx + 1, color);
-                                    }
-                                }
-                                span_start = None;
-                            }
-                            _ => {}
+                let groups: Vec<&[(i64, i64)]> = polys.iter().map(|poly| poly.as_slice()).collect();
+                let (_, by, _, bh) = shape.geom.bounds();
+                let spans = polygon_spans(
+                    &groups,
+                    shape.polyfill,
+                    by.max(cv.cy),
+                    (by + bh).min(cv.cy + cv.ch),
+                )?;
+                for (y, x0, x1) in spans {
+                    for fx in x0..x1 {
+                        if let Some(color) = fill_at(fx, y) {
+                            cv.fill_span(y, fx, fx + 1, color);
                         }
                     }
                 }
@@ -2590,6 +2960,33 @@ fn rasterize_metafile_shape(
             if let Some(paint) = pen {
                 for poly in polys {
                     cv.polyline(poly, true, paint);
+                }
+            }
+        }
+        MetafileGeom::Path(figures) => {
+            if has_fill {
+                let groups: Vec<&[(i64, i64)]> = figures
+                    .iter()
+                    .map(|figure| figure.points.as_slice())
+                    .collect();
+                let (_, by, _, bh) = shape.geom.bounds();
+                let spans = polygon_spans(
+                    &groups,
+                    shape.polyfill,
+                    by.max(cv.cy),
+                    (by + bh).min(cv.cy + cv.ch),
+                )?;
+                for (y, x0, x1) in spans {
+                    for fx in x0..x1 {
+                        if let Some(color) = fill_at(fx, y) {
+                            cv.fill_span(y, fx, fx + 1, color);
+                        }
+                    }
+                }
+            }
+            if let Some(paint) = pen {
+                for figure in figures {
+                    cv.polyline(&figure.points, figure.closed, paint);
                 }
             }
         }
@@ -2784,12 +3181,12 @@ impl MetafileMapping {
 /// EMF, honouring EMR_SETARCDIRECTION; start == end radial is
 /// the complete ellipse), EMR_ARCTO and EMR_ANGLEARC (line
 /// from the current position to the arc start, current
-/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush). Vector rasterization uses pixel-centre sampling for
+/// position left at the arc end), SetPixel, WMF PatBlt, rect clipping (IntersectClipRect / ExcludeClipRect / OffsetClipRgn in both formats, EMR_EXTSELECTCLIPRGN rect-list regions in all combine modes, clip saved/restored with the DC and honoured by shapes, PatBlt, and DIB blits), and region objects (WMF META_CREATEREGION scan bands with META_FILLREGION / META_FRAMEREGION / META_INVERTREGION / META_PAINTREGION / META_SELECTCLIPREGION and select-region clipping; EMF EMR_FILLRGN / EMR_FRAMERGN / EMR_INVERTRGN / EMR_PAINTRGN over RGNDATA rect lists, fill/frame with the named brush), and EMF paths (EMR_BEGINPATH/ENDPATH/CLOSEFIGURE/ABORTPATH recording MoveTo/LineTo/Polyline/PolylineTo/Polygon/PolyPolygon/PolyPolyline, Rectangle/Ellipse/RoundRect, Arc/Chord/Pie/ArcTo/AngleArc, PolyBezier/PolyBezierTo and PolyDraw figures flattened to line segments in device coordinates; EMR_FILLPATH/STROKEPATH/STROKEANDFILLPATH with the current brush/pen, EMR_FLATTENPATH as a no-op, EMR_SELECTCLIPPATH combining the filled path area in all modes, EMR_SETMETARGN folding the clip into the meta region; PolyBezier/PolyDraw also draw pen-only outside a bracket; WMF has no path records). Vector rasterization uses pixel-centre sampling for
 /// curved/polygon fills and DDA pen segments with the GDI
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines, hatch phase, and dash run lengths are a
-/// residual. Anything else drawing — text, paths,
-/// path clipping (EMR_SELECTCLIPPATH / EMR_SETMETARGN), escapes, EMF+,
+/// residual. Anything else drawing — text (including text
+/// recorded into a path), EMR_WIDENPATH, escapes, EMF+,
 /// DIB_PAL_COLORS pattern brushes, user-style or wide
 /// geometric dashed pens, dashed pens on curved outlines,
 /// per-pixel-alpha,
@@ -2836,6 +3233,43 @@ fn emf_brush(state: &MetafileState, index: u32) -> Option<MetafileBrush> {
     }
 }
 
+/// Point list of an EMF polygon/polyline/bezier record:
+/// rclBounds, count, then POINTL (or POINTS for the 16-bit
+/// forms) at offset 28.
+fn emf_points(rec: &[u8], sixteen: bool) -> Option<Vec<(i64, i64)>> {
+    let count = rd_u32(rec, 24)? as usize;
+    let point_size = if sixteen { 4 } else { 8 };
+    if rec.len() < 28usize.checked_add(count.checked_mul(point_size)?)? {
+        return None;
+    }
+    (0..count)
+        .map(|i| {
+            let o = 28 + i * point_size;
+            Some(if sixteen {
+                (rd_i16(rec, o)? as i64, rd_i16(rec, o + 2)? as i64)
+            } else {
+                (rd_i32(rec, o)? as i64, rd_i32(rec, o + 4)? as i64)
+            })
+        })
+        .collect()
+}
+
+/// Flatten a cubic Bezier chain: `start` plus groups of three
+/// control/end points, returning the polyline including `start`.
+/// A trailing partial group is malformed.
+fn bezier_chain(start: (i64, i64), points: &[(i64, i64)]) -> Option<Vec<(i64, i64)>> {
+    if points.is_empty() || points.len() % 3 != 0 {
+        return None;
+    }
+    let mut line = vec![start];
+    let mut from = start;
+    for group in points.chunks_exact(3) {
+        line.extend(flatten_bezier(from, group[0], group[1], group[2]));
+        from = group[2];
+    }
+    Some(line)
+}
+
 fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
     if encoded.len() < 88 || rd_u32(encoded, 0)? != 1 {
         return None;
@@ -2875,6 +3309,39 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
         }
         let rec = &encoded[off..off + size];
         off += size;
+        // Inside BeginPath..EndPath only path-construction and
+        // state records may appear; a drawing/clipping record
+        // there is malformed (GDI would not have recorded it).
+        if state.path_open()
+            && matches!(
+                kind,
+                15 | 26
+                    | 28
+                    | 29
+                    | 30
+                    | 53
+                    | 59
+                    | 62
+                    | 63
+                    | 64
+                    | 65
+                    | 66
+                    | 67
+                    | 71
+                    | 72
+                    | 73
+                    | 74
+                    | 75
+                    | 76
+                    | 77
+                    | 80
+                    | 81
+                    | 114
+                    | 116
+            )
+        {
+            return None;
+        }
         match kind {
             // EMR_EOF
             14 => break,
@@ -2985,8 +3452,6 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // convert with the current identity-scale mapping,
             // then stay in device coordinates (later mapping
             // changes do not move them, as in GDI).
-            // EMR_SELECTCLIPPATH (67) and EMR_SETMETARGN (28)
-            // stay unsupported below.
             26 => {
                 mapping.dest_offset()?;
                 state.clip_offset(rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64);
@@ -3059,14 +3524,97 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                 };
                 draws.push(state.region_draw(rects, op, brush, offset)?);
             }
+            // EMR_SETMETARGN: fold the clip into the meta region.
+            28 => state.set_meta_rgn()?,
+            // Path bracket: BEGINPATH (59) discards any previous
+            // path and starts recording; ENDPATH (60) completes
+            // it; CLOSEFIGURE (61) closes the current figure;
+            // FILLPATH (62) / STROKEANDFILLPATH (63) /
+            // STROKEPATH (64) draw and discard it;
+            // FLATTENPATH (65) is a no-op (curves flatten as
+            // recorded); WIDENPATH (66) is not reproduced;
+            // SELECTCLIPPATH (67) clips by the filled path in
+            // the given combine mode and discards it;
+            // ABORTPATH (68) discards bracket or path.
+            59 => {
+                if state.path_open() {
+                    return None;
+                }
+                state.path = Some(MetafilePath {
+                    figures: Vec::new(),
+                    open: true,
+                    current: None,
+                    current_start: None,
+                    total_points: 0,
+                });
+            }
+            60 => {
+                let path = state.path.as_mut().filter(|path| path.open);
+                match path {
+                    Some(path) => {
+                        path.open = false;
+                        path.current = None;
+                        path.current_start = None;
+                    }
+                    None => return None,
+                }
+            }
+            61 => {
+                if let Some(start) = state.path_close_figure()? {
+                    state.dc.cur = start;
+                }
+            }
+            62 | 63 | 64 => {
+                let figures = state.take_completed_path()?;
+                if !figures.is_empty() {
+                    let brush_org_offset = mapping.dest_offset().unwrap_or((0, 0));
+                    draws.push(state.path_draw(
+                        figures,
+                        kind != 64,
+                        kind != 62,
+                        (0, 0),
+                        brush_org_offset,
+                    )?);
+                }
+            }
+            65 => {
+                if state.path.as_ref().is_none_or(|path| path.open) {
+                    return None;
+                }
+            }
+            66 => return None,
+            67 => {
+                let mode = rd_u32(rec, 8)?;
+                if !matches!(state.dc.polyfill, 1 | 2) {
+                    return None;
+                }
+                let figures = state.take_completed_path()?;
+                let region = path_fill_rects(&figures, state.dc.polyfill)?;
+                state.clip_combine(mode, region)?;
+            }
+            68 => state.path = None,
             // EMR_MOVETOEX / EMR_LINETO
             27 => {
-                state.dc.cur = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64);
+                let to = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64);
+                if state.path_open() {
+                    let (ox, oy) = mapping.dest_offset()?;
+                    state.path_move_to((to.0 + ox, to.1 + oy), to)?;
+                }
+                state.dc.cur = to;
             }
             54 => {
                 let to = (rd_i32(rec, 8)? as i64, rd_i32(rec, 12)? as i64);
                 let offset = mapping.dest_offset()?;
-                draws.push(state.lines(vec![vec![state.dc.cur, to]], offset)?);
+                if state.path_open() {
+                    let cur = state.dc.cur;
+                    state.path_line_to(
+                        (to.0 + offset.0, to.1 + offset.1),
+                        (cur.0 + offset.0, cur.1 + offset.1),
+                        cur,
+                    )?;
+                } else {
+                    draws.push(state.lines(vec![vec![state.dc.cur, to]], offset)?);
+                }
                 state.dc.cur = to;
             }
             // EMR_SETPIXELV: point, colour.
@@ -3086,20 +3634,41 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     rd_i32(rec, 16)? as i64,
                     rd_i32(rec, 20)? as i64,
                 );
-                let geom = match kind {
-                    42 => MetafileGeom::Ellipse(l, t, r, b),
-                    43 => MetafileGeom::Rect(l, t, r, b),
-                    _ => MetafileGeom::RoundRect(
-                        l,
-                        t,
-                        r,
-                        b,
-                        rd_i32(rec, 24)? as i64,
-                        rd_i32(rec, 28)? as i64,
-                    ),
-                };
                 let offset = mapping.dest_offset()?;
-                draws.push(state.shape(geom, offset)?);
+                if state.path_open() {
+                    // Closed figure, flattened, in device coords.
+                    let points = match kind {
+                        42 => flatten_ellipse(l, t, r, b),
+                        43 => vec![(l, t), (r, t), (r, b), (l, b)],
+                        _ => flatten_roundrect(
+                            l,
+                            t,
+                            r,
+                            b,
+                            rd_i32(rec, 24)? as i64,
+                            rd_i32(rec, 28)? as i64,
+                        ),
+                    };
+                    let points: Vec<(i64, i64)> = points
+                        .into_iter()
+                        .map(|(x, y)| (x + offset.0, y + offset.1))
+                        .collect();
+                    state.path_add_figure(points, true)?;
+                } else {
+                    let geom = match kind {
+                        42 => MetafileGeom::Ellipse(l, t, r, b),
+                        43 => MetafileGeom::Rect(l, t, r, b),
+                        _ => MetafileGeom::RoundRect(
+                            l,
+                            t,
+                            r,
+                            b,
+                            rd_i32(rec, 24)? as i64,
+                            rd_i32(rec, 28)? as i64,
+                        ),
+                    };
+                    draws.push(state.shape(geom, offset)?);
+                }
             }
             // EMR_ARC / EMR_CHORD / EMR_PIE / EMR_ARCTO: rclBox,
             // ptlStart, ptlEnd (radial points). ArcTo also draws
@@ -3127,7 +3696,36 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     connect,
                 )?;
                 let offset = mapping.dest_offset()?;
-                draws.push(state.shape(geom, offset)?);
+                if state.path_open() {
+                    let MetafileGeom::Arc(arc) = &geom else {
+                        return None;
+                    };
+                    let mut points = Vec::new();
+                    if let Some(from) = arc.connect {
+                        points.push(from);
+                    }
+                    if arc.kind == MetafileArcKind::Pie {
+                        let (cx, cy, _, _) = arc.centre_radii();
+                        points.push((cx.round() as i64, cy.round() as i64));
+                    }
+                    points.extend(flatten_arc(arc));
+                    let points: Vec<(i64, i64)> = points
+                        .into_iter()
+                        .map(|(x, y)| (x + offset.0, y + offset.1))
+                        .collect();
+                    if kind == 55 {
+                        // ArcTo continues the current figure.
+                        let cur = state.dc.cur;
+                        for point in points {
+                            state.path_line_to(point, (cur.0 + offset.0, cur.1 + offset.1), cur)?;
+                        }
+                    } else {
+                        let closed = arc.kind != MetafileArcKind::Arc;
+                        state.path_add_figure(points, closed)?;
+                    }
+                } else {
+                    draws.push(state.shape(geom, offset)?);
+                }
                 if kind == 55 {
                     state.dc.cur = end_px;
                 }
@@ -3145,53 +3743,73 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     Some(state.dc.cur),
                 )?;
                 let offset = mapping.dest_offset()?;
-                draws.push(state.shape(geom, offset)?);
+                if state.path_open() {
+                    let MetafileGeom::Arc(arc) = &geom else {
+                        return None;
+                    };
+                    let mut points = Vec::new();
+                    if let Some(from) = arc.connect {
+                        points.push(from);
+                    }
+                    points.extend(flatten_arc(arc));
+                    let points: Vec<(i64, i64)> = points
+                        .into_iter()
+                        .map(|(x, y)| (x + offset.0, y + offset.1))
+                        .collect();
+                    // AngleArc continues the current figure.
+                    let cur = state.dc.cur;
+                    for point in points {
+                        state.path_line_to(point, (cur.0 + offset.0, cur.1 + offset.1), cur)?;
+                    }
+                } else {
+                    draws.push(state.shape(geom, offset)?);
+                }
                 state.dc.cur = end_px;
             }
             // EMR_POLYGON / POLYLINE / POLYLINETO (POINTL) and
-            // the 16-bit forms: bounds, count, points.
+            // the 16-bit forms: bounds, count, points. Inside a
+            // path bracket they record figures instead of drawing.
             3 | 4 | 6 | 86 | 87 | 89 => {
-                let count = rd_u32(rec, 24)? as usize;
-                let points: Vec<(i64, i64)> = if matches!(kind, 86 | 87 | 89) {
-                    if rec.len() < 28usize.checked_add(count.checked_mul(4)?)? {
-                        return None;
-                    }
-                    (0..count)
-                        .map(|i| {
-                            Some((
-                                rd_i16(rec, 28 + i * 4)? as i64,
-                                rd_i16(rec, 30 + i * 4)? as i64,
-                            ))
-                        })
-                        .collect::<Option<_>>()?
-                } else {
-                    if rec.len() < 28usize.checked_add(count.checked_mul(8)?)? {
-                        return None;
-                    }
-                    (0..count)
-                        .map(|i| {
-                            Some((
-                                rd_i32(rec, 28 + i * 8)? as i64,
-                                rd_i32(rec, 32 + i * 8)? as i64,
-                            ))
-                        })
-                        .collect::<Option<_>>()?
-                };
+                let points = emf_points(rec, matches!(kind, 86 | 87 | 89))?;
                 let offset = mapping.dest_offset()?;
-                match kind {
-                    3 | 86 => {
-                        draws.push(state.shape(MetafileGeom::Polygons(vec![points]), offset)?)
-                    }
-                    4 | 87 => draws.push(state.lines(vec![points], offset)?),
-                    _ => {
-                        // POLYLINETO starts at the current position
-                        // and leaves it at the last point.
-                        let mut line = vec![state.dc.cur];
-                        line.extend_from_slice(&points);
-                        if let Some(&last) = points.last() {
-                            state.dc.cur = last;
+                if state.path_open() {
+                    let device: Vec<(i64, i64)> = points
+                        .iter()
+                        .map(|&(x, y)| (x + offset.0, y + offset.1))
+                        .collect();
+                    match kind {
+                        3 | 86 => state.path_add_figure(device, true)?,
+                        4 | 87 => state.path_add_figure(device, false)?,
+                        _ => {
+                            let cur = state.dc.cur;
+                            for point in device {
+                                state.path_line_to(
+                                    point,
+                                    (cur.0 + offset.0, cur.1 + offset.1),
+                                    cur,
+                                )?;
+                            }
+                            if let Some(&last) = points.last() {
+                                state.dc.cur = last;
+                            }
                         }
-                        draws.push(state.lines(vec![line], offset)?);
+                    }
+                } else {
+                    match kind {
+                        3 | 86 => {
+                            draws.push(state.shape(MetafileGeom::Polygons(vec![points]), offset)?)
+                        }
+                        4 | 87 => draws.push(state.lines(vec![points], offset)?),
+                        _ => {
+                            // POLYLINETO starts at the current position
+                            // and leaves it at the last point.
+                            let mut line = vec![state.dc.cur];
+                            line.extend_from_slice(&points);
+                            if let Some(&last) = points.last() {
+                                state.dc.cur = last;
+                            }
+                            draws.push(state.lines(vec![line], offset)?);
+                        }
                     }
                 }
             }
@@ -3227,10 +3845,147 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     at += n;
                 }
                 let offset = mapping.dest_offset()?;
-                if matches!(kind, 8 | 91) {
+                if state.path_open() {
+                    for group in split {
+                        let device: Vec<(i64, i64)> = group
+                            .into_iter()
+                            .map(|(x, y)| (x + offset.0, y + offset.1))
+                            .collect();
+                        state.path_add_figure(device, matches!(kind, 8 | 91))?;
+                    }
+                } else if matches!(kind, 8 | 91) {
                     draws.push(state.shape(MetafileGeom::Polygons(split), offset)?);
                 } else {
                     draws.push(state.lines(split, offset)?);
+                }
+            }
+            // EMR_POLYBEZIER (2) / EMR_POLYBEZIERTO (5) and the
+            // 16-bit forms (85/88): bounds, count, points in
+            // groups of three control/end points. Flattened to
+            // line segments; pen-only outside a path bracket,
+            // recorded into the current figure inside one.
+            2 | 5 | 85 | 88 => {
+                let points = emf_points(rec, matches!(kind, 85 | 88))?;
+                let offset = mapping.dest_offset()?;
+                let (start, rest): ((i64, i64), &[(i64, i64)]) = if matches!(kind, 2 | 85) {
+                    match points.split_first() {
+                        Some((&first, rest)) => (first, rest),
+                        None => return None,
+                    }
+                } else {
+                    (state.dc.cur, &points)
+                };
+                let line = bezier_chain(start, rest)?;
+                if let Some(&last) = points.last() {
+                    if matches!(kind, 5 | 88) {
+                        state.dc.cur = last;
+                    }
+                }
+                if state.path_open() {
+                    if matches!(kind, 2 | 85) {
+                        state.path_move_to((start.0 + offset.0, start.1 + offset.1), start)?;
+                    }
+                    let cur = start;
+                    for &(x, y) in line.iter().skip(1) {
+                        state.path_line_to(
+                            (x + offset.0, y + offset.1),
+                            (cur.0 + offset.0, cur.1 + offset.1),
+                            cur,
+                        )?;
+                    }
+                } else {
+                    let figure = MetafilePathFigure {
+                        points: line,
+                        closed: false,
+                    };
+                    draws.push(state.path_draw(vec![figure], false, true, offset, offset)?);
+                }
+            }
+            // EMR_POLYDRAW (56): bounds, count, points, then one
+            // type byte per point (PT_CLOSEFIGURE 1, PT_LINETO 2,
+            // PT_BEZIERTO 4, PT_MOVETO 6; close may combine with
+            // line/bezier). First point must be PT_MOVETO.
+            56 => {
+                let points = emf_points(rec, false)?;
+                let types_off = 28usize.checked_add(points.len().checked_mul(8)?)?;
+                let types = rec.get(types_off..types_off.checked_add(points.len())?)?;
+                let offset = mapping.dest_offset()?;
+                let mut figures: Vec<MetafilePathFigure> = Vec::new();
+                let mut i = 0usize;
+                while i < points.len() {
+                    match types[i] {
+                        6 => {
+                            // PT_MOVETO starts a figure.
+                            figures.push(MetafilePathFigure {
+                                points: vec![points[i]],
+                                closed: false,
+                            });
+                            i += 1;
+                        }
+                        2 | 3 => {
+                            // PT_LINETO, optionally closing.
+                            let figure = figures.last_mut()?;
+                            if figure.closed {
+                                return None;
+                            }
+                            figure.points.push(points[i]);
+                            figure.closed = types[i] == 3;
+                            i += 1;
+                        }
+                        4 | 5 => {
+                            // PT_BEZIERTO: three points per segment,
+                            // only the last may carry PT_CLOSEFIGURE.
+                            if i + 2 >= points.len()
+                                || types[i] != 4
+                                || types[i + 1] != 4
+                                || !matches!(types[i + 2], 4 | 5)
+                            {
+                                return None;
+                            }
+                            let figure = figures.last_mut()?;
+                            if figure.closed {
+                                return None;
+                            }
+                            let from = *figure.points.last()?;
+                            let segment =
+                                flatten_bezier(from, points[i], points[i + 1], points[i + 2]);
+                            figure.points.extend(segment);
+                            figure.closed = types[i + 2] == 5;
+                            i += 3;
+                        }
+                        1 => {
+                            // PT_CLOSEFIGURE alone.
+                            let figure = figures.last_mut()?;
+                            if figure.closed {
+                                return None;
+                            }
+                            figure.closed = true;
+                            i += 1;
+                        }
+                        _ => return None,
+                    }
+                }
+                if figures.is_empty() || types.first() != Some(&6) {
+                    return None;
+                }
+                if let Some(last) = figures.last() {
+                    state.dc.cur = if last.closed {
+                        last.points[0]
+                    } else {
+                        *last.points.last().unwrap()
+                    };
+                }
+                if state.path_open() {
+                    for figure in figures {
+                        let device: Vec<(i64, i64)> = figure
+                            .points
+                            .into_iter()
+                            .map(|(x, y)| (x + offset.0, y + offset.1))
+                            .collect();
+                        state.path_add_figure(device, figure.closed)?;
+                    }
+                } else {
+                    draws.push(state.path_draw(figures, false, true, offset, offset)?);
                 }
             }
             // EMR_SETWINDOWEXTEX / SETVIEWPORTEXTEX / orgs: (cx, cy)/(x, y)
@@ -3377,7 +4132,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     dest,
                     op,
                     pattern,
-                    clip: state.dc.clip.clone(),
+                    clip: state.effective_clip()?,
                 }));
             }
             // EMR_SETDIBITSTODEVICE (80): xDest, yDest, xSrc, ySrc,
@@ -3424,7 +4179,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     ),
                     op: MetafileOp::Rop(ROP_SRCCOPY),
                     pattern: state.pattern_for(ROP_SRCCOPY, (ox, oy))?,
-                    clip: state.dc.clip.clone(),
+                    clip: state.effective_clip()?,
                 }));
             }
             // EMR_STRETCHDIBITS (81)
@@ -3464,13 +4219,16 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     ),
                     op: MetafileOp::Rop(rop),
                     pattern: state.pattern_for(rop, (ox, oy))?,
-                    clip: state.dc.clip.clone(),
+                    clip: state.effective_clip()?,
                 }));
             }
             // Any other record draws, clips, or escapes in ways
             // this subset does not reproduce.
             _ => return None,
         }
+    }
+    if state.path_open() {
+        return None; // BeginPath without EndPath
     }
     composite_metafile_draws(draws, Some(canvas))
 }
@@ -3800,7 +4558,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     dest: (p(5)? + offset.0, p(4)? + offset.1, p(3)?, p(2)?),
                     op: MetafileOp::Rop(rop),
                     pattern: state.pattern_for(rop, offset)?,
-                    clip: state.dc.clip.clone(),
+                    clip: state.effective_clip()?,
                 }));
             }
             // META_SETMAPMODE: identity-scale modes only (see EMF).
@@ -3850,7 +4608,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     dest: (p(10)? + ox, p(9)? + oy, p(8)?, p(7)?),
                     op: MetafileOp::Rop(rop),
                     pattern: state.pattern_for(rop, (ox, oy))?,
-                    clip: state.dc.clip.clone(),
+                    clip: state.effective_clip()?,
                 }));
             }
             // META_DIBSTRETCHBLT: rop, srcH, srcW, ySrc, xSrc,
@@ -3875,7 +4633,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     dest: (p(9)? + ox, p(8)? + oy, p(7)?, p(6)?),
                     op: MetafileOp::Rop(rop),
                     pattern: state.pattern_for(rop, (ox, oy))?,
-                    clip: state.dc.clip.clone(),
+                    clip: state.effective_clip()?,
                 }));
             }
             // META_DIBBITBLT: rop, ySrc, xSrc, height, width,
@@ -3902,7 +4660,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     dest: (p(7)? + ox, p(6)? + oy, p(5)?, p(4)?),
                     op: MetafileOp::Rop(rop),
                     pattern: state.pattern_for(rop, (ox, oy))?,
-                    clip: state.dc.clip.clone(),
+                    clip: state.effective_clip()?,
                 }));
             }
             // META_SETDIBTODEV: usage, numscans, startscan, srcY,
@@ -3933,7 +4691,7 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     dest: (p(8)? + ox, p(7)? + oy, cx, cy),
                     op: MetafileOp::Rop(ROP_SRCCOPY),
                     pattern: state.pattern_for(ROP_SRCCOPY, (ox, oy))?,
-                    clip: state.dc.clip.clone(),
+                    clip: state.effective_clip()?,
                 }));
             }
             // Any other record draws, clips, or escapes in ways
@@ -5317,7 +6075,7 @@ mod tests {
         assert_eq!(decoded.rgb24, [row.clone(), row].concat());
     }
 
-    /// Vector records outside the reproduced subset (text, paths)
+    /// Vector records outside the reproduced subset (text)
     /// must stay a decode failure rather than silently returning a
     /// partial image (AC27 residual), even mixed after a supported
     /// DIB blit.
@@ -6545,7 +7303,8 @@ mod tests {
     /// EMR_INTERSECTCLIPRECT / EMR_OFFSETCLIPRGN and
     /// EMR_EXTSELECTCLIPRGN (rect-list region data, RGN_COPY
     /// replace and empty-data removal) bound shapes and blits;
-    /// EMR_SELECTCLIPPATH and malformed region data still fail
+    /// EMR_SELECTCLIPPATH without a path and malformed region
+    /// data still fail
     /// the decode cleanly.
     #[test]
     fn decode_to_rgb24_emf_rect_region_clipping() {
@@ -6641,7 +7400,7 @@ mod tests {
         want[18..21].copy_from_slice(&[200, 100, 50]);
         assert_eq!(decoded.rgb24, want);
 
-        // EMR_SELECTCLIPPATH (path clipping) is not reproduced.
+        // EMR_SELECTCLIPPATH without a completed path fails.
         let mut recs = emf_rec(67, &i32s(&[5])); // RGN_COPY
         recs.extend_from_slice(&rect(0, 0, 4, 3));
         assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
@@ -6911,6 +7670,194 @@ mod tests {
         p.extend_from_slice(&data);
         let recs = emf_rec(73, &p); // EMR_INVERTRGN
         assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+    }
+
+    /// Path bracket (ENG-4): EMF BEGINPATH..ENDPATH records
+    /// figures instead of drawing; FILLPATH fills (implicitly
+    /// closed, pen ignored), STROKEPATH strokes (open figures
+    /// stay open, brush ignored), SELECTCLIPPATH clips by the
+    /// filled path, SETMETARGN folds the clip into the meta
+    /// region, bezier/rect figures flatten into the path,
+    /// FLATTENPATH is a no-op on the flattened path, and
+    /// malformed brackets (nested/unbalanced/consume-without-
+    /// path/WIDENPATH/drawing inside the bracket) fail cleanly.
+    #[test]
+    fn decode_to_rgb24_emf_paths() {
+        fn emf_rec(kind: u32, params: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&((8 + params.len()) as u32).to_le_bytes());
+            v.extend_from_slice(params);
+            v
+        }
+        let i32s = |ns: &[i32]| {
+            let mut p = Vec::new();
+            for n in ns {
+                p.extend_from_slice(&n.to_le_bytes());
+            }
+            p
+        };
+        let paint = |handle: u32, colorref: u32| {
+            let mut v = Vec::new();
+            let mut p = i32s(&[handle as i32, 0]);
+            p.extend_from_slice(&colorref.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes()); // hatch
+            v.extend_from_slice(&emf_rec(39, &p)); // CREATEBRUSHINDIRECT
+            v.extend_from_slice(&emf_rec(37, &i32s(&[handle as i32])));
+            let mut p = i32s(&[(handle + 1) as i32, 0, 1, 0]);
+            p.extend_from_slice(&colorref.to_le_bytes());
+            v.extend_from_slice(&emf_rec(38, &p)); // CREATEPEN
+            v.extend_from_slice(&emf_rec(37, &i32s(&[(handle + 1) as i32])));
+            v
+        };
+        let rect = |l: i32, t: i32, r: i32, b: i32| emf_rec(43, &i32s(&[l, t, r, b]));
+        let blue = [0, 0, 255];
+        let red = [255, 0, 0];
+        let green = [0, 255, 0];
+        // Blue background on the 4x3 canvas.
+        let bg = || {
+            let mut v = paint(1, 0x00FF_0000);
+            v.extend_from_slice(&rect(0, 0, 4, 3));
+            v
+        };
+        // Triangle figure (0,0)-(3,0)-(3,2), close-figure.
+        let triangle_path = || {
+            let mut v = emf_rec(59, &[]); // BEGINPATH
+            v.extend_from_slice(&emf_rec(27, &i32s(&[0, 0]))); // MOVETOEX
+            v.extend_from_slice(&emf_rec(54, &i32s(&[3, 0]))); // LINETO
+            v.extend_from_slice(&emf_rec(54, &i32s(&[3, 2])));
+            v.extend_from_slice(&emf_rec(61, &[])); // CLOSEFIGURE
+            v.extend_from_slice(&emf_rec(60, &[])); // ENDPATH
+            v
+        };
+
+        // FILLPATH: red fill, green pen not stroked.
+        let mut recs = bg();
+        recs.extend_from_slice(&triangle_path());
+        recs.extend_from_slice(&paint(3, 0x0000_00FF)); // red brush
+        let mut p = i32s(&[9, 0, 1, 0]);
+        p.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
+        recs.extend_from_slice(&emf_rec(38, &p)); // green pen
+        recs.extend_from_slice(&emf_rec(37, &i32s(&[9])));
+        recs.extend_from_slice(&emf_rec(62, &[])); // FILLPATH
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            blue, red, red, blue, //
+            blue, blue, red, blue, //
+            blue, blue, blue, blue,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // STROKEPATH: open figure (0,2)-(0,0)-(3,0) in green,
+        // red brush does not fill, final endpoint excluded.
+        let mut recs = bg();
+        recs.extend_from_slice(&emf_rec(59, &[]));
+        recs.extend_from_slice(&emf_rec(27, &i32s(&[0, 2])));
+        recs.extend_from_slice(&emf_rec(54, &i32s(&[0, 0])));
+        recs.extend_from_slice(&emf_rec(54, &i32s(&[3, 0])));
+        recs.extend_from_slice(&emf_rec(60, &[]));
+        recs.extend_from_slice(&paint(3, 0x0000_FF00)); // green
+        recs.extend_from_slice(&emf_rec(64, &[])); // STROKEPATH
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            green, green, green, blue, //
+            green, blue, blue, blue, //
+            green, blue, blue, blue,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // SELECTCLIPPATH (rect figure, RGN_COPY) clips to the
+        // left half; SETMETARGN folds that into the meta region
+        // so a later right-half clip intersects to empty, and
+        // removing the clip still leaves the meta region.
+        let mut recs = bg();
+        recs.extend_from_slice(&emf_rec(59, &[]));
+        recs.extend_from_slice(&rect(0, 0, 2, 3)); // figure, not drawn
+        recs.extend_from_slice(&emf_rec(60, &[]));
+        recs.extend_from_slice(&emf_rec(67, &i32s(&[5]))); // SELECTCLIPPATH RGN_COPY
+        recs.extend_from_slice(&paint(3, 0x0000_00FF)); // red
+        recs.extend_from_slice(&rect(0, 0, 4, 3));
+        recs.extend_from_slice(&emf_rec(28, &[])); // SETMETARGN
+        recs.extend_from_slice(&emf_rec(30, &i32s(&[2, 0, 4, 3]))); // INTERSECTCLIPRECT
+        recs.extend_from_slice(&paint(5, 0x0000_FF00)); // green
+        recs.extend_from_slice(&rect(0, 0, 4, 3)); // draws nothing
+        let mut p = Vec::new();
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&5u32.to_le_bytes()); // RGN_COPY, empty data
+        recs.extend_from_slice(&emf_rec(75, &p)); // clip removed, meta stays
+        recs.extend_from_slice(&rect(0, 0, 4, 1));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let want: Vec<u8> = [
+            green, green, blue, blue, //
+            red, red, blue, blue, //
+            red, red, blue, blue,
+        ]
+        .concat();
+        assert_eq!(decoded.rgb24, want);
+
+        // Bezier figure: MOVETO (0,0), POLYBEZIERTO bulging to
+        // the right edge, CLOSEFIGURE, FLATTENPATH, FILLPATH.
+        let mut recs = bg();
+        recs.extend_from_slice(&emf_rec(59, &[]));
+        recs.extend_from_slice(&emf_rec(27, &i32s(&[0, 0])));
+        let mut p = i32s(&[0, 0, 4, 3]); // rclBounds
+        p.extend_from_slice(&3u32.to_le_bytes()); // count
+        p.extend_from_slice(&i32s(&[4, 0, 4, 3, 0, 3]));
+        recs.extend_from_slice(&emf_rec(5, &p)); // POLYBEZIERTO
+        recs.extend_from_slice(&emf_rec(61, &[]));
+        recs.extend_from_slice(&emf_rec(60, &[]));
+        recs.extend_from_slice(&emf_rec(65, &[])); // FLATTENPATH
+        recs.extend_from_slice(&paint(3, 0x0000_00FF)); // red
+        recs.extend_from_slice(&emf_rec(62, &[])); // FILLPATH
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        let px = |x: usize, y: usize| &decoded.rgb24[(y * 4 + x) * 3..(y * 4 + x) * 3 + 3];
+        assert_eq!(px(2, 1), &red);
+        assert_eq!(px(3, 0), &blue);
+
+        // Malformed brackets fail cleanly.
+        let mut recs = bg();
+        recs.extend_from_slice(&emf_rec(59, &[])); // BEGINPATH, never ended
+        recs.extend_from_slice(&emf_rec(27, &i32s(&[0, 0])));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let mut recs = bg();
+        recs.extend_from_slice(&emf_rec(60, &[])); // ENDPATH without BEGINPATH
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let mut recs = bg();
+        recs.extend_from_slice(&emf_rec(62, &[])); // FILLPATH without a path
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let mut recs = bg();
+        recs.extend_from_slice(&emf_rec(59, &[]));
+        recs.extend_from_slice(&emf_rec(59, &[])); // nested BEGINPATH
+        recs.extend_from_slice(&emf_rec(60, &[]));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let mut recs = bg();
+        recs.extend_from_slice(&triangle_path());
+        recs.extend_from_slice(&emf_rec(67, &i32s(&[99]))); // bad combine mode
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let mut recs = bg();
+        recs.extend_from_slice(&triangle_path());
+        recs.extend_from_slice(&emf_rec(66, &[])); // WIDENPATH: not reproduced
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        let mut recs = bg();
+        recs.extend_from_slice(&emf_rec(59, &[]));
+        let mut p = i32s(&[1, 1]);
+        p.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+        recs.extend_from_slice(&emf_rec(15, &p)); // SETPIXELV inside bracket
+        recs.extend_from_slice(&emf_rec(60, &[]));
+        assert!(decode_to_rgb24(&wrap_emf(&recs)).is_none());
+        // ABORTPATH discards the bracket; drawing resumes.
+        let mut recs = bg();
+        recs.extend_from_slice(&emf_rec(59, &[]));
+        recs.extend_from_slice(&emf_rec(27, &i32s(&[0, 0])));
+        recs.extend_from_slice(&emf_rec(54, &i32s(&[3, 2])));
+        recs.extend_from_slice(&emf_rec(68, &[])); // ABORTPATH
+        recs.extend_from_slice(&paint(3, 0x0000_00FF)); // red
+        recs.extend_from_slice(&rect(0, 0, 1, 1));
+        let decoded = decode_to_rgb24(&wrap_emf(&recs)).unwrap();
+        assert_eq!(&decoded.rgb24[0..3], &red);
+        assert_eq!(&decoded.rgb24[3..6], &blue);
     }
 
     #[test]
