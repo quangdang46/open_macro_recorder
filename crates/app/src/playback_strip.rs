@@ -473,7 +473,8 @@ fn chrome_win32(hwnd: *mut core::ffi::c_void) -> bool {
 }
 
 /// `NSWindow.styleMask = Borderless | NonactivatingPanel` +
-/// `level = NSFloatingWindowLevel` — port of `chrome_appkit` in strips.rs.
+/// `level = NSFloatingWindowLevel` + DOC-5/AC21 non-key isa-swizzle
+/// ([`make_strip_window_non_key`]) — port of `chrome_appkit` in strips.rs.
 #[cfg(target_os = "macos")]
 fn chrome_appkit(ns_view: *mut core::ffi::c_void) -> bool {
     use objc2_app_kit::{NSFloatingWindowLevel, NSView, NSWindowStyleMask};
@@ -486,8 +487,77 @@ fn chrome_appkit(ns_view: *mut core::ffi::c_void) -> bool {
         };
         window.setStyleMask(NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel);
         window.setLevel(NSFloatingWindowLevel);
+        make_strip_window_non_key(&window);
     }
     true
+}
+/// DOC-5/AC21: keep the strip from ever becoming the key/main window.
+///
+/// `NSWindowStyleMaskNonactivatingPanel` is documented meaningful only
+/// for `NSPanel`; Slint/winit windows are plain `NSWindow`s whose
+/// `WinitWindow` subclass overrides `canBecomeKeyWindow` /
+/// `canBecomeMainWindow` to unconditionally return `true` (winit
+/// 0.30 `platform_impl/macos/window.rs`), and winit's
+/// `set_visible(true)` calls `makeKeyAndOrderFront:` — so showing or
+/// clicking the strip stole key status from the macro's target app,
+/// the exact failure C#'s `WS_EX_NOACTIVATE` exists to prevent.
+///
+/// Fix: isa-swizzle the strip window onto a dynamically registered
+/// subclass of its own (winit) class that overrides both selectors to
+/// `false`. The subclass adds no ivars, so instance layout is
+/// unchanged (`AnyObject::set_class` requires equal instance size)
+/// and every other winit behaviour is inherited untouched. If the
+/// strip already became key on `show()` (chrome is applied from a
+/// deferred timer, after the window exists), drop key status with an
+/// `orderOut`/`orderFront` pair in the same tick — `orderFront:`
+/// re-shows without making key, and there is no public
+/// `resignKeyWindow` to call directly.
+///
+/// Residual (NSPanel-only, needs a real-device probe, DOC-20):
+/// clicking the strip may still *activate* this app even though the
+/// strip itself can no longer become key — only a true
+/// non-activating `NSPanel` suppresses app activation on click, and
+/// winit owns the window class, so that part cannot be fixed here.
+#[cfg(target_os = "macos")]
+fn make_strip_window_non_key(window: &objc2_app_kit::NSWindow) {
+    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+    use objc2::sel;
+
+    extern "C-unwind" fn never_key_or_main(_this: &AnyObject, _cmd: Sel) -> Bool {
+        Bool::NO
+    }
+
+    static NON_KEY_CLASS: std::sync::OnceLock<Option<&'static AnyClass>> =
+        std::sync::OnceLock::new();
+    let obj: &AnyObject = window;
+    let cls = NON_KEY_CLASS.get_or_init(|| {
+        // Superclass is whatever class winit gave this window
+        // (`WinitWindow`); every strip in the process shares it.
+        let mut builder = ClassBuilder::new(c"OpenRecorderNonKeyWindow", obj.class())?;
+        // SAFETY: both selectors are `NSWindow` methods returning
+        // `BOOL` with no arguments, matching `never_key_or_main`.
+        unsafe {
+            builder.add_method(
+                sel!(canBecomeKeyWindow),
+                never_key_or_main as extern "C-unwind" fn(_, _) -> _,
+            );
+            builder.add_method(
+                sel!(canBecomeMainWindow),
+                never_key_or_main as extern "C-unwind" fn(_, _) -> _,
+            );
+        }
+        Some(builder.register())
+    });
+    if let Some(cls) = cls {
+        // SAFETY: the subclass adds no ivars over the window's own
+        // class, so instance size/layout are identical; the window
+        // keeps responding to every winit/NSWindow selector.
+        unsafe { AnyObject::set_class(obj, cls) };
+    }
+    if window.isKeyWindow() {
+        window.orderOut(None);
+        window.orderFront(None);
+    }
 }
 
 // ---------- Strip UI ----------
