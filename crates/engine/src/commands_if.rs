@@ -369,6 +369,7 @@ impl IfWindowInFocusCommand {
             return match compile_user_regex(&self.window_name, true) {
                 UserRegex::Ready(re) => re.is_match(&title),
                 UserRegex::Fancy(re) => fancy_is_match(&re, &title),
+                UserRegex::Balancing(re) => re.is_match(&title),
                 UserRegex::UnsupportedDotNet(what) => {
                     eprintln!(
                         "openrecorder: IF WINDOW IN FOCUS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
@@ -404,6 +405,7 @@ impl IfWindowInFocusCommand {
             return match compile_user_regex(&self.window_name, true) {
                 UserRegex::Ready(re) => Some(re.is_match(&title)),
                 UserRegex::Fancy(re) => Some(fancy_is_match(&re, &title)),
+                UserRegex::Balancing(re) => Some(re.is_match(&title)),
                 UserRegex::UnsupportedDotNet(what) => {
                     eprintln!(
                         "openrecorder: IF WINDOW IN FOCUS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
@@ -443,6 +445,7 @@ impl MacroCommand for IfWindowInFocusCommand {
                         UserRegex::Fancy(re) => {
                             return if_process(fancy_is_match(&re, &title), ctx)
                         }
+                        UserRegex::Balancing(re) => return if_process(re.is_match(&title), ctx),
                         UserRegex::UnsupportedDotNet(what) => {
                             eprintln!(
                                 "openrecorder: IF WINDOW IN FOCUS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"

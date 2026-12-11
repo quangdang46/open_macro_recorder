@@ -396,13 +396,17 @@ pub struct TitleMatcher {
     /// plain patterns (those live in `regex`) and for patterns neither
     /// engine can evaluate (those set `unsupported_dotnet` instead).
     fancy: Option<fancy_regex::Regex>,
+    /// A pattern using balancing groups, compiled by the dedicated
+    /// evaluator in `crate::balancing_regex` (AC20 / DOC-4). `None`
+    /// for plain/fancy patterns and for unevaluatable ones.
+    balancing: Option<crate::balancing_regex::BalancingRegex>,
     /// `Regex.IsMatch` threw `ArgumentException` on the first non-empty
     /// titled window — the C# enum callback has no catch, so an invalid
     /// pattern surfaces as a command error, not a wildcard fallback.
     /// Read by the enum callback in `backends/windows/window.rs`.
     pub invalid_regex: bool,
-    /// The pattern uses .NET-only regex syntax (conditionals, balancing
-    /// groups, `\G`) that is valid C# but neither engine can evaluate
+    /// The pattern uses .NET-only regex syntax that is valid C# but
+    /// no engine here can evaluate
     /// (AC20). NOT an error: it matches nothing and never panics — unlike
     /// `invalid_regex`, which is reserved for patterns invalid in .NET
     /// too. `find_window_by_title` therefore returns `None` (the command
@@ -431,6 +435,9 @@ impl TitleMatcher {
         if let Some(re) = &self.fancy {
             return crate::dotnet_regex::fancy_is_match(re, title);
         }
+        if let Some(re) = &self.balancing {
+            return re.is_match(title);
+        }
         // Case-insensitive full-match, then Ext.Like wildcard.
         fold_case_simple(title) == fold_case_simple(&self.pattern) || like(title, &self.pattern)
     }
@@ -449,12 +456,25 @@ pub fn build_matcher(title: &str, treat_as_regex: bool) -> TitleMatcher {
     } else {
         None
     };
+    let balancing = if treat_as_regex {
+        match crate::dotnet_regex::compile_user_regex(title, true) {
+            crate::dotnet_regex::UserRegex::Balancing(re) => Some(re),
+            _ => None,
+        }
+    } else {
+        None
+    };
     TitleMatcher {
-        invalid_regex: treat_as_regex && regex.is_none() && fancy.is_none() && !unsupported,
+        invalid_regex: treat_as_regex
+            && regex.is_none()
+            && fancy.is_none()
+            && balancing.is_none()
+            && !unsupported,
         unsupported_dotnet: unsupported,
         pattern: title.to_string(),
         regex,
         fancy,
+        balancing,
     }
 }
 
@@ -783,18 +803,33 @@ mod tests {
 
     #[test]
     fn title_matcher_still_unsupported_syntax_matches_nothing_without_flagging() {
-        // A balancing group is valid .NET but neither engine evaluates
-        // it. The matcher must report no match WITHOUT setting
-        // `invalid_regex` — that flag is reserved for patterns invalid
-        // in .NET too (the enum proc panics on it), and a .NET-valid
-        // pattern must never take that path.
-        let m = build_matcher("(?<a-b>x)notepad", true);
+        // Class subtraction inside a balancing pattern is valid .NET
+        // but the balancing evaluator does not cover it. The matcher
+        // must report no match WITHOUT setting `invalid_regex` —
+        // that flag is reserved for patterns invalid in .NET too (the
+        // enum proc panics on it), and a .NET-valid pattern must never
+        // take that path.
+        let m = build_matcher("(?<d>x)(?<-d>)[a-z-[b]]notepad", true);
         assert!(m.unsupported_dotnet);
         assert!(!m.invalid_regex);
         assert!(m.regex.is_none());
         assert!(m.fancy.is_none());
         assert!(!m.is_match("notepad"));
         assert!(!m.is_match("xnotepad"));
+    }
+
+    #[test]
+    fn title_matcher_balancing_group_evaluates() {
+        // DOC-4/AC20: balancing groups evaluate now — no
+        // `unsupported_dotnet`, no `invalid_regex`, and the stack
+        // discipline decides the match.
+        let m = build_matcher(r"^\((?<depth>)[^()]*\)(?<-depth>)$", true);
+        assert!(!m.unsupported_dotnet);
+        assert!(!m.invalid_regex);
+        assert!(m.balancing.is_some());
+        assert!(m.is_match("(notes)"));
+        assert!(!m.is_match("(notes"));
+        assert!(!m.is_match("notes)"));
     }
 
     #[test]

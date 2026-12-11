@@ -45,18 +45,26 @@
 //!    The rewrite is only applied when the condition's assertion holds no
 //!    capturing group or backreference (duplicating it would renumber
 //!    groups); anything else stays unsupported.
-//! 3. **Detect** the constructs neither engine can evaluate — balancing
-//!    groups (`(?<a-b>…)`), lookaround conditions whose assertion
-//!    captures, and other unparseable conditional forms — and report them
-//!    as [`UserRegex::UnsupportedDotNet`] instead of letting them reach
+//! 3. **Evaluate balancing groups** (`(?<a-b>…)`, `(?<-a>…)`, quote
+//!    spellings too) with the dedicated backtracking evaluator in
+//!    [`crate::balancing_regex`] (DOC-4, 2026-12-11): they are stack
+//!    manipulation over capture groups, which neither engine can
+//!    express, so a pattern containing one routes there whole. That
+//!    evaluator also covers the lookaround conditions whose assertion
+//!    captures, when they appear in a balancing pattern.
+//! 4. **Detect** the constructs no engine here can evaluate —
+//!    lookaround conditions whose assertion captures (in a
+//!    non-balancing pattern), character-class subtraction or
+//!    explicitly numbered groups inside a balancing pattern, and other
+//!    unparseable conditional forms — and report them as
+//!    [`UserRegex::UnsupportedDotNet`] instead of letting them reach
 //!    `Regex::new`. Callers treat that as condition-false (jump to
 //!    ELSE/ENDIF) and log the reason — deterministic and safe, never the
 //!    TRUE branch. Patterns invalid in .NET too still fail compilation and
 //!    keep the established panic path (C# throws `ArgumentException`; see
 //!    ENG-9), so the two cases stay distinguishable.
 //!
-//! Still open: balancing groups (they are stack manipulation, not a
-//! regular-language construct — no translation exists). `\G` is NOT in
+//! Still open: the layer-4 constructs above. `\G` is NOT in
 //! that list anymore: it translates to `\A` (see [`translate_dotnet_pattern`]).
 //! That translation is exact only because every call site in this
 //! codebase is a single-shot `is_match` from position 0 (IF WINDOW IN
@@ -84,6 +92,10 @@ pub enum TranslatedPattern {
     /// backreferences, atomic groups and/or conditionals, which only the
     /// backtracking engine evaluates.
     Fancy(String),
+    /// The original pattern, untranslated: it contains a balancing
+    /// group, so the whole pattern is evaluated by
+    /// [`crate::balancing_regex`] instead of either regex engine.
+    Balancing(String),
     /// The pattern uses .NET-only syntax neither engine can evaluate.
     /// The `&'static str` names the construct for the log line.
     UnsupportedDotNet(&'static str),
@@ -96,6 +108,9 @@ pub enum UserRegex {
     /// Compiled with the `fancy-regex` backtracking engine and ready to
     /// match (lookaround / backreferences / atomic groups).
     Fancy(fancy_regex::Regex),
+    /// Compiled by the balancing-group evaluator
+    /// ([`crate::balancing_regex`]) and ready to match.
+    Balancing(crate::balancing_regex::BalancingRegex),
     /// Valid .NET syntax neither engine can evaluate (see
     /// [`TranslatedPattern::UnsupportedDotNet`]). Treat the condition as
     /// no-match; do not panic.
@@ -125,8 +140,9 @@ pub enum UserRegex {
 ///   rewritten as `(?:P(?:yes)|N(?:no))` (see [`translate_conditional`]).
 ///   A conditional whose lookaround condition captures, or whose form
 ///   neither engine parses, returns [`TranslatedPattern::UnsupportedDotNet`].
-/// * Balancing groups return [`TranslatedPattern::UnsupportedDotNet`] —
-///   the caller must not compile the pattern at all. `\G` translates to
+/// * Balancing groups (either spelling) route the whole pattern,
+///   untranslated, to [`TranslatedPattern::Balancing`] — the caller
+///   must not compile it with either regex engine. `\G` translates to
 ///   `\A`: exact for every call site here (all single-shot `is_match`
 ///   from position 0 — see the module docs); inside a character class
 ///   `\G` is passed through unchanged, as before.
@@ -138,6 +154,9 @@ pub enum UserRegex {
 /// numbered group, the `regex` crate rejects `(?P<1>`, and the pattern then
 /// takes the invalid-pattern path like any other uncompilable pattern.
 pub fn translate_dotnet_pattern(pattern: &str) -> TranslatedPattern {
+    if contains_balancing_group(pattern) {
+        return TranslatedPattern::Balancing(pattern.to_string());
+    }
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::with_capacity(pattern.len());
     let mut i = 0;
@@ -680,6 +699,10 @@ fn lookaround_condition_has_captures(inner: &[char]) -> bool {
 fn translate_fragment(text: &str) -> Result<String, &'static str> {
     match translate_dotnet_pattern(text) {
         TranslatedPattern::Ready(t) | TranslatedPattern::Fancy(t) => Ok(t),
+        // Unreachable in practice: a balancing group anywhere routes
+        // the whole pattern to the balancing evaluator before any
+        // conditional translation happens.
+        TranslatedPattern::Balancing(_) => Err("balancing group"),
         TranslatedPattern::UnsupportedDotNet(what) => Err(what),
     }
 }
@@ -814,17 +837,73 @@ fn translate_conditional(chars: &[char], start: usize) -> Conditional {
     }
 }
 
-/// `Some(what)` when the pattern uses .NET-only syntax neither engine
-/// can evaluate (balancing groups, unevaluatable conditionals);
-/// `None` otherwise (the pattern may still be invalid in both engines —
-/// that is [`UserRegex::Invalid`]'s job, not this one's). Lookaround,
-/// backrefs, atomic groups and evaluatable conditionals are NOT reported
-/// here: `fancy-regex` evaluates them.
+/// `Some(what)` when the pattern uses .NET-only syntax no engine here
+/// can evaluate (unevaluatable conditionals, class subtraction inside
+/// a balancing pattern, …); `None` otherwise (the pattern may still
+/// be invalid in both engines — that is [`UserRegex::Invalid`]'s job,
+/// not this one's). Lookaround, backrefs, atomic groups, evaluatable
+/// conditionals and balancing groups are NOT reported here:
+/// `fancy-regex` / the balancing evaluator evaluate them.
 pub fn unsupported_dotnet_syntax(pattern: &str) -> Option<&'static str> {
     match translate_dotnet_pattern(pattern) {
         TranslatedPattern::UnsupportedDotNet(what) => Some(what),
+        TranslatedPattern::Balancing(original) => {
+            match crate::balancing_regex::BalancingRegex::compile(&original, true) {
+                Err(crate::balancing_regex::BalancingError::Unsupported(what)) => Some(what),
+                _ => None,
+            }
+        }
         TranslatedPattern::Ready(_) | TranslatedPattern::Fancy(_) => None,
     }
+}
+
+/// True when the pattern contains a balancing group (`(?<a-b>…)`,
+/// `(?<-a>…)`, `(?'a-b'…)`), ignoring escapes, character classes and
+/// `(?#…)` comments. A malformed hyphenated spec still counts: the
+/// balancing evaluator then reports it invalid, as .NET does.
+fn contains_balancing_group(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '[' => i = skip_class(&chars, i),
+            '(' if i + 2 < chars.len() && chars[i + 1] == '?' => {
+                match chars[i + 2] {
+                    '#' => match chars[i + 3..].iter().position(|&c| c == ')') {
+                        Some(rel) => i += 3 + rel + 1,
+                        None => return false,
+                    },
+                    '<' | '\'' => {
+                        let end = if chars[i + 2] == '<' { '>' } else { '\'' };
+                        // Lookbehind `(?<=` / `(?<!` is not a group name.
+                        if end == '>'
+                            && i + 3 < chars.len()
+                            && (chars[i + 3] == '=' || chars[i + 3] == '!')
+                        {
+                            i += 3;
+                            continue;
+                        }
+                        let mut j = i + 3;
+                        let mut hyphen = false;
+                        while j < chars.len() && chars[j] != end {
+                            if chars[j] == '-' {
+                                hyphen = true;
+                            }
+                            j += 1;
+                        }
+                        if j < chars.len() && hyphen {
+                            return true;
+                        }
+                        i += 3;
+                    }
+                    _ => i += 2,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// Evaluate a `fancy-regex` pattern: `Ok` is the real .NET answer. `Err`
@@ -860,6 +939,15 @@ pub fn compile_user_regex(pattern: &str, case_insensitive: bool) -> UserRegex {
                 Err(e) => UserRegex::Invalid(e.to_string()),
             }
         }
+        TranslatedPattern::Balancing(original) => {
+            match crate::balancing_regex::BalancingRegex::compile(&original, case_insensitive) {
+                Ok(re) => UserRegex::Balancing(re),
+                Err(crate::balancing_regex::BalancingError::Unsupported(what)) => {
+                    UserRegex::UnsupportedDotNet(what)
+                }
+                Err(crate::balancing_regex::BalancingError::Invalid(e)) => UserRegex::Invalid(e),
+            }
+        }
         TranslatedPattern::Fancy(translated) => {
             match fancy_regex::RegexBuilder::new(&translated)
                 .case_insensitive(case_insensitive)
@@ -885,6 +973,9 @@ mod tests {
             TranslatedPattern::UnsupportedDotNet(what) => {
                 panic!("{pattern:?} unexpectedly unsupported: {what}")
             }
+            TranslatedPattern::Balancing(_) => {
+                panic!("{pattern:?} unexpectedly routes to the balancing evaluator")
+            }
         }
     }
 
@@ -894,6 +985,9 @@ mod tests {
             TranslatedPattern::Ready(t) => panic!("{pattern:?} unexpectedly translated to {t:?}"),
             TranslatedPattern::Fancy(t) => {
                 panic!("{pattern:?} unexpectedly needs fancy-regex: {t:?}")
+            }
+            TranslatedPattern::Balancing(_) => {
+                panic!("{pattern:?} unexpectedly routes to the balancing evaluator")
             }
         }
     }
@@ -920,6 +1014,9 @@ mod tests {
             TranslatedPattern::UnsupportedDotNet(what) => {
                 panic!("{pattern:?} unexpectedly unsupported: {what}")
             }
+            TranslatedPattern::Balancing(_) => {
+                panic!("{pattern:?} unexpectedly routes to the balancing evaluator")
+            }
         }
     }
 
@@ -945,8 +1042,32 @@ mod tests {
     }
 
     #[test]
-    fn balancing_groups_stay_unsupported() {
-        assert_eq!(unsupported("(?<a-b>x)"), "balancing group");
+    fn balancing_groups_route_to_the_balancing_evaluator() {
+        // Either spelling, anywhere in the pattern.
+        for pat in [
+            "(?<open>x)(?<close-open>y)",
+            "(?'open'x)(?'-open'y)",
+            "a(?<open>x)(?<-open>)b",
+        ] {
+            assert!(
+                matches!(
+                    translate_dotnet_pattern(pat),
+                    TranslatedPattern::Balancing(_)
+                ),
+                "{pat:?} should route to the balancing evaluator"
+            );
+            assert_eq!(unsupported_dotnet_syntax(pat), None);
+        }
+        // Balancing-looking text in a class, escape or comment is not
+        // a balancing group.
+        assert_eq!(ready("[(?<a-b>x)]"), "[(?<a-b>x)]");
+        assert_eq!(ready("\\(?<a-b>x)"), "\\(?<a-b>x)");
+        assert_eq!(ready("(?#x(?<a-b>y)z"), "z");
+        // A construct the evaluator cannot cover stays unsupported.
+        assert_eq!(
+            unsupported_dotnet_syntax("(?<d>x)(?<-d>)[a-z-[b]]"),
+            Some("character class subtraction in balancing pattern")
+        );
         // A lookaround condition whose assertion captures cannot be
         // rewritten without renumbering the captures.
         assert_eq!(
@@ -1131,10 +1252,16 @@ mod tests {
             compile_user_regex("a(?=b", true),
             UserRegex::Invalid(_)
         ));
-        // Balancing groups stay unsupported, not invalid.
+        // Balancing groups evaluate now; a pop of a group the pattern
+        // never defines is invalid in .NET too (it throws), so it
+        // takes the invalid path, not the unsupported one.
+        assert!(matches!(
+            compile_user_regex("(?<open>x)(?<close-open>y)", true),
+            UserRegex::Balancing(_)
+        ));
         assert!(matches!(
             compile_user_regex("(?<a-b>x)", true),
-            UserRegex::UnsupportedDotNet("balancing group")
+            UserRegex::Invalid(_)
         ));
         // `\G` now translates to `\A` and compiles (single-shot
         // `is_match` from 0 — see the module docs), instead of taking
@@ -1283,6 +1410,7 @@ mod tests {
         match outcome {
             UserRegex::Ready(_) => "ready",
             UserRegex::Fancy(_) => "fancy",
+            UserRegex::Balancing(_) => "balancing",
             UserRegex::UnsupportedDotNet(_) => "unsupported",
             UserRegex::Invalid(_) => "invalid",
         }

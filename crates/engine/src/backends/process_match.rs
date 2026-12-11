@@ -76,6 +76,7 @@ pub(crate) fn process_name_matches(
         match compile_user_regex(stripped.as_ref(), false) {
             UserRegex::Ready(re) => names.iter().any(|n| re.is_match(n)),
             UserRegex::Fancy(re) => names.iter().any(|n| fancy_is_match(&re, n)),
+            UserRegex::Balancing(re) => names.iter().any(|n| re.is_match(n)),
             UserRegex::UnsupportedDotNet(what) => {
                 eprintln!(
                     "openrecorder: IF PROCESS EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
@@ -117,6 +118,7 @@ pub(crate) fn process_name_matches_checked(
         return match compile_user_regex(stripped.as_ref(), false) {
             UserRegex::Ready(re) => Some(names.iter().any(|n| re.is_match(n))),
             UserRegex::Fancy(re) => Some(names.iter().any(|n| fancy_is_match(&re, n))),
+            UserRegex::Balancing(re) => Some(names.iter().any(|n| re.is_match(n))),
             UserRegex::UnsupportedDotNet(what) => {
                 eprintln!(
                     "openrecorder: IF PROCESS EXISTS pattern uses .NET-only regex syntax ({what}); treating as no match (internal notes AC20)"
@@ -187,16 +189,27 @@ mod tests {
 
     #[test]
     fn dotnet_only_pattern_reports_no_match_instead_of_panicking() {
-        // DOC-4/AC20: a pattern neither engine can evaluate (balancing
-        // group here) is valid .NET but must report no match — never panic
-        // into the engine's catch_unwind, which would continue inside the
-        // IF body (the TRUE branch) for a condition that was never
-        // evaluated. The checked variant agrees with Some(false).
-        assert!(!process_name_matches(&names(), "(?<a-b>x)chrome", true));
+        // DOC-4/AC20: a pattern no engine here can evaluate (class
+        // subtraction inside a balancing pattern here) is valid .NET
+        // but must report no match — never panic into the engine's
+        // catch_unwind, which would continue inside the IF body (the
+        // TRUE branch) for a condition that was never evaluated. The
+        // checked variant agrees with Some(false).
+        assert!(!process_name_matches(
+            &names(),
+            "(?<d>x)(?<-d>)[a-z-[b]]chrome",
+            true
+        ));
         assert_eq!(
-            process_name_matches_checked(&names(), "(?<a-b>x)chrome", true),
+            process_name_matches_checked(&names(), "(?<d>x)(?<-d>)[a-z-[b]]chrome", true),
             Some(false)
         );
+        // Balancing groups themselves evaluate now.
+        assert!(process_name_matches(
+            &names(),
+            "(?<open>chr)(?<close-open>ome)",
+            true
+        ));
     }
 
     #[test]

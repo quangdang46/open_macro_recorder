@@ -876,6 +876,7 @@ fn window_title_matches(title: &str, candidate: &str, treat_as_regex: bool) -> b
             crate::dotnet_regex::UserRegex::Fancy(re) => {
                 crate::dotnet_regex::fancy_is_match(&re, candidate)
             }
+            crate::dotnet_regex::UserRegex::Balancing(re) => re.is_match(candidate),
             _ => false,
         };
     }

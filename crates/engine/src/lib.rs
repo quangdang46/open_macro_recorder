@@ -1,4 +1,5 @@
 pub mod backends;
+pub mod balancing_regex;
 pub mod clipboard;
 pub mod collection;
 pub mod command;
