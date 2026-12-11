@@ -1,0 +1,571 @@
+//! `RUN CSHARP` execution via a `dotnet` subprocess (internal notes A1).
+//!
+//! The C# original compiles the `CSharpCode` payload in-memory (CodeDom /
+//! Roslyn) and invokes `Program.Main`. There is no Roslyn equivalent in
+//! Rust, so when a .NET SDK is present this module shells out to it:
+//! a throwaway SDK-style project is built in a temp dir and the produced
+//! DLL is run, with stdio inherited so `Console` output and any GUI the
+//! script opens behave like the in-process original. Compile errors are
+//! parsed back into the original's `"Line N: msg"` shape and surfaced
+//! through the same `ShowMessage` channel the original uses for compile
+//! failures.
+//!
+//! When no usable `dotnet` is found the caller falls back to the honest
+//! parse-but-error behaviour (A1 option 3): the playback host is told
+//! execution is not supported in this build. Nothing here changes the
+//! file format — `.mcr` content still round-trips byte-for-byte.
+//!
+//! Target framework selection: `dotnet --list-runtimes` is probed and
+//! the newest installed runtime wins. If a `Microsoft.WindowsDesktop.App`
+//! runtime is present the project targets `net<M>.0-windows` with
+//! `UseWindowsForms` so the stock template (`MessageBox.Show`) and user
+//! WinForms code compile; otherwise it targets plain `net<M>.0` and
+//! WinForms references fail to compile with a clear `Line N` error
+//! instead of silently doing something else.
+//!
+//! The build is bounded (5 minutes — a stuck NuGet restore must not hang
+//! playback forever) and both phases poll the playback stop flag, killing
+//! the child when playback stops, mirroring the original's synchronous
+//! `Main` invocation on the playback thread.
+
+use std::fs::File;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Env var overriding the `dotnet` executable used for `RUN CSHARP`
+/// (tests point it at a stub; users with an SDK off `PATH` can point it
+/// at the real binary). Defaults to `"dotnet"`.
+pub const DOTNET_ENV_VAR: &str = "OPENRECORDER_DOTNET";
+
+/// Upper bound for the `dotnet build` phase. A restore that cannot finish
+/// (offline first run, broken SDK) must not wedge playback forever; the
+/// run phase has no wall-clock bound — like the original's synchronous
+/// `Main` call, a user script may run as long as it likes, and playback
+/// stop still kills it.
+const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Poll interval while waiting on a `dotnet` child.
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Outcome of one `RUN CSHARP` execution attempt.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RunCSharpOutcome {
+    /// The script ran and `Main` returned 0.
+    Executed,
+    /// The build failed; the message is already in the original's
+    /// `"Line N: msg"` shape (or a plain line when unparseable).
+    CompileError(String),
+    /// No usable `dotnet` executable/runtime was found.
+    DotnetMissing,
+    /// Playback was stopped while the child was running; the child was
+    /// killed.
+    Stopped,
+    /// The script ran but `Main` exited non-zero (or was killed by a
+    /// signal, reported as `-1`).
+    NonZeroExit(i32),
+    /// An infrastructure failure (temp dir, spawning, …) with a
+    /// human-readable message for the `ShowMessage` channel.
+    Error(String),
+}
+
+fn dotnet_exe() -> String {
+    std::env::var(DOTNET_ENV_VAR).unwrap_or_else(|_| "dotnet".to_string())
+}
+
+/// One installed .NET runtime: framework name + (major, minor) version.
+#[derive(Debug, PartialEq, Eq, Clone)]
+struct Runtime {
+    framework: String,
+    major: u32,
+    minor: u32,
+}
+
+fn parse_runtime_line(line: &str) -> Option<Runtime> {
+    // `Microsoft.NETCore.App 8.0.11 [/usr/share/dotnet/shared/...]`
+    let mut parts = line.split_whitespace();
+    let framework = parts.next()?.to_string();
+    let version = parts.next()?;
+    let mut nums = version.split('.');
+    let major: u32 = nums.next()?.parse().ok()?;
+    let minor: u32 = nums.next().unwrap_or("0").parse().ok()?;
+    Some(Runtime {
+        framework,
+        major,
+        minor,
+    })
+}
+
+/// Pick the target framework from the installed runtimes: newest
+/// `Microsoft.WindowsDesktop.App` (WinForms-capable) wins, else newest
+/// `Microsoft.NETCore.App`. Returns `(tfm, use_windows_forms)`.
+fn select_target_framework(runtimes: &[Runtime]) -> Option<(String, bool)> {
+    let best = |framework: &str| {
+        runtimes
+            .iter()
+            .filter(|r| r.framework == framework)
+            .max_by_key(|r| (r.major, r.minor))
+    };
+    if let Some(r) = best("Microsoft.WindowsDesktop.App") {
+        return Some((format!("net{}.{}-windows", r.major, r.minor), true));
+    }
+    best("Microsoft.NETCore.App").map(|r| (format!("net{}.{}", r.major, r.minor), false))
+}
+
+fn csproj(tfm: &str, use_windows_forms: bool) -> String {
+    let winforms = if use_windows_forms {
+        "    <UseWindowsForms>true</UseWindowsForms>\n"
+    } else {
+        ""
+    };
+    format!(
+        "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <TargetFramework>{tfm}</TargetFramework>\n    <Nullable>disable</Nullable>\n    <ImplicitUsings>disable</ImplicitUsings>\n    <AssemblyName>run</AssemblyName>\n{winforms}  </PropertyGroup>\n</Project>\n"
+    )
+}
+
+/// `dotnet build` diagnostics look like
+/// `Program.cs(3,5): error CS1002: ; expected` — extract the
+/// `"Line N: msg"` form the original reports. Lines that do not match
+/// are kept verbatim (first 10) so nothing is silently swallowed.
+fn parse_compile_errors(build_output: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    for line in build_output.lines() {
+        if errors.len() >= 10 {
+            break;
+        }
+        if let Some(rest) = line.split_once("): error ") {
+            let line_no = rest
+                .0
+                .rsplit_once('(')
+                .and_then(|(_, after)| after.split(',').next())
+                .unwrap_or("?");
+            let msg = rest.1.split_once(": ").map(|(_, m)| m).unwrap_or(rest.1);
+            errors.push(format!("Line {line_no}: {msg}"));
+        } else if line.contains("error") {
+            errors.push(line.trim().to_string());
+        }
+    }
+    errors
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_temp_dir() -> std::io::Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!(
+        "openrecorder-csharp-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+    ));
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+enum WaitOutcome {
+    Finished(std::process::ExitStatus),
+    Stopped,
+    TimedOut,
+}
+
+/// Wait on a child, polling the playback stop flag; kills the child on
+/// stop or on `timeout` (when `Some`). The child is waited on afterwards
+/// so no zombie is left behind.
+fn wait_child(
+    child: &mut Child,
+    is_stopped: &dyn Fn() -> bool,
+    timeout: Option<Duration>,
+) -> WaitOutcome {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return WaitOutcome::Finished(status),
+            Ok(None) => {}
+            Err(_) => return WaitOutcome::TimedOut,
+        }
+        if is_stopped() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return WaitOutcome::Stopped;
+        }
+        if let Some(t) = timeout {
+            if start.elapsed() >= t {
+                let _ = child.kill();
+                let _ = child.wait();
+                return WaitOutcome::TimedOut;
+            }
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn dotnet_base(cmd: &str) -> Command {
+    let mut c = Command::new(dotnet_exe());
+    c.arg(cmd);
+    // Keep a first-run SDK from stalling on telemetry / first-run
+    // experience work; the build must stay local and offline (no
+    // PackageReferences, so no restore network traffic either).
+    c.env("DOTNET_CLI_TELEMETRY_OPTOUT", "1");
+    c.env("DOTNET_NOLOGO", "1");
+    c.env("DOTNET_SKIP_FIRST_RUN", "1");
+    c
+}
+
+/// Execute one `RUN CSHARP` payload. See the module docs for the design.
+pub fn run_csharp(code: &str, is_stopped: &dyn Fn() -> bool) -> RunCSharpOutcome {
+    // 1. Probe runtimes — also proves `dotnet` exists and is runnable.
+    let mut probe = dotnet_base("--list-runtimes");
+    probe.stdout(Stdio::piped()).stderr(Stdio::null());
+    let probe_out = match probe.output() {
+        Ok(out) if out.status.success() => out,
+        _ => return RunCSharpOutcome::DotnetMissing,
+    };
+    let runtimes: Vec<Runtime> = String::from_utf8_lossy(&probe_out.stdout)
+        .lines()
+        .filter_map(parse_runtime_line)
+        .collect();
+    let Some((tfm, use_windows_forms)) = select_target_framework(&runtimes) else {
+        return RunCSharpOutcome::DotnetMissing;
+    };
+
+    // 2. Throwaway project.
+    let dir = match fresh_temp_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            return RunCSharpOutcome::Error(format!(
+                "RUN CSHARP: could not create temporary directory: {e}"
+            ))
+        }
+    };
+    let _cleanup = TempDirGuard { dir: dir.clone() };
+    if let Err(e) = std::fs::write(dir.join("Program.cs"), code)
+        .and_then(|()| std::fs::write(dir.join("run.csproj"), csproj(&tfm, use_windows_forms)))
+    {
+        return RunCSharpOutcome::Error(format!("RUN CSHARP: could not write project: {e}"));
+    }
+
+    // 3. Build, capturing diagnostics to a file (not a pipe — a chatty
+    // build must not deadlock on a full pipe buffer while we poll).
+    let log_path = dir.join("build.log");
+    let log_file = match File::create(&log_path) {
+        Ok(f) => f,
+        Err(e) => {
+            return RunCSharpOutcome::Error(format!("RUN CSHARP: could not create build log: {e}"))
+        }
+    };
+    let log_out = match log_file.try_clone() {
+        Ok(f) => f,
+        Err(e) => {
+            return RunCSharpOutcome::Error(format!(
+                "RUN CSHARP: could not duplicate build log handle: {e}"
+            ))
+        }
+    };
+    let mut build = dotnet_base("build");
+    build
+        .args(["-c", "Release", "--nologo", "-v", "q"])
+        .current_dir(&dir)
+        .stdout(Stdio::from(log_out))
+        .stderr(Stdio::from(log_file));
+    let mut child = match build.spawn() {
+        Ok(c) => c,
+        Err(_) => return RunCSharpOutcome::DotnetMissing,
+    };
+    match wait_child(&mut child, is_stopped, Some(BUILD_TIMEOUT)) {
+        WaitOutcome::Stopped => return RunCSharpOutcome::Stopped,
+        WaitOutcome::TimedOut => {
+            return RunCSharpOutcome::Error(
+                "RUN CSHARP: build timed out after 5 minutes".to_string(),
+            )
+        }
+        WaitOutcome::Finished(status) if !status.success() => {
+            let output = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let mut errors = parse_compile_errors(&output);
+            if errors.is_empty() {
+                errors.push(format!(
+                    "RUN CSHARP: build failed (exit {})",
+                    status.code().unwrap_or(-1)
+                ));
+            }
+            return RunCSharpOutcome::CompileError(errors.join("\n"));
+        }
+        WaitOutcome::Finished(_) => {}
+    }
+
+    // 4. Run the built DLL with inherited stdio, like the original's
+    // in-process `Main` (Console output visible, WinForms windows open).
+    let dll = dir.join("bin").join("Release").join(&tfm).join("run.dll");
+    let mut run = dotnet_base(&dll.to_string_lossy());
+    run.current_dir(&dir);
+    let mut child = match run.spawn() {
+        Ok(c) => c,
+        Err(_) => return RunCSharpOutcome::DotnetMissing,
+    };
+    match wait_child(&mut child, is_stopped, None) {
+        WaitOutcome::Stopped => RunCSharpOutcome::Stopped,
+        WaitOutcome::TimedOut => RunCSharpOutcome::Stopped, // unreachable: no timeout set
+        WaitOutcome::Finished(status) if status.success() => RunCSharpOutcome::Executed,
+        WaitOutcome::Finished(status) => RunCSharpOutcome::NonZeroExit(status.code().unwrap_or(-1)),
+    }
+}
+
+/// Best-effort temp-dir removal on drop (a crashed build must not litter
+/// `%TEMP%` with a project per `RUN CSHARP`).
+struct TempDirGuard {
+    dir: PathBuf,
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Serialises the env-mutating tests in this module (env vars are
+    /// process-global; see `type_date_env.rs` for the same pattern).
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// RAII guard: sets an env var for the test, restores the old value
+    /// (or unsets it) on drop.
+    struct EnvGuard {
+        key: &'static str,
+        old: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let old = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            EnvGuard { key, old }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_runtime_line_reads_framework_and_version() {
+        let r = parse_runtime_line(
+            "Microsoft.NETCore.App 8.0.11 [/usr/share/dotnet/shared/Microsoft.NETCore.App]",
+        )
+        .unwrap();
+        assert_eq!(
+            r,
+            Runtime {
+                framework: "Microsoft.NETCore.App".to_string(),
+                major: 8,
+                minor: 0,
+            }
+        );
+        assert!(parse_runtime_line("garbage").is_none());
+        assert!(parse_runtime_line("Microsoft.NETCore.App x.y.z").is_none());
+    }
+
+    #[test]
+    fn select_target_framework_prefers_windowsdesktop() {
+        let runtimes = vec![
+            Runtime {
+                framework: "Microsoft.NETCore.App".to_string(),
+                major: 9,
+                minor: 0,
+            },
+            Runtime {
+                framework: "Microsoft.WindowsDesktop.App".to_string(),
+                major: 8,
+                minor: 0,
+            },
+        ];
+        assert_eq!(
+            select_target_framework(&runtimes),
+            Some(("net8.0-windows".to_string(), true))
+        );
+        assert_eq!(
+            select_target_framework(&runtimes[..1]),
+            Some(("net9.0".to_string(), false))
+        );
+        assert_eq!(select_target_framework(&[]), None);
+    }
+
+    #[test]
+    fn parse_compile_errors_extracts_line_and_message() {
+        let out = "  Program.cs(3,5): error CS1002: ; expected\n\
+                   Program.cs(7,1): error CS1513: } expected\n\
+                   Build FAILED.\n";
+        assert_eq!(
+            parse_compile_errors(out),
+            vec![
+                "Line 3: ; expected".to_string(),
+                "Line 7: } expected".to_string(),
+            ]
+        );
+        assert!(parse_compile_errors("Build succeeded.\n").is_empty());
+    }
+
+    #[test]
+    fn csproj_plain_and_winforms_shapes() {
+        let plain = csproj("net8.0", false);
+        assert!(plain.contains("<TargetFramework>net8.0</TargetFramework>"));
+        assert!(!plain.contains("UseWindowsForms"));
+        let wf = csproj("net9.0-windows", true);
+        assert!(wf.contains("<TargetFramework>net9.0-windows</TargetFramework>"));
+        assert!(wf.contains("<UseWindowsForms>true</UseWindowsForms>"));
+    }
+
+    /// Fake-`dotnet` stub tests — Unix only (the stub is a shell script).
+    /// The stub honours `$STUB_MODE`:
+    /// - `ok`: lists .NETCore 8.0, build creates both candidate DLLs and
+    ///   exits 0, running a DLL appends `ran` to `$STUB_MARKER`.
+    /// - `compile-error`: build prints a `Program.cs(3,5)` error, exit 1.
+    /// - `windowsdesktop`: lists WindowsDesktop 9.0 (+ .NETCore 9.0).
+    /// - `sleep`: like `ok`, but running a DLL sleeps 30s (stop test).
+    #[cfg(unix)]
+    mod stub_tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicBool;
+
+        const STUB: &str = r#"#!/bin/sh
+# Fake dotnet for csharp_runner tests. See module docs in tests.
+case "$1" in
+  --list-runtimes)
+    case "$STUB_MODE" in
+      windowsdesktop)
+        echo "Microsoft.NETCore.App 9.0.0 [/fake/shared/Microsoft.NETCore.App]"
+        echo "Microsoft.WindowsDesktop.App 9.0.0 [/fake/shared/Microsoft.WindowsDesktop.App]"
+        ;;
+      *) echo "Microsoft.NETCore.App 8.0.0 [/fake/shared/Microsoft.NETCore.App]" ;;
+    esac
+    ;;
+  build)
+    case "$STUB_MODE" in
+      compile-error)
+        echo "Program.cs(3,5): error CS1002: ; expected" >&2
+        exit 1
+        ;;
+    esac
+    mkdir -p bin/Release/net8.0 bin/Release/net9.0-windows
+    touch bin/Release/net8.0/run.dll bin/Release/net9.0-windows/run.dll
+    ;;
+  *.dll)
+    case "$STUB_MODE" in
+      sleep) sleep 30 ;;
+    esac
+    echo "ran $1" >> "$STUB_MARKER"
+    ;;
+  *) exit 2 ;;
+esac
+"#;
+
+        struct StubDotnet {
+            dir: PathBuf,
+            _lock: std::sync::MutexGuard<'static, ()>,
+            _dotnet: EnvGuard,
+            _mode: EnvGuard,
+            _marker: EnvGuard,
+        }
+
+        impl StubDotnet {
+            fn new(mode: &str) -> Self {
+                let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let dir = fresh_temp_dir().expect("stub temp dir");
+                let exe = dir.join("dotnet");
+                std::fs::write(&exe, STUB).unwrap();
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let marker = dir.join("marker");
+                let dotnet = EnvGuard::set(DOTNET_ENV_VAR, exe.to_str().unwrap());
+                let mode_guard = EnvGuard::set("STUB_MODE", mode);
+                let marker_guard = EnvGuard::set("STUB_MARKER", marker.to_str().unwrap());
+                StubDotnet {
+                    dir,
+                    _lock: lock,
+                    _dotnet: dotnet,
+                    _mode: mode_guard,
+                    _marker: marker_guard,
+                }
+            }
+
+            fn marker_contents(&self) -> String {
+                std::fs::read_to_string(self.dir.join("marker")).unwrap_or_default()
+            }
+        }
+
+        impl Drop for StubDotnet {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        #[test]
+        fn stub_dotnet_executes_script() {
+            let stub = StubDotnet::new("ok");
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            assert_eq!(out, RunCSharpOutcome::Executed);
+            assert!(stub.marker_contents().contains("run.dll"));
+        }
+
+        #[test]
+        fn stub_dotnet_compile_error_reports_line() {
+            let _stub = StubDotnet::new("compile-error");
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            assert_eq!(
+                out,
+                RunCSharpOutcome::CompileError("Line 3: ; expected".to_string())
+            );
+        }
+
+        #[test]
+        fn stub_dotnet_windowsdesktop_picks_winforms_tfm() {
+            let stub = StubDotnet::new("windowsdesktop");
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            assert_eq!(out, RunCSharpOutcome::Executed);
+            // The stub creates both DLLs, so prove the winforms one ran.
+            assert!(stub.marker_contents().contains("net9.0-windows"));
+        }
+
+        #[test]
+        fn stub_dotnet_stop_kills_running_script() {
+            let _stub = StubDotnet::new("sleep");
+            let stopped = std::sync::Arc::new(AtomicBool::new(false));
+            let stopper = {
+                let stopped = std::sync::Arc::clone(&stopped);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    stopped.store(true, Ordering::SeqCst);
+                })
+            };
+            let start = Instant::now();
+            let stopped_flag = std::sync::Arc::clone(&stopped);
+            let out = run_csharp("class Program { static void Main() {} }", &|| {
+                stopped_flag.load(Ordering::SeqCst)
+            });
+            let _ = stopper.join();
+            assert_eq!(out, RunCSharpOutcome::Stopped);
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "stop did not kill the child promptly"
+            );
+        }
+
+        #[test]
+        fn missing_dotnet_reports_dotnet_missing() {
+            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = EnvGuard::set(DOTNET_ENV_VAR, "/nonexistent/dotnet-for-test");
+            let out = run_csharp("class Program { static void Main() {} }", &|| false);
+            assert_eq!(out, RunCSharpOutcome::DotnetMissing);
+        }
+    }
+}

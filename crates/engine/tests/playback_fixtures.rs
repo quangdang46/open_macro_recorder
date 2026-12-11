@@ -43,6 +43,42 @@ use openrecorder_engine::SharedCommand;
 
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/mcr");
 
+/// Serialises the RUN CSHARP fixture tests with each other: they force
+/// the no-dotnet fallback by pointing `OPENRECORDER_DOTNET` at a
+/// nonexistent binary, and env vars are process-global. Only RUN CSHARP
+/// reads the var, so other fixtures are unaffected.
+static RUN_CSHARP_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// RAII guard: forces the RUN CSHARP no-dotnet fallback for one test,
+/// restoring the previous `OPENRECORDER_DOTNET` value on drop.
+struct NoDotnetGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    old: Option<String>,
+}
+
+impl NoDotnetGuard {
+    fn new() -> Self {
+        let lock = RUN_CSHARP_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var(openrecorder_engine::csharp_runner::DOTNET_ENV_VAR).ok();
+        std::env::set_var(
+            openrecorder_engine::csharp_runner::DOTNET_ENV_VAR,
+            "/nonexistent/dotnet-for-test",
+        );
+        NoDotnetGuard { _lock: lock, old }
+    }
+}
+
+impl Drop for NoDotnetGuard {
+    fn drop(&mut self) {
+        match &self.old {
+            Some(v) => std::env::set_var(openrecorder_engine::csharp_runner::DOTNET_ENV_VAR, v),
+            None => std::env::remove_var(openrecorder_engine::csharp_runner::DOTNET_ENV_VAR),
+        }
+    }
+}
+
 // ---------- Rig: clone-shared recording host ----------
 
 #[derive(Debug, Clone)]
@@ -787,11 +823,14 @@ fn image_fixture_empty_capture_takes_failure_path() {
     assert!(f.rig.call_count("capture_screen_rgb24") >= 1);
 }
 
-/// `13-run-csharp.mcr`: playback doesn't compile C# — each RUN CSHARP
+/// `13-run-csharp.mcr`: without a usable `dotnet` each RUN CSHARP
 /// surfaces the documented unsupported-execution message (internal notes
-/// A1) through the playback host and continues.
+/// A1) through the playback host and continues. The no-dotnet path is
+/// forced via `OPENRECORDER_DOTNET` so the test is deterministic on
+/// machines that do have an SDK (where the scripts would execute).
 #[test]
 fn run_csharp_fixture_reports_unsupported() {
+    let _no_dotnet = NoDotnetGuard::new();
     let f = play_fixture("13-run-csharp.mcr");
     assert!(wait_finished(&f, 5000), "run csharp did not finish");
     assert_eq!(finished_count(&f.events), 1);
@@ -1055,9 +1094,11 @@ fn keyboard_and_mouse_fixtures_play_to_completion() {
 /// `30-file-cmds-*.mcr`: OPEN FILE (`open_file` recorded), IF FILE
 /// EXISTS chains with no ENDIF (first false check scans to EOF),
 /// DELETE/COPY FILE doing REAL fs ops on nonexistent fixture paths
-/// only, and RUN CSHARP -> unsupported-execution messages.
+/// only, and RUN CSHARP -> unsupported-execution messages (no-dotnet
+/// path forced — see `run_csharp_fixture_reports_unsupported`).
 #[test]
 fn file_cmd_fixtures_play_to_completion() {
+    let _no_dotnet = NoDotnetGuard::new();
     for name in [
         "30-file-cmds-delete-copy.mcr",
         "30-file-cmds-if-exists.mcr",

@@ -807,9 +807,12 @@ impl MacroCommand for FindImageCommand {
 }
 
 /// `RunCSharpCommand` — per docs/internal notes.md (A1) the command parses,
-/// serializes and edits 1:1, but playback surfaces an error through
-/// `ShowMessage` — the same channel the original uses for compile
-/// failures — instead of executing user C#.
+/// serializes and edits 1:1. At playback it now EXECUTES the payload when
+/// a .NET SDK is present (`crate::csharp_runner`: throwaway project
+/// built + run via a `dotnet` subprocess, compile errors reported as
+/// `"Line N: msg"` through `ShowMessage` like the original); without a
+/// usable `dotnet` it surfaces an error through `ShowMessage` — the same
+/// channel the original uses for compile failures — instead of executing.
 pub struct RunCSharpCommand {
     pub csharp_code: String,
 }
@@ -832,10 +835,31 @@ impl Default for RunCSharpCommand {
 
 impl MacroCommand for RunCSharpCommand {
     fn process(&mut self, ctx: &mut CommandContext) -> Option<usize> {
-        // C# `MessageBox.Show(text)` — single-arg overload, app caption.
-        ctx.playback
-            .show_message_captioned(RUN_CSHARP_UNSUPPORTED_MESSAGE, "Macro Recorder");
-        None
+        // `RUN CSHARP` executes via a `dotnet` subprocess when an SDK is
+        // present (internal notes A1); every failure mode reports through
+        // `ShowMessage` — the original's own compile-failure channel —
+        // and playback continues at the next command.
+        use crate::csharp_runner::RunCSharpOutcome;
+        match crate::csharp_runner::run_csharp(&self.csharp_code, &|| ctx.playback.is_stopped()) {
+            RunCSharpOutcome::Executed | RunCSharpOutcome::Stopped => None,
+            RunCSharpOutcome::CompileError(msg) | RunCSharpOutcome::Error(msg) => {
+                // C# `MessageBox.Show(text)` — single-arg overload, app caption.
+                ctx.playback.show_message_captioned(&msg, "Macro Recorder");
+                None
+            }
+            RunCSharpOutcome::DotnetMissing => {
+                ctx.playback
+                    .show_message_captioned(RUN_CSHARP_UNSUPPORTED_MESSAGE, "Macro Recorder");
+                None
+            }
+            RunCSharpOutcome::NonZeroExit(code) => {
+                ctx.playback.show_message_captioned(
+                    &format!("RUN CSHARP exited with code {code}"),
+                    "Macro Recorder",
+                );
+                None
+            }
+        }
     }
     fn command_name(&self) -> &'static str {
         "RUN CSHARP"
