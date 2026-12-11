@@ -611,6 +611,47 @@ enum MetafileOp {
 /// SRCCOPY ternary raster operation.
 const ROP_SRCCOPY: u32 = 0x00CC_0020;
 
+/// Whether a metafile escape (WMF META_ESCAPE / EMF
+/// EMR_EXTESCAPE, MS-WMF MetafileEscapes) cannot affect the
+/// raster GDI+ playback produces, so it is skipped: printer
+/// queries and configuration, document framing, and plain
+/// MFCOMMENT metadata. Anything that could draw, clip,
+/// recolour, or feed raw data to a printer (DRAWPATTERNRECT,
+/// PASSTHROUGH and the PostScript data escapes,
+/// SETCOLORTABLE, SETLINECAP/JOIN/MITERLIMIT, SETPENWIDTH,
+/// SETDIBSCALING, EPSPRINTING, EXTTEXTOUT, DOWNLOADFACE,
+/// BEGIN/CLIP_TO/END_PATH, channel/header/injection escapes)
+/// and every unknown function fail the decode cleanly, as
+/// does an MFCOMMENT carrying an embedded EMF
+/// (META_ESCAPE_ENHANCED_METAFILE: CommentIdentifier
+/// 0x43464D57), whose chunks do draw.
+fn metafile_escape_inert(function: u32, data: &[u8]) -> bool {
+    if function == 15 {
+        // MFCOMMENT: inert unless it is the embedded-EMF form.
+        return rd_u32(data, 0) != Some(0x4346_4D57);
+    }
+    matches!(
+        function,
+        // NEWFRAME, ABORTDOC, NEXTBAND, GETCOLORTABLE,
+        // FLUSHOUT, DRAFTMODE, QUERYESCSUPPORT, SETABORTPROC,
+        // STARTDOC, ENDDOC, GETPHYSPAGESIZE,
+        // GETPRINTINGOFFSET, GETSCALINGFACTOR, SETCOPYCOUNT,
+        // SETPAPERSOURCE, GETTECHNOLOGY, BANDINFO,
+        // GETVECTORPENSIZE, GETVECTORBRUSHSIZE,
+        // ENABLEDUPLEX, GETSETPAPERBINS, GETSETPRINTORIENT,
+        // ENUMPAPERBINS, ENUMPAPERMETRICS,
+        // GETSETPAPERMETRICS, POSTSCRIPT_IGNORE, MOUSETRAILS.
+        1 | 2 | 3 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 17 | 18 | 20 | 24 | 26 | 27
+            | 28 | 29 | 30 | 31 | 34 | 35 | 38 | 39
+            // GETEXTENDEDTEXTMETRICS, GETPAIRKERNTABLE,
+            // GETFACENAME, QUERYDIBSUPPORT, OPEN_CHANNEL,
+            // CLOSE_CHANNEL, POSTSCRIPT_IDENTIFY,
+            // CHECKJPEGFORMAT, CHECKPNGFORMAT,
+            // GET_PS_FEATURESETTING.
+            | 256 | 257 | 513 | 3073 | 4110 | 4112 | 4117 | 4119 | 4120 | 4121
+    )
+}
+
 /// Ternary ROPs reproduced (MS-WMF TernaryRasterOperation):
 /// the pattern-free set (SRCCOPY, SRCPAINT, SRCAND, SRCINVERT,
 /// SRCERASE, NOTSRCCOPY, NOTSRCERASE, MERGEPAINT, DSTINVERT,
@@ -4662,7 +4703,8 @@ impl MetafileMapping {
 /// endpoint-exclusion rule; exact GDI edge rules for wide pens,
 /// ellipse outlines, hatch phase, and dash run lengths are a
 /// residual. Anything else drawing — text (including text
-/// recorded into a path), escapes, EMF+,
+/// recorded into a path), drawing escapes and embedded
+/// EMF/WMF/multiformats comments, EMF+,
 /// dashed pens on curved outlines,
 /// fixed metric map modes,
 /// isotropic extents GDI would adjust, rotated/sheared world
@@ -5560,12 +5602,38 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                     state.dc.mapping.modify_world(m, rd_u32(rec, 32)?);
                 }
             }
-            // EMR_GDICOMMENT: plain comments are inert, but an
-            // EMF+ payload inside one draws vector content.
+            // EMR_GDICOMMENT: plain/private comments and the
+            // EMFSPOOL font-definition form (identifier 0) are
+            // inert, but an EMF+ payload draws vector content,
+            // and the public comments (CommentIdentifier
+            // 0x43494447) that embed a WMF image
+            // (0x80000001) or multiple formats (0x40000004)
+            // draw too; only the grouping/unicode public
+            // comments are skipped, an unknown public
+            // identifier fails cleanly.
             70 => {
                 let data_len = rd_u32(rec, 8)? as usize;
                 let data = rec.get(12..12usize.checked_add(data_len)?)?;
                 if data.starts_with(b"EMF+") {
+                    return None;
+                }
+                if rd_u32(data, 0) == Some(0x4349_4447)
+                    && !matches!(rd_u32(data, 4), Some(2 | 3 | 0x40 | 0x80))
+                {
+                    return None;
+                }
+            }
+            // EMR_EXTESCAPE: iEscape, cjIn, data. By intent it
+            // does not draw, but only the escapes that cannot
+            // affect the raster are skipped (see
+            // metafile_escape_inert); EMR_DRAWESCAPE (105)
+            // and EMR_NAMEDESCAPE (110) pass arbitrary driver
+            // data meant to draw and stay unsupported.
+            106 => {
+                let function = rd_u32(rec, 8)?;
+                let data_len = rd_u32(rec, 12)? as usize;
+                let data = rec.get(16..16usize.checked_add(data_len)?)?;
+                if !metafile_escape_inert(function, data) {
                     return None;
                 }
             }
@@ -6369,6 +6437,19 @@ fn decode_wmf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // META_SETLAYOUT: LAYOUT_RTL mirrors drawing.
             0x0149 => {
                 if rd_u16(rec, 6).is_some_and(|v| v != 0) {
+                    return None;
+                }
+            }
+            // META_ESCAPE: escape function, byte count, data.
+            // Printer escapes and plain MFCOMMENT metadata
+            // that cannot affect the raster are skipped;
+            // escapes that could draw/recolour and malformed
+            // records fail cleanly (metafile_escape_inert).
+            0x0626 => {
+                let function = rd_u16(rec, 6)? as u32;
+                let data_len = rd_u16(rec, 8)? as usize;
+                let data = rec.get(10..10usize.checked_add(data_len)?)?;
+                if !metafile_escape_inert(function, data) {
                     return None;
                 }
             }
@@ -7950,6 +8031,125 @@ mod tests {
         assert!(decode_to_rgb24(&wrap_wmf_frame((0, 0, 2, 1), 0, &rec)).is_none());
         assert!(decode_to_rgb24(&wrap_wmf_frame((2, 0, 2, 1), 96, &rec)).is_none());
         assert!(decode_to_rgb24(&wrap_wmf_frame((0, 1, 2, 1), 96, &rec)).is_none());
+    }
+
+    /// Metafile escapes/comments that cannot affect the raster
+    /// (printer queries, MFCOMMENT/GDICOMMENT metadata, doc
+    /// framing) are skipped like GDI+ playback, while escapes
+    /// that could draw or recolour (DRAWPATTERNRECT,
+    /// PASSTHROUGH, SETCOLORTABLE, embedded EMF/WMF comments,
+    /// DRAWESCAPE/NAMEDESCAPE) still fail the decode cleanly
+    /// instead of returning a partial image (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_escapes() {
+        // WMF META_ESCAPE (0x0626): escape function, byte
+        // count, data.
+        let wmf_escape = |function: u16, data: &[u8]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&function.to_le_bytes());
+            p.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            p.extend_from_slice(data);
+            if p.len() % 2 == 1 {
+                p.push(0);
+            }
+            wmf_record(0x0626, &p)
+        };
+        let mut records = wmf_stretch_dib(&dib_2x1(), 2, 1);
+        // MFCOMMENT, QUERYESCSUPPORT, STARTDOC, ENDDOC,
+        // GETPHYSPAGESIZE, POSTSCRIPT_IGNORE, CHECKPNGFORMAT,
+        // QUERYDIBSUPPORT: no raster effect.
+        for (function, data) in [
+            (15u16, &b"hello\0"[..]),
+            (8, &[25, 0]),
+            (10, b"doc\0"),
+            (11, &[]),
+            (12, &[]),
+            (38, b"%!PS ignored\0"),
+            (4120, &[0, 0, 0, 0]),
+            (3073, &[0, 0]),
+        ] {
+            records.extend_from_slice(&wmf_escape(function, data));
+        }
+        let decoded = decode_to_rgb24(&wrap_wmf(&records)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.rgb24, vec![10, 20, 30, 200, 100, 50]);
+        // Escapes that could alter output, an unknown escape,
+        // an MFCOMMENT carrying an embedded EMF
+        // (CommentIdentifier 0x43464D57, CommentType 1), and
+        // malformed escape records all fail cleanly.
+        let mut embedded_emf = 0x4346_4D57u32.to_le_bytes().to_vec();
+        embedded_emf.extend_from_slice(&1u32.to_le_bytes());
+        embedded_emf.extend_from_slice(&[0u8; 26]);
+        for escape in [
+            wmf_escape(25, &[0u8; 12]),            // DRAWPATTERNRECT
+            wmf_escape(19, b"raw printer data\0"), // PASSTHROUGH
+            wmf_escape(4, &[0u8; 8]),              // SETCOLORTABLE
+            wmf_escape(21, &[0, 0]),               // SETLINECAP
+            wmf_escape(9999, &[0, 0]),             // unknown
+            wmf_escape(15, &embedded_emf),
+            // ByteCount past the record data.
+            wmf_record(0x0626, &[15, 0, 100, 0, 1, 2]),
+            // No ByteCount field at all.
+            wmf_record(0x0626, &[15, 0]),
+        ] {
+            let mut mixed = wmf_stretch_dib(&dib_2x1(), 2, 1);
+            mixed.extend_from_slice(&escape);
+            assert!(decode_to_rgb24(&wrap_wmf(&mixed)).is_none());
+        }
+        // EMF EMR_GDICOMMENT (70): data size, then data.
+        let emf_comment = |data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let public_comment = |id: u32| {
+            let mut data = 0x4349_4447u32.to_le_bytes().to_vec(); // "GDIC"
+            data.extend_from_slice(&id.to_le_bytes());
+            emf_comment(&data)
+        };
+        // EMR_EXTESCAPE (106): iEscape, cjIn, data.
+        let emf_ext_escape = |function: u32, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&106u32.to_le_bytes());
+            v.extend_from_slice(&((16 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&function.to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let mut records = emf_stretch_dibits(&dib_2x1());
+        records.extend_from_slice(&emf_comment(b"plain comment\0\0\0"));
+        // BEGINGROUP / ENDGROUP / UNICODE_STRING public
+        // comments and an inert EXTESCAPE are skipped.
+        records.extend_from_slice(&public_comment(2));
+        records.extend_from_slice(&public_comment(3));
+        records.extend_from_slice(&public_comment(0x40));
+        records.extend_from_slice(&emf_ext_escape(8, &[25, 0, 0, 0]));
+        let decoded = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+        assert_eq!((decoded.width, decoded.height), (4, 3));
+        // Embedded WMF / multiformats public comments draw, an
+        // unknown public comment may, and DRAWESCAPE (105) /
+        // NAMEDESCAPE (110) pass arbitrary driver data: all
+        // fail cleanly, as does a drawing EXTESCAPE.
+        let mut draw_escape = emf_ext_escape(8, &[25, 0, 0, 0]);
+        draw_escape[0..4].copy_from_slice(&105u32.to_le_bytes());
+        let mut named_escape = emf_ext_escape(8, &[25, 0, 0, 0]);
+        named_escape[0..4].copy_from_slice(&110u32.to_le_bytes());
+        for escape in [
+            public_comment(0x8000_0001), // WINDOWS_METAFILE
+            public_comment(0x4000_0004), // MULTIFORMATS
+            public_comment(0x1234_5678), // unknown public id
+            emf_ext_escape(25, &[0u8; 12]),
+            draw_escape,
+            named_escape,
+        ] {
+            let mut mixed = emf_stretch_dibits(&dib_2x1());
+            mixed.extend_from_slice(&escape);
+            assert!(decode_to_rgb24(&wrap_emf(&mixed)).is_none());
+        }
     }
 
     /// Vector records outside the reproduced subset (text)
