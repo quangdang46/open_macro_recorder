@@ -6303,9 +6303,19 @@ fn rasterize_metafile_shape(
                 // angle 0 (the rightmost point) clockwise, as
                 // `flatten_ellipse` records the figure. A
                 // round/triangle dashed-line cap on the
-                // curved outline is not reproduced.
+                // curved outline is not reproduced. A
+                // compound line (fractions across the pen
+                // width, Pen.CompoundArray) is reproduced
+                // on a circular outline narrower than the
+                // diameter: fraction 0 at the left of the
+                // clockwise travel is the ring's outer
+                // edge, so a pixel centre's fraction is
+                // (radius - centre radius) / width. A
+                // non-circular outline (the shrunk-ellipse
+                // ring is then not a constant-width offset)
+                // still fails cleanly.
                 if (!paint.dash.is_empty() && paint.style.dash_cap != 0)
-                    || !paint.style.compound.is_empty()
+                    || (!paint.style.compound.is_empty() && ((r - l) != (b - t) || width >= r - l))
                 {
                     return None;
                 }
@@ -6322,6 +6332,23 @@ fn rasterize_metafile_shape(
                         if ellipse_contains(outer.0, outer.1, outer.2, outer.3, x, y)
                             && !ellipse_contains(inner.0, inner.1, inner.2, inner.3, x, y)
                         {
+                            let compound_on = paint.style.compound.is_empty() || {
+                                let (cx, cy) = ((l + r) as f64 / 2.0, (t + b) as f64 / 2.0);
+                                let rho = (x as f64 + 0.5 - cx).hypot(y as f64 + 0.5 - cy);
+                                compound_on(
+                                    &paint.style.compound,
+                                    ((r - l) as f64 / 2.0 - rho) / width as f64,
+                                )
+                            };
+                            if !compound_on {
+                                // Compound space: bk colour
+                                // under OPAQUE bk mode with a
+                                // dash pattern, as `segment`.
+                                if !paint.dash.is_empty() && paint.bk_mode == 2 {
+                                    cv.plot(x, y, paint.bk_color, paint.rop2);
+                                }
+                                continue;
+                            }
                             match &arc_len {
                                 None => cv.plot_alpha(x, y, paint.color, paint.alpha, shape.rop2),
                                 Some(arc_len) => {
@@ -6524,9 +6551,19 @@ fn rasterize_metafile_shape(
                 // clipped by), on a pie/chord (a closed
                 // outline), on a full sweep, or with a
                 // connecting line stay unsupported.
+                // A compound line is reproduced on a
+                // circular arc narrower than the diameter,
+                // as on the ellipse ring: fraction 0 at
+                // the left of travel is the outer edge for
+                // a clockwise sweep and the inner edge
+                // counterclockwise; the closing/connecting
+                // straight segments take their compound
+                // stripes from `segment`, and a cap
+                // extension paints only the line stripes.
                 let caps = paint.style.start_cap != 0 || paint.style.end_cap != 0;
                 if paint.style.alignment != 0
-                    || !paint.style.compound.is_empty()
+                    || (!paint.style.compound.is_empty()
+                        && ((r - l) != (b - t) || paint.width >= r - l))
                     || paint.style.join != 0
                     || (!paint.dash.is_empty() && paint.style.dash_cap != 0)
                     || (caps
@@ -6562,6 +6599,22 @@ fn rasterize_metafile_shape(
                             && !ellipse_contains(l + width, t + width, r - width, b - width, x, y)
                             && arc.angle_in_sweep(arc.pixel_angle(x, y))
                         {
+                            let compound_on = paint.style.compound.is_empty() || {
+                                let (cx, cy, radius, _) = arc.centre_radii();
+                                let rho = (x as f64 + 0.5 - cx).hypot(y as f64 + 0.5 - cy);
+                                let fraction = if arc.sweep >= 0.0 {
+                                    (radius - rho) / width as f64
+                                } else {
+                                    (rho - (radius - width as f64)) / width as f64
+                                };
+                                compound_on(&paint.style.compound, fraction)
+                            };
+                            if !compound_on {
+                                if !paint.dash.is_empty() && paint.bk_mode == 2 {
+                                    cv.plot(x, y, paint.bk_color, paint.rop2);
+                                }
+                                continue;
+                            }
                             match &arc_len {
                                 None => cv.plot_alpha(x, y, paint.color, paint.alpha, shape.rop2),
                                 Some(arc_len) => {
@@ -6678,7 +6731,19 @@ fn rasterize_metafile_shape(
                             for x in cut.endpoint.0 - reach..=cut.endpoint.0 + reach {
                                 let (dx, dy) =
                                     ((x - cut.endpoint.0) as f64, (y - cut.endpoint.1) as f64);
-                                if cut.contains(dx, dy) {
+                                // The cap extension paints
+                                // only the compound line
+                                // stripes, fraction from the
+                                // left of travel as in
+                                // `segment`.
+                                let compound_on = paint.style.compound.is_empty() || {
+                                    let t = -(dx + 0.5) * travel.1 + (dy + 0.5) * travel.0;
+                                    compound_on(
+                                        &paint.style.compound,
+                                        (t + width as f64 / 2.0) / width as f64,
+                                    )
+                                };
+                                if compound_on && cut.contains(dx, dy) {
                                     cv.plot_alpha(x, y, paint.color, paint.alpha, paint.rop2);
                                 }
                             }
@@ -15474,7 +15539,7 @@ mod tests {
     /// stripes separated by spaces on straight figures
     /// (fraction 0 at the left of travel), including under
     /// a dash pattern and inside a square cap extension.
-    /// A compound pen on a curved outline, with a
+    /// A compound pen on a non-circular curved outline, with a
     /// non-centre alignment, or with malformed fractions
     /// (odd count, out of 0..=1, not increasing) fails
     /// cleanly if used (AC27).
@@ -15633,10 +15698,139 @@ mod tests {
         let mut optional = dwords(&[1]); // PenAlignment Inset
         optional.extend_from_slice(&compound(&[0.0, 0.25, 0.75, 1.0]));
         assert!(draw(0x600, 8.0, &optional, &east).is_none());
-        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 8.0, 8.0]));
+        // A non-circular curved outline still fails
+        // cleanly (the circular subset is covered by
+        // `decode_to_rgb24_metafile_emf_plus_pen_compound_circle`).
+        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 10.0, 8.0]));
         assert!(draw(0x400, 2.0, &compound(&[0.0, 0.5]), &ellipse).is_none());
-        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 8.0, 8.0]));
+        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
         assert!(draw(0x400, 2.0, &compound(&[0.0, 0.5]), &arc).is_none());
+    }
+
+    /// EMF+ compound line on a circular outline (ENG-4):
+    /// the compound fractions (Microsoft Learn,
+    /// Pen.CompoundArray: alternating line/space starting
+    /// points as fractions of the distance across the pen
+    /// width) measure radially on a circular ellipse/arc
+    /// ring — fraction 0 at the left of travel, the outer
+    /// edge clockwise and the inner edge on a
+    /// counterclockwise arc — including under a dash
+    /// pattern. A non-circular outline or a pen at least
+    /// the diameter wide fails cleanly (AC27).
+    #[test]
+    fn decode_to_rgb24_metafile_emf_plus_pen_compound_circle() {
+        let plus = |kind: u16, flags: u16, data: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&flags.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(data);
+            v
+        };
+        let dwords = |ns: &[u32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let floats = |ns: &[f32]| {
+            let mut v = Vec::new();
+            for n in ns {
+                v.extend_from_slice(&n.to_le_bytes());
+            }
+            v
+        };
+        let comment = |records: &[u8]| {
+            let mut data = b"EMF+".to_vec();
+            data.extend_from_slice(records);
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let header = plus(0x4001, 0, &dwords(&[0xDBC0_1002, 1, 96, 96]));
+        let clear = plus(0x4009, 0, &dwords(&[0xFF00_C800])); // green
+        let draw = |flags: u32, width: f32, optional: &[u8], record: &[u8]| {
+            let mut pen_data = dwords(&[0xDBC0_1002, 0, flags, 0]);
+            pen_data.extend_from_slice(&floats(&[width]));
+            pen_data.extend_from_slice(optional);
+            pen_data.extend_from_slice(&dwords(&[0, 0xFFC8_0000]));
+            let mut stream = header.clone();
+            stream.extend_from_slice(&plus(0x4008, 0x0200, &pen_data));
+            stream.extend_from_slice(&clear);
+            stream.extend_from_slice(record);
+            let mut img = wrap_emf(&comment(&stream));
+            img[16..20].copy_from_slice(&15i32.to_le_bytes());
+            img[20..24].copy_from_slice(&11i32.to_le_bytes());
+            let decoded = decode_to_rgb24(&img)?;
+            assert_eq!((decoded.width, decoded.height), (16, 12));
+            Some(decoded)
+        };
+        let px = |img: &Rgb24Image, x: usize, y: usize| {
+            let i = (y * 16 + x) * 3;
+            [img.rgb24[i], img.rgb24[i + 1], img.rgb24[i + 2]]
+        };
+        let (red, green) = ([200, 0, 0], [0, 200, 0]);
+        let compound = |fractions: &[f32]| {
+            let mut optional = dwords(&[fractions.len() as u32]);
+            optional.extend_from_slice(&floats(fractions));
+            optional
+        };
+        // Circle (2,2,8,8), centre (6,6), radius 4.
+        // Width 2, {0, .5}: the outer half of the ring
+        // (pixel-centre radius over 3) paints, the inner
+        // half is the compound space, on every side.
+        let ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 8.0, 8.0]));
+        let img = draw(0x400, 2.0, &compound(&[0.0, 0.5]), &ellipse).unwrap();
+        assert_eq!(
+            (
+                px(&img, 5, 2),
+                px(&img, 5, 3),
+                px(&img, 5, 8),
+                px(&img, 5, 9),
+                px(&img, 2, 5),
+                px(&img, 3, 5),
+                px(&img, 8, 5),
+                px(&img, 9, 5)
+            ),
+            (red, green, green, red, red, green, green, red)
+        );
+        // Width 4, {0, .25, .75, 1}: outer stripe radius
+        // over 3, space 1..3, inner stripe under 1.
+        let img = draw(0x400, 4.0, &compound(&[0.0, 0.25, 0.75, 1.0]), &ellipse).unwrap();
+        assert_eq!(
+            (px(&img, 5, 2), px(&img, 5, 3), px(&img, 5, 5)),
+            (red, green, red)
+        );
+        // Compound under a dash pattern (LineStyle Dash,
+        // width 2: 4 on, 2 gap from angle 0 clockwise):
+        // (7,9) is in the outer stripe but a dash gap.
+        let mut optional = dwords(&[1]);
+        optional.extend_from_slice(&compound(&[0.0, 0.5]));
+        let img = draw(0x420, 2.0, &optional, &ellipse).unwrap();
+        assert_eq!((px(&img, 9, 6), px(&img, 7, 9)), (red, green));
+        // Clockwise arc (lower half): outer stripe paints.
+        // Counterclockwise arc (upper half, sweep -180):
+        // travel reverses, so fraction 0 is the inner edge
+        // and {0, .5} paints the inner half instead.
+        let arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 8.0, 8.0]));
+        let img = draw(0x400, 2.0, &compound(&[0.0, 0.5]), &arc).unwrap();
+        assert_eq!((px(&img, 5, 9), px(&img, 5, 8)), (red, green));
+        let arc_ccw = plus(0x4012, 0, &floats(&[0.0, -180.0, 2.0, 2.0, 8.0, 8.0]));
+        let img = draw(0x400, 2.0, &compound(&[0.0, 0.5]), &arc_ccw).unwrap();
+        assert_eq!((px(&img, 5, 2), px(&img, 5, 3)), (green, red));
+        // Outside the subset, compound outlines fail
+        // cleanly: a non-circular ellipse/arc and a pen
+        // as wide as the diameter.
+        let wide_ellipse = plus(0x400F, 0, &floats(&[2.0, 2.0, 10.0, 8.0]));
+        assert!(draw(0x400, 2.0, &compound(&[0.0, 0.5]), &wide_ellipse).is_none());
+        let wide_arc = plus(0x4012, 0, &floats(&[0.0, 180.0, 2.0, 2.0, 10.0, 8.0]));
+        assert!(draw(0x400, 2.0, &compound(&[0.0, 0.5]), &wide_arc).is_none());
+        assert!(draw(0x400, 8.0, &compound(&[0.0, 0.5]), &ellipse).is_none());
     }
 
     /// EMF+ pen transform, similarity subset (ENG-4):
