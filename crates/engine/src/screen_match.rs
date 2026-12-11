@@ -7062,7 +7062,9 @@ impl MetafileMapping {
 /// a dual metafile are suppressed unless an EmfPlusGetDC
 /// record asks for them). Anything else drawing — text with characters
 /// (including text recorded into a path), drawing escapes, the
-/// embedded-WMF comment (an EMR_COMMENT_MULTIFORMATS comment
+/// a malformed embedded-WMF comment (a well-formed
+/// EMR_COMMENT_WINDOWS_METAFILE is inert archival data with
+/// no output rectangle; an EMR_COMMENT_MULTIFORMATS comment
 /// plays its embedded-EMF definition into OutputRect; an
 /// EPS-only one fails), EMF+ records/objects
 /// outside that subset,
@@ -7267,6 +7269,56 @@ fn emf_multiformats_draw(data: &[u8], state: &MetafileState) -> Option<MetafileD
         stretch_mode: state.dc.stretch_mode,
         clip: state.effective_clip()?,
     }))
+}
+
+/// Whether an EMR_COMMENT_WINDOWS_METAFILE public comment
+/// (MS-EMF 2.3.3.4.4) is well-formed. The record specifies an
+/// image in an embedded WMF — Version (MS-WMF MetafileVersion:
+/// 0x0100 without DIB support, 0x0300 with), Reserved and
+/// Flags (both MUST be 0 and MUST be ignored), a Checksum
+/// whose algorithm the spec does not state, WinMetafileSize,
+/// then the WMF buffer — but carries no output rectangle:
+/// it is the archival original a WMF-to-EMF conversion keeps
+/// so the WMF can be recovered, and playback draws the
+/// converted EMF records around it. A well-formed comment is
+/// therefore inert here (blitting the embedded WMF would
+/// double-draw); Reserved/Flags/Checksum never gate. A
+/// malformed one (unknown Version, size outside the record,
+/// trailing bytes beyond dword padding, or a buffer that is
+/// not a WMF header agreeing with Version) fails the decode
+/// cleanly rather than being silently skipped.
+fn emf_windows_metafile_comment_valid(data: &[u8]) -> bool {
+    const MAX_WIN_METAFILE_BYTES: usize = 1 << 26;
+    let Some(version) = rd_u16(data, 8) else {
+        return false;
+    };
+    if !matches!(version, 0x0100 | 0x0300) {
+        return false;
+    }
+    let Some(size) = rd_u32(data, 20).map(|n| n as usize) else {
+        return false;
+    };
+    if size == 0 || size > MAX_WIN_METAFILE_BYTES {
+        return false;
+    }
+    let Some(wmf) = data.get(24..24usize.saturating_add(size)) else {
+        return false;
+    };
+    if data.len() - (24 + size) > 3 {
+        return false; // beyond alignment padding
+    }
+    // Standard WMF header, optionally behind the 22-byte
+    // placeable header (key 0x9AC6CDD7): type memory/disk,
+    // header size 9 WORDs, version agreeing with the comment.
+    let header = if rd_u32(wmf, 0) == Some(0x9AC6_CDD7) {
+        22
+    } else {
+        0
+    };
+    wmf.len() >= header + 18
+        && matches!(rd_u16(wmf, header), Some(1 | 2))
+        && rd_u16(wmf, header + 2) == Some(9)
+        && rd_u16(wmf, header + 4) == Some(version)
 }
 
 /// RGNDATA rect list (32-byte header + RECTs) converted to
@@ -11274,11 +11326,13 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
             // inert; an EMF+ payload plays through the EMF+
             // subset (see EmfPlusState); of the public
             // comments (CommentIdentifier 0x43494447) the
-            // grouping/unicode ones are skipped and
+            // grouping/unicode ones are skipped,
             // EMR_COMMENT_MULTIFORMATS (0x40000004) plays its
             // embedded-EMF definition into OutputRect (see
-            // emf_multiformats_draw); the embedded-WMF comment
-            // (0x80000001) and an unknown public identifier
+            // emf_multiformats_draw), and a well-formed
+            // EMR_COMMENT_WINDOWS_METAFILE (0x80000001) is inert
+            // (see emf_windows_metafile_comment_valid); a
+            // malformed one and an unknown public identifier
             // fail cleanly.
             70 => {
                 let data_len = rd_u32(rec, 8)? as usize;
@@ -11292,6 +11346,7 @@ fn decode_emf_to_rgb24(encoded: &[u8]) -> Option<Rgb24Image> {
                         Some(0x4000_0004) => {
                             draws.push(emf_multiformats_draw(data, &state)?);
                         }
+                        Some(0x8000_0001) if emf_windows_metafile_comment_valid(data) => {}
                         _ => return None,
                     }
                 }
@@ -13948,8 +14003,9 @@ mod tests {
         records.extend_from_slice(&emf_ext_escape(8, &[25, 0, 0, 0]));
         let decoded = decode_to_rgb24(&wrap_emf(&records)).unwrap();
         assert_eq!((decoded.width, decoded.height), (4, 3));
-        // The embedded-WMF public comment draws, a bare
-        // multiformats comment (no OutputRect/formats) is
+        // A bare embedded-WMF public comment (no Version/WMF
+        // buffer) and a bare
+        // multiformats comment (no OutputRect/formats) are
         // malformed, an unknown public comment may draw, and
         // DRAWESCAPE (105) /
         // NAMEDESCAPE (110) pass arbitrary driver data: all
@@ -14078,6 +14134,98 @@ mod tests {
             rec.extend_from_slice(&data);
             assert!(decode_to_rgb24(&wrap_emf(&rec)).is_none());
         }
+    }
+
+    /// EMR_COMMENT_WINDOWS_METAFILE (MS-EMF 2.3.3.4.4): the
+    /// record carries an embedded WMF but no output rectangle;
+    /// it is the archival copy a WMF-to-EMF conversion keeps
+    /// for round-tripping, and playback draws the converted
+    /// EMF records around it, not the comment. A well-formed
+    /// comment is therefore inert (never double-drawn), while
+    /// a malformed one fails cleanly.
+    #[test]
+    fn decode_to_rgb24_metafile_windows_metafile_comment() {
+        // data: CommentIdentifier, PublicCommentIdentifier,
+        // Version, Reserved, Checksum, Flags, WinMetafileSize,
+        // WinMetafile.
+        let comment = |version: u16, wmf: &[u8]| {
+            let mut data = Vec::new();
+            data.extend_from_slice(&0x4349_4447u32.to_le_bytes());
+            data.extend_from_slice(&0x8000_0001u32.to_le_bytes());
+            data.extend_from_slice(&version.to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes()); // Reserved
+            data.extend_from_slice(&0u32.to_le_bytes()); // Checksum
+            data.extend_from_slice(&0u32.to_le_bytes()); // Flags
+            data.extend_from_slice(&(wmf.len() as u32).to_le_bytes());
+            data.extend_from_slice(wmf);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            let mut v = Vec::new();
+            v.extend_from_slice(&70u32.to_le_bytes());
+            v.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(&data);
+            v
+        };
+        let placeable = wrap_wmf(&wmf_stretch_dib(&dib_2x1(), 2, 1));
+        let bare = placeable[22..].to_vec();
+        let mut want = vec![0u8; 4 * 3 * 3];
+        want[15..21].copy_from_slice(&[10, 20, 30, 200, 100, 50]);
+        // Comment plus the converted drawing record: exactly
+        // the drawing record's pixels, no second copy blitted
+        // from the embedded WMF.
+        for wmf in [&placeable, &bare] {
+            let mut records = comment(0x0300, wmf);
+            records.extend_from_slice(&emf_stretch_dibits(&dib_2x1()));
+            let decoded = decode_to_rgb24(&wrap_emf(&records)).unwrap();
+            assert_eq!((decoded.width, decoded.height), (4, 3));
+            assert_eq!(decoded.rgb24, want);
+        }
+        // Comment alone draws nothing, so it stays under the
+        // standing no-drawing-operation rule: decode None,
+        // never a fabricated blank or the embedded image.
+        assert!(decode_to_rgb24(&wrap_emf(&comment(0x0300, &bare))).is_none());
+        // Reserved/Flags MUST be ignored and the Checksum
+        // algorithm is unspecified, so none of them gate.
+        let mut rec = comment(0x0300, &bare);
+        rec[12 + 10..12 + 12].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        rec[12 + 12..12 + 16].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        rec[12 + 16..12 + 20].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let mut records = rec;
+        records.extend_from_slice(&emf_stretch_dibits(&dib_2x1()));
+        assert_eq!(decode_to_rgb24(&wrap_emf(&records)).unwrap().rgb24, want);
+        // METAVERSION100 (no DIB support) is equally inert.
+        let mut old = bare.clone();
+        old[4..6].copy_from_slice(&0x0100u16.to_le_bytes());
+        let mut records = comment(0x0100, &old);
+        records.extend_from_slice(&emf_stretch_dibits(&dib_2x1()));
+        assert_eq!(decode_to_rgb24(&wrap_emf(&records)).unwrap().rgb24, want);
+        // Malformed: unknown Version, Version disagreeing with
+        // the embedded header, garbage instead of a WMF header.
+        for rec in [
+            comment(0x0200, &bare),
+            comment(0x0100, &bare),
+            comment(0x0300, &[0xABu8; 40]),
+            comment(0x0300, &[]),
+        ] {
+            let mut records = rec;
+            records.extend_from_slice(&emf_stretch_dibits(&dib_2x1()));
+            assert!(decode_to_rgb24(&wrap_emf(&records)).is_none());
+        }
+        // WinMetafileSize past the record, and trailing garbage
+        // beyond dword alignment padding, both fail.
+        let good = comment(0x0300, &bare);
+        let mut bad = good.clone();
+        bad[12 + 20..12 + 24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
+        let mut bad = comment(0x0300, &bare[..bare.len() - 8]);
+        bad.extend_from_slice(&[0u8; 8]);
+        let size = bad.len() as u32;
+        bad[4..8].copy_from_slice(&size.to_le_bytes());
+        let data_len = (bad.len() - 12) as u32;
+        bad[8..12].copy_from_slice(&data_len.to_le_bytes());
+        assert!(decode_to_rgb24(&wrap_emf(&bad)).is_none());
     }
 
     /// EMF+ subset (ENG-4): header, solid brush/pen objects,
